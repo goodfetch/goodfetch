@@ -890,6 +890,8 @@ pub trait GroupPeer: Send + Sync {
 /// acts for, its time zone, the stream its handlers draw from and the
 /// person's folders a Plugin's confinement denies.
 pub(crate) struct Host {
+    /// The Product whose engine runs.
+    pub(crate) product: Product,
     /// The OS user's name ([`os_user`]).
     pub(crate) person: String,
     /// The host's time zone ([`HostZone`]).
@@ -1080,6 +1082,7 @@ struct Held {
     settings: Settings,
     audit: Arc<AuditLog>,
     needs_you: NeedsYou,
+    product: Product,
     person: String,
     zone: HostZone,
     lang: Option<String>,
@@ -1153,6 +1156,7 @@ impl EngineContext {
         host: Host,
     ) -> Self {
         let Host {
+            product,
             person,
             zone,
             lang,
@@ -1191,6 +1195,7 @@ impl EngineContext {
                 settings,
                 audit,
                 needs_you,
+                product,
                 person,
                 zone,
                 lang,
@@ -1362,10 +1367,21 @@ impl EngineContext {
         }))
     }
 
+    /// The Product whose engine runs.
+    pub fn product(&self) -> Product {
+        self.held.product
+    }
+
     /// Dispatches `notification` through the composition's
     /// [`NotificationDispatcher`], if one is registered. Returns `true` when
     /// delivered (or when no dispatcher is registered).
-    pub(crate) async fn dispatch_notification(&self, notification: EngineNotification) -> bool {
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels any in-flight delivery attempt to matching
+    /// configured channels; channels that already received the request may
+    /// still have delivered it, while remaining channels are left unsent.
+    pub async fn dispatch_notification(&self, notification: EngineNotification) -> bool {
         let Some(notifier) = self.held.notifier.as_ref().map(Arc::clone) else {
             return true;
         };

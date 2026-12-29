@@ -824,9 +824,9 @@ async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
             settings,
             crawls,
             tiers,
-            hooks,
             feed_row_source,
         },
+        hooks,
         opening,
     ))
     .await;
@@ -2182,6 +2182,16 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
     let seeds = new_answers.get().cloned().unwrap_or_default();
     mark_initial_idle(&run, &settings, &seeds);
     let code_free = CodeFree::of(crawl, &crawls, &tiers, run.identity());
+    // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
+    let hooks = Arc::new(hooks::Hooks::of(
+        hooks,
+        settings.resolved(),
+        labels.hook_timeouts(),
+        run.identity().metrics().counted_work(),
+    ));
+    // Compile the Run's untouched-page and served-call selectors once, as the
+    // Run opens, before any page or replay begins (ADRs 0138 and 0140).
+    let untouched = delivery::Untouched::of(&run, &labels, code_free.as_ref());
     let yield_policy = crate::yield_check::YieldPolicy::from_resolved(Some(settings.resolved()));
     let arrivals = crawls
         .open_with_held(&run, egress, serving, opening, initial_held_domains)
@@ -2193,7 +2203,6 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
             settings,
             crawls,
             tiers,
-            hooks,
             feed_row_source,
         },
         delivery::OpenedCrawl {
@@ -2201,6 +2210,8 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
             labels,
             choices: TierChoices::default(),
             code_free,
+            hooks,
+            untouched,
             yield_policy,
         },
     ));
@@ -2391,6 +2402,7 @@ async fn opened_settings(
         })
         .await
         .map_err(|error| settings_error(&error, context))?;
+    goodfetch_engine::run::check_run_session_source(settings.resolved(), context)?;
     Ok(settings)
 }
 

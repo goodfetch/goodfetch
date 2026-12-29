@@ -1653,3 +1653,44 @@ fn run_daemon_announcing_completes_group_resume_before_on_ready() {
         "expected Err(\"publish failed\"), got {failed:?}"
     );
 }
+
+/// `session.grant_live_view` fails closed when machine settings cannot be
+/// resolved instead of silently falling back to default `live_view.enabled = true`
+/// and `max_ttl = 1h` (F-08).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test writes corrupt user configuration file in its TestEnv home"
+)]
+fn grant_live_view_fails_closed_when_machine_settings_are_corrupt() {
+    let env = TestEnv::new();
+    let major = env.home().join("1");
+    std::fs::create_dir_all(&major).unwrap();
+    std::fs::write(major.join("configuration.toml"), "not valid toml = [[\n").unwrap();
+    let engine = engine(Product::Collie);
+
+    let (_end, answer) = daemon(&engine, &env, the_pick(), |dialer| async move {
+        let mut client = opened(&dialer, cli_hello()).await;
+        let reply = call(
+            &mut client,
+            1,
+            "session.grant_live_view",
+            json!({
+                "session_id": "s-none",
+                "mode": "view",
+                "ttl": 60_000,
+                "origins": []
+            }),
+        )
+        .await;
+        let _ = call(&mut client, 2, "daemon.stop", json!({})).await;
+        while client.next().await.is_some() {}
+        reply
+    });
+
+    assert_eq!(
+        answer["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "corrupt machine settings must fail closed with setting_invalid: {answer}"
+    );
+}

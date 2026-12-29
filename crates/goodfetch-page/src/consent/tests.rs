@@ -115,6 +115,21 @@ impl Harness {
     }
 
     async fn start_with_settings(env: &TestEnv, settings: serde_json::Map<String, Value>) -> Self {
+        Self::start_with(env, settings, watch::channel(None).1).await
+    }
+
+    async fn start_with_control_holder(
+        env: &TestEnv,
+        control_holder: watch::Receiver<Option<String>>,
+    ) -> Self {
+        Self::start_with(env, serde_json::Map::new(), control_holder).await
+    }
+
+    async fn start_with(
+        env: &TestEnv,
+        settings: serde_json::Map<String, Value>,
+        control_holder: watch::Receiver<Option<String>>,
+    ) -> Self {
         let page_id = PageId("page-consent-race".to_owned());
         let session_id = SessionId("session-consent-race".to_owned());
         let (live, mut engine) = LiveRun::start_with_settings(env, settings).await;
@@ -171,6 +186,7 @@ impl Harness {
                     on_wall_cache_tag: Some(Arc::new(move |domain: &str| {
                         cache_tags.lock().push(domain.to_owned());
                     })),
+                    control_holder,
                 },
                 &sheets,
                 &walls,
@@ -4682,5 +4698,4737 @@ fn nested_same_origin_child_frames_project_hop_by_hop_to_top_document() {
             .await;
 
         h.finish().await;
+    });
+}
+
+/// Rapid take (`Some("alice")`) followed immediately by release (`None`)
+/// must serialize through the single per-page watcher task so the slow
+/// takeover snapshot can never race past release and leave the Consent
+/// prompt runner permanently paused (F-07).
+#[test]
+fn control_watch_serializes_rapid_take_then_release_ending_unheld() {
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct WatchState {
+        in_flight: usize,
+        max_concurrent: usize,
+        applied: Vec<bool>,
+        snapshot: Option<String>,
+    }
+
+    runtime().block_on(async {
+        let (tx, rx) = watch::channel::<Option<String>>(None);
+        let cancel = CancellationToken::new();
+
+        let state = Arc::new(crate::sync::Mutex::new(WatchState::default()));
+        let entered_take = Arc::new(Notify::new());
+        let finish_take = Arc::new(Notify::new());
+        let done_release = Arc::new(Notify::new());
+
+        let driver = async {
+            tx.send_replace(Some("alice".to_owned()));
+            entered_take.notified().await;
+            tx.send_replace(None);
+            finish_take.notify_one();
+            done_release.notified().await;
+            cancel.cancel();
+        };
+
+        let watcher = super::drive_control_watch(rx, cancel.cancelled(), |held| {
+            let state = Arc::clone(&state);
+            let entered_take = Arc::clone(&entered_take);
+            let finish_take = Arc::clone(&finish_take);
+            let done_release = Arc::clone(&done_release);
+            async move {
+                {
+                    let mut guard = state.lock();
+                    guard.in_flight += 1;
+                    guard.max_concurrent = guard.max_concurrent.max(guard.in_flight);
+                }
+                if held {
+                    entered_take.notify_one();
+                    finish_take.notified().await;
+                    state.lock().snapshot = Some("snap".to_owned());
+                } else {
+                    state.lock().snapshot = None;
+                }
+                {
+                    let mut guard = state.lock();
+                    guard.applied.push(held);
+                    guard.in_flight -= 1;
+                }
+                if !held {
+                    done_release.notify_one();
+                }
+            }
+        });
+
+        tokio::join!(watcher, driver);
+
+        let guard = state.lock();
+        assert_eq!(guard.max_concurrent, 1);
+        assert_eq!(guard.applied, vec![true, false]);
+        assert_eq!(guard.snapshot, None);
+    });
+}
+
+/// When a new tab opens while a person already holds Live view control,
+/// `drive_control_watch` immediately runs `apply(true)` for the already-held
+/// state rather than waiting for a subsequent `rx.changed()` notification.
+#[test]
+fn drive_control_watch_applies_initial_held_state_immediately() {
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    runtime().block_on(async {
+        let (_tx, rx) = watch::channel::<Option<String>>(Some("alice".to_owned()));
+        let cancel = CancellationToken::new();
+        let applied = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let done = Arc::new(Notify::new());
+
+        let watcher = super::drive_control_watch(rx, cancel.cancelled(), |held| {
+            let applied = Arc::clone(&applied);
+            let done = Arc::clone(&done);
+            async move {
+                applied.lock().push(held);
+                done.notify_one();
+            }
+        });
+
+        let driver = async {
+            done.notified().await;
+            cancel.cancel();
+        };
+
+        tokio::join!(watcher, driver);
+        assert_eq!(*applied.lock(), vec![true]);
+    });
+}
+
+fn origin_storage_value(origin: &str, items: &[(&str, &str)]) -> Value {
+    let pairs: Vec<Value> = items.iter().map(|(k, v)| json!([k, v])).collect();
+    json!({
+        "result": {
+            "type": "object",
+            "value": { "origin": origin, "items": pairs }
+        }
+    })
+}
+
+async fn answer_snapshot_commands(h: &mut Harness, cookies: Vec<Value>, storage: Value) {
+    let cookies_cmd = h.next_command().await;
+    assert_eq!(cookies_cmd["method"], "Storage.getCookies");
+    h.played
+        .send(&[replay::answer(&cookies_cmd, json!({ "cookies": cookies }))])
+        .await;
+    let storage_cmd = h.next_command().await;
+    assert_eq!(storage_cmd["method"], "Runtime.callFunctionOn");
+    h.played
+        .send(&[replay::answer(&storage_cmd, storage)])
+        .await;
+}
+
+async fn start_main_frame_with_control_snapshot(
+    h: &mut Harness,
+    loader: &str,
+    url: &str,
+    ctx: i64,
+    cookies: Vec<Value>,
+    storage: Value,
+) {
+    h.played.send(&[frame_navigated(loader, url)]).await;
+    let create = h.next_command().await;
+    assert_eq!(create["method"], "Page.createIsolatedWorld");
+    h.played
+        .send(&[replay::answer(
+            &create,
+            json!({ "executionContextId": ctx }),
+        )])
+        .await;
+    let bind = h.next_command().await;
+    assert_eq!(bind["method"], "Runtime.addBinding");
+    h.played.send(&[replay::answer(&bind, json!({}))]).await;
+    answer_snapshot_commands(h, cookies, storage).await;
+    let start_cmd = h.next_command().await;
+    assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+    assert_eq!(
+        start_cmd["params"]["arguments"][0]["value"]["control_held"],
+        json!(true),
+        "expected START to report control_held=true: {start_cmd}"
+    );
+    h.played
+        .send(&[replay::answer(
+            &start_cmd,
+            json!({ "result": { "type": "string", "value": "started" } }),
+        )])
+        .await;
+}
+
+async fn await_person_consent_audit(h: &mut Harness) {
+    for _ in 0..200 {
+        let has_audit = h
+            .live
+            .run
+            .engine
+            .audit()
+            .export()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name);
+        if has_audit {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = &mut h.engine => panic!("engine ended unexpectedly"),
+            () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    panic!("timed out waiting for person consent_wall_accepted Audit entry");
+}
+
+/// When a new page opens while a person already holds Live view control,
+/// `apply_control_change` skips snapshotting `about:blank` (no contexts yet)
+/// and `begin()` captures the fresh baseline on the committed main-frame
+/// document before `START`, so pre-existing `localStorage["auth_token"]` and
+/// navigation cookie `session_auth` are NOT misclassified as consent items
+/// while `person_consent_ok` and `consent_ok` ARE recorded (R2 Disp B1, ADR 0048).
+#[test]
+fn person_consent_answer_records_diff_on_page_opened_while_control_is_already_held() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // Initial `drive_control_watch` runs `apply_control_change(true)` while
+        // the tab has no loaded contexts yet (`about:blank`): must emit zero
+        // CDP commands and leave `control_snapshot` untouched.
+        h.assert_no_command().await;
+
+        // Navigate main frame to a page with pre-existing `localStorage`
+        // (`auth_token`) and a navigation/login cookie (`session_auth`).
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-held",
+            WALL_URL,
+            91,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        // Person clicks accept in Live view; runner reports `person_answer`.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        // Post-answer snapshot includes pre-existing auth state plus the new
+        // consent cookie and `localStorage` key.
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "expected consent.test to be verified in accepted_consent"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "pre-existing session_auth must NOT be in accepted_consent; only person_consent_ok: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "pre-existing auth_token must NOT be in accepted_consent; only consent_ok: {items:?}"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R2 Disp B1: when a person takes Live view control on `/login`,
+/// completes login (writing `session_auth` cookie and `localStorage["auth_token"]`),
+/// and navigates to a new main-frame document with a consent banner,
+/// `react_navigated` clears the stale pre-login `control_snapshot` and `begin()`
+/// refreshes the baseline on the navigated document so login state is NOT
+/// recorded in `accepted_consent` while consent-set items ARE recorded.
+#[test]
+fn person_consent_answer_refreshes_baseline_after_login_navigation_under_control() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Load `/login` before control is held.
+        h.played
+            .send(&[frame_navigated(
+                "loader-login",
+                "https://consent.test/login",
+            )])
+            .await;
+        let create_login = h.next_command().await;
+        assert_eq!(create_login["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_login, 95).await;
+
+        // 2. Person takes Live view control on `/login`: `apply_control_change`
+        //    snapshots the pre-login empty state and notifies context 95.
+        control_tx.send_replace(Some("alice".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+        let set_control = h.next_command().await;
+        assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+        assert_eq!(set_control["params"]["executionContextId"], 95);
+        assert_eq!(
+            set_control["params"]["arguments"][0]["value"]["held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &set_control,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 3. Login succeeds, writing `session_auth` + `auth_token`, and
+        //    navigates the main frame to `WALL_URL` while control stays held;
+        //    `begin()` refreshes `control_snapshot` before `START`.
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-post-login",
+            WALL_URL,
+            96,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        // 4. Person accepts the consent banner on the navigated page.
+        h.played
+            .send(&[binding_called(
+                96,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "expected consent.test to be verified in accepted_consent"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "only consent-set cookie person_consent_ok must be recorded, never session_auth"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "only consent-set storage consent_ok must be recorded, never auth_token"
+        );
+        drop(recorded_consent);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R2 Disp N1: when the post-answer snapshot stalls past
+/// `SNAPSHOT_TIMEOUT`, `record_person_consent_answer` bounds the wait, marks
+/// the domain's consent scope unconfirmed, persists source metadata, and still
+/// records the `consent_wall_accepted` Audit entry.
+#[test]
+fn person_consent_answer_marks_scope_unconfirmed_when_post_snapshot_times_out() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-n1-timeout",
+            WALL_URL,
+            97,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        h.played
+            .send(&[binding_called(
+                97,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        // Answer `Storage.getCookies`, then leave `READ_PAGE_STORAGE`
+        // unanswered so `SNAPSHOT_TIMEOUT` fires.
+        let post_cookies = h.next_command().await;
+        assert_eq!(post_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[replay::answer(
+                &post_cookies,
+                json!({ "cookies": [consent_cookie("person_consent_ok", "consent.test")] }),
+            )])
+            .await;
+        let post_storage = h.next_command().await;
+        assert_eq!(post_storage["method"], "Runtime.callFunctionOn");
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "post-snapshot timeout must mark consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R2 Disp N1: when the pre-acceptance `control_snapshot` is
+/// missing (`None`, e.g. baseline capture failed over CDP),
+/// `record_person_consent_answer` marks the domain's consent scope unconfirmed
+/// instead of silently skipping recording.
+#[test]
+fn person_consent_answer_marks_scope_unconfirmed_when_before_snapshot_missing() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        h.played
+            .send(&[frame_navigated("loader-n1-missing-before", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 98 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+
+        // Fail `begin()`'s baseline `Storage.getCookies` so `control_snapshot`
+        // remains `None`.
+        let pre_cookies = h.next_command().await;
+        assert_eq!(pre_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[json!({
+                "id": pre_cookies["id"],
+                "error": { "code": -32000, "message": "storage unavailable" },
+            })])
+            .await;
+
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        h.played
+            .send(&[binding_called(
+                98,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+        h.assert_no_command().await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "missing pre-acceptance snapshot must mark consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R3 Disp B1: when a person takes Live view control while
+/// `begin()` is awaiting `Runtime.addBinding`, `apply_control_change(true)`
+/// captures the clean pre-accept baseline for that `loader` and sends
+/// `SET_CONTROL(held: true)`; once `Runtime.addBinding` returns, `begin()`
+/// MUST NOT re-snapshot or overwrite the active snapshot for the same `loader`,
+/// so a `person_answer` queued before `START` diffs against the clean baseline
+/// instead of silently collapsing to an empty diff.
+#[test]
+fn person_consent_answer_keeps_apply_control_baseline_when_control_taken_during_begin_bind() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Navigate main frame while control is not yet held; pause `begin()`
+        //    at `Runtime.addBinding` after `frames.document(...)` has registered
+        //    the main-frame guard world context 91 for `loader-race`.
+        h.played
+            .send(&[frame_navigated("loader-race", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+
+        // 2. Person takes Live view control while `begin()` is suspended on
+        //    `Runtime.addBinding`: `apply_control_change(true)` captures the
+        //    clean pre-accept baseline (`session_auth` + `auth_token`) and
+        //    sends `SET_CONTROL(held: true)` to context 91.
+        control_tx.send_replace(Some("alice".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+        let set_control = h.next_command().await;
+        assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+        assert_eq!(set_control["params"]["executionContextId"], 91);
+        assert_eq!(
+            set_control["params"]["arguments"][0]["value"]["held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &set_control,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        // 3. `Runtime.addBinding` completes: `begin()` must see the active
+        //    `ControlSnapshot` for `loader-race`, emit NO redundant snapshot
+        //    command, and proceed straight to `START(control_held: true)`.
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        assert!(
+            start_cmd["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "begin() must not re-snapshot when apply_control_change(true) already captured an active baseline for loader-race: {start_cmd}"
+        );
+        assert_eq!(
+            start_cmd["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 4. `START` flushes the person's queued `person_answer`; post-accept
+        //    storage includes both pre-existing auth state and newly written
+        //    consent items.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "expected consent.test to be verified in accepted_consent"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "must diff against apply_control_change's clean baseline: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "must diff against apply_control_change's clean baseline: {items:?}"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "alice".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R3 Disp B2: when accepting a consent wall immediately
+/// triggers a main-frame navigation (`binding_called(person_answer)` followed
+/// immediately by `Page.frameNavigated`), `called()` captures `(person, before)`
+/// inline before `react_navigated` clears `control_snapshot`, so the exact
+/// consent diff is recorded as verified instead of marking scope unconfirmed.
+#[test]
+fn person_consent_answer_captures_baseline_inline_before_immediate_navigation() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-wall",
+            WALL_URL,
+            91,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        // Deliver `person_answer` and the accept-triggered main-frame
+        // navigation back-to-back in one batch.
+        h.played
+            .send(&[
+                binding_called(
+                    91,
+                    &json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                    }),
+                ),
+                frame_navigated("loader-article", "https://consent.test/article"),
+            ])
+            .await;
+
+        // Both the spawned `record_person_consent_answer` post-snapshot and
+        // `begin("loader-article")` run concurrently; answer CDP commands as
+        // they arrive until the Audit entry is recorded.
+        let mut get_cookies_count = 0usize;
+        for _ in 0..200 {
+            let has_audit = h
+                .live
+                .run
+                .engine
+                .audit()
+                .export()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                });
+            if has_audit {
+                break;
+            }
+            tokio::select! {
+                biased;
+                cmd = h.played.command() => {
+                    match cmd["method"].as_str().unwrap_or("") {
+                        "Storage.getCookies" => {
+                            get_cookies_count += 1;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({
+                                        "cookies": [
+                                            consent_cookie("session_auth", "consent.test"),
+                                            consent_cookie("person_consent_ok", "consent.test"),
+                                        ]
+                                    }),
+                                )])
+                                .await;
+                        }
+                        "Page.createIsolatedWorld" => {
+                            h.played
+                                .send(&[replay::answer(&cmd, json!({ "executionContextId": 92 }))])
+                                .await;
+                        }
+                        "Runtime.addBinding" => {
+                            h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                            let answer = if decl.starts_with("function start(") {
+                                json!({ "result": { "type": "string", "value": "started" } })
+                            } else {
+                                origin_storage_value(
+                                    "https://consent.test",
+                                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                                )
+                            };
+                            h.played.send(&[replay::answer(&cmd, answer)]).await;
+                        }
+                        other => panic!("unexpected CDP command during accept+navigation: {other} ({cmd})"),
+                    }
+                }
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+
+        assert!(
+            get_cookies_count >= 1,
+            "expected post-answer Storage.getCookies to run using inline-captured baseline"
+        );
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "inline baseline capture must prevent accept-triggered navigation from marking scope unconfirmed"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "only consent-set cookie person_consent_ok must be recorded: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "only consent-set storage consent_ok must be recorded: {items:?}"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "alice".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R3 Disp B2: when a person clicks Accept and immediately hands
+/// back Live view control (`control_tx.send_replace(None)`),
+/// `apply_control_change(false)` marks `control_snapshot.active = false`
+/// instead of discarding `state`/`holder`, so the in-flight `person_answer`
+/// still records the exact verified diff AND attributes the Audit entry to
+/// `Actor::Person` (with `grant_id`) instead of `Actor::Engine`.
+#[test]
+fn person_consent_answer_preserves_person_and_baseline_on_immediate_control_release() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(Some("grant:g-42".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-release",
+            WALL_URL,
+            91,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        // Person clicks Accept and immediately releases Live view control.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        control_tx.send_replace(None);
+
+        let mut saw_set_control_false = false;
+        let mut saw_post_cookies = false;
+        for _ in 0..200 {
+            let has_audit = h
+                .live
+                .run
+                .engine
+                .audit()
+                .export()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                });
+            if has_audit && saw_set_control_false {
+                break;
+            }
+            tokio::select! {
+                biased;
+                cmd = h.played.command() => {
+                    match cmd["method"].as_str().unwrap_or("") {
+                        "Storage.getCookies" => {
+                            saw_post_cookies = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({
+                                        "cookies": [
+                                            consent_cookie("session_auth", "consent.test"),
+                                            consent_cookie("person_consent_ok", "consent.test"),
+                                        ]
+                                    }),
+                                )])
+                                .await;
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                            let answer = if decl.starts_with("function setControl(") {
+                                assert_eq!(
+                                    cmd["params"]["arguments"][0]["value"]["held"],
+                                    json!(false)
+                                );
+                                saw_set_control_false = true;
+                                json!({ "result": { "type": "string", "value": "resumed" } })
+                            } else {
+                                origin_storage_value(
+                                    "https://consent.test",
+                                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                                )
+                            };
+                            h.played.send(&[replay::answer(&cmd, answer)]).await;
+                        }
+                        other => panic!("unexpected CDP command during accept+release: {other} ({cmd})"),
+                    }
+                }
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+
+        assert!(saw_set_control_false, "expected SET_CONTROL(held: false)");
+        assert!(
+            saw_post_cookies,
+            "expected post-answer Storage.getCookies to run after immediate control release"
+        );
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "immediate control release must not drop baseline or mark scope unconfirmed"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "only consent-set cookie person_consent_ok must be recorded: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "only consent-set storage consent_ok must be recorded: {items:?}"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-42".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+                    && entry.entry.details["grant_id"] == json!("g-42")
+            }),
+            "expected Actor::Person with grant_id on consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        // Retaking control on the same document after release (`!snap.active`)
+        // must refresh the baseline snapshot before `SET_CONTROL(held: true)`.
+        control_tx.send_replace(Some("bob".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+        let retake = h.next_command().await;
+        assert_eq!(retake["method"], "Runtime.callFunctionOn");
+        assert_eq!(retake["params"]["arguments"][0]["value"]["held"], json!(true));
+        h.played
+            .send(&[replay::answer(
+                &retake,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        h.finish().await;
+    });
+}
+
+/// Builds a child-frame `Page.frameNavigated` event under `parent_id`.
+fn child_frame_navigated(frame_id: &str, parent_id: &str, loader: &str, url: &str) -> Value {
+    replay::event(
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": frame_id,
+                "parentId": parent_id,
+                "loaderId": loader,
+                "url": url,
+                "domainAndRegistry": "consent.test",
+                "securityOrigin": "https://consent.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    )
+}
+
+/// Regression for R4 B1: when `apply_control_change(true)`'s baseline snapshot
+/// fails during `begin()`'s `Runtime.addBinding`, it still commits an active
+/// `ControlSnapshot { state: None, active: true }` for the load so `begin()`
+/// does NOT capture a post-accept baseline (preventing a silent verified empty
+/// diff), and the person's acceptance fails closed (`mark_scope_unconfirmed`)
+/// while preserving `Actor::Person` and `grant_id`.
+#[test]
+fn person_consent_answer_fails_closed_without_resnapshotting_when_apply_control_snapshot_fails() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Navigate main frame with control unheld; pause `begin()` at
+        //    `Runtime.addBinding` after context 91 is registered.
+        h.played
+            .send(&[frame_navigated("loader-fail-race", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+
+        // 2. Person takes control while `begin()` is awaiting `Runtime.addBinding`,
+        //    and `apply_control_change(true)`'s baseline snapshot fails over CDP.
+        control_tx.send_replace(Some("grant:g-99".to_owned()));
+        let pre_cookies = h.next_command().await;
+        assert_eq!(pre_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[json!({
+                "id": pre_cookies["id"],
+                "error": { "code": -32000, "message": "storage unavailable" },
+            })])
+            .await;
+
+        // `apply_control_change(true)` commits `state: None, active: true` and
+        // sends `SET_CONTROL(held: true)` to context 91.
+        let set_control = h.next_command().await;
+        assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+        assert_eq!(set_control["params"]["executionContextId"], 91);
+        assert_eq!(
+            set_control["params"]["arguments"][0]["value"]["held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &set_control,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        // 3. `Runtime.addBinding` completes: `begin()` must see the active
+        //    `state: None` snapshot for `loader-fail-race`, emit NO second
+        //    snapshot, and go straight to `START(control_held: true)`.
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        assert!(
+            start_cmd["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "begin() must not re-snapshot after a failed active apply_control_change snapshot: {start_cmd}"
+        );
+        assert_eq!(
+            start_cmd["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 4. Flushed `person_answer` fails closed without running a post-snapshot
+        //    and preserves `Actor::Person` + `grant_id`.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+        h.assert_no_command().await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "failed baseline must keep consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-99".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["grant_id"] == json!("g-99")
+            }),
+            "expected Actor::Person with grant_id after failed baseline: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B1 (immediate release after failed baseline) and R4 N2:
+/// when baseline capture fails (`state: None`) and the person clicks Accept and
+/// immediately releases Live view control, the retained inactive
+/// `ControlSnapshot` still preserves `Actor::Person` + `grant_id` while failing
+/// closed via `mark_scope_unconfirmed`.
+#[test]
+fn person_consent_answer_preserves_person_on_failed_baseline_and_immediate_release() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(Some("grant:g-42".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        h.played
+            .send(&[frame_navigated("loader-fail-release", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+
+        // Fail `begin()`'s baseline snapshot.
+        let pre_cookies = h.next_command().await;
+        assert_eq!(pre_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[json!({
+                "id": pre_cookies["id"],
+                "error": { "code": -32000, "message": "storage unavailable" },
+            })])
+            .await;
+
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            start_cmd["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // Person releases control immediately, then the in-flight `person_answer`
+        // arrives after `apply_control_change(false)` marks `snap.active = false`.
+        control_tx.send_replace(None);
+        let release_cmd = h.next_command().await;
+        assert_eq!(release_cmd["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            release_cmd["params"]["arguments"][0]["value"]["held"],
+            json!(false)
+        );
+        h.played
+            .send(&[replay::answer(
+                &release_cmd,
+                json!({ "result": { "type": "string", "value": "resumed" } }),
+            )])
+            .await;
+
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+        h.assert_no_command().await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "failed baseline + immediate release must keep consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-42".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["grant_id"] == json!("g-42")
+            }),
+            "failed baseline + immediate release must preserve Actor::Person and grant_id: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B2 (mid-snapshot navigation): when the main frame
+/// navigates from `loader-1` to `loader-2` while `apply_control_change(true)`'s
+/// baseline snapshot for `loader-1` is in flight, `apply_control_change(true)`
+/// must NOT send `SET_CONTROL(held: true)` to `loader-2`'s context without a
+/// committed baseline; `begin(loader-2)` captures `loader-2`'s clean baseline
+/// before `START(control_held: true)`.
+#[test]
+fn apply_control_change_skips_set_control_when_main_navigates_mid_snapshot() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Start `loader-1` while control is not held.
+        h.played
+            .send(&[frame_navigated("loader-1", "https://consent.test/first")])
+            .await;
+        let create_1 = h.next_command().await;
+        assert_eq!(create_1["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_1, 91).await;
+
+        // 2. Person takes control: `apply_control_change(true)` starts
+        //    snapshotting `loader-1`; hold `Storage.getCookies`.
+        control_tx.send_replace(Some("alice".to_owned()));
+        let cookies_1 = h.next_command().await;
+        assert_eq!(cookies_1["method"], "Storage.getCookies");
+
+        // 3. While `loader-1`'s snapshot is in flight, main frame navigates to
+        //    `loader-2`; `begin(loader-2)` creates context 92 and pauses on
+        //    `Runtime.addBinding`.
+        h.played
+            .send(&[frame_navigated("loader-2", WALL_URL)])
+            .await;
+        let create_2 = h.next_command().await;
+        assert_eq!(create_2["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(
+                &create_2,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_2 = h.next_command().await;
+        assert_eq!(bind_2["method"], "Runtime.addBinding");
+
+        // 4. Finish `loader-1`'s in-flight snapshot: `same_document` is false,
+        //    so `apply_control_change(true)` must NOT send `SET_CONTROL(true)`
+        //    to context 92.
+        h.played
+            .send(&[replay::answer(&cookies_1, json!({ "cookies": [] }))])
+            .await;
+        let storage_1 = h.next_command().await;
+        assert_eq!(storage_1["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &storage_1,
+                origin_storage_value("https://consent.test", &[]),
+            )])
+            .await;
+        h.assert_no_command().await;
+
+        // 5. Complete `Runtime.addBinding` for `loader-2`: `begin(loader-2)`
+        //    captures the clean baseline for `loader-2` before `START`.
+        h.played.send(&[replay::answer(&bind_2, json!({}))]).await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+        let start_2 = h.next_command().await;
+        assert_eq!(start_2["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_2["params"]["executionContextId"], 92);
+        assert_eq!(
+            start_2["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_2,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 6. Person accepts on `loader-2`: exact consent diff is verified.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "expected verified consent diff on loader-2"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )])
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )])
+        );
+        drop(recorded_consent);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B2 (live subframe while main frame `context == None`):
+/// when a child iframe completes `begin()` before the main frame creates its
+/// guard world and a person then takes Live view control,
+/// `apply_control_change(true)` must capture and commit `ControlSnapshot` for
+/// the main navigation BEFORE sending `SET_CONTROL(held: true)` to the
+/// subframe.
+#[test]
+fn apply_control_change_captures_baseline_before_notifying_subframe_when_main_context_not_ready() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Main frame navigates and pauses on `Page.createIsolatedWorld`
+        //    so `main_frame_document()` has `context == None`.
+        h.played
+            .send(&[frame_navigated("loader-main", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        assert_eq!(create_main["params"]["frameId"], FRAME);
+
+        // 2. Child iframe finishes `begin()` with `control_held: false`.
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-1",
+                FRAME,
+                "loader-sub",
+                "https://consent.test/sub",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        assert_eq!(create_sub["params"]["frameId"], "subframe-1");
+        h.played
+            .send(&[replay::answer(
+                &create_sub,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_sub = h.next_command().await;
+        assert_eq!(bind_sub["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind_sub, json!({}))]).await;
+        let start_sub = h.next_command().await;
+        assert_eq!(start_sub["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_sub["params"]["executionContextId"], 92);
+        assert_eq!(
+            start_sub["params"]["arguments"][0]["value"]["control_held"],
+            json!(false)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_sub,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 3. Person takes control while main frame still has no context:
+        //    `apply_control_change(true)` must capture baseline (starting with
+        //    `Storage.getCookies` and coalescing on `create_main`), NOT send
+        //    `SET_CONTROL(true)` to subframe context 92 ahead of the baseline.
+        control_tx.send_replace(Some("alice".to_owned()));
+        let pre_cookies = h.next_command().await;
+        assert_eq!(
+            pre_cookies["method"], "Storage.getCookies",
+            "must capture baseline before sending SET_CONTROL(true) to subframe 92: {pre_cookies}"
+        );
+        h.played
+            .send(&[replay::answer(
+                &pre_cookies,
+                json!({ "cookies": [consent_cookie("session_auth", "consent.test")] }),
+            )])
+            .await;
+        h.assert_no_command().await;
+
+        // 4. Complete `create_main`: hold `begin(main)`'s `Runtime.addBinding`
+        //    until `apply_control_change(true)` finishes reading storage and
+        //    sends `SET_CONTROL(true)` to subframe 92.
+        h.played
+            .send(&[replay::answer(
+                &create_main,
+                json!({ "executionContextId": 91 }),
+            )])
+            .await;
+
+        let mut baseline_storage_done = false;
+        let mut saw_sub_set_control = false;
+        let mut pending_bind_main: Option<Value> = None;
+        while !saw_sub_set_control {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str().unwrap_or("") {
+                "Runtime.addBinding" => {
+                    pending_bind_main = Some(cmd);
+                }
+                "Runtime.callFunctionOn" => {
+                    let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                    if decl.starts_with("function setControl(") {
+                        assert!(
+                            baseline_storage_done,
+                            "SET_CONTROL(true) must not be sent before baseline snapshot commits: {cmd}"
+                        );
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+                        if cmd["params"]["executionContextId"] == 92 {
+                            saw_sub_set_control = true;
+                        }
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "string", "value": "paused" } }),
+                            )])
+                            .await;
+                    } else {
+                        assert_eq!(cmd["params"]["executionContextId"], 91);
+                        baseline_storage_done = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                origin_storage_value(
+                                    "https://consent.test",
+                                    &[("auth_token", "keep-me")],
+                                ),
+                            )])
+                            .await;
+                    }
+                }
+                other => {
+                    panic!("unexpected CDP command before subframe SET_CONTROL: {other} ({cmd})")
+                }
+            }
+        }
+
+        // Release `begin(main)`'s `Runtime.addBinding` (answering any main
+        // `SET_CONTROL(true)` along the way) and verify `begin(main)` skips
+        // duplicate snapshot and sends `START(true)`.
+        let bind_main = loop {
+            if let Some(cmd) = pending_bind_main.take() {
+                break cmd;
+            }
+            let cmd = h.next_command().await;
+            if cmd["method"] == "Runtime.addBinding" {
+                break cmd;
+            }
+            assert_eq!(
+                cmd["method"], "Runtime.callFunctionOn",
+                "expected Runtime.addBinding or main SET_CONTROL(true): {cmd}"
+            );
+            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+            assert!(
+                decl.starts_with("function setControl("),
+                "expected main SET_CONTROL(true), got: {cmd}"
+            );
+            assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+        };
+        assert_eq!(bind_main["method"], "Runtime.addBinding");
+        h.played
+            .send(&[replay::answer(&bind_main, json!({}))])
+            .await;
+
+        let mut saw_main_start = false;
+        while !saw_main_start {
+            let cmd = h.next_command().await;
+            assert_eq!(
+                cmd["method"], "Runtime.callFunctionOn",
+                "begin(main) must not re-snapshot once apply_control_change committed baseline: {cmd}"
+            );
+            let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+            if decl.starts_with("function setControl(") {
+                h.played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({ "result": { "type": "string", "value": "paused" } }),
+                    )])
+                    .await;
+            } else {
+                assert!(decl.starts_with("function start("), "expected START: {cmd}");
+                assert_eq!(cmd["params"]["executionContextId"], 91);
+                assert_eq!(
+                    cmd["params"]["arguments"][0]["value"]["control_held"],
+                    json!(true)
+                );
+                saw_main_start = true;
+                h.played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({ "result": { "type": "string", "value": "started" } }),
+                    )])
+                    .await;
+            }
+        }
+
+        // 5. Person accepts inside subframe 92: diff against the clean baseline
+        //    is verified instead of unconfirmed or empty.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "subframe acceptance must verify against baseline captured before SET_CONTROL(true)"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )])
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )])
+        );
+        drop(recorded_consent);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R4 B3: when Live view control is already held and a child
+/// iframe's `begin()` finishes ahead of `begin(main)`, `begin(child)` commits
+/// `ControlSnapshot` for the owning main-frame load BEFORE sending
+/// `START(control_held: true)`, and `begin(main)` later reuses that active
+/// snapshot without re-snapshotting post-accept state.
+#[test]
+fn subframe_begin_commits_control_snapshot_before_start_when_control_held() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        // 1. Main frame navigates while control is held; pause `begin(main)`
+        //    at `Runtime.addBinding` after context 91 is created.
+        h.played
+            .send(&[frame_navigated("loader-main", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(
+                &create_main,
+                json!({ "executionContextId": 91 }),
+            )])
+            .await;
+        let bind_main = h.next_command().await;
+        assert_eq!(bind_main["method"], "Runtime.addBinding");
+
+        // 2. Child iframe commits and runs `begin(child)` before `begin(main)`
+        //    finishes: it must capture the clean baseline BEFORE `START(true)`.
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-1",
+                FRAME,
+                "loader-sub",
+                "https://consent.test/sub",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        assert_eq!(create_sub["params"]["frameId"], "subframe-1");
+        h.played
+            .send(&[replay::answer(
+                &create_sub,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_sub = h.next_command().await;
+        assert_eq!(bind_sub["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind_sub, json!({}))]).await;
+
+        answer_snapshot_commands(
+            &mut h,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        let start_sub = h.next_command().await;
+        assert_eq!(start_sub["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_sub["params"]["executionContextId"], 92);
+        assert!(
+            start_sub["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "expected START on subframe 92 after baseline snapshot: {start_sub}"
+        );
+        assert_eq!(
+            start_sub["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_sub,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 3. `begin(main)` now completes `Runtime.addBinding`: it must NOT
+        //    re-snapshot (which could capture post-accept state) and must go
+        //    straight to `START(control_held: true)`.
+        h.played
+            .send(&[replay::answer(&bind_main, json!({}))])
+            .await;
+        let start_main = h.next_command().await;
+        assert_eq!(start_main["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_main["params"]["executionContextId"], 91);
+        assert!(
+            start_main["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "begin(main) must reuse subframe-committed ControlSnapshot without re-snapshotting: {start_main}"
+        );
+        assert_eq!(
+            start_main["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_main,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 4. Person accepts in subframe 92: diff against the pre-accept
+        //    baseline is verified with only consent-set items recorded.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "subframe acceptance must verify against subframe-committed baseline"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )])
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )])
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "alice".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R5 B1: when `START` hits `Refusal::PageNotActive` and
+/// suspends on `Runtime.getIsolateId` inside `driver.retry_when_active`, a
+/// concurrent control takeover (Case A) or release (Case B) sends
+/// `SET_CONTROL` with strictly higher `seq > s1 >= 1`, and the retried `START`
+/// preserves its older `control_seq == s1 < s2` so `runner.js` discards the
+/// stale `control_held` value.
+#[test]
+fn start_page_not_active_retry_preserves_monotonic_control_seq_across_takeover_and_release() {
+    runtime().block_on(async {
+        // Case A: takeover overtakes `START(control_held: false, control_seq: s1)`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b1-takeover", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.played
+                .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+                .await;
+            let bind = h.next_command().await;
+            assert_eq!(bind["method"], "Runtime.addBinding");
+            h.played.send(&[replay::answer(&bind, json!({}))]).await;
+
+            let start_1 = h.next_command().await;
+            assert_eq!(start_1["method"], "Runtime.callFunctionOn");
+            assert!(
+                start_1["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function start("))
+            );
+            assert_eq!(
+                start_1["params"]["arguments"][0]["value"]["control_held"],
+                json!(false)
+            );
+            let s1 = start_1["params"]["arguments"][0]["value"]["control_seq"]
+                .as_u64()
+                .expect("START must carry positive control_seq");
+            assert!(s1 >= 1);
+
+            // Refuse `START` with `Refusal::PageNotActive` and hold `Runtime.getIsolateId`.
+            h.played
+                .send(&[json!({
+                    "id": start_1["id"],
+                    "error": { "code": -32000, "message": "Not attached to an active page" },
+                })])
+                .await;
+            let isolate_probe = h.next_command().await;
+            assert_eq!(isolate_probe["method"], "Runtime.getIsolateId");
+
+            // Takeover overtakes the suspended `START` retry.
+            control_tx.send_replace(Some("alice".to_owned()));
+            answer_snapshot_commands(
+                &mut h,
+                vec![consent_cookie("session_auth", "consent.test")],
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )
+            .await;
+            let set_control = h.next_command().await;
+            assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+            assert!(
+                set_control["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl("))
+            );
+            assert_eq!(
+                set_control["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+            let s2 = set_control["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("SET_CONTROL must carry positive seq");
+            assert!(s2 > s1, "takeover seq {s2} must exceed START seq {s1}");
+            h.played
+                .send(&[replay::answer(
+                    &set_control,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+
+            // Unblock `Runtime.getIsolateId`: retried `START` still carries `s1 < s2`.
+            h.played
+                .send(&[replay::answer(&isolate_probe, json!({ "id": "iso-a" }))])
+                .await;
+            let start_retry = h.next_command().await;
+            assert_eq!(start_retry["method"], "Runtime.callFunctionOn");
+            assert!(
+                start_retry["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function start("))
+            );
+            assert_eq!(
+                start_retry["params"]["arguments"][0]["value"]["control_held"],
+                json!(false)
+            );
+            assert_eq!(
+                start_retry["params"]["arguments"][0]["value"]["control_seq"],
+                json!(s1)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &start_retry,
+                    json!({ "result": { "type": "string", "value": "started" } }),
+                )])
+                .await;
+
+            h.finish().await;
+        }
+
+        // Case B: release overtakes `START(control_held: true, control_seq: s1)`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+            h.assert_no_command().await;
+
+            h.played
+                .send(&[frame_navigated("loader-b1-release", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.played
+                .send(&[replay::answer(&create, json!({ "executionContextId": 92 }))])
+                .await;
+            let bind = h.next_command().await;
+            assert_eq!(bind["method"], "Runtime.addBinding");
+            h.played.send(&[replay::answer(&bind, json!({}))]).await;
+            answer_snapshot_commands(
+                &mut h,
+                vec![consent_cookie("session_auth", "consent.test")],
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )
+            .await;
+
+            let start_1 = h.next_command().await;
+            assert_eq!(start_1["method"], "Runtime.callFunctionOn");
+            assert_eq!(
+                start_1["params"]["arguments"][0]["value"]["control_held"],
+                json!(true)
+            );
+            let s1 = start_1["params"]["arguments"][0]["value"]["control_seq"]
+                .as_u64()
+                .expect("START must carry positive control_seq");
+            assert!(s1 >= 1);
+
+            h.played
+                .send(&[json!({
+                    "id": start_1["id"],
+                    "error": { "code": -32000, "message": "Not attached to an active page" },
+                })])
+                .await;
+            let isolate_probe = h.next_command().await;
+            assert_eq!(isolate_probe["method"], "Runtime.getIsolateId");
+
+            control_tx.send_replace(None);
+            let set_control = h.next_command().await;
+            assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+            assert!(
+                set_control["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl("))
+            );
+            assert_eq!(
+                set_control["params"]["arguments"][0]["value"]["held"],
+                json!(false)
+            );
+            let s2 = set_control["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("SET_CONTROL(false) must carry positive seq");
+            assert!(s2 > s1, "release seq {s2} must exceed START seq {s1}");
+            h.played
+                .send(&[replay::answer(
+                    &set_control,
+                    json!({ "result": { "type": "string", "value": "resumed" } }),
+                )])
+                .await;
+
+            h.played
+                .send(&[replay::answer(&isolate_probe, json!({ "id": "iso-b" }))])
+                .await;
+            let start_retry = h.next_command().await;
+            assert_eq!(start_retry["method"], "Runtime.callFunctionOn");
+            assert_eq!(
+                start_retry["params"]["arguments"][0]["value"]["control_held"],
+                json!(true)
+            );
+            assert_eq!(
+                start_retry["params"]["arguments"][0]["value"]["control_seq"],
+                json!(s1)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &start_retry,
+                    json!({ "result": { "type": "string", "value": "started" } }),
+                )])
+                .await;
+
+            h.finish().await;
+        }
+    });
+}
+
+/// Regression for R5 B2: `react_navigated(main)` atomically resets
+/// `ControlState` inside the `control_state -> frames` critical section before
+/// `emit_flushed_failed().await`, so an OOPIF committing a fresh baseline for
+/// `loader-main-2` is never wiped; `begin(main)` reuses the OOPIF's `s_oopif`
+/// without re-snapshotting, and the OOPIF's `person_answer` verifies cleanly.
+#[test]
+fn react_navigated_main_does_not_wipe_oopif_committed_control_snapshot_for_new_navigation() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        // 1. Main `nav_1` starts under control, attach OOPIF on `nav_1`, and
+        //    leave a pending witnessed `Action::Failed` so `react_navigated`
+        //    on `loader-main-2` awaits `emit_flushed_failed().await`.
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-main-1",
+            "https://consent.test/first",
+            91,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+        attach_and_start_oopif(
+            &mut h,
+            "oopif-sess-1",
+            "oopif-frame-1",
+            "loader-oopif-1",
+            "https://consent.test/oopif-1",
+            201,
+        )
+        .await;
+        let nav_1 =
+            crate::navigation_provenance::NavigationKey::new(h.page_id.clone(), "loader-main-1");
+        h.live.run.navigation_provenance.record_witness(
+            &nav_1,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: FRAME.to_owned(),
+            },
+        );
+        h.played
+            .send(&[
+                binding_called(
+                    91,
+                    &json!({
+                        "kind": "outcome",
+                        "url": "https://consent.test/first",
+                        "action": "failed",
+                        "rule": "heuristic",
+                        "verified": false,
+                    }),
+                ),
+                binding_called(91, &json!({ "kind": "sheet", "id": 101, "text": "" })),
+            ])
+            .await;
+        // Wait for the probe sheet `ANSWER` to guarantee `Outcome(Failed)` was recorded.
+        loop {
+            let cmd = h.next_command().await;
+            let is_probe = cmd["method"] == "Runtime.callFunctionOn"
+                && cmd["params"]["arguments"][0]["value"]["id"] == json!(101);
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            if is_probe {
+                break;
+            }
+        }
+
+        // 2. Navigate main to `loader-main-2` and OOPIF to `loader-oopif-2`
+        //    together. Hold `begin(main)` on `Runtime.addBinding` so the OOPIF
+        //    commits `loader-main-2`'s clean baseline `S0` first.
+        let oopif_nav_2 = session_event(
+            "oopif-sess-1",
+            "Page.frameNavigated",
+            &json!({
+                "frame": {
+                    "id": "oopif-frame-1",
+                    "loaderId": "loader-oopif-2",
+                    "url": "https://consent.test/oopif-2",
+                    "domainAndRegistry": "consent.test",
+                    "securityOrigin": "https://consent.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                },
+                "type": "Navigation",
+            }),
+        );
+        h.played
+            .send(&[frame_navigated("loader-main-2", WALL_URL), oopif_nav_2])
+            .await;
+
+        let mut pending_main_bind: Option<Value> = None;
+        let mut s_oopif: Option<u64> = None;
+        let mut main_world_created = false;
+        while s_oopif.is_none() {
+            let cmd = h.next_command().await;
+            let is_oopif = cmd["sessionId"] == json!("oopif-sess-1");
+            match cmd["method"].as_str().unwrap_or("") {
+                "Page.createIsolatedWorld" => {
+                    let ctx = if is_oopif {
+                        202
+                    } else {
+                        main_world_created = true;
+                        92
+                    };
+                    h.played
+                        .send(&[session_answer(&cmd, &json!({ "executionContextId": ctx }))])
+                        .await;
+                }
+                "Runtime.addBinding" => {
+                    if is_oopif {
+                        h.played.send(&[session_answer(&cmd, &json!({}))]).await;
+                    } else {
+                        pending_main_bind = Some(cmd);
+                    }
+                }
+                "Storage.getCookies" => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({
+                                "cookies": [consent_cookie("session_auth", "consent.test")]
+                            }),
+                        )])
+                        .await;
+                }
+                "Runtime.callFunctionOn" => {
+                    let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                    if is_oopif && decl.starts_with("function start(") {
+                        assert_eq!(cmd["params"]["executionContextId"], 202);
+                        assert_eq!(
+                            cmd["params"]["arguments"][0]["value"]["control_held"],
+                            json!(true)
+                        );
+                        let seq = cmd["params"]["arguments"][0]["value"]["control_seq"]
+                            .as_u64()
+                            .expect("OOPIF START must carry positive control_seq");
+                        assert!(seq >= 1);
+                        s_oopif = Some(seq);
+                        h.played
+                            .send(&[session_answer(
+                                &cmd,
+                                &json!({ "result": { "type": "string", "value": "started" } }),
+                            )])
+                            .await;
+                    } else {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                origin_storage_value(
+                                    "https://consent.test",
+                                    &[("auth_token", "keep-me")],
+                                ),
+                            )])
+                            .await;
+                    }
+                }
+                other => panic!("unexpected CDP command during B2 race: {other} ({cmd})"),
+            }
+        }
+        let s_oopif = s_oopif.expect("OOPIF START seq recorded");
+
+        // 3. Release `begin(main)`'s `Runtime.addBinding`: assert ZERO
+        //    re-snapshot and `START(control_held: true, control_seq: s_oopif)`.
+        let bind_main = if let Some(cmd) = pending_main_bind {
+            cmd
+        } else {
+            if !main_world_created {
+                let create_main = h.next_command().await;
+                assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+                h.played
+                    .send(&[replay::answer(
+                        &create_main,
+                        json!({ "executionContextId": 92 }),
+                    )])
+                    .await;
+            }
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.addBinding");
+            cmd
+        };
+        h.played
+            .send(&[replay::answer(&bind_main, json!({}))])
+            .await;
+
+        let start_main = h.next_command().await;
+        assert_eq!(start_main["method"], "Runtime.callFunctionOn");
+        assert_eq!(start_main["params"]["executionContextId"], 92);
+        assert!(
+            start_main["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("function start(")),
+            "begin(main) must reuse OOPIF-committed baseline without re-snapshotting: {start_main}"
+        );
+        assert_eq!(
+            start_main["params"]["arguments"][0]["value"]["control_held"],
+            json!(true)
+        );
+        assert_eq!(
+            start_main["params"]["arguments"][0]["value"]["control_seq"],
+            json!(s_oopif)
+        );
+        h.played
+            .send(&[replay::answer(
+                &start_main,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // 4. OOPIF `person_answer { control_seq: s_oopif }` produces exact
+        //    verified diff and `Actor::Person { name: "alice" }`.
+        h.played
+            .send(&[session_event(
+                "oopif-sess-1",
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                        "control_seq": s_oopif,
+                    }).to_string(),
+                    "executionContextId": 202,
+                }),
+            )])
+            .await;
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "OOPIF acceptance must verify against OOPIF-committed baseline for loader-main-2"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )])
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )])
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "alice".to_owned(),
+                        }
+                    && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["answer"] == json!("accepted_by_person")
+            }),
+            "expected Actor::Person(alice) on consent_wall_accepted Audit entry: {entries:?}"
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R5 B3 + N2 + fail-closed miss:
+/// - Part A (B3): Alice's queued `person_answer { control_seq: s_alice }`
+///   flushed after Bob retakes control still diffs against Alice's `S0` and
+///   attributes to `Actor::Person { name: "grant:g-alice" }` (`grant_id: "g-alice"`).
+/// - Part B (N2): unsequenced `person_answer` arriving after Alice releases
+///   while Bob's retake capture is held mid-`Storage.getCookies` still
+///   attributes to Alice (`grant:g-42`).
+/// - Part C: unknown positive `control_seq: 99999` emits zero post-snapshot
+///   CDP command, marks `consent.test` unconfirmed, and attributes to
+///   `Actor::Engine`.
+#[test]
+fn person_consent_answer_resolves_exact_control_seq_across_release_retake_and_eviction() {
+    runtime().block_on(async {
+        // Part A (B3): exact `control_seq` across Alice -> release -> Bob retake.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b3", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.played
+                .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+                .await;
+            let bind = h.next_command().await;
+            assert_eq!(bind["method"], "Runtime.addBinding");
+
+            // Alice takes control: captures clean `S0` under `s_alice`.
+            control_tx.send_replace(Some("grant:g-alice".to_owned()));
+            answer_snapshot_commands(
+                &mut h,
+                vec![consent_cookie("session_auth", "consent.test")],
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )
+            .await;
+            let set_alice = h.next_command().await;
+            assert_eq!(
+                set_alice["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+            let s_alice = set_alice["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("Alice SET_CONTROL seq");
+            h.played
+                .send(&[replay::answer(
+                    &set_alice,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+
+            // Alice releases; Bob retakes capturing post-accept `S1` under `s_bob`.
+            control_tx.send_replace(None);
+            let set_rel = h.next_command().await;
+            assert_eq!(
+                set_rel["params"]["arguments"][0]["value"]["held"],
+                json!(false)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &set_rel,
+                    json!({ "result": { "type": "string", "value": "resumed" } }),
+                )])
+                .await;
+
+            control_tx.send_replace(Some("grant:g-bob".to_owned()));
+            answer_snapshot_commands(
+                &mut h,
+                vec![
+                    consent_cookie("session_auth", "consent.test"),
+                    consent_cookie("person_consent_ok", "consent.test"),
+                ],
+                origin_storage_value(
+                    "https://consent.test",
+                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                ),
+            )
+            .await;
+            let set_bob = h.next_command().await;
+            assert_eq!(
+                set_bob["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+            let s_bob = set_bob["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("Bob SET_CONTROL seq");
+            assert!(s_bob > s_alice);
+            h.played
+                .send(&[replay::answer(
+                    &set_bob,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+
+            // `begin(main)` completes `Runtime.addBinding` -> `START(true, s_bob)`.
+            h.played.send(&[replay::answer(&bind, json!({}))]).await;
+            let start_cmd = h.next_command().await;
+            assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+            assert!(
+                start_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function start("))
+            );
+            assert_eq!(
+                start_cmd["params"]["arguments"][0]["value"]["control_held"],
+                json!(true)
+            );
+            assert_eq!(
+                start_cmd["params"]["arguments"][0]["value"]["control_seq"],
+                json!(s_bob)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &start_cmd,
+                    json!({ "result": { "type": "string", "value": "started" } }),
+                )])
+                .await;
+
+            // Alice's queued `person_answer { control_seq: s_alice }` flushes.
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                        "control_seq": s_alice,
+                    }),
+                )])
+                .await;
+            answer_snapshot_commands(
+                &mut h,
+                vec![
+                    consent_cookie("session_auth", "consent.test"),
+                    consent_cookie("person_consent_ok", "consent.test"),
+                ],
+                origin_storage_value(
+                    "https://consent.test",
+                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                ),
+            )
+            .await;
+
+            await_person_consent_audit(&mut h).await;
+
+            let recorded_consent = h.accepted_consent.lock().await;
+            assert!(
+                recorded_consent.is_verified("consent.test")
+                    && !recorded_consent.has_unconfirmed_scope(),
+                "Alice's queued answer must verify against Alice's S0 baseline"
+            );
+            let (_, items) = recorded_consent
+                .iter()
+                .find(|(domain, _)| *domain == "consent.test")
+                .expect("expected recorded consent items for consent.test");
+            assert_eq!(
+                items.cookies,
+                std::collections::BTreeSet::from([(
+                    "consent.test".to_owned(),
+                    "/".to_owned(),
+                    "person_consent_ok".to_owned(),
+                )])
+            );
+            assert_eq!(
+                items.storage,
+                std::collections::BTreeSet::from([(
+                    "https://consent.test".to_owned(),
+                    "consent_ok".to_owned(),
+                )])
+            );
+            drop(recorded_consent);
+
+            let entries = h.live.run.engine.audit().export().unwrap();
+            assert!(
+                entries.iter().any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                        && entry.entry.actor
+                            == goodfetch_protocol::audit::Actor::Person {
+                                name: "grant:g-alice".to_owned(),
+                            }
+                        && entry.entry.details["grant_id"] == json!("g-alice")
+                }),
+                "expected grant:g-alice attribution, got: {entries:?}"
+            );
+
+            h.finish().await;
+        }
+
+        // Part B (N2): unsequenced `person_answer` while Bob's retake is held
+        // mid-`Storage.getCookies` still attributes to Alice (`grant:g-42`).
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(Some("grant:g-42".to_owned()));
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+            h.assert_no_command().await;
+
+            start_main_frame_with_control_snapshot(
+                &mut h,
+                "loader-n2",
+                WALL_URL,
+                91,
+                vec![consent_cookie("session_auth", "consent.test")],
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )
+            .await;
+
+            control_tx.send_replace(None);
+            let set_rel = h.next_command().await;
+            assert_eq!(
+                set_rel["params"]["arguments"][0]["value"]["held"],
+                json!(false)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &set_rel,
+                    json!({ "result": { "type": "string", "value": "resumed" } }),
+                )])
+                .await;
+
+            // Bob starts retake; hold Bob's `Storage.getCookies`.
+            control_tx.send_replace(Some("grant:g-bob".to_owned()));
+            let bob_cookies = h.next_command().await;
+            assert_eq!(bob_cookies["method"], "Storage.getCookies");
+
+            // Unsequenced `person_answer` (omitted `control_seq`) resolves inline
+            // to Alice (`grant:g-42`) while Bob's capture is still pending.
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                    }),
+                )])
+                .await;
+
+            // Post-snapshot `Storage.getCookies` arrives from `record_person_consent_answer`
+            // while `bob_cookies` is still held -> inline resolution already finished!
+            let post_cookies = h.next_command().await;
+            assert_eq!(post_cookies["method"], "Storage.getCookies");
+            h.played
+                .send(&[replay::answer(
+                    &post_cookies,
+                    json!({
+                        "cookies": [
+                            consent_cookie("session_auth", "consent.test"),
+                            consent_cookie("person_consent_ok", "consent.test"),
+                        ]
+                    }),
+                )])
+                .await;
+            let post_storage = h.next_command().await;
+            assert_eq!(post_storage["method"], "Runtime.callFunctionOn");
+            h.played
+                .send(&[replay::answer(
+                    &post_storage,
+                    origin_storage_value(
+                        "https://consent.test",
+                        &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                    ),
+                )])
+                .await;
+
+            await_person_consent_audit(&mut h).await;
+
+            let entries = h.live.run.engine.audit().export().unwrap();
+            assert!(
+                entries.iter().any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                        && entry.entry.actor
+                            == goodfetch_protocol::audit::Actor::Person {
+                                name: "grant:g-42".to_owned(),
+                            }
+                        && entry.entry.details["grant_id"] == json!("g-42")
+                }),
+                "expected grant:g-42 attribution during Bob's mid-capture retake: {entries:?}"
+            );
+
+            // Cleanly complete Bob's held capture before teardown.
+            h.played
+                .send(&[replay::answer(&bob_cookies, json!({ "cookies": [] }))])
+                .await;
+            let bob_storage = h.next_command().await;
+            assert_eq!(bob_storage["method"], "Runtime.callFunctionOn");
+            h.played
+                .send(&[replay::answer(
+                    &bob_storage,
+                    origin_storage_value("https://consent.test", &[]),
+                )])
+                .await;
+            let set_bob = h.next_command().await;
+            assert_eq!(
+                set_bob["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &set_bob,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+
+            h.finish().await;
+        }
+
+        // Part C: unknown positive `control_seq: 99999` fails closed with zero
+        // post-snapshot CDP command and `Actor::Engine`.
+        {
+            let env = TestEnv::new();
+            let (_control_tx, control_rx) = watch::channel(Some("grant:g-alice".to_owned()));
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+            h.assert_no_command().await;
+
+            start_main_frame_with_control_snapshot(
+                &mut h,
+                "loader-miss",
+                WALL_URL,
+                91,
+                vec![consent_cookie("session_auth", "consent.test")],
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )
+            .await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                        "control_seq": 99999,
+                    }),
+                )])
+                .await;
+
+            await_person_consent_audit(&mut h).await;
+            h.assert_no_command().await;
+
+            let recorded_consent = h.accepted_consent.lock().await;
+            assert!(recorded_consent.is_empty());
+            assert!(
+                !recorded_consent.is_verified("consent.test")
+                    && recorded_consent.has_unconfirmed_scope()
+                    && recorded_consent
+                        .unconfirmed_domains()
+                        .contains("consent.test"),
+                "unknown positive control_seq must mark consent.test unconfirmed"
+            );
+            drop(recorded_consent);
+
+            let entries = h.live.run.engine.audit().export().unwrap();
+            assert!(
+                entries.iter().any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                        && entry.entry.actor == goodfetch_protocol::audit::Actor::Engine
+                        && entry.entry.details["domain"] == json!("consent.test")
+                        && entry.entry.details.get("grant_id").is_none()
+                }),
+                "unknown positive control_seq must attribute to neither Alice nor Bob (Actor::Engine): {entries:?}"
+            );
+
+            h.finish().await;
+        }
+    });
+}
+
+/// Regression for R5 B4 (un-coalesced and watch-coalesced ABA):
+/// - Subcase A (`prepare_begin_control` un-coalesced ABA): Alice's in-flight
+///   empty baseline is discarded when Alice releases, site writes
+///   `session_auth`, and Bob takes control; Bob's acceptance records ONLY
+///   `person_consent_ok` (never `session_auth`).
+/// - Subcase B (`apply_control_change(true)` watch-coalesced ABA with same
+///   holder `"alice"`): `Some("alice") -> None -> Some("alice")` while paused
+///   on `READ_PAGE_STORAGE` (`apply_control_change(false)` never runs) is
+///   detected via `ControlState::observe_holder()`, discards `[]`, re-captures
+///   `[session_auth]`, sends `SET_CONTROL(true, seq)` only after fresh capture,
+///   and records ONLY `person_consent_ok`.
+#[test]
+fn control_baseline_capture_discards_stale_snapshot_on_release_retake_aba_and_watch_coalescing() {
+    runtime().block_on(async {
+        // Subcase A: `prepare_begin_control` un-coalesced release-then-retake ABA.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+            h.assert_no_command().await;
+
+            h.played
+                .send(&[frame_navigated("loader-aba-begin", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.played
+                .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
+                .await;
+            let bind = h.next_command().await;
+            assert_eq!(bind["method"], "Runtime.addBinding");
+            h.played.send(&[replay::answer(&bind, json!({}))]).await;
+
+            // Alice's `begin()` reads empty `[]` cookies and pauses on `READ_PAGE_STORAGE`.
+            let stale_cookies = h.next_command().await;
+            assert_eq!(stale_cookies["method"], "Storage.getCookies");
+            h.played
+                .send(&[replay::answer(&stale_cookies, json!({ "cookies": [] }))])
+                .await;
+            let stale_storage = h.next_command().await;
+            assert_eq!(stale_storage["method"], "Runtime.callFunctionOn");
+
+            // Alice releases (`SET_CONTROL(false)` runs), site writes `session_auth`,
+            // and Bob takes control.
+            control_tx.send_replace(None);
+            let set_rel = h.next_command().await;
+            assert_eq!(set_rel["method"], "Runtime.callFunctionOn");
+            assert!(
+                set_rel["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl("))
+            );
+            assert_eq!(
+                set_rel["params"]["arguments"][0]["value"]["held"],
+                json!(false)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &set_rel,
+                    json!({ "result": { "type": "string", "value": "resumed" } }),
+                )])
+                .await;
+
+            control_tx.send_replace(Some("bob".to_owned()));
+
+            // Complete Alice's stale `READ_PAGE_STORAGE` with empty storage:
+            // must be discarded, never committed before a fresh `[session_auth]` capture.
+            h.played
+                .send(&[replay::answer(
+                    &stale_storage,
+                    origin_storage_value("https://consent.test", &[]),
+                )])
+                .await;
+
+            let mut fresh_cookies_served = false;
+            let mut fresh_storage_served = false;
+            let mut bob_start_seq: Option<u64> = None;
+            let mut bob_set_control_done = false;
+            while bob_start_seq.is_none() || !bob_set_control_done {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Storage.getCookies" => {
+                        fresh_cookies_served = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({
+                                    "cookies": [consent_cookie("session_auth", "consent.test")]
+                                }),
+                            )])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.starts_with("function start(") {
+                            assert!(
+                                fresh_cookies_served && fresh_storage_served,
+                                "START(true) must not commit stale [] baseline before fresh capture: {cmd}"
+                            );
+                            assert_eq!(
+                                cmd["params"]["arguments"][0]["value"]["control_held"],
+                                json!(true)
+                            );
+                            bob_start_seq =
+                                cmd["params"]["arguments"][0]["value"]["control_seq"].as_u64();
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "started" } }),
+                                )])
+                                .await;
+                        } else if decl.starts_with("function setControl(") {
+                            assert!(
+                                fresh_cookies_served && fresh_storage_served,
+                                "SET_CONTROL(true) must not precede fresh capture: {cmd}"
+                            );
+                            assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+                            bob_set_control_done = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else {
+                            fresh_storage_served = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value(
+                                        "https://consent.test",
+                                        &[("auth_token", "keep-me")],
+                                    ),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during Subcase A ABA: {other} ({cmd})"),
+                }
+            }
+            let bob_seq = bob_start_seq.expect("Bob START control_seq");
+
+            // Bob accepts: ONLY `person_consent_ok` + `consent_ok` recorded (never `session_auth`).
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                        "control_seq": bob_seq,
+                    }),
+                )])
+                .await;
+            answer_snapshot_commands(
+                &mut h,
+                vec![
+                    consent_cookie("session_auth", "consent.test"),
+                    consent_cookie("person_consent_ok", "consent.test"),
+                ],
+                origin_storage_value(
+                    "https://consent.test",
+                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                ),
+            )
+            .await;
+
+            await_person_consent_audit(&mut h).await;
+
+            let recorded_consent = h.accepted_consent.lock().await;
+            assert!(
+                recorded_consent.is_verified("consent.test")
+                    && !recorded_consent.has_unconfirmed_scope()
+            );
+            let (_, items) = recorded_consent
+                .iter()
+                .find(|(domain, _)| *domain == "consent.test")
+                .expect("expected recorded consent items for consent.test");
+            assert_eq!(
+                items.cookies,
+                std::collections::BTreeSet::from([(
+                    "consent.test".to_owned(),
+                    "/".to_owned(),
+                    "person_consent_ok".to_owned(),
+                )]),
+                "stale [] baseline must never leak session_auth into accepted_consent: {items:?}"
+            );
+            assert_eq!(
+                items.storage,
+                std::collections::BTreeSet::from([(
+                    "https://consent.test".to_owned(),
+                    "consent_ok".to_owned(),
+                )])
+            );
+            drop(recorded_consent);
+
+            let entries = h.live.run.engine.audit().export().unwrap();
+            assert!(
+                entries.iter().any(|entry| {
+                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                        && entry.entry.actor
+                            == goodfetch_protocol::audit::Actor::Person {
+                                name: "bob".to_owned(),
+                            }
+                }),
+                "expected bob attribution after ABA retry: {entries:?}"
+            );
+
+            h.finish().await;
+        }
+
+        // Subcase B: `apply_control_change(true)` watch-coalesced ABA with same holder `"alice"`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-aba-watch", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            // Alice takes control: capture #1 reads `[]` cookies and pauses on `READ_PAGE_STORAGE`.
+            control_tx.send_replace(Some("alice".to_owned()));
+            let stale_cookies = h.next_command().await;
+            assert_eq!(stale_cookies["method"], "Storage.getCookies");
+            h.played
+                .send(&[replay::answer(&stale_cookies, json!({ "cookies": [] }))])
+                .await;
+            let stale_storage = h.next_command().await;
+            assert_eq!(stale_storage["method"], "Runtime.callFunctionOn");
+
+            // While `drive_control_watch` is blocked inside `apply_control_change(true)`,
+            // coalesce `Some("alice") -> None -> Some("alice")` so `apply_control_change(false)`
+            // never runs; site writes `session_auth` + `auth_token` during the gap.
+            control_tx.send_replace(None);
+            control_tx.send_replace(Some("alice".to_owned()));
+
+            // Finish capture #1's stale `READ_PAGE_STORAGE`: `observe_holder()`
+            // must detect the watch version change, discard `[]`, and immediately
+            // run a fresh `Storage.getCookies` BEFORE sending `SET_CONTROL(true)`.
+            h.played
+                .send(&[replay::answer(
+                    &stale_storage,
+                    origin_storage_value("https://consent.test", &[]),
+                )])
+                .await;
+
+            answer_snapshot_commands(
+                &mut h,
+                vec![consent_cookie("session_auth", "consent.test")],
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )
+            .await;
+
+            let set_control = h.next_command().await;
+            assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+            assert!(
+                set_control["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl("))
+            );
+            assert_eq!(
+                set_control["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+            let s_fresh = set_control["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("fresh SET_CONTROL seq");
+            h.played
+                .send(&[replay::answer(
+                    &set_control,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+
+            // `drive_control_watch`'s pending `rx.changed()` runs an idempotent
+            // `SET_CONTROL(true, s_fresh)` with ZERO extra snapshot.
+            let set_idempotent = h.next_command().await;
+            assert_eq!(set_idempotent["method"], "Runtime.callFunctionOn");
+            assert!(
+                set_idempotent["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl("))
+            );
+            assert_eq!(
+                set_idempotent["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+            assert_eq!(
+                set_idempotent["params"]["arguments"][0]["value"]["seq"],
+                json!(s_fresh)
+            );
+            h.played
+                .send(&[replay::answer(
+                    &set_idempotent,
+                    json!({ "result": { "type": "string", "value": "unchanged" } }),
+                )])
+                .await;
+
+            // Alice accepts: ONLY `person_consent_ok` + `consent_ok` recorded.
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "person_answer",
+                        "url": WALL_URL,
+                        "answer": "accepted",
+                        "rule": "heuristic",
+                        "control_seq": s_fresh,
+                    }),
+                )])
+                .await;
+            answer_snapshot_commands(
+                &mut h,
+                vec![
+                    consent_cookie("session_auth", "consent.test"),
+                    consent_cookie("person_consent_ok", "consent.test"),
+                ],
+                origin_storage_value(
+                    "https://consent.test",
+                    &[("auth_token", "keep-me"), ("consent_ok", "1")],
+                ),
+            )
+            .await;
+
+            await_person_consent_audit(&mut h).await;
+
+            let recorded_consent = h.accepted_consent.lock().await;
+            assert!(
+                recorded_consent.is_verified("consent.test")
+                    && !recorded_consent.has_unconfirmed_scope()
+            );
+            let (_, items) = recorded_consent
+                .iter()
+                .find(|(domain, _)| *domain == "consent.test")
+                .expect("expected recorded consent items for consent.test");
+            assert_eq!(
+                items.cookies,
+                std::collections::BTreeSet::from([(
+                    "consent.test".to_owned(),
+                    "/".to_owned(),
+                    "person_consent_ok".to_owned(),
+                )]),
+                "watch-coalesced ABA must never leak session_auth into accepted_consent: {items:?}"
+            );
+            assert_eq!(
+                items.storage,
+                std::collections::BTreeSet::from([(
+                    "https://consent.test".to_owned(),
+                    "consent_ok".to_owned(),
+                )])
+            );
+            drop(recorded_consent);
+
+            h.finish().await;
+        }
+    });
+}
+
+/// Regression for Section 3.7 + R8 B2 + `apply_control_change(false)` retake
+/// skip: while Live view control is held, `answer()` returns `"paused"` for
+/// `Eval`, `Click`, `Wall`, and `FramePrompt` with zero CDP side effects, skips
+/// non-empty `Sheet` updates, permits empty `Sheet ""` unprehide clears; and a
+/// release overtaken by a retake aborts remaining stale `SET_CONTROL(false)`
+/// commands and skips stale release emission when already retaken.
+#[test]
+fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_allows_unprehide_clear()
+ {
+    let env = TestEnv::new();
+    env.user_configuration("[settings.consent]\ndomains = [\"consent.test\"]\n");
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.sheets.styled_main();
+
+        // Start main frame (ctx 91) and child frame (ctx 92) with control unheld.
+        h.played
+            .send(&[frame_navigated("loader-gate", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_main, 91).await;
+
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-gate",
+                FRAME,
+                "loader-sub-gate",
+                "https://consent.test/sub",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_sub, 92).await;
+
+        // Write a prehide stylesheet while unheld so empty `Sheet ""` has a
+        // real non-empty stylesheet to clear once control is held.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "sheet",
+                    "id": 10,
+                    "text": "#cmp { opacity: 0 !important; }",
+                }),
+            )])
+            .await;
+        let mut saw_prehide_ans = false;
+        while !saw_prehide_ans {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str().unwrap_or("") {
+                "CSS.createStyleSheet" => {
+                    h.played
+                        .send(&[replay::answer(&cmd, json!({ "styleSheetId": "s-gate" }))])
+                        .await;
+                }
+                "CSS.setStyleSheetText" => {
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                "Runtime.callFunctionOn" => {
+                    assert_eq!(cmd["params"]["arguments"][0]["value"]["id"], json!(10));
+                    saw_prehide_ans = true;
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "result": { "type": "boolean", "value": true } }),
+                        )])
+                        .await;
+                }
+                other => panic!("unexpected CDP command during prehide setup: {other} ({cmd})"),
+            }
+        }
+
+        // Alice takes control: snapshot + `SET_CONTROL(true, s_alice)` on both frames.
+        control_tx.send_replace(Some("alice".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+        for _ in 0..2 {
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+            assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+        }
+
+        // 1. `Message::Eval` -> immediate `ANSWER("paused")` with zero main-world CDP call.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "eval",
+                    "id": 11,
+                    "snippet": "EVAL_COOKIEBOT_3",
+                    "code": "(() => true)()",
+                }),
+            )])
+            .await;
+        let eval_ans = h.next_command().await;
+        assert_eq!(eval_ans["method"], "Runtime.callFunctionOn");
+        assert_eq!(eval_ans["params"]["arguments"][0]["value"]["id"], json!(11));
+        assert_eq!(
+            eval_ans["params"]["arguments"][0]["value"]["value"],
+            json!("paused")
+        );
+        h.played
+            .send(&[replay::answer(
+                &eval_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 1b. `Message::Click` -> immediate `ANSWER("paused")` with zero guard/pointer CDP call.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "click",
+                    "id": 111,
+                    "handle": 1,
+                }),
+            )])
+            .await;
+        let click_ans = h.next_command().await;
+        assert_eq!(click_ans["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            click_ans["params"]["arguments"][0]["value"]["id"],
+            json!(111)
+        );
+        assert_eq!(
+            click_ans["params"]["arguments"][0]["value"]["value"],
+            json!("paused")
+        );
+        h.played
+            .send(&[replay::answer(
+                &click_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 2. Non-empty `Message::Sheet` -> skipped (zero CSS command), immediate `ANSWER(false)` (N1).
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "sheet",
+                    "id": 12,
+                    "text": "#cmp { display: none !important; }",
+                }),
+            )])
+            .await;
+        let sheet_blocked_ans = h.next_command().await;
+        assert_eq!(sheet_blocked_ans["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            sheet_blocked_ans["params"]["arguments"][0]["value"]["id"],
+            json!(12)
+        );
+        assert_eq!(
+            sheet_blocked_ans["params"]["arguments"][0]["value"]["value"],
+            json!(false)
+        );
+        h.played
+            .send(&[replay::answer(
+                &sheet_blocked_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 3. Empty `Message::Sheet ""` (unprehide clear) -> allowed over CDP (`CSS.setStyleSheetText`).
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({ "kind": "sheet", "id": 13, "text": "" }),
+            )])
+            .await;
+        let css_clear = h.next_command().await;
+        assert_eq!(
+            css_clear["method"], "CSS.setStyleSheetText",
+            "unprehide empty Sheet must still clear stylesheet over CDP while control is held: {css_clear}"
+        );
+        assert_eq!(css_clear["params"]["text"], json!(""));
+        h.played
+            .send(&[replay::answer(&css_clear, json!({}))])
+            .await;
+        let sheet_clear_ans = h.next_command().await;
+        assert_eq!(sheet_clear_ans["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            sheet_clear_ans["params"]["arguments"][0]["value"]["id"],
+            json!(13)
+        );
+        h.played
+            .send(&[replay::answer(
+                &sheet_clear_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 4. `Message::Wall` -> `"paused"` with zero URL/sheet/snapshot side effects.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "wall",
+                    "id": 14,
+                    "reason": "covers",
+                    "selector": "#wall",
+                }),
+            )])
+            .await;
+        let wall_ans = h.next_command().await;
+        assert_eq!(wall_ans["method"], "Runtime.callFunctionOn");
+        assert_eq!(wall_ans["params"]["arguments"][0]["value"]["id"], json!(14));
+        assert_eq!(
+            wall_ans["params"]["arguments"][0]["value"]["value"],
+            json!("paused")
+        );
+        h.played
+            .send(&[replay::answer(
+                &wall_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 5. `Message::FramePrompt` -> `"paused"` with zero frame-owner/URL side effects.
+        h.played
+            .send(&[binding_called(
+                92,
+                &json!({
+                    "kind": "frame_prompt",
+                    "id": 15,
+                    "pays": true,
+                    "selector": "body",
+                }),
+            )])
+            .await;
+        let fp_ans = h.next_command().await;
+        assert_eq!(fp_ans["method"], "Runtime.callFunctionOn");
+        assert_eq!(fp_ans["params"]["arguments"][0]["value"]["id"], json!(15));
+        assert_eq!(
+            fp_ans["params"]["arguments"][0]["value"]["value"],
+            json!("paused")
+        );
+        h.played
+            .send(&[replay::answer(
+                &fp_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 6. Release overtaken by retake: hold first `SET_CONTROL(false)` while
+        //    Bob retakes -> dispatch loop aborts before emitting `SET_CONTROL(false)`
+        //    to the second frame and immediately snapshots + emits `SET_CONTROL(true)`
+        //    with higher `seq`. Also verify coalesced `None -> Some("carol")` emits
+        //    zero `SET_CONTROL(false)`.
+        control_tx.send_replace(None);
+        let first_release = h.next_command().await;
+        assert_eq!(first_release["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            first_release["params"]["arguments"][0]["value"]["held"],
+            json!(false)
+        );
+        let rel_seq = first_release["params"]["arguments"][0]["value"]["seq"]
+            .as_u64()
+            .expect("release seq");
+
+        control_tx.send_replace(Some("bob".to_owned()));
+        h.played
+            .send(&[replay::answer(
+                &first_release,
+                json!({ "result": { "type": "string", "value": "resumed" } }),
+            )])
+            .await;
+
+        // Next command must NOT be a second `SET_CONTROL(false)`: frame 2 is
+        // still armed with Alice's seq, so Bob first advances frame 2 to a
+        // fail-closed pending `SET_CONTROL(true, s_pending)` before snapshot.
+        let bob_pending = h.next_command().await;
+        assert_eq!(bob_pending["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            bob_pending["params"]["arguments"][0]["value"]["held"],
+            json!(true),
+            "retaken partial release must advance still-armed frame to pending seq instead of sending SET_CONTROL(false): {bob_pending}"
+        );
+        let bob_pending_seq = bob_pending["params"]["arguments"][0]["value"]["seq"]
+            .as_u64()
+            .expect("Bob pending seq");
+        assert!(bob_pending_seq > rel_seq);
+        h.played
+            .send(&[replay::answer(
+                &bob_pending,
+                json!({ "result": { "type": "string", "value": "unchanged" } }),
+            )])
+            .await;
+
+        answer_snapshot_commands(
+            &mut h,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+        for _ in 0..2 {
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+            assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+            let bob_seq = cmd["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("Bob takeover seq");
+            assert!(bob_seq > bob_pending_seq);
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+        }
+
+        // Direct coalesced release-then-retake skips stale `SET_CONTROL(false)`,
+        // advances both armed frames to Carol's fail-closed pending seq before
+        // snapshot, and then broadcasts Carol's committed baseline seq.
+        control_tx.send_replace(None);
+        control_tx.send_replace(Some("carol".to_owned()));
+        let mut carol_pending_seq = 0u64;
+        for _ in 0..2 {
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+            assert_eq!(
+                cmd["params"]["arguments"][0]["value"]["held"],
+                json!(true),
+                "retaken release must never emit stale SET_CONTROL(false): {cmd}"
+            );
+            carol_pending_seq = cmd["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("Carol pending seq");
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "unchanged" } }),
+                )])
+                .await;
+        }
+        answer_snapshot_commands(
+            &mut h,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+        for _ in 0..2 {
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+            assert_eq!(
+                cmd["params"]["arguments"][0]["value"]["held"],
+                json!(true),
+                "retaken release must never emit stale SET_CONTROL(false): {cmd}"
+            );
+            let carol_seq = cmd["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("Carol committed seq");
+            assert!(carol_seq > carol_pending_seq);
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+        }
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R7 B2 + R8 B2: when Live view control is taken after
+/// `guard::check_element` returns `Readiness::Ready` (on the main frame before
+/// `pointer_press`, on a child frame inside `offset()` before scrolling, or on
+/// a child frame inside `reach()`), `click()` MUST call `guard::landed_on`
+/// (`this.disarm()`) before returning `ANSWER("paused")` and MUST NOT dispatch
+/// `mousePressed`, `DOM.scrollIntoViewIfNeeded`, or `mouseMoved` while control
+/// is held.
+#[test]
+fn click_disarms_guard_on_control_held_and_aborts_before_offset_lift_and_reach() {
+    runtime().block_on(async {
+        // Subcase A: main frame takes control while `check_element` is in flight.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b2-main", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({ "kind": "click", "id": 1, "handle": 7 }),
+                )])
+                .await;
+
+            let mut saw_disarm = false;
+            let mut click_answer: Option<Value> = None;
+            while click_answer.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "guard-b2-main" } }),
+                            )])
+                            .await;
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Input.dispatchMouseEvent" => {
+                        panic!("click() must never dispatch mouse input after control taken: {cmd}");
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("this.check(") {
+                            // Person takes control before `check_element` returns `Armed`.
+                            control_tx.send_replace(Some("alice".to_owned()));
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "armed", "x": 100.0, "y": 200.0 } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("this.disarm()") {
+                            saw_disarm = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "uncertain", "observed": "aborted" } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function answer(") {
+                            assert!(
+                                saw_disarm,
+                                "guard::landed_on (this.disarm()) must complete BEFORE ANSWER(\"paused\")"
+                            );
+                            click_answer =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B2 Subcase A: {other} ({cmd})"),
+                }
+            }
+            assert!(saw_disarm);
+            assert_eq!(click_answer, Some(json!("paused")));
+            h.finish().await;
+        }
+
+        // Subcase B: child frame takes control inside `reach()` right after initial
+        // `pointer(wait: 0)` — must skip `Input.dispatchMouseEvent(mouseMoved/mousePressed)`,
+        // disarm the guard, restore lifted sheets, and reply `ANSWER(false)`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b2-sub", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-b2",
+                    FRAME,
+                    "loader-sub-b2",
+                    "https://consent.test/sub",
+                )])
+                .await;
+            let create_sub = h.next_command().await;
+            assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub, 92).await;
+
+            h.played
+                .send(&[binding_called(
+                    92,
+                    &json!({ "kind": "click", "id": 2, "handle": 9 }),
+                )])
+                .await;
+
+            let mut saw_disarm = false;
+            let mut click_answer: Option<Value> = None;
+            while click_answer.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "guard-b2-sub" } }),
+                            )])
+                            .await;
+                    }
+                    "DOM.getFrameOwner" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "backendNodeId": 42 }))])
+                            .await;
+                    }
+                    "DOM.scrollIntoViewIfNeeded" => {
+                        h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                    }
+                    "DOM.getBoxModel" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({
+                                    "model": {
+                                        "content": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "padding": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "border": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "margin": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                        "width": 100,
+                                        "height": 100,
+                                    }
+                                }),
+                            )])
+                            .await;
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Input.dispatchMouseEvent" => {
+                        panic!("reach() must never dispatch mouseMoved/mousePressed after control taken: {cmd}");
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("this.check(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "armed", "x": 20.0, "y": 30.0 } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function pointer(") {
+                            // Control taken during `reach()`'s initial watch before any `mouseMoved`.
+                            control_tx.send_replace(Some("alice".to_owned()));
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "waiting" } }),
+                                )])
+                                .await;
+                        } else if decl.contains("this.disarm()") {
+                            saw_disarm = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "uncertain", "observed": "aborted" } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function answer(") {
+                            assert!(saw_disarm, "child-frame click abort must disarm guard first");
+                            click_answer =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B2 Subcase B: {other} ({cmd})"),
+                }
+            }
+            assert!(saw_disarm);
+            assert_eq!(click_answer, Some(json!("paused")));
+            h.finish().await;
+        }
+
+        // Subcase C: child frame takes control during `offset()` (`DOM.getFrameOwner`)
+        // and immediately releases before `disarm` finishes — must still skip
+        // `DOM.scrollIntoViewIfNeeded`, disarm guard, and reply `ANSWER("paused")`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b2-offset", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-b2-offset",
+                    FRAME,
+                    "loader-sub-b2-offset",
+                    "https://consent.test/sub",
+                )])
+                .await;
+            let create_sub = h.next_command().await;
+            assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub, 92).await;
+
+            h.played
+                .send(&[binding_called(
+                    92,
+                    &json!({ "kind": "click", "id": 3, "handle": 11 }),
+                )])
+                .await;
+
+            let mut saw_disarm = false;
+            let mut click_answer: Option<Value> = None;
+            while click_answer.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "guard-b2-offset" } }),
+                            )])
+                            .await;
+                    }
+                    "DOM.getFrameOwner" => {
+                        // Control taken mid-offset; `frame_owner_origin` fails and offset returns Paused.
+                        control_tx.send_replace(Some("alice".to_owned()));
+                        h.played
+                            .send(&[json!({
+                                "id": cmd["id"],
+                                "error": { "code": -32000, "message": "owner busy" },
+                            })])
+                            .await;
+                    }
+                    "DOM.scrollIntoViewIfNeeded" | "Input.dispatchMouseEvent" => {
+                        panic!("offset() abort must never scroll or click: {cmd}");
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("this.check(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "armed", "x": 20.0, "y": 30.0 } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("this.disarm()") {
+                            // Release control right before disarm resolves: Paused must survive!
+                            control_tx.send_replace(None);
+                            saw_disarm = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "uncertain", "observed": "aborted" } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function answer(") {
+                            assert!(saw_disarm, "offset abort must disarm guard first");
+                            click_answer =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B2 Subcase C: {other} ({cmd})"),
+                }
+            }
+            assert!(saw_disarm);
+            assert_eq!(click_answer, Some(json!("paused")));
+            h.finish().await;
+        }
+    });
+}
+
+/// Regression for R7 B3: `eval_wall_decision()` and `frame_prompt_answer()`
+/// re-check `control_holder` immediately after every async CDP `.await` so
+/// taking Live view control mid-`SERVED_CONTENT_READ`, mid-`snapshot_consent_state`,
+/// or mid-`document_url_in` returns `"paused"` with zero `wall_consent` CSS,
+/// `UNLOCK_WALL`, `WALL_ALLOWANCE_USED`, `pending_accept_snapshot`, or
+/// `TopFrameWall` side effects.
+#[test]
+fn wall_and_frame_prompt_recheck_control_holder_after_cdp_awaits() {
+    runtime().block_on(async {
+        // Subcase A: `wall.domains` TOCTOU across `read_served_content(...).await`.
+        {
+            let env = TestEnv::new();
+            env.user_configuration("[settings.wall]\ndomains = [\"consent.test\"]\n");
+            let settings = json!({ "consent": { "handling": "answer" } })
+                .as_object()
+                .cloned()
+                .unwrap();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with(&env, settings, control_rx).await;
+            h.sheets.styled_main();
+
+            h.played
+                .send(&[frame_navigated("loader-b3-wall", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "wall",
+                        "id": 1,
+                        "reason": "covers",
+                        "selector": "#cmp-wall",
+                    }),
+                )])
+                .await;
+
+            let url_cmd = h.next_command().await;
+            assert_eq!(url_cmd["method"], "Runtime.callFunctionOn");
+            assert!(
+                url_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function url(")),
+                "expected document_url_in command, got {url_cmd}"
+            );
+            h.played
+                .send(&[replay::answer(
+                    &url_cmd,
+                    json!({ "result": { "type": "string", "value": WALL_URL } }),
+                )])
+                .await;
+
+            let served_cmd = h.next_command().await;
+            assert!(
+                served_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function servedContent(")),
+                "expected read_served_content command, got {served_cmd}"
+            );
+            // Person takes control while `SERVED_CONTENT_READ` is in flight.
+            control_tx.send_replace(Some("alice".to_owned()));
+            h.played
+                .send(&[replay::answer(
+                    &served_cmd,
+                    json!({
+                        "result": {
+                            "type": "object",
+                            "value": { "paid_section_empty": false, "main_words": 240 }
+                        }
+                    }),
+                )])
+                .await;
+
+            let mut wall_reply: Option<Value> = None;
+            while wall_reply.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "CSS.createStyleSheet" | "CSS.setStyleSheetText" => {
+                        panic!(
+                            "eval_wall_decision must not inject wall_consent CSS under control: {cmd}"
+                        );
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            wall_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else if decl.contains("overflow") || decl.contains("scroll") {
+                            panic!(
+                                "eval_wall_decision must not execute UNLOCK_WALL under control: {cmd}"
+                            );
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B3 Subcase A: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(wall_reply, Some(json!("paused")));
+            assert_eq!(h.sheets.runner_hidden(), Vec::<String>::new());
+            assert!(h.wall_cache_tags.lock().is_empty());
+            assert!(
+                h.live
+                    .run
+                    .engine
+                    .audit()
+                    .export()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.entry.kind != goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED.name),
+                "must not audit WALL_ALLOWANCE_USED when paused"
+            );
+            h.finish().await;
+        }
+
+        // Subcase B: `consent.domains` TOCTOU across `snapshot_consent_state().await`.
+        {
+            let env = TestEnv::new();
+            env.user_configuration("[settings.consent]\ndomains = [\"consent.test\"]\n");
+            let settings = json!({ "consent": { "handling": "answer" } })
+                .as_object()
+                .cloned()
+                .unwrap();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with(&env, settings, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b3-accept", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({ "kind": "wall", "id": 2, "reason": "covers" }),
+                )])
+                .await;
+
+            let url_cmd = h.next_command().await;
+            assert_eq!(url_cmd["method"], "Runtime.callFunctionOn");
+            assert!(
+                url_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function url(")),
+                "expected document_url_in command, got {url_cmd}"
+            );
+            h.played
+                .send(&[replay::answer(
+                    &url_cmd,
+                    json!({ "result": { "type": "string", "value": WALL_URL } }),
+                )])
+                .await;
+
+            // Pause on `eval_wall_decision`'s `Storage.getCookies` while Alice takes control.
+            let snap_cookies = h.next_command().await;
+            assert_eq!(snap_cookies["method"], "Storage.getCookies");
+            control_tx.send_replace(Some("alice".to_owned()));
+            h.played
+                .send(&[replay::answer(&snap_cookies, json!({ "cookies": [] }))])
+                .await;
+
+            let mut wall_reply: Option<Value> = None;
+            while wall_reply.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            wall_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B3 Subcase B: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(wall_reply, Some(json!("paused")));
+            h.finish().await;
+        }
+
+        // Subcase C: `frame_prompt_answer` TOCTOU across top-frame `document_url_in`
+        // returning `None` after control is taken -> replies `"paused"` (not `"block"`)
+        // and records zero `TopFrameWall`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b3-fp", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-b3",
+                    FRAME,
+                    "loader-sub-b3",
+                    "https://consent.test/sub",
+                )])
+                .await;
+            let create_sub = h.next_command().await;
+            assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub, 92).await;
+
+            h.played
+                .send(&[binding_called(
+                    92,
+                    &json!({ "kind": "frame_prompt", "id": 3, "pays": true }),
+                )])
+                .await;
+
+            let (owner_inner, _) = answer_frame_rect_on(
+                &mut h,
+                91,
+                json!({
+                    "visible": true,
+                    "left": 0.0,
+                    "top": 0.0,
+                    "right": 1280.0,
+                    "bottom": 720.0,
+                    "viewport_w": 1280.0,
+                    "viewport_h": 720.0,
+                    "center_hit": true,
+                    "selector": "#cmp-iframe",
+                }),
+            )
+            .await;
+            assert_eq!(owner_inner, Value::Null);
+
+            // Top-frame `document_url_in`: take control, then fail the URL read (`None`).
+            let top_url_cmd = h.next_command().await;
+            assert_eq!(top_url_cmd["method"], "Runtime.callFunctionOn");
+            assert!(
+                top_url_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.contains("function url(")),
+                "expected top-frame document_url_in command, got {top_url_cmd}"
+            );
+            control_tx.send_replace(Some("alice".to_owned()));
+            h.played
+                .send(&[json!({
+                    "id": top_url_cmd["id"],
+                    "sessionId": top_url_cmd["sessionId"],
+                    "error": { "code": -32000, "message": "context gone" },
+                })])
+                .await;
+
+            // Drain both the `"paused"` reply and `drive_control_watch`'s
+            // takeover snapshot + `SET_CONTROL(true)` across both frames so
+            // `assert_no_command()` below is race-free.
+            let mut fp_reply: Option<Value> = None;
+            let mut set_control_seen = 0usize;
+            while fp_reply.is_none() || set_control_seen < 2 {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            fp_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            set_control_seen += 1;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B3 Subcase C: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(fp_reply, Some(json!("paused")));
+            // Unverified subframe Outcome(Wall) leaves `h.walls` empty (no TopFrameWall inserted).
+            h.played
+                .send(&[
+                    binding_called(92, &wall_outcome("https://consent.test/sub")),
+                    binding_called(92, &json!({ "kind": "settled" })),
+                ])
+                .await;
+            h.assert_no_command().await;
+            assert_eq!(h.walls.take(), None);
+            h.finish().await;
+        }
+    });
+}
+
+/// Regression for R7 B5: during a force-takeover
+/// (`Some("grant:g-alice") -> Some("grant:g-bob")`), `apply_control_change(true)`
+/// aborts immediately before sending Alice's stale `SET_CONTROL(true, s_alice)`
+/// to remaining frames, and Bob's `plan_takeover_command` advances previously-armed
+/// frames to a fail-closed pending `s_pending` (`holder: "grant:g-bob", state: None`)
+/// BEFORE running Bob's baseline capture so a click by Bob during capture
+/// attributes strictly to Bob + unconfirmed scope (never Alice, never leaking
+/// `session_auth`), while Alice's queued `s_alice` still resolves cleanly.
+#[test]
+fn force_takeover_aborts_stale_dispatch_and_advances_armed_frame_to_pending_seq_before_capture() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        h.played
+            .send(&[frame_navigated("loader-b5", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_main, 91).await;
+
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-b5",
+                FRAME,
+                "loader-sub-b5",
+                "https://consent.test/sub",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_sub, 92).await;
+
+        // Alice takes control with empty `[]` baseline.
+        control_tx.send_replace(Some("grant:g-alice".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        // Hold Alice's FIRST `SET_CONTROL(true, s_alice)` (one of ctx 91/92).
+        let alice_f1 = h.next_command().await;
+        assert_eq!(alice_f1["method"], "Runtime.callFunctionOn");
+        assert_eq!(alice_f1["params"]["arguments"][0]["value"]["held"], json!(true));
+        let armed_ctx = alice_f1["params"]["executionContextId"]
+            .as_i64()
+            .expect("armed context id");
+        let s_alice = alice_f1["params"]["arguments"][0]["value"]["seq"]
+            .as_u64()
+            .expect("s_alice");
+
+        // Bob force-takes control before Alice's dispatch reaches the second frame.
+        control_tx.send_replace(Some("grant:g-bob".to_owned()));
+        h.played
+            .send(&[replay::answer(
+                &alice_f1,
+                json!({ "result": { "type": "string", "value": "paused" } }),
+            )])
+            .await;
+
+        // Next command MUST be Bob's fail-closed pending `SET_CONTROL(true, s_pending)`
+        // strictly on `armed_ctx` (NEVER Alice's `s_alice` on the second frame!).
+        let bob_pending = h.next_command().await;
+        assert_eq!(bob_pending["method"], "Runtime.callFunctionOn");
+        assert_eq!(bob_pending["params"]["executionContextId"], json!(armed_ctx));
+        assert_eq!(bob_pending["params"]["arguments"][0]["value"]["held"], json!(true));
+        let s_pending = bob_pending["params"]["arguments"][0]["value"]["seq"]
+            .as_u64()
+            .expect("s_pending");
+        assert!(
+            s_pending > s_alice,
+            "second frame must never receive stale s_alice={s_alice}; expected pending seq > s_alice, got {bob_pending}"
+        );
+        h.played
+            .send(&[replay::answer(
+                &bob_pending,
+                json!({ "result": { "type": "string", "value": "unchanged" } }),
+            )])
+            .await;
+
+        // Bob's baseline capture now starts; hold `Storage.getCookies`.
+        let bob_cookies = h.next_command().await;
+        assert_eq!(bob_cookies["method"], "Storage.getCookies");
+
+        // Bob clicks Accept in `armed_ctx` while capture is in flight, tagging `s_pending`.
+        h.played
+            .send(&[binding_called(
+                armed_ctx,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                    "control_seq": s_pending,
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        // Bob's click during capture must fail closed (never sweep `session_auth`)
+        // and attribute strictly to `grant:g-bob` (never `grant:g-alice`).
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            recorded_consent.has_unconfirmed_scope()
+                && recorded_consent.unconfirmed_domains().contains("consent.test"),
+            "Bob's click during capture must mark consent.test unconfirmed"
+        );
+        drop(recorded_consent);
+
+        let entries = h.live.run.engine.audit().export().unwrap();
+        assert!(
+            entries.iter().any(|entry| {
+                entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                    && entry.entry.actor
+                        == goodfetch_protocol::audit::Actor::Person {
+                            name: "grant:g-bob".to_owned(),
+                        }
+                    && entry.entry.details["grant_id"] == json!("g-bob")
+            }),
+            "expected grant:g-bob attribution during capture, got: {entries:?}"
+        );
+        assert!(
+            entries.iter().all(|entry| {
+                entry.entry.actor
+                    != goodfetch_protocol::audit::Actor::Person {
+                        name: "grant:g-alice".to_owned(),
+                    }
+            }),
+            "Bob's click must NEVER be attributed to Alice: {entries:?}"
+        );
+
+        // Complete Bob's baseline capture -> both frames receive `s_bob > s_pending`.
+        h.played
+            .send(&[replay::answer(
+                &bob_cookies,
+                json!({ "cookies": [consent_cookie("session_auth", "consent.test")] }),
+            )])
+            .await;
+        let bob_storage = h.next_command().await;
+        assert_eq!(bob_storage["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &bob_storage,
+                origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+            )])
+            .await;
+        for _ in 0..2 {
+            let cmd = h.next_command().await;
+            assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+            assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+            let s_bob = cmd["params"]["arguments"][0]["value"]["seq"]
+                .as_u64()
+                .expect("s_bob");
+            assert!(s_bob > s_pending);
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "string", "value": "paused" } }),
+                )])
+                .await;
+        }
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R7 N2: when a child frame's owning main-frame navigation
+/// (`loader-old`) has already been superseded by a newer main navigation
+/// (`loader-new`) while a person holds Live view control,
+/// `prepare_begin_control` returns `None` instead of starting the superseded
+/// child frame with `control_held: false` (`autoAction: "optOut"`).
+#[test]
+fn superseded_subframe_prepare_begin_control_skips_unpaused_start_during_control() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        // 1. Main frame commits `loader-old` and starts under control.
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-old",
+            "https://consent.test/old",
+            91,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        // 2. Child frame attaches under `loader-old` and pauses on `Runtime.addBinding`.
+        h.played
+            .send(&[child_frame_navigated(
+                "subframe-stale",
+                FRAME,
+                "loader-sub-stale",
+                "https://consent.test/sub-old",
+            )])
+            .await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(
+                &create_sub,
+                json!({ "executionContextId": 92 }),
+            )])
+            .await;
+        let bind_sub = h.next_command().await;
+        assert_eq!(bind_sub["method"], "Runtime.addBinding");
+
+        // 3. Main frame navigates to `loader-new` (superseding `loader-old`),
+        //    and starts under control on context 93.
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-new",
+            WALL_URL,
+            93,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        // 4. Release the superseded subframe's `Runtime.addBinding`:
+        //    `prepare_begin_control` must return `None` and emit ZERO `START`
+        //    command for context 92 (never `START(control_held: false)`!).
+        h.played.send(&[replay::answer(&bind_sub, json!({}))]).await;
+        h.assert_no_command().await;
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R8 B2 (`Message::Eval` TOCTOU) + R8 N1 (`PendingHandoff`
+/// does not pre-mark unsent stale frames before `SET_CONTROL(true, s_pending)`
+/// completes).
+#[test]
+fn eval_toctou_replies_paused_and_pending_handoff_marks_armed_only_on_completion() {
+    runtime().block_on(async {
+        // Part A: `Message::Eval` enters `main_world` while unheld; person takes
+        // control while `main_world` is in flight and snippet evaluates to `false`
+        // -> must reply `ANSWER("paused")` so runner does not emit false `Failed`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-r8-eval", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "eval",
+                        "id": 51,
+                        "snippet": "EVAL_COOKIEBOT_3",
+                        "code": "(() => false)()",
+                    }),
+                )])
+                .await;
+
+            let mut eval_reply: Option<Value> = None;
+            while eval_reply.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "doc-obj-1" } }),
+                            )])
+                            .await;
+                    }
+                    "DOM.describeNode" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({
+                                    "node": {
+                                        "nodeId": 1,
+                                        "backendNodeId": 77,
+                                        "nodeType": 9,
+                                        "nodeName": "#document",
+                                        "localName": "",
+                                        "nodeValue": "",
+                                    }
+                                }),
+                            )])
+                            .await;
+                    }
+                    "DOM.resolveNode" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "object": { "type": "object", "objectId": "main-doc-1" } }),
+                            )])
+                            .await;
+                    }
+                    "Runtime.releaseObject" => {
+                        h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            eval_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else if cmd["params"]["objectId"] == json!("main-doc-1") {
+                            // Control taken while main-world eval is in flight; eval returns false.
+                            control_tx.send_replace(Some("alice".to_owned()));
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": false } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during R8 Eval TOCTOU: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(eval_reply, Some(json!("paused")));
+            h.finish().await;
+        }
+
+        // Part B (N1): Alice arms main (91) + subframe-1 (92). Bob force-takes
+        // control; hold Bob's first pending `SET_CONTROL(true, s_pending_1)` on
+        // the first frame while subframe-2 (93) finishes `Runtime.addBinding`
+        // and enters `prepare_begin_control`. Because `commit_pending_handoff`
+        // does not pre-mark unsent frames, `prepare_begin_control` MUST NOT
+        // jump straight to `Storage.getCookies` while a stale armed frame is
+        // still unadvanced.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-n1", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-n1-a",
+                    FRAME,
+                    "loader-sub-n1-a",
+                    "https://consent.test/sub-a",
+                )])
+                .await;
+            let create_sub_a = h.next_command().await;
+            assert_eq!(create_sub_a["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub_a, 92).await;
+
+            // Alice takes control and arms both 91 and 92.
+            control_tx.send_replace(Some("grant:g-alice".to_owned()));
+            answer_snapshot_commands(
+                &mut h,
+                vec![],
+                origin_storage_value("https://consent.test", &[]),
+            )
+            .await;
+            for _ in 0..2 {
+                let cmd = h.next_command().await;
+                assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+                assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+                h.played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({ "result": { "type": "string", "value": "paused" } }),
+                    )])
+                    .await;
+            }
+
+            // Subframe-2 attaches under `loader-n1` and pauses on `Runtime.addBinding`.
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-n1-b",
+                    FRAME,
+                    "loader-sub-n1-b",
+                    "https://consent.test/sub-b",
+                )])
+                .await;
+            let create_sub_b = h.next_command().await;
+            assert_eq!(create_sub_b["method"], "Page.createIsolatedWorld");
+            h.played
+                .send(&[replay::answer(
+                    &create_sub_b,
+                    json!({ "executionContextId": 93 }),
+                )])
+                .await;
+            let bind_sub_b = h.next_command().await;
+            assert_eq!(bind_sub_b["method"], "Runtime.addBinding");
+
+            // Bob force-takes control: hold Bob's FIRST pending `SET_CONTROL(true)`.
+            control_tx.send_replace(Some("grant:g-bob".to_owned()));
+            let bob_pending_1 = h.next_command().await;
+            assert_eq!(bob_pending_1["method"], "Runtime.callFunctionOn");
+            assert!(
+                bob_pending_1["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl("))
+            );
+            assert_eq!(
+                bob_pending_1["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+
+            // Release subframe-2's `Runtime.addBinding` while `bob_pending_1` is still in flight
+            // and the second armed frame has not been sent yet. Next command MUST be another
+            // pending `SET_CONTROL(true)` (NOT `Storage.getCookies`!).
+            h.played
+                .send(&[replay::answer(&bind_sub_b, json!({}))])
+                .await;
+            let next_cmd = h.next_command().await;
+            assert_eq!(
+                next_cmd["method"], "Runtime.callFunctionOn",
+                "concurrent prepare_begin_control must not jump to Storage.getCookies before unsent stale frames complete pending handoff: {next_cmd}"
+            );
+            assert!(
+                next_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl(")),
+                "expected pending SET_CONTROL before capture, got {next_cmd}"
+            );
+            assert_eq!(
+                next_cmd["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+
+            // Complete both held pending handoffs and drain Bob's remaining commands cleanly.
+            h.played
+                .send(&[
+                    replay::answer(
+                        &bob_pending_1,
+                        json!({ "result": { "type": "string", "value": "unchanged" } }),
+                    ),
+                    replay::answer(
+                        &next_cmd,
+                        json!({ "result": { "type": "string", "value": "unchanged" } }),
+                    ),
+                ])
+                .await;
+
+            let mut started_93 = false;
+            let mut bob_committed_sent = 0usize;
+            while !started_93 || bob_committed_sent < 3 {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.starts_with("function start(") {
+                            assert_eq!(cmd["params"]["executionContextId"], json!(93));
+                            started_93 = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "started" } }),
+                                )])
+                                .await;
+                        } else if decl.starts_with("function setControl(") {
+                            let seq = cmd["params"]["arguments"][0]["value"]["seq"]
+                                .as_u64()
+                                .unwrap_or(0);
+                            if seq > next_cmd["params"]["arguments"][0]["value"]["seq"]
+                                .as_u64()
+                                .unwrap_or(0)
+                            {
+                                bob_committed_sent += 1;
+                            }
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command draining N1 test: {other} ({cmd})"),
+                }
+            }
+            h.finish().await;
+        }
     });
 }

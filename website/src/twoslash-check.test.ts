@@ -388,6 +388,8 @@ describe("twoslashCheck", () => {
     expect(collie["@goodfetch/collie-client/testing"]).toBeDefined();
     expect(collie["@goodfetch/collie"]).toBeDefined();
     expect(collie["@goodfetch/collie/testing"]).toBeDefined();
+    expect(collie["@goodfetch/collie-live-view"]).toBeDefined();
+    expect(collie["@goodfetch/collie-live-view-react"]).toBeDefined();
     expect(collie["@goodfetch/collie-ai-sdk"]).toBeDefined();
     expect(collie["@goodfetch/collie-langchain"]).toBeDefined();
     expect(collie["@goodfetch/collie-mastra"]).toBeDefined();
@@ -404,12 +406,32 @@ describe("twoslashCheck", () => {
     expect(foxhound["@goodfetch/foxhound-langchain"]).toBeDefined();
     expect(foxhound["@goodfetch/foxhound-mastra"]).toBeDefined();
     expect(foxhound["@goodfetch/collie"]).toBeUndefined();
+    expect(foxhound["@goodfetch/collie-live-view"]).toBeUndefined();
+    expect(foxhound["@goodfetch/collie-live-view-react"]).toBeUndefined();
 
     const subpathNode = tsNode(
       'import { COLLIE_MCP_TOOLS } from "@goodfetch/collie-client/mcp-tools";\nexport const toolCount: number = Object.keys(COLLIE_MCP_TOOLS).length;\n',
     );
     plugin({ type: "root", children: [subpathNode] }, { path: `${docsDir}/collie/subpath.md` });
     expect(subpathNode.data?.twoslashHovers?.length).toBeGreaterThan(0);
+
+    const liveViewNode = tsNode(
+      [
+        'import { GOODFETCH_LIVE_VIEW_TAG } from "@goodfetch/collie-live-view";',
+        'import { GoodfetchLiveView } from "@goodfetch/collie-live-view-react";',
+        "export const tag: string = GOODFETCH_LIVE_VIEW_TAG;",
+        "export const component = GoodfetchLiveView;",
+      ].join("\n"),
+    );
+    plugin({ type: "root", children: [liveViewNode] }, { path: `${docsDir}/collie/live-view.md` });
+    expect(
+      liveViewNode.data?.twoslashHovers?.some((hover) =>
+        hover.text.includes("GOODFETCH_LIVE_VIEW_TAG"),
+      ),
+    ).toBe(true);
+    expect(
+      liveViewNode.data?.twoslashHovers?.some((hover) => hover.text.includes("GoodfetchLiveView")),
+    ).toBe(true);
   });
 
   test("invalidates cached Twoslash output when external @types/node version changes", () => {

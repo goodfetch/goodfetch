@@ -133,6 +133,7 @@ export type CollieWireType =
   | "HelloResult"
   | "HookFailedDetails"
   | "HumanPause"
+  | "HumanPauseAnswered"
   | "HumanPauseResult"
   | "IdentityExportParams"
   | "IdentityExported"
@@ -165,6 +166,7 @@ export type CollieWireType =
   | "LimitRaiseRefusedDetails"
   | "LimitUsage"
   | "ListField"
+  | "LiveViewGrant"
   | "LocateTextLimits"
   | "LocateTextParams"
   | "LocateTextResult"
@@ -372,6 +374,7 @@ export type CollieWireType =
   | "SelectOptionParams"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
+  | "SessionGrantLiveViewParams"
   | "SessionLoginHandleParams"
   | "SessionOnLoginParams"
   | "SessionOnParams"
@@ -379,8 +382,10 @@ export type CollieWireType =
   | "SessionParams"
   | "SessionPersistenceFailedDetails"
   | "SessionReservedDetails"
+  | "SessionRevokeLiveViewParams"
   | "SessionRouteParams"
   | "SessionSource"
+  | "SessionWindowFocused"
   | "SetCheckedParams"
   | "SetInputFilesParams"
   | "SetLogLevelParams"
@@ -575,6 +580,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "HelloResult": f("engine_instance", "max_calls_in_flight", ["private_endpoint", t("PrivateEndpoint")], "product_version", "protocol_version"),
     "HookFailedDetails": f("exception_message", "exception_stack", "exception_type", "wrapped_code"),
     "HumanPause": f(["deadline", "time"], "raised_by", ["since", "time"]),
+    "HumanPauseAnswered": f("persisted_domain"),
     "HumanPauseResult": f("resolved_by"),
     "IdentityExportParams": f("public_key"),
     "IdentityExported": f("cookie_count", "origin_count"),
@@ -607,6 +613,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitRaiseRefusedDetails": f("usage_kind"),
     "LimitUsage": f(["limit", t("Limit")], "managed_major", ["period_started_at", "time"], ["resets_at", "time"]),
     "ListField": f(["list", t("ValueField")]),
+    "LiveViewGrant": f(["expires_at", "time"], "session_id"),
     "LocateTextLimits": f("allow_positional_selectors", "max_depth", "max_matches", "max_node_text_bytes", "max_nodes_visited", "max_selector_candidates", "max_selector_depth"),
     "LocateTextParams": f("allow_positional_selectors", "expected_revision", "max_depth", "max_matches", "max_node_text_bytes", "max_nodes_visited", "max_selector_candidates", "max_selector_depth", "page_id", ["query", t("TextQuery")]),
     "LocateTextResult": f(["limits", t("LocateTextLimits")], ["matches", i(t("TextLocationMatch"))], "nodes_visited"),
@@ -814,6 +821,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SelectOptionParams": f(["locator", t("Locator")]),
     "SessionCookiesParams": f("session_id"),
     "SessionCookiesResult": f(["cookies", i(t("Cookie"))]),
+    "SessionGrantLiveViewParams": f("session_id"),
     "SessionLoginHandleParams": f("page_id", "session_id"),
     "SessionOnLoginParams": f("session_id"),
     "SessionOnParams": f("session_id"),
@@ -821,8 +829,10 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SessionParams": f("session_id"),
     "SessionPersistenceFailedDetails": f("input_dispatched", "recovery_confirmed", "saved_identity_retained", "session_id"),
     "SessionReservedDetails": f("session_id"),
+    "SessionRevokeLiveViewParams": f("grant_id", "session_id"),
     "SessionRouteParams": f("session_id"),
     "SessionSource": f("chromium_profile"),
+    "SessionWindowFocused": f("page_id", "session_id"),
     "SetCheckedParams": f(["locator", t("Locator")]),
     "SetInputFilesParams": f(["files", i(t("InputFile"))], ["locator", t("Locator")]),
     "SetLogLevelParams": f("log_level"),
@@ -1024,10 +1034,13 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.clear_cookies": t("ClearCookiesParams"),
     "session.close": t("SessionParams"),
     "session.cookies": t("SessionCookiesParams"),
+    "session.focus_window": t("SessionParams"),
+    "session.grant_live_view": t("SessionGrantLiveViewParams"),
     "session.new_page": t("NewSessionPageParams"),
     "session.on": t("SessionOnParams"),
     "session.on_login": t("SessionOnLoginParams"),
     "session.pages": t("SessionParams"),
+    "session.revoke_live_view": t("SessionRevokeLiveViewParams"),
     "session.route": t("SessionRouteParams"),
     "session.save_identity": t("SaveIdentityParams"),
     "signing_key.create": t("SigningKeyCreateParams"),
@@ -1115,6 +1128,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "schedule.list": t("ScheduleList"),
     "schedule.preview": t("SchedulePreview"),
     "session.cookies": t("SessionCookiesResult"),
+    "session.focus_window": t("SessionWindowFocused"),
+    "session.grant_live_view": t("LiveViewGrant"),
     "session.new_page": t("PageOpened"),
     "signing_key.create": t("SigningKeyCreated"),
     "signing_key.directory": t("SigningKeyDirectory"),

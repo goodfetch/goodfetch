@@ -72,11 +72,12 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::governor::{PageHold, Permit};
 use goodfetch_engine::lease::LeaseCheck;
+use goodfetch_engine::live_view::{ControlTimings, LiveViewControlObserver};
 use goodfetch_engine::run::strict_http_browser_required;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
 use goodfetch_engine::runs::RunError;
-use goodfetch_engine::settings::{RunSettings, Values};
+use goodfetch_engine::settings::{RunSettings, Values, get_or_default, value_as};
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{
     CallContext, CallError, RunIndex, RunOfCall, SessionSettingsAnswer, SessionSettingsInfo,
@@ -85,6 +86,12 @@ use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::{CLOSED, ClosedValue};
 use goodfetch_protocol::governor::WorkKind;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::live_view::{
+    CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT,
+    ENABLED as LIVE_VIEW_ENABLED, LIVE_VIEW_CONTROL_TAKEN, LiveViewTier, SessionWindowFocused,
+    TIER as LIVE_VIEW_TIER,
+};
 use goodfetch_protocol::page::session::{SESSION_NEW_PAGE, SessionRecoveryReport};
 use goodfetch_protocol::page::{
     ACTION_FORCE, DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageId, PageOpened,
@@ -93,6 +100,7 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::run::{Lifecycle, RUN_ENDED, RUN_NOT_FOUND, RunDetails, RunId};
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
     SettingLimit, SettingsLayer, TIMEOUT_ACTION, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
 };
 use serde_json::{Map, Value, json};
@@ -126,7 +134,7 @@ use self::persistence::{
 };
 use self::recovery_report::SessionRecoveryLedger;
 pub(crate) use self::recovery_report::{PersistContext, SessionRecoveryReportPart};
-use crate::access_mode::{BrowserFamily, SessionIdentityPlan};
+use crate::access_mode::{BrowserFamily, SessionIdentityPlan, SessionSettings};
 use crate::approvals::{Approvals, SourceDomains};
 use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::CdpUrl;
@@ -526,6 +534,149 @@ struct Session {
     lend: SessionLendState,
     /// Durable state persistence, consent scope, recovery report, and source metadata.
     persistence: SessionPersistenceState,
+    /// Live view control ownership for this Session: notifies each page's
+    /// Consent prompt runner (ADR 0048) and holds `PageHold::Person` on the
+    /// Session's open pages while a person holds control (ADRs 0040, 0122).
+    live_view_control: Arc<SessionLiveViewControl>,
+}
+
+/// Tracks Live view control ownership for one Session (ADRs 0040, 0048, 0122).
+struct SessionLiveViewControl {
+    holder: tokio::sync::watch::Sender<Option<String>>,
+    holds: crate::sync::Mutex<BTreeMap<PageId, crate::pool::Hold>>,
+}
+
+impl Default for SessionLiveViewControl {
+    fn default() -> Self {
+        let (holder, _) = tokio::sync::watch::channel(None);
+        Self {
+            holder,
+            holds: crate::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl SessionLiveViewControl {
+    /// Subscribes to Live view control holder changes (`Some(person)` while a
+    /// person holds control, `None` otherwise).
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.holder.subscribe()
+    }
+
+    /// Marks `holder` as holding control of the Session and acquires
+    /// `PageHold::Person` on every currently open page in `pages` that is not
+    /// already held.
+    fn take(&self, holder: &str, pages: &HeldPages) {
+        self.holder.send_replace(Some(holder.to_owned()));
+        let open = pages.all();
+        let mut new_holds = Vec::new();
+        for (page_id, page) in open {
+            let already_held = self.holds.lock().contains_key(&page_id);
+            if !already_held {
+                new_holds.push((page_id, page.hold(PageHold::Person)));
+            }
+        }
+        let mut inserted = Vec::new();
+        let mut dropped = Vec::new();
+        {
+            let mut guard = self.holds.lock();
+            if self.holder.borrow().is_some() {
+                for (page_id, hold) in new_holds {
+                    inserted.push(page_id.clone());
+                    if let Some(prev) = guard.insert(page_id, hold) {
+                        dropped.push(prev);
+                    }
+                }
+            } else {
+                dropped.extend(new_holds.into_iter().map(|(_, hold)| hold));
+            }
+        }
+        drop(dropped);
+        for page_id in inserted {
+            if pages.get(&page_id).is_none() {
+                self.page_closed(&page_id);
+            }
+        }
+    }
+
+    /// Acquires `PageHold::Person` for a newly opened page when a person
+    /// already holds control of this Session.
+    pub(super) fn hold_if_controlled(&self, page_id: &PageId, page: &OpenPage) {
+        if self.holder.borrow().is_none() {
+            return;
+        }
+        let hold = page.hold(PageHold::Person);
+        let redundant = {
+            let mut guard = self.holds.lock();
+            if self.holder.borrow().is_some() {
+                guard.insert(page_id.clone(), hold)
+            } else {
+                Some(hold)
+            }
+        };
+        drop(redundant);
+    }
+
+    /// Drops any `PageHold::Person` for a page that just closed.
+    pub(super) fn page_closed(&self, page_id: &PageId) {
+        let removed = self.holds.lock().remove(page_id);
+        drop(removed);
+    }
+
+    /// Clears control ownership and drops all `PageHold::Person` holds for
+    /// this Session outside the lock.
+    pub(super) fn release(&self) {
+        self.holder.send_replace(None);
+        let drained = std::mem::take(&mut *self.holds.lock());
+        drop(drained);
+    }
+}
+
+/// Forwards Live view control ownership changes to a Session's
+/// [`SessionLiveViewControl`] without extending the Session's lifetime.
+struct SessionControlObserver(Weak<Session>);
+
+impl LiveViewControlObserver for SessionControlObserver {
+    fn control_taken(&self, holder: &str) {
+        if let Some(session) = self.0.upgrade() {
+            session.live_view_control.take(holder, &session.pages);
+        }
+    }
+
+    fn control_released(&self) {
+        if let Some(session) = self.0.upgrade() {
+            session.live_view_control.release();
+        }
+    }
+}
+
+/// Builds the Run ID, control-lock timings, and control-ownership observer
+/// registered with [`WatchedTabs`] when `open` opens.
+fn live_view_open_registration(
+    open: &Arc<Session>,
+) -> (RunId, ControlTimings, Arc<dyn LiveViewControlObserver>) {
+    let run_id = open.run.identity.id().clone();
+    let settings = SessionSettings::new(
+        &open.settings,
+        open.run.identity.settings().map(RunSettings::resolved),
+    );
+    let timings = ControlTimings {
+        idle_warning: value_as(
+            &CONTROL_IDLE_WARNING,
+            settings.scoped(&CONTROL_IDLE_WARNING).0,
+        ),
+        idle_release: value_as(
+            &CONTROL_IDLE_RELEASE,
+            settings.scoped(&CONTROL_IDLE_RELEASE).0,
+        ),
+        request_timeout: value_as(
+            &CONTROL_REQUEST_TIMEOUT,
+            settings.scoped(&CONTROL_REQUEST_TIMEOUT).0,
+        ),
+    };
+    let observer: Arc<dyn LiveViewControlObserver> =
+        Arc::new(SessionControlObserver(Arc::downgrade(open)));
+    (run_id, timings, observer)
 }
 
 impl Session {
@@ -598,6 +749,7 @@ impl Session {
             reimport_source: build.reimport_source,
             lend: build.lend,
             persistence: build.persistence,
+            live_view_control: Arc::default(),
         }
     }
 
@@ -1721,6 +1873,63 @@ impl Drop for EnginePage {
     }
 }
 
+/// Verifies that machine Live view settings permit the `window` tier
+/// (`live_view.enabled == true` and `live_view.tier != "screencast"`).
+async fn check_focus_window_settings(
+    settings: &goodfetch_engine::settings::Settings,
+) -> Result<(), CallError> {
+    let machine = settings.snapshot().await;
+    let resolved = machine.resolved().map_err(|error| {
+        CallError::new(
+            &SETTING_INVALID,
+            format!("Live view settings cannot be resolved: {error}"),
+            &SettingInvalidDetails {
+                key: LIVE_VIEW_ENABLED.name.to_owned(),
+                layer: None,
+                reason: error.to_string(),
+                limit: None,
+                fix: Some(
+                    "fix the invalid machine configuration or Operator policy file and retry"
+                        .to_owned(),
+                ),
+            },
+        )
+    })?;
+    let live_view_enabled: bool = get_or_default(Some(resolved), &LIVE_VIEW_ENABLED);
+    if !live_view_enabled {
+        let layer = resolved
+            .effective(&LIVE_VIEW_ENABLED)
+            .map_or(SettingsLayer::Default, |effective| effective.layer);
+        return Err(CallError::new(
+            &CAPABILITY_UNAVAILABLE,
+            "Live view is disabled (`live_view.enabled = false`), so `session focus-window` is unavailable",
+            &CapabilityUnavailableDetails {
+                key: LIVE_VIEW_ENABLED.name.to_owned(),
+                layer,
+                kind: "live_view".to_owned(),
+                fix: "set `live_view.enabled = true`".to_owned(),
+            },
+        ));
+    }
+    let live_view_tier: &str = get_or_default(Some(resolved), &LIVE_VIEW_TIER);
+    if live_view_tier == "screencast" {
+        let layer = resolved
+            .effective(&LIVE_VIEW_TIER)
+            .map_or(SettingsLayer::Default, |effective| effective.layer);
+        return Err(CallError::new(
+            &CAPABILITY_UNAVAILABLE,
+            "Live view tier is set to `screencast` (`live_view.tier = \"screencast\"`), which disables the `window` tier",
+            &CapabilityUnavailableDetails {
+                key: LIVE_VIEW_TIER.name.to_owned(),
+                layer,
+                kind: "live_view".to_owned(),
+                fix: "set `live_view.tier = \"auto\"` to allow the `window` tier".to_owned(),
+            },
+        ));
+    }
+    Ok(())
+}
+
 impl Sessions {
     /// The engine's Sessions, whose browsers `launcher` starts from `pins`,
     /// under `interception`, their pages' open dialogs in `dialogs`, each page's
@@ -2219,6 +2428,73 @@ impl Sessions {
         .await?;
         mark_egress(&open_session, session).await;
         Ok(page)
+    }
+
+    /// Brings a headful desktop browser Session's real window to the front
+    /// (the Live view `window` tier, ADR 0031) and records the takeover in
+    /// the Audit log.
+    pub(crate) async fn focus_window(
+        &self,
+        session_id: &SessionId,
+        context: &CallContext,
+    ) -> Result<SessionWindowFocused, CallError> {
+        let open = self.session(session_id, context).await?;
+        open.life.call().await?;
+        check_focus_window_settings(open.run.engine.settings()).await?;
+        if !session_pages::is_visible_headful(
+            open.borrowed_source.is_some(),
+            open.window,
+            cfg!(target_os = "linux"),
+            open.run.engine.host_has_display(),
+        ) {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Session `{}` has no visible headful desktop browser window; `session focus-window` brings a headful desktop browser window to the front",
+                    session_id.0
+                ),
+            ));
+        }
+        let Some((page_id, page)) = open.pages.newest() else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Session `{}` has no open page to bring to the front",
+                    session_id.0
+                ),
+            ));
+        };
+        page.driver.bring_to_front().await?;
+        let origin = goodfetch_engine::audit::Origin {
+            actor: goodfetch_protocol::audit::Actor::Person {
+                name: open.run.engine.person().to_owned(),
+            },
+            surface: Some(context.surface()),
+            layer: None,
+            run_id: Some(open.run.identity.id().clone()),
+        };
+        let now = jiff::Timestamp::try_from(open.run.identity.point_in_time())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+        let details = json!({
+            "session_id": session_id.0,
+            "page_id": page_id.0,
+            "tier": "window",
+            "forced": false,
+        });
+        if let Err(error) = open
+            .run
+            .engine
+            .audit()
+            .record(&origin, &LIVE_VIEW_CONTROL_TAKEN, details, now)
+            .await
+        {
+            tracing::warn!(%error, session_id = %session_id.0, "could not record window control takeover in Audit log");
+        }
+        Ok(SessionWindowFocused {
+            session_id: session_id.clone(),
+            page_id,
+            tier: LiveViewTier::Window,
+        })
     }
 
     pub(crate) async fn close(

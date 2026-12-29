@@ -1,6 +1,6 @@
 use rstest::rstest;
 
-use super::{Action, Message, Outcome, WallReason};
+use super::{Action, Message, Outcome, PersonConsentAnswer, WallReason};
 
 /// Each message the runner sends reads as what it asks or reports.
 #[rstest]
@@ -74,6 +74,42 @@ use super::{Action, Message, Outcome, WallReason};
 )]
 #[case::a_prompt_detected_in_the_first_pass(r#"{"kind":"detected"}"#, Message::Detected)]
 #[case::the_first_pass_settled(r#"{"kind":"settled"}"#, Message::Settled)]
+#[case::a_persons_consent_acceptance(
+    r#"{"kind":"person_answer","url":"https://news.example/","answer":"accepted","rule":"heuristic"}"#,
+    Message::PersonAnswer {
+        url: "https://news.example/".to_owned(),
+        answer: PersonConsentAnswer::Accepted,
+        rule: "heuristic".to_owned(),
+        control_seq: None,
+    }
+)]
+#[case::a_persons_consent_refusal(
+    r#"{"kind":"person_answer","url":"https://news.example/","answer":"refused","rule":"vendor"}"#,
+    Message::PersonAnswer {
+        url: "https://news.example/".to_owned(),
+        answer: PersonConsentAnswer::Refused,
+        rule: "vendor".to_owned(),
+        control_seq: None,
+    }
+)]
+#[case::a_persons_consent_acceptance_with_zero_control_seq(
+    r#"{"kind":"person_answer","url":"https://news.example/","answer":"accepted","rule":"heuristic","control_seq":0}"#,
+    Message::PersonAnswer {
+        url: "https://news.example/".to_owned(),
+        answer: PersonConsentAnswer::Accepted,
+        rule: "heuristic".to_owned(),
+        control_seq: Some(0),
+    }
+)]
+#[case::a_persons_consent_acceptance_with_positive_control_seq(
+    r#"{"kind":"person_answer","url":"https://news.example/","answer":"accepted","rule":"heuristic","control_seq":7}"#,
+    Message::PersonAnswer {
+        url: "https://news.example/".to_owned(),
+        answer: PersonConsentAnswer::Accepted,
+        rule: "heuristic".to_owned(),
+        control_seq: Some(7),
+    }
+)]
 fn each_message_reads_as_what_it_asks_or_reports(#[case] payload: &str, #[case] read: Message) {
     assert_eq!(Message::read(payload), Some(read));
 }

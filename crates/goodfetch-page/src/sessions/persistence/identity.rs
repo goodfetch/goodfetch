@@ -15,7 +15,10 @@ use super::{
     capture_session_carried, drop_unapproved_consent_domains, drop_unapproved_saved_identity_cache,
     retained_saved_identity, state_summaries,
 };
-use crate::approvals::{ApprovalAction, ApprovalWait, SourceDomains, caller_actor_label};
+use crate::approvals::{
+    ApprovalAction, ApprovalWait, SourceDomains, caller_actor_label,
+    record_saved_identity_domains_widened, widened_identity_domains,
+};
 use crate::cdp::carried::Carried;
 use crate::proxy::SessionProxy;
 use crate::sessions::recovery_report::PersistContext;
@@ -38,7 +41,7 @@ impl Sessions {
         session_id: &SessionId,
         name: &str,
         context: &CallContext,
-    ) -> Result<(), CallError> {
+    ) -> Result<(Option<String>, Vec<String>), CallError> {
         if open.is_profile_directory {
             return Err(CallError::new(
                 &goodfetch_protocol::page::session::SESSION_NOT_SAVABLE,
@@ -82,23 +85,31 @@ impl Sessions {
         if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
+        let existing_domains =
+            crate::saved_identity::existing_identity_domains(name, context).await;
         let is_recipe_run = open.run.identity.is_recipe_run();
         if context.acts_for_model() || is_recipe_run {
-            let domains: Vec<String> = open
-                .persistence
-                .saved_state
-                .lock()
-                .await
-                .latest_observation
-                .domains()
-                .into_iter()
-                .collect();
-            self.approvals
+            let mut carried_preview = match capture_session_carried(open).await {
+                Ok(carried) => carried,
+                Err(_) => open
+                    .persistence
+                    .saved_state
+                    .lock()
+                    .await
+                    .latest_observation
+                    .clone(),
+            };
+            drop_unapproved_consent_domains(open, &mut carried_preview).await;
+            let domains: Vec<String> = carried_preview.domains().into_iter().collect();
+            let added_domains = widened_identity_domains(&existing_domains, &domains);
+            let person = self
+                .approvals
                 .wait_for_approval(ApprovalWait {
                     action: ApprovalAction::SaveIdentity {
                         session_id: session_id.clone(),
                         name: name.to_owned(),
                         domains,
+                        added_domains,
                     },
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
@@ -106,8 +117,9 @@ impl Sessions {
                     cancellation: context.child_cancellation(),
                 })
                 .await?;
+            return Ok((Some(person), existing_domains));
         }
-        Ok(())
+        Ok((None, existing_domains))
     }
 
     async fn fail_save_identity(
@@ -153,7 +165,8 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend.lend_teardown.wait().await;
         open.life.call().await?;
-        self.check_savable_and_approve(&open, session_id, &name, context)
+        let (approved_by, existing_domains) = self
+            .check_savable_and_approve(&open, session_id, &name, context)
             .await?;
         let now = std::time::SystemTime::from(context.engine().clock().timestamp());
         let max_unused_age = context.runs().saved_identity_max_unused_age().await;
@@ -210,6 +223,21 @@ impl Sessions {
             }),
         )
         .await?;
+        let widened = widened_identity_domains(&existing_domains, &info.domains);
+        if !widened.is_empty() {
+            let person = approved_by.unwrap_or_else(|| context.person());
+            record_saved_identity_domains_widened(
+                context.engine(),
+                Some(open.run.identity.id().clone()),
+                &person,
+                &name,
+                &existing_domains,
+                &info.domains,
+                &widened,
+            )
+            .await;
+        }
+
         Ok(goodfetch_protocol::page::session::IdentitySaved { name })
     }
 

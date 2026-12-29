@@ -57,6 +57,7 @@ run_timeline = ["catalog_commands", "daemon", "engine_choice", "exit_codes", "ou
 runs = ["daemon", "output"]
 saved_identities = ["catalog_commands", "daemon", "engine_choice", "exit_codes", "operation", "output", "prompts"]
 service = ["daemon", "output"]
+session_live = ["daemon", "engine_choice", "exit_codes", "operation", "output", "prompts"]
 settings_flags = []
 skills = ["output"]
 upgrade = ["output"]

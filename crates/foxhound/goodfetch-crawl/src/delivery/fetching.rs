@@ -532,7 +532,7 @@ pub(super) struct Fetching {
 /// 0138), built once as its crawl starts: those of the Labels that declare
 /// a Page check of their own or that a declared crawl plans, and the
 /// Run's, for every other Label.
-pub(super) struct Untouched {
+pub(crate) struct Untouched {
     run: std::sync::Arc<UntouchedReaders>,
     labels: BTreeMap<String, std::sync::Arc<UntouchedReaders>>,
 }
@@ -542,7 +542,7 @@ impl Untouched {
     /// `code_free` links and fields, each Label's own, else the Run's, each
     /// Label's Page check, else the Run's, and the Page signature while the
     /// Run learns; a program's keep each page's tree for its handler.
-    pub(super) fn of(
+    pub(crate) fn of(
         run: &CrawlRun,
         labels: &labels::Declared,
         code_free: Option<&CodeFree>,

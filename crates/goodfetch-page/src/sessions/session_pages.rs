@@ -523,6 +523,7 @@ impl Sessions {
             opened.owner.close_parts();
             return Err(self.closed_session(&session));
         }
+        open.live_view_control.hold_if_controlled(&page, &opened);
         if !self.index.kept(&page, (&session, &open)) {
             if let Some(removed) = open.pages.remove(&page) {
                 removed.owner.close_parts();
@@ -731,6 +732,7 @@ impl Sessions {
                     on_wall_cache_tag: Some(Arc::new(move |domain: &str| {
                         interception_for_consent.tag_pending_cache_wall(domain);
                     })),
+                    control_holder: open.live_view_control.subscribe(),
                 },
                 &sheets,
                 &taken_in.walls,

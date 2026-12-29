@@ -96,7 +96,6 @@ pub(crate) struct Launch {
     pub(crate) settings: RunSettings,
     pub(crate) crawls: Crawls,
     pub(crate) tiers: FetchTiers,
-    pub(crate) hooks: Vec<CrawlHookDeclaration>,
     pub(crate) feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
@@ -107,6 +106,8 @@ pub(crate) struct OpenedCrawl {
     pub(crate) labels: labels::Declared,
     pub(crate) choices: TierChoices,
     pub(crate) code_free: Option<CodeFree>,
+    pub(crate) hooks: std::sync::Arc<Hooks>,
+    pub(crate) untouched: Untouched,
     pub(crate) yield_policy: Option<crate::yield_check::YieldPolicy>,
 }
 
@@ -132,20 +133,12 @@ pub(crate) async fn drive(launch: Launch, crawl: OpenedCrawl) {
         return;
     };
     let resolved = launch.settings.resolved();
-    // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
-    let hooks = std::sync::Arc::new(Hooks::of(
-        launch.hooks,
-        resolved,
-        crawl.labels.hook_timeouts(),
-        launch.run.identity().metrics().counted_work(),
-    ));
     let servers = vec![Serving {
         context: launch.context,
         left: None,
         in_flight: 0,
         gone: false,
     }];
-    let untouched = Untouched::of(&launch.run, &crawl.labels, crawl.code_free.as_ref());
     let wall_test =
         forced_wall_test(resolved, &launch.tiers, &launch.run, &servers[0].context).await;
     let (run_kept_responses, label_kept_responses) =
@@ -177,9 +170,9 @@ pub(crate) async fn drive(launch: Launch, crawl: OpenedCrawl) {
             state_owner,
         )),
         paused,
-        untouched,
+        untouched: crawl.untouched,
         code_free: crawl.code_free.map(std::sync::Arc::new),
-        hooks,
+        hooks: crawl.hooks,
         asking: crawl.arrivals.asking.clone(),
         continuous: resolved.get(&CRAWL_CONTINUOUS),
         run_change_check: RevisitChangeCheck::read(resolved.value(&REVISIT_CHANGE_CHECK))
@@ -427,7 +420,11 @@ fn built_failed(run: &RunIdentity, error: goodfetch_fetch_tier::BuiltError) -> E
 /// # Cancel safety
 ///
 /// As [`drive`]'s.
-pub(crate) async fn resume(launch: Launch, opening: OpeningGuard) {
+pub(crate) async fn resume(
+    launch: Launch,
+    hooks: Vec<CrawlHookDeclaration>,
+    opening: OpeningGuard,
+) {
     let policy = CrawlPolicy::of(launch.settings.resolved());
     let retry_max = policy.retry_max;
     let resumed_at = launch.run.identity().point_in_time();
@@ -481,13 +478,23 @@ pub(crate) async fn resume(launch: Launch, opening: OpeningGuard) {
         .crawls
         .open(&launch.run, egress, invariants, recovered.datasets)
         .await;
-    opening.finish();
     let code_free = CodeFree::of(
         recovered.code_free,
         &launch.crawls,
         &launch.tiers,
         launch.run.identity(),
     );
+    // Each stage's chain is built once, as the Run opens (ADR 0104, ADR 0140).
+    let hooks = std::sync::Arc::new(Hooks::of(
+        hooks,
+        launch.settings.resolved(),
+        labels.hook_timeouts(),
+        launch.run.identity().metrics().counted_work(),
+    ));
+    // Compile the Run's untouched-page and served-call selectors once, as the
+    // Run opens, before any page or replay begins (ADRs 0138 and 0140).
+    let untouched = Untouched::of(&launch.run, &labels, code_free.as_ref());
+    opening.finish();
     Box::pin(drive(
         launch,
         OpenedCrawl {
@@ -495,6 +502,8 @@ pub(crate) async fn resume(launch: Launch, opening: OpeningGuard) {
             labels,
             choices: recovered.choices,
             code_free,
+            hooks,
+            untouched,
             yield_policy: recovered.yield_policy,
         },
     ))

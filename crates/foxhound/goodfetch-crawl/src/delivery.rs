@@ -119,7 +119,7 @@ pub(crate) use attempt::{
     SavedDocument, SingleAskDrain, SingleHandlerArgs, SingleHookArgs, SingleHookPageContext,
     execute_single_handler, execute_single_hook, run_hand_over,
 };
-pub(crate) use fetching::{SingleAttemptHandOverArgs, single_attempt_hand_over};
+pub(crate) use fetching::{SingleAttemptHandOverArgs, Untouched, single_attempt_hand_over};
 pub(crate) use open::{Launch, OpenedCrawl, drive, resume};
 pub(crate) use websub::check_websub_listener;
 

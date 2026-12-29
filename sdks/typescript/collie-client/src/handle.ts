@@ -2,7 +2,7 @@
 // call, the ID its calls carry, and the host of each handle it opens or
 // builds. Hand-written, since no catalog entry shapes it; the client
 // package's runtime implements it.
-import type { Caller, OperationTypes } from "./caller.ts";
+import type { CallDeadline, Caller, OperationTypes } from "./caller.ts";
 import type { MessageId } from "./framing.ts";
 import type { RawHost } from "./raw-call.ts";
 // The errors module itself, not the package index, which re-exports the
@@ -18,7 +18,7 @@ export interface HandleStream {
   notify?(method: string, params: unknown): void;
 }
 
-/** The narrow Connection surface Run copies (`Checkpoint`, `RunTrace`) and `saveFile` need. */
+/** The narrow Connection surface Run copies (`Checkpoint`, `RunTrace`), `saveFile`, and remote `Response` bodies need. */
 export interface RunCopyConnection {
   engine(): { readonly kind: string };
   stream(
@@ -26,6 +26,7 @@ export interface RunCopyConnection {
     params: unknown,
     options: {
       readonly signal?: AbortSignal | undefined;
+      readonly deadline?: CallDeadline | undefined;
       readonly notified?: ((method: string, params: unknown) => void) | undefined;
     },
   ): HandleStream;

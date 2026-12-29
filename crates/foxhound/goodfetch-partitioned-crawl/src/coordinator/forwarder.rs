@@ -2471,7 +2471,7 @@ mod tests {
                 {
                     let mut set = delivered_peer.lock();
                     for link in &req.links {
-                        set.insert(link.url.clone());
+                        set.insert(link.request.url.clone());
                     }
                 }
                 let first = {
@@ -2570,7 +2570,7 @@ mod tests {
                 {
                     let mut set = delivered_to_p2_peer.lock();
                     for link in &req.links {
-                        set.insert(link.url.clone());
+                        set.insert(link.request.url.clone());
                     }
                 }
                 Ok(serde_json::to_value(ForwardLinksResponse {
@@ -2819,7 +2819,7 @@ mod tests {
                 {
                     let mut set = delivered_peer.lock();
                     for link in &req.links {
-                        set.insert(link.url.clone());
+                        set.insert(link.request.url.clone());
                     }
                 }
                 Ok(serde_json::to_value(ForwardLinksResponse {
@@ -5551,7 +5551,7 @@ mod tests {
                 }
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -5639,7 +5639,7 @@ mod tests {
                 assert_eq!(req.target_partition, 1);
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -6046,7 +6046,7 @@ mod tests {
             if let Some((_seqs, batch)) = outbox.take_batch(1) {
                 let n = u32::try_from(batch.len()).unwrap();
                 for link in batch {
-                    delivered_urls.insert(link.url);
+                    delivered_urls.insert(link.request.url);
                 }
                 let acked = outbox.acknowledge_batch(1, n).await.unwrap();
                 assert_eq!(acked, usize::try_from(n).unwrap());
@@ -6125,7 +6125,7 @@ mod tests {
                 let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -6255,7 +6255,7 @@ mod tests {
                 }
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,
@@ -6414,7 +6414,7 @@ mod tests {
                     }
                     delivered
                         .lock()
-                        .extend(req.links.iter().map(|l| l.url.clone()));
+                        .extend(req.links.iter().map(|l| l.request.url.clone()));
                     return Ok(serde_json::to_value(ForwardLinksResponse {
                         accepted: req.links.len(),
                         rerouted: 0,

@@ -2842,7 +2842,7 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
                 }
                 delivered_peer
                     .lock()
-                    .extend(req.links.iter().map(|l| l.url.clone()));
+                    .extend(req.links.iter().map(|l| l.request.url.clone()));
                 return Ok(serde_json::to_value(ForwardLinksResponse {
                     accepted: req.links.len(),
                     rerouted: 0,

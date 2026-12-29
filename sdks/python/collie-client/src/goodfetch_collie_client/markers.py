@@ -60,7 +60,11 @@ def warn_experimental(name: str) -> None:
 
 
 def warn_entry(
-    name: str, experimental: AbstractSet[str], deprecated: Mapping[str, str]
+    name: str,
+    experimental: AbstractSet[str],
+    deprecated: Mapping[str, str],
+    *,
+    extra_frames: int = 0,
 ) -> None:
     """Warns, the first time in the process, of each marker the entry `name` carries.
 
@@ -68,13 +72,26 @@ def warn_entry(
     section, such as `EXPERIMENTAL_OPERATIONS` and `DEPRECATED_OPERATIONS`:
     a hand-written member serving the entry, or a listener of an event,
     calls it first, as a generated member calls `warn_experimental` and
-    `warn_deprecated`.
+    `warn_deprecated`. `extra_frames` adjusts the warning stacklevel for
+    internal wrapper frames (such as `portal` helpers) so the warning still
+    attributes to the program's call site.
     """
+    stacklevel = _CALLER + extra_frames
     if name in experimental:
-        _warn_once(("experimental", name), _experimental(name), ExperimentalWarning)
+        _warn_once(
+            ("experimental", name),
+            _experimental(name),
+            ExperimentalWarning,
+            stacklevel=stacklevel,
+        )
     text = deprecated.get(name)
     if text is not None:
-        _warn_once(("deprecated", name), _deprecated(name, text), DeprecationWarning)
+        _warn_once(
+            ("deprecated", name),
+            _deprecated(name, text),
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
 
 
 def warn_deprecated_settings(
@@ -117,9 +134,15 @@ def _experimental(name: str) -> str:
     return f"`{name}` is Experimental: outside semver until it is promoted (ADR 0030)."
 
 
-def _warn_once(key: tuple[str, str], message: str, category: type[Warning]) -> None:
+def _warn_once(
+    key: tuple[str, str],
+    message: str,
+    category: type[Warning],
+    *,
+    stacklevel: int = _CALLER,
+) -> None:
     with _lock:
         if key in _warned:
             return
         _warned.add(key)
-    warnings.warn(message, category, stacklevel=_CALLER)
+    warnings.warn(message, category, stacklevel=stacklevel)

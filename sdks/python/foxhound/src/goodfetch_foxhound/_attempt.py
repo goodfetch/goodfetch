@@ -18,6 +18,7 @@ Models a single crawl attempt lifecycle (`Attempt`), matching Rust Foxhound's
 from __future__ import annotations
 
 import base64
+import functools
 import traceback
 import weakref
 from abc import ABC, abstractmethod
@@ -34,7 +35,6 @@ from typing import (
 
 import anyio
 import anyio.to_thread
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.errors import ClosedError, HookFailedError
 from goodfetch_collie_client.generated.handles import (
     AsyncPage,
@@ -51,9 +51,8 @@ from goodfetch_collie_client.generated.models import (
     SessionId,
 )
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
-from goodfetch_collie_client.portal import CallGroup, LoopStopped
+from goodfetch_collie_client.portal import CallGroup, call_sync, open_sequence
 from goodfetch_collie_client.response import AsyncResponse, Response
-from goodfetch_collie_client.sequence import Sequence
 from pydantic import BaseModel
 
 from goodfetch_foxhound._internal import crawl_run_internals
@@ -121,7 +120,7 @@ if TYPE_CHECKING:
         KeyValueStore,
     )
     from goodfetch_collie_client.portal import PrivateLoop
-    from goodfetch_collie_client.sequence import AsyncSequence
+    from goodfetch_collie_client.sequence import AsyncSequence, Sequence
     from pydantic import JsonValue
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Dataset
@@ -141,7 +140,6 @@ if TYPE_CHECKING:
     )
 
 R = TypeVar("R")
-_Item = TypeVar("_Item")
 _HostId = TypeVar("_HostId")
 _ChildHostId = TypeVar("_ChildHostId")
 _EventModel = TypeVar("_EventModel", bound=BaseModel)
@@ -171,23 +169,6 @@ class Attempt:
         if self.held_by is not None:
             self.held_by.discard(self)
         self.answered.set()
-
-
-def on_thread(
-    loop: PrivateLoop,
-    operation: str,
-    reading: Callable[[], Awaitable[AsyncSequence[_Item]]],
-) -> Sequence[_Item]:
-    """The async read `reading` opens on `loop`, read from the calling thread.
-
-    Raises:
-        ClosedError: The Connection is closed; nothing is sent.
-    """
-    try:
-        sequence = loop.call(reading)
-    except LoopStopped:
-        raise closed_error(operation) from None
-    return Sequence(loop, sequence, lambda: closed_error(operation))
 
 
 def decode_crawl_request(
@@ -433,43 +414,39 @@ class _ThreadedReads:
     ) -> Sequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is sent, past `after`."""
         reads = self._reads
-
-        async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return reads.records(dataset, after)
-
-        return on_thread(self._loop, "run.records", reading)
+        return open_sequence(
+            self._loop, "run.records", lambda: reads.records(dataset, after)
+        )
 
     def rejected_records(
         self, dataset: Dataset[Any], after: int | None
     ) -> Sequence[RejectedRecord]:
         """The rejected Records of `dataset` committed when it is sent, past `after`."""
-        reads = self._reads
-
-        async def reading() -> AsyncSequence[RejectedRecord]:
-            return reads.rejected_records(dataset, after)
-
-        return on_thread(self._loop, "run.rejected_records", reading)
+        return open_sequence(
+            self._loop,
+            "run.rejected_records",
+            functools.partial(self._reads.rejected_records, dataset, after),
+        )
 
     def add_seed(
         self, candidate: RequestSeed | SitemapSeed | SyndicationSeed
     ) -> Enqueued:
         """Adds one seed staged with this attempt, on the loop."""
-        reads = self._reads
-        try:
-            return self._loop.call(lambda: reads.add_seed(candidate))
-        except LoopStopped:
-            raise closed_error("run.add_seed") from None
+        return call_sync(
+            self._loop,
+            "run.add_seed",
+            functools.partial(self._reads.add_seed, candidate),
+        )
 
     def add_seeds(
         self, seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
     ) -> Sequence[Enqueued]:
         """Streams seeds staged with this attempt, on the loop."""
-        reads = self._reads
-
-        async def opening() -> AsyncSequence[Enqueued]:
-            return reads.add_seeds(seeds)
-
-        return on_thread(self._loop, "run.add_seeds", opening)
+        return open_sequence(
+            self._loop,
+            "run.add_seeds",
+            functools.partial(self._reads.add_seeds, seeds),
+        )
 
 
 @dataclass(frozen=True)

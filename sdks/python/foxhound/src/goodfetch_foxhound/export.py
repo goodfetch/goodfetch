@@ -9,15 +9,14 @@ yields its bytes in order.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, final
 
 from goodfetch_collie_client._file_saving import save_file, save_folder
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import call_sync, open_sequence
 from goodfetch_collie_client.run_copies import chunk_of
-from goodfetch_collie_client.sequence import Sequence
 
 from goodfetch_foxhound.generated.models import (
     Export as WireExport,
@@ -45,7 +44,7 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.portal import PrivateLoop
-    from goodfetch_collie_client.sequence import AsyncSequence
+    from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 
 __all__ = ["AsyncExport", "AsyncStaticExport", "Export", "StaticExport"]
 
@@ -255,11 +254,11 @@ class Export:
             FileWriteFailedError: Storage failed while writing the file.
             ClosedError: The Connection is closed.
         """
-        async_export = self._async_export
-        try:
-            return self._loop.call(lambda: async_export.save_as(path))
-        except LoopStopped:
-            raise closed_error("export.save_as") from None
+        return call_sync(
+            self._loop,
+            "export.save_as",
+            functools.partial(self._async_export.save_as, path),
+        )
 
     def stream(self) -> Sequence[bytes]:
         """Streams this Export's bytes in order, read with `for` (ADR 0116).
@@ -276,16 +275,7 @@ class Export:
         Raises:
             ClosedError: The Run or its Connection is closed; nothing is sent.
         """
-        async_export = self._async_export
-
-        async def opening() -> AsyncSequence[bytes]:
-            return async_export.stream()
-
-        try:
-            sequence = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("export.stream") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("export.stream"))
+        return open_sequence(self._loop, "export.stream", self._async_export.stream)
 
 
 @final
@@ -455,8 +445,8 @@ class StaticExport:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        async_export = self._async_export
-        try:
-            return self._loop.call(lambda: async_export.save_as(path))
-        except LoopStopped:
-            raise closed_error("static_export.save_as") from None
+        return call_sync(
+            self._loop,
+            "static_export.save_as",
+            functools.partial(self._async_export.save_as, path),
+        )

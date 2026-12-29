@@ -9,8 +9,10 @@ import {
   toWire,
   type ClientConnection,
 } from "@goodfetch/collie-client/runtime";
+import { ActiveAttempts, AttemptRunner } from "./attempt.ts";
 import { Crawl } from "./crawl.ts";
-import { CrawlRun, handleHook, handleRequest, type CrawlHost } from "./crawl-run.ts";
+import type { CrawlReadHost } from "./crawl-reads.ts";
+import { CrawlRun } from "./crawl-run.ts";
 import {
   type CrawlHookHandleParams,
   type CrawlRequestHandleParams,
@@ -128,11 +130,8 @@ async function serveRun(runId: string): Promise<void> {
     process.exit(1);
   }
   const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
-  const crawlHost: CrawlHost = {
-    connection,
-    calls,
-    forget: () => {},
-  };
+  const crawlHost: CrawlReadHost = { connection, calls };
+  const attempts = new ActiveAttempts();
   const run = await connection.startRun<CrawlRun>(
     "crawl.serve",
     () =>
@@ -142,13 +141,19 @@ async function serveRun(runId: string): Promise<void> {
         startedAs: "resumed",
         needs: "foxhound",
       }),
-    (host, started) => new CrawlRun(host, started, crawl, crawlHost, true),
+    (host, started) => new CrawlRun(host, started, crawl, crawlHost, { detached: true, attempts }),
   );
   activeRun = run;
+  const runner = new AttemptRunner({
+    runId: run.id(),
+    crawl,
+    crawlHost,
+    attempts,
+    run,
+  });
 
   connection.serve("crawl_request.handle", async (params, signal) =>
-    handleRequest(
-      run,
+    runner.handleRequest(
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine requests are not validated beyond `hello`'s protocol version (STYLE.md).
       fromWire(
         params,
@@ -160,8 +165,7 @@ async function serveRun(runId: string): Promise<void> {
   );
   connection.serve("crawl_hook.handle", async (params, signal) =>
     toWire(
-      await handleHook(
-        run,
+      await runner.handleHook(
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine requests are not validated beyond `hello`'s protocol version (STYLE.md).
         fromWire(
           params,

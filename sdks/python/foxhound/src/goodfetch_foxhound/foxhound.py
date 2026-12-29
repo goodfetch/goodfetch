@@ -25,7 +25,6 @@ from goodfetch_collie_client._sdk_handlers import (
     serve_async_handlers,
     serve_sync_handlers,
 )
-from goodfetch_collie_client.connection import ClientConnection, closed_error
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES as COLLIE_ERROR_CLASSES,
@@ -36,7 +35,7 @@ from goodfetch_collie_client.generated.operations import (
 from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.portal import LoopStopped, PrivateLoop
+from goodfetch_collie_client.portal import PrivateLoop, call_sync
 from goodfetch_collie_client.product_connection import (
     ProductPackage,
     open_engine,
@@ -98,6 +97,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
 
     from anyio.abc import ByteStream
+    from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.engine_choice import EngineChoice
     from goodfetch_collie_client.generated.models import (
         FormatsRequest,
@@ -785,11 +785,6 @@ class Foxhound(Connection):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        warn_entry(
-            "crawl.start",
-            FOXHOUND_EXPERIMENTAL_OPERATIONS,
-            FOXHOUND_DEPRECATED_OPERATIONS,
-        )
         starting = functools.partial(
             self._crawls.start_threaded,
             self._loop,
@@ -809,10 +804,16 @@ class Foxhound(Connection):
             on_dispatch=on_dispatch,
             caller_site=None if settings is None else capture_caller_site(),
         )
-        try:
-            return self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("crawl.start") from None
+        return call_sync(
+            self._loop,
+            "crawl.start",
+            starting,
+            warn=(
+                "crawl.start",
+                FOXHOUND_EXPERIMENTAL_OPERATIONS,
+                FOXHOUND_DEPRECATED_OPERATIONS,
+            ),
+        )
 
     def read(
         self,
@@ -852,10 +853,7 @@ class Foxhound(Connection):
             recording=recording,
             caller_site=None if settings is None else capture_caller_site(),
         )
-        try:
-            return self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("crawl.read") from None
+        return call_sync(self._loop, "crawl.read", reading)
 
     def map(
         self,
@@ -890,10 +888,7 @@ class Foxhound(Connection):
             timeout=timeout,
             settings=settings,
         )
-        try:
-            return self._loop.call(mapping)
-        except LoopStopped:
-            raise closed_error("crawl.map") from None
+        return call_sync(self._loop, "crawl.map", mapping)
 
     def open_crawl_run(self, run_id: str) -> CrawlRunView:
         """Opens a read-only view of a crawl Run by its ID, with no round trip.
@@ -906,10 +901,7 @@ class Foxhound(Connection):
             self._connection.ensure_open("open_crawl_run")
             return AsyncCrawlRunView(self._connection, run_id)
 
-        try:
-            view = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("open_crawl_run") from None
+        view = call_sync(self._loop, "open_crawl_run", opening)
         return CrawlRunView(self._loop, view)
 
     def start_batch(
@@ -949,10 +941,7 @@ class Foxhound(Connection):
             detached=detached,
             caller_site=None if settings is None else capture_caller_site(),
         )
-        try:
-            run = self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("batch.start") from None
+        run = call_sync(self._loop, "batch.start", starting)
         return BatchRun(self._loop, run)
 
     def compare_quality(
@@ -968,10 +957,7 @@ class Foxhound(Connection):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         comparing = functools.partial(_async_compare_quality, self._connection, params)
-        try:
-            return self._loop.call(comparing)
-        except LoopStopped:
-            raise closed_error("run.compare_quality") from None
+        return call_sync(self._loop, "run.compare_quality", comparing)
 
     def open_batch(self, run_id: str) -> BatchView:
         """Opens a read-only view of an indexed batch Run by its ID.
@@ -984,10 +970,7 @@ class Foxhound(Connection):
             self._connection.ensure_open("open_batch")
             return AsyncBatchView(self._connection, run_id)
 
-        try:
-            view = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("open_batch") from None
+        view = call_sync(self._loop, "open_batch", opening)
         return BatchView(self._loop, view)
 
 

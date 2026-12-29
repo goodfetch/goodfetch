@@ -14,17 +14,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, NoReturn, Protocol, TypeVar
 
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.handles import (
     AsyncSchedule as _AsyncScheduleMembers,
 )
 from goodfetch_collie_client.generated.handles import Schedule as _ScheduleMembers
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.markers import warn_experimental
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import call_sync
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Mapping
     from datetime import datetime, timedelta
 
     from pydantic import BaseModel, JsonValue
@@ -53,7 +52,6 @@ __all__ = [
 ]
 
 _Schedule = TypeVar("_Schedule", "AsyncSchedule", "Schedule")
-_Result = TypeVar("_Result")
 
 _TIMEOUT_SETTING = "timeout.wait"
 """The setting each Schedule call's own `timeout` sets."""
@@ -236,8 +234,10 @@ class Schedules:
         """
         operation = "schedule.create"
         warn_experimental(operation)
-        created = self._on_loop(
-            operation, functools.partial(_create, self._host, definition, timeout)
+        created = call_sync(
+            self._loop,
+            operation,
+            functools.partial(_create, self._host, definition, timeout),
         )
         return CreatedSchedule(
             self._schedule_of(created.schedule_id), tuple(created.warnings)
@@ -255,7 +255,9 @@ class Schedules:
         """
         operation = "schedule.list"
         warn_experimental(operation)
-        return self._on_loop(operation, functools.partial(_list, self._host, timeout))
+        return call_sync(
+            self._loop, operation, functools.partial(_list, self._host, timeout)
+        )
 
     def get(
         self, id: str, *, timeout: timedelta | NotGiven | None = not_given
@@ -270,8 +272,8 @@ class Schedules:
         """
         operation = "schedule.get"
         warn_experimental(operation)
-        info = self._on_loop(
-            operation, functools.partial(_get, self._host, id, timeout)
+        info = call_sync(
+            self._loop, operation, functools.partial(_get, self._host, id, timeout)
         )
         return self._schedule_of(info.schedule_id)
 
@@ -296,7 +298,8 @@ class Schedules:
         """
         operation = "schedule.preview"
         warn_experimental(operation)
-        return self._on_loop(
+        return call_sync(
+            self._loop,
             operation,
             functools.partial(
                 _preview, self._host, trigger, time_zone, after, count, timeout
@@ -308,16 +311,6 @@ class Schedules:
         return Schedule(
             _SyncScheduleHost(self._loop, _AsyncScheduleHost(self._host, id))
         )
-
-    def _on_loop(
-        self, operation: str, function: Callable[[], Awaitable[_Result]]
-    ) -> _Result:
-        """Runs `function` on the private loop; `closed` once the loop stopped."""
-        try:
-            return self._loop.call(function)
-        except LoopStopped:
-            # Its Connection closed before stopping the loop.
-            raise closed_error(operation) from None
 
 
 async def _create(
@@ -512,23 +505,21 @@ class _SyncScheduleHost:
         self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
     ) -> object:
         """Sends one call on the private loop and waits for its result."""
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._host.call, operation, params, timeout_setting=timeout_setting
-                )
-            )
-        except LoopStopped:
-            # Its Connection closed before stopping the loop.
-            raise closed_error(operation) from None
+        return call_sync(
+            self._loop,
+            operation,
+            functools.partial(
+                self._host.call, operation, params, timeout_setting=timeout_setting
+            ),
+        )
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call on the private loop and waits for its result."""
-        try:
-            return self._loop.call(functools.partial(self._host.raw, operation, params))
-        except LoopStopped:
-            # Its Connection closed before stopping the loop.
-            raise closed_error(operation) from None
+        return call_sync(
+            self._loop,
+            operation,
+            functools.partial(self._host.raw, operation, params),
+        )
 
     def child(self, id: object) -> NoReturn:
         """A Schedule opens no value."""

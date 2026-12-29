@@ -14,7 +14,6 @@ import functools
 from typing import TYPE_CHECKING, Any, cast
 
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.models import (
     Lifecycle,
     Product,
@@ -32,7 +31,7 @@ from goodfetch_collie_client.markers import (
     warn_entry,
     warn_experimental,
 )
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import call_sync
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.settings import settings_on_wire
@@ -566,10 +565,11 @@ class BatchRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         items = list(inputs)
-        try:
-            return self._loop.call(functools.partial(self._batch_run.append, items))
-        except LoopStopped:
-            raise closed_error("batch.append") from None
+        return call_sync(
+            self._loop,
+            "batch.append",
+            functools.partial(self._batch_run.append, items),
+        )
 
     def deliveries(
         self,
@@ -586,18 +586,17 @@ class BatchRun(Run):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._batch_run.deliveries,
-                    after=after,
-                    limit=limit,
-                    max_bytes=max_bytes,
-                    wait=wait,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("batch.deliver") from None
+        return call_sync(
+            self._loop,
+            "batch.deliver",
+            functools.partial(
+                self._batch_run.deliveries,
+                after=after,
+                limit=limit,
+                max_bytes=max_bytes,
+                wait=wait,
+            ),
+        )
 
     def snapshot(
         self,
@@ -617,21 +616,20 @@ class BatchRun(Run):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._batch_run.snapshot,
-                    through_delivery=through_delivery,
-                    through_digest=through_digest,
-                    through_positions=through_positions,
-                    after_position=after_position,
-                    continue_from=continue_from,
-                    limit=limit,
-                    max_bytes=max_bytes,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("batch.snapshot") from None
+        return call_sync(
+            self._loop,
+            "batch.snapshot",
+            functools.partial(
+                self._batch_run.snapshot,
+                through_delivery=through_delivery,
+                through_digest=through_digest,
+                through_positions=through_positions,
+                after_position=after_position,
+                continue_from=continue_from,
+                limit=limit,
+                max_bytes=max_bytes,
+            ),
+        )
 
     def retry(
         self,
@@ -648,17 +646,16 @@ class BatchRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         pos_list = None if positions is None else list(positions)
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._batch_run.retry,
-                    positions=pos_list,
-                    blocked=blocked,
-                    settings=settings,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("batch.retry") from None
+        return call_sync(
+            self._loop,
+            "batch.retry",
+            functools.partial(
+                self._batch_run.retry,
+                positions=pos_list,
+                blocked=blocked,
+                settings=settings,
+            ),
+        )
 
     def finish(
         self, *, timeout: timedelta | NotGiven | None = not_given
@@ -678,12 +675,11 @@ class BatchRun(Run):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(self._batch_run.finish, timeout=timeout)
-            )
-        except LoopStopped:
-            raise closed_error("run.finish") from None
+        return call_sync(
+            self._loop,
+            "run.finish",
+            functools.partial(self._batch_run.finish, timeout=timeout),
+        )
 
     def stop(
         self,
@@ -705,16 +701,15 @@ class BatchRun(Run):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._batch_run.stop,
-                    expected_instance=expected_instance,
-                    timeout=timeout,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("run.stop") from None
+        return call_sync(
+            self._loop,
+            "run.stop",
+            functools.partial(
+                self._batch_run.stop,
+                expected_instance=expected_instance,
+                timeout=timeout,
+            ),
+        )
 
     def report(self) -> CrawlRunReport:
         """Reads the batch Run's report (`run.report`).
@@ -729,10 +724,7 @@ class BatchRun(Run):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(self._batch_run.report)
-        except LoopStopped:
-            raise closed_error("run.report") from None
+        return call_sync(self._loop, "run.report", self._batch_run.report)
 
     def progress(self) -> Sequence[CrawlRunProgress]:
         """Follows the batch Run's progress (`run.progress`).
@@ -877,18 +869,17 @@ class BatchView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._batch_view.deliveries,
-                    after=after,
-                    limit=limit,
-                    max_bytes=max_bytes,
-                    wait=wait,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("batch.deliver") from None
+        return call_sync(
+            self._loop,
+            "batch.deliver",
+            functools.partial(
+                self._batch_view.deliveries,
+                after=after,
+                limit=limit,
+                max_bytes=max_bytes,
+                wait=wait,
+            ),
+        )
 
     def snapshot(
         self,
@@ -908,21 +899,20 @@ class BatchView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._batch_view.snapshot,
-                    through_delivery=through_delivery,
-                    through_digest=through_digest,
-                    through_positions=through_positions,
-                    after_position=after_position,
-                    continue_from=continue_from,
-                    limit=limit,
-                    max_bytes=max_bytes,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("batch.snapshot") from None
+        return call_sync(
+            self._loop,
+            "batch.snapshot",
+            functools.partial(
+                self._batch_view.snapshot,
+                through_delivery=through_delivery,
+                through_digest=through_digest,
+                through_positions=through_positions,
+                after_position=after_position,
+                continue_from=continue_from,
+                limit=limit,
+                max_bytes=max_bytes,
+            ),
+        )
 
     def report(self) -> CrawlRunReport:
         """Reads the batch Run's report (`run.report`).

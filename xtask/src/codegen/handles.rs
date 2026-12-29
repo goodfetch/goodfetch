@@ -752,6 +752,8 @@ pub(super) enum Wrapped {
     Checkpoint,
     /// A Run's `RunTrace` with `saveAs` / `stream` (ADRs 0102 and 0116).
     RunTrace,
+    /// A Lent page's `CdpEndpoint` / `CDPEndpoint` (ADR 0089).
+    CdpEndpoint,
 }
 
 /// The type of a page's response, which a member answering it wraps.
@@ -760,6 +762,8 @@ pub(super) const PAGE_RESPONSE: &str = "PageResponse";
 pub(super) const RUN_CHECKPOINT: &str = "Checkpoint";
 /// The type of a Run's trace copy, which a member answering it wraps.
 pub(super) const RUN_TRACE: &str = "RunTrace";
+/// The type of a Lent page's endpoint answer, which `page.lend` wraps.
+pub(super) const CDP_ENDPOINT_OPENED: &str = "CdpEndpointOpened";
 
 /// What hand-written class `operation`'s member in `form` wraps its answer in,
 /// if any.
@@ -783,6 +787,7 @@ fn wrapped_kind(
         Some(PAGE_RESPONSE) => Some(Wrapped::Response),
         Some(RUN_CHECKPOINT) => Some(Wrapped::Checkpoint),
         Some(RUN_TRACE) => Some(Wrapped::RunTrace),
+        Some(CDP_ENDPOINT_OPENED) => Some(Wrapped::CdpEndpoint),
         _ => None,
     }
 }

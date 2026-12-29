@@ -90,11 +90,12 @@ export type CompletenessReasonCode = "failed" | "stopped" | (string & {});
 /**
  * A `edge_handler_kind`, a type both Products share (ADR 0095): Collie's values below; a value this package does not know is kept as received (ADR 0079).
  *
+ * - `lent_page`: Lending a page through `page.lend()` (ADR 0089).
  * - `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
  * - `plugin`: A Plugin kind's SDK handler map on `connect()`.
  * - `resolve_secret`: A `resolveSecret` callback on `connect()`.
  */
-export type EdgeHandlerKind = "model_provider" | "plugin" | "resolve_secret" | (string & {});
+export type EdgeHandlerKind = "lent_page" | "model_provider" | "plugin" | "resolve_secret" | (string & {});
 
 /**
  * A `limit_scope`, a type both Products share (ADR 0095): Collie's values below; a value this package does not know is kept as received (ADR 0079).

@@ -264,6 +264,7 @@ fn every_field_records_the_minor_that_added_it() {
 #[case::plugin(EdgeHandlerKind::PLUGIN, "plugin")]
 #[case::model_provider(EdgeHandlerKind::MODEL_PROVIDER, "model_provider")]
 #[case::resolve_secret(EdgeHandlerKind::RESOLVE_SECRET, "resolve_secret")]
+#[case::lent_page(EdgeHandlerKind::LENT_PAGE, "lent_page")]
 fn edge_handler_kind_carries_collies_values(#[case] kind: EdgeHandlerKind, #[case] wire: &str) {
     assert_eq!(kind.as_str(), wire);
     assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire));
@@ -289,7 +290,10 @@ fn edge_handler_kind_is_an_open_value_type_that_keeps_other_products_values() {
         .iter()
         .filter_map(|member| member.get("const").and_then(serde_json::Value::as_str))
         .collect();
-    assert_eq!(values, vec!["plugin", "model_provider", "resolve_secret"]);
+    assert_eq!(
+        values,
+        vec!["plugin", "model_provider", "resolve_secret", "lent_page"]
+    );
 }
 
 #[rstest]

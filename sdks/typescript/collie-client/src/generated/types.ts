@@ -378,14 +378,34 @@ export type Asked = true;
  * via the `definition` "AttachCutReason".
  */
 export type AttachCutReason =
-  "lease_lost" | "lease_released" | "unconfirmed" | "closed" | "browser_close" | "client_disconnected" | "page_closed";
+  | "lease_lost"
+  | "lease_released"
+  | "unconfirmed"
+  | "closed"
+  | "browser_close"
+  | "client_disconnected"
+  | "page_closed"
+  | "run_ended";
 /**
- * Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).
+ * Why a raw CDP attach (`page.lend()`) ended (ADRs 0003, 0079 and 0089),
+ * open: a newer engine may report a reason this version does not know,
+ * which a reader keeps as received.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `closed`: Closed explicitly via `cdp_endpoint.close()` (ADR 0089).
+ * - `lease`: The work item's lease ended (ADR 0089).
+ * - `lease_lost`: The work item's lease ran out before its attempt ended (ADR 0003).
+ * - `lease_released`: The work item's attempt ended and released its lease (ADR 0003).
+ * - `page_closed`: The lent page (or its Session) closed (ADR 0089).
+ * - `run_ended`: The Run ended while the attach was open (ADR 0089).
+ * - `unconfirmed`: The attach's cut could not be confirmed against the lease (for example, a Browser host's link dropped or its fail-safe timer expired, or the engine crashed while the attach was open; ADR 0003).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AttachEndReason".
  */
-export type AttachEndReason = "lease_lost" | "lease_released" | "unconfirmed";
+export type AttachEndReason =
+  "closed" | "lease" | "lease_lost" | "lease_released" | "page_closed" | "run_ended" | "unconfirmed" | (string & {});
 /**
  * Why a Plugin artifact's provenance attestation was refused (ADR 0033,
  * issue 916).
@@ -1605,18 +1625,19 @@ export type DialogId = string;
  */
 export type DownloadId = string;
 /**
- * What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.
+ * What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`, `lent_page`), or another Product's or a newer engine's, which a reader keeps as received.
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
  *
  * - `plugin`: A Plugin kind's SDK handler map on `connect()`.
  * - `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
  * - `resolve_secret`: A `resolveSecret` callback on `connect()`.
+ * - `lent_page`: Lending a page through `page.lend()` (ADR 0089).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EdgeHandlerKind".
  */
-export type EdgeHandlerKind = "plugin" | "model_provider" | "resolve_secret" | (string & {});
+export type EdgeHandlerKind = "plugin" | "model_provider" | "resolve_secret" | "lent_page" | (string & {});
 /**
  * The edge or serverless runtime a program runs on (ADR 0049), told by its marker.
  *
@@ -4236,14 +4257,15 @@ export interface ArtifactUnavailableOfflineDetails {
 }
 /**
  * What `attach_ended` details: why the raw CDP attach ended and, when bound
- * to a crawl work item, its ID (ADR 0003).
+ * to a crawl work item, its ID (ADRs 0003 and 0089).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AttachEndedDetails".
  */
 export interface AttachEndedDetails {
   /**
-   * Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`).
+   * Why the attach ended (`closed`, `lease`, `lease_lost`, `lease_released`,
+   * `page_closed`, `run_ended`, `unconfirmed`, open).
    */
   reason: AttachEndReason;
   /**
@@ -8237,7 +8259,7 @@ export interface DragToParams {
 export interface EdgeHandlersUnsupportedDetails {
   /**
    * What kind of handler was refused (an open value type; Collie's values
-   * are `plugin`, `model_provider` and `resolve_secret`).
+   * are `plugin`, `model_provider`, `resolve_secret` and `lent_page`).
    */
   handlerKind: EdgeHandlerKind;
   /**

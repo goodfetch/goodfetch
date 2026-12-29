@@ -2338,3 +2338,138 @@ fn reconciled_get_targets_popup_auto_attaches_and_announces_once_without_duplica
     });
     fake.shutdown();
 }
+
+/// Lending WebSocket sends RFC 6455 `CloseFrame` with Policy (1008) and the
+/// ending reason (`closed`, `page_closed`, `run_ended`) when the endpoint
+/// closes, the page closes, or the Run finishes (ADR 0089; issue 1323).
+/// Covers: `story:11-142`, `operation:page.lend`, `operation:cdp_endpoint.close`
+#[test]
+fn lending_websocket_sends_close_reason_on_close_page_close_and_run_end() {
+    async fn wait_close_frame(
+        ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+    ) -> (
+        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode,
+        String,
+    ) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = ws.next().await {
+                match item {
+                    Ok(Message::Close(Some(frame))) => return frame,
+                    Ok(_) => {}
+                    Err(err) => panic!("WebSocket error before close frame: {err}"),
+                }
+            }
+            panic!("WebSocket closed without a CloseFrame");
+        })
+        .await
+        .expect("timed out waiting for WebSocket CloseFrame");
+        (frame.code, frame.reason.to_string())
+    }
+
+    let cdp = CertifiedFakeCdp::new();
+    let fake = start_lending_fake(cdp);
+    let env = TestEnv::new();
+    let home = env.folder().to_path_buf();
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 1. `cdp_endpoint.close()` -> CloseFrame(Policy, "closed")
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let eid1 = lent1["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url1 = lent1["result"]["url"].as_str().unwrap().to_owned();
+            let auth1 = lent1["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws1 = ws_connect_with_host(&url1, Some(&auth1), None, None)
+                .await
+                .expect("connect lend 1");
+            let closed1 = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid1 }))
+                .await;
+            assert!(closed1.get("result").is_some(), "close 1: {closed1}");
+            let (code1, reason1) = wait_close_frame(&mut ws1).await;
+            assert_eq!(
+                code1,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+            );
+            assert_eq!(reason1, "closed");
+            drop(ws1);
+
+            // 2. `page.close()` -> CloseFrame(Policy, "page_closed")
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let url2 = lent2["result"]["url"].as_str().unwrap().to_owned();
+            let auth2 = lent2["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws2 = ws_connect_with_host(&url2, Some(&auth2), None, None)
+                .await
+                .expect("connect lend 2");
+            let page_closed = rpc.call("page.close", json!({ "page_id": p1 })).await;
+            assert!(
+                page_closed.get("result").is_some(),
+                "page.close: {page_closed}"
+            );
+            let (code2, reason2) = wait_close_frame(&mut ws2).await;
+            assert_eq!(
+                code2,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+            );
+            assert_eq!(reason2, "page_closed");
+            drop(ws2);
+
+            // 3. `run.finish()` -> CloseFrame(Policy, "run_ended")
+            let p2 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let lent3 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            let url3 = lent3["result"]["url"].as_str().unwrap().to_owned();
+            let auth3 = lent3["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws3 = ws_connect_with_host(&url3, Some(&auth3), None, None)
+                .await
+                .expect("connect lend 3");
+            let finished = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            assert!(finished.get("result").is_some(), "run.finish: {finished}");
+            let (code3, reason3) = wait_close_frame(&mut ws3).await;
+            assert_eq!(
+                code3,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+            );
+            assert_eq!(reason3, "run_ended");
+            drop(ws3);
+
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(&home)
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}

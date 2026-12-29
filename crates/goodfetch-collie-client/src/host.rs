@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use goodfetch_protocol::page::cdp_session::{
     CDP_SESSION_CLOSE, CdpSessionCloseParams, CdpSessionId,
 };
+use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointId};
 use goodfetch_protocol::page::session::{SESSION_CLOSE, SessionParams};
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
 use goodfetch_protocol::page::{BodyHandle, Locator, PageAttempt, PageId, SessionId};
@@ -583,6 +584,20 @@ impl Held for CdpSessionId {
             "CDP session",
             self.0.clone(),
             CDP_SESSION_CLOSE.name,
+            &params,
+        ))
+    }
+}
+
+impl Held for CdpEndpointId {
+    fn dropped(&self) -> Option<Dropped> {
+        let params = CdpEndpointCloseParams {
+            cdp_endpoint_id: self.clone(),
+        };
+        Some(Dropped::new(
+            "CDP endpoint",
+            self.0.clone(),
+            CDP_ENDPOINT_CLOSE.name,
             &params,
         ))
     }

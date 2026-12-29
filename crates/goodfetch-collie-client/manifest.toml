@@ -551,9 +551,21 @@ reason = "A Client that cannot read a page body's file streams it through `page.
 entries = ["cdp_session.on"]
 reason = "Issue 1304 adds `CdpSession::on` event streaming to the Rust SDK."
 
-[[unreached]]
-entries = ["cdp_endpoint.close"]
-reason = "Area 11 adds the `CdpEndpoint` handle wrapper (`close()`) to the Rust SDK (ADR 0089)."
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "CdpEndpoint"
+member = "close"
+entry = "cdp_endpoint.close"
+words = ["close"]
+form = "closer"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::CdpEndpoint"
+member = "close"
+entry = "cdp_endpoint.close"
+words = ["close"]
+form = "closer"
 
 [[unreached]]
 entries = ["run.borrow"]

@@ -59,7 +59,7 @@ impl LeaseEnded {
 
 /// Live lease updates delivered to whoever serves a raw CDP attach (the local
 /// lending relay or a Browser host, ADR 0003).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachLeaseSignal {
     /// The work item's lease is active with `remaining` time from the moment
     /// this update was emitted (both on grant and on each renewal).

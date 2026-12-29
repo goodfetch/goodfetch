@@ -1301,6 +1301,7 @@ collie_edge_handler_kinds! {
     PLUGIN = "plugin": "A Plugin kind's SDK handler map on `connect()`.";
     MODEL_PROVIDER = "model_provider": "A Model provider SDK handler map (`modelProviders`) on `connect()`.";
     RESOLVE_SECRET = "resolve_secret": "A `resolveSecret` callback on `connect()`.";
+    LENT_PAGE = "lent_page": "Lending a page through `page.lend()` (ADR 0089).";
 }
 
 impl JsonSchema for EdgeHandlerKind {
@@ -1314,7 +1315,7 @@ impl JsonSchema for EdgeHandlerKind {
             .map(|value| (value.name.to_owned(), value.description))
             .collect();
         open_schema(
-            "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.",
+            "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`, `lent_page`), or another Product's or a newer engine's, which a reader keeps as received.",
             &values,
         )
     }
@@ -1324,7 +1325,7 @@ impl JsonSchema for EdgeHandlerKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EdgeHandlersUnsupportedDetails {
     /// What kind of handler was refused (an open value type; Collie's values
-    /// are `plugin`, `model_provider` and `resolve_secret`).
+    /// are `plugin`, `model_provider`, `resolve_secret` and `lent_page`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub handler_kind: EdgeHandlerKind,
     /// The edge runtime the program runs on.

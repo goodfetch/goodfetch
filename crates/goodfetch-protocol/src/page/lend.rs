@@ -14,6 +14,7 @@ use crate::catalog::{
     ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind, Reach, Stability,
     schema_of,
 };
+use crate::open_value::UnknownValue;
 
 /// A lending endpoint opened on a page via `page.lend`.
 #[derive(
@@ -69,28 +70,43 @@ pub struct SessionReservedDetails {
     pub session_id: SessionId,
 }
 
-/// Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Why a raw CDP attach (`page.lend()`) ended (ADRs 0003, 0079 and 0089),
+/// open: a newer engine may report a reason this version does not know,
+/// which a reader keeps as received.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(extend("open" = true), transform = crate::open_value::known_members)]
+#[non_exhaustive]
 pub enum AttachEndReason {
-    /// The work item's lease ran out before its attempt ended.
+    /// Closed explicitly via `cdp_endpoint.close()` (ADR 0089).
+    Closed,
+    /// The work item's lease ended (ADR 0089).
+    Lease,
+    /// The work item's lease ran out before its attempt ended (ADR 0003).
     LeaseLost,
-    /// The work item's attempt ended and released its lease.
+    /// The work item's attempt ended and released its lease (ADR 0003).
     LeaseReleased,
+    /// The lent page (or its Session) closed (ADR 0089).
+    PageClosed,
+    /// The Run ended while the attach was open (ADR 0089).
+    RunEnded,
     /// The attach's cut could not be confirmed against the lease (for example,
     /// a Browser host's link dropped or its fail-safe timer expired, or the
-    /// engine crashed while the attach was open).
+    /// engine crashed while the attach was open; ADR 0003).
     Unconfirmed,
+    /// A reason a newer engine sent that this version does not know (ADR 0079).
+    #[serde(untagged)]
+    #[schemars(skip)]
+    Unknown(UnknownValue),
 }
 
 impl AttachEndReason {
-    /// Wire and Audit log string form of this cut reason.
+    /// Wire and Audit log string form of this end reason.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
-            Self::LeaseLost => "lease_lost",
-            Self::LeaseReleased => "lease_released",
-            Self::Unconfirmed => "unconfirmed",
+            Self::Unknown(value) => value.as_str(),
+            known => crate::wire_name::of(known),
         }
     }
 }
@@ -100,18 +116,22 @@ pub use crate::run::AttachCutReason;
 impl From<AttachEndReason> for AttachCutReason {
     fn from(reason: AttachEndReason) -> Self {
         match reason {
-            AttachEndReason::LeaseLost => Self::LeaseLost,
+            AttachEndReason::Closed => Self::Closed,
+            AttachEndReason::Lease | AttachEndReason::LeaseLost => Self::LeaseLost,
             AttachEndReason::LeaseReleased => Self::LeaseReleased,
-            AttachEndReason::Unconfirmed => Self::Unconfirmed,
+            AttachEndReason::PageClosed => Self::PageClosed,
+            AttachEndReason::RunEnded => Self::RunEnded,
+            AttachEndReason::Unconfirmed | AttachEndReason::Unknown(_) => Self::Unconfirmed,
         }
     }
 }
 
 /// What `attach_ended` details: why the raw CDP attach ended and, when bound
-/// to a crawl work item, its ID (ADR 0003).
+/// to a crawl work item, its ID (ADRs 0003 and 0089).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AttachEndedDetails {
-    /// Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`).
+    /// Why the attach ended (`closed`, `lease`, `lease_lost`, `lease_released`,
+    /// `page_closed`, `run_ended`, `unconfirmed`, open).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub reason: AttachEndReason,
     /// The crawl work item whose lease bounded this attach, if any.
@@ -120,11 +140,11 @@ pub struct AttachEndedDetails {
     pub work_item_id: Option<String>,
 }
 
-/// A lease-bound raw CDP attach ended because its work item's lease ended or
-/// could no longer be confirmed (ADRs 0003, 0087 and 0089).
+/// A raw CDP attach ended (`closed`, `lease`, `lease_lost`, `lease_released`,
+/// `page_closed`, `run_ended`, `unconfirmed`, open; ADRs 0003, 0087 and 0089).
 pub const ATTACH_ENDED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "attach_ended",
-    description: "The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).",
+    description: "The raw CDP attach (`page.lend()`) ended (`closed`, `lease`, `lease_lost`, `lease_released`, `page_closed`, `run_ended`, or `unconfirmed`), including when a work item's lease ended while waiting for the Session's other work items to finish (ADRs 0003 and 0089).",
     group: ErrorGroup::Refused,
     retryable: false,
     exit_code: None,
@@ -176,3 +196,54 @@ pub const CDP_ENDPOINT_CLOSE: Operation = Operation {
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::{AttachCutReason, AttachEndReason, AttachEndedDetails};
+
+    #[rstest]
+    #[case::closed(AttachEndReason::Closed, "closed")]
+    #[case::lease(AttachEndReason::Lease, "lease")]
+    #[case::lease_lost(AttachEndReason::LeaseLost, "lease_lost")]
+    #[case::lease_released(AttachEndReason::LeaseReleased, "lease_released")]
+    #[case::page_closed(AttachEndReason::PageClosed, "page_closed")]
+    #[case::run_ended(AttachEndReason::RunEnded, "run_ended")]
+    #[case::unconfirmed(AttachEndReason::Unconfirmed, "unconfirmed")]
+    fn attach_end_reason_known_values_round_trip(
+        #[case] reason: AttachEndReason,
+        #[case] wire: &str,
+    ) {
+        assert_eq!(reason.as_str(), wire);
+        assert_eq!(serde_json::to_value(&reason).unwrap(), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<AttachEndReason>(json!(wire)).unwrap(),
+            reason
+        );
+    }
+
+    #[test]
+    fn attach_end_reason_is_open_and_preserves_unknown_values_and_details() {
+        let future: AttachEndReason = serde_json::from_value(json!("future_reason")).unwrap();
+        assert_eq!(future.as_str(), "future_reason");
+        assert_eq!(
+            serde_json::to_value(&future).unwrap(),
+            json!("future_reason")
+        );
+
+        let details: AttachEndedDetails =
+            serde_json::from_value(json!({ "reason": "run_ended" })).unwrap();
+        assert_eq!(details.reason, AttachEndReason::RunEnded);
+        assert_eq!(details.work_item_id, None);
+
+        let schema = schemars::schema_for!(AttachEndReason);
+        assert_eq!(schema.get("open"), Some(&json!(true)));
+        assert_eq!(
+            AttachCutReason::parse("run_ended"),
+            Some(AttachCutReason::RunEnded)
+        );
+        assert_eq!(AttachCutReason::RunEnded.as_str(), "run_ended");
+    }
+}

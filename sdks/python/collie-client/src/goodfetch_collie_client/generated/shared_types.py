@@ -100,12 +100,13 @@ received (ADR 0079).
 - `stopped`: It stopped before its end, `incomplete`; a crawl's counts the requests it left.
 """
 
-EdgeHandlerKind: TypeAlias = Literal["model_provider", "plugin", "resolve_secret"] | str
+EdgeHandlerKind: TypeAlias = Literal["lent_page", "model_provider", "plugin", "resolve_secret"] | str
 """A `edge_handler_kind`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
 received (ADR 0079).
 
+- `lent_page`: Lending a page through `page.lend()` (ADR 0089).
 - `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
 - `plugin`: A Plugin kind's SDK handler map on `connect()`.
 - `resolve_secret`: A `resolveSecret` callback on `connect()`.

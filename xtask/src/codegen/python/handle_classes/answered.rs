@@ -98,6 +98,9 @@ pub(super) fn returned(
             );
             match response {
                 None => format!("        return {answer}\n"),
+                Some(class) if member.wrapped == Some(Wrapped::CdpEndpoint) => format!(
+                    "        opened = {answer}\n        return {class}(self._host.child(opened.cdp_endpoint_id), opened)\n"
+                ),
                 Some(class) => {
                     let wrap = |value: &str| match (member.wrapped, awaits.is_empty()) {
                         (Some(Wrapped::Checkpoint), false) => {

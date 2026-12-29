@@ -216,7 +216,7 @@ export class ArtifactUnavailableOfflineError extends RefusedError<"artifact_unav
 }
 
 /**
- * The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).
+ * The raw CDP attach (`page.lend()`) ended (`closed`, `lease`, `lease_lost`, `lease_released`, `page_closed`, `run_ended`, or `unconfirmed`), including when a work item's lease ended while waiting for the Session's other work items to finish (ADRs 0003 and 0089).
  */
 export class AttachEndedError extends RefusedError<"attach_ended"> {
   /**

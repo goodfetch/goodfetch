@@ -30,6 +30,7 @@ mod ai_work;
 mod answer;
 pub mod blocking;
 mod call;
+mod cdp_endpoint;
 mod connect_timeout;
 mod connection;
 mod connection_type;
@@ -75,6 +76,7 @@ mod webhook;
 pub use ai_work::{AiWorkResult, Ended, PartialOutput};
 pub use answer::Answer;
 pub use call::{Call, Query, Reply};
+pub use cdp_endpoint::CdpEndpoint;
 pub use connect_timeout::ConnectTimeout;
 pub use connection::{ClientConnection, ConnectionRuntime, SaveFile};
 pub use connection_type::Connection;
@@ -96,6 +98,9 @@ pub use goodfetch_protocol::convert::{
     LayoutBlockKind,
 };
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
+pub use goodfetch_protocol::page::lend::{
+    AttachEndReason, AttachEndedDetails, CdpEndpointId, SessionReservedDetails,
+};
 pub use goodfetch_protocol::page::pause::{
     HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
 };

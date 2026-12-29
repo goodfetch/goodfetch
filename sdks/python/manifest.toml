@@ -1382,9 +1382,21 @@ form = "read"
 entries = ["cdp_session.on"]
 reason = "Issue 1304 adds `CDPSession.on` event streaming to the Python SDK."
 
-[[unreached]]
-entries = ["cdp_endpoint.close"]
-reason = "Area 11 adds the `CdpEndpoint` handle wrapper (`close()`) to the Python SDK (ADR 0089)."
+[[member]]
+package = "goodfetch_collie_client.cdp_endpoint"
+receiver = "AsyncCDPEndpoint"
+member = "close"
+entry = "cdp_endpoint.close"
+words = ["close"]
+form = "closer"
+
+[[member]]
+package = "goodfetch_collie_client.cdp_endpoint"
+receiver = "CDPEndpoint"
+member = "close"
+entry = "cdp_endpoint.close"
+words = ["close"]
+form = "closer"
 
 [[unreached]]
 entries = ["run.borrow"]

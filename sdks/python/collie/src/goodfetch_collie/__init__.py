@@ -46,6 +46,7 @@ from goodfetch_collie_client.ai_work import (
     Finished,
     Stopped,
 )
+from goodfetch_collie_client.cdp_endpoint import AsyncCDPEndpoint, CDPEndpoint
 from goodfetch_collie_client.connection import EngineFallback, EngineInfo
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.effect import (
@@ -380,9 +381,11 @@ from goodfetch_collie.collie import AsyncCollie, Collie, Connecting
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import (
         AriaRole,
+        AttachEndedDetails,
         BrowserLaunchParams,
         BrowserLaunchResult,
         CallCancelledDetails,
+        CdpEndpointId,
         ChallengeSolveParams,
         ChallengeSolveResult,
         CheckpointSaved,
@@ -433,6 +436,7 @@ if TYPE_CHECKING:
         SearchQueryResult,
         SecretResolveParams,
         SecretResolveResult,
+        SessionReservedDetails,
         SettingsExplanation,
         SettingsFile,
         SettingsLayer,
@@ -446,6 +450,7 @@ if TYPE_CHECKING:
         WaitedFor,
     )
     from goodfetch_collie_client.generated.open_values import (
+        AttachEndReason,
         CancelledBy,
         ClosedValue,
     )
@@ -477,10 +482,13 @@ if TYPE_CHECKING:
 _LAZY_MODELS = frozenset(
     {
         "AriaRole",
+        "AttachEndReason",
+        "AttachEndedDetails",
         "BrowserLaunchParams",
         "BrowserLaunchResult",
         "CallCancelledDetails",
         "CancelledBy",
+        "CdpEndpointId",
         "ChallengeSolveParams",
         "ChallengeSolveResult",
         "CheckpointSaved",
@@ -532,6 +540,7 @@ _LAZY_MODELS = frozenset(
         "SearchQueryResult",
         "SecretResolveParams",
         "SecretResolveResult",
+        "SessionReservedDetails",
         "SettingsExplanation",
         "SettingsFile",
         "SettingsLayer",
@@ -603,6 +612,7 @@ __all__ = [
     "ArtifactDownloadFailedError",
     "ArtifactUnavailableOfflineError",
     "AsyncBrowserHandler",
+    "AsyncCDPEndpoint",
     "AsyncChallengeHandler",
     "AsyncCheckpoint",
     "AsyncCodeHandler",
@@ -631,6 +641,8 @@ __all__ = [
     "AsyncSecretHandler",
     "AsyncSecretResolver",
     "AsyncSequence",
+    "AttachEndReason",
+    "AttachEndedDetails",
     "AttachEndedError",
     "AuthorityKeyMismatchError",
     "BlockedError",
@@ -650,6 +662,7 @@ __all__ = [
     "BrowserNotInstalledError",
     "BrowserSandboxUnavailableError",
     "CDPCommandRefusedError",
+    "CDPEndpoint",
     "CDPURLNotAllowedError",
     "CDPURLNotBrowserError",
     "CDPURLUnauthorizedError",
@@ -659,6 +672,7 @@ __all__ = [
     "CancelledBy",
     "CapabilityUnavailableError",
     "CatalogTarget",
+    "CdpEndpointId",
     "CertificateChangedError",
     "CertificateExceptionUnsupportedError",
     "CertificateInvalidError",
@@ -957,6 +971,7 @@ __all__ = [
     "SessionExportOpenFailedError",
     "SessionNotSavableError",
     "SessionPersistenceFailedError",
+    "SessionReservedDetails",
     "SessionReservedError",
     "SessionSettings",
     "SettingInvalidError",

@@ -47,7 +47,7 @@ function signStandardWebhookV1(
 describe("@goodfetch/collie-integrations-core", () => {
   test(
     "announces form catalog and Product collie, exposes no kept-off entry, and depends on no Foxhound package",
-    { tags: ["story:11-254", "story:11-257"] },
+    { tags: ["story:11-254", "story:11-257", "story:11-147"] },
     () => {
       expect(INTEGRATION_PRODUCT).toBe("collie");
       expect(INTEGRATION_FORM).toBe("catalog");
@@ -67,6 +67,8 @@ describe("@goodfetch/collie-integrations-core", () => {
       }
       expect(keptOff.has("notification.subscribe")).toBe(true);
       expect(keptOff.has("notification.unsubscribe")).toBe(true);
+      expect(keptOff.has("page.lend")).toBe(true);
+      expect(keptOff.has("cdp_endpoint.close")).toBe(true);
 
       const pkg = readJson(join(REPO_ROOT, "integrations", "collie", "core", "package.json"));
       const deps = pkg["dependencies"];

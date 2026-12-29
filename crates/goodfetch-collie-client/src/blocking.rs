@@ -24,6 +24,7 @@ use crate::answer::Answer;
 use crate::connection::BlockingRuntime;
 use crate::error::Error;
 use crate::field_values::FieldValues;
+pub use cdp_endpoint::CdpEndpoint;
 pub use effect::DeclareEffect;
 pub use identities::Identities;
 pub use key_value_store::{KeyValueStore, KeyValueStoreView};
@@ -34,6 +35,7 @@ pub use selection::{BlockingStartRunOutcome, inspect_runs, start_selection, stop
 pub use start::{HandlerlessStart, Start};
 pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
 
+mod cdp_endpoint;
 mod effect;
 mod identities;
 mod key_value_store;

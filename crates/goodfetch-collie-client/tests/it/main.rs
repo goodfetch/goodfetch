@@ -28,6 +28,7 @@ mod handler_requests;
 mod handlerless_starts;
 mod human_pause;
 mod identities;
+mod lending;
 mod limits;
 mod logging;
 mod navigations;

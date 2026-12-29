@@ -112,6 +112,10 @@ const PAGE_EXCHANGE: &str = "::goodfetch_protocol::page::events::PageExchange";
 /// The ID of the page a `Response` reads its body through.
 const PAGE_ID: &str = "::goodfetch_protocol::page::PageId";
 
+/// The protocol's `CdpEndpointOpened`, which `Page::lend()` wraps in
+/// `crate::CdpEndpoint` (ADR 0089).
+const CDP_ENDPOINT_OPENED: &str = "::goodfetch_protocol::page::lend::CdpEndpointOpened";
+
 /// The protocol's Checkpoint, which a Run's `checkpoint()` answers as the
 /// crate's `Checkpoint` with `save_as` and `stream` (ADRs 0102 and 0116).
 const RUN_CHECKPOINT: &str = "::goodfetch_protocol::run::Checkpoint";
@@ -269,6 +273,8 @@ enum Responds {
     Checkpoint,
     /// It answers an optional `RunTrace`.
     OptionalTrace,
+    /// It answers a `CdpEndpointOpened` wrapped in `CdpEndpoint`.
+    CdpEndpoint,
 }
 
 impl Responds {
@@ -285,6 +291,8 @@ impl Responds {
             Self::Checkpoint
         } else if answered == format!("Option<{RUN_TRACE}>") {
             Self::OptionalTrace
+        } else if answered == CDP_ENDPOINT_OPENED {
+            Self::CdpEndpoint
         } else {
             Self::No
         }
@@ -300,6 +308,7 @@ impl Responds {
             Self::Exchanged => format!("{}::Exchange", twin.builders()),
             Self::Checkpoint => format!("{}::Checkpoint", twin.builders()),
             Self::OptionalTrace => format!("Option<{}::RunTrace>", twin.builders()),
+            Self::CdpEndpoint => format!("{}::CdpEndpoint", twin.builders()),
         }
     }
 
@@ -319,6 +328,11 @@ impl Responds {
             Self::OptionalTrace => {
                 format!("{value}.map(|trace| host.run_trace(trace))")
             }
+            Self::CdpEndpoint => {
+                format!(
+                    "crate::CdpEndpoint::new(host.child({value}.cdp_endpoint_id.clone()), {value})"
+                )
+            }
         }
     }
 
@@ -331,6 +345,7 @@ impl Responds {
             Self::Exchanged => "crate::blocking::Exchange::new",
             Self::Checkpoint => "crate::blocking::Checkpoint::new",
             Self::OptionalTrace => "|answered| answered.map(crate::blocking::RunTrace::new)",
+            Self::CdpEndpoint => "crate::blocking::CdpEndpoint::new",
         }
     }
 }

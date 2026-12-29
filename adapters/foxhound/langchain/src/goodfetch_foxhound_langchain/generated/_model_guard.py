@@ -19,6 +19,7 @@ UNREGISTERED_PRIVILEGED_OPS: frozenset[str] = frozenset(
         "account.create",
         "account.delete",
         "account.update",
+        "cdp_endpoint.close",
         "cert.accept",
         "cert.forget",
         "certs.accept",

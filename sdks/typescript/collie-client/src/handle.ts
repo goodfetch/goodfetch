@@ -8,6 +8,7 @@ import type { RawHost } from "./raw-call.ts";
 // The errors module itself, not the package index, which re-exports the
 // handles that import this module.
 import { SettingInvalidError } from "./generated/errors.ts";
+import type { EdgeRuntime } from "./generated/types.ts";
 
 /** The narrow stream handle `saveFile` and Run copies read from a Connection. */
 export interface HandleStream {
@@ -20,6 +21,7 @@ export interface HandleStream {
 /** The narrow Connection surface Run copies (`Checkpoint`, `RunTrace`) and `saveFile` need. */
 export interface RunCopyConnection {
   engine(): { readonly kind: string };
+  edgeRuntime?(): EdgeRuntime | undefined;
   stream(
     method: string,
     params: unknown,

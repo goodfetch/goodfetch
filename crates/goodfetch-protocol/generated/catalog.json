@@ -41,7 +41,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).",
+      "description": "The raw CDP attach (`page.lend()`) ended (`closed`, `lease`, `lease_lost`, `lease_released`, `page_closed`, `run_ended`, or `unconfirmed`), including when a work item's lease ended while waiting for the Session's other work items to finish (ADRs 0003 and 0089).",
       "details": {
         "$ref": "#/$defs/AttachEndedDetails"
       },
@@ -25476,6 +25476,13 @@
       "name": "learning_switched_off",
       "product": "foxhound",
       "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Lending a page through `page.lend()` (ADR 0089).",
+      "name": "lent_page",
+      "product": "collie",
+      "type": "edge_handler_kind"
     },
     {
       "arrived_in": "0.1",

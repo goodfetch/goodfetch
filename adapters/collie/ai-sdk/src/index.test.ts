@@ -77,7 +77,7 @@ describe("@goodfetch/collie-ai-sdk", () => {
 
   test(
     "offers none of the kept-off operations or granting parameters on any profile",
-    { tags: ["adapter:ai-sdk", "story:11-245"] },
+    { tags: ["adapter:ai-sdk", "story:11-245", "story:11-147"] },
     async () => {
       const connection = stubConnection(async () => ({}));
       const forbiddenToolNames = new Set(
@@ -112,6 +112,7 @@ describe("@goodfetch/collie-ai-sdk", () => {
 
       expect(grantingParamsFound).toEqual([]);
       expect(forbiddenToolNames.has("page_lend")).toBe(true);
+      expect(forbiddenToolNames.has("cdp_endpoint_close")).toBe(true);
       expect(forbiddenToolNames.has("plugin_add")).toBe(true);
       expect(forbiddenToolNames.has("model_set_price")).toBe(true);
       expect(COLLIE_MCP_PROFILES.browser.length).toBeGreaterThan(0);

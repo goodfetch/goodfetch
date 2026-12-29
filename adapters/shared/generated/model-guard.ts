@@ -16,6 +16,7 @@ export const UNREGISTERED_PRIVILEGED_OPS: ReadonlySet<string> = new Set([
   "account.create",
   "account.delete",
   "account.update",
+  "cdp_endpoint.close",
   "cert.accept",
   "cert.forget",
   "certs.accept",

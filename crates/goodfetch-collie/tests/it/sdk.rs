@@ -29,6 +29,7 @@ mod handlerless_starts;
 #[cfg(unix)]
 mod interrupt;
 mod key_value_store;
+mod lending;
 mod limits;
 mod logging;
 mod page;

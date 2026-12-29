@@ -20,7 +20,7 @@ impl ErrorCode {
 
     /// `attach_ended`, in the `refused` group, not retryable.
     ///
-    /// The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).
+    /// The raw CDP attach (`page.lend()`) ended (`closed`, `lease`, `lease_lost`, `lease_released`, `page_closed`, `run_ended`, or `unconfirmed`), including when a work item's lease ended while waiting for the Session's other work items to finish (ADRs 0003 and 0089).
     pub const ATTACH_ENDED: Self = ErrorCode::from_static("attach_ended");
 
     /// `authority_key_mismatch`, in the `refused` group, not retryable.

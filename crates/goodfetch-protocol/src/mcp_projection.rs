@@ -67,6 +67,7 @@ pub const KEPT_OFF_OPERATIONS: &[&str] = &[
     "plan.reject",
     // Page lending & raw storage/cookies
     "page.lend",
+    "cdp_endpoint.close",
     "session.cookies",
     "session.add_cookies",
     "session.clear_cookies",
@@ -813,5 +814,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_lending_op_kept_off(name: &str) {
+        assert!(
+            SDK_ONLY.contains(&name),
+            "`{name}` must remain in `SDK_ONLY`"
+        );
+        assert!(
+            KEPT_OFF_OPERATIONS.contains(&name),
+            "`{name}` must remain in `KEPT_OFF_OPERATIONS`"
+        );
+        let op = find_operation(name);
+        assert_eq!(
+            op.reach,
+            Reach::SdkOnly,
+            "`{name}` must be `Reach::SdkOnly`"
+        );
+        assert!(!is_mcp_eligible(op), "`{name}` must not be MCP-eligible");
+
+        let widened = Operation {
+            reach: Reach::AllSurfaces,
+            ..*op
+        };
+        assert!(
+            !is_mcp_eligible(&widened),
+            "`{name}` must stay refused by MCP/adapter projection even if marked `AllSurfaces`"
+        );
+    }
+
+    fn assert_product_profiles_exclude_lending(product: Product) {
+        for &profile in ProfileName::for_product(product) {
+            for op in profile_operations(product, profile) {
+                assert!(
+                    op.name != "page.lend" && op.name != "cdp_endpoint.close",
+                    "{product:?} profile `{profile:?}` must not expose `{}`",
+                    op.name
+                );
+            }
+            for op in code_mode_operations(product, profile) {
+                assert!(
+                    op.name != "page.lend" && op.name != "cdp_endpoint.close",
+                    "{product:?} Code mode `{profile:?}` must not expose `{}`",
+                    op.name
+                );
+            }
+            let declarations = code_mode_declarations(product, profile);
+            assert!(
+                !declarations.contains("page.lend")
+                    && !declarations.contains("page_lend")
+                    && !declarations.contains("cdp_endpoint.close")
+                    && !declarations.contains("cdp_endpoint_close"),
+                "{product:?} Code mode declarations `{profile:?}` must not mention page.lend or cdp_endpoint.close"
+            );
+        }
+    }
+
+    /// Lending (`page.lend` and `cdp_endpoint.close`) is SDK-only and must
+    /// never appear on any MCP profile, Framework adapter tool table, or
+    /// Code mode declaration — even if its catalog `reach` were widened to
+    /// `AllSurfaces` (ADR 0089, #1323).
+    ///
+    /// Covers: `story:11-147`
+    #[test]
+    fn page_lend_and_cdp_endpoint_close_are_excluded_from_mcp_profiles_adapters_and_code_mode() {
+        assert_lending_op_kept_off("page.lend");
+        assert_lending_op_kept_off("cdp_endpoint.close");
+        assert_product_profiles_exclude_lending(Product::Collie);
+        assert_product_profiles_exclude_lending(Product::Foxhound);
     }
 }

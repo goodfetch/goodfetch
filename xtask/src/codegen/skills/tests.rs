@@ -216,6 +216,31 @@ fn the_generator_fails_a_skill_that_breaks_a_rule(
     assert_eq!(findings, vec![(kind, format!("{source}:{line}"))]);
 }
 
+/// Covers: story:11-240, story:11-147
+#[test]
+fn the_generator_fails_a_skill_mentioning_page_lend_even_when_marked_all_surfaces() {
+    let source = "skills/goodfetch-collie/SKILL.md";
+    let root = workspace(&[(
+        source,
+        &skill(
+            "{{executable}}",
+            "Drives a browser.",
+            "Lend with `page.lend`.",
+        ),
+    )]);
+    let forced_catalog = json!({ "operations": [
+        operation("run.start", "collie", "all_surfaces"),
+        operation("page.lend", "collie", "all_surfaces"),
+    ]});
+
+    let (_, findings, _) = rendered(root.path(), &forced_catalog, Some(&command_lines())).unwrap();
+    let pairs: Vec<(&'static str, String)> = findings
+        .into_iter()
+        .map(|finding| (finding.kind, finding.subject))
+        .collect();
+    assert_eq!(pairs, vec![("skill-operation", format!("{source}:5"))]);
+}
+
 /// Covers: story:11-240
 #[test]
 fn the_generator_fails_a_skill_named_otherwise_than_its_folder() {

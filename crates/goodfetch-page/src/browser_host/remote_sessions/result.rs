@@ -319,7 +319,7 @@ impl RemoteSessions {
             ));
         }
         let mut signal_rx = res.signal.clone();
-        let remaining_ms = match *signal_rx.borrow_and_update() {
+        let remaining_ms = match signal_rx.borrow_and_update().clone() {
             AttachLeaseSignal::Active { remaining } => {
                 u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
             }
@@ -391,11 +391,16 @@ fn remote_attach_ended_from_signal(
     end_reason: AttachEndReason,
     work_item_id: &str,
 ) -> CallError {
-    let ended = match end_reason {
-        AttachEndReason::LeaseLost => LeaseEnded::Lost,
-        AttachEndReason::LeaseReleased | AttachEndReason::Unconfirmed => LeaseEnded::Released,
+    let ended = match &end_reason {
+        AttachEndReason::Lease | AttachEndReason::LeaseLost => Some(LeaseEnded::Lost),
+        AttachEndReason::LeaseReleased => Some(LeaseEnded::Released),
+        AttachEndReason::Closed
+        | AttachEndReason::PageClosed
+        | AttachEndReason::RunEnded
+        | AttachEndReason::Unconfirmed
+        | _ => None,
     };
-    if end_reason != AttachEndReason::Unconfirmed
+    if let Some(ended) = ended
         && let Some(error) = lease.attach_ended(ended)
     {
         return error;

@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use super::super::handles::{Handle, Member, Wrapped};
 use super::super::naming::camel;
 
+/// The hand-written module of a Lent page's `CDPEndpoint`.
+const CDP_ENDPOINT_MODULE: &str = "../cdp-endpoint.ts";
 /// The hand-written module of a page's `Response`.
 const RESPONSE_MODULE: &str = "../response.ts";
 /// The hand-written module of a Run's `Checkpoint` and `RunTrace`.
@@ -18,6 +20,7 @@ fn wrapped_name(wrapped: Wrapped) -> &'static str {
         Wrapped::Response => "Response",
         Wrapped::Checkpoint => "Checkpoint",
         Wrapped::RunTrace => "RunTrace",
+        Wrapped::CdpEndpoint => "CDPEndpoint",
     }
 }
 
@@ -44,8 +47,16 @@ pub(super) fn answered(member: &Member<'_>, result: &str) -> String {
 
 /// The lines of `member`'s body that return what it answers of `call`.
 pub(super) fn answer(member: &Member<'_>, call: &str) -> String {
+    if member.wrapped == Some(Wrapped::CdpEndpoint) && member.unwrapped.is_none() {
+        return format!(
+            "    const opened = await {call};\n    return new CDPEndpoint(this.#host.child(opened.cdpEndpointId), opened);\n"
+        );
+    }
     let wrap = |value: &str| match member.wrapped {
         Some(Wrapped::Response) => format!("new Response(this.#host, {value})"),
+        Some(Wrapped::CdpEndpoint) => {
+            format!("new CDPEndpoint(this.#host.child({value}.cdpEndpointId), {value})")
+        }
         Some(wrapped) => format!(
             "new {}(this.#host.connection, {value})",
             wrapped_name(wrapped)
@@ -73,9 +84,10 @@ pub(super) fn answer(member: &Member<'_>, call: &str) -> String {
     }
 }
 
-/// The imports of hand-written wrapped classes (`Response`, `Checkpoint`,
-/// `RunTrace`) used by members of `handles`.
+/// The imports of hand-written wrapped classes (`CDPEndpoint`, `Response`,
+/// `Checkpoint`, `RunTrace`) used by members of `handles`.
 pub(super) fn response_import(handles: &[Handle<'_>]) -> String {
+    let mut cdp_endpoint = false;
     let mut response = false;
     let mut copies = BTreeSet::new();
     for member in handles.iter().flat_map(|handle| {
@@ -85,6 +97,7 @@ pub(super) fn response_import(handles: &[Handle<'_>]) -> String {
             .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
     }) {
         match member.wrapped {
+            Some(Wrapped::CdpEndpoint) => cdp_endpoint = true,
             Some(Wrapped::Response) => response = true,
             Some(Wrapped::Checkpoint) => {
                 copies.insert("Checkpoint");
@@ -96,6 +109,12 @@ pub(super) fn response_import(handles: &[Handle<'_>]) -> String {
         }
     }
     let mut imports = String::new();
+    if cdp_endpoint {
+        let _ = std::fmt::Write::write_fmt(
+            &mut imports,
+            format_args!("import {{ CDPEndpoint }} from \"{CDP_ENDPOINT_MODULE}\";\n"),
+        );
+    }
     if response {
         let _ = std::fmt::Write::write_fmt(
             &mut imports,

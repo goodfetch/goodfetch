@@ -87,6 +87,7 @@ export {
   type ScheduleWriteOptions,
 } from "./schedules.ts";
 export { Response } from "./response.ts";
+export { CDPEndpoint } from "./cdp-endpoint.ts";
 export type { JSONObject, JSONValue } from "./json.ts";
 export type {
   JSONSchema,
@@ -124,6 +125,8 @@ export type {
   Acted,
   AmbiguityReason,
   AriaRole,
+  AttachEndReason,
+  AttachEndedDetails,
   BlockCause,
   BrowserLaunchParams,
   BrowserLaunchResult,
@@ -132,6 +135,7 @@ export type {
   CallOptions,
   CancelledBy,
   CatalogTarget,
+  CdpEndpointId,
   ChallengeSolveParams,
   ChallengeSolveResult,
   CheckpointSaved,
@@ -229,6 +233,7 @@ export type {
   SecretResolveResult,
   SavedIdentityInfo,
   SessionClosed,
+  SessionReservedDetails,
   SettingsExplanation,
   SettingsFile,
   SettingsLayer,

@@ -946,10 +946,13 @@ impl Page {
     pub fn lend(
         &self,
     ) -> crate::blocking::Call<
-        crate::Answer<::goodfetch_protocol::page::lend::CdpEndpointOpened>,
+        crate::blocking::CdpEndpoint,
         ::goodfetch_protocol::page::lend::PageLendParams,
     > {
-        crate::blocking::Call::new(self.inner.lend(), self.inner.host.runtime())
+        crate::blocking::Call::new(
+            self.inner.lend().map(crate::blocking::CdpEndpoint::new),
+            self.inner.host.runtime(),
+        )
     }
 
     /// Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).

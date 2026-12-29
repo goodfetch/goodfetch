@@ -1290,17 +1290,21 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn lend(
         &self,
-    ) -> crate::Call<
-        crate::Answer<::goodfetch_protocol::page::lend::CdpEndpointOpened>,
-        ::goodfetch_protocol::page::lend::PageLendParams,
-    > {
+    ) -> crate::Call<crate::CdpEndpoint, ::goodfetch_protocol::page::lend::PageLendParams> {
         crate::markers::warn("page.lend", true, None);
-        self.host.call(
+        let host = self.host.clone();
+        let call: crate::Call<
+            ::goodfetch_protocol::page::lend::CdpEndpointOpened,
+            ::goodfetch_protocol::page::lend::PageLendParams,
+        > = self.host.call(
             "page.lend",
             ::goodfetch_protocol::page::lend::PageLendParams {
                 page_id: self.host.id().clone(),
             },
-        )
+        );
+        call.map(move |result| {
+            crate::CdpEndpoint::new(host.child(result.cdp_endpoint_id.clone()), result)
+        })
     }
 
     /// Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).

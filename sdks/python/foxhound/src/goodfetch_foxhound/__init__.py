@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from goodfetch_collie_client.cdp_endpoint import AsyncCDPEndpoint, CDPEndpoint
 from goodfetch_collie_client.generated.closed_values import AriaRoleName
 from goodfetch_collie_client.generated.handles import (
     AsyncLocator,
@@ -313,6 +314,7 @@ __all__ = [
     "AsyncBatchView",
     "AsyncBeforeRecordCommitContext",
     "AsyncBeforeRequestContext",
+    "AsyncCDPEndpoint",
     "AsyncCrawl",
     "AsyncCrawlContext",
     "AsyncCrawlRun",
@@ -350,6 +352,7 @@ __all__ = [
     "BatchView",
     "BeforeRecordCommitContext",
     "BeforeRequestContext",
+    "CDPEndpoint",
     "CandidateSourceOccurrence",
     "CodeFreeCrawl",
     "Connecting",

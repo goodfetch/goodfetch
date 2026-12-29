@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 
 from goodfetch_collie_client.duration import Duration
 from goodfetch_collie_client.generated.open_values import (
+    AttachEndReason,
     BlockCause,
     BlockCause2,
     CancelledBy,
@@ -522,34 +523,25 @@ class AttachCutReason(StrEnum):
     """The CDP client disconnected from the lending endpoint."""
     page_closed = "page_closed"
     """The lent page closed."""
-
-
-class AttachEndReason(StrEnum):
-    """Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003)."""
-
-    lease_lost = "lease_lost"
-    """The work item's lease ran out before its attempt ended."""
-    lease_released = "lease_released"
-    """The work item's attempt ended and released its lease."""
-    unconfirmed = "unconfirmed"
-    """
-    The attach's cut could not be confirmed against the lease (for example,
-    a Browser host's link dropped or its fail-safe timer expired, or the
-    engine crashed while the attach was open).
-    """
+    run_ended = "run_ended"
+    """The Run ended while the attach was open (ADR 0089)."""
 
 
 class AttachEndedDetails(BaseModel):
     """
     What `attach_ended` details: why the raw CDP attach ended and, when bound
-    to a crawl work item, its ID (ADR 0003).
+    to a crawl work item, its ID (ADRs 0003 and 0089).
     """
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     reason: AttachEndReason
-    """Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`)."""
+    """
+    Why the attach ended (`closed`, `lease`, `lease_lost`, `lease_released`,
+    `page_closed`, `run_ended`, `unconfirmed`, open).
+    """
     work_item_id: str | None = None
     """The crawl work item whose lease bounded this attach, if any."""
 
@@ -13411,7 +13403,7 @@ class EdgeHandlersUnsupportedDetails(BaseModel):
     handler_kind: EdgeHandlerKind
     """
     What kind of handler was refused (an open value type; Collie's values
-    are `plugin`, `model_provider` and `resolve_secret`).
+    are `plugin`, `model_provider`, `resolve_secret` and `lent_page`).
     """
     runtime: EdgeRuntime
     """The edge runtime the program runs on."""

@@ -100,6 +100,7 @@ const RAW_CALL_MODULE: &str = "goodfetch_collie_client.raw_call";
 /// The hand-written module of the `Response` a member answering a page's
 /// response returns, which reads its body through the page (ADR 0085).
 const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
+const CDP_ENDPOINT_MODULE: &str = "goodfetch_collie_client.cdp_endpoint";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
 const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
 const LOCATOR_MODULE: &str = "goodfetch_collie_client.locator";
@@ -192,6 +193,7 @@ struct Imports {
     /// answers a page's response, which it wraps in the hand-written
     /// `Response`.
     response: BTreeSet<&'static str>,
+    cdp_endpoint: BTreeSet<&'static str>,
     run_copies: BTreeSet<&'static str>,
     secrets: BTreeSet<&'static str>,
     locator_bases: BTreeSet<&'static str>,
@@ -704,6 +706,12 @@ fn responded(
         super::super::handles::Wrapped::RunTrace => {
             imports.run_copies.extend(["AsyncRunTrace", "RunTrace"]);
             format!("{prefix}RunTrace")
+        }
+        super::super::handles::Wrapped::CdpEndpoint => {
+            imports
+                .cdp_endpoint
+                .extend(["AsyncCDPEndpoint", "CDPEndpoint"]);
+            format!("{prefix}CDPEndpoint")
         }
     };
     let returns = match &member.unwrapped {
@@ -1292,6 +1300,14 @@ fn push_client_imports(text: &mut String, imports: &Imports) {
     if !imports.response.is_empty() {
         let classes = imports.response.iter().copied().collect::<Vec<_>>();
         let _ = writeln!(text, "from {RESPONSE_MODULE} import {}", classes.join(", "));
+    }
+    if !imports.cdp_endpoint.is_empty() {
+        let classes = imports.cdp_endpoint.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(
+            text,
+            "from {CDP_ENDPOINT_MODULE} import {}",
+            classes.join(", ")
+        );
     }
     if !imports.run_copies.is_empty() {
         let classes = imports.run_copies.iter().copied().collect::<Vec<_>>();

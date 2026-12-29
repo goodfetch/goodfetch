@@ -106,15 +106,20 @@ fn no_public_type_of_the_sdk_has_a_lifetime_parameter() {
 #[test]
 fn the_sdk_re_exports_human_pause_and_ending_types() {
     use goodfetch_collie::{
-        CallCancelledDetails, CancelledBy, ClosedValue, DeadlineExceededDetails, HumanPause,
-        HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil, UrlMatcher,
+        AttachEndReason, AttachEndedDetails, CallCancelledDetails, CancelledBy, CdpEndpoint,
+        CdpEndpointId, ClosedValue, DeadlineExceededDetails, HumanPause, HumanPauseDeclinedDetails,
+        HumanPauseResult, PauseResolvedBy, PauseUntil, SessionReservedDetails, UrlMatcher,
         WaitedFor,
     };
 
     fn assert_exported<T>() {}
 
+    assert_exported::<AttachEndReason>();
+    assert_exported::<AttachEndedDetails>();
     assert_exported::<CallCancelledDetails>();
     assert_exported::<CancelledBy>();
+    assert_exported::<CdpEndpoint>();
+    assert_exported::<CdpEndpointId>();
     assert_exported::<ClosedValue>();
     assert_exported::<DeadlineExceededDetails>();
     assert_exported::<HumanPause>();
@@ -122,6 +127,7 @@ fn the_sdk_re_exports_human_pause_and_ending_types() {
     assert_exported::<HumanPauseResult>();
     assert_exported::<PauseResolvedBy>();
     assert_exported::<PauseUntil>();
+    assert_exported::<SessionReservedDetails>();
     assert_exported::<UrlMatcher>();
     assert_exported::<WaitedFor>();
 }

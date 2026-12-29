@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "82"
+version = "83"
 
 [[capability]]
 name = "lifecycle"
@@ -1411,3 +1411,54 @@ id = "daemon-group-client"
 covers = ["story:11-133", "error:run_moved", "error:lead_unreachable"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-typescript = ["daemon"], sdk-python = ["daemon"], sdk-rust = ["daemon"] }
+
+# Page lending (`page.lend()`, ADR 0089; issue 1323):
+# - `page-lend-endpoint`: played by the Scripted engine in TypeScript and Python
+#   (asyncio, Trio and sync), attached and through a local socket Daemon and an
+#   Exposed WebSocket Daemon, and in Rust's client crate over both Daemons (async
+#   and blocking). Proves `CdpEndpoint` / `CDPEndpoint` / `AsyncCDPEndpoint`
+#   properties, token redaction, idempotent `close()`, `session_reserved` on a
+#   second lend, `capability_unavailable` on Firefox and WebKit, and every
+#   `attach_ended` ending reason (`closed`, `lease`, `page_closed`, `run_ended`,
+#   plus unknown open values).
+# - `page-lend-raw-websocket-on-proving-ground`: played against a real Collie
+#   engine on the Proving ground with each test's own raw WebSocket client (no
+#   third-party CDP library). Proves the header token never appears in the URL,
+#   unauthorized connect is refused, only the lent page's Session is visible,
+#   the raw client drives a Proving ground form and Collie observes the change,
+#   `Browser.close` releases the Session, and `closed` / `page_closed` /
+#   `run_ended` cut the WebSocket with Policy (1008).
+[[capability]]
+name = "lending"
+
+[[capability.case]]
+id = "page-lend-endpoint"
+covers = [
+  "story:11-138",
+  "story:11-141",
+  "story:11-142",
+  "story:11-143",
+  "story:11-146",
+  "operation:page.lend",
+  "operation:cdp_endpoint.close",
+  "error:session_reserved",
+  "error:attach_ended",
+  "error:capability_unavailable",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+[[capability.case]]
+id = "page-lend-raw-websocket-on-proving-ground"
+covers = [
+  "story:11-138",
+  "story:11-141",
+  "story:11-142",
+  "story:11-143",
+  "story:11-146",
+  "operation:page.lend",
+  "operation:cdp_endpoint.close",
+  "error:session_reserved",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = ["linked"] }

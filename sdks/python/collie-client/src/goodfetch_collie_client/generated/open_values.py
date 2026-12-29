@@ -7,6 +7,22 @@ from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
+AttachEndReason: TypeAlias = Literal["closed", "lease", "lease_lost", "lease_released", "page_closed", "run_ended", "unconfirmed"] | str
+"""Why a raw CDP attach (`page.lend()`) ended (ADRs 0003, 0079 and 0089),
+open: a newer engine may report a reason this version does not know,
+which a reader keeps as received.
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `closed`: Closed explicitly via `cdp_endpoint.close()` (ADR 0089).
+- `lease`: The work item's lease ended (ADR 0089).
+- `lease_lost`: The work item's lease ran out before its attempt ended (ADR 0003).
+- `lease_released`: The work item's attempt ended and released its lease (ADR 0003).
+- `page_closed`: The lent page (or its Session) closed (ADR 0089).
+- `run_ended`: The Run ended while the attach was open (ADR 0089).
+- `unconfirmed`: The attach's cut could not be confirmed against the lease (for example, a Browser host's link dropped or its fail-safe timer expired, or the engine crashed while the attach was open; ADR 0003).
+"""
+
 BlockCause: TypeAlias = Literal["challenge", "captcha", "rate_limit", "ip_block", "payment_required", "consent_required"] | str
 """Why a site refused a page (ADR 0035), on the wire as written.
 
@@ -70,14 +86,15 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `connection`: Its Connection.
 """
 
-EdgeHandlerKind: TypeAlias = Literal["plugin", "model_provider", "resolve_secret"] | str
-"""What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.
+EdgeHandlerKind: TypeAlias = Literal["plugin", "model_provider", "resolve_secret", "lent_page"] | str
+"""What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`, `lent_page`), or another Product's or a newer engine's, which a reader keeps as received.
 
 A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
 
 - `plugin`: A Plugin kind's SDK handler map on `connect()`.
 - `model_provider`: A Model provider SDK handler map (`modelProviders`) on `connect()`.
 - `resolve_secret`: A `resolveSecret` callback on `connect()`.
+- `lent_page`: Lending a page through `page.lend()` (ADR 0089).
 """
 
 FetchTier: TypeAlias = Literal["http", "discovered_api", "browser_fetch", "light_browser", "browser"] | str

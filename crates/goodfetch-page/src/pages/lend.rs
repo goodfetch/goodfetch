@@ -509,7 +509,11 @@ impl Pages {
             .await?;
 
         let handle = endpoint.handle();
-        starting.bound(async move { handle.close_and_wait(AttachCutReason::LeaseReleased).await });
+        starting.bound(move |reason| {
+            Box::pin(async move {
+                handle.close_and_wait(reason).await;
+            })
+        });
         let url = endpoint.url.clone();
         let headers = endpoint.headers.clone();
         let lend_shutdown = endpoint.cancelled();
@@ -666,6 +670,7 @@ impl Pages {
         let watch_pages = self.clone();
         let mut events = page.driver.events();
         let lease = page.lease();
+        let run_owner = page.run.identity.owner().clone();
         page.owner.spawn_task(async move {
             loop {
                 tokio::select! {
@@ -680,13 +685,18 @@ impl Pages {
             }
             // If the handler's lease already ended (e.g. attempt released its
             // lease and closed the page together), record the lease's cut
-            // reason rather than `page_closed` (ADR 0003).
-            let reason = lease
-                .as_ref()
-                .and_then(|l| l.check().err())
-                .map_or(AttachCutReason::PageClosed, |ended| {
-                    AttachCutReason::from(ended.as_attach_reason())
-                });
+            // reason rather than `page_closed`; if the Run is stopping, record
+            // `run_ended` (ADRs 0003 and 0089).
+            let reason = lease.as_ref().and_then(|l| l.check().err()).map_or_else(
+                || {
+                    if run_owner.is_cancelled() {
+                        AttachCutReason::RunEnded
+                    } else {
+                        AttachCutReason::PageClosed
+                    }
+                },
+                |ended| AttachCutReason::from(ended.as_attach_reason()),
+            );
             let _ = watch_pages.close_lend(&cdp_endpoint_id, reason, None).await;
         });
     }

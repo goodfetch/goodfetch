@@ -54,6 +54,7 @@ KEPT_OFF_OPERATIONS: tuple[str, ...] = (
     "plan.accept",
     "plan.reject",
     "page.lend",
+    "cdp_endpoint.close",
     "session.cookies",
     "session.add_cookies",
     "session.clear_cookies",

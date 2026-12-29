@@ -372,8 +372,8 @@ impl LeaseGuard {
         signal: Option<watch::Receiver<AttachLeaseSignal>>,
         work_item_id: Option<String>,
     ) -> Self {
-        let deadline = signal.as_ref().and_then(|rx| match *rx.borrow() {
-            AttachLeaseSignal::Active { remaining } => Some(clock.now() + remaining),
+        let deadline = signal.as_ref().and_then(|rx| match &*rx.borrow() {
+            AttachLeaseSignal::Active { remaining } => Some(clock.now() + *remaining),
             AttachLeaseSignal::Ended(_) => None,
         });
         Self {
@@ -402,7 +402,7 @@ impl LeaseGuard {
     /// elapsed.
     fn check_now(&mut self) -> Option<AttachEndReason> {
         if let Some(rx) = &mut self.signal {
-            match *rx.borrow_and_update() {
+            match rx.borrow_and_update().clone() {
                 AttachLeaseSignal::Ended(reason) => return Some(reason),
                 AttachLeaseSignal::Active { remaining } => {
                     if self.deadline.is_none() {
@@ -443,7 +443,7 @@ impl LeaseGuard {
                     if changed.is_err() {
                         return self.deadline_reason();
                     }
-                    match *rx.borrow_and_update() {
+                    match rx.borrow_and_update().clone() {
                         AttachLeaseSignal::Active { remaining } => {
                             let next = self.clock.now() + remaining;
                             self.deadline = Some(self.deadline.map_or(next, |prev| prev.max(next)));
@@ -452,7 +452,7 @@ impl LeaseGuard {
                     }
                 }
                 () = sleep_fut => {
-                    if let AttachLeaseSignal::Ended(reason) = *rx.borrow_and_update() {
+                    if let AttachLeaseSignal::Ended(reason) = rx.borrow_and_update().clone() {
                         return reason;
                     }
                     if let Some(lease) = &self.lease {
@@ -533,7 +533,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
     let owner = page.owner.clone();
     owner.spawn_task(async move {
         let mut ended_connection = None;
-        let mut ended_by_page = false;
+        let mut page_end_reason = None;
         let mut lease_ended_before_accept = None;
         let page_ended = page.life.wait_ended();
         tokio::pin!(page_ended);
@@ -546,8 +546,8 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                     lease_ended_before_accept = Some(AttachCutReason::from(reason));
                     break;
                 }
-                _ = &mut page_ended => {
-                    ended_by_page = true;
+                ended = &mut page_ended => {
+                    page_end_reason = Some(page_end_cut_reason(&page, &ended));
                     break;
                 }
                 accepted = listener.accept() => accepted,
@@ -606,8 +606,8 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                     lease_ended_before_accept = Some(AttachCutReason::from(reason));
                     break;
                 }
-                _ = &mut page_ended => {
-                    ended_by_page = true;
+                ended = &mut page_ended => {
+                    page_end_reason = Some(page_end_cut_reason(&page, &ended));
                     break;
                 }
                 () = page.clock.sleep(HANDSHAKE_TIMEOUT) => {
@@ -689,11 +689,13 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                 AttachCutReason::from(lease_reason)
             } else {
                 task_close_reason.lock().unwrap_or_else(|| {
-                    if ended_by_page {
-                        AttachCutReason::PageClosed
-                    } else {
-                        AttachCutReason::Closed
-                    }
+                    page_end_reason.unwrap_or_else(|| {
+                        if page.run.identity.owner().is_cancelled() {
+                            AttachCutReason::RunEnded
+                        } else {
+                            AttachCutReason::Closed
+                        }
+                    })
                 })
             };
             task_shutdown.cancel();
@@ -787,25 +789,31 @@ where
             () = shutdown.cancelled() => {
                 let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
                 if let Some(attach_reason) = attach_end_reason(reason) {
-                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                    let _ = send_ws_close(&mut ws_tx, &attach_reason).await;
                 }
                 break reason;
             }
             reason = lease_guard.ended() => {
-                let _ = send_ws_close(&mut ws_tx, reason).await;
+                let _ = send_ws_close(&mut ws_tx, &reason).await;
                 break AttachCutReason::from(reason);
             }
             () = page.owner.cancelled() => {
-                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
+                let default = if page.run.identity.owner().is_cancelled() {
+                    AttachCutReason::RunEnded
+                } else {
+                    AttachCutReason::PageClosed
+                };
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, default);
                 if let Some(attach_reason) = attach_end_reason(reason) {
-                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                    let _ = send_ws_close(&mut ws_tx, &attach_reason).await;
                 }
                 break reason;
             }
-            _ = &mut page_ended => {
-                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::PageClosed);
+            ended = &mut page_ended => {
+                let default = page_end_cut_reason(page, &ended);
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, default);
                 if let Some(attach_reason) = attach_end_reason(reason) {
-                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                    let _ = send_ws_close(&mut ws_tx, &attach_reason).await;
                 }
                 break reason;
             }
@@ -2559,8 +2567,8 @@ async fn cut_ws_on_lease_end<S>(
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    let _ = send_attach_ended_error(ws_tx, id, session_id, reason, work_item_id).await;
-    let _ = send_ws_close(ws_tx, reason).await;
+    let _ = send_attach_ended_error(ws_tx, id, session_id, &reason, work_item_id).await;
+    let _ = send_ws_close(ws_tx, &reason).await;
     AttachCutReason::from(reason)
 }
 
@@ -2661,7 +2669,7 @@ async fn send_attach_ended_error<S>(
     ws_tx: &mut S,
     id: &Value,
     session_id: Option<&str>,
-    reason: AttachEndReason,
+    reason: &AttachEndReason,
     work_item_id: Option<&str>,
 ) -> Result<(), ()>
 where
@@ -2689,6 +2697,23 @@ where
     send_ws_json(ws_tx, &Value::Object(obj)).await
 }
 
+/// Classifies why a page ended while lent (`run_ended` when the Run itself
+/// stopped or was cancelled, otherwise `page_closed`; ADR 0089).
+fn page_end_cut_reason(page: &OpenPage, ended: &CallError) -> AttachCutReason {
+    let run_closed = page.run.identity.owner().is_cancelled()
+        || ended.code() == goodfetch_protocol::usage::LIMIT_REACHED.name
+        || ended
+            .details()
+            .and_then(|details| details.get("closed"))
+            .and_then(Value::as_str)
+            == Some("run");
+    if run_closed {
+        AttachCutReason::RunEnded
+    } else {
+        AttachCutReason::PageClosed
+    }
+}
+
 fn resolve_cut_reason(
     lease_guard: &mut LeaseGuard,
     page: &OpenPage,
@@ -2709,24 +2734,24 @@ fn resolve_cut_reason(
 
 const fn attach_end_reason(reason: AttachCutReason) -> Option<AttachEndReason> {
     match reason {
+        AttachCutReason::Closed => Some(AttachEndReason::Closed),
         AttachCutReason::LeaseLost => Some(AttachEndReason::LeaseLost),
         AttachCutReason::LeaseReleased => Some(AttachEndReason::LeaseReleased),
+        AttachCutReason::PageClosed => Some(AttachEndReason::PageClosed),
+        AttachCutReason::RunEnded => Some(AttachEndReason::RunEnded),
         AttachCutReason::Unconfirmed => Some(AttachEndReason::Unconfirmed),
-        AttachCutReason::Closed
-        | AttachCutReason::BrowserClose
-        | AttachCutReason::ClientDisconnected
-        | AttachCutReason::PageClosed => None,
+        AttachCutReason::BrowserClose | AttachCutReason::ClientDisconnected => None,
     }
 }
 
-async fn send_ws_close<S>(ws_tx: &mut S, reason: AttachEndReason) -> Result<(), ()>
+async fn send_ws_close<S>(ws_tx: &mut S, reason: &AttachEndReason) -> Result<(), ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     ws_tx
         .send(Message::Close(Some(CloseFrame {
             code: CloseCode::Policy,
-            reason: Utf8Bytes::from_static(reason.as_str()),
+            reason: Utf8Bytes::from(reason.as_str().to_owned()),
         })))
         .await
         .map_err(|_| ())

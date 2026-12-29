@@ -121,6 +121,8 @@ pub enum AttachCutReason {
     ClientDisconnected,
     /// The lent page closed.
     PageClosed,
+    /// The Run ended while the attach was open (ADR 0089).
+    RunEnded,
 }
 
 impl AttachCutReason {
@@ -135,6 +137,7 @@ impl AttachCutReason {
             Self::BrowserClose => "browser_close",
             Self::ClientDisconnected => "client_disconnected",
             Self::PageClosed => "page_closed",
+            Self::RunEnded => "run_ended",
         }
     }
 
@@ -149,6 +152,7 @@ impl AttachCutReason {
             "browser_close" => Some(Self::BrowserClose),
             "client_disconnected" => Some(Self::ClientDisconnected),
             "page_closed" => Some(Self::PageClosed),
+            "run_ended" => Some(Self::RunEnded),
             _ => None,
         }
     }

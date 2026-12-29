@@ -102,6 +102,7 @@ use goodfetch_protocol::live_view::{
 };
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
 use goodfetch_protocol::page::borrow::RUN_BORROW;
+use goodfetch_protocol::page::lend::AttachCutReason;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::session::{
     NewSessionParams, RUN_NEW_SESSION, SESSION_NEW_PAGE, SessionOpened, SessionPersistenceStage,
@@ -424,9 +425,9 @@ struct Session {
     /// The serving identity the crawl must reserve, distinct from the
     /// browser's own position in the Run.
     pool_id: Option<SessionId>,
-    /// The current pooled endpoint's revocation and cleanup, awaited before
-    /// retirement even if its owner already discarded the handler's Page.
-    close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
+    /// The current endpoint's revocation and cleanup, awaited before
+    /// retirement or shutdown with the teardown's [`AttachCutReason`].
+    close_lend: crate::sync::Mutex<Option<CloseLendFn>>,
     /// Keeps the Run's Effect window aware when this Session runs on a shared
     /// Borrowed browser (`running_browser` or non-exclusive `cdp_url`; ADR 0106).
     external_driver: tokio::sync::OnceCell<goodfetch_engine::runs::ExternalDriverGuard>,
@@ -1476,6 +1477,11 @@ pub(crate) struct LendTeardownGuard {
     tx: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
+/// Teardown closure registered when a lend binds, taking the cut reason for
+/// the enclosing shutdown (`LeaseReleased`, `PageClosed`, or `RunEnded`).
+type CloseLendFn =
+    Box<dyn FnOnce(AttachCutReason) -> crate::page_value::Opening<'static, ()> + Send>;
+
 /// Roll back the transition if binding fails or is cancelled. Teardown paths
 /// (`retire`, `session.close`, and Run end) wait for publication and close any
 /// bound lend so loan cleanup finishes before pages and browsers stop.
@@ -1487,8 +1493,11 @@ pub(crate) struct StartingLend {
 }
 
 impl StartingLend {
-    pub(crate) fn bound(&mut self, close: impl Future<Output = ()> + Send + 'static) {
-        *self.session.close_lend.lock() = Some(Box::pin(close));
+    pub(crate) fn bound(
+        &mut self,
+        close: impl FnOnce(AttachCutReason) -> crate::page_value::Opening<'static, ()> + Send + 'static,
+    ) {
+        *self.session.close_lend.lock() = Some(Box::new(close));
         self.bound = true;
     }
 
@@ -1549,9 +1558,9 @@ impl LendTeardownGate {
 }
 
 /// Waits for any in-flight lend publication or detach cleanup on `open`,
-/// closes an active lend handle if present, and waits until teardown completes
-/// (bounded by `timeout.close`).
-async fn drain_active_lend(open: &Session) -> Result<(), CallError> {
+/// closes an active lend handle with `reason` if present, and waits until
+/// teardown completes (bounded by `timeout.close`).
+async fn drain_active_lend(open: &Session, reason: AttachCutReason) -> Result<(), CallError> {
     if !open.lend_teardown.active()
         && open.was_lent.get().is_none()
         && open.close_lend.lock().is_none()
@@ -1564,19 +1573,20 @@ async fn drain_active_lend(open: &Session) -> Result<(), CallError> {
         .within(
             &run.clock(),
             WaitedFor::ANSWER,
-            drain_lend_state(&open.lend_teardown, &open.close_lend),
+            drain_lend_state(&open.lend_teardown, &open.close_lend, reason),
         )
         .await
 }
 
 async fn drain_lend_state(
     gate: &LendTeardownGate,
-    close_lend: &crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>>,
+    close_lend: &crate::sync::Mutex<Option<CloseLendFn>>,
+    reason: AttachCutReason,
 ) {
     gate.wait().await;
     let close = close_lend.lock().take();
     if let Some(close) = close {
-        close.await;
+        close(reason).await;
     }
     gate.wait().await;
 }
@@ -4810,7 +4820,7 @@ impl Sessions {
         let Some(open) = self.index.session(&session) else {
             return Ok(());
         };
-        drain_active_lend(&open).await?;
+        drain_active_lend(&open, AttachCutReason::LeaseReleased).await?;
         let effect = open.life.apply(SessionEvent::Retire, None)?;
         self.end_session(&open, &session, effect, context).await
     }
@@ -4872,7 +4882,12 @@ impl Sessions {
                 ));
             }
         };
-        if !crashed && let Err(error) = drain_active_lend(open).await {
+        let lend_reason = if open.run.identity.owner().is_cancelled() {
+            AttachCutReason::RunEnded
+        } else {
+            AttachCutReason::PageClosed
+        };
+        if !crashed && let Err(error) = drain_active_lend(open, lend_reason).await {
             tracing::warn!(%error, "timed out draining active lend during session close");
         }
         let mut closing = Vec::new();
@@ -5166,7 +5181,7 @@ impl Sessions {
         if (open.was_lent.get().is_some()
             || open.lend_teardown.active()
             || open.close_lend.lock().is_some())
-            && let Err(error) = drain_active_lend(&open).await
+            && let Err(error) = drain_active_lend(&open, AttachCutReason::LeaseReleased).await
         {
             tracing::warn!(
                 %error,
@@ -5967,7 +5982,7 @@ impl Sessions {
             // `wait_for_targets_closed` finish before pages, owners, or pool
             // connections close.
             for (_, open) in &ended {
-                if let Err(error) = drain_active_lend(open).await {
+                if let Err(error) = drain_active_lend(open, AttachCutReason::RunEnded).await {
                     tracing::warn!(%error, "timed out draining active lend at run end");
                 }
             }
@@ -9568,9 +9583,9 @@ mod favicon_suppression_tests {
             .expect("runtime");
         rt.block_on(async {
             let gate = super::LendTeardownGate::new();
-            let close_lend: crate::sync::Mutex<Option<crate::page_value::Opening<'static, ()>>> =
+            let close_lend: crate::sync::Mutex<Option<super::CloseLendFn>> =
                 crate::sync::Mutex::new(None);
-            let (started_tx, mut started_rx) = oneshot::channel::<()>();
+            let (started_tx, mut started_rx) = oneshot::channel::<super::AttachCutReason>();
             let (release_close_tx, release_close_rx) = oneshot::channel::<()>();
             let (finished_tx, mut finished_rx) = oneshot::channel::<()>();
 
@@ -9578,18 +9593,21 @@ mod favicon_suppression_tests {
             // the lend handle (including on non-pooled / `cdp_url` sessions).
             let publishing = gate.begin();
             let teardown_gate = gate.clone();
-            *close_lend.lock() = Some(Box::pin(async move {
-                let _teardown = teardown_gate.begin();
-                let _ = started_tx.send(());
-                let _ = release_close_rx.await;
-                let _ = finished_tx.send(());
+            *close_lend.lock() = Some(Box::new(move |reason| {
+                Box::pin(async move {
+                    let _teardown = teardown_gate.begin();
+                    let _ = started_tx.send(reason);
+                    let _ = release_close_rx.await;
+                    let _ = finished_tx.send(());
+                })
             }));
 
             let tasks = tokio_util::task::TaskTracker::new();
             let drain = tasks.spawn({
                 let gate = gate.clone();
                 async move {
-                    super::drain_lend_state(&gate, &close_lend).await;
+                    super::drain_lend_state(&gate, &close_lend, super::AttachCutReason::RunEnded)
+                        .await;
                     assert!(
                         close_lend.lock().is_none(),
                         "drain must take and run close_lend"
@@ -9609,7 +9627,10 @@ mod favicon_suppression_tests {
             );
 
             drop(publishing);
-            started_rx.await.expect("close_lend starts once published");
+            assert_eq!(
+                started_rx.await.expect("close_lend starts once published"),
+                super::AttachCutReason::RunEnded
+            );
             assert!(!drain.is_finished());
 
             let _ = release_close_tx.send(());

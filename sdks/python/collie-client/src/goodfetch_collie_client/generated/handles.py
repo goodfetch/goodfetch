@@ -17,6 +17,7 @@ from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost, AsyncLis
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry, warn_experimental
 from goodfetch_collie_client.raw_call import AsyncHandle, Handle
 from goodfetch_collie_client.response import AsyncResponse, Response
+from goodfetch_collie_client.cdp_endpoint import AsyncCDPEndpoint, CDPEndpoint
 from goodfetch_collie_client.run_copies import AsyncCheckpoint, AsyncRunTrace, Checkpoint, RunTrace
 from goodfetch_collie_client.secrets import SecretPlaceholder
 from goodfetch_collie_client.locator import AsyncLocatorMethods, AsyncPageLocators, LocatorMethods, PageLocators, pause_until_on_wire
@@ -745,13 +746,14 @@ class AsyncPage(AsyncPageLocators):
         response = result_of(models.Navigated, await self._host.call("page.goto", params, timeout_setting="timeout.navigation")).response
         return None if response is None else AsyncResponse(self._host, response)
 
-    async def lend(self) -> models.CdpEndpointOpened:
+    async def lend(self) -> AsyncCDPEndpoint:
         """Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.lend")
-        return result_of(models.CdpEndpointOpened, await self._host.call("page.lend", models.PageLendParams(page_id=self._host.id)))
+        opened = result_of(models.CdpEndpointOpened, await self._host.call("page.lend", models.PageLendParams(page_id=self._host.id)))
+        return AsyncCDPEndpoint(self._host.child(opened.cdp_endpoint_id), opened)
 
     async def local_storage(self, action: models.WebStorageAction) -> models.PageStorageResult:
         """Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
@@ -2155,13 +2157,14 @@ class Page(PageLocators):
         response = result_of(models.Navigated, self._host.call("page.goto", params, timeout_setting="timeout.navigation")).response
         return None if response is None else Response(self._host, response)
 
-    def lend(self) -> models.CdpEndpointOpened:
+    def lend(self) -> CDPEndpoint:
         """Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.lend")
-        return result_of(models.CdpEndpointOpened, self._host.call("page.lend", models.PageLendParams(page_id=self._host.id)))
+        opened = result_of(models.CdpEndpointOpened, self._host.call("page.lend", models.PageLendParams(page_id=self._host.id)))
+        return CDPEndpoint(self._host.child(opened.cdp_endpoint_id), opened)
 
     def local_storage(self, action: models.WebStorageAction) -> models.PageStorageResult:
         """Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).

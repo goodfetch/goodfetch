@@ -33,7 +33,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use goodfetch_protocol::catalog::Reach;
+use goodfetch_protocol::catalog::{Reach, SDK_ONLY};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -578,6 +578,14 @@ fn operation_named(
             })
     };
     if !reachable.namespaces.contains(namespace) || !member.split('.').all(is_name) {
+        return None;
+    }
+    if SDK_ONLY.contains(&span) {
+        findings.push(Finding::new(
+            "skill-operation",
+            subject(),
+            format!("`{span}` is offered to the SDKs only, never in a skill"),
+        ));
         return None;
     }
     match reachable.operations.get(span) {

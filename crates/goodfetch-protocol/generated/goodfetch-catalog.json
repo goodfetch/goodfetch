@@ -1237,36 +1237,62 @@
           "const": "page_closed",
           "description": "The lent page closed.",
           "type": "string"
+        },
+        {
+          "const": "run_ended",
+          "description": "The Run ended while the attach was open (ADR 0089).",
+          "type": "string"
         }
       ]
     },
     "AttachEndReason": {
-      "description": "Why a lease-bound raw CDP attach (`page.lend()`) ended (ADR 0003).",
+      "description": "Why a raw CDP attach (`page.lend()`) ended (ADRs 0003, 0079 and 0089),\nopen: a newer engine may report a reason this version does not know,\nwhich a reader keeps as received.",
       "oneOf": [
         {
+          "const": "closed",
+          "description": "Closed explicitly via `cdp_endpoint.close()` (ADR 0089).",
+          "type": "string"
+        },
+        {
+          "const": "lease",
+          "description": "The work item's lease ended (ADR 0089).",
+          "type": "string"
+        },
+        {
           "const": "lease_lost",
-          "description": "The work item's lease ran out before its attempt ended.",
+          "description": "The work item's lease ran out before its attempt ended (ADR 0003).",
           "type": "string"
         },
         {
           "const": "lease_released",
-          "description": "The work item's attempt ended and released its lease.",
+          "description": "The work item's attempt ended and released its lease (ADR 0003).",
+          "type": "string"
+        },
+        {
+          "const": "page_closed",
+          "description": "The lent page (or its Session) closed (ADR 0089).",
+          "type": "string"
+        },
+        {
+          "const": "run_ended",
+          "description": "The Run ended while the attach was open (ADR 0089).",
           "type": "string"
         },
         {
           "const": "unconfirmed",
-          "description": "The attach's cut could not be confirmed against the lease (for example,\na Browser host's link dropped or its fail-safe timer expired, or the\nengine crashed while the attach was open).",
+          "description": "The attach's cut could not be confirmed against the lease (for example,\na Browser host's link dropped or its fail-safe timer expired, or the\nengine crashed while the attach was open; ADR 0003).",
           "type": "string"
         }
-      ]
+      ],
+      "open": true
     },
     "AttachEndedDetails": {
-      "description": "What `attach_ended` details: why the raw CDP attach ended and, when bound\nto a crawl work item, its ID (ADR 0003).",
+      "description": "What `attach_ended` details: why the raw CDP attach ended and, when bound\nto a crawl work item, its ID (ADRs 0003 and 0089).",
       "properties": {
         "reason": {
           "$ref": "#/$defs/AttachEndReason",
           "arrived_in": "0.1",
-          "description": "Why the attach ended (`lease_lost`, `lease_released`, or `unconfirmed`)."
+          "description": "Why the attach ended (`closed`, `lease`, `lease_lost`, `lease_released`,\n`page_closed`, `run_ended`, `unconfirmed`, open)."
         },
         "work_item_id": {
           "arrived_in": "0.1",
@@ -11525,7 +11551,7 @@
       "type": "object"
     },
     "EdgeHandlerKind": {
-      "description": "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.",
+      "description": "What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`, `lent_page`), or another Product's or a newer engine's, which a reader keeps as received.",
       "oneOf": [
         {
           "const": "plugin",
@@ -11541,6 +11567,11 @@
           "const": "resolve_secret",
           "description": "A `resolveSecret` callback on `connect()`.",
           "type": "string"
+        },
+        {
+          "const": "lent_page",
+          "description": "Lending a page through `page.lend()` (ADR 0089).",
+          "type": "string"
         }
       ],
       "open": true,
@@ -11552,7 +11583,7 @@
         "handler_kind": {
           "$ref": "#/$defs/EdgeHandlerKind",
           "arrived_in": "0.1",
-          "description": "What kind of handler was refused (an open value type; Collie's values\nare `plugin`, `model_provider` and `resolve_secret`)."
+          "description": "What kind of handler was refused (an open value type; Collie's values\nare `plugin`, `model_provider`, `resolve_secret` and `lent_page`)."
         },
         "operation": {
           "arrived_in": "0.1",
@@ -45253,7 +45284,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "The raw CDP attach (`page.lend()`) ended because its work item's lease ended (`lease_lost` or `lease_released`) or could not be confirmed (`unconfirmed`), including when the lease ended while waiting for the Session's other work items to finish (ADR 0003).",
+        "description": "The raw CDP attach (`page.lend()`) ended (`closed`, `lease`, `lease_lost`, `lease_released`, `page_closed`, `run_ended`, or `unconfirmed`), including when a work item's lease ended while waiting for the Session's other work items to finish (ADRs 0003 and 0089).",
         "details": {
           "$ref": "#/$defs/AttachEndedDetails"
         },
@@ -70688,6 +70719,13 @@
         "name": "learning_switched_off",
         "product": "foxhound",
         "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Lending a page through `page.lend()` (ADR 0089).",
+        "name": "lent_page",
+        "product": "collie",
+        "type": "edge_handler_kind"
       },
       {
         "arrived_in": "0.1",

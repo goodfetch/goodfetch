@@ -464,9 +464,9 @@ impl BrowserHostLink {
             // Inspect any renewal or terminal end that arrived between `Grant`
             // and `register_remote_lend`, including when the sender already
             // dropped after sending `Ended`.
-            let current = *rx.borrow();
+            let current = rx.borrow().clone();
             if let AttachLeaseSignal::Ended(end_reason) = current {
-                let _ = *rx.borrow_and_update();
+                let _ = rx.borrow_and_update();
                 let _ = link
                     .send_attach_lease_for_generation(
                         generation,
@@ -483,7 +483,7 @@ impl BrowserHostLink {
                     biased;
                     () = stop.cancelled() => break,
                     changed = rx.changed() => {
-                        let signal = *rx.borrow_and_update();
+                        let signal = rx.borrow_and_update().clone();
                         match signal {
                             AttachLeaseSignal::Active { remaining } => {
                                 if changed.is_err() {

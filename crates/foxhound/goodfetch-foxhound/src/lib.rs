@@ -128,9 +128,10 @@ pub use goodfetch_collie::{
     UniqueSelectorFailureReason,
 };
 pub use goodfetch_collie_client::{
-    Answer, AriaRole, BoxError, Call, CallCancelledDetails, CancelledBy, Checkpoint, ClosedValue,
-    Connection, ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult,
-    CreatedSchedule, DeadlineExceededDetails, DeclareEffect, DispatchDecision, DocumentOmission,
+    Answer, AriaRole, AttachEndReason, AttachEndedDetails, BoxError, Call, CallCancelledDetails,
+    CancelledBy, CdpEndpoint, CdpEndpointId, Checkpoint, ClosedValue, Connection,
+    ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult, CreatedSchedule,
+    DeadlineExceededDetails, DeclareEffect, DispatchDecision, DocumentOmission,
     DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus, Effect,
     EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
     HandlerlessStart, HumanPause, HumanPauseDeclinedDetails, HumanPauseResult, Identities,
@@ -139,12 +140,13 @@ pub use goodfetch_collie_client::{
     MoneyError, NoTraceMark, Page, PauseResolvedBy, PauseUntil, PlannedRun, Query, RawCall,
     Response, RoleOptions, Run, RunSelection, RunTimelineParams, RunTimelineResult, RunTrace,
     RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest,
-    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionReview, Session, Start,
-    StartRunOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
-    StoredBytes, TextInput, TextMatch, TextOptions, TimelineArtifact, TimelineKind, TimelineStep,
-    TraceKeep, TraceSaved, TraceStepArtifact, UnsentReason, UrlMatcher, UsageKind,
-    VerifyWebhookOptions, WaitedFor, events, inspect_runs, logging, new_planned_run_id, schemars,
-    secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
+    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionReview, Session,
+    SessionReservedDetails, Start, StartRunOutcome, StartSelectionOptions, StopRunOutcome,
+    StopRunTarget, StopRunsOptions, StoredBytes, TextInput, TextMatch, TextOptions,
+    TimelineArtifact, TimelineKind, TimelineStep, TraceKeep, TraceSaved, TraceStepArtifact,
+    UnsentReason, UrlMatcher, UsageKind, VerifyWebhookOptions, WaitedFor, events, inspect_runs,
+    logging, new_planned_run_id, schemars, secret, sort_needs_you_items, stop_runs, verify_webhook,
+    verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::batch::{
     AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,

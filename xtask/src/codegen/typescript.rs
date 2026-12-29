@@ -738,6 +738,10 @@ const HANDLE_MODULE: &str = "../handle.ts";
 /// base of every handle, which holds its raw call (ADR 0099).
 const RAW_CALL_MODULE: &str = "../raw-call.ts";
 
+/// The hand-written module of Collie's client package that refuses edge
+/// runtime handlers (ADR 0049, e.g. `page.lend()`).
+const EDGE_RUNTIME_MODULE: &str = "../edge-runtime.ts";
+
 /// The hand-written module of Collie's client package that types a result
 /// by the fields its call declares (ADR 0147).
 const FIELD_VALUES_MODULE: &str = "../field-values.ts";
@@ -862,6 +866,7 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
         operation.name
     );
     let name = camel(member.name);
+    let edge_guard = edge_guard_source(member);
     let warn = warnings(operation);
     // The type parameters, the result type and the body of the method.
     let (generics, returns, body) = match &member.form {
@@ -911,10 +916,38 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
     };
     let (mut source, public) = overloads(member, &name, &generics, &returns, signature_of);
     let implementation = format!("async {name}{generics}({declared}): {returns}");
-    let _ = write!(source, "  {implementation} {{\n{warn}{body}  }}\n");
+    let _ = write!(
+        source,
+        "  {implementation} {{\n{edge_guard}{warn}{body}  }}\n"
+    );
     Ok(super::Method {
         declaration: public.unwrap_or(implementation),
         source,
+    })
+}
+
+/// Emits the edge-runtime refusal guard for members that require local
+/// interactive callbacks or listeners (such as `page.lend()`).
+fn edge_guard_source(member: &Member<'_>) -> String {
+    if member.wrapped == Some(handles::Wrapped::CdpEndpoint) {
+        format!(
+            "    refuseHandlersOnEdge({{\n      operation: {:?},\n      names: collieOperationNames,\n      handlerKind: \"lent_page\",\n      handlers: \"`page.lend()`\",\n      runtime: this.#host.connection.edgeRuntime?.(),\n    }});\n",
+            member.operation.name
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Returns whether any member across `handles` (including sub-objects)
+/// satisfies `predicate`.
+fn any_handle_member(handles: &[Handle<'_>], predicate: impl Fn(&Member<'_>) -> bool) -> bool {
+    handles.iter().any(|handle| {
+        handle
+            .members
+            .iter()
+            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+            .any(&predicate)
     })
 }
 
@@ -928,26 +961,12 @@ fn handles_imports(
     operation_types: &str,
     events: &str,
 ) -> Result<String> {
-    let typed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.typed_by.is_some())
-    });
-    let field_values = if typed {
+    let field_values = if any_handle_member(handles, |member| member.typed_by.is_some()) {
         format!("import {{ typedBy, type TypedBy }} from \"{FIELD_VALUES_MODULE}\";\n")
     } else {
         String::new()
     };
-    let timed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.timeout_setting.is_some())
-    });
-    let timeout_of = if timed {
+    let timeout_of = if any_handle_member(handles, |member| member.timeout_setting.is_some()) {
         format!(", {TIMEOUT_OF}")
     } else {
         String::new()
@@ -992,25 +1011,13 @@ fn handles_imports(
     };
     let settings = settings::handles_import(handles)?;
     let response = response_import(handles);
-    let has_secrets = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.secret_params.is_empty())
-    });
-    let secrets = if has_secrets {
+    let secrets = if any_handle_member(handles, |member| !member.secret_params.is_empty()) {
         format!("import {{ SecretPlaceholder }} from \"{SECRETS_MODULE}\";\n")
     } else {
         String::new()
     };
-    let has_pause_until = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.pause_until_params.is_empty())
-    });
+    let has_pause_until =
+        any_handle_member(handles, |member| !member.pause_until_params.is_empty());
     let locators = if composed_locators && has_pause_until {
         format!(
             "import {{ LocatorMethods, PageLocators, pauseUntilOnWire, type PauseUntilInput }} from \"{LOCATOR_MODULE}\";\n"
@@ -1020,8 +1027,23 @@ fn handles_imports(
     } else {
         String::new()
     };
+    let has_lent_page = any_handle_member(handles, |member| {
+        member.wrapped == Some(handles::Wrapped::CdpEndpoint)
+    });
+    let edge_runtime = if has_lent_page {
+        format!("import {{ refuseHandlersOnEdge }} from \"{EDGE_RUNTIME_MODULE}\";\n")
+    } else {
+        String::new()
+    };
+    let operations_import = if has_lent_page {
+        format!(
+            "import {{ collieOperationNames, type {operation_types} }} from \"./operations.ts\";\n"
+        )
+    } else {
+        format!("import type {{ {operation_types} }} from \"./operations.ts\";\n")
+    };
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{edge_runtime}{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}{operations_import}{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 

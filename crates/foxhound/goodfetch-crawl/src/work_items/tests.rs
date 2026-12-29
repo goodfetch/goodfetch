@@ -270,6 +270,8 @@ impl Subject {
                             priority,
                             forefront,
                             depth: 0,
+                            attempts: 0,
+                            retried_from: 0,
                             initial_interval_ms: None,
                         },
                     )
@@ -448,6 +450,8 @@ fn an_empty_page_label_does_not_make_a_request_a_source(#[case] read: PendingRea
                 priority: 10,
                 forefront: false,
                 depth: 0,
+                attempts: 0,
+                retried_from: 0,
                 initial_interval_ms: None,
             },
         )?;
@@ -723,6 +727,8 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
             priority: 0,
             forefront: false,
             depth: 0,
+            attempts: 0,
+            retried_from: 0,
             initial_interval_ms: None,
         },
     )
@@ -760,6 +766,8 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
             priority: 0,
             forefront: false,
             depth: 0,
+            attempts: 0,
+            retried_from: 0,
             initial_interval_ms: None,
         },
     )
@@ -797,6 +805,8 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
             priority: 0,
             forefront: false,
             depth: 0,
+            attempts: 0,
+            retried_from: 0,
             initial_interval_ms: None,
         },
     )
@@ -835,6 +845,8 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
             priority: 0,
             forefront: false,
             depth: 0,
+            attempts: 0,
+            retried_from: 0,
             initial_interval_ms: None,
         },
     )
@@ -874,6 +886,8 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
             priority: 0,
             forefront: false,
             depth: 0,
+            attempts: 0,
+            retried_from: 0,
             initial_interval_ms: None,
         },
     )
@@ -1036,6 +1050,7 @@ fn second_hop_handoff_preserves_declared_key_and_custom_domain_key_visits() {
         ],
         domain_state: BTreeMap::new(),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     let snap_other = crate::partition::DomainHandoffSnapshot {
         domain_key: "other-group".to_owned(),
@@ -1043,6 +1058,7 @@ fn second_hop_handoff_preserves_declared_key_and_custom_domain_key_visits() {
         seen_fingerprints: vec!["key:other-99".to_owned()],
         domain_state: BTreeMap::new(),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_custom).unwrap();
     super::install_domain_handoff(&conn, &mut positions, &invariants, &snap_other).unwrap();
@@ -1129,21 +1145,26 @@ fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
     );
     let snapshot = crate::partition::DomainHandoffSnapshot {
         domain_key: "held.test".to_owned(),
-        pending: vec![crate::partition::DomainHandoffItem {
+        pending: vec![crate::partition::TransferredCrawlRequest {
             url: "https://held.test/page-1".to_owned(),
             label: "page".to_owned(),
             payload: None,
             method: HttpMethod::get(),
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
             body: None,
             key: None,
             priority: 0,
             forefront: false,
             depth: 0,
-            domain_key: "held.test".to_owned(),
+            is_seed: false,
+            attempts: 0,
+            retried_from: 0,
         }],
         seen_fingerprints: Vec::new(),
         domain_state,
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     super::install_domain_handoff(&conn, &mut positions, &invariants, &snapshot).unwrap();
 
@@ -1288,6 +1309,8 @@ fn add_pending_for_purge(
             priority: 0,
             forefront: false,
             depth: 0,
+            attempts: 0,
+            retried_from: 0,
             initial_interval_ms: None,
         },
     )
@@ -1359,18 +1382,22 @@ fn assert_purged_and_exported(
 /// and custom `key:`) or `canonical_identity` fallback when no `visited` row
 /// exists — BEFORE inserting `handoff:<domain_key>` visits so 2nd-hop
 /// `export_domains` retains every purged fingerprint.
-fn handoff_item(domain_key: &str, url: &str) -> crate::partition::DomainHandoffItem {
-    crate::partition::DomainHandoffItem {
+fn handoff_item(_domain_key: &str, url: &str) -> crate::partition::TransferredCrawlRequest {
+    crate::partition::TransferredCrawlRequest {
         url: url.to_owned(),
         label: "page".to_owned(),
         payload: None,
         method: HttpMethod::get(),
+        headers: BTreeMap::new(),
+        secret_headers: BTreeMap::new(),
         body: None,
         key: None,
         priority: 0,
         forefront: false,
         depth: 0,
-        domain_key: domain_key.to_owned(),
+        is_seed: false,
+        attempts: 0,
+        retried_from: 0,
     }
 }
 
@@ -1456,6 +1483,7 @@ fn install_domain_handoff_purges_preexisting_pending_items_in_seen_fingerprints(
         )],
         domain_state: BTreeMap::new(),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     let keys = goodfetch_engine::admission::Keys::new(|_| "moving.test".to_owned());
     let mut dst_positions = super::Positions::committing(&conn, Some(keys)).unwrap();
@@ -1569,6 +1597,7 @@ fn install_domain_handoff_purges_redirect_retried_pending_items_with_multi_row_v
         pending: Vec::new(),
         domain_state: BTreeMap::new(),
         useful_identities: Vec::new(),
+        scope_seeds: Vec::new(),
     };
     let keys = goodfetch_engine::admission::Keys::new(|_| "moving.test".to_owned());
     let mut dst_positions = super::Positions::committing(&conn, Some(keys)).unwrap();
@@ -1899,6 +1928,8 @@ fn add_pages<const N: usize>(
                         priority: 0,
                         forefront: false,
                         depth: 0,
+                        attempts: 0,
+                        retried_from: 0,
                         initial_interval_ms: None,
                     },
                 )
@@ -2192,4 +2223,425 @@ fn finalize_unproved_and_recover_leases_grant_no_replacement_on_crash() {
 
         Ok(())
     });
+}
+
+#[test]
+fn handoff_preserves_headers_secret_headers_attempts_retried_from_and_scope_seeds() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_frontier::{Candidate, Declared, ScopeSeed, SharedBudget};
+    use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody};
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    let (source_conn, source_inv) = open_handoff_purge_fixture();
+    for stmt in crate::labels::TABLES.statements {
+        source_conn.execute_batch(stmt).unwrap();
+    }
+    source_inv.record(&source_conn).unwrap();
+    let mut source_pos = super::Positions::of(&source_conn).unwrap();
+
+    // Widen source scope_seeds with a seed on moved.test.
+    let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+    source_inv
+        .frontier()
+        .widen_initial_seed(&source_conn, &policy, "https://moved.test/seed")
+        .unwrap();
+
+    let mut headers = BTreeMap::new();
+    headers.insert("x-custom".to_owned(), "val-1".to_owned());
+    let mut secret_headers = BTreeMap::new();
+    secret_headers.insert(
+        "Authorization".to_owned(),
+        SecretHeader::Value {
+            prefix: Some("Bearer ".to_owned()),
+            placeholder: "${secret:api_token}".to_owned(),
+        },
+    );
+    let body = HttpBody::new(b"hello".to_vec());
+    let payload = Arc::new(goodfetch_frontier::payload::Payload::of(
+        serde_json::json!({"k": 1}),
+        &CountedWork::default(),
+    ));
+    let parsed = goodfetch_frontier::Url::parse("https://moved.test/item").unwrap();
+    let post = HttpMethod::parse("POST").unwrap();
+    let id = super::admission::add(
+        &source_conn,
+        &mut source_pos,
+        &parsed,
+        Adding {
+            method: &post,
+            headers: Some(&headers),
+            secret_headers: Some(&secret_headers),
+            body: Some(&body),
+            label: "page",
+            payload: Some(&payload),
+            priority: 5,
+            forefront: true,
+            depth: 2,
+            attempts: 3,
+            retried_from: 1,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    source_conn
+        .execute(
+            "UPDATE work_items SET domain_key = 'moved.test' WHERE id = ?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    source_conn
+        .execute(
+            "INSERT INTO visited (identity, crawl_request) VALUES ('key:decl-1', ?1)",
+            [id.as_str()],
+        )
+        .unwrap();
+
+    let exported = super::export_domains(&source_conn, &["moved.test".to_owned()]).unwrap();
+    assert_eq!(exported.len(), 1);
+    let snap = &exported[0];
+    assert_eq!(snap.pending.len(), 1);
+    let item = &snap.pending[0];
+    assert_eq!(item.headers, headers);
+    assert_eq!(item.secret_headers, secret_headers);
+    assert_eq!(item.attempts, 3);
+    assert_eq!(item.retried_from, 1);
+    assert_eq!(item.depth, 2);
+    assert_eq!(item.key.as_deref(), Some("decl-1"));
+    assert_eq!(
+        snap.scope_seeds,
+        vec![ScopeSeed {
+            host: "moved.test".to_owned(),
+            port: 0,
+            scheme: "https".to_owned(),
+            domain: "moved.test".to_owned(),
+        }]
+    );
+
+    // Install into a target Partition with UnwrittenVisits enabled (batched mode).
+    let (target_conn, target_inv) = open_handoff_purge_fixture();
+    for stmt in crate::labels::TABLES
+        .statements
+        .iter()
+        .chain(goodfetch_frontier::RULES_TABLES.statements)
+    {
+        target_conn.execute_batch(stmt).unwrap();
+    }
+    target_inv.record(&target_conn).unwrap();
+    let commits = Arc::new(AtomicU64::new(0));
+    let commits_ref = Arc::clone(&commits);
+    target_inv.frontier().hold_unwritten(
+        SharedBudget::new(1 << 20),
+        move || commits_ref.load(Ordering::SeqCst),
+        &Metrics::none(),
+        Entropy::seeded(7),
+    );
+    target_inv.frontier().fill_memory(&target_conn).unwrap();
+
+    let keys = goodfetch_engine::admission::Keys::new(|_| "moved.test".to_owned());
+    let mut target_pos = super::Positions::keying(&target_conn, keys).unwrap();
+    let installed =
+        super::install_domain_handoff(&target_conn, &mut target_pos, &target_inv, snap).unwrap();
+    assert_eq!(installed.added.len(), 1);
+    assert_eq!(installed.added[0].crawl_request.headers, headers);
+    assert_eq!(installed.added[0].secret_headers, secret_headers);
+    let (attempts, retried_from): (u32, u32) = target_conn
+        .query_row(
+            "SELECT attempts, retried_from FROM work_items WHERE id = ?1",
+            [installed.added[0].crawl_request.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((attempts, retried_from), (3, 1));
+
+    // Batched Scope::reached must see the handed-off scope seed immediately.
+    let child_method = HttpMethod::get();
+    let child = super::admit(
+        &target_conn,
+        &mut target_pos,
+        &target_inv,
+        &policy,
+        Candidate::Forwarded {
+            url: "https://moved.test/child",
+            declared: Declared {
+                method: &child_method,
+                body: None,
+                key: None,
+                keeps_fragment: false,
+            },
+            depth: 1,
+        },
+        Adding {
+            method: &child_method,
+            headers: None,
+            secret_headers: None,
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 1,
+            attempts: 0,
+            retried_from: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(child, Enqueued::Added { .. }), "child={child:?}");
+}
+
+#[test]
+fn admit_transferred_enforces_scope_depth_key_headers_and_seed_widening() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
+    use goodfetch_protocol::foxhound::frontier::{Enqueued, NotAddedReason};
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    let conn = Connection::open_in_memory().unwrap();
+    for stmt in [
+        TABLES.statements,
+        VISITED_TABLES.statements,
+        SCOPE_TABLES.statements,
+        BOUNDS_TABLES.statements,
+        goodfetch_frontier::RULES_TABLES.statements,
+        goodfetch_frontier::sitemap::TABLES.statements,
+        goodfetch_frontier::syndication::TABLES.statements,
+        goodfetch_frontier::trap_links::TABLES.statements,
+        goodfetch_frontier::payload::TABLES.statements,
+        crate::labels::TABLES.statements,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        conn.execute_batch(stmt).unwrap();
+    }
+    let mut declared = BTreeMap::new();
+    declared.insert("page".to_owned(), LabelDeclaration::default());
+    crate::labels::record(&conn, &declared).unwrap();
+    conn.execute("INSERT INTO payload_labels (label) VALUES ('page')", [])
+        .unwrap();
+    let bounds = Bounds {
+        max_depth: Some(1),
+        ..Bounds::default()
+    };
+    let frontier = goodfetch_frontier::Invariants::new(Scope::default(), bounds).unwrap();
+    let invariants = crate::invariants::Invariants::new(
+        frontier,
+        goodfetch_frontier::payload::PayloadRules::read(&conn).unwrap(),
+        crate::labels::Fragments::default(),
+    );
+    invariants.record(&conn).unwrap();
+    let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+    invariants
+        .frontier()
+        .widen_initial_seed(&conn, &policy, "https://shop.test/")
+        .unwrap();
+
+    let mut headers = BTreeMap::new();
+    headers.insert("x-trace".to_owned(), "abc".to_owned());
+    let mut secret_headers = BTreeMap::new();
+    secret_headers.insert(
+        "Authorization".to_owned(),
+        SecretHeader::Value {
+            prefix: Some("Bearer ".to_owned()),
+            placeholder: "${secret:tok}".to_owned(),
+        },
+    );
+
+    let req = |url: &str, depth: u32, is_seed: bool, key: Option<&str>| {
+        crate::partition::TransferredCrawlRequest {
+            url: url.to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            method: HttpMethod::get(),
+            headers: headers.clone(),
+            secret_headers: secret_headers.clone(),
+            body: None,
+            key: key.map(str::to_owned),
+            priority: 0,
+            forefront: false,
+            depth,
+            is_seed,
+            attempts: 0,
+            retried_from: 0,
+        }
+    };
+
+    let batch = vec![
+        req("https://evil.test/off", 1, false, None),
+        req("https://shop.test/deep", 2, false, None),
+        req("https://shop.test/ok1", 1, false, Some("k-1")),
+        req("https://shop.test/ok2", 1, false, Some("k-1")),
+        req("https://newsite.test/seed", 0, true, None),
+        req("https://newsite.test/child", 1, false, None),
+    ];
+    let checked = super::check_transferred(&invariants, batch, &CountedWork::default()).unwrap();
+    let mut positions = super::Positions::of(&conn).unwrap();
+    let answers =
+        super::admit_transferred(&conn, &mut positions, &invariants, &policy, &checked).unwrap();
+
+    assert!(matches!(
+        &answers[0],
+        Enqueued::NotAdded {
+            reason: NotAddedReason::OutOfScope,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &answers[1],
+        Enqueued::NotAdded {
+            reason: NotAddedReason::MaxDepth,
+            ..
+        }
+    ));
+    assert!(matches!(&answers[2], Enqueued::Added { .. }));
+    assert!(matches!(
+        &answers[3],
+        Enqueued::NotAdded {
+            reason: NotAddedReason::Duplicate,
+            ..
+        }
+    ));
+    assert!(matches!(&answers[4], Enqueued::Added { .. }));
+    assert!(matches!(&answers[5], Enqueued::Added { .. }));
+}
+
+#[test]
+fn coming_admit_routes_whole_transferred_request_through_partition_router() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_frontier::{Candidate, Declared, Narrowing};
+    use goodfetch_protocol::page::request::SecretHeader;
+
+    #[derive(Debug, Default)]
+    struct CapturingRouter(Mutex<Vec<crate::partition::RoutedCrawlRequest>>);
+
+    impl crate::partition::PartitionRouter for CapturingRouter {
+        fn wait_for_start<'a>(
+            &'a self,
+            _run: &'a goodfetch_engine::run_identity::RunIdentity,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Option<goodfetch_protocol::run::StopReason>> + Send + 'a>,
+        > {
+            Box::pin(async { None })
+        }
+
+        fn map_epoch(&self) -> u64 {
+            3
+        }
+
+        fn route_url(&self, url: &str) -> Option<(String, u32)> {
+            url.contains("remote.test")
+                .then(|| ("remote.test".to_owned(), 1))
+        }
+
+        fn forward(&self, items: Vec<crate::partition::RoutedCrawlRequest>) {
+            self.0.lock().unwrap().extend(items);
+        }
+    }
+
+    let (conn, base_inv) = open_handoff_purge_fixture();
+    let router = Arc::new(CapturingRouter::default());
+    let invariants = base_inv.with_partition_router(Some(router.clone()));
+    let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+    let mut positions = super::Positions::of(&conn).unwrap();
+
+    let mut headers = BTreeMap::new();
+    headers.insert("x-hdr".to_owned(), "v".to_owned());
+    let mut secret_headers = BTreeMap::new();
+    secret_headers.insert(
+        "Authorization".to_owned(),
+        SecretHeader::Value {
+            prefix: Some("Bearer ".to_owned()),
+            placeholder: "${secret:sec}".to_owned(),
+        },
+    );
+    let get = HttpMethod::get();
+    let base = goodfetch_frontier::Url::parse("https://local.test/").unwrap();
+    let _ = super::admit(
+        &conn,
+        &mut positions,
+        &invariants,
+        &policy,
+        Candidate::Enqueue {
+            url: "https://remote.test/p2",
+            base: &base,
+            from: &base,
+            declared: Declared {
+                method: &get,
+                body: None,
+                key: Some("decl-9"),
+                keeps_fragment: false,
+            },
+            narrowing: Narrowing::none(),
+            depth: 2,
+        },
+        Adding {
+            method: &get,
+            headers: Some(&headers),
+            secret_headers: Some(&secret_headers),
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 7,
+            forefront: true,
+            depth: 2,
+            attempts: 0,
+            retried_from: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    let _ = super::admit(
+        &conn,
+        &mut positions,
+        &invariants,
+        &policy,
+        Candidate::Seed {
+            url: "https://remote.test/seed",
+            declared: Declared {
+                method: &get,
+                body: None,
+                key: None,
+                keeps_fragment: false,
+            },
+        },
+        Adding {
+            method: &get,
+            headers: None,
+            secret_headers: None,
+            body: None,
+            label: "page",
+            payload: None,
+            priority: 0,
+            forefront: false,
+            depth: 0,
+            attempts: 0,
+            retried_from: 0,
+            initial_interval_ms: None,
+        },
+    )
+    .unwrap();
+    positions.flush_forwarded(invariants.partition_router());
+
+    let captured = router.0.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].target_partition, 1);
+    assert_eq!(captured[0].map_epoch, 3);
+    assert!(!captured[0].request.is_seed);
+    assert_eq!(captured[0].request.depth, 2);
+    assert_eq!(captured[0].request.key.as_deref(), Some("decl-9"));
+    assert_eq!(captured[0].request.headers, headers);
+    assert_eq!(captured[0].request.secret_headers, secret_headers);
+    assert!(captured[1].request.is_seed);
+    assert_eq!(captured[1].request.depth, 0);
 }

@@ -15,10 +15,12 @@ use std::sync::Arc;
 
 use goodfetch_engine::CallContext;
 use goodfetch_engine::sqlite_store::has_table;
+use goodfetch_frontier::ScopeSeed;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::{LimitScope, RunId};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 /// Prefix written to `visited.crawl_request` for fingerprints transferred into
@@ -275,6 +277,22 @@ fn read_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<
     })
 }
 
+fn decode_optional_sql_json<T: DeserializeOwned + Default>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    let Some(raw) = row.get::<_, Option<String>>(column)? else {
+        return Ok(T::default());
+    };
+    serde_json::from_str(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 struct PendingWorkItemFallback {
     id: String,
     url: String,
@@ -467,13 +485,14 @@ pub fn purge_seen_pending_work_items(
     Ok(purged_ids)
 }
 
-/// One pending crawl work item exported from a Partition during a fenced
-/// domain handoff or `runs adopt` (ADR 0054).
+/// Complete transferred Crawl request carried across Partition forwarding,
+/// outbox spill and reload, epoch rerouting, local reclassification, and
+/// domain handoff (ADRs 0054 and 0093).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DomainHandoffItem {
+pub struct TransferredCrawlRequest {
     /// Absolute URL to fetch.
     pub url: String,
-    /// Target Label.
+    /// Target Label declared by the crawl.
     pub label: String,
     /// Optional Payload JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -481,10 +500,17 @@ pub struct DomainHandoffItem {
     /// HTTP method (`GET` by default).
     #[serde(default = "HttpMethod::get")]
     pub method: HttpMethod,
+    /// Extra plain HTTP request headers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Extra HTTP request headers carrying Secret placeholders (never resolved
+    /// Secret values; ADRs 0092 and 0104).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_headers: BTreeMap<String, SecretHeader>,
     /// Optional HTTP request body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<HttpBody>,
-    /// Optional Frontier key.
+    /// Optional user-declared Frontier key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Queue priority within the domain.
@@ -493,11 +519,19 @@ pub struct DomainHandoffItem {
     /// Whether queued at the forefront of the domain queue.
     #[serde(default)]
     pub forefront: bool,
-    /// Crawl depth of this work item.
+    /// Crawl depth of this request (`0` for a seed).
     #[serde(default)]
     pub depth: u32,
-    /// Pre-computed domain key (ADR 0004).
-    pub domain_key: String,
+    /// Whether this request entered as an explicit seed (widens Scope on its
+    /// owning Partition) rather than a discovered non-seed request.
+    #[serde(default)]
+    pub is_seed: bool,
+    /// Attempts already made before transfer (preserved across domain handoff).
+    #[serde(default)]
+    pub attempts: u32,
+    /// Attempt count from prior retry cycles (`work_items.retried_from`).
+    #[serde(default)]
+    pub retried_from: u32,
 }
 
 /// Complete fenced state of one moving domain exported from a Partition's
@@ -507,7 +541,7 @@ pub struct DomainHandoffSnapshot {
     /// Moving domain key.
     pub domain_key: String,
     /// Pending work items still to be fetched for this domain.
-    pub pending: Vec<DomainHandoffItem>,
+    pub pending: Vec<TransferredCrawlRequest>,
     /// Frontier visited fingerprints of URLs already seen for this domain.
     pub seen_fingerprints: Vec<String>,
     /// Arbitrary per-domain state attached by other areas (`area -> JSON`),
@@ -519,6 +553,26 @@ pub struct DomainHandoffSnapshot {
     /// yield tracking is disabled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub useful_identities: Vec<String>,
+    /// Scope seed rows (`scope_seeds`) belonging to this moving domain so
+    /// Scope enforcement holds identically after handoff (ADRs 0054 and 0093).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_seeds: Vec<ScopeSeed>,
+}
+
+/// Reads every `scope_seeds` row belonging to `domain_key` if the table exists
+/// (returns empty on minimal offline schemas without `scope_seeds`).
+///
+/// # Errors
+///
+/// Returns a database error if SQLite cannot query `scope_seeds`.
+pub fn read_domain_scope_seeds(
+    connection: &Connection,
+    domain_key: &str,
+) -> rusqlite::Result<Vec<ScopeSeed>> {
+    if !has_table(connection, "scope_seeds")? {
+        return Ok(Vec::new());
+    }
+    goodfetch_frontier::Scope::read_domain_seeds(connection, domain_key)
 }
 
 /// Reads recorded minimal qualifying-document identity digests scoped to
@@ -539,11 +593,15 @@ struct PendingHandoffRow {
     id: String,
     url: String,
     method: HttpMethod,
+    headers: BTreeMap<String, String>,
+    secret_headers: BTreeMap<String, SecretHeader>,
     body: Option<Vec<u8>>,
     label: String,
     depth: u32,
     priority: i64,
     forefront: Option<i64>,
+    attempts: u32,
+    retried_from: u32,
     visited_identity: Option<String>,
 }
 
@@ -556,9 +614,10 @@ pub enum HandoffSource {
     Kept { has_payloads: bool },
 }
 
-/// Reads pending requests, seen fingerprints and attached state in one domain.
-/// The caller holds the snapshot transaction. A redirected request may have
-/// several visited identities. Only the declared key belongs on its retry.
+/// Reads pending requests, seen fingerprints, attached state, and scope seeds
+/// in one domain. The caller holds the snapshot transaction. A redirected
+/// request may have several visited identities. Only the declared key belongs
+/// on its retry.
 ///
 /// # Errors
 ///
@@ -575,7 +634,8 @@ pub fn read_domain_handoff_snapshot(
     };
     let pending_rows: Vec<PendingHandoffRow> = connection
         .prepare_cached(
-            "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
+            "SELECT w.id, w.url, w.method, w.headers, w.secret_headers, w.body, w.label,
+                    w.depth, w.priority, w.forefront, w.attempts, w.retried_from,
                     (SELECT v.identity FROM visited AS v
                      WHERE v.crawl_request = w.id
                        AND v.identity >= 'key:' AND v.identity < 'key;'
@@ -589,12 +649,16 @@ pub fn read_domain_handoff_snapshot(
                 id: row.get(0)?,
                 url: row.get(1)?,
                 method: read_http_method(row, 2)?,
-                body: row.get(3)?,
-                label: row.get(4)?,
-                depth: row.get(5)?,
-                priority: row.get(6)?,
-                forefront: row.get(7)?,
-                visited_identity: row.get(8)?,
+                headers: decode_optional_sql_json(row, 3)?,
+                secret_headers: decode_optional_sql_json(row, 4)?,
+                body: row.get(5)?,
+                label: row.get(6)?,
+                depth: row.get(7)?,
+                priority: row.get(8)?,
+                forefront: row.get(9)?,
+                attempts: row.get(10)?,
+                retried_from: row.get(11)?,
+                visited_identity: row.get(12)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -612,23 +676,28 @@ pub fn read_domain_handoff_snapshot(
             .as_deref()
             .and_then(goodfetch_frontier::declared_key_of)
             .map(str::to_owned);
-        pending.push(DomainHandoffItem {
+        pending.push(TransferredCrawlRequest {
             url: row.url,
             label: row.label,
             payload,
             method: row.method,
+            headers: row.headers,
+            secret_headers: row.secret_headers,
             body,
             key,
             priority: row.priority,
             forefront: row.forefront.is_some(),
             depth: row.depth,
-            domain_key: domain_key.to_owned(),
+            is_seed: false,
+            attempts: row.attempts,
+            retried_from: row.retried_from,
         });
     }
 
     let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
     let domain_state = read_domain_attached_state(connection, domain_key)?;
     let useful_identities = read_useful_identities_for_domain(connection, domain_key)?;
+    let scope_seeds = read_domain_scope_seeds(connection, domain_key)?;
 
     Ok(DomainHandoffSnapshot {
         domain_key: domain_key.to_owned(),
@@ -636,6 +705,7 @@ pub fn read_domain_handoff_snapshot(
         seen_fingerprints: seen.into_iter().collect(),
         domain_state,
         useful_identities,
+        scope_seeds,
     })
 }
 
@@ -664,30 +734,17 @@ fn read_domain_attached_state(
     Ok(domain_state)
 }
 
-/// One discovered URL routed to a remote Partition during Run-state admission.
-#[derive(Clone, Debug)]
-pub struct ForwardedItem {
-    /// Absolute URL.
-    pub url: String,
-    /// Target Label.
-    pub label: String,
-    /// Optional Payload JSON.
-    pub payload: Option<Value>,
-    /// HTTP method.
-    pub method: HttpMethod,
-    /// Optional HTTP body.
-    pub body: Option<HttpBody>,
-    /// Optional Frontier key.
-    pub key: Option<String>,
-    /// Domain queue priority.
-    pub priority: i64,
-    /// Whether forefront.
-    pub forefront: bool,
+/// One transferred Crawl request routed to a remote Partition during Run-state
+/// admission (ADR 0054).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutedCrawlRequest {
+    /// Complete Crawl request to admit on the target Partition.
+    pub request: TransferredCrawlRequest,
     /// Computed domain key (ADR 0004).
     pub domain_key: String,
     /// Owning remote Partition index.
     pub target_partition: u32,
-    /// Partition-map epoch under which this item was routed.
+    /// Partition-map epoch under which this request was routed.
     pub map_epoch: u64,
 }
 
@@ -717,7 +774,7 @@ pub trait PartitionRouter: Send + Sync + fmt::Debug {
 
     /// Hands a batch of remote items discovered in one admission step to the
     /// Partition's credit-based peer-link forwarder.
-    fn forward(&self, items: Vec<ForwardedItem>);
+    fn forward(&self, items: Vec<RoutedCrawlRequest>);
 
     /// Notifies the coordinator that this Partition started a live fetch on
     /// `domain_key` (used to emit `goodfetch::partition` `start_fetch` traces).

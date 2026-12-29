@@ -13,7 +13,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::DeleteFailure;
 use crate::coordinator::forwarder::ReportDomains;
-use crate::forwarding::ForwardedLink;
+use crate::forwarding::ForwardEnvelope;
 use crate::rendezvous::PartitionMap;
 use crate::sync::Mutex;
 
@@ -119,7 +119,7 @@ impl OutboxDb {
         )))
     }
 
-    fn persist_entries(&mut self, entries: &[(u64, ForwardedLink)]) -> Result<(), String> {
+    fn persist_entries(&mut self, entries: &[(u64, ForwardEnvelope)]) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -137,8 +137,8 @@ impl OutboxDb {
                 )
                 .map_err(|e| format!("prepare forward outbox insert: {e}"))?;
             for (seq, link) in entries {
-                let json =
-                    serde_json::to_string(link).expect("invariant: ForwardedLink encodes as JSON");
+                let json = serde_json::to_string(link)
+                    .expect("invariant: ForwardEnvelope encodes as JSON");
                 stmt.execute((i64::try_from(*seq).unwrap_or(i64::MAX), json))
                     .map_err(|e| format!("insert forward outbox row: {e}"))?;
             }
@@ -198,7 +198,7 @@ impl OutboxDb {
         &mut self,
         loaded_seqs: &BTreeSet<u64>,
         limit: usize,
-    ) -> Result<Vec<(u64, ForwardedLink)>, String> {
+    ) -> Result<Vec<(u64, ForwardEnvelope)>, String> {
         if self.conn.is_none() {
             self.conn = Some(self.open_existing()?);
         }
@@ -270,7 +270,7 @@ impl OutboxDb {
     }
 }
 
-fn decode_row(seq: u64, json: &str) -> Result<ForwardedLink, String> {
+fn decode_row(seq: u64, json: &str) -> Result<ForwardEnvelope, String> {
     serde_json::from_str(json).map_err(|e| format!("decode forward outbox row {seq}: {e}"))
 }
 
@@ -313,7 +313,7 @@ impl OutboxStore {
 
     pub(super) async fn persist_entries(
         &self,
-        entries: Vec<(u64, ForwardedLink)>,
+        entries: Vec<(u64, ForwardEnvelope)>,
     ) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
@@ -339,7 +339,7 @@ impl OutboxStore {
         &self,
         loaded_seqs: BTreeSet<u64>,
         limit: usize,
-    ) -> Result<Vec<(u64, ForwardedLink)>, String> {
+    ) -> Result<Vec<(u64, ForwardEnvelope)>, String> {
         let db = Arc::clone(&self.db);
         self.blocking
             .run(move || db.lock().read_unloaded(&loaded_seqs, limit))

@@ -313,9 +313,10 @@ impl CrawlRuntime {
         future.await.map(|started| started.started)
     }
 
-    /// Admits links forwarded from another Partition through this Partition's
-    /// Run-state admission with its Run invariants (one actor round trip,
-    /// deduplicated by its Frontier; ADR 0140, F3).
+    /// Admits transferred Crawl requests forwarded from another Partition
+    /// through this Partition's Run-state admission with its Run invariants
+    /// (one actor round trip, enforcing Scope, Bounds, and deduplication;
+    /// ADRs 0054, 0093, and 0140 F3).
     ///
     /// # Errors
     ///
@@ -324,17 +325,17 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future may still leave queued seeds admitted by the live
+    /// Dropping the future may still leave queued requests admitted by the live
     /// Run-state actor.
     pub async fn admit_forwarded(
         &self,
         run_id: &RunId,
-        seeds: Vec<Seed>,
+        requests: Vec<crate::partition::TransferredCrawlRequest>,
     ) -> Result<usize, CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        match live.asking.admit_forwarded(seeds).await {
+        match live.asking.admit_forwarded(requests).await {
             Ok(Ok(count)) => Ok(count),
             Ok(Err(refused)) => Err(refused),
             Err(error) => Err(map_handoff_state_error(
@@ -1524,7 +1525,10 @@ async fn start_with_options(
         ))
         .await;
     }
-    let seeds = override_seeds.unwrap_or(setup.param_seeds);
+    let (scope_seeds, seeds) = match override_seeds {
+        Some(initial_seeds) => (setup.param_seeds, initial_seeds),
+        None => (Vec::new(), setup.param_seeds),
+    };
     let inputs = seed_inputs(&seeds, setup.recording.recording_input());
     let admitted = match batch_start {
         Some(_) => Vec::new(),
@@ -1545,6 +1549,7 @@ async fn start_with_options(
         datasets: setup.datasets,
         avoid_trap_links: setup.avoid_trap_links,
         admitted,
+        scope_seeds,
         unpacked: setup.unpacked,
         recording: setup.recording,
         context,
@@ -1731,6 +1736,7 @@ struct OpenAndFinishStartArgs {
     datasets: Datasets,
     avoid_trap_links: labels::TrapLinksAvoidance,
     admitted: Vec<CheckedSeed>,
+    scope_seeds: Vec<Seed>,
     unpacked: UnpackedPartitionOptions,
     recording: goodfetch_engine::run::PreparedRecording,
     context: CallContext,
@@ -1755,6 +1761,7 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         keys,
         seeding: args.egress.clone(),
         admitted: args.admitted,
+        scope_seeds: args.scope_seeds,
         membership_writer: args.unpacked.membership_writer,
         kept_answers: Arc::clone(&new_answers),
         batch_start: args.batch_start,
@@ -2573,6 +2580,7 @@ struct InitializeArgs {
     keys: Option<Keys>,
     seeding: Policy,
     admitted: Vec<CheckedSeed>,
+    scope_seeds: Vec<Seed>,
     membership_writer: Option<MembershipWriter>,
     kept_answers: Arc<OnceLock<Vec<Enqueued>>>,
     batch_start: Option<batch::BatchStartInit>,
@@ -2592,6 +2600,7 @@ fn initialize(args: InitializeArgs) -> Initialize {
         keys,
         seeding,
         admitted,
+        scope_seeds,
         membership_writer,
         kept_answers,
         batch_start,
@@ -2636,6 +2645,16 @@ fn initialize(args: InitializeArgs) -> Initialize {
             &invariants,
             &admitted,
         )?;
+        for seed in &scope_seeds {
+            let url = match seed {
+                Seed::Request(request) => request.url.as_str(),
+                Seed::Sitemap(sitemap) => sitemap.sitemap.as_str(),
+                Seed::Syndication(syndication) => syndication.syndication.as_str(),
+            };
+            invariants
+                .frontier()
+                .widen_initial_seed(connection, &seeding, url)?;
+        }
         goodfetch_frontier::seeds::answered(connection, &answers)?;
         let _ = kept_answers.set(answers);
         Ok(())

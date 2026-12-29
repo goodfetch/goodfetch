@@ -18,6 +18,7 @@ use goodfetch_protocol::hook::{
 use goodfetch_protocol::page::request::SecretHeader;
 
 use crate::invariants::Invariants;
+use crate::partition::TransferredCrawlRequest;
 
 /// Checks `headers` and `secret_headers` on a seed or enqueue (ADRs 0033,
 /// 0092 and 0104): refuses invalid HTTP header names, forbidden headers,
@@ -162,6 +163,50 @@ impl CheckedSeed {
     pub(super) fn parts(&self) -> (&Seed, Option<&Arc<Payload>>) {
         (&self.seed, self.payload.as_ref())
     }
+}
+
+/// A transferred Crawl request checked before admission on its owning
+/// Partition, with its Payload serialized once.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckedTransferred {
+    request: TransferredCrawlRequest,
+    payload: Option<Arc<Payload>>,
+}
+
+impl CheckedTransferred {
+    /// The checked transferred request and its serialized Payload, if any.
+    pub(super) fn parts(&self) -> (&TransferredCrawlRequest, Option<&Arc<Payload>>) {
+        (&self.request, self.payload.as_ref())
+    }
+}
+
+/// Validates each transferred Crawl request's headers, Secret headers, Label,
+/// and Payload before Frontier admission on its owning Partition (ADRs 0054,
+/// 0092, and 0093).
+///
+/// # Errors
+///
+/// `header_value_invalid`, `invalid_params`, `header_forbidden`,
+/// `label_unknown`, or `payload_invalid`.
+pub(crate) fn check_transferred(
+    invariants: &Invariants,
+    requests: impl IntoIterator<Item = TransferredCrawlRequest>,
+    work: &CountedWork,
+) -> Result<Vec<CheckedTransferred>, CallError> {
+    requests
+        .into_iter()
+        .map(|mut request| {
+            check_headers(&request.headers, &request.secret_headers)?;
+            let payload = request
+                .payload
+                .take()
+                .map(|payload| Arc::new(Payload::of(payload, work)));
+            invariants
+                .payloads()
+                .check(&request.label, payload.as_deref(), work)?;
+            Ok(CheckedTransferred { request, payload })
+        })
+        .collect()
 }
 
 /// Checks each of `seeds` before admission, failing at the first that does not

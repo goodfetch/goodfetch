@@ -33,10 +33,25 @@ use goodfetch_protocol::foxhound::frontier::{
     CRAWL_SCOPE_EXCLUDE, CRAWL_SCOPE_INCLUDE, CRAWL_SCOPE_STRATEGY, LinkPattern,
 };
 use rusqlite::{Connection, OptionalExtension as _};
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use crate::staged::Staged;
 use crate::unwritten::UnwrittenVisits;
+
+/// One `scope_seeds` row exported or installed during Partition domain handoff
+/// (ADR 0054, ADR 0093).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeSeed {
+    /// Compared host (without one leading `www.`).
+    pub host: String,
+    /// Port, or `0` for the scheme's default.
+    pub port: u16,
+    /// URL scheme (`http` or `https`).
+    pub scheme: String,
+    /// Registrable domain under the Public Suffix List.
+    pub domain: String,
+}
 
 /// The scope's strategy and patterns, one row, and the measures of the
 /// seeds that widened it.
@@ -527,6 +542,69 @@ impl Scope {
     /// host.
     pub(crate) fn seed_key(&self, seed: &Url) -> Option<String> {
         self.asks(seed).key()
+    }
+
+    /// The measure memory holds a transferred [`ScopeSeed`] row by under this
+    /// scope's strategy ([`Asked::key`]); none under `all`.
+    pub(crate) fn seed_key_for(&self, seed: &ScopeSeed) -> Option<String> {
+        match self.strategy {
+            Strategy::SameHostname => Some(seed.host.clone()),
+            Strategy::SameDomain => Some(seed.domain.clone()),
+            Strategy::SameOrigin => Some(origin_key(&seed.scheme, &seed.host, seed.port)),
+            Strategy::All => None,
+        }
+    }
+
+    /// Inserts one transferred [`ScopeSeed`] row into `scope_seeds`, ignoring
+    /// duplicates (ADR 0054, ADR 0093).
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be written.
+    pub fn insert_seed_row(connection: &Connection, seed: &ScopeSeed) -> rusqlite::Result<()> {
+        connection
+            .prepare_cached(
+                "INSERT INTO scope_seeds (host, port, scheme, domain) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT DO NOTHING",
+            )?
+            .execute((&seed.host, i64::from(seed.port), &seed.scheme, &seed.domain))?;
+        Ok(())
+    }
+
+    /// Reads every `scope_seeds` row belonging to `domain` (matching either its
+    /// registrable `domain` or compared `host`) for Partition domain handoff
+    /// (ADR 0054, ADR 0093).
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read or holds an out-of-range port.
+    pub fn read_domain_seeds(
+        connection: &Connection,
+        domain: &str,
+    ) -> rusqlite::Result<Vec<ScopeSeed>> {
+        connection
+            .prepare_cached(
+                "SELECT host, port, scheme, domain FROM scope_seeds
+                 WHERE domain = ?1 OR host = ?1
+                 ORDER BY host, port, scheme",
+            )?
+            .query_map([domain], |row| {
+                let raw_port: i64 = row.get(1)?;
+                let port = u16::try_from(raw_port).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Integer,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(ScopeSeed {
+                    host: row.get(0)?,
+                    port,
+                    scheme: row.get(2)?,
+                    domain: row.get(3)?,
+                })
+            })?
+            .collect()
     }
 
     /// Widens the scope of the run file `connection` holds by the seed

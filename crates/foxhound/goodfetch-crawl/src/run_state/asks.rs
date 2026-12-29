@@ -67,7 +67,7 @@ use super::admission::{Enqueue, LinksBatch};
 use super::{DrawnSession, StateError};
 use crate::batch_ledger::{BatchAdmitResult, CallerAuthority};
 use crate::labels;
-use crate::partition::DomainHandoffSnapshot;
+use crate::partition::{DomainHandoffSnapshot, TransferredCrawlRequest};
 use crate::work_items::AttemptKey;
 
 /// How many questions wait in the loop's mailbox before the next task
@@ -171,12 +171,12 @@ pub(crate) enum PartitionCommand {
     SealAndListDomains {
         answer: oneshot::Sender<Result<Vec<String>, StateError>>,
     },
-    /// Admits forwarded seeds on the delivery loop only when none of their
-    /// domains are fenced (`held_incoming`, `draining_out`, or in
+    /// Admits forwarded Crawl requests on the delivery loop only when none of
+    /// their domains are fenced (`held_incoming`, `draining_out`, or in
     /// `pending_drains`), refusing fenced domains with retryable `RUN_BUSY`
-    /// (ADR 0054, #4478).
+    /// (ADRs 0054 and 0093, #4478).
     AdmitForwarded {
-        seeds: Vec<Seed>,
+        requests: Vec<TransferredCrawlRequest>,
         answer: oneshot::Sender<Result<Result<usize, CallError>, StateError>>,
     },
 }
@@ -254,6 +254,13 @@ pub(crate) enum Ask {
     /// `None` once the crawl closed its intake.
     Seeds {
         seeds: Vec<Seed>,
+        answer: Written<Option<Result<Vec<Enqueued>, CallError>>>,
+    },
+    /// A batch of transferred Crawl requests forwarded from another Partition,
+    /// admitted through Frontier scope/bounds/dedup on their owning Partition.
+    /// `None` once the crawl closed its intake.
+    Forwarded {
+        requests: Vec<TransferredCrawlRequest>,
         answer: Written<Option<Result<Vec<Enqueued>, CallError>>>,
     },
     /// A batch of seeds a handler's attempt adds, staged with it. `None`
@@ -702,17 +709,17 @@ impl Asking {
         answered.await.map_err(|_| StateError::Closed)?
     }
 
-    /// Admits forwarded `seeds` through the delivery loop while refusing any
-    /// domain fenced as `held_incoming`, `draining_out`, or in `pending_drains`
-    /// with retryable `RUN_BUSY` (ADR 0054, #4478).
+    /// Admits forwarded `requests` through the delivery loop while refusing
+    /// any domain fenced as `held_incoming`, `draining_out`, or in
+    /// `pending_drains` with retryable `RUN_BUSY` (ADRs 0054 and 0093, #4478).
     pub(crate) async fn admit_forwarded(
         &self,
-        seeds: Vec<Seed>,
+        requests: Vec<TransferredCrawlRequest>,
     ) -> Result<Result<usize, CallError>, StateError> {
         let (answer, answered) = oneshot::channel();
         self.mailbox
             .send(Message::Partition(PartitionCommand::AdmitForwarded {
-                seeds,
+                requests,
                 answer,
             }))
             .await

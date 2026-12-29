@@ -299,6 +299,12 @@ impl Stored {
                     .write_one_off(move |connection| this.admit_seeds(connection, seeds));
                 return Some(answered(answer, written.await));
             }
+            Ask::Forwarded { requests, answer } => {
+                let written = self
+                    .writer
+                    .write_one_off(move |connection| this.admit_forwarded(connection, requests));
+                return Some(answered(answer, written.await));
+            }
             Ask::Readmit { blocked, answer } => {
                 let written = self
                     .writer
@@ -610,6 +616,27 @@ impl Stored {
                     work: &self.work,
                 },
                 seeds,
+            )
+        })?;
+        Ok((admitted, given(connection, &mut positions)?))
+    }
+
+    fn admit_forwarded(
+        &self,
+        connection: &Connection,
+        requests: Vec<crate::partition::TransferredCrawlRequest>,
+    ) -> rusqlite::Result<(StagedAnswer<Vec<Enqueued>>, Given)> {
+        let mut positions = Positions::keying(connection, self.keys.clone())?;
+        let admitted = self.intake.admitting(|| {
+            admission::transferred(
+                connection,
+                &mut positions,
+                AdmissionContext {
+                    egress: &self.egress,
+                    invariants: &self.invariants,
+                    work: &self.work,
+                },
+                requests,
             )
         })?;
         Ok((admitted, given(connection, &mut positions)?))

@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use goodfetch_crawl::CrawlRuntime;
-use goodfetch_crawl::partition::{ForwardedItem, PartitionRouter};
+use goodfetch_crawl::partition::{PartitionRouter, RoutedCrawlRequest};
 use goodfetch_engine::GroupPeer;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
@@ -38,7 +38,7 @@ use super::balance::{
 };
 use super::{PREPARED_TTL, StartTicket, State};
 use crate::forwarding::{
-    ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS,
+    ForwardEnvelope, ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS,
 };
 use crate::handoff::{
     ForwardStatusResponse, PEER_REPORT_INCOMPLETE_FORWARD, PEER_RESOLVE_FORWARD_OWNER,
@@ -137,7 +137,7 @@ struct ForwarderHandleState {
     closed: bool,
     failure: Option<ForwarderFailure>,
     settlement: Option<ForwardingSettlement>,
-    overflow_inbox: VecDeque<ForwardedItem>,
+    overflow_inbox: VecDeque<RoutedCrawlRequest>,
 }
 
 /// One decision per launch attempt. A resumed driver can replace its initial
@@ -608,7 +608,7 @@ impl ForwarderHandle {
 
     /// Counts `items` as refused. Returns whether the caller has to start the
     /// task that reports the total: a running one picks the new total up.
-    fn note_rejected(&self, items: &[ForwardedItem]) -> bool {
+    fn note_rejected(&self, items: &[RoutedCrawlRequest]) -> bool {
         let mut rejected = self.source.lock();
         rejected.count = rejected.count.saturating_add(items.len());
         rejected
@@ -655,7 +655,7 @@ impl ForwarderHandle {
         });
     }
 
-    fn try_begin_enqueue(self: &Arc<Self>, items: &[ForwardedItem]) -> bool {
+    fn try_begin_enqueue(self: &Arc<Self>, items: &[RoutedCrawlRequest]) -> bool {
         let start_report = {
             let mut guard = self.state.lock();
             if !guard.closed {
@@ -698,7 +698,7 @@ impl ForwarderHandle {
         )
     }
 
-    fn push_overflow_inbox(self: &Arc<Self>, items: Vec<ForwardedItem>) {
+    fn push_overflow_inbox(self: &Arc<Self>, items: Vec<RoutedCrawlRequest>) {
         let mut guard = self.state.lock();
         if guard.closed {
             drop(guard);
@@ -731,7 +731,7 @@ impl ForwarderHandle {
         self.overflow_notify.notify_one();
     }
 
-    fn fail_closed_post_exit(self: &Arc<Self>, items: &[ForwardedItem]) {
+    fn fail_closed_post_exit(self: &Arc<Self>, items: &[RoutedCrawlRequest]) {
         let start_report = {
             let mut guard = self.state.lock();
             guard.closed = true;
@@ -745,7 +745,7 @@ impl ForwarderHandle {
         }
     }
 
-    fn take_overflow_inbox(&self) -> Vec<ForwardedItem> {
+    fn take_overflow_inbox(&self) -> Vec<RoutedCrawlRequest> {
         let mut guard = self.state.lock();
         guard.overflow_inbox.drain(..).collect()
     }
@@ -753,7 +753,7 @@ impl ForwarderHandle {
     /// Close admission and take the worker's last batch together. An existing
     /// overflow belongs to the worker. From here on a rejected sender reports
     /// its own failure, even while the worker is still writing the outbox.
-    fn close_inbox(&self) -> Vec<ForwardedItem> {
+    fn close_inbox(&self) -> Vec<RoutedCrawlRequest> {
         let mut guard = self.state.lock();
         guard.closed = true;
         // Pending links stay visible to run.report until the terminal record
@@ -804,7 +804,7 @@ pub(super) struct LivePartitionRouter {
     member_name: String,
     map: Arc<RwLock<Arc<PartitionMap>>>,
     domain_keys: Arc<DomainKeys>,
-    outbound: mpsc::Sender<Vec<ForwardedItem>>,
+    outbound: mpsc::Sender<Vec<RoutedCrawlRequest>>,
     handle: Arc<ForwarderHandle>,
     /// Per-domain active fetch count so `goodfetch::partition` `start_fetch` /
     /// `finish_fetch` transitions match `PartitionHandoff.tla`'s set-valued
@@ -858,7 +858,7 @@ impl PartitionRouter for LivePartitionRouter {
         }
     }
 
-    fn forward(&self, items: Vec<ForwardedItem>) {
+    fn forward(&self, items: Vec<RoutedCrawlRequest>) {
         if items.is_empty() {
             return;
         }
@@ -972,21 +972,20 @@ impl From<DeleteFailure> for DrainStop {
 
 async fn admit_local_reclassified(
     outbox: &mut ForwardOutbox,
-    local_items: Vec<(u64, ForwardedLink)>,
+    local_items: Vec<(u64, ForwardEnvelope)>,
     ctx: &ForwarderDrainContext<'_>,
 ) -> LocalAdmitOutcome {
     if local_items.is_empty() {
         return LocalAdmitOutcome::Admitted;
     }
     let seqs: Vec<u64> = local_items.iter().map(|(seq, _)| *seq).collect();
-    let seeds = local_items
+    let requests = local_items
         .iter()
-        .cloned()
-        .map(|(_, link)| link.into_seed())
+        .map(|(_, envelope)| envelope.request.clone())
         .collect();
     match ctx
         .runtime
-        .admit_forwarded(&ctx.target.local_run_id, seeds)
+        .admit_forwarded(&ctx.target.local_run_id, requests)
         .await
     {
         // The links stay pending for `run.report` until their rows are gone,
@@ -1026,7 +1025,7 @@ async fn admit_local_reclassified(
 /// another live Partition (never reopening `local_partition`).
 async fn handle_local_items(
     outbox: &mut ForwardOutbox,
-    local_items: Vec<(u64, ForwardedLink)>,
+    local_items: Vec<(u64, ForwardEnvelope)>,
     map: &PartitionMap,
     ctx: &ForwarderDrainContext<'_>,
 ) -> Result<LocalHandled, DrainStop> {
@@ -1170,11 +1169,11 @@ async fn refresh_ownership_for_target(
 
 async fn absorb_ready_channels(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     map: &PartitionMap,
     local_partition: u32,
     handle: &ForwarderHandle,
-) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
+) -> Result<Vec<(u64, ForwardEnvelope)>, SpillFailure> {
     let mut local_items = Vec::new();
     let overflow = handle.take_overflow_inbox();
     if !overflow.is_empty() {
@@ -1409,7 +1408,7 @@ async fn report_terminal(
 /// must have finished by the time we build the terminal report.
 async fn settle_forwarder(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     stop: DrainStop,
     ctx: &ForwarderDrainContext<'_>,
 ) -> DrainOutcome {
@@ -1483,7 +1482,7 @@ async fn publish_incomplete(
     outbox: &ForwardOutbox,
     reason: ForwardingIncompleteReason,
     detail: String,
-    buffered: Vec<ForwardedItem>,
+    buffered: Vec<RoutedCrawlRequest>,
     dropped: usize,
     mut domains: ReportDomains,
 ) -> DrainOutcome {
@@ -1625,7 +1624,7 @@ async fn confirm_recovery(ctx: &ForwarderDrainContext<'_>) {
 
 pub(super) async fn drain_outbound_windows(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     ctx: &mut ForwarderDrainContext<'_>,
 ) -> DrainOutcome {
     match try_drain_outbound_windows(outbox, rx, ctx).await {
@@ -1640,7 +1639,7 @@ pub(super) async fn drain_outbound_windows(
 )]
 async fn try_drain_outbound_windows(
     outbox: &mut ForwardOutbox,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     ctx: &mut ForwarderDrainContext<'_>,
 ) -> Result<(), DrainStop> {
     let crawl_id = &ctx.target.crawl_id;
@@ -2016,7 +2015,7 @@ struct ForwarderTask {
 }
 
 enum NextForwardBatch {
-    Items(Vec<ForwardedItem>),
+    Items(Vec<RoutedCrawlRequest>),
     Replaced,
     Cancelled,
     Closed,
@@ -2024,7 +2023,7 @@ enum NextForwardBatch {
 
 async fn recv_next_forward_batch(
     task: &ForwarderTask,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     stop_rx: &mut watch::Receiver<ForwarderStop>,
 ) -> NextForwardBatch {
     loop {
@@ -2105,7 +2104,7 @@ async fn start_forwarding(
     outbox: &mut ForwardOutbox,
     map: &PartitionMap,
     ctx: &ForwarderDrainContext<'_>,
-) -> Result<Vec<(u64, ForwardedLink)>, DrainStop> {
+) -> Result<Vec<(u64, ForwardEnvelope)>, DrainStop> {
     outbox.recover_pending().await?;
     // A replacement must not create an empty outbox that a later worker
     // could mistake for proof of delivery.
@@ -2135,7 +2134,7 @@ async fn start_forwarding(
 
 async fn run_forwarder_task(
     task: ForwarderTask,
-    rx: mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     mut stop_rx: watch::Receiver<ForwarderStop>,
     previous_exit: Option<watch::Receiver<bool>>,
 ) {
@@ -2238,7 +2237,7 @@ pub(super) struct PreparedForwarder {
     router: Arc<LivePartitionRouter>,
     handle: Arc<ForwarderHandle>,
     task: ForwarderTask,
-    rx: mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: mpsc::Receiver<Vec<RoutedCrawlRequest>>,
     stop_rx: watch::Receiver<ForwarderStop>,
 }
 
@@ -2271,7 +2270,7 @@ pub(super) fn prepare_forwarder(
     starter: TaskStarter,
     clock: Clock,
 ) -> PreparedForwarder {
-    let (tx, rx) = mpsc::channel::<Vec<ForwardedItem>>(FORWARDER_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::channel::<Vec<RoutedCrawlRequest>>(FORWARDER_CHANNEL_CAPACITY);
     let (handle, stop_rx) = ForwarderHandle::for_target(
         target.crawl_id.clone(),
         target.local_partition,
@@ -2403,7 +2402,7 @@ mod tests {
         peer: Arc<dyn GroupPeer>,
         handle: Arc<ForwarderHandle>,
         mut stop_rx: watch::Receiver<ForwarderStop>,
-        enqueue_items: Option<Vec<ForwardedItem>>,
+        enqueue_items: Option<Vec<RoutedCrawlRequest>>,
     ) -> (DrainOutcome, ForwardOutbox) {
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let map_handle = Arc::new(RwLock::new(Arc::new(fixture.map.clone())));
@@ -5369,7 +5368,7 @@ mod tests {
         target: &ForwarderTarget,
         (outbox, rx, stop_rx): (
             &mut ForwardOutbox,
-            &mut mpsc::Receiver<Vec<ForwardedItem>>,
+            &mut mpsc::Receiver<Vec<RoutedCrawlRequest>>,
             &mut watch::Receiver<ForwarderStop>,
         ),
         peer: &Arc<dyn GroupPeer>,

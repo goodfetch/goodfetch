@@ -896,8 +896,12 @@ impl State {
         Some((router, handle))
     }
 
-    async fn admit_forwarded(&self, run_id: &RunId, seeds: Vec<Seed>) -> Result<usize, CallError> {
-        self.runtime.admit_forwarded(run_id, seeds).await
+    async fn admit_forwarded(
+        &self,
+        run_id: &RunId,
+        requests: Vec<goodfetch_crawl::partition::TransferredCrawlRequest>,
+    ) -> Result<usize, CallError> {
+        self.runtime.admit_forwarded(run_id, requests).await
     }
 
     async fn hold_incoming_domains_if_live(

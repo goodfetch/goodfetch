@@ -6,13 +6,13 @@ mod store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use goodfetch_crawl::partition::ForwardedItem;
+use goodfetch_crawl::partition::RoutedCrawlRequest;
 use goodfetch_engine::tasks::BlockingThreads;
 
 use self::store::OutboxStore;
 use super::ForwardDurabilityPolicy;
 use crate::coordinator::balance::ReportDomains;
-use crate::forwarding::{CreditWindow, ForwardedLink, MAX_BATCH_LINKS};
+use crate::forwarding::{CreditWindow, ForwardEnvelope, MAX_BATCH_LINKS};
 use crate::rendezvous::PartitionMap;
 use crate::store::ForwardingIncompleteReason;
 
@@ -33,9 +33,9 @@ impl TargetQueue {
     fn push(
         &mut self,
         seq: u64,
-        link: ForwardedLink,
+        link: ForwardEnvelope,
         est_bytes: usize,
-    ) -> Result<(), Box<ForwardedLink>> {
+    ) -> Result<(), Box<ForwardEnvelope>> {
         match self.window.push(link) {
             Ok(()) => {
                 self.pending_seqs.push_back(seq);
@@ -46,7 +46,7 @@ impl TargetQueue {
         }
     }
 
-    fn take_batch(&mut self) -> Option<(Vec<u64>, Vec<ForwardedLink>)> {
+    fn take_batch(&mut self) -> Option<(Vec<u64>, Vec<ForwardEnvelope>)> {
         let batch = self.window.take_batch()?;
         let count = batch.len();
         let mut seqs = Vec::with_capacity(count);
@@ -91,7 +91,7 @@ impl TargetQueue {
         }
     }
 
-    fn drain_all_unacked(&mut self) -> (Vec<(u64, ForwardedLink, usize)>, usize) {
+    fn drain_all_unacked(&mut self) -> (Vec<(u64, ForwardEnvelope, usize)>, usize) {
         self.fail_in_flight();
         let mut out = Vec::new();
         let mut drained_bytes = 0_usize;
@@ -110,7 +110,7 @@ impl TargetQueue {
                 let bytes = self
                     .pending_bytes
                     .pop_front()
-                    .unwrap_or_else(|| estimate_link_bytes(&link));
+                    .unwrap_or_else(|| estimate_envelope_bytes(&link));
                 drained_bytes = drained_bytes.saturating_add(bytes);
                 out.push((seq, link, bytes));
             }
@@ -136,26 +136,38 @@ impl TargetQueue {
     }
 }
 
-fn estimate_link_bytes(link: &ForwardedLink) -> usize {
-    let payload_bytes = link
+fn estimate_envelope_bytes(envelope: &ForwardEnvelope) -> usize {
+    let request = &envelope.request;
+    let payload_bytes = request
         .payload
         .as_ref()
         .and_then(|v| serde_json::to_string(v).ok())
         .map_or(0, |s| s.len());
-    let key_bytes = link.key.as_ref().map_or(0, String::len);
-    64 + link.url.len() + link.label.len() + link.domain_key.len() + payload_bytes + key_bytes
+    let headers_bytes: usize = request
+        .headers
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 8)
+        .sum();
+    let secret_headers_bytes = if request.secret_headers.is_empty() {
+        0
+    } else {
+        serde_json::to_string(&request.secret_headers).map_or(0, |s| s.len())
+    };
+    let body_bytes = request.body.as_ref().map_or(0, |b| b.bytes().len());
+    let key_bytes = request.key.as_ref().map_or(0, String::len);
+    64 + request.url.len()
+        + request.label.len()
+        + envelope.domain_key.len()
+        + payload_bytes
+        + headers_bytes
+        + secret_headers_bytes
+        + body_bytes
+        + key_bytes
 }
 
-fn item_into_link(item: ForwardedItem) -> ForwardedLink {
-    ForwardedLink {
-        url: item.url,
-        label: item.label,
-        payload: item.payload,
-        method: item.method,
-        body: item.body,
-        key: item.key,
-        priority: item.priority,
-        forefront: item.forefront,
+fn item_into_envelope(item: RoutedCrawlRequest) -> ForwardEnvelope {
+    ForwardEnvelope {
+        request: item.request,
         domain_key: item.domain_key,
     }
 }
@@ -294,7 +306,7 @@ impl ForwardOutbox {
         Ok(())
     }
 
-    async fn persist_entries(&self, entries: Vec<(u64, ForwardedLink)>) -> Result<(), String> {
+    async fn persist_entries(&self, entries: Vec<(u64, ForwardEnvelope)>) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -329,7 +341,7 @@ impl ForwardOutbox {
     /// cannot enter a 0-sleep livelock (#4478).
     async fn persist_or_fail_spill_overflow(
         &mut self,
-        overflow: Vec<(u64, ForwardedLink)>,
+        overflow: Vec<(u64, ForwardEnvelope)>,
     ) -> Result<(), SpillFailure> {
         if overflow.is_empty() {
             return Ok(());
@@ -382,7 +394,7 @@ impl ForwardOutbox {
     pub(super) fn abandon_local(
         &mut self,
         mut failure: SpillFailure,
-        local: &[(u64, ForwardedLink)],
+        local: &[(u64, ForwardEnvelope)],
     ) -> SpillFailure {
         for (seq, link) in local {
             self.loaded_seqs.remove(seq);
@@ -403,18 +415,18 @@ impl ForwardOutbox {
     /// terminal [`SpillFailure`] if overflow links could not be spilled.
     pub(in crate::coordinator) async fn enqueue(
         &mut self,
-        items: Vec<ForwardedItem>,
+        items: Vec<RoutedCrawlRequest>,
         map: &PartitionMap,
         local_partition: u32,
-    ) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
+    ) -> Result<Vec<(u64, ForwardEnvelope)>, SpillFailure> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let mut assigned: Vec<(u64, ForwardedLink)> = Vec::with_capacity(items.len());
+        let mut assigned: Vec<(u64, ForwardEnvelope)> = Vec::with_capacity(items.len());
         for item in items {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
-            assigned.push((seq, item_into_link(item)));
+            assigned.push((seq, item_into_envelope(item)));
         }
         let batch_persisted = if self.policy.persist_pending && self.store.is_some() {
             match self.persist_entries(assigned.clone()).await {
@@ -427,8 +439,8 @@ impl ForwardOutbox {
         } else {
             false
         };
-        let mut to_spill_only: Vec<(u64, ForwardedLink)> = Vec::new();
-        let mut local_items: Vec<(u64, ForwardedLink)> = Vec::new();
+        let mut to_spill_only: Vec<(u64, ForwardEnvelope)> = Vec::new();
+        let mut local_items: Vec<(u64, ForwardEnvelope)> = Vec::new();
         for (seq, link) in assigned {
             if !batch_persisted {
                 self.unpersisted_loaded.insert(seq);
@@ -439,7 +451,7 @@ impl ForwardOutbox {
                 local_items.push((seq, link));
                 continue;
             }
-            let est_bytes = estimate_link_bytes(&link);
+            let est_bytes = estimate_envelope_bytes(&link);
             let fits_budget = self.policy.memory_budget_bytes > 0
                 && self.in_memory_bytes.saturating_add(est_bytes)
                     <= self.policy.memory_budget_bytes;
@@ -474,7 +486,7 @@ impl ForwardOutbox {
         &mut self,
         map: &PartitionMap,
         local_partition: u32,
-    ) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
+    ) -> Result<Vec<(u64, ForwardEnvelope)>, SpillFailure> {
         if self.spilled_count == 0 {
             return Ok(Vec::new());
         }
@@ -534,7 +546,7 @@ impl ForwardOutbox {
                 local_items.push((seq, link));
                 continue;
             }
-            let est_bytes = estimate_link_bytes(&link);
+            let est_bytes = estimate_envelope_bytes(&link);
             if !zero_budget
                 && !self.in_memory_domains.is_empty()
                 && self.in_memory_bytes.saturating_add(est_bytes) > self.policy.memory_budget_bytes
@@ -566,7 +578,7 @@ impl ForwardOutbox {
             .is_some_and(TargetQueue::has_unacked)
     }
 
-    pub(super) fn take_batch(&mut self, target: u32) -> Option<(Vec<u64>, Vec<ForwardedLink>)> {
+    pub(super) fn take_batch(&mut self, target: u32) -> Option<(Vec<u64>, Vec<ForwardEnvelope>)> {
         self.windows.get_mut(&target)?.take_batch()
     }
 
@@ -604,11 +616,11 @@ impl ForwardOutbox {
     pub(super) async fn restore_local_unadmitted(
         &mut self,
         local_partition: u32,
-        items: Vec<(u64, ForwardedLink)>,
+        items: Vec<(u64, ForwardEnvelope)>,
     ) -> Result<(), SpillFailure> {
         let mut spill_overflow = Vec::new();
         for (seq, link) in items {
-            let est_bytes = estimate_link_bytes(&link);
+            let est_bytes = estimate_envelope_bytes(&link);
             let domain_key = link.domain_key.clone();
             let queue = self.windows.entry(local_partition).or_default();
             match queue.push(seq, link, est_bytes) {
@@ -660,7 +672,7 @@ impl ForwardOutbox {
         &mut self,
         map: &PartitionMap,
         local_partition: u32,
-    ) -> Result<Vec<(u64, ForwardedLink)>, SpillFailure> {
+    ) -> Result<Vec<(u64, ForwardEnvelope)>, SpillFailure> {
         let targets: Vec<u32> = self.windows.keys().copied().collect();
         let mut drained = Vec::new();
         for target in targets {
@@ -740,9 +752,9 @@ impl ForwardOutbox {
     /// undelivered links without poisoning `incomplete_forwards` (#4478).
     pub(super) async fn flush_for_replacement(
         &mut self,
-        extra_items: Vec<ForwardedItem>,
+        extra_items: Vec<RoutedCrawlRequest>,
     ) -> Result<(), SpillFailure> {
-        let mut to_persist: Vec<(u64, ForwardedLink)> = Vec::new();
+        let mut to_persist: Vec<(u64, ForwardEnvelope)> = Vec::new();
         if !self.unpersisted_loaded.is_empty() {
             for queue in self.windows.values_mut() {
                 let (drained, _) = queue.drain_all_unacked();
@@ -764,7 +776,7 @@ impl ForwardOutbox {
         for item in extra_items {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
-            to_persist.push((seq, item_into_link(item)));
+            to_persist.push((seq, item_into_envelope(item)));
         }
         if to_persist.is_empty() {
             return Ok(());
@@ -836,22 +848,104 @@ pub(super) mod tests {
         count: usize,
         domain: &str,
         target_partition: u32,
-    ) -> Vec<ForwardedItem> {
+    ) -> Vec<RoutedCrawlRequest> {
         (1..=count)
-            .map(|i| ForwardedItem {
-                url: format!("https://{domain}/page-{i}"),
-                label: "page".to_owned(),
-                payload: None,
-                method: HttpMethod::get(),
-                body: None,
-                key: None,
-                priority: 0,
-                forefront: false,
+            .map(|i| RoutedCrawlRequest {
+                request: goodfetch_crawl::partition::TransferredCrawlRequest {
+                    url: format!("https://{domain}/page-{i}"),
+                    label: "page".to_owned(),
+                    payload: None,
+                    method: HttpMethod::get(),
+                    headers: BTreeMap::new(),
+                    secret_headers: BTreeMap::new(),
+                    body: None,
+                    key: None,
+                    priority: 0,
+                    forefront: false,
+                    depth: 1,
+                    is_seed: false,
+                    attempts: 0,
+                    retried_from: 0,
+                },
                 domain_key: domain.to_owned(),
                 target_partition,
                 map_epoch: 1,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn outbox_spill_and_reload_preserves_headers_secret_headers_key_depth_and_accounts_bytes()
+    {
+        use goodfetch_protocol::foxhound::frontier::HttpBody;
+        use goodfetch_protocol::page::request::SecretHeader;
+
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let env = TestEnv::new();
+        let mut map = PartitionMap::new(
+            1,
+            vec![
+                slot(0, "part-0", "hdr-spill-p0"),
+                slot(1, "part-1", "hdr-spill-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+
+        let base = ForwardEnvelope {
+            request: goodfetch_crawl::partition::TransferredCrawlRequest {
+                url: "https://beta.test/page".to_owned(),
+                label: "page".to_owned(),
+                payload: None,
+                method: HttpMethod::get(),
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
+                body: None,
+                key: None,
+                priority: 0,
+                forefront: false,
+                depth: 2,
+                is_seed: false,
+                attempts: 0,
+                retried_from: 0,
+            },
+            domain_key: "beta.test".to_owned(),
+        };
+        let mut rich = base.clone();
+        rich.request
+            .headers
+            .insert("x-custom".to_owned(), "header-value-12345".to_owned());
+        rich.request.secret_headers.insert(
+            "Authorization".to_owned(),
+            SecretHeader::Value {
+                prefix: Some("Bearer ".to_owned()),
+                placeholder: "${secret:api_token}".to_owned(),
+            },
+        );
+        rich.request.body = Some(HttpBody::new(vec![b'x'; 128]));
+        rich.request.key = Some("decl-key-1".to_owned());
+        assert!(
+            estimate_envelope_bytes(&rich) > estimate_envelope_bytes(&base) + 128,
+            "byte estimate must include headers, secret_headers, body, and key"
+        );
+
+        let policy = ForwardDurabilityPolicy::from_run_state(Durability::FULL, 0);
+        let mut outbox = ForwardOutbox::new(Some(env.folder()), policy, owner.blocking_threads());
+        let routed = RoutedCrawlRequest {
+            request: rich.request.clone(),
+            domain_key: rich.domain_key.clone(),
+            target_partition: 1,
+            map_epoch: 1,
+        };
+        assert_eq!(outbox.enqueue(vec![routed], &map, 0).await.unwrap(), []);
+        assert_eq!(outbox.spilled_count, 1);
+        drop(outbox);
+
+        let mut reloaded = ForwardOutbox::new(Some(env.folder()), policy, owner.blocking_threads());
+        reloaded.recover_pending().await.unwrap();
+        assert_eq!(reloaded.refill_from_spill(&map, 0).await.unwrap(), []);
+        let (_seqs, batch) = reloaded.take_batch(1).expect("reloaded batch");
+        assert_eq!(batch, vec![rich]);
+        owner.stop().await;
     }
 
     #[tokio::test]

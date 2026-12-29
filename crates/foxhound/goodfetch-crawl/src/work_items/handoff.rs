@@ -259,6 +259,11 @@ pub(crate) fn install_domain_handoff(
     }
 
     install_handoff_domain_state(connection, snapshot)?;
+    if !snapshot.scope_seeds.is_empty() {
+        invariants
+            .frontier()
+            .install_scope_seeds(connection, &snapshot.scope_seeds)?;
+    }
     if !snapshot.useful_identities.is_empty() {
         crate::yield_check::insert_identities(
             connection,
@@ -295,14 +300,16 @@ pub(crate) fn install_domain_handoff(
             .map(|v| Arc::new(Payload::of(v.clone(), &CountedWork::default())));
         let adding = Adding {
             method: &item.method,
-            headers: None,
-            secret_headers: None,
+            headers: (!item.headers.is_empty()).then_some(&item.headers),
+            secret_headers: (!item.secret_headers.is_empty()).then_some(&item.secret_headers),
             body: item.body.as_ref(),
             label: &item.label,
             payload: payload_checked.as_ref(),
             priority: item.priority,
             forefront: item.forefront,
             depth: item.depth,
+            attempts: item.attempts,
+            retried_from: item.retried_from,
             initial_interval_ms: None,
         };
         let id = add(connection, positions, &parsed_url, adding)?;

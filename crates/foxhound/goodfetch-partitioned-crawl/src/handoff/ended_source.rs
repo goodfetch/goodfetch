@@ -474,6 +474,8 @@ fn export_domains_in_txn(
             }
             let useful_identities =
                 goodfetch_crawl::partition::read_useful_identities_for_domain(conn, domain_key)?;
+            let scope_seeds =
+                goodfetch_crawl::partition::read_domain_scope_seeds(conn, domain_key)?;
 
             snapshots.push(DomainHandoffSnapshot {
                 domain_key: domain_key.clone(),
@@ -481,6 +483,7 @@ fn export_domains_in_txn(
                 seen_fingerprints: seen.into_iter().collect(),
                 domain_state,
                 useful_identities,
+                scope_seeds,
             });
         }
         Ok(EndedSourceExport {
@@ -1007,6 +1010,11 @@ pub(crate) fn install_ended_domain_snapshot(
             )?;
             for identity in &snapshot.useful_identities {
                 stmt.execute((identity.as_str(), snapshot.domain_key.as_str()))?;
+            }
+        }
+        if !snapshot.scope_seeds.is_empty() && sqlite_store::has_table(conn, "scope_seeds")? {
+            for seed in &snapshot.scope_seeds {
+                goodfetch_frontier::Scope::insert_seed_row(conn, seed)?;
             }
         }
         Ok(())

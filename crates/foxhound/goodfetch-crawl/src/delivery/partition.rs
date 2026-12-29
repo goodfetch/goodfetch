@@ -4,12 +4,11 @@
 use std::collections::BTreeSet;
 
 use goodfetch_engine::CallError;
-use goodfetch_protocol::foxhound::frontier::Seed;
 use goodfetch_protocol::run::{RUN_BUSY, RunDetails};
 use tokio::sync::oneshot;
 
 use super::{Driver, wall_ms};
-use crate::partition::DomainHandoffSnapshot;
+use crate::partition::{DomainHandoffSnapshot, TransferredCrawlRequest};
 use crate::run_state::{Ask, Message, PartitionCommand, PermitAsk, Question, RunState, StateError};
 
 /// Pending fenced domain drain waiting until in-flight requests for every
@@ -190,8 +189,8 @@ impl Driver {
                 let _ = answer.send(result);
                 false
             }
-            PartitionCommand::AdmitForwarded { seeds, answer } => {
-                self.admit_forwarded_command(seeds, answer).await
+            PartitionCommand::AdmitForwarded { requests, answer } => {
+                self.admit_forwarded_command(requests, answer).await
             }
         }
     }
@@ -236,14 +235,14 @@ impl Driver {
 
     async fn admit_forwarded_command(
         &mut self,
-        seeds: Vec<Seed>,
+        requests: Vec<TransferredCrawlRequest>,
         answer: oneshot::Sender<Result<Result<usize, CallError>, StateError>>,
     ) -> bool {
-        if seeds.is_empty() {
+        if requests.is_empty() {
             let _ = answer.send(Ok(Ok(0)));
             return false;
         }
-        if let Some(domain) = self.fenced_forwarded_domain(&seeds) {
+        if let Some(domain) = self.fenced_forwarded_domain(&requests) {
             let run_id = self.run.identity().id().clone();
             let _ = answer.send(Ok(Err(CallError::new(
                 &RUN_BUSY,
@@ -257,16 +256,16 @@ impl Driver {
         if let Some(forget_ms) = self.state.forget_after_ms() {
             self.forget_stale_identities(forget_ms).await;
         }
-        let count = seeds.len();
-        let (seeds_tx, seeds_rx) = oneshot::channel();
+        let count = requests.len();
+        let (forwarded_tx, forwarded_rx) = oneshot::channel();
         let answered = self
             .state
-            .answer(Question::Stored(Box::new(Ask::Seeds {
-                seeds,
-                answer: seeds_tx,
+            .answer(Question::Stored(Box::new(Ask::Forwarded {
+                requests,
+                answer: forwarded_tx,
             })))
             .await;
-        let result = match seeds_rx.await {
+        let result = match forwarded_rx.await {
             Ok(Ok(Some(Ok(_)))) => Ok(Ok(count)),
             Ok(Ok(Some(Err(refused)))) => Ok(Err(refused)),
             Ok(Ok(None)) => Ok(Ok(0)),
@@ -278,22 +277,17 @@ impl Driver {
             return false;
         }
         if self.state.forget_after_ms().is_some() {
-            self.stamp_unseen_visits("forwarded_seeds").await;
+            self.stamp_unseen_visits("forwarded_requests").await;
         }
         self.show_counted([]).await;
         true
     }
 
-    fn fenced_forwarded_domain(&self, seeds: &[Seed]) -> Option<String> {
+    fn fenced_forwarded_domain(&self, requests: &[TransferredCrawlRequest]) -> Option<String> {
         let invariants = self.state.invariants();
         let keys = self.state.keys();
-        seeds.iter().find_map(|seed| {
-            let url = match seed {
-                Seed::Request(request) => request.url.as_str(),
-                Seed::Sitemap(sitemap) => sitemap.sitemap.as_str(),
-                Seed::Syndication(syndication) => syndication.syndication.as_str(),
-            };
-            let domain = keys.key(url);
+        requests.iter().find_map(|request| {
+            let domain = keys.key(request.url.as_str());
             let is_held = self.handoffs.held_incoming.contains(&domain)
                 || invariants.is_held_incoming(&domain);
             let is_draining = invariants.is_draining_out(&domain)

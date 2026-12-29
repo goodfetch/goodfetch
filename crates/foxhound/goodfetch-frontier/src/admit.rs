@@ -129,6 +129,18 @@ pub enum Candidate<'a> {
         /// The URL of the feed that lists it.
         feed: &'a Url,
     },
+    /// A non-seed Crawl request forwarded from another Partition (ADR 0054,
+    /// ADR 0093): an absolute URL already resolved on the discovering
+    /// Partition, measured against this Partition's Scope (without widening
+    /// it), domain policy, visited set, and Bounds at its carried depth.
+    Forwarded {
+        /// Its absolute URL.
+        url: &'a str,
+        /// How it is sent and identified.
+        declared: Declared<'a>,
+        /// Its carried crawl depth.
+        depth: u32,
+    },
 }
 
 /// A link's method: `GET`, with no body and no declared key.
@@ -258,6 +270,24 @@ impl Keyed {
     #[must_use]
     pub fn url_str(&self) -> Option<&str> {
         self.0.as_ref().ok().map(|measured| measured.url.as_str())
+    }
+
+    /// Whether this keyed candidate is an explicit seed (widens Scope on the
+    /// owning Partition) rather than a discovered non-seed request.
+    #[must_use]
+    pub fn is_seed(&self) -> bool {
+        match &self.0 {
+            Ok(measured) => measured.asked.is_none(),
+            Err(Unkeyed::Policed { asked, .. }) => asked.is_none(),
+            Err(Unkeyed::Unparsed(_) | Unkeyed::Narrowed(_)) => false,
+        }
+    }
+
+    /// The user-declared Frontier key, if this keyed candidate was identified
+    /// by an explicit `key` rather than URL canonicalization.
+    #[must_use]
+    pub fn declared_key(&self) -> Option<&str> {
+        self.plain().and_then(crate::identity::declared_key_of)
     }
 }
 
@@ -811,6 +841,18 @@ impl<'a> Read<'a> {
                 },
                 Some(Narrowing::none()),
                 0,
+            ),
+            Candidate::Forwarded {
+                url,
+                declared,
+                depth,
+            } => (
+                url,
+                parse(url, None),
+                None,
+                declared,
+                Some(Narrowing::none()),
+                depth,
             ),
         };
         Self {

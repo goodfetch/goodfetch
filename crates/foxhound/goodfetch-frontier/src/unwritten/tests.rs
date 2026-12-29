@@ -1305,6 +1305,69 @@ fn unwritten_visits_publishes_held_bytes_to_shared_budget_and_zeroes_on_drop() {
     assert_eq!(budget.held(BudgetHolder::FrontierVisits), 0);
 }
 
+#[test]
+fn transferred_scope_seeds_update_unwritten_memory_for_batched_scope_checks() {
+    let file = run_file();
+    let commits = Arc::new(AtomicU64::new(0));
+    let invariants = within(1 << 20, &commits);
+    invariants.fill_memory(&file.reader).unwrap();
+
+    // Before installing handed-off scope_seeds, batched Scope::reached rejects moved.test.
+    let candidate = Candidate::Forwarded {
+        url: "https://moved.test/page-1",
+        declared: Declared {
+            method: &HttpMethod::get(),
+            body: None,
+            key: None,
+            keeps_fragment: false,
+        },
+        depth: 1,
+    };
+    let before = admit(&file.writer, &invariants, &every_host(), candidate, |_| {
+        Ok("1".to_owned())
+    })
+    .unwrap();
+    assert_eq!(
+        before,
+        Enqueued::NotAdded {
+            reason: NotAddedReason::OutOfScope,
+            url: "https://moved.test/page-1".to_owned(),
+        }
+    );
+
+    // Install transferred ScopeSeed rows inside an open writer batch.
+    file.writer.execute_batch("BEGIN").unwrap();
+    let transferred = vec![crate::ScopeSeed {
+        host: "moved.test".to_owned(),
+        port: 0,
+        scheme: "https".to_owned(),
+        domain: "moved.test".to_owned(),
+    }];
+    invariants
+        .install_scope_seeds(&file.writer, &transferred)
+        .unwrap();
+
+    // Batched Scope::reached sees the handed-off seed immediately from UnwrittenVisits
+    // even before the batch commits, and widened_since reports the scope change.
+    assert!(invariants.unwritten().unwrap().widened_since(0));
+    let after = admit(&file.writer, &invariants, &every_host(), candidate, |_| {
+        Ok("2".to_owned())
+    })
+    .unwrap();
+    assert_eq!(
+        after,
+        Enqueued::Added {
+            id: "2".to_owned(),
+            url: "https://moved.test/page-1".to_owned(),
+        }
+    );
+
+    // Scope::read_domain_seeds round-trips the persisted row.
+    let read_back = Scope::read_domain_seeds(&file.writer, "moved.test").unwrap();
+    assert_eq!(read_back, transferred);
+    commit(&file, &commits, 1);
+}
+
 mod learned;
 mod lookups;
 mod opened;

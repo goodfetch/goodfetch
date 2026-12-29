@@ -17,58 +17,15 @@ use rustls::SignatureScheme;
 use secrecy::{ExposeSecret as _, SecretString};
 
 use super::azure::{self, AzureAuth, AzureConfig};
-use super::config::StoreConfig;
 use super::gcs::{self, ServiceAccountAuth};
 use super::s3;
 use super::{
-    AZURE_BLOCK_THRESHOLD, Driver, ObjectLocation, ObjectVersion, PutCondition,
-    S3_MULTIPART_THRESHOLD, Scheme, StoreError, StoreKind, sink_endpoint_urls,
+    Driver, ObjectLocation, ObjectVersion, PutCondition, Scheme, StoreError, StoreKind,
+    sink_endpoint_urls,
 };
 use crate::clock::Clock;
-use crate::egress::ConfiguredKind;
-use crate::http_client::EndpointSettings;
 use crate::settings::{Layers, resolve};
-use crate::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
-
-impl Driver {
-    pub(crate) fn for_test_s3(
-        endpoint: EndpointSettings,
-        clock: Clock,
-        blocking: BlockingThreads,
-        cfg: s3::S3Config,
-        waits: crate::waits::Waits,
-    ) -> Self {
-        Self {
-            kind: ConfiguredKind::CheckpointStorage,
-            endpoint,
-            clock,
-            blocking,
-            config: StoreConfig::S3(cfg),
-            waits,
-            s3_part_size: S3_MULTIPART_THRESHOLD,
-            azure_block_size: AZURE_BLOCK_THRESHOLD,
-        }
-    }
-
-    pub(crate) fn for_test_azure(
-        endpoint: EndpointSettings,
-        clock: Clock,
-        blocking: BlockingThreads,
-        cfg: azure::AzureConfig,
-        waits: crate::waits::Waits,
-    ) -> Self {
-        Self {
-            kind: ConfiguredKind::CheckpointStorage,
-            endpoint,
-            clock,
-            blocking,
-            config: StoreConfig::Azure(cfg),
-            waits,
-            s3_part_size: S3_MULTIPART_THRESHOLD,
-            azure_block_size: AZURE_BLOCK_THRESHOLD,
-        }
-    }
-}
+use crate::tasks::{BlockingPolicy, TaskOwner};
 
 /// Committed test RSA-2048 private key fixture (allowlisted in `ci/gitleaks.toml`).
 const TEST_SERVICE_ACCOUNT_PEM: &str = include_str!(concat!(
@@ -802,4 +759,21 @@ fn object_storage_driver_defaults_preserve_empty_version_and_reject_update_witho
             store: StoreKind::S3
         }
     ));
+}
+
+#[test]
+fn sink_url_percent_decodes_path_prefix() {
+    let resolved = default_resolved();
+    let opened = Driver::from_sink_url_sync(
+        Scheme::S3,
+        "s3://bucket/100%25/sub%20dir?endpoint=http://127.0.0.1:9",
+        Some("leaf"),
+        &resolved,
+        None,
+        Clock::system(),
+        TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+    )
+    .unwrap();
+    assert_eq!(opened.bucket, "bucket");
+    assert_eq!(opened.prefix, "100%/sub dir/leaf");
 }

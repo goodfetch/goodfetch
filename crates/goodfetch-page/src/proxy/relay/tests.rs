@@ -1928,7 +1928,7 @@ struct Blackhole {
 #[cfg(target_os = "linux")]
 impl Blackhole {
     fn bind() -> Self {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = goodfetch_runtime::current_thread()
             .enable_io()
             .build()
             .unwrap();

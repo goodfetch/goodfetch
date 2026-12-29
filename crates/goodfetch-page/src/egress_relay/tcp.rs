@@ -4,6 +4,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::dns::HostMapping;
@@ -11,6 +12,7 @@ use goodfetch_engine::egress::{EndpointPolicy, Gate};
 use goodfetch_engine::happy_eyeballs::{Delays, Families};
 use goodfetch_engine::http_client::{self, DialError, DialOptions, LocalBinding};
 
+use super::deadlines::{within, within_or_none};
 use super::leg::Leg;
 use super::serve::{self, Network, Observe, ProxyRefused, Relaying, Resolved};
 
@@ -73,6 +75,112 @@ impl Tcp {
         enable_nodelay(&stream);
         Ok(stream)
     }
+
+    fn judge_upstream(&self, host: &str, port: u16, addresses: &[SocketAddr]) -> io::Result<()> {
+        let Some(judged) = self.judged else {
+            return Ok(());
+        };
+        let url = if host.contains(':') {
+            format!("http://[{host}]:{port}")
+        } else {
+            format!("http://{host}:{port}")
+        };
+        Gate::Endpoint(judged)
+            .judge_host(host, &url)
+            .and_then(|judged| judged.addresses(addresses))
+            .map_err(|refused| {
+                io::Error::new(io::ErrorKind::PermissionDenied, ProxyRefused(refused))
+            })
+    }
+
+    async fn connect_upstream_inner(&self, budget: Option<(&Clock, Duration)>) -> io::Result<Leg> {
+        let Some((host, port)) = &self.upstream else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
+        let started = budget.map(|(clock, _)| clock.now());
+        // The proxy's own addresses are judged as an Operator-configured
+        // endpoint's before any connection, so an answer that changed since
+        // the Session's open reaches nothing (ADR 0017).
+        let resolved = match budget {
+            Some((clock, deadline)) => within_or_none(clock, deadline, self.resolve(host, *port))
+                .await
+                .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?,
+            None => self
+                .resolve(host, *port)
+                .await
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?,
+        };
+        self.judge_upstream(host, *port, &resolved.addresses)?;
+
+        let mut options = self
+            .local
+            .as_ref()
+            .map_or_else(DialOptions::default, LocalBinding::dial_options);
+        options.nodelay = true;
+        let race_clock = budget.map_or(self.clock, |(clock, _)| *clock);
+        let race_fut = http_client::race_addresses(
+            host,
+            &resolved.addresses,
+            race_clock,
+            self.delays,
+            &options,
+        );
+        let raced = match (budget, started) {
+            (Some((clock, deadline)), Some(started)) => {
+                let Some(remaining) = deadline.checked_sub(clock.now().duration_since(started))
+                else {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                };
+                within_or_none(clock, remaining, race_fut).await
+            }
+            _ => Some(race_fut.await),
+        };
+        let stream = match raced {
+            Some(Ok(won)) => won.connection,
+            Some(Err(DialError::FamilyUnavailable(_))) => {
+                return Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
+            }
+            Some(Err(DialError::Unreachable { tried, last_error })) => {
+                if !tried.is_empty()
+                    && let Some(local) = &self.local
+                {
+                    local.forget(host).await;
+                }
+                return Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
+            }
+            None => {
+                if !resolved.addresses.is_empty()
+                    && let Some(local) = &self.local
+                {
+                    local.forget(host).await;
+                }
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+        };
+        let Some(config) = &self.upstream_tls else {
+            return Ok(Leg::Plain(stream));
+        };
+        // A proxy whose certificate the Run does not trust is unreachable,
+        // as one that refuses the connection is: nothing goes to it.
+        // Successful TCP connections retain cached DNS even when the TLS
+        // handshake times out (RFC 8305 section 9).
+        let tls_fut = Leg::tls(stream, host, Arc::clone(config));
+        let tls_result = match (budget, started) {
+            (Some((clock, deadline)), Some(started)) => {
+                let remaining = deadline.saturating_sub(clock.now().duration_since(started));
+                within(clock, remaining, tls_fut).await
+            }
+            _ => tls_fut.await,
+        };
+        tls_result.inspect_err(|error| {
+            tracing::warn!(
+                %error,
+                proxy = %host,
+                "the egress relay could not open TLS to the upstream proxy"
+            );
+        })
+    }
 }
 
 impl Network for Tcp {
@@ -104,70 +212,11 @@ impl Network for Tcp {
     }
 
     async fn connect_upstream(&self) -> io::Result<Leg> {
-        let Some((host, port)) = &self.upstream else {
-            return Err(io::ErrorKind::NotConnected.into());
-        };
-        // The proxy's own addresses are judged as an Operator-configured
-        // endpoint's before any connection, so an answer that changed since
-        // the Session's open reaches nothing (ADR 0017).
-        let resolved = self
-            .resolve(host, *port)
-            .await
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        if let Some(judged) = self.judged {
-            let url = if host.contains(':') {
-                format!("http://[{host}]:{port}")
-            } else {
-                format!("http://{host}:{port}")
-            };
-            Gate::Endpoint(judged)
-                .judge_host(host, &url)
-                .and_then(|judged| judged.addresses(&resolved.addresses))
-                .map_err(|refused| {
-                    io::Error::new(io::ErrorKind::PermissionDenied, ProxyRefused(refused))
-                })?;
-        }
-        let mut options = self
-            .local
-            .as_ref()
-            .map_or_else(DialOptions::default, LocalBinding::dial_options);
-        options.nodelay = true;
-        let stream = match http_client::race_addresses(
-            host,
-            &resolved.addresses,
-            self.clock,
-            self.delays,
-            &options,
-        )
-        .await
-        {
-            Ok(won) => won.connection,
-            Err(DialError::FamilyUnavailable(_)) => {
-                return Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
-            }
-            Err(DialError::Unreachable { tried, last_error }) => {
-                if !tried.is_empty()
-                    && let Some(local) = &self.local
-                {
-                    local.forget(host).await;
-                }
-                return Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
-            }
-        };
-        let Some(config) = &self.upstream_tls else {
-            return Ok(Leg::Plain(stream));
-        };
-        // A proxy whose certificate the Run does not trust is unreachable,
-        // as one that refuses the connection is: nothing goes to it.
-        Leg::tls(stream, host, Arc::clone(config))
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(
-                    %error,
-                    proxy = %host,
-                    "the egress relay could not open TLS to the upstream proxy"
-                );
-            })
+        self.connect_upstream_inner(None).await
+    }
+
+    async fn connect_upstream_within(&self, clock: &Clock, deadline: Duration) -> io::Result<Leg> {
+        self.connect_upstream_inner(Some((clock, deadline))).await
     }
 }
 

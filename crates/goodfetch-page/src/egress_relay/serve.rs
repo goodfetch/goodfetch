@@ -64,6 +64,17 @@ pub(crate) trait Network: Sync {
     /// A connection to the Session's upstream proxy.
     fn connect_upstream(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 
+    /// A connection to the Session's upstream proxy within `deadline` on
+    /// `clock`, forgetting cached DNS entries on TCP race failure or timeout
+    /// (RFC 8305 section 9).
+    fn connect_upstream_within(
+        &self,
+        clock: &Clock,
+        deadline: Duration,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+        within(clock, deadline, self.connect_upstream())
+    }
+
     /// The IP families this network may connect over.
     fn families(&self) -> Families {
         Families::Both
@@ -210,12 +221,9 @@ impl Relaying {
     /// A connection to the upstream proxy on `network`, within the connect
     /// deadline.
     async fn connect_upstream<N: Network>(&self, network: &N) -> io::Result<N::Stream> {
-        within(
-            &self.clock,
-            self.connect_deadline,
-            network.connect_upstream(),
-        )
-        .await
+        network
+            .connect_upstream_within(&self.clock, self.connect_deadline)
+            .await
     }
 }
 

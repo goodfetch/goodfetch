@@ -14,7 +14,7 @@ autobenches = false
 bytes.workspace = true
 # DuckDB in-binary Sink (ADR 0026; issue 1163).
 duckdb = { workspace = true, features = ["bundled"] }
-# Streaming object-store listing on probe.
+# Bounded sink delivery streams and concurrent notification joins.
 futures-util = { workspace = true, features = ["alloc", "std"] }
 # The committed Records a delivery reads, through the Dataset's own query.
 goodfetch-dataset.workspace = true

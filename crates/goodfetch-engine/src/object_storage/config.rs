@@ -81,7 +81,7 @@ pub(super) fn parse_sink_url(
         .filter(|h| !h.is_empty())
         .ok_or_else(|| StoreError::InvalidConfig("missing bucket/container".to_owned()))?
         .to_owned();
-    let url_prefix = url.path().trim_matches('/').to_owned();
+    let url_prefix = url::percent_decode(url.path().trim_matches('/'));
     let prefix = match (
         url_prefix.is_empty(),
         target_prefix.map(|p| p.trim_matches('/')),

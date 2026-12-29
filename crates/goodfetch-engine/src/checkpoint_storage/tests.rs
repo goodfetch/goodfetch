@@ -328,15 +328,70 @@ fn spawn_cutoff_http_server(responses: Vec<(u16, &'static str, &'static str)>) -
     }
 }
 
+fn empty_test_secrets() -> (tempfile::TempDir, crate::secrets::RunSecrets) {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::entropy::Entropy;
+    use crate::home::Home;
+    use crate::mask::Redaction;
+    use crate::secrets::{Carried, Keychain, Secrets};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "checkpoint test secrets use a seeded Entropy (ADR 0059)"
+    )]
+    let entropy = Entropy::seeded(0);
+    let secrets = Secrets::new(
+        Carried {
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home,
+            entropy,
+        },
+        audit,
+        owner,
+        Clock::system(),
+    )
+    .for_run_with(Duration::from_secs(30), Redaction::On);
+    (dir, secrets)
+}
+
+fn checkpoint_user_settings(value: &serde_json::Value) -> crate::settings::Resolved {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    use crate::settings::{Layers, Values, resolve};
+
+    let serde_json::Value::Object(user_obj) = value else {
+        unreachable!("json object");
+    };
+    let layers = Layers {
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
+            user_obj,
+            Product::Collie,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    resolve(&layers, Product::Collie, Product::Collie).unwrap()
+}
+
 #[test]
 fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
     use super::Driver;
     use crate::clock::Clock;
-    use crate::http_client::EndpointSettings;
     use crate::object_storage::S3_MULTIPART_THRESHOLD;
-    use crate::settings::{Layers, resolve};
     use crate::tasks::{BlockingPolicy, TaskOwner};
-    use goodfetch_protocol::catalog::Product;
+    use serde_json::json;
 
     let server = spawn_cutoff_http_server(vec![
         // 1. InitiateMultipartUpload -> UploadId
@@ -357,21 +412,18 @@ fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
         (204, "", ""),
     ]);
 
-    let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let resolved = checkpoint_user_settings(&json!({
+        "checkpoint": {
+            "object_storage": {
+                "s3": {
+                    "endpoint": format!("http://127.0.0.1:{}", server.port),
+                    "region": "us-east-1",
+                }
+            }
+        }
+    }));
+    let (_dir, secrets) = empty_test_secrets();
     let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
-    let driver = Driver {
-        inner: crate::object_storage::Driver::for_test_s3(
-            EndpointSettings::of(&resolved, Clock::system(), blocking.clone()),
-            Clock::system(),
-            blocking,
-            s3::S3Config {
-                endpoint: Some(format!("http://127.0.0.1:{}", server.port)),
-                region: "us-east-1".to_owned(),
-                credentials: None,
-            },
-            resolved.waits(),
-        ),
-    };
     let object = ObjectLocation {
         scheme: Scheme::S3,
         bucket: "checkpoints".to_owned(),
@@ -380,8 +432,19 @@ fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
     };
     let payload = Bytes::from(vec![b'x'; S3_MULTIPART_THRESHOLD + 64]);
 
-    let result =
-        goodfetch_test_support::real_time_runtime().block_on(driver.upload_bytes(payload, &object));
+    let result = goodfetch_test_support::real_time_runtime().block_on(async {
+        let driver = Driver::from_settings(
+            Scheme::S3,
+            &resolved,
+            &secrets,
+            None,
+            Clock::system(),
+            blocking,
+        )
+        .await
+        .unwrap();
+        driver.upload_bytes(payload, &object).await
+    });
     server.handle.join().unwrap();
 
     assert!(
@@ -415,11 +478,9 @@ fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
 fn azure_block_cutoff_never_commits_block_list() {
     use super::Driver;
     use crate::clock::Clock;
-    use crate::http_client::EndpointSettings;
     use crate::object_storage::AZURE_BLOCK_THRESHOLD;
-    use crate::settings::{Layers, resolve};
     use crate::tasks::{BlockingPolicy, TaskOwner};
-    use goodfetch_protocol::catalog::Product;
+    use serde_json::json;
 
     let server = spawn_cutoff_http_server(vec![
         // 1. PutBlock 1 -> 201 Created
@@ -432,21 +493,18 @@ fn azure_block_cutoff_never_commits_block_list() {
         ),
     ]);
 
-    let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let resolved = checkpoint_user_settings(&json!({
+        "checkpoint": {
+            "object_storage": {
+                "az": {
+                    "endpoint": format!("http://127.0.0.1:{}/devstoreaccount1", server.port),
+                    "account": "devstoreaccount1",
+                }
+            }
+        }
+    }));
+    let (_dir, secrets) = empty_test_secrets();
     let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
-    let driver = Driver {
-        inner: crate::object_storage::Driver::for_test_azure(
-            EndpointSettings::of(&resolved, Clock::system(), blocking.clone()),
-            Clock::system(),
-            blocking,
-            AzureConfig {
-                endpoint: Some(format!("http://127.0.0.1:{}/devstoreaccount1", server.port)),
-                account: Some("devstoreaccount1".to_owned()),
-                auth: None,
-            },
-            resolved.waits(),
-        ),
-    };
     let object = ObjectLocation {
         scheme: Scheme::Az,
         bucket: "checkpoints".to_owned(),
@@ -455,8 +513,19 @@ fn azure_block_cutoff_never_commits_block_list() {
     };
     let payload = Bytes::from(vec![b'y'; AZURE_BLOCK_THRESHOLD + 64]);
 
-    let result =
-        goodfetch_test_support::real_time_runtime().block_on(driver.upload_bytes(payload, &object));
+    let result = goodfetch_test_support::real_time_runtime().block_on(async {
+        let driver = Driver::from_settings(
+            Scheme::Az,
+            &resolved,
+            &secrets,
+            None,
+            Clock::system(),
+            blocking,
+        )
+        .await
+        .unwrap();
+        driver.upload_bytes(payload, &object).await
+    });
     server.handle.join().unwrap();
 
     assert!(

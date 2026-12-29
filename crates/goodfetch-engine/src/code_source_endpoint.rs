@@ -184,6 +184,13 @@ impl CodeSourceEndpoint {
 
     /// Pre-loads and caches `tls.trusted_cas` once on the blocking threads so
     /// subsequent poll iterations perform zero CA file opens.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for `tls.trusted_cas` pre-loading
+    /// without corrupting cache state; any blocking read already in flight
+    /// completes cleanly and subsequent calls reuse or initialize the cached
+    /// `Trust`.
     pub async fn preload_trust(&self) {
         self.endpoint.preload_trust().await;
     }

@@ -3336,3 +3336,578 @@ fn connect_site_forgets_host_when_every_address_is_refused() {
         )]
     );
 }
+
+/// Minimal in-process RFC 1035 TCP DNS responder for deterministic
+/// `LocalBinding::forget` tests of `Tcp::connect_upstream_within`: answers
+/// every `A` query with `answers` (TTL 60 s) and counts `A` queries received.
+struct StubDns {
+    address: SocketAddr,
+    a_queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn serve_dns_connection(
+    mut stream: std::net::TcpStream,
+    answers: &[Ipv4Addr],
+    a_queries: &std::sync::atomic::AtomicUsize,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+    while !stop.load(Ordering::Relaxed) {
+        let mut len_buf = [0_u8; 2];
+        match stream.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+        let len = usize::from(u16::from_be_bytes(len_buf));
+        let mut req = vec![0_u8; len];
+        if stream.read_exact(&mut req).is_err() || req.len() < 17 {
+            break;
+        }
+        let mut pos = 12;
+        while pos < req.len() && req[pos] != 0 {
+            pos += 1 + usize::from(req[pos]);
+        }
+        let qend = pos + 5;
+        if qend > req.len() {
+            break;
+        }
+        let qtype = u16::from_be_bytes([req[pos + 1], req[pos + 2]]);
+        let include_answers = qtype == 1;
+        if include_answers {
+            a_queries.fetch_add(1, Ordering::SeqCst);
+        }
+        let ancount = if include_answers {
+            u16::try_from(answers.len()).unwrap()
+        } else {
+            0
+        };
+        let nscount: u16 = u16::from(!include_answers);
+        let mut resp = Vec::with_capacity(qend + answers.len() * 16 + 40);
+        resp.extend_from_slice(&req[0..2]);
+        resp.extend_from_slice(&[0x81, 0x80, 0x00, 0x01]);
+        resp.extend_from_slice(&ancount.to_be_bytes());
+        resp.extend_from_slice(&nscount.to_be_bytes());
+        resp.extend_from_slice(&[0x00, 0x00]);
+        resp.extend_from_slice(&req[12..qend]);
+        if include_answers {
+            for ip in answers {
+                resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+                resp.extend_from_slice(&60_u32.to_be_bytes());
+                resp.extend_from_slice(&[0x00, 0x04]);
+                resp.extend_from_slice(&ip.octets());
+            }
+        } else {
+            // Negative-cacheable NODATA SOA (TTL 60s, MINIMUM 60s) so
+            // AAAA lookups hit AnswerCache during paused-clock races.
+            resp.extend_from_slice(&[0x00, 0x00, 0x06, 0x00, 0x01]);
+            resp.extend_from_slice(&60_u32.to_be_bytes());
+            resp.extend_from_slice(&22_u16.to_be_bytes());
+            resp.extend_from_slice(&[0x00, 0x00]);
+            resp.extend_from_slice(&1_u32.to_be_bytes());
+            for _ in 0..4 {
+                resp.extend_from_slice(&60_u32.to_be_bytes());
+            }
+        }
+        let resp_len = u16::try_from(resp.len()).unwrap().to_be_bytes();
+        if stream.write_all(&resp_len).is_err() || stream.write_all(&resp).is_err() {
+            break;
+        }
+    }
+}
+
+impl StubDns {
+    fn start(answers: Vec<Ipv4Addr>) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let a_queries = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let a_queries_bg = Arc::clone(&a_queries);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let answers = answers.clone();
+                        let a_queries_conn = Arc::clone(&a_queries_bg);
+                        let stop_conn = Arc::clone(&stop_bg);
+                        conns.push(std::thread::spawn(move || {
+                            serve_dns_connection(stream, &answers, &a_queries_conn, &stop_conn);
+                        }));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for conn in conns {
+                let _ = conn.join();
+            }
+        });
+
+        Self {
+            address,
+            a_queries,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn a_queries(&self) -> usize {
+        self.a_queries.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for StubDns {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Loopback TCP listener whose listen backlog of 1 is filled without calling
+/// `accept`, so Linux drops subsequent SYNs until the client's deadline fires.
+#[cfg(target_os = "linux")]
+struct UpstreamBlackhole {
+    _listener: std::net::TcpListener,
+    _held: Vec<std::net::TcpStream>,
+}
+
+#[cfg(target_os = "linux")]
+impl UpstreamBlackhole {
+    fn try_bind_on(address: SocketAddr) -> io::Result<Self> {
+        use std::time::Duration;
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let listener = rt.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind(address)?;
+            socket.listen(1)?.into_std()
+        })?;
+        let bound = listener.local_addr()?;
+        let mut held = Vec::new();
+        while held.len() < 16 {
+            match std::net::TcpStream::connect_timeout(&bound, Duration::from_millis(25)) {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        Ok(Self {
+            _listener: listener,
+            _held: held,
+        })
+    }
+}
+
+/// Builds a `LocalBinding` resolving through `stub_dns` on `clock` and binding
+/// outbound IPv4 sockets to `127.0.0.1`.
+fn local_binding_with_dns(
+    stub_dns: &StubDns,
+    clock: goodfetch_engine::clock::Clock,
+) -> goodfetch_engine::http_client::LocalBinding {
+    let dns = goodfetch_engine::dns::Dns::new(
+        goodfetch_engine::dns::HostMapping::default(),
+        goodfetch_engine::dns::ResolverConfiguration::name_servers([stub_dns.address]),
+        clock,
+    );
+    goodfetch_engine::http_client::LocalBinding::new(
+        goodfetch_engine::local_addresses::SessionAddresses {
+            ipv4: Some(Ipv4Addr::LOCALHOST),
+            ipv6: None,
+        },
+        goodfetch_engine::local_addresses::Device::of(None),
+        &dns,
+    )
+}
+
+/// Linux: a stalled first upstream proxy address in `Tcp::connect_upstream_within`
+/// starts the second address after `resolver.attempt_delay` on the paused clock,
+/// connects to it, and retains the cached DNS entry under `LocalBinding`
+/// (ADR 0118, #5218).
+///
+/// Covers: `story:3-148`, `setting:resolver.attempt_delay`
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_connect_upstream_starts_second_address_after_attempt_delay_and_keeps_dns_cache() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let stalled_ip = Ipv4Addr::new(127, 0, 0, 2);
+    let live_ip = Ipv4Addr::new(127, 0, 0, 3);
+    let (std_listener, port, _blackhole) = (0..16)
+        .find_map(|_| {
+            let listener = std::net::TcpListener::bind((live_ip, 0)).ok()?;
+            let port = listener.local_addr().ok()?.port();
+            let blackhole =
+                UpstreamBlackhole::try_bind_on(SocketAddr::from((stalled_ip, port))).ok()?;
+            listener.set_nonblocking(true).ok()?;
+            Some((listener, port, blackhole))
+        })
+        .expect("must bind a shared port on 127.0.0.2 and 127.0.0.3");
+
+    let stub_dns = StubDns::start(vec![stalled_ip, live_ip]);
+    let delays = goodfetch_engine::happy_eyeballs::Delays {
+        resolution: Duration::from_millis(50),
+        attempt: Duration::from_millis(250),
+    };
+    let runtime = goodfetch_test_support::runtime();
+    let (answer, served, waited, queries_before, queries_after) = runtime.block_on(async {
+        let clock = goodfetch_engine::clock::Clock::paused(UNIX_EPOCH);
+        let local = local_binding_with_dns(&stub_dns, clock);
+        let empty = goodfetch_engine::dns::HostMapping::default();
+        let warmed =
+            goodfetch_test_support::HeldClock::run(local.lookup("proxy.race.test", port, &empty))
+                .await
+                .unwrap();
+        assert_eq!(
+            warmed,
+            vec![
+                SocketAddr::from((stalled_ip, port)),
+                SocketAddr::from((live_ip, port))
+            ]
+        );
+        let queries_before = stub_dns.a_queries();
+
+        let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+        let tcp = super::Tcp {
+            mapping: goodfetch_engine::dns::HostMapping::new([(
+                "public.ssrf.test".to_owned(),
+                vec![PUBLIC],
+            )]),
+            upstream: Some(("proxy.race.test".to_owned(), port)),
+            upstream_tls: None,
+            judged: None,
+            local: Some(local.clone()),
+            clock,
+            delays,
+        };
+        let relaying = Relaying {
+            clock,
+            delays,
+            ..relaying(
+                every_host(),
+                Upstream::Http {
+                    authorization: None,
+                },
+            )
+        };
+        let told = Told::default();
+        let request = connect("public.ssrf.test:443");
+        let started = clock.now();
+        let ((answer, served), _) =
+            tokio::join!(through(&request, GET, &relaying, &tcp, &told), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_head(&mut stream).await;
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let _ = read_head(&mut stream).await;
+                stream.write_all(SITE_ANSWER.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            });
+        let waited = clock.now().duration_since(started);
+        let _ =
+            goodfetch_test_support::HeldClock::run(local.lookup("proxy.race.test", port, &empty))
+                .await
+                .unwrap();
+        let queries_after = stub_dns.a_queries();
+        (answer, served, waited, queries_before, queries_after)
+    });
+
+    assert!(answer.ends_with("ok"), "{answer}");
+    assert!(matches!(served, Served::Relayed { .. }));
+    assert_eq!(waited, delays.attempt);
+    assert_eq!(queries_before, 1);
+    assert_eq!(
+        queries_after, 1,
+        "successful upstream connect must retain cached DNS under LocalBinding"
+    );
+}
+
+/// Linux: multiple stalled upstream proxy addresses in `Tcp::connect_upstream_within`
+/// time out together within one shared `connect_deadline` and call
+/// `LocalBinding::forget` to evict cached DNS (RFC 8305 section 9, #5218).
+///
+/// Covers: `story:3-147`, `story:3-148`
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_connect_upstream_multiple_stalled_addresses_time_out_within_one_deadline_and_forget_dns() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let first_ip = Ipv4Addr::new(127, 0, 0, 4);
+    let second_ip = Ipv4Addr::new(127, 0, 0, 5);
+    let (port, _first, _second) = (0..16)
+        .find_map(|_| {
+            let probe = std::net::TcpListener::bind((first_ip, 0)).ok()?;
+            let port = probe.local_addr().ok()?.port();
+            drop(probe);
+            let first = UpstreamBlackhole::try_bind_on(SocketAddr::from((first_ip, port))).ok()?;
+            let second =
+                UpstreamBlackhole::try_bind_on(SocketAddr::from((second_ip, port))).ok()?;
+            Some((port, first, second))
+        })
+        .expect("must bind a shared port on 127.0.0.4 and 127.0.0.5");
+
+    let stub_dns = StubDns::start(vec![first_ip, second_ip]);
+    let delays = goodfetch_engine::happy_eyeballs::Delays {
+        resolution: Duration::from_millis(50),
+        attempt: Duration::from_millis(250),
+    };
+    let runtime = goodfetch_test_support::runtime();
+    let (answer, served, waited, met, queries_before, queries_after) = runtime.block_on(async {
+        let clock = goodfetch_engine::clock::Clock::paused(UNIX_EPOCH);
+        let local = local_binding_with_dns(&stub_dns, clock);
+        let empty = goodfetch_engine::dns::HostMapping::default();
+        let _ = goodfetch_test_support::HeldClock::run(local.lookup(
+            "proxy.stalled.test",
+            port,
+            &empty,
+        ))
+        .await
+        .unwrap();
+        let queries_before = stub_dns.a_queries();
+
+        let tcp = super::Tcp {
+            mapping: goodfetch_engine::dns::HostMapping::new([(
+                "public.ssrf.test".to_owned(),
+                vec![PUBLIC],
+            )]),
+            upstream: Some(("proxy.stalled.test".to_owned(), port)),
+            upstream_tls: None,
+            judged: None,
+            local: Some(local.clone()),
+            clock,
+            delays,
+        };
+        let relaying = Relaying {
+            clock,
+            delays,
+            ..relaying(
+                every_host(),
+                Upstream::Http {
+                    authorization: None,
+                },
+            )
+        };
+        let told = Told::default();
+        let started = clock.now();
+        let (answer, served) = through(
+            &connect("public.ssrf.test:443"),
+            GET,
+            &relaying,
+            &tcp,
+            &told,
+        )
+        .await;
+        let waited = clock.now().duration_since(started);
+        let _ = goodfetch_test_support::HeldClock::run(local.lookup(
+            "proxy.stalled.test",
+            port,
+            &empty,
+        ))
+        .await
+        .unwrap();
+        let queries_after = stub_dns.a_queries();
+        (
+            answer,
+            served,
+            waited,
+            told.met.into_inner().unwrap(),
+            queries_before,
+            queries_after,
+        )
+    });
+
+    assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway"), "{answer}");
+    assert_eq!(served, Served::Failed);
+    assert_eq!(waited, CONNECT_DEADLINE);
+    assert_eq!(met, vec![Met::Unreachable]);
+    assert_eq!(queries_before, 1);
+    assert_eq!(
+        queries_after, 2,
+        "connect_deadline timeout on stalled upstream addresses must call LocalBinding::forget"
+    );
+}
+
+/// When every upstream proxy address refuses the connection, `Tcp::connect_upstream_within`
+/// calls `LocalBinding::forget` to evict cached DNS (RFC 8305 section 9, #5218).
+#[test]
+fn tcp_connect_upstream_all_refused_forgets_dns_cache() {
+    use std::time::UNIX_EPOCH;
+
+    let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    let stub_dns = StubDns::start(vec![Ipv4Addr::LOCALHOST]);
+    let runtime = goodfetch_test_support::runtime();
+    let (answer, served, queries_before, queries_after) = runtime.block_on(async {
+        let clock = goodfetch_engine::clock::Clock::paused(UNIX_EPOCH);
+        let local = local_binding_with_dns(&stub_dns, clock);
+        let empty = goodfetch_engine::dns::HostMapping::default();
+        let _ = goodfetch_test_support::HeldClock::run(local.lookup(
+            "proxy.refused.test",
+            port,
+            &empty,
+        ))
+        .await
+        .unwrap();
+        let queries_before = stub_dns.a_queries();
+
+        let tcp = super::Tcp {
+            mapping: goodfetch_engine::dns::HostMapping::new([(
+                "public.ssrf.test".to_owned(),
+                vec![PUBLIC],
+            )]),
+            upstream: Some(("proxy.refused.test".to_owned(), port)),
+            upstream_tls: None,
+            judged: None,
+            local: Some(local.clone()),
+            clock,
+            delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+        };
+        let relaying = Relaying {
+            clock,
+            ..relaying(
+                every_host(),
+                Upstream::Http {
+                    authorization: None,
+                },
+            )
+        };
+        let told = Told::default();
+        let (answer, served) = through(
+            &connect("public.ssrf.test:443"),
+            GET,
+            &relaying,
+            &tcp,
+            &told,
+        )
+        .await;
+        let _ = goodfetch_test_support::HeldClock::run(local.lookup(
+            "proxy.refused.test",
+            port,
+            &empty,
+        ))
+        .await
+        .unwrap();
+        let queries_after = stub_dns.a_queries();
+        (answer, served, queries_before, queries_after)
+    });
+
+    assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway"), "{answer}");
+    assert_eq!(served, Served::Failed);
+    assert_eq!(queries_before, 1);
+    assert_eq!(
+        queries_after, 2,
+        "all-refused upstream proxy addresses must call LocalBinding::forget"
+    );
+}
+
+/// An `https://` upstream proxy whose TLS handshake stalls is bounded by the
+/// same single shared `connect_deadline` on the paused clock and retains cached
+/// DNS under `LocalBinding` because TCP succeeded (RFC 8305 section 9, #5218).
+#[test]
+fn tcp_connect_upstream_https_proxy_handshake_shares_connect_deadline_and_keeps_dns_cache() {
+    use std::time::UNIX_EPOCH;
+
+    let (_server, trusted) = tls_proxy_server_and_trust();
+    let stub_dns = StubDns::start(vec![Ipv4Addr::LOCALHOST]);
+    let runtime = goodfetch_test_support::runtime();
+    let (answer, served, waited, queries_before, queries_after) = runtime.block_on(async {
+        let clock = goodfetch_engine::clock::Clock::paused(UNIX_EPOCH);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_stall = tokio::spawn(async move {
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            std::future::pending::<()>().await;
+        });
+
+        let local = local_binding_with_dns(&stub_dns, clock);
+        let empty = goodfetch_engine::dns::HostMapping::default();
+        let _ = goodfetch_test_support::HeldClock::run(local.lookup(TLS_PROXY, port, &empty))
+            .await
+            .unwrap();
+        let queries_before = stub_dns.a_queries();
+
+        let tcp = super::Tcp {
+            mapping: goodfetch_engine::dns::HostMapping::new([(
+                "public.ssrf.test".to_owned(),
+                vec![PUBLIC],
+            )]),
+            upstream: Some((TLS_PROXY.to_owned(), port)),
+            upstream_tls: Some(std::sync::Arc::new(trusted.client_config(clock, None))),
+            judged: None,
+            local: Some(local.clone()),
+            clock,
+            delays: goodfetch_engine::happy_eyeballs::Delays::default(),
+        };
+        let relaying = Relaying {
+            clock,
+            ..relaying(
+                every_host(),
+                Upstream::Http {
+                    authorization: None,
+                },
+            )
+        };
+        let told = Told::default();
+        let started = clock.now();
+        let (answer, served) = through(
+            &connect("public.ssrf.test:443"),
+            GET,
+            &relaying,
+            &tcp,
+            &told,
+        )
+        .await;
+        let waited = clock.now().duration_since(started);
+        accept_stall.abort();
+
+        let _ = goodfetch_test_support::HeldClock::run(local.lookup(TLS_PROXY, port, &empty))
+            .await
+            .unwrap();
+        let queries_after = stub_dns.a_queries();
+        (answer, served, waited, queries_before, queries_after)
+    });
+
+    assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway"), "{answer}");
+    assert_eq!(served, Served::Failed);
+    assert_eq!(waited, CONNECT_DEADLINE);
+    assert_eq!(queries_before, 1);
+    assert_eq!(
+        queries_after, 1,
+        "post-TCP TLS handshake timeout must retain cached DNS under LocalBinding"
+    );
+}

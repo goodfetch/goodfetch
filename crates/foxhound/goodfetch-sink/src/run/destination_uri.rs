@@ -722,4 +722,86 @@ mod tests {
             .expect("loopback s3 endpoint allowed when no_private_endpoints is false");
         });
     }
+
+    #[test]
+    fn object_store_egress_judge_refuses_valid_service_account_with_private_token_uri() {
+        const TEST_SERVICE_ACCOUNT_PEM: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../goodfetch-secret-providers/tests/fixtures/service-account-key.pem"
+        ));
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let serde_json::Value::Object(public_storage_obj) = json!({
+                "egress": { "no_private_endpoints": true },
+                "network": {
+                    "resolve": {
+                        "storage.googleapis.com": ["93.184.216.34"],
+                        "oauth2.googleapis.com": ["93.184.216.35"]
+                    }
+                }
+            }) else {
+                unreachable!("object");
+            };
+            let layers = Layers {
+                operator_policy: Policy {
+                    settings: Values::read(
+                        SettingsLayer::OperatorPolicy,
+                        &public_storage_obj,
+                        Product::Foxhound,
+                    )
+                    .unwrap(),
+                    ..Policy::default()
+                },
+                ..Layers::default()
+            };
+            let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+            let strict_public_storage = NotificationEndpoint::of(
+                &resolved,
+                Clock::system(),
+                TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+            );
+
+            for private_token_uri in [
+                "http://169.254.169.254/token",
+                "http://127.0.0.1:9999/token",
+            ] {
+                let sa_json = json!({
+                    "type": "service_account",
+                    "client_email": "sink@goodfetch.iam.gserviceaccount.com",
+                    "private_key": TEST_SERVICE_ACCOUNT_PEM,
+                    "token_uri": private_token_uri,
+                })
+                .to_string();
+                let mut gcs_url = super::Url::parse("gs://my-bucket/prefix").unwrap();
+                gcs_url
+                    .query_pairs_mut()
+                    .append_pair("service_account_key", &sa_json);
+                assert!(
+                    judge_destination_endpoint_with(&strict_public_storage, true, gcs_url.as_str())
+                        .await
+                        .is_err(),
+                    "must refuse valid service_account_key with private token_uri `{private_token_uri}`"
+                );
+            }
+
+            let public_sa_json = json!({
+                "type": "service_account",
+                "client_email": "sink@goodfetch.iam.gserviceaccount.com",
+                "private_key": TEST_SERVICE_ACCOUNT_PEM,
+                "token_uri": "https://oauth2.googleapis.com/token",
+            })
+            .to_string();
+            let mut public_gcs_url = super::Url::parse("gs://my-bucket/prefix").unwrap();
+            public_gcs_url
+                .query_pairs_mut()
+                .append_pair("service_account_key", &public_sa_json);
+            judge_destination_endpoint_with(&strict_public_storage, true, public_gcs_url.as_str())
+                .await
+                .expect("valid service_account_key with public storage and token_uri must pass");
+        });
+    }
 }

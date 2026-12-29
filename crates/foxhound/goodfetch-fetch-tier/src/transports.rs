@@ -73,8 +73,8 @@
 //! keeps a name's answer for its TTL, so a host is looked up once, but
 //! forgets the answer of one whose every address failed to connect, so the
 //! next connection asks again (RFC 8305 section 9), as the engine's
-//! `http_client::connect` does: the proxy's name through a proxy, else the
-//! host's.
+//! `http_client::race_addresses` and `LocalBinding::forget` do: the proxy's
+//! name through a proxy, else the host's.
 //!
 //! Size: one standard HTTP transport ([`Reqwest`], backed by direct
 //! `hyper-util`), with its clients per client-certificate scope, its

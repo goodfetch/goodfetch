@@ -425,7 +425,7 @@ fn map_store_error(error: StoreError) -> Failure {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -551,11 +551,10 @@ mod tests {
             .replace('>', "&gt;")
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "loopback S3 test server connection handler"
-    )]
-    fn handle_s3_connection(stream: &mut std::net::TcpStream, state: &Mutex<LoopbackState>) {
+    fn handle_s3_connection<S: std::io::Read + std::io::Write>(
+        stream: &mut S,
+        state: &Mutex<LoopbackState>,
+    ) {
         let mut raw = Vec::new();
         let mut buf = [0_u8; 8192];
         let header_end = loop {
@@ -698,8 +697,7 @@ mod tests {
             run_epoch: 2,
         };
         let mut store = server.destination(prefix);
-        // Normalize URL-encoded prefix on destination to match caller's unencoded prefix.
-        store.prefix = prefix.trim_matches('/').to_owned();
+        assert_eq!(store.prefix(), prefix.trim_matches('/'));
         assert_eq!(
             store.put_part(key, b"part".to_vec(), &run).unwrap(),
             PutOutcome::Written
@@ -875,5 +873,376 @@ mod tests {
         let probe = store.probe(&run).unwrap();
         assert_eq!(probe.class, GuaranteeClass::Keyed);
         assert_eq!(probe.superseded_by, None);
+    }
+
+    fn encode_pem(label: &str, der: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut encoded = String::with_capacity(der.len().div_ceil(3) * 4);
+        for chunk in der.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0, u32::from);
+            let b2 = chunk.get(2).copied().map_or(0, u32::from);
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            encoded.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+            encoded.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+            if chunk.len() > 1 {
+                encoded.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+            } else {
+                encoded.push('=');
+            }
+            if chunk.len() > 2 {
+                encoded.push(char::from(TABLE[(triple & 0x3f) as usize]));
+            } else {
+                encoded.push('=');
+            }
+        }
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        pem
+    }
+
+    struct HttpsS3Identity {
+        host: String,
+        server_ca_pem: String,
+        client_cert_der: Vec<u8>,
+        client_cert_pem: String,
+        client_key_pem: String,
+        server_config: Arc<rustls::ServerConfig>,
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test generates loopback X.509 certificates using wall time for valid dates"
+    )]
+    fn build_https_s3_identity() -> HttpsS3Identity {
+        use goodfetch_engine::group::{GroupAuthority, GroupMemberKey, GroupMemberName};
+
+        let now = std::time::SystemTime::now();
+        let server_ca = GroupAuthority::create(now).unwrap();
+        let server_name = GroupMemberName::new("sink-https").unwrap();
+        let host = format!("{}.group.goodfetch.invalid", server_name.as_str());
+        let server_key = GroupMemberKey::generate().unwrap();
+        let server_cert = server_ca
+            .sign(&server_name, &server_key.public_key(), now)
+            .unwrap();
+
+        let client_ca = GroupAuthority::create(now).unwrap();
+        let client_name = GroupMemberName::new("sink-client").unwrap();
+        let client_key = GroupMemberKey::generate().unwrap();
+        let client_cert = client_ca
+            .sign(&client_name, &client_key.public_key(), now)
+            .unwrap();
+
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots.add(client_ca.certificate().clone()).unwrap();
+        let provider = Arc::new(goodfetch_test_support::ring_provider());
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            Arc::clone(&provider),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(
+                    vec![server_cert.certificate.clone()],
+                    server_key.private_key(),
+                )
+                .unwrap(),
+        );
+        HttpsS3Identity {
+            host,
+            server_ca_pem: encode_pem("CERTIFICATE", server_ca.certificate().as_ref()),
+            client_cert_der: client_cert.certificate.as_ref().to_vec(),
+            client_cert_pem: encode_pem("CERTIFICATE", client_cert.certificate.as_ref()),
+            client_key_pem: encode_pem("PRIVATE KEY", client_key.private_key().secret_der()),
+            server_config,
+        }
+    }
+
+    struct LoopbackHttpsS3 {
+        identity: HttpsS3Identity,
+        port: u16,
+        observed_clients: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackHttpsS3 {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "unit test runs a loopback HTTPS S3 stub outside the Simulation"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test runs a loopback HTTPS S3 stub on a background thread"
+        )]
+        fn start() -> Self {
+            let identity = build_https_s3_identity();
+            let server_config = Arc::clone(&identity.server_config);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(Mutex::new(LoopbackState::default()));
+            let observed_clients = Arc::new(Mutex::new(Vec::<Option<Vec<u8>>>::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (state_bg, observed_bg, stop_bg) = (
+                Arc::clone(&state),
+                Arc::clone(&observed_clients),
+                Arc::clone(&stop),
+            );
+
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let mut conn =
+                                rustls::ServerConnection::new(Arc::clone(&server_config)).unwrap();
+                            while conn.is_handshaking() {
+                                if conn.complete_io(&mut stream).is_err() {
+                                    break;
+                                }
+                            }
+                            if conn.is_handshaking() {
+                                continue;
+                            }
+                            let presented = conn
+                                .peer_certificates()
+                                .and_then(|certs| certs.first())
+                                .map(|cert| cert.as_ref().to_vec());
+                            observed_bg.lock().push(presented);
+                            {
+                                let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+                                handle_s3_connection(&mut tls, &state_bg);
+                                let _ = tls.flush();
+                            }
+                            conn.send_close_notify();
+                            let _ = conn.complete_io(&mut stream);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                identity,
+                port,
+                observed_clients,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, prefix: &str) -> String {
+            format!(
+                "s3://test-bucket/{prefix}?endpoint=https://{}:{}",
+                self.identity.host, self.port
+            )
+        }
+    }
+
+    impl Drop for LoopbackHttpsS3 {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn resolve_sink_user_settings(value: &serde_json::Value) -> Resolved {
+        use goodfetch_engine::settings::Values;
+        use goodfetch_protocol::settings::SettingsLayer;
+
+        let serde_json::Value::Object(obj) = value else {
+            unreachable!("json object");
+        };
+        let layers = Layers {
+            user_configuration: Values::read(
+                SettingsLayer::UserConfiguration,
+                obj,
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap()
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test seeds Entropy for test RunSecrets (ADR 0059)"
+    )]
+    fn build_mtls_test_secrets(home_dir: &std::path::Path, key_pem: &str) -> RunSecrets {
+        use std::ffi::OsString;
+
+        use goodfetch_engine::audit::AuditLog;
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::Home;
+        use goodfetch_engine::mask::Redaction;
+        use goodfetch_engine::secrets::{Carried, Keychain, Secrets};
+
+        let home = Home::new(home_dir.to_path_buf());
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+        Secrets::new(
+            Carried {
+                environment: BTreeMap::from([(
+                    OsString::from("SINK_CLIENT_KEY"),
+                    OsString::from(key_pem),
+                )]),
+                keychain: Keychain::absent(),
+                home,
+                entropy: Entropy::seeded(0),
+            },
+            audit,
+            owner,
+            Clock::system(),
+        )
+        .for_run_with(Duration::from_secs(30), Redaction::On)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test writes and deletes temporary PEM fixtures to prove CA caching"
+    )]
+    #[test]
+    fn object_store_destination_open_enforces_https_trusted_cas_caching_and_client_certificates() {
+        use serde_json::json;
+
+        let server = LoopbackHttpsS3::start();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("sink-ca.pem");
+        let client_cert_path = dir.path().join("sink-client.pem");
+        std::fs::write(&ca_path, &server.identity.server_ca_pem).unwrap();
+        std::fs::write(&client_cert_path, &server.identity.client_cert_pem).unwrap();
+
+        let runtime = test_runtime();
+        let run = RunCopy {
+            run_id: "run-tls".to_owned(),
+            run_epoch: 1,
+        };
+        let url = server.url("p");
+        let open_dest = |settings: &Resolved, secrets: Option<&RunSecrets>| {
+            runtime
+                .block_on(ObjectStoreDestination::open(
+                    ObjectStoreBackend::S3,
+                    "sink",
+                    &url,
+                    None,
+                    settings,
+                    secrets,
+                    Clock::system(),
+                    TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+                ))
+                .unwrap()
+        };
+
+        // 1. Untrusted self-signed HTTPS stub fails with CertificateInvalid -> Permanent.
+        let untrusted = resolve_sink_user_settings(
+            &json!({ "network": { "resolve": { &server.identity.host: ["127.0.0.1"] } } }),
+        );
+        let mut untrusted_dest = open_dest(&untrusted, None);
+        let err = {
+            let _entered = runtime.enter();
+            untrusted_dest.probe(&run).unwrap_err()
+        };
+        assert!(
+            matches!(
+                err,
+                ObjectStoreError::Store(StoreError::CertificateInvalid(_))
+            ),
+            "expected CertificateInvalid for untrusted HTTPS stub, got {err:?}"
+        );
+        assert_eq!(
+            untrusted_dest.map_failure(err).kind(),
+            FailureKind::Permanent
+        );
+
+        // 2. Configured tls.trusted_cas succeeds on open() and remains cached after CA removal.
+        let trusted = resolve_sink_user_settings(&json!({
+            "network": { "resolve": { &server.identity.host: ["127.0.0.1"] } },
+            "tls": { "trusted_cas": { &server.identity.host: [ca_path.to_str().unwrap()] } }
+        }));
+        let mut trusted_dest = open_dest(&trusted, None);
+        std::fs::remove_file(&ca_path).unwrap();
+        {
+            let _entered = runtime.enter();
+            assert_eq!(
+                trusted_dest.probe(&run).unwrap().class,
+                GuaranteeClass::Fenced
+            );
+            assert_eq!(
+                trusted_dest
+                    .put_part(
+                        "p/run-tls/sink/a/epoch-1/part-00001-id-r1-1.jsonl",
+                        b"a".to_vec(),
+                        &run
+                    )
+                    .unwrap(),
+                PutOutcome::Written
+            );
+            let recovered = trusted_dest.probe(&run).unwrap();
+            assert_eq!(recovered.delivered, BTreeMap::from([("a".to_owned(), 1)]));
+        }
+        let without_mtls = server.observed_clients.lock().clone();
+        assert!(!without_mtls.is_empty() && without_mtls.iter().all(Option::is_none));
+        server.observed_clients.lock().clear();
+
+        // 3. Configured tls.client_certificates with Some(&RunSecrets) presents client cert.
+        std::fs::write(&ca_path, &server.identity.server_ca_pem).unwrap();
+        let mtls = resolve_sink_user_settings(&json!({
+            "network": { "resolve": { &server.identity.host: ["127.0.0.1"] } },
+            "tls": {
+                "trusted_cas": { &server.identity.host: [ca_path.to_str().unwrap()] },
+                "client_certificates": {
+                    &server.identity.host: {
+                        "certificate": client_cert_path.to_str().unwrap(),
+                        "key": "env:SINK_CLIENT_KEY"
+                    }
+                }
+            }
+        }));
+        let secrets = build_mtls_test_secrets(dir.path(), &server.identity.client_key_pem);
+        let mut mtls_dest = open_dest(&mtls, Some(&secrets));
+        std::fs::remove_file(&ca_path).unwrap();
+        {
+            let _entered = runtime.enter();
+            assert_eq!(
+                mtls_dest
+                    .put_part(
+                        "p/run-tls/sink/a/epoch-1/part-00002-id-r2-2.jsonl",
+                        b"b".to_vec(),
+                        &run
+                    )
+                    .unwrap(),
+                PutOutcome::Written
+            );
+            let recovered = mtls_dest.probe(&run).unwrap();
+            assert_eq!(recovered.delivered, BTreeMap::from([("a".to_owned(), 2)]));
+        }
+        let with_mtls = server.observed_clients.lock().clone();
+        assert!(!with_mtls.is_empty());
+        assert!(
+            with_mtls
+                .iter()
+                .all(|cert| cert.as_deref() == Some(server.identity.client_cert_der.as_slice())),
+            "every mTLS handshake must present the configured client certificate"
+        );
     }
 }

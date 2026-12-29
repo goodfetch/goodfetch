@@ -302,3 +302,12 @@ engine = []
 # Which of `trace`'s own modules may import which.
 [submodules.trace]
 ids = []
+
+# Which of `object_storage`'s own modules may import which.
+[submodules.object_storage]
+azure = ["s3", "url"]
+config = ["azure", "gcs", "s3", "url"]
+gcs = ["url"]
+s3 = ["url"]
+transfer = ["azure", "gcs", "s3", "url"]
+url = []

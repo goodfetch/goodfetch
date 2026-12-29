@@ -127,14 +127,15 @@ pub type CallContextObserver =
 /// Dropping it unused releases the place without fencing any domain.
 pub struct IncomingHold {
     run_id: RunId,
-    invariants: Invariants,
     permit: OwnedPermit<run_state::Message>,
 }
 
 impl IncomingHold {
-    /// Marks `domains` as held and queues their fence on the Partition actor
-    /// before returning. Call this after writing the map and before routing
-    /// any work through it (ADR 0054).
+    /// Queues the incoming fence on the Partition delivery actor before
+    /// returning so `Admission`, `PartitionHandoffs`, `Invariants`, and the
+    /// durable SQLite sentinel update in one actor turn. Call this after
+    /// writing the map and before routing any work through it (ADR 0054,
+    /// #5204).
     ///
     /// # Errors
     ///
@@ -144,12 +145,12 @@ impl IncomingHold {
     /// # Cancel safety
     ///
     /// Dropping the future, even before its first poll, only abandons the
-    /// acknowledgement. The hold remains in force.
+    /// acknowledgement. The queued hold still executes atomically on the
+    /// Partition delivery actor.
     pub fn commit(
         self,
         domains: Vec<String>,
     ) -> impl Future<Output = Result<(), CallError>> + Send + 'static {
-        self.invariants.mark_held_incoming(&domains);
         let held = run_state::Asking::hold_incoming_domains(self.permit, domains);
         async move {
             held.await.map_err(|error| {
@@ -507,7 +508,6 @@ impl CrawlRuntime {
             })?;
         Ok(Some(IncomingHold {
             run_id: run_id.clone(),
-            invariants: live.invariants,
             permit,
         }))
     }
@@ -561,7 +561,7 @@ impl CrawlRuntime {
     }
 
     /// Lifts the handoff fence on `domains` on live Partition `run_id` once
-    /// the handoff has been acknowledged (ADR 0054).
+    /// the handoff has been acknowledged (ADR 0054, #5204).
     ///
     /// # Errors
     ///
@@ -569,13 +569,10 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe once `clear_held_incoming_domains` commits in SQLite:
-    /// dropping the future after the SQLite write commits and before in-memory
-    /// `held_incoming` or the Partition actor unfence completes can leave the
-    /// durable sentinel cleared while the live actor still holds the domain
-    /// fenced until re-called or resumed. Dropping before the write commits
-    /// leaves both SQLite and in-memory fences intact; a queued unfence command
-    /// on the Partition actor may still lift the fence.
+    /// Cancel-safe: dropping the future before enqueueing leaves SQLite,
+    /// `Invariants`, `PartitionHandoffs`, and `Admission` untouched; dropping
+    /// after enqueueing only drops the reply channel while the delivery actor
+    /// applies the full transition atomically in one turn.
     pub async fn unfence_domains(
         &self,
         run_id: &RunId,
@@ -584,24 +581,6 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        if !domains.is_empty() {
-            let domains_for_write = domains.clone();
-            live.run
-                .state()
-                .write(move |connection| {
-                    crate::partition::clear_held_incoming_domains(connection, &domains_for_write)
-                })
-                .await
-                .map_err(|error| {
-                    CallError::protocol(
-                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                        format!(
-                            "failed clearing durable held_incoming fence on `{run_id}`: {error}"
-                        ),
-                    )
-                })?;
-            live.invariants.clear_held_incoming(&domains);
-        }
         live.asking
             .unfence_domains(domains)
             .await
@@ -613,7 +592,7 @@ impl CrawlRuntime {
     /// `__goodfetch_held_incoming` and any stale older-epoch
     /// `__goodfetch_draining_out` sentinels in one SQLite write, clears both
     /// in-memory fences on `Invariants`, and unfences `domain_key` in the
-    /// delivery loop (#4512).
+    /// delivery loop (#4512, #5204).
     ///
     /// # Errors
     ///
@@ -621,9 +600,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe once the SQLite sentinel delete commits: dropping the
-    /// future before in-memory fences and the delivery loop unfence complete
-    /// can leave the live actor fenced until re-called or resumed.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor executes the full activation atomically in one turn.
     pub async fn activate_domain(
         &self,
         run_id: &RunId,
@@ -632,28 +611,8 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        live.run
-            .state()
-            .write(move |connection| {
-                let slice = std::slice::from_ref(&domain_for_write);
-                crate::partition::clear_held_incoming_domains(connection, slice)?;
-                crate::partition::clear_draining_out_domains(connection, slice)
-            })
-            .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed clearing handoff fences on `{run_id}` for `{domain_key}`: {error}"
-                    ),
-                )
-            })?;
-        let slice = std::slice::from_ref(&domain_key);
-        live.invariants.clear_held_incoming(slice);
-        live.invariants.clear_draining_out(slice);
         live.asking
-            .unfence_domains(vec![domain_key])
+            .activate_domain(domain_key)
             .await
             .map_err(|error| map_handoff_state_error(run_id, "activate domain", &error))
     }
@@ -663,9 +622,9 @@ impl CrawlRuntime {
     /// WITHOUT deleting live `work_items`, `visited`, `payloads`, or user
     /// `partition_domain_state` (used when `domain_key` was reassigned or
     /// re-adopted back to `run_id` at a newer epoch before older-epoch
-    /// withdrawn-target cleanup ran, #4512). When `preserve_held_incoming` is
-    /// `false`, also unfences `domain_key` in the delivery loop so it resumes
-    /// leasing immediately.
+    /// withdrawn-target cleanup ran, #4512, #5204). When
+    /// `preserve_held_incoming` is `false`, also unfences `domain_key` in the
+    /// delivery loop so it resumes leasing immediately.
     ///
     /// # Errors
     ///
@@ -673,7 +632,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe after the SQLite sentinel delete commits.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor completes the transition atomically in one turn.
     pub async fn clear_draining_out_domain(
         &self,
         run_id: &RunId,
@@ -683,42 +644,19 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        live.run
-            .state()
-            .write(move |connection| {
-                crate::partition::clear_draining_out_domains(
-                    connection,
-                    std::slice::from_ref(&domain_for_write),
-                )
-            })
+        live.asking
+            .clear_draining_out_domain(domain_key, preserve_held_incoming)
             .await
             .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed clearing stale draining_out fence on `{run_id}` for `{domain_key}`: {error}"
-                    ),
-                )
-            })?;
-        live.invariants
-            .clear_draining_out(std::slice::from_ref(&domain_key));
-        if !preserve_held_incoming {
-            live.asking
-                .unfence_domains(vec![domain_key])
-                .await
-                .map_err(|error| {
-                    map_handoff_state_error(run_id, "clear stale draining_out domain", &error)
-                })?;
-        }
-        Ok(())
+                map_handoff_state_error(run_id, "clear stale draining_out domain", &error)
+            })
     }
 
     /// Persists the durable `__goodfetch_draining_out` sentinel in
     /// `partition_domain_state` on live source Partition `run_id` before the
     /// receiving Partition activates `domain_key`, closing the crash/resume
     /// `NoConcurrentFetch` window between receiver activation and source row
-    /// cleanup (#4475, #4502).
+    /// cleanup (#4475, #4502, #5204).
     ///
     /// # Errors
     ///
@@ -726,8 +664,10 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; a queued write on
-    /// the Run-state writer may still commit the durable sentinel.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor writes the sentinel and updates `Invariants` and
+    /// `Admission` atomically in one turn.
     pub async fn mark_draining_out_durable(
         &self,
         run_id: &RunId,
@@ -736,23 +676,12 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        live.run
-            .state()
-            .write(move |connection| {
-                crate::partition::mark_draining_out_domain(connection, &domain_for_write)
-            })
+        live.asking
+            .mark_draining_out_durable(domain_key)
             .await
             .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed persisting durable draining_out fence for `{domain_key}` on `{run_id}`: {error}"
-                    ),
-                )
-            })?;
-        live.invariants.mark_draining_out(&[domain_key]);
-        Ok(())
+                map_handoff_state_error(run_id, "persist durable draining_out fence", &error)
+            })
     }
 
     /// Rolls back `draining_out` on surviving live source Partition `run_id`
@@ -761,7 +690,7 @@ impl CrawlRuntime {
     /// in-memory `draining_out`, and unfences `domains` in the delivery loop
     /// (even if clearing the SQLite sentinel fails after a failed pre-activation
     /// write) so the surviving Partition resumes crawling them instead of
-    /// deadlocking in `Lifecycle::Running` (#4475).
+    /// deadlocking in `Lifecycle::Running` (#4475, #5204).
     ///
     /// # Errors
     ///
@@ -769,9 +698,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe after the SQLite sentinel delete commits: dropping the
-    /// future between the SQLite delete and the actor unfence may leave the
-    /// live actor fenced until re-called or resumed.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor executes the full rollback atomically in one turn.
     pub async fn rollback_drained_domains(
         &self,
         run_id: &RunId,
@@ -783,32 +712,15 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domains_for_write = domains.clone();
-        let sqlite_error = live
-            .run
-            .state()
-            .write(move |connection| {
-                crate::partition::clear_draining_out_domains(connection, &domains_for_write)
-            })
+        live.asking
+            .rollback_drained_domains(domains)
             .await
-            .err();
-        live.invariants.clear_draining_out(&domains);
-        let unfence_result =
-            live.asking.unfence_domains(domains).await.map_err(|error| {
-                map_handoff_state_error(run_id, "rollback drained domains", &error)
-            });
-        if let Some(error) = sqlite_error {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("failed clearing durable draining_out fence on `{run_id}`: {error}"),
-            ));
-        }
-        unfence_result
+            .map_err(|error| map_handoff_state_error(run_id, "rollback drained domains", &error))
     }
 
     /// Commits a previously drained domain's source-side deletion on live
     /// Partition `run_id` after the receiving Partition durably acknowledged
-    /// and activated the handoff (#4475): deletes pending `work_items`,
+    /// and activated the handoff (#4475, #5204): deletes pending `work_items`,
     /// `payloads`, pending `visited`, and `partition_domain_state` (including
     /// `__goodfetch_draining_out`), updates `request_counts`, evicts deleted
     /// pending visits from in-memory `UnwrittenVisits`, lifts the draining-out
@@ -821,8 +733,10 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; a queued delete
-    /// on the Run-state writer may still commit.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor completes the full deletion and cache update atomically
+    /// in one turn.
     pub async fn commit_drained_domain(
         &self,
         run_id: &RunId,
@@ -836,7 +750,7 @@ impl CrawlRuntime {
     /// `held_incoming` fence (durable `__goodfetch_held_incoming` sentinel,
     /// `invariants.held_incoming`, and delivery-loop `handoffs.held_incoming`
     /// and `Admission` fence) is preserved so older-epoch withdrawn-target
-    /// cleanup never exposes a domain still awaiting adoption (#4512).
+    /// cleanup never exposes a domain still awaiting adoption (#4512, #5204).
     ///
     /// # Errors
     ///
@@ -844,8 +758,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; a queued delete
-    /// on the Run-state writer may still commit.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor completes the full transition atomically in one turn.
     pub async fn commit_drained_domain_preserving_held(
         &self,
         run_id: &RunId,
@@ -864,47 +779,10 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        let drained = live
-            .run
-            .state()
-            .write(move |connection| {
-                if preserve_held_incoming {
-                    work_items::remove_drained_domain_preserving_held(connection, &domain_for_write)
-                } else {
-                    work_items::remove_drained_domain(connection, &domain_for_write)
-                }
-            })
+        live.asking
+            .commit_drained_domain(domain_key, preserve_held_incoming)
             .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed committing drained domain `{domain_key}` on `{run_id}`: {error}"
-                    ),
-                )
-            })?;
-        live.invariants
-            .frontier()
-            .forget_visited(&drained.deleted_pending_visits);
-        live.invariants
-            .commit_draining_out(&domain_key, drained.tally_delta);
-        if !preserve_held_incoming {
-            live.invariants
-                .clear_held_incoming(std::slice::from_ref(&domain_key));
-        }
-        if let Err(error) = live
-            .asking
-            .finish_drained_domain(domain_key, preserve_held_incoming)
-            .await
-        {
-            tracing::debug!(
-                %error,
-                run_id = %run_id,
-                "delivery loop closed before commit_drained_domain wake arrived"
-            );
-        }
-        Ok(())
+            .map_err(|error| map_handoff_state_error(run_id, "commit drained domain", &error))
     }
 }
 

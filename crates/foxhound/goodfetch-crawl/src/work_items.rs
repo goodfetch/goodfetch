@@ -66,7 +66,7 @@ pub(crate) use admission::{
     read_sitemap, read_syndication,
 };
 pub(crate) use handoff::{
-    InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
+    DrainedDomain, InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
     remove_drained_domain, remove_drained_domain_preserving_held,
 };
 pub(crate) use validation::{CheckedSeed, check_headers, check_seeds, check_transferred};

@@ -328,7 +328,6 @@ pub(crate) fn install_domain_handoff(
     let mut changed = Changed::default();
     let added = leasable_added(connection, &changed.adds(positions))?;
     let changed = changed.with_sitemaps(connection)?;
-    invariants.mark_held_incoming(std::slice::from_ref(&snapshot.domain_key));
     Ok(InstalledHandoff {
         added,
         changed,

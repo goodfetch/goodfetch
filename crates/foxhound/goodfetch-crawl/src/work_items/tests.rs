@@ -1168,9 +1168,6 @@ fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
     };
     super::install_domain_handoff(&conn, &mut positions, &invariants, &snapshot).unwrap();
 
-    assert!(invariants.has_held_incoming());
-    assert!(invariants.is_held_incoming("held.test"));
-
     // Exported user domain_state must NOT include the internal sentinel area.
     let exported = super::export_domains(&conn, &["held.test".to_owned()]).unwrap();
     assert_eq!(exported.len(), 1);
@@ -1191,7 +1188,12 @@ fn install_domain_handoff_persists_held_incoming_fence_across_resume() {
 
     // Activation clears the durable sentinel so a later resume does not re-fence.
     crate::partition::clear_held_incoming_domains(&conn, &["held.test".to_owned()]).unwrap();
-    resumed.clear_held_incoming(&["held.test".to_owned()]);
+    let resumed_fences = resumed.claim_actor_fences().unwrap();
+    assert!(
+        resumed.claim_actor_fences().is_none(),
+        "ActorFences must be single-owner per Invariants instance"
+    );
+    resumed_fences.clear_held_incoming(&["held.test".to_owned()]);
     assert!(!resumed.has_held_incoming());
     let resumed_after_clear =
         crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();
@@ -1247,7 +1249,8 @@ fn draining_out_sentinel_persists_across_resume_and_clears_on_rollback_or_commit
 
     // Rollback clears the durable sentinel.
     crate::partition::clear_draining_out_domains(&conn, &["drain.test".to_owned()]).unwrap();
-    resumed.clear_draining_out(&["drain.test".to_owned()]);
+    let resumed_fences = resumed.claim_actor_fences().unwrap();
+    resumed_fences.clear_draining_out(&["drain.test".to_owned()]);
     assert!(!resumed.has_draining_out());
     let after_rollback =
         crate::invariants::Invariants::read(&conn, crate::labels::Fragments::default()).unwrap();

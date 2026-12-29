@@ -6007,6 +6007,121 @@ async fn rollback_drained_domains_unfences_surviving_source_when_sqlite_write_fa
     .await;
 }
 
+async fn poll_once_and_drop<F: Future>(future: F) {
+    let mut future = std::pin::pin!(future);
+    tokio::select! {
+        biased;
+        _ = &mut future => {}
+        () = std::future::ready(()) => {}
+    }
+}
+
+/// Regression for #5204: dropping `activate_domain`, `rollback_drained_domains`,
+/// or `commit_drained_domain` futures after dispatch leaves the live Partition's
+/// delivery actor and SQLite sentinels mutually consistent so unfenced domains
+/// resume fetching and emptied Partitions finish cleanly.
+#[tokio::test]
+async fn dropped_fence_futures_keep_live_partition_delivery_and_completion_consistent() {
+    let crawl_id = RunId::parse("b09-cancel-crawl").unwrap();
+    let run_id = RunId::parse("b09-cancel-p0").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 5204,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        Arc::clone(&peer),
+        move |mut session| async move {
+            // 1. Fence, drain, mark durable (dropped after first poll), then
+            //    rollback (dropped after first poll): surviving Partition must
+            //    lift both SQLite and actor fences and fetch moving.test.
+            session
+                .fence_and_admit(&run_id, "moving.test", "https://moving.test/page-1")
+                .await;
+            let _ = session
+                .runtime
+                .fence_and_drain_domains(&run_id, vec!["moving.test".to_owned()])
+                .await
+                .unwrap();
+            poll_once_and_drop(
+                session
+                    .runtime
+                    .mark_draining_out_durable(&run_id, "moving.test".to_owned()),
+            )
+            .await;
+            let _ = session.runtime.seal_and_list_domains(&run_id).await.unwrap();
+            let err = session
+                .runtime
+                .admit_forwarded(&run_id, vec![forwarded_seed("https://moving.test/fwd-1")])
+                .await
+                .expect_err("dropped mark_draining_out_durable must fence actor atomically");
+            assert_eq!(err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+
+            poll_once_and_drop(
+                session
+                    .runtime
+                    .rollback_drained_domains(&run_id, vec!["moving.test".to_owned()]),
+            )
+            .await;
+            let mut fetched = false;
+            for _ in 0..40_u32 {
+                if *session.moving_fetches.lock() > 0 {
+                    fetched = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                fetched,
+                "dropped rollback_drained_domains must still wake delivery to fetch moving.test"
+            );
+
+            // 2. Drop `commit_drained_domain` on the only remaining held domain
+            //    (`stay.test`) after draining it: emptied Partition must finish.
+            let _ = session
+                .runtime
+                .fence_and_drain_domains(&run_id, vec!["stay.test".to_owned()])
+                .await
+                .unwrap();
+            session
+                .runtime
+                .mark_draining_out_durable(&run_id, "stay.test".to_owned())
+                .await
+                .unwrap();
+            poll_once_and_drop(
+                session
+                    .runtime
+                    .commit_drained_domain(&run_id, "stay.test".to_owned()),
+            )
+            .await;
+
+            let mut finished = false;
+            for _ in 0..40_u32 {
+                if !session.runtime.is_live(&run_id).await {
+                    finished = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            if !finished {
+                session.abort_run(&run_id).await;
+            }
+            assert!(
+                finished,
+                "dropped commit_drained_domain must still wake delivery so emptied Partition finishes"
+            );
+        },
+    )
+    .await;
+}
+
 async fn list_domains_failure(state: Arc<State>) -> CallError {
     ListDomainsHandler(state)
         .handle(

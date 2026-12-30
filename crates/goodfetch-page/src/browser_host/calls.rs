@@ -395,7 +395,7 @@ impl BrowserHostLink {
             trace::record_id(&span, &id);
         }
         if with_trace || forward_meta.is_some() {
-            inject_meta(&span, &mut params, forward_meta);
+            inject_meta(trace::sent(&span), &mut params, forward_meta);
         }
         let bytes = wire::request_line(&id, method, &params).map_err(|error| {
             CallError::protocol(ProtocolFailure::InternalError, error.to_string())
@@ -703,7 +703,11 @@ impl BrowserHostLink {
     }
 }
 
-fn inject_meta(span: &tracing::Span, params: &mut Value, forward_meta: Option<ForwardMeta>) {
+pub(super) fn inject_meta(
+    sent: Option<TraceContext>,
+    params: &mut Value,
+    forward_meta: Option<ForwardMeta>,
+) {
     let Value::Object(members) = params else {
         return;
     };
@@ -711,22 +715,24 @@ fn inject_meta(span: &tracing::Span, params: &mut Value, forward_meta: Option<Fo
         .get(META)
         .and_then(|value| serde_json::from_value::<RequestMeta>(value.clone()).ok())
         .unwrap_or_default();
-    let sent = trace::sent(span);
     let raw = trace::in_raw_call() || existing.raw;
     let acting_for_model = trace::in_model_call()
         || existing.acting_for_model
         || forward_meta.is_some_and(|meta| meta.acting_for_model);
     let form = forward_meta.map(|meta| meta.form).or(existing.form);
-    let TraceContext {
-        traceparent,
-        tracestate,
-    } = sent.unwrap_or_default();
-    let traceparent = traceparent.or(existing.traceparent);
-    let tracestate = tracestate.or(existing.tracestate);
-    if raw || acting_for_model || form.is_some() || traceparent.is_some() || tracestate.is_some() {
+    let trace = sent.unwrap_or(TraceContext {
+        traceparent: existing.traceparent,
+        tracestate: existing.tracestate,
+    });
+    if raw
+        || acting_for_model
+        || form.is_some()
+        || trace.traceparent.is_some()
+        || trace.tracestate.is_some()
+    {
         let meta = RequestMeta {
-            traceparent,
-            tracestate,
+            traceparent: trace.traceparent,
+            tracestate: trace.tracestate,
             raw,
             form,
             acting_for_model,

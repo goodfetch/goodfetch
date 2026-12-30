@@ -5990,3 +5990,101 @@ fn forwarded_calls_preserve_request_meta_and_surface_model_flag() {
         "Surface::Mcp BrowserHostLink::call must propagate acting_for_model: true"
     );
 }
+
+#[test]
+fn inject_meta_selects_trace_context_atomically() {
+    use goodfetch_protocol::connection::Form;
+    use goodfetch_protocol::jsonrpc::TraceContext;
+
+    use super::calls::{ForwardMeta, inject_meta};
+
+    const EXISTING_TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const EXISTING_TRACESTATE: &str = "congo=t61rcWkgMzE";
+    const SENT_TRACEPARENT: &str = "00-11111111111111111111111111111111-2222222222222222-01";
+    const SENT_TRACESTATE: &str = "rojo=00f067aa0ba902b7";
+
+    let forward_meta = Some(ForwardMeta {
+        form: Form::Typescript,
+        acting_for_model: false,
+    });
+
+    // OTLP on (`sent = Some` with `tracestate: None`): never splice
+    // `existing.tracestate` onto the new `traceparent`, while preserving other
+    // `_meta` fields.
+    let mut otlp_on_no_state = json!({
+        "page_id": "remote-page-1",
+        "_meta": {
+            "traceparent": EXISTING_TRACEPARENT,
+            "tracestate": EXISTING_TRACESTATE,
+            "raw": true,
+            "acting_for_model": true,
+        },
+    });
+    inject_meta(
+        Some(TraceContext {
+            traceparent: Some(SENT_TRACEPARENT.to_owned()),
+            tracestate: None,
+        }),
+        &mut otlp_on_no_state,
+        forward_meta,
+    );
+    assert_eq!(
+        otlp_on_no_state["_meta"],
+        json!({
+            "traceparent": SENT_TRACEPARENT,
+            "raw": true,
+            "form": "typescript",
+            "acting_for_model": true,
+        }),
+        "OTLP-on with tracestate: None must not splice existing.tracestate onto sent.traceparent"
+    );
+
+    // OTLP on (`sent = Some` with its own `tracestate`): uses both fields from
+    // `sent` atomically.
+    let mut otlp_on_with_state = json!({
+        "page_id": "remote-page-1",
+        "_meta": {
+            "traceparent": EXISTING_TRACEPARENT,
+            "tracestate": EXISTING_TRACESTATE,
+        },
+    });
+    inject_meta(
+        Some(TraceContext {
+            traceparent: Some(SENT_TRACEPARENT.to_owned()),
+            tracestate: Some(SENT_TRACESTATE.to_owned()),
+        }),
+        &mut otlp_on_with_state,
+        forward_meta,
+    );
+    assert_eq!(
+        otlp_on_with_state["_meta"],
+        json!({
+            "traceparent": SENT_TRACEPARENT,
+            "tracestate": SENT_TRACESTATE,
+            "form": "typescript",
+        }),
+        "OTLP-on with tracestate must replace both existing trace fields atomically"
+    );
+
+    // OTLP off (`sent = None`): preserves both `existing.traceparent` and
+    // `existing.tracestate`.
+    let mut otlp_off = json!({
+        "page_id": "remote-page-1",
+        "_meta": {
+            "traceparent": EXISTING_TRACEPARENT,
+            "tracestate": EXISTING_TRACESTATE,
+            "raw": true,
+        },
+    });
+    inject_meta(None, &mut otlp_off, forward_meta);
+    assert_eq!(
+        otlp_off["_meta"],
+        json!({
+            "traceparent": EXISTING_TRACEPARENT,
+            "tracestate": EXISTING_TRACESTATE,
+            "raw": true,
+            "form": "typescript",
+        }),
+        "OTLP-off must preserve both existing.traceparent and existing.tracestate"
+    );
+}

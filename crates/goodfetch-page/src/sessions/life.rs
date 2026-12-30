@@ -397,12 +397,15 @@ impl PageLife {
         let mut control_held = self.shared.control_held.clone();
         // A count no route table holds any more never changes again.
         let mut routes_live = true;
+        // A dropped SessionLiveViewControl sender can no longer hold control.
+        let mut control_live = true;
         let mut waited = false;
         loop {
             state.borrow_and_update();
             let yielded = *routed.borrow_and_update() > 0;
-            let held_for_model =
-                event == PageEvent::ModelRead && control_held.borrow_and_update().is_some();
+            let held_for_model = event == PageEvent::ModelRead
+                && control_live
+                && control_held.borrow_and_update().is_some();
             let mut asked = None;
             self.shared.state.send_if_modified(|now| {
                 let outcome = match lifecycle::page(*now, event) {
@@ -457,7 +460,7 @@ impl PageLife {
                     tokio::select! {
                         _ = state.changed() => {}
                         changed = routed.changed(), if routes_live => routes_live = changed.is_ok(),
-                        _ = control_held.changed(), if held_for_model => {}
+                        changed = control_held.changed(), if held_for_model => control_live = changed.is_ok(),
                     }
                 }
                 Ok((

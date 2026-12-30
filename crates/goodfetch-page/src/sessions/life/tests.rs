@@ -1039,3 +1039,85 @@ fn model_read_waits_while_control_is_held_and_program_read_passes() {
         assert_eq!(err.code(), CALL_CANCELLED.name);
     });
 }
+
+/// Dropping the `control_held` watch sender while its last value is `Some(...)`
+/// must mark the control watch dead instead of busy-spinning on `Err(RecvError)`:
+/// an open page unblocks a waiting `ModelRead`, and a Human-paused page keeps
+/// waiting for `PauseEnded` without spinning (ADR 0151; #1963).
+#[test]
+fn dropping_control_held_sender_while_some_unblocks_model_read_without_spinning() {
+    // 1. Open page: dropping `holder_tx` while holding `Some("alice")` unblocks a waiting ModelRead.
+    let (holder_tx, holder_rx) = watch::channel(Some("alice".to_owned()));
+    let life = PageLife::new(
+        PageId("page-drop-open".to_owned()),
+        None,
+        no_routes(),
+        None,
+        holder_rx,
+    );
+    let ran = std::cell::Cell::new(false);
+    runtime().block_on(async {
+        let model = life.call(PageEvent::ModelRead, async {
+            ran.set(true);
+            Ok(())
+        });
+        let dropper = async {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!ran.get(), "ModelRead must wait while holder_tx is live");
+            drop(holder_tx);
+        };
+        let (model_res, ()) = tokio::join!(model, dropper);
+        model_res.expect("dropping control_held sender unblocks ModelRead without spinning");
+    });
+    assert!(ran.get());
+
+    // 2. Human-paused page: dropping `holder_tx` while holding `Some("alice")` stops watching
+    // `control_held` and stays cleanly parked on `state.changed()` until the Human pause ends.
+    let (paused_tx, paused_rx) = watch::channel(Some("alice".to_owned()));
+    let paused_life = PageLife::new(
+        PageId("page-drop-paused".to_owned()),
+        None,
+        no_routes(),
+        None,
+        paused_rx,
+    );
+    let paused_ran = std::cell::Cell::new(false);
+    runtime().block_on(async {
+        let (pause_started_tx, pause_started_rx) = tokio::sync::oneshot::channel();
+        let (end_pause_tx, end_pause_rx) = tokio::sync::oneshot::channel();
+        let pause_task = paused_life.call(PageEvent::Pause, async {
+            let _ = pause_started_tx.send(());
+            let _ = end_pause_rx.await;
+            Ok(())
+        });
+        let model_task = async {
+            pause_started_rx.await.unwrap();
+            paused_life
+                .call(PageEvent::ModelRead, async {
+                    paused_ran.set(true);
+                    Ok(())
+                })
+                .await
+        };
+        let driver = async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            drop(paused_tx);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !paused_ran.get(),
+                "ModelRead must stay paused until Human pause ends even after control_held drops"
+            );
+            let _ = end_pause_tx.send(());
+        };
+        let (pause_res, model_res, ()) = tokio::join!(pause_task, model_task, driver);
+        pause_res.unwrap();
+        model_res.expect("ModelRead completes once Human pause ends");
+    });
+    assert!(paused_ran.get());
+}

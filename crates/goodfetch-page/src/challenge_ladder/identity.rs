@@ -54,11 +54,15 @@ pub(crate) struct ChallengeGuardDom {
     /// shadow roots, and accessible same-origin child documents.
     pub(crate) animation_signature: String,
     /// Signature of computed visual-presentation properties (`position`,
-    /// `transform`, `clipPath`, `filter`, `backgroundImage`, `backgroundColor`,
-    /// `color`, `fontSize`, `display`, `visibility`, `opacity`, `zIndex`, with
-    /// CSS-animated elements preserving non-interpolated layout/overlay fields)
-    /// on `documentElement`, `body`, initial `body.children`, open shadow root
-    /// children, and accessible same-origin child documents.
+    /// `transform`, Transform L2 `translate`/`scale`/`rotate`, `clipPath`,
+    /// `filter`, `backgroundImage`, `backgroundColor`, `color`, `fontSize`,
+    /// `display`, `visibility`, `opacity`, `zIndex`, positioned insets
+    /// `top`/`left`/`right`/`bottom` when `position !== "static"`, and
+    /// `::before`/`::after` pseudo-elements whenever `content !== "none"`,
+    /// exempting only properties interpolated by actively running live
+    /// animations) collected via bounded BFS (up to 128 elements per
+    /// container) across `documentElement`, `body`, open shadow roots, and
+    /// accessible same-origin child documents.
     pub(crate) visual_signature: String,
 }
 

@@ -6667,3 +6667,237 @@ fn route_retire_cancels_inflight_route_handle_for_unanswered_and_fetched() {
         (h, ())
     });
 }
+
+/// Dropping `Armed` (e.g. `$/cancel` on `page.route` / `session.route`) before
+/// `ChallengeSolverGuard::drop()` calls `revoke_client_routes` must NOT let an
+/// already-in-flight `route.handle` slot escape revocation — while a normal
+/// non-solver `drop(armed)` without revocation still lets its in-flight
+/// handler finish (ADR 0033; #4400).
+#[test]
+fn route_drop_before_revoke_still_cancels_inflight_route_handle() {
+    use goodfetch_protocol::page::route::ROUTE_ALREADY_HANDLED;
+
+    with_harness(Map::new(), false, false, |mut h| async move {
+        let pattern =
+            crate::url_pattern::UrlPattern::glob("**/*").expect("invariant: valid glob pattern");
+
+        // 1. Stage::Unanswered: drop(armed) BEFORE revoke_client_routes still retires in-flight ask().
+        let armed_unanswered = h
+            .context
+            .state
+            .routes
+            .arm_pending(crate::interception::routes::Route::new(
+                pattern.clone(),
+                h.live.client.clone(),
+                goodfetch_protocol::jsonrpc::RequestId::Number(201),
+            ))
+            .activate()
+            .expect("unanswered route activates");
+        let paused_unanswered = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_subresource_params(
+                "req-drop-revoke-unanswered",
+                "net-drop-revoke-unanswered",
+                "https://site.test/drop-revoke-unanswered",
+                "Other",
+            ),
+        )
+        .await;
+        let route_id_unanswered = {
+            let mut route_id_slot = None;
+            let ((), ()) = tokio::join!(h.context.intercept(paused_unanswered), async {
+                let asked = h
+                    .live
+                    .asked
+                    .recv()
+                    .await
+                    .expect("armed route receives route.handle");
+                assert_eq!(asked["method"], "route.handle");
+                let rid = RouteId(
+                    asked["params"]["route_id"]
+                        .as_str()
+                        .expect("route_id present")
+                        .to_owned(),
+                );
+                // Cancel subscription (Armed::drop) BEFORE ChallengeSolverGuard::drop().
+                drop(armed_unanswered);
+                assert!(
+                    h.context.state.routes.has_client_routes(&h.live.client),
+                    "in-flight dropped route must remain visible to has_client_routes"
+                );
+                assert_eq!(
+                    h.context.state.routes.revoke_client_routes(&h.live.client),
+                    1,
+                    "revoke_client_routes must retire dropped-but-in-flight route"
+                );
+                ack_command(&mut h.played, "Fetch.continueRequest").await;
+                route_id_slot = Some(rid);
+            });
+            route_id_slot.expect("route_id captured")
+        };
+        let late_unanswered = match h
+            .context
+            .answers
+            .deliver(&route_id_unanswered, empty_ok_fulfill())
+        {
+            Ok(fut) => fut.await,
+            Err(err) => Err(err),
+        };
+        assert_eq!(
+            late_unanswered.unwrap_err().code(),
+            ROUTE_ALREADY_HANDLED.name,
+            "late route.fulfill after drop+revoke must fail with route_already_handled"
+        );
+
+        // 2. Stage::Fetched: drop(armed) BEFORE revoke_client_routes delivers real fetched response.
+        let armed_fetched = h
+            .context
+            .state
+            .routes
+            .arm_pending(crate::interception::routes::Route::new(
+                pattern.clone(),
+                h.live.client.clone(),
+                goodfetch_protocol::jsonrpc::RequestId::Number(202),
+            ))
+            .activate()
+            .expect("fetched route activates");
+        let paused_fetched = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_subresource_params(
+                "req-drop-revoke-fetched",
+                "net-drop-revoke-fetched",
+                "https://site.test/drop-revoke-fetched",
+                "Other",
+            ),
+        )
+        .await;
+        let route_id_fetched = {
+            let mut route_id_slot = None;
+            let ((), ()) = tokio::join!(h.context.intercept(paused_fetched), async {
+                let asked = h
+                    .live
+                    .asked
+                    .recv()
+                    .await
+                    .expect("armed route receives route.handle");
+                assert_eq!(asked["method"], "route.handle");
+                let rid = RouteId(
+                    asked["params"]["route_id"]
+                        .as_str()
+                        .expect("route_id present")
+                        .to_owned(),
+                );
+                let fetch_deliver = h
+                    .context
+                    .answers
+                    .deliver(&rid, Answer::Fetch(Overrides::default()))
+                    .expect("slot accepts route.fetch");
+                let (fetched_reply, ()) = tokio::join!(
+                    fetch_deliver,
+                    drive_route_fetch_cdp(
+                        &h.cdp,
+                        &mut h.played,
+                        &h.context,
+                        "req-drop-revoke-fetched",
+                        "net-drop-revoke-fetched",
+                        "https://site.test/drop-revoke-fetched",
+                    ),
+                );
+                assert!(fetched_reply.is_ok(), "{fetched_reply:?}");
+                drop(armed_fetched);
+                assert_eq!(
+                    h.context.state.routes.revoke_client_routes(&h.live.client),
+                    1,
+                    "revoke_client_routes must retire dropped-but-in-flight fetched route"
+                );
+                let fulfill = h.played.command().await;
+                assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                assert_eq!(fulfill["params"]["responseCode"], json!(200));
+                assert!(h.played.send(&[answer(&fulfill, json!({}))]).await);
+                route_id_slot = Some(rid);
+            });
+            route_id_slot.expect("route_id captured")
+        };
+        let late_fetched = match h
+            .context
+            .answers
+            .deliver(&route_id_fetched, empty_ok_fulfill())
+        {
+            Ok(fut) => fut.await,
+            Err(err) => Err(err),
+        };
+        assert_eq!(
+            late_fetched.unwrap_err().code(),
+            ROUTE_ALREADY_HANDLED.name,
+            "late route.fulfill after fetched drop+revoke must fail with route_already_handled"
+        );
+
+        // 3. Normal non-solver semantics preserved: drop(armed) WITHOUT revoke still
+        //    lets an already-in-flight handler answer its request cleanly.
+        let armed_normal = h
+            .context
+            .state
+            .routes
+            .arm_pending(crate::interception::routes::Route::new(
+                pattern,
+                h.live.client.clone(),
+                goodfetch_protocol::jsonrpc::RequestId::Number(203),
+            ))
+            .activate()
+            .expect("normal route activates");
+        let paused_normal = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_subresource_params(
+                "req-drop-normal",
+                "net-drop-normal",
+                "https://site.test/drop-normal",
+                "Other",
+            ),
+        )
+        .await;
+        let ((), ()) = tokio::join!(h.context.intercept(paused_normal), async {
+            let asked = h
+                .live
+                .asked
+                .recv()
+                .await
+                .expect("armed route receives route.handle");
+            let rid = RouteId(
+                asked["params"]["route_id"]
+                    .as_str()
+                    .expect("route_id present")
+                    .to_owned(),
+            );
+            let call_id = asked["id"].clone();
+            drop(armed_normal);
+            let fulfill_deliver = h
+                .context
+                .answers
+                .deliver(&rid, empty_ok_fulfill())
+                .expect("normal dropped route still accepts in-flight fulfill");
+            let (fulfill_reply, ()) = tokio::join!(fulfill_deliver, async {
+                let cmd = h.played.command().await;
+                assert_eq!(cmd["method"], "Fetch.fulfillRequest");
+                assert!(h.played.send(&[answer(&cmd, json!({}))]).await);
+            });
+            assert!(
+                fulfill_reply.is_ok(),
+                "normal non-solver drop(armed) must allow in-flight fulfill: {fulfill_reply:?}"
+            );
+            let _ = h.live.replies.send(json!({
+                "jsonrpc": "2.0",
+                "id": call_id,
+                "result": {},
+            }));
+        });
+        assert!(
+            !h.context.state.routes.has_client_routes(&h.live.client),
+            "finished in-flight dropped route must prune once ask() drops its Arc<Route>"
+        );
+
+        (h, ())
+    });
+}

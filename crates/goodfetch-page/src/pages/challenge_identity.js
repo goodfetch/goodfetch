@@ -236,25 +236,6 @@ function challengeIdentity(argument) {
 
   const KEYFRAME_META_KEYS = new Set(["offset", "computedOffset", "easing", "composite"]);
   const toKebabProp = (prop) => prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
-  const parseTimeMs = (raw) => {
-    const s = (raw || "").trim().toLowerCase();
-    if (!s) return 0;
-    if (s.endsWith("ms")) {
-      const n = Number.parseFloat(s.slice(0, -2));
-      return Number.isFinite(n) ? n : 0;
-    }
-    if (s.endsWith("s")) {
-      const n = Number.parseFloat(s.slice(0, -1));
-      return Number.isFinite(n) ? n * 1000 : 0;
-    }
-    const n = Number.parseFloat(s);
-    return Number.isFinite(n) ? n : 0;
-  };
-  const splitCssList = (raw) =>
-    (raw || "")
-      .split(",")
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0);
   const addExpandedTransitionProp = (prop, out) => {
     const lower = prop.toLowerCase();
     if (lower === "background") {
@@ -266,106 +247,35 @@ function challengeIdentity(argument) {
       out.add(lower);
     }
   };
-  const mediaMatches = (media, view) => {
-    const text = media?.mediaText ? String(media.mediaText).trim() : "";
-    if (!text) return true;
-    const targetView = view || globalThis;
-    if (typeof targetView.matchMedia !== "function") return true;
-    try {
-      return targetView.matchMedia(text).matches;
-    } catch {
-      return true;
+  const getSavedLiveProps = (store, el, pseudo) => store?.get(el)?.get(pseudo) || null;
+  const setSavedLiveProps = (store, el, pseudo, props) => {
+    let byPseudo = store.get(el);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      store.set(el, byPseudo);
     }
+    byPseudo.set(pseudo, props);
   };
-  const collectKeyframesFromRuleList = (rules, map, seenSheets, view) => {
-    for (let i = 0; i < rules.length; i += 1) {
-      const rule = rules[i];
-      if (rule.type === 7 && rule.name && rule.cssRules) {
-        let props = map.get(rule.name);
-        if (!props) {
-          props = new Set();
-          map.set(rule.name, props);
-        }
-        for (let j = 0; j < rule.cssRules.length; j += 1) {
-          const kfStyle = rule.cssRules[j].style;
-          if (!kfStyle) continue;
-          for (let k = 0; k < kfStyle.length; k += 1) {
-            props.add(kfStyle[k].toLowerCase());
-          }
-        }
-      } else if (rule.styleSheet) {
-        if (!mediaMatches(rule.media, view)) continue;
-        collectKeyframesFromSheet(rule.styleSheet, map, seenSheets, view);
-      } else if (rule.cssRules) {
-        if (!mediaMatches(rule.media, view)) continue;
-        collectKeyframesFromRuleList(rule.cssRules, map, seenSheets, view);
-      }
-    }
-  };
-  const collectKeyframesFromSheet = (sheet, map, seenSheets, view) => {
-    if (!sheet || sheet.disabled || !mediaMatches(sheet.media, view) || seenSheets.has(sheet)) {
-      return;
-    }
-    seenSheets.add(sheet);
-    try {
-      const rules = sheet.cssRules;
-      if (!rules) return;
-      collectKeyframesFromRuleList(rules, map, seenSheets, view);
-    } catch {
-      // Opaque cross-origin stylesheet: live animations are still inspected via getAnimations().
-    }
-  };
-  const buildKeyframesMap = (owner) => {
-    const map = new Map();
-    if (!owner) return map;
-    const view = owner.defaultView || owner.ownerDocument?.defaultView || globalThis;
-    const seen = new Set();
-    if (owner.adoptedStyleSheets) {
-      for (let i = 0; i < owner.adoptedStyleSheets.length; i += 1) {
-        collectKeyframesFromSheet(owner.adoptedStyleSheets[i], map, seen, view);
-      }
-    }
-    if (owner.styleSheets) {
-      for (let i = 0; i < owner.styleSheets.length; i += 1) {
-        collectKeyframesFromSheet(owner.styleSheets[i], map, seen, view);
-      }
-    }
-    return map;
-  };
-  const animatedPropsForElement = (el, style, keyframesMap) => {
+  const animatedPropsForElement = (el, pseudo) => {
     const exempt = new Set();
-    const animNames = splitCssList(style.animationName);
-    const animDurs = splitCssList(style.animationDuration).map(parseTimeMs);
-    const animStates = splitCssList(style.animationPlayState).map((s) => s.toLowerCase());
-    for (let i = 0; i < animNames.length; i += 1) {
-      const name = animNames[i];
-      if (name.toLowerCase() === "none") continue;
-      const dur = animDurs.length > 0 ? animDurs[i % animDurs.length] : 0;
-      const playState = animStates.length > 0 ? animStates[i % animStates.length] : "running";
-      if (dur <= 0 || playState === "paused") continue;
-      const kfProps = keyframesMap.get(name);
-      if (kfProps) {
-        for (const prop of kfProps) {
-          exempt.add(prop);
-        }
-      }
-    }
     const liveProps = new Set();
     if (typeof el.getAnimations === "function") {
       const elAnims = el.getAnimations({ subtree: false });
       for (let i = 0; i < elAnims.length; i += 1) {
         const anim = elAnims[i];
-        if (anim.playState === "paused") continue;
-        const liveTiming =
-          anim.effect && typeof anim.effect.getTiming === "function"
-            ? anim.effect.getTiming()
-            : null;
-        const liveDur =
-          liveTiming && typeof liveTiming.duration === "number" ? liveTiming.duration : 0;
-        if (liveDur <= 0) continue;
-        if (isCssAnimation(anim) && anim.effect && !anim.effect.pseudoElement) {
-          if (typeof anim.effect.getKeyframes === "function") {
-            for (const kf of anim.effect.getKeyframes()) {
+        if (anim.playState !== "running") continue;
+        const effect = anim.effect;
+        if (!effect) continue;
+        const targetPseudo = effect.pseudoElement ? String(effect.pseudoElement) : "";
+        if (targetPseudo !== pseudo) continue;
+        const computed =
+          typeof effect.getComputedTiming === "function" ? effect.getComputedTiming() : null;
+        const activeDuration =
+          computed && typeof computed.activeDuration === "number" ? computed.activeDuration : 0;
+        if (!(activeDuration > 0) || computed.progress === null) continue;
+        if (isCssAnimation(anim)) {
+          if (typeof effect.getKeyframes === "function") {
+            for (const kf of effect.getKeyframes()) {
               for (const propKey of Object.keys(kf)) {
                 if (!KEYFRAME_META_KEYS.has(propKey)) {
                   liveProps.add(toKebabProp(propKey));
@@ -380,13 +290,13 @@ function challengeIdentity(argument) {
     }
     if (snapshotState) {
       if (liveProps.size > 0) {
-        snapshotState.liveAnimatedProps.set(el, liveProps);
+        setSavedLiveProps(snapshotState.liveAnimatedProps, el, pseudo, liveProps);
       }
       for (const prop of liveProps) {
         exempt.add(prop);
       }
     } else if (hasMatchingSnapshot && saved.liveAnimatedProps) {
-      const savedLive = saved.liveAnimatedProps.get(el);
+      const savedLive = getSavedLiveProps(saved.liveAnimatedProps, el, pseudo);
       if (savedLive) {
         for (const prop of savedLive) {
           exempt.add(prop);
@@ -418,19 +328,28 @@ function challengeIdentity(argument) {
     ["o", "opacity", "opacity"],
     ["z", "z-index", "zIndex"],
   ];
+  const INSET_PROPS = [
+    ["t", "top", "top"],
+    ["l", "left", "left"],
+    ["r", "right", "right"],
+    ["b", "bottom", "bottom"],
+  ];
   const visualParts = [];
-  const readVisualProps = (el, keyframesMap) => {
-    if (!el || !el.isConnected) return "disconnected";
-    const view = (el.ownerDocument && el.ownerDocument.defaultView) || globalThis;
-    if (!view || typeof view.getComputedStyle !== "function") return "no-view";
-    const style = view.getComputedStyle(el);
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
-    const id = el.id ? `#${el.id}` : "";
-    const exempt = animatedPropsForElement(el, style, keyframesMap);
-    const parts = [`${tag}${id}`];
+  const readStyleProps = (el, style, pseudo) => {
+    const exempt = animatedPropsForElement(el, pseudo);
+    const parts = [];
+    if (pseudo) {
+      parts.push(`cnt=${style.content}`);
+    }
     for (let i = 0; i < VISUAL_PROPS.length; i += 1) {
       const [shortKey, cssProp, domProp] = VISUAL_PROPS[i];
       parts.push(`${shortKey}=${exempt.has(cssProp) ? "~" : style[domProp]}`);
+    }
+    if (style.position !== "static") {
+      for (let i = 0; i < INSET_PROPS.length; i += 1) {
+        const [shortKey, cssProp, domProp] = INSET_PROPS[i];
+        parts.push(`${shortKey}=${exempt.has(cssProp) ? "~" : style[domProp]}`);
+      }
     }
     if (exempt.size > 0) {
       parts.push(`an=${style.animationName}`);
@@ -438,7 +357,23 @@ function challengeIdentity(argument) {
     }
     return parts.join("|");
   };
-  const collectSubtreeVisuals = (container, prefix, keyframesMap) => {
+  const readVisualProps = (el) => {
+    if (!el || !el.isConnected) return "disconnected";
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || globalThis;
+    if (!view || typeof view.getComputedStyle !== "function") return "no-view";
+    const style = view.getComputedStyle(el);
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const id = el.id ? `#${el.id}` : "";
+    const parts = [`${tag}${id}`, readStyleProps(el, style, "")];
+    for (const pseudo of ["::before", "::after"]) {
+      const pseudoStyle = view.getComputedStyle(el, pseudo);
+      if (pseudoStyle && pseudoStyle.content !== "none" && pseudoStyle.content !== "normal") {
+        parts.push(`${pseudo}[${readStyleProps(el, pseudoStyle, pseudo)}]`);
+      }
+    }
+    return parts.join("|");
+  };
+  const collectSubtreeVisuals = (container, prefix) => {
     const queue = [...container.children];
     visualParts.push(`${prefix}children=${queue.length}`);
     let head = 0;
@@ -446,7 +381,7 @@ function challengeIdentity(argument) {
     while (head < queue.length && visited < MAX_VISUAL_ELEMENTS) {
       const el = queue[head];
       head += 1;
-      visualParts.push(`${prefix}e${visited}=${readVisualProps(el, keyframesMap)}`);
+      visualParts.push(`${prefix}e${visited}=${readVisualProps(el)}`);
       visited += 1;
       if (el.children && el.children.length > 0 && queue.length < MAX_VISUAL_ELEMENTS) {
         for (let i = 0; i < el.children.length && queue.length < MAX_VISUAL_ELEMENTS; i += 1) {
@@ -457,19 +392,17 @@ function challengeIdentity(argument) {
   };
   const collectDocVisuals = (doc, prefix) => {
     if (!doc) return;
-    const keyframesMap = buildKeyframesMap(doc);
     if (doc.documentElement) {
-      visualParts.push(`${prefix}root=${readVisualProps(doc.documentElement, keyframesMap)}`);
+      visualParts.push(`${prefix}root=${readVisualProps(doc.documentElement)}`);
     }
     if (doc.body) {
-      visualParts.push(`${prefix}body=${readVisualProps(doc.body, keyframesMap)}`);
-      collectSubtreeVisuals(doc.body, prefix, keyframesMap);
+      visualParts.push(`${prefix}body=${readVisualProps(doc.body)}`);
+      collectSubtreeVisuals(doc.body, prefix);
     }
   };
   const collectShadowVisuals = (shadowRoot, prefix) => {
     if (!shadowRoot) return;
-    const keyframesMap = buildKeyframesMap(shadowRoot);
-    collectSubtreeVisuals(shadowRoot, prefix, keyframesMap);
+    collectSubtreeVisuals(shadowRoot, prefix);
   };
 
   let passwordInputs = 0;

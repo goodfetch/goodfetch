@@ -14,13 +14,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use goodfetch_engine::client::Client;
 use goodfetch_engine::events::{Envelope, EventData};
 use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::rpc::send_events;
 use goodfetch_engine::runs::ExternalDriverGuard;
 use goodfetch_engine::{CallContext, CallError, CallStream, Contribution, Handler};
 use goodfetch_protocol::events::Position;
-use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::cdp_session::{
     CDP_COMMAND_REFUSED, CDP_SESSION_ATTACHED, CDP_SESSION_CLOSE, CDP_SESSION_EVENT,
     CDP_SESSION_ON, CDP_SESSION_SEND, CdpCommandRefusedDetails, CdpSessionAnswer,
@@ -28,6 +29,7 @@ use goodfetch_protocol::page::cdp_session::{
     CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, PAGE_NEW_CDP_SESSION,
     PageNewCdpSessionParams,
 };
+use goodfetch_protocol::page::{PageId, SessionId};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -62,6 +64,7 @@ struct CdpSessionsState {
 struct OpenCdpSession {
     id: CdpSessionId,
     page: OpenPage,
+    client: Client,
     shared_host: bool,
     /// Whether this session sent `Runtime.enable` without a matching
     /// `Runtime.disable`: disabled again when this session closes (ADR 0089).
@@ -88,6 +91,7 @@ impl CdpSessions {
         &self,
         page_id: &PageId,
         page: OpenPage,
+        client: Client,
         shared_host: bool,
         external_driver: ExternalDriverGuard,
     ) -> (CdpSessionId, Arc<OpenCdpSession>) {
@@ -101,6 +105,7 @@ impl CdpSessions {
         let open = Arc::new(OpenCdpSession {
             id: id.clone(),
             page,
+            client,
             shared_host,
             #[expect(
                 clippy::disallowed_types,
@@ -130,6 +135,56 @@ impl CdpSessions {
             open.closed.send_replace(true);
         }
         removed
+    }
+
+    /// Whether `session` currently has any open raw CDP session (ADR 0033; #4400).
+    pub(super) fn has_active_for_session(&self, session: &SessionId) -> bool {
+        self.inner
+            .lock()
+            .sessions
+            .values()
+            .any(|open| &open.page.session == session)
+    }
+
+    /// Open raw CDP session IDs in `session` owned by `client`'s Connection
+    /// (ADR 0033; #4400).
+    pub(super) fn ids_for_session_client(
+        &self,
+        session: &SessionId,
+        client: &Client,
+    ) -> Vec<CdpSessionId> {
+        self.inner
+            .lock()
+            .sessions
+            .iter()
+            .filter(|(_, open)| {
+                &open.page.session == session && open.client.same_connection(client)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Synchronously closes and removes raw CDP sessions in `session` owned by
+    /// `client`'s Connection from `Drop` (ADR 0033; #4400).
+    pub(super) fn remove_for_session_client_on_drop(&self, session: &SessionId, client: &Client) {
+        let removed: Vec<Arc<OpenCdpSession>> = if let Some(mut state) = self.inner.lock_on_drop() {
+            let ids: Vec<CdpSessionId> = state
+                .sessions
+                .iter()
+                .filter(|(_, open)| {
+                    &open.page.session == session && open.client.same_connection(client)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.sessions.remove(&id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for open in removed {
+            open.closed.send_replace(true);
+        }
     }
 }
 
@@ -185,11 +240,12 @@ impl Pages {
         params: PageNewCdpSessionParams,
         context: &CallContext,
     ) -> Result<CdpSessionOpened, CallError> {
-        let page = super::page_after_challenge_idle(
+        let page = super::page_after_challenge_idle_refusing_solver(
             &self.sessions,
             &params.page_id,
             PAGE_NEW_CDP_SESSION.name,
             context,
+            "cannot call `page.new_cdp_session` while acting as the Step 4 Challenge solver",
         )
         .await?;
         check_chromium_family(
@@ -205,12 +261,25 @@ impl Pages {
             .send_window
             .begin_external_driver(PAGE_NEW_CDP_SESSION.name)
             .await?;
+        if self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&page.session, context.client())
+        {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidRequest,
+                "cannot call `page.new_cdp_session` while acting as the Step 4 Challenge solver",
+            ));
+        }
 
         let shared_host = !context.navigator(&page.run.identity).reads_files();
 
-        let (cdp_session_id, open) =
-            self.cdp_sessions
-                .insert(&params.page_id, page.clone(), shared_host, external_driver);
+        let (cdp_session_id, open) = self.cdp_sessions.insert(
+            &params.page_id,
+            page.clone(),
+            context.client().clone(),
+            shared_host,
+            external_driver,
+        );
 
         // Record the attach in the Audit log and mark results unguarded in Provenance.
         record_attach_audit(context, &page, &params.page_id, &cdp_session_id).await;
@@ -263,6 +332,15 @@ impl Pages {
             .cdp_sessions
             .get(&params.cdp_session_id)
             .ok_or_else(|| cdp_session_closed(&params.cdp_session_id))?;
+        if self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&open.page.session, context.client())
+        {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidRequest,
+                "cannot call `cdp_session.send` while acting as the Step 4 Challenge solver",
+            ));
+        }
 
         let arguments = params.params.unwrap_or_else(|| json!({}));
         let access = open.page.driver.access_info();
@@ -335,7 +413,7 @@ impl Pages {
         CdpSessionClosed {}
     }
 
-    async fn close_open_session(&self, id: &CdpSessionId) {
+    pub(super) async fn close_open_session(&self, id: &CdpSessionId) {
         let Some(open) = self.cdp_sessions.remove(id) else {
             return;
         };

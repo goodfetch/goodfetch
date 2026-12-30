@@ -307,8 +307,41 @@ pub(super) async fn page_after_challenge_idle(
     operation: &'static str,
     context: &CallContext,
 ) -> Result<OpenPage, CallError> {
+    page_after_challenge_idle_inner(sessions, page_id, operation, context, None).await
+}
+
+/// Returns the open page `page_id` once any active Challenge ladder in its
+/// Session has finished, refusing the authorized Step 4 Challenge solver
+/// immediately with `invalid_request` instead of letting it open external CDP
+/// drivers during Step 4 (ADR 0033; #4400).
+pub(super) async fn page_after_challenge_idle_refusing_solver(
+    sessions: &Sessions,
+    page_id: &PageId,
+    operation: &'static str,
+    context: &CallContext,
+    refusal_message: &str,
+) -> Result<OpenPage, CallError> {
+    page_after_challenge_idle_inner(sessions, page_id, operation, context, Some(refusal_message))
+        .await
+}
+
+async fn page_after_challenge_idle_inner(
+    sessions: &Sessions,
+    page_id: &PageId,
+    operation: &'static str,
+    context: &CallContext,
+    solver_refusal: Option<&str>,
+) -> Result<OpenPage, CallError> {
     loop {
         let page = sessions.page(page_id).await?;
+        if let Some(refusal_message) = solver_refusal
+            && sessions.is_authorized_challenge_solver_in_session(&page.session, context.client())
+        {
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidRequest,
+                refusal_message,
+            ));
+        }
         let Some(blocking) = sessions.active_challenge_blocker(&page.session, context.client())
         else {
             return Ok(page);
@@ -2662,6 +2695,83 @@ impl Drop for InFlightGestureGuard {
     }
 }
 
+/// Drop guard synchronously revoking any solver-owned `page.lend` or
+/// `page.new_cdp_session` handles in a Session if Step 4 is cancelled before
+/// async teardown completes (ADR 0033; #4400).
+pub(super) struct ExternalDriverRevokeGuard {
+    session: SessionId,
+    client: goodfetch_engine::client::Client,
+    lends: lend::ActiveLends,
+    cdp_sessions: cdp_session::CdpSessions,
+    armed: bool,
+}
+
+impl ExternalDriverRevokeGuard {
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExternalDriverRevokeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.lends
+            .cancel_for_session_client_on_drop(&self.session, &self.client);
+        self.cdp_sessions
+            .remove_for_session_client_on_drop(&self.session, &self.client);
+    }
+}
+
+impl Pages {
+    /// Whether `session` currently has any open `page.lend` or
+    /// `page.new_cdp_session` external driver (ADR 0033; #4400).
+    pub(super) fn has_active_external_drivers(&self, session: &SessionId) -> bool {
+        self.lends.has_active_for_session(session)
+            || self.cdp_sessions.has_active_for_session(session)
+    }
+
+    /// Creates a drop guard cancelling any solver-owned external drivers in
+    /// `session` if Step 4 is dropped before async teardown runs.
+    pub(super) fn guard_solver_external_drivers(
+        &self,
+        session: SessionId,
+        client: goodfetch_engine::client::Client,
+    ) -> ExternalDriverRevokeGuard {
+        ExternalDriverRevokeGuard {
+            session,
+            client,
+            lends: self.lends.clone(),
+            cdp_sessions: self.cdp_sessions.clone(),
+            armed: true,
+        }
+    }
+
+    /// Closes and awaits teardown of any open `page.lend` or
+    /// `page.new_cdp_session` handles in `session` owned by `client`'s
+    /// Connection (ADR 0033; #4400).
+    pub(super) async fn revoke_solver_external_drivers(
+        &self,
+        session: &SessionId,
+        client: Option<&goodfetch_engine::client::Client>,
+    ) -> usize {
+        let Some(client) = client else {
+            return 0;
+        };
+        let cdp_ids = self.cdp_sessions.ids_for_session_client(session, client);
+        let lend_ids = self.lends.ids_for_session_client(session, client);
+        let count = cdp_ids.len() + lend_ids.len();
+        for id in cdp_ids {
+            self.close_open_session(&id).await;
+        }
+        for id in lend_ids {
+            let _ = self.close_lend(&id, "closed", None).await;
+        }
+        count
+    }
+}
+
 /// The engine's pages, which every call of every Connection shares.
 #[derive(Clone)]
 struct Pages {
@@ -2897,7 +3007,9 @@ impl Pages {
         // the browser and the Filter lists touched its navigation, which
         // loads it once more with blocking off (ADR 0047); then its Page
         // check (ADRs 0006 and 0092).
-        let mark_judged = !page.owner.is_authorized_challenge_solver(context.client());
+        let mark_judged = !self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&page.session, context.client());
         let judging = arrival::judging(page, page_id, target.destination, self.blocks.as_ref());
         let (received, detected) = self
             .detect_and_reclassify_navigation(
@@ -3031,7 +3143,11 @@ impl Pages {
             received,
         } = doc;
         stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
-        if !block.checks_the_browser() {
+        if !block.checks_the_browser()
+            || self
+                .sessions
+                .is_authorized_challenge_solver_in_session(&page.session, context.client())
+        {
             page.owner.discard_cached_navigation();
             return Err(blocked::blocked(block, &response, received));
         }
@@ -3162,7 +3278,9 @@ impl Pages {
             blocked_before,
             applied_scriptlets,
         } = provenance;
-        let active_solver = page.owner.is_authorized_challenge_solver(context.client());
+        let active_solver = self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&page.session, context.client());
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048). During Step 4
         // of the Challenge ladder, defer consent/wall verdicts and Response
@@ -3283,7 +3401,9 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let active_solver = page.owner.is_authorized_challenge_solver(context.client());
+        let active_solver = self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&page.session, context.client());
         let (navigated, consent_observed, consent_deadline) = if active_solver {
             match first.judged {
                 Ok(()) => (
@@ -3994,8 +4114,10 @@ impl Pages {
         mut on_before_blocking_gate: impl FnMut() + Send,
     ) -> Result<OpenPage, CallError> {
         let mut page = self.sessions.page(page_id).await?;
-        let mut active_solver =
-            context.is_some_and(|ctx| page.owner.is_authorized_challenge_solver(ctx.client()));
+        let mut active_solver = context.is_some_and(|ctx| {
+            self.sessions
+                .is_authorized_challenge_solver_in_session(&page.session, ctx.client())
+        });
         loop {
             let blocking = match context {
                 Some(ctx) => self
@@ -4028,8 +4150,10 @@ impl Pages {
                 }
             }
             page = self.sessions.page(page_id).await?;
-            active_solver =
-                context.is_some_and(|ctx| page.owner.is_authorized_challenge_solver(ctx.client()));
+            active_solver = context.is_some_and(|ctx| {
+                self.sessions
+                    .is_authorized_challenge_solver_in_session(&page.session, ctx.client())
+            });
         }
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);

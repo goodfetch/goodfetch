@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use goodfetch_engine::client::Client;
 use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::runs::ExternalDriverGuard;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::audit::LENT_PAGE_ATTACHED;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::lend::{
     CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointId,
     CdpEndpointOpened, PAGE_LEND, PageLendParams,
@@ -268,6 +270,8 @@ impl<T> LendRegistry<T> {
 
 struct OpenLend {
     id: CdpEndpointId,
+    session: SessionId,
+    client: Client,
     endpoint: LendEndpoint,
     /// Marks the page as readable by external code while lent so Secrets are
     /// refused and results are marked unguarded (ADRs 0089, 0092).
@@ -344,6 +348,61 @@ impl ActiveLends {
     fn finish_retry(&self, id: &CdpEndpointId, outcome: Option<LendRestorationOutcome>) {
         self.inner.lock().finish_retry(id, outcome);
     }
+
+    /// Whether `session` currently has any active lending endpoint (ADR 0033; #4400).
+    pub(super) fn has_active_for_session(&self, session: &SessionId) -> bool {
+        self.inner
+            .lock()
+            .lends
+            .values()
+            .any(|slot| matches!(slot, LendSlot::Active { open, .. } if &open.session == session))
+    }
+
+    /// Active lending endpoint IDs in `session` owned by `client`'s Connection
+    /// (ADR 0033; #4400).
+    pub(super) fn ids_for_session_client(
+        &self,
+        session: &SessionId,
+        client: &Client,
+    ) -> Vec<CdpEndpointId> {
+        self.inner
+            .lock()
+            .lends
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                LendSlot::Active { open, .. }
+                    if &open.session == session && open.client.same_connection(client) =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Synchronously cancels active lending endpoints in `session` owned by
+    /// `client`'s Connection from `Drop` (ADR 0033; #4400).
+    pub(super) fn cancel_for_session_client_on_drop(&self, session: &SessionId, client: &Client) {
+        let tokens: Vec<CancellationToken> = if let Some(guard) = self.inner.lock_on_drop() {
+            guard
+                .lends
+                .values()
+                .filter_map(|slot| match slot {
+                    LendSlot::Active { open, .. }
+                        if &open.session == session && open.client.same_connection(client) =>
+                    {
+                        Some(open.endpoint.cancelled())
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+    }
 }
 
 /// Cancels an in-flight restoration if the calling `cdp_endpoint.close` RPC is
@@ -418,11 +477,12 @@ impl Pages {
         params: PageLendParams,
         context: &CallContext,
     ) -> Result<CdpEndpointOpened, CallError> {
-        let page = super::page_after_challenge_idle(
+        let page = super::page_after_challenge_idle_refusing_solver(
             &self.sessions,
             &params.page_id,
             PAGE_LEND.name,
             context,
+            "cannot call `page.lend` while acting as the Step 4 Challenge solver",
         )
         .await?;
         check_chromium_family(
@@ -463,6 +523,15 @@ impl Pages {
             .sessions
             .begin_lend(&params.page_id, page, &value)
             .await?;
+        if self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&page.session, context.client())
+        {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidRequest,
+                "cannot call `page.lend` while acting as the Step 4 Challenge solver",
+            ));
+        }
         self.sessions.check_lend(&params.page_id, page, &value)?;
 
         let cdp_endpoint_id = self.lends.next_id(&params.page_id);
@@ -501,6 +570,8 @@ impl Pages {
         page.record_external_driver();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
+            session: page.session.clone(),
+            client: context.client().clone(),
             endpoint,
             _other_code: page.driver.attach_other_code(),
             _pool_hold: pool_hold,
@@ -627,7 +698,7 @@ impl Pages {
     /// detached, Session state and Fingerprint overrides have been restored,
     /// and Provenance has recorded the truthful outcome (ADR 0089; #921,
     /// #4786).
-    async fn close_lend(
+    pub(super) async fn close_lend(
         &self,
         id: &CdpEndpointId,
         reason: &'static str,

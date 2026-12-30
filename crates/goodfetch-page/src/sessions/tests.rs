@@ -269,7 +269,7 @@ const MODEL_SESSION_PROXY_ISOLATION: Operation = Operation {
 
 const CHALLENGE_IDLE_AND_SESSION_JS_EVAL: Operation = Operation {
     name: "test.challenge_idle_and_session_js_eval",
-    description: "Verifies current_thread session_interception_after_challenge_idle does not livelock on ended blocking.life, wait_until_challenge_idle gates unrelated callers, and js_evaluations is Session-wide.",
+    description: "Verifies current_thread wait_until_challenge_idle + interception_of does not livelock on ended blocking.life, wait_until_challenge_idle and new_pool_page gate unrelated callers, and mutator epochs are Session-wide.",
     ..STOPPED_OPEN
 };
 

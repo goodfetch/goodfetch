@@ -5,7 +5,7 @@
 //! its page's request part, which a page's routes belong to, is replaced
 //! (ADR 0146).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
@@ -142,9 +142,45 @@ impl Route {
     }
 }
 
+/// Synchronized state of a [`RouteTable`]: registered routes plus weak handles
+/// to routes dropped from `routes` (e.g. via `Armed::drop` on `$/cancel`) while
+/// an `ask()` call still holds an `Arc<Route>`, so `revoke_client_routes` and
+/// `replace_request` still retire in-flight handlers without altering normal
+/// non-solver `Armed::drop()` semantics (ADR 0033; #4400).
+struct RouteTableState {
+    routes: Vec<Arc<Route>>,
+    in_flight: Vec<Weak<Route>>,
+}
+
+impl RouteTableState {
+    const fn new() -> Self {
+        Self {
+            routes: Vec::new(),
+            in_flight: Vec::new(),
+        }
+    }
+
+    fn prune_in_flight(&mut self) {
+        self.in_flight.retain(|weak| weak.strong_count() > 0);
+    }
+
+    fn track_dropped_if_in_flight(&mut self, route: &Arc<Route>) {
+        self.prune_in_flight();
+        if !route.is_retired()
+            && Arc::strong_count(route) > 1
+            && !self
+                .in_flight
+                .iter()
+                .any(|weak| weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, route)))
+        {
+            self.in_flight.push(Arc::downgrade(route));
+        }
+    }
+}
+
 /// The routes of one page or Session.
 pub(super) struct RouteTable {
-    routes: Mutex<Vec<Arc<Route>>>,
+    state: Mutex<RouteTableState>,
     closed: watch::Sender<bool>,
     armed_count: Arc<AtomicU64>,
 }
@@ -159,7 +195,7 @@ impl RouteTable {
     /// An empty route table whose activations increment `armed_count`.
     pub(super) fn counting(armed_count: Arc<AtomicU64>) -> Self {
         Self {
-            routes: Mutex::new(Vec::new()),
+            state: Mutex::new(RouteTableState::new()),
             closed: watch::Sender::new(false),
             armed_count,
         }
@@ -167,7 +203,8 @@ impl RouteTable {
 
     /// Whether the table holds no live activated routes.
     pub(super) fn is_empty(&self) -> bool {
-        !lock(&self.routes)
+        !lock(&self.state)
+            .routes
             .iter()
             .any(|route| route.is_ready() && !route.is_retired())
     }
@@ -179,7 +216,7 @@ impl RouteTable {
         armed_count: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            routes: Mutex::owned(Vec::new(), owner),
+            state: Mutex::owned(RouteTableState::new(), owner),
             closed: watch::Sender::new(false),
             armed_count,
         }
@@ -190,7 +227,7 @@ impl RouteTable {
     /// before calling [`PendingArmed::activate`] or [`PendingArmed::abort`].
     pub(super) fn arm_pending(self: &Arc<Self>, route: Route) -> PendingArmed {
         let route = Arc::new(route);
-        lock(&self.routes).push(Arc::clone(&route));
+        lock(&self.state).routes.push(Arc::clone(&route));
         PendingArmed {
             table: Arc::clone(self),
             route,
@@ -200,7 +237,8 @@ impl RouteTable {
 
     /// Its activated, non-retired routes, the latest first.
     pub(super) fn latest_first(&self) -> Vec<Arc<Route>> {
-        lock(&self.routes)
+        lock(&self.state)
+            .routes
             .iter()
             .rev()
             .filter(|route| route.is_ready() && !route.is_retired())
@@ -210,20 +248,26 @@ impl RouteTable {
 
     /// Whether any of its activated, non-retired routes answers a request to `url`.
     pub(super) fn matches_any(&self, url: &str) -> bool {
-        lock(&self.routes)
+        lock(&self.state)
+            .routes
             .iter()
             .any(|route| route.is_ready() && !route.is_retired() && route.matches(url))
     }
 
     /// Takes `route` out, so no later request reaches it.
     pub(super) fn remove(&self, route: &Arc<Route>) {
-        lock(&self.routes).retain(|armed| !Arc::ptr_eq(armed, route));
+        let mut state = lock(&self.state);
+        state.routes.retain(|armed| !Arc::ptr_eq(armed, route));
+        state.track_dropped_if_in_flight(route);
     }
 
     /// Closes it, as its page or Session closes: every route's subscription
     /// ends.
     pub(super) fn close(&self) {
-        lock(&self.routes).clear();
+        let mut state = lock(&self.state);
+        state.routes.clear();
+        state.in_flight.clear();
+        drop(state);
         self.closed.send_replace(true);
     }
 
@@ -231,36 +275,73 @@ impl RouteTable {
     /// part is replaced (ADR 0146): each subscription ends, and the next
     /// request arms its own.
     pub(super) fn replace_request(&self) {
-        let earlier = std::mem::take(&mut *lock(&self.routes));
+        let (earlier, in_flight) = {
+            let mut state = lock(&self.state);
+            (
+                std::mem::take(&mut state.routes),
+                std::mem::take(&mut state.in_flight),
+            )
+        };
         for route in earlier {
             route.retire();
         }
+        for weak in in_flight {
+            if let Some(route) = weak.upgrade() {
+                route.retire();
+            }
+        }
     }
 
-    /// Whether this table currently holds any non-retired route owned by
-    /// `client`'s Connection (ADR 0033; #4400).
+    /// Whether this table currently holds any non-retired route (registered or
+    /// dropped-while-in-flight) owned by `client`'s Connection (ADR 0033; #4400).
     pub(super) fn has_client_routes(&self, client: &Client) -> bool {
-        lock(&self.routes)
+        let mut state = lock(&self.state);
+        state.prune_in_flight();
+        state
+            .routes
             .iter()
             .any(|route| !route.is_retired() && route.client.same_connection(client))
+            || state.in_flight.iter().any(|weak| {
+                weak.upgrade().is_some_and(|route| {
+                    !route.is_retired() && route.client.same_connection(client)
+                })
+            })
     }
 
-    /// Removes and retires every route (whether pending or activated) in this
-    /// table owned by `client`'s Connection so Step 4 solver routes cannot
-    /// outlive `solver_scope` (ADR 0033; #4400). Safe to call from `Drop`;
-    /// returns how many routes were revoked.
+    /// Removes and retires every route (whether pending, activated, or
+    /// dropped-while-in-flight) in this table owned by `client`'s Connection
+    /// so Step 4 solver routes cannot outlive `solver_scope` (ADR 0033; #4400).
+    /// Safe to call from `Drop`; returns how many routes were revoked.
     pub(super) fn revoke_client_routes(&self, client: &Client) -> usize {
         let mut revoked = Vec::new();
-        if let Some(mut routes) = self.routes.lock_on_drop() {
-            let mut kept = Vec::with_capacity(routes.len());
-            for route in routes.drain(..) {
+        if let Some(mut state) = self.state.lock_on_drop() {
+            let mut kept = Vec::with_capacity(state.routes.len());
+            for route in state.routes.drain(..) {
                 if route.client.same_connection(client) {
                     revoked.push(route);
                 } else {
                     kept.push(route);
                 }
             }
-            *routes = kept;
+            state.routes = kept;
+
+            let mut kept_in_flight = Vec::with_capacity(state.in_flight.len());
+            for weak in state.in_flight.drain(..) {
+                let Some(route) = weak.upgrade() else {
+                    continue;
+                };
+                if route.is_retired() {
+                    continue;
+                }
+                if route.client.same_connection(client) {
+                    if !revoked.iter().any(|seen| Arc::ptr_eq(seen, &route)) {
+                        revoked.push(route);
+                    }
+                } else {
+                    kept_in_flight.push(weak);
+                }
+            }
+            state.in_flight = kept_in_flight;
         }
         let count = revoked.len();
         for route in revoked {
@@ -290,17 +371,22 @@ impl PendingArmed {
     /// with zero epoch bump if the route was retired before activation.
     pub(crate) fn activate(mut self) -> Result<Armed, ()> {
         self.pending = false;
-        let mut routes = lock(&self.table.routes);
-        let present = routes.iter().any(|armed| Arc::ptr_eq(armed, &self.route));
+        let mut state = lock(&self.table.state);
+        let present = state
+            .routes
+            .iter()
+            .any(|armed| Arc::ptr_eq(armed, &self.route));
         if !present || self.route.is_retired() {
-            routes.retain(|armed| !Arc::ptr_eq(armed, &self.route));
-            drop(routes);
+            state
+                .routes
+                .retain(|armed| !Arc::ptr_eq(armed, &self.route));
+            drop(state);
             self.route.retire();
             return Err(());
         }
         self.route.ready.store(true, Ordering::Release);
         self.table.armed_count.fetch_add(1, Ordering::AcqRel);
-        drop(routes);
+        drop(state);
         let ended = self.route.take_ended();
         Ok(Armed {
             table: Arc::clone(&self.table),
@@ -325,8 +411,10 @@ impl Drop for PendingArmed {
             return;
         }
         self.pending = false;
-        if let Some(mut routes) = self.table.routes.lock_on_drop() {
-            routes.retain(|armed| !Arc::ptr_eq(armed, &self.route));
+        if let Some(mut state) = self.table.state.lock_on_drop() {
+            state
+                .routes
+                .retain(|armed| !Arc::ptr_eq(armed, &self.route));
         }
         self.route.retire();
     }
@@ -365,8 +453,11 @@ impl Armed {
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        if let Some(mut routes) = self.table.routes.lock_on_drop() {
-            routes.retain(|armed| !Arc::ptr_eq(armed, &self.route));
+        if let Some(mut state) = self.table.state.lock_on_drop() {
+            state
+                .routes
+                .retain(|armed| !Arc::ptr_eq(armed, &self.route));
+            state.track_dropped_if_in_flight(&self.route);
         }
     }
 }

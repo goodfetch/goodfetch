@@ -5086,6 +5086,8 @@ fn challenge_solver_blocks_sibling_eval_middle_click_sheet_meta_css_anim_motion_
 struct R7RegressionFixture {
     page_route_spoof_hits: Arc<AtomicUsize>,
     session_route_spoof_hits: Arc<AtomicUsize>,
+    spinner_trigger: Arc<Gate>,
+    spinner_ready: Arc<Gate>,
     stop: Arc<AtomicBool>,
     port: u16,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -5096,12 +5098,16 @@ impl R7RegressionFixture {
         let stop = Arc::new(AtomicBool::new(false));
         let page_route_spoof_hits = Arc::new(AtomicUsize::new(0));
         let session_route_spoof_hits = Arc::new(AtomicUsize::new(0));
+        let spinner_trigger = Arc::new(Gate::default());
+        let spinner_ready = Arc::new(Gate::default());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind R7 fixture");
         let port = listener.local_addr().unwrap().port();
 
         let stop_bg = Arc::clone(&stop);
         let page_spoof_bg = Arc::clone(&page_route_spoof_hits);
         let session_spoof_bg = Arc::clone(&session_route_spoof_hits);
+        let spinner_trigger_bg = Arc::clone(&spinner_trigger);
+        let spinner_ready_bg = Arc::clone(&spinner_ready);
         let thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop_bg.load(Ordering::Relaxed) {
@@ -5110,6 +5116,8 @@ impl R7RegressionFixture {
                 let Ok(mut stream) = stream else { continue };
                 let page_spoof_bg = Arc::clone(&page_spoof_bg);
                 let session_spoof_bg = Arc::clone(&session_spoof_bg);
+                let spinner_trigger_bg = Arc::clone(&spinner_trigger_bg);
+                let spinner_ready_bg = Arc::clone(&spinner_ready_bg);
                 std::thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut buf = [0u8; 4096];
@@ -5382,6 +5390,96 @@ impl R7RegressionFixture {
                                 "<!doctype html><html><head><title>Just a moment...</title><style>#slide { position: fixed; top: 0; left: -9999px; width: 100vw; height: 100vh; background: #fff; z-index: 9999; } #toggle:checked ~ main #slide { left: 0; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div id=\"slide\">Sign in</div></main></body></html>",
                             ),
                         ),
+                        "/r9/cf-benign-after-spinner" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } } main::after { content: \"\"; display: inline-block; width: 16px; height: 16px; animation: spin 10s linear infinite; }</style></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main><script>fetch('/r9/wait-spinner').then(() => { const el = document.getElementById('challenge-body'); const start = getComputedStyle(el, '::after').transform; const waitFrame = () => { if (getComputedStyle(el, '::after').transform !== start) { fetch('/r9/spinner-ticked').catch(() => {}); } else { requestAnimationFrame(waitFrame); } }; requestAnimationFrame(waitFrame); });</script></body></html>",
+                            ),
+                        ),
+                        "/r9/wait-spinner" => {
+                            let _ = spinner_trigger_bg.wait(Duration::from_secs(20));
+                            (
+                                "200 OK",
+                                "text/plain; charset=utf-8",
+                                "Cache-Control: no-store\r\n",
+                                Cow::Borrowed("tick"),
+                            )
+                        }
+                        "/r9/spinner-ticked" => {
+                            spinner_ready_bg.open();
+                            (
+                                "200 OK",
+                                "text/plain; charset=utf-8",
+                                "Cache-Control: no-store\r\n",
+                                Cow::Borrowed("ok"),
+                            )
+                        }
+                        "/r9/cf-pseudo-after-descendant-anim" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes fade { from { opacity: 0.4; } to { opacity: 1; } } main::after { content: \"Sign in to continue\"; position: fixed; inset: 0; background: #fff; color: #000; opacity: 0; pointer-events: none; } #spin::after { content: \"\"; display: inline-block; width: 12px; height: 12px; animation: fade 2s linear infinite; } #toggle:checked ~ main::after { opacity: 1; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><span id=\"spin\"></span></main></body></html>",
+                            ),
+                        ),
+                        "/r9/cf-anim-delay-backwards" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes fade { from { opacity: 0.4; } to { opacity: 1; } } main { animation: fade 2s 60s backwards; } #toggle:checked ~ main { opacity: 0.15 !important; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r9/cf-anim-delay-both" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes fade { from { opacity: 0.4; } to { opacity: 1; } } main { animation: fade 2s 60s both; } #toggle:checked ~ main { opacity: 0.15 !important; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r9/cf-anim-playback-rate-zero" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes fade { from { opacity: 0.4; } to { opacity: 1; } } main { animation: fade 2s linear infinite; } #toggle:checked ~ main { opacity: 0.15 !important; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main><script>getComputedStyle(document.getElementById('challenge-body')).animationName; document.getAnimations().forEach((a) => { a.playbackRate = 0; });</script></body></html>",
+                            ),
+                        ),
+                        "/r9/cf-pseudo-after-size" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>main::after { content: \"Sign in to continue\"; display: block; width: 0; height: 0; overflow: hidden; background: #fff; color: #000; } #toggle:checked ~ main::after { width: 400px; height: 300px; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r9/cf-margin-left-slide" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>#slide { margin-left: -9999px; background: #fff; } #toggle:checked ~ main #slide { margin-left: 0; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div id=\"slide\">Sign in</div></main></body></html>",
+                            ),
+                        ),
+                        "/r9/cf-box-shadow-backdrop" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>#backdrop { box-shadow: none; } #toggle:checked ~ main #backdrop { box-shadow: 0 0 0 100vmax rgb(255, 255, 255); }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div id=\"backdrop\">Overlay</div></main></body></html>",
+                            ),
+                        ),
+                        "/r9/cf-overflow-clip-reveal" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>#clip { width: 1px; height: 1px; overflow: hidden; } #toggle:checked ~ main #clip { overflow: visible; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div id=\"clip\">Sign in to continue</div></main></body></html>",
+                            ),
+                        ),
                         _ => (
                             "404 Not Found",
                             "text/plain",
@@ -5402,6 +5500,8 @@ impl R7RegressionFixture {
         Self {
             page_route_spoof_hits,
             session_route_spoof_hits,
+            spinner_trigger,
+            spinner_ready,
             stop,
             port,
             thread: Some(thread),
@@ -5416,6 +5516,7 @@ impl R7RegressionFixture {
 impl Drop for R7RegressionFixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.spinner_trigger.open();
         let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -5445,9 +5546,13 @@ impl Drop for R7RegressionFixture {
 ///    `effect.target` (CSS & script animations), Transform L2 `translate`/
 ///    `scale`/`rotate`, depth-2 overlay & `[popover]`, iframe `@media`,
 ///    finished 1-shot & 0-iteration CSS animations, false `@supports`,
-///    `::after` overlay, and fixed `left` slide are all caught without
-///    `page.evaluate` or DOM attribute edits (`page_dom_tampered`, ZERO
-///    Human pauses).
+///    `::after` overlay, fixed `left` slide, descendant `::after` animation
+///    isolation, before-phase delay with `fill: backwards`/`both`,
+///    load-time `playbackRate = 0`, `::after` width/height expansion,
+///    `margin-left` slide, `box-shadow` backdrop, and `overflow` clip reveal
+///    are all caught without `page.evaluate` or DOM attribute edits
+///    (`page_dom_tampered`, ZERO Human pauses), while a benign animated
+///    `::after` spinner still allows `HumanPause`.
 ///
 /// Covers: `story:8-86`, `setting:challenge.solver`, `operation:page.route`, `operation:session.route`, `operation:page.add_init_script`, `operation:page.new_cdp_session`, `operation:page.lend`, `operation:page.pause`, `operation:page.evaluate`, `error:challenge_unsolved`
 #[test]
@@ -5502,6 +5607,8 @@ fn challenge_solver_enforces_r7_route_spoof_sibling_mutators_unrelated_park_and_
         let eval_entered_h = Arc::clone(&unrelated_eval_entered);
         let eval_arrived_h = Arc::clone(&unrelated_eval_arrived);
         let eval_finished_h = Arc::clone(&unrelated_eval_finished);
+        let spinner_trigger_h = Arc::clone(&fixture.spinner_trigger);
+        let spinner_ready_h = Arc::clone(&fixture.spinner_ready);
 
         let handler_task = tokio::spawn(async move {
             while let Some(call) = requests.next().await {
@@ -5712,6 +5819,14 @@ fn challenge_solver_enforces_r7_route_spoof_sibling_mutators_unrelated_park_and_
                     || req.url.ends_with("/r8/cf-anim-false-supports")
                     || req.url.ends_with("/r8/cf-pseudo-after-overlay")
                     || req.url.ends_with("/r8/cf-fixed-left-slide")
+                    || req.url.ends_with("/r9/cf-pseudo-after-descendant-anim")
+                    || req.url.ends_with("/r9/cf-anim-delay-backwards")
+                    || req.url.ends_with("/r9/cf-anim-delay-both")
+                    || req.url.ends_with("/r9/cf-anim-playback-rate-zero")
+                    || req.url.ends_with("/r9/cf-pseudo-after-size")
+                    || req.url.ends_with("/r9/cf-margin-left-slide")
+                    || req.url.ends_with("/r9/cf-box-shadow-backdrop")
+                    || req.url.ends_with("/r9/cf-overflow-clip-reveal")
                 {
                     let _ = collie_for_handler
                         .call("locator.click")
@@ -5720,6 +5835,16 @@ fn challenge_solver_enforces_r7_route_spoof_sibling_mutators_unrelated_park_and_
                         }))
                         .await
                         .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r9/cf-benign-after-spinner") {
+                    assert!(
+                        trigger_and_wait(&spinner_trigger_h, &spinner_ready_h).await,
+                        "benign ::after spinner must advance at least one frame during Step 4"
+                    );
                     call.answer(ChallengeSolveResult {
                         needs_human: true,
                         ..Default::default()
@@ -5959,8 +6084,57 @@ fn challenge_solver_enforces_r7_route_spoof_sibling_mutators_unrelated_park_and_
             s_u.close().await.unwrap();
         }
 
-        // 4. Blocker 4: `challenge_identity.js` hardening across all 25 tamper vectors
-        //    (zero `page.evaluate`, zero DOM attribute changes).
+        // 4a. Blocker 4 positive control (R9 B4-1): a benign animated `::after`
+        //     spinner advancing during Step 4 must still confirm `HumanPause`.
+        {
+            let s_spin = run.new_session().await.unwrap();
+            let p_spin = s_spin.new_page().await.unwrap();
+            let p_spin_id = p_spin.id().0.clone();
+            let ep_p = endpoint.clone();
+            let tok_p = token.clone();
+            let pid_p = p_spin_id.clone();
+            let person = tokio::task::spawn_blocking(move || {
+                let mut person = DaemonClient::opened(
+                    &ep_p,
+                    &Hello::needing(Product::Collie)
+                        .surface(Surface::Cli)
+                        .token(&tok_p),
+                );
+                let mut id = 0_i64;
+                let item =
+                    wait_for_human_pause_item(&mut person, &mut id, "r9-benign-after-spinner", |item| {
+                        item["details"]["page"] == json!(pid_p)
+                            && item["details"]["step"] == json!("challenge")
+                    });
+                assert_eq!(item["kind"], json!("human_pause"), "{item}");
+                id += 1;
+                let ans = person.call(
+                    id,
+                    "page.pause_answer",
+                    &json!({ "page_id": pid_p, "answer": "decline" }),
+                );
+                assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+            });
+            let err = p_spin
+                .goto(fixture.url("/r9/cf-benign-after-spinner"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::CHALLENGE_UNSOLVED, "{err}");
+            let details: ChallengeUnsolvedDetails = err.details().unwrap();
+            assert_solver_step(&details, ChallengeStepOutcome::NotCleared, "needs_human");
+            assert!(
+                details
+                    .steps
+                    .iter()
+                    .any(|st| st.step == ChallengeStep::HumanPause),
+                "benign animated ::after spinner must still open HumanPause: {details:?}"
+            );
+            person.await.unwrap();
+            s_spin.close().await.unwrap();
+        }
+
+        // 4b. Blocker 4: `challenge_identity.js` hardening across all 33 tamper vectors
+        //     (zero `page.evaluate`, zero DOM attribute changes).
         let blocker4_cases = [
             "/r7/cf-idle-transition",
             "/r7/cf-anim-zero-dur-delay",
@@ -5987,6 +6161,14 @@ fn challenge_solver_enforces_r7_route_spoof_sibling_mutators_unrelated_park_and_
             "/r8/cf-anim-false-supports",
             "/r8/cf-pseudo-after-overlay",
             "/r8/cf-fixed-left-slide",
+            "/r9/cf-pseudo-after-descendant-anim",
+            "/r9/cf-anim-delay-backwards",
+            "/r9/cf-anim-delay-both",
+            "/r9/cf-anim-playback-rate-zero",
+            "/r9/cf-pseudo-after-size",
+            "/r9/cf-margin-left-slide",
+            "/r9/cf-box-shadow-backdrop",
+            "/r9/cf-overflow-clip-reveal",
         ];
         let s_b4 = run.new_session().await.unwrap();
         let p = s_b4.new_page().await.unwrap();

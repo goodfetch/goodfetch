@@ -260,19 +260,37 @@ function challengeIdentity(argument) {
     const exempt = new Set();
     const liveProps = new Set();
     if (typeof el.getAnimations === "function") {
-      const elAnims = el.getAnimations({ subtree: false });
+      const elAnims = el.getAnimations({ subtree: pseudo !== "" });
       for (let i = 0; i < elAnims.length; i += 1) {
         const anim = elAnims[i];
-        if (anim.playState !== "running") continue;
+        if (
+          anim.playState !== "running" ||
+          !Number.isFinite(anim.playbackRate) ||
+          anim.playbackRate === 0
+        ) {
+          continue;
+        }
         const effect = anim.effect;
-        if (!effect) continue;
+        if (!effect || effect.target !== el) continue;
         const targetPseudo = effect.pseudoElement ? String(effect.pseudoElement) : "";
         if (targetPseudo !== pseudo) continue;
         const computed =
           typeof effect.getComputedTiming === "function" ? effect.getComputedTiming() : null;
         const activeDuration =
           computed && typeof computed.activeDuration === "number" ? computed.activeDuration : 0;
-        if (!(activeDuration > 0) || computed.progress === null) continue;
+        if (
+          !(
+            activeDuration > 0 &&
+            computed &&
+            computed.progress !== null &&
+            typeof computed.localTime === "number" &&
+            typeof computed.delay === "number" &&
+            computed.localTime >= computed.delay &&
+            computed.localTime < computed.delay + activeDuration
+          )
+        ) {
+          continue;
+        }
         if (isCssAnimation(anim)) {
           if (typeof effect.getKeyframes === "function") {
             for (const kf of effect.getKeyframes()) {
@@ -327,6 +345,15 @@ function challengeIdentity(argument) {
     ["v", "visibility", "visibility"],
     ["o", "opacity", "opacity"],
     ["z", "z-index", "zIndex"],
+    ["w", "width", "width"],
+    ["h", "height", "height"],
+    ["mt", "margin-top", "marginTop"],
+    ["mr", "margin-right", "marginRight"],
+    ["mb", "margin-bottom", "marginBottom"],
+    ["ml", "margin-left", "marginLeft"],
+    ["ox", "overflow-x", "overflowX"],
+    ["oy", "overflow-y", "overflowY"],
+    ["bs", "box-shadow", "boxShadow"],
   ];
   const INSET_PROPS = [
     ["t", "top", "top"],

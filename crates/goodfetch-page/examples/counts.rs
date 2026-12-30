@@ -165,8 +165,8 @@ const RECORDING: &str = "recording";
 /// chunked 200 documents, measuring `C5.charset_refetches` (spec #4662, #4698).
 const CHARSET_REFETCH: &str = "charset_refetch";
 
-/// A Borrowed cell with `session.attended: true` proving C3 action counts and
-/// E5 file opens equal the plain cell while `session.attended: false` cells
+/// A Borrowed cell with `session.attended.enabled: true` proving C3 action counts and
+/// E5 file opens equal the plain cell while `session.attended.enabled: false` cells
 /// read no turn (`C3.turn_reads_off == 0`; ADR 0151, #1696).
 const ATTENDED: &str = "attended";
 
@@ -223,14 +223,14 @@ fn cells() -> Vec<Cell> {
             removes: &[],
             counts_none_of: LIVE_VIEW_FRAME,
         },
-        // With `session.attended: true`, an Attended Session's turn adds zero
+        // With `session.attended.enabled: true`, an Attended Session's turn adds zero
         // CDP commands, zero check commands, zero script sends, and zero Run
         // trace file opens beyond the plain cell (ADR 0151, #1696).
         Cell {
             name: ATTENDED,
             browsers: session::Browsers::Borrowed,
             viewer: session::Viewer::Off,
-            settings: json!({ "session": { "attended": true } }),
+            settings: json!({ "session": { "attended": { "enabled": true } } }),
             removes: &[],
             counts_none_of: LIVE_VIEW_FRAME,
         },
@@ -1321,9 +1321,9 @@ fn cell_counts(cell: &Counted, planted: Option<&str>) -> Map<String, Value> {
     if cell.name == ROUTED {
         counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
     }
-    // `attended` has `session.attended: true` (so its own turn reads are
+    // `attended` has `session.attended.enabled: true` (so its own turn reads are
     // expected and checked in `attended_cell_checked`); every other cell has
-    // `session.attended: false` and must keep `C3.turn_reads_off == 0`.
+    // `session.attended.enabled: false` and must keep `C3.turn_reads_off == 0`.
     if cell.name == ATTENDED && planted != Some(Row::ActionTurnReadsOff.name()) {
         counts.insert(Row::ActionTurnReadsOff.name().to_owned(), json!(0));
     }

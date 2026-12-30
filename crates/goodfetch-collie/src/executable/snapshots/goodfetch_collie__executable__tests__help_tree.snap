@@ -911,7 +911,7 @@ Commands:
   close          Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing
   pages          Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`
   save-identity  Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work
-  control        Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`
+  control        Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended.enabled`
   focus-window   Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page
   live           Issues a short-lived, single-use Live view grant for an open Session on the running Daemon so a person can open the documented sample page themselves. Runs at a terminal only; refused with `person_required` under `--json`, in a pipe, or from a script. Serves nothing
 
@@ -984,7 +984,7 @@ Options:
   -h, --help          Print help
 
 $ goodfetch-collie session control --help
-Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`
+Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended.enabled`
 
 Usage: goodfetch-collie session control [OPTIONS] <SESSION_ID>
 

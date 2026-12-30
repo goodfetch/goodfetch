@@ -1,6 +1,6 @@
 //! Runtime coordinator for an Attended Session's turn (ADR 0151).
 //!
-//! Built once when `session.attended` is enabled and absent (`None`) when off,
+//! Built once when `session.attended.enabled` is enabled and absent (`None`) when off,
 //! so unattended Sessions perform zero turn reads or allocations. All state
 //! changes pass through [`table::transition`].
 

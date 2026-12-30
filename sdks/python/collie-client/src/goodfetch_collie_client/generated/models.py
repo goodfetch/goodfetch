@@ -9288,7 +9288,7 @@ class SessionControlHeldDetails(BaseModel):
     setting: str
     """
     The setting governing Automation calls while control is held
-    (`session.attended`).
+    (`session.attended.enabled`).
     """
 
 

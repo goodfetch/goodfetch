@@ -286,7 +286,7 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
-   * Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.
+   * Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended.enabled`.
    *
    * @experimental
    */
@@ -331,7 +331,7 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
-   * Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.
+   * Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended.enabled` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.
    *
    * @experimental
    */
@@ -382,7 +382,7 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
-   * Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.
+   * Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended.enabled` is off.
    *
    * @experimental
    */

@@ -19,13 +19,13 @@ describe("Attended Session turn-taking in the TypeScript SDK", { tags: ["browser
         "operation:session.hand_back",
         "operation:session.control",
         "error:session_control_held",
-        "setting:session.attended",
+        "setting:session.attended.enabled",
       ],
     },
     async ({ env, provingGround }) => {
       const formUrl = await taskStartUrl(provingGround, "actionability/20");
       await using collie = await Collie.connect({ env });
-      const run = await collie.start({ settings: { session: { attended: true } } });
+      const run = await collie.start({ settings: { session: { attended: { enabled: true } } } });
       const session = await run.newSession();
       const page = await session.newPage();
       await page.goto(formUrl);
@@ -60,7 +60,7 @@ describe("Attended Session turn-taking in the TypeScript SDK", { tags: ["browser
         group: "refused",
         retryable: true,
         typedDetails: {
-          setting: "session.attended",
+          setting: "session.attended.enabled",
           holder: expect.any(String),
         },
       });

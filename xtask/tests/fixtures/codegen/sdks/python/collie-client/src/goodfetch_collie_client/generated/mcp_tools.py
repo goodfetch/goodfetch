@@ -1385,7 +1385,7 @@ COLLIE_MCP_TOOLS: dict[str, McpToolSpec] = {
     "session_control": McpToolSpec(
         name="session_control",
         operation="session.control",
-        description="Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.",
+        description="Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended.enabled`.",
         operation_class="read",
         read_only=True,
         destructive=False,

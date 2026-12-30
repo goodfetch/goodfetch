@@ -8519,7 +8519,7 @@ async fn attended_control_lifecycle(
             run: Some(Product::Collie),
             settings: serde_json::from_value(json!({
                 "browser": { "headless": false },
-                "session": { "attended": true },
+                "session": { "attended": { "enabled": true } },
             }))
             .unwrap(),
             ..Opening::default()

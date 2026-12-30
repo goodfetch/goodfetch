@@ -607,7 +607,9 @@ const SPELLING: Spelling = {
   }],
   session: ["session", {
     allowedSources: "allowed_sources",
-    attended: "attended",
+    attended: ["attended", {
+      enabled: "enabled",
+    }],
     httpCredentials: "http_credentials",
     pageCheck: { setting: "page_check", value: { fields: { "expected_page": "expectedPage", "login_page": "loginPage" } } },
     pool: ["pool", {

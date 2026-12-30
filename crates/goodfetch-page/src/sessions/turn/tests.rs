@@ -293,7 +293,7 @@ fn held_control_refuses_automation_and_redacts_for_model() {
         assert_eq!(err_human.code(), "session_control_held");
         let details_human = serde_json::to_value(err_human.details()).unwrap();
         assert_eq!(details_human["holder"], "alice");
-        assert_eq!(details_human["setting"], "session.attended");
+        assert_eq!(details_human["setting"], "session.attended.enabled");
 
         let err_model = turn
             .enter_automation(true)

@@ -480,7 +480,7 @@ struct Session {
     /// Session's open pages while a person holds control (ADRs 0040, 0122).
     live_view_control: Arc<SessionLiveViewControl>,
     /// Attended Session turn coordinator (ADR 0151); `None` when
-    /// `session.attended` is off so unattended Sessions perform zero turn work.
+    /// `session.attended.enabled` is off so unattended Sessions perform zero turn work.
     turn: Option<turn::SessionTurn>,
 }
 
@@ -2785,9 +2785,10 @@ impl Sessions {
                 &SettingNotApplicableDetails {
                     key: SESSION_ATTENDED.name.to_owned(),
                     layer: attended_layer,
-                    fix:
-                        "set `session.attended` to `false` for crawl Runs, or open a Collie Session"
-                            .to_owned(),
+                    fix: format!(
+                        "set `{}` to `false` for crawl Runs, or open a Collie Session",
+                        SESSION_ATTENDED.name
+                    ),
                 },
             ));
         }

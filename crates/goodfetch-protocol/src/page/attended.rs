@@ -2,7 +2,7 @@
 //! program's Automation calls on one Session, through the Session's single
 //! Control lock.
 //!
-//! `session.attended` enables turn-taking for a Session (off by default,
+//! `session.attended.enabled` enables turn-taking for a Session (off by default,
 //! zero-cost off state per ADR 0138). While control is held by a person,
 //! `session.take_control` and `session.hand_back` drive the Control lock from
 //! the SDKs (`Reach::SdkOnly`, never offered on agent surfaces), and
@@ -28,9 +28,9 @@ fn off() -> Value {
     Value::Bool(false)
 }
 
-/// `session.attended` (ADR 0151).
+/// `session.attended.enabled` (ADR 0151).
 pub const SESSION_ATTENDED: Setting = Setting {
-    name: "session.attended",
+    name: "session.attended.enabled",
     description: "Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.",
     kind: ValueKind::Boolean,
     default: off,
@@ -176,7 +176,7 @@ pub struct SessionControlHeldDetails {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub holder: Option<String>,
     /// The setting governing Automation calls while control is held
-    /// (`session.attended`).
+    /// (`session.attended.enabled`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub setting: String,
     /// Why a waited call was released without running (`idle` or `lost`);
@@ -190,7 +190,7 @@ pub struct SessionControlHeldDetails {
 /// lock (ADR 0151).
 pub const SESSION_CONTROL_HELD: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "session_control_held",
-    description: "A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.",
+    description: "A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended.enabled`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.",
     group: ErrorGroup::Refused,
     retryable: true,
     exit_code: None,
@@ -211,7 +211,7 @@ pub const SESSION_CONTROL_EVENT: Event = Event {
 /// `session.control` operation (ADRs 0102 and 0151).
 pub const SESSION_CONTROL: Operation = Operation {
     name: "session.control",
-    description: "Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.",
+    description: "Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended.enabled`.",
     class: OperationClass::Read,
     kind: OperationKind::Followed,
     reach: Reach::AllSurfaces,
@@ -229,7 +229,7 @@ pub const SESSION_CONTROL: Operation = Operation {
 /// `session.take_control` operation (ADR 0151).
 pub const SESSION_TAKE_CONTROL: Operation = Operation {
     name: "session.take_control",
-    description: "Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.",
+    description: "Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended.enabled` is off.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::SdkOnly,
@@ -247,7 +247,7 @@ pub const SESSION_TAKE_CONTROL: Operation = Operation {
 /// `session.hand_back` operation (ADR 0151).
 pub const SESSION_HAND_BACK: Operation = Operation {
     name: "session.hand_back",
-    description: "Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+    description: "Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended.enabled` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.",
     class: OperationClass::IdempotentWrite,
     kind: OperationKind::RoundTrip,
     reach: Reach::SdkOnly,

@@ -25,6 +25,8 @@ The contract changes in place in `goodfetch-protocol`, unversioned before first 
   - `session.attended.unwatched_stop` (`1 hour` by default; `null` disables the unwatched stop);
   - `session.attended.control_step_up` (`first` by default, or `every`; cannot be set by a Recipe or a Client acting for a model).
 
+  > Amendment (2026-12-30, owner decision): the boolean setting is named `session.attended.enabled` rather than `session.attended` so the `session.attended.*` family (`session.attended.enabled`, `session.attended.when_held`, `session.attended.keep_state`, `session.attended.unwatched_stop`, `session.attended.control_step_up`) satisfies `formats.rs`'s prefix-uniqueness invariant (no setting key's segment may be another key's last segment). References to `session.attended` as the boolean setting above and in amended ADRs denote `session.attended.enabled`.
+
   Idle-holder warning/expiry and control-request timings stay under `live_view.control.*`.
 
 - **Operations:**

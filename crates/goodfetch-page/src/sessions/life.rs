@@ -81,7 +81,7 @@ struct PageShared {
     /// `Navigating` when it ends.
     navigation: watch::Sender<u64>,
     /// Attended Session turn coordinator (ADR 0151); `None` when
-    /// `session.attended` is off so unattended pages do zero turn work.
+    /// `session.attended.enabled` is off so unattended pages do zero turn work.
     turn: Option<SessionTurn>,
 }
 
@@ -97,7 +97,7 @@ impl PageLife {
     /// The page `page_id`, `Open`, under the lease check `lease` when its
     /// request is a crawl handler's, `routed` counting its requests that
     /// wait on a route handler, and `turn` attaching an Attended Session's
-    /// [`SessionTurn`] when `session.attended` is enabled (`None` when off,
+    /// [`SessionTurn`] when `session.attended.enabled` is enabled (`None` when off,
     /// zero overhead).
     pub(crate) fn new(
         page_id: PageId,
@@ -312,7 +312,7 @@ impl PageLife {
 
     /// Pre-flight check for an Automation call (`Goto`): refuses with
     /// `session_control_held` before navigation side effects run when a person
-    /// holds control of an Attended Session (zero work when `session.attended`
+    /// holds control of an Attended Session (zero work when `session.attended.enabled`
     /// is off).
     pub(crate) fn check_automation_turn(&self, acts_for_model: bool) -> Result<(), CallError> {
         let Some(turn) = &self.shared.turn else {

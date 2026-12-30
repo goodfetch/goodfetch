@@ -14,7 +14,7 @@
 //! - `session.control` answers at once or waits with `after`, and the
 //!   `session.control` telemetry event replaces an unsent value for its Session.
 //! - CLI `collie session control <session_id>` reads the control state.
-//! - Changing `session.attended` on `run.resume` returns `setting_not_applicable`.
+//! - Changing `session.attended.enabled` on `run.resume` returns `setting_not_applicable`.
 //! - Audit log and Run trace record each take and hand-back with actor and
 //!   surface, and never record a Secret canary typed over Live view.
 //! - With `trace.keep: "never"`, audit actor, turn change, handback, and
@@ -207,11 +207,11 @@ fn wait_for_id(client: &mut DaemonClient, id: i64) -> Value {
 ///   `acting` transitions `automation` -> `waiting`.
 /// - `session.control` answers at once and with `after`; `session.control`
 ///   telemetry event replaces an unsent value for its Session.
-/// - Changing `session.attended` on `run.resume` returns `setting_not_applicable`.
+/// - Changing `session.attended.enabled` on `run.resume` returns `setting_not_applicable`.
 /// - Audit log and Run trace record each take and hand-back with actor and
 ///   surface, and never record a typed Secret canary.
 ///
-/// Covers: `operation:session.take_control`, `operation:session.hand_back`, `operation:session.control`, `error:session_control_held`, `event:session.control`, `setting:session.attended`
+/// Covers: `operation:session.take_control`, `operation:session.hand_back`, `operation:session.control`, `error:session_control_held`, `event:session.control`, `setting:session.attended.enabled`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -246,7 +246,7 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
         "run.start",
         &json!({
             "run_id": run_id,
-            "settings": { "session": { "attended": true } }
+            "settings": { "session": { "attended": { "enabled": true } } }
         }),
     );
     assert!(started.get("result").is_some(), "{started}");
@@ -424,7 +424,7 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
     );
     assert_eq!(
         held_click["error"]["data"]["setting"],
-        json!("session.attended"),
+        json!("session.attended.enabled"),
         "{held_click}"
     );
 
@@ -717,7 +717,7 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
     let _ = await_control_not_you(&mut lv);
     drop(lv);
 
-    // 7) Pause Run and verify changing `session.attended` on `run.resume` returns `setting_not_applicable`.
+    // 7) Pause Run and verify changing `session.attended.enabled` on `run.resume` returns `setting_not_applicable`.
     let paused = c1.call(98, "run.pause", &json!({ "run_id": run_id }));
     assert!(paused.get("result").is_some(), "{paused}");
     let bad_resume = c1.call(
@@ -725,7 +725,7 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
         "run.resume",
         &json!({
             "run_id": run_id,
-            "settings": { "session": { "attended": false } }
+            "settings": { "session": { "attended": { "enabled": false } } }
         }),
     );
     assert_eq!(
@@ -735,7 +735,7 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
     );
     assert_eq!(
         bad_resume["error"]["data"]["key"],
-        json!("session.attended"),
+        json!("session.attended.enabled"),
         "{bad_resume}"
     );
 
@@ -820,7 +820,7 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
 /// DOM (including on disconnect). An unattended Session performs no new
 /// capture and refuses attended operations with `setting_not_applicable`.
 ///
-/// Covers: `operation:session.take_control`, `operation:session.hand_back`, `operation:session.control`, `setting:session.attended`
+/// Covers: `operation:session.take_control`, `operation:session.hand_back`, `operation:session.control`, `setting:session.attended.enabled`
 #[test]
 fn attended_with_trace_never_and_disconnect_retains_zero_capture_and_unattended_is_unchanged() {
     let env = TestEnv::new();
@@ -850,7 +850,7 @@ fn attended_with_trace_never_and_disconnect_retains_zero_capture_and_unattended_
         &json!({
             "run_id": run_id,
             "settings": {
-                "session": { "attended": true },
+                "session": { "attended": { "enabled": true } },
                 "trace": { "keep": "never" }
             }
         }),
@@ -1017,7 +1017,7 @@ fn attended_with_trace_never_and_disconnect_retains_zero_capture_and_unattended_
         );
         assert_eq!(
             refused["error"]["data"]["key"],
-            json!("session.attended"),
+            json!("session.attended.enabled"),
             "{refused}"
         );
     }
@@ -1091,7 +1091,7 @@ fn cli_session_control_and_attached_engine_attended_session() {
         let started = client.call(
             1,
             "run.start",
-            &json!({ "run_id": "cli-ctrl-1", "settings": { "session": { "attended": true } } }),
+            &json!({ "run_id": "cli-ctrl-1", "settings": { "session": { "attended": { "enabled": true } } } }),
         );
         assert!(started.get("result").is_some(), "{started}");
         let session = client.call(2, "run.new_session", &json!({ "run_id": "cli-ctrl-1" }))
@@ -1138,7 +1138,7 @@ fn cli_session_control_and_attached_engine_attended_session() {
         let started = engine.ask(
             1,
             "run.start",
-            &json!({ "run_id": "attached-ctrl-1", "settings": { "session": { "attended": true } } }),
+            &json!({ "run_id": "attached-ctrl-1", "settings": { "session": { "attended": { "enabled": true } } } }),
         );
         assert!(started.get("result").is_some(), "{started}");
         let session = engine.ask(

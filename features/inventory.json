@@ -16750,7 +16750,7 @@
       ]
     },
     {
-      "id": "setting:session.attended",
+      "id": "setting:session.attended.enabled",
       "kind": "setting",
       "area": 5,
       "milestone": null,

@@ -1026,5 +1026,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "session.pages"
     }
   ],
-  "tools_list_bytes": 162265
+  "tools_list_bytes": 162273
 }

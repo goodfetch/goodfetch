@@ -3288,7 +3288,7 @@ export class SessionBoundToMachineError extends RefusedError<"session_bound_to_m
 }
 
 /**
- * A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.
+ * A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended.enabled`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.
  */
 export class SessionControlHeldError extends RefusedError<"session_control_held"> {
   /**

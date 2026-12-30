@@ -460,11 +460,11 @@ fn a_resume_refuses_malformed_preflight_data(#[case] update: &str, #[case] damag
     assert_eq!(epoch, 1);
 }
 
-/// Enabling `session.attended` on a crawl's Session pool is refused with
-/// `setting_not_applicable` naming `session.attended` before the crawl starts
+/// Enabling `session.attended.enabled` on a crawl's Session pool is refused with
+/// `setting_not_applicable` naming `session.attended.enabled` before the crawl starts
 /// (#1696, ADR 0151).
 ///
-/// Covers: `setting:session.attended`, `error:setting_not_applicable`, `operation:crawl.start`
+/// Covers: `setting:session.attended.enabled`, `error:setting_not_applicable`, `operation:crawl.start`
 #[test]
 fn crawl_start_refuses_session_attended_on_a_crawls_session_pool() {
     let env = TestEnv::new();
@@ -478,7 +478,7 @@ fn crawl_start_refuses_session_attended_on_a_crawls_session_pool() {
                         "run_id": "crawl-attended-refused",
                         "seeds": seeds(1),
                         "labels": { "page": {} },
-                        "settings": { "session": { "attended": true } }
+                        "settings": { "session": { "attended": { "enabled": true } } }
                     }),
                     &mut answer_all,
                 )
@@ -490,13 +490,16 @@ fn crawl_start_refuses_session_attended_on_a_crawls_session_pool() {
             &refused["error"]["data"]["code"],
             &refused["error"]["data"]["key"],
         ),
-        (&json!("setting_not_applicable"), &json!("session.attended")),
+        (
+            &json!("setting_not_applicable"),
+            &json!("session.attended.enabled")
+        ),
         "{refused}"
     );
 }
 
-/// Enabling `session.attended` on `crawl.run_handler` or `crawl.run_hook` is
-/// refused with `setting_not_applicable` naming `session.attended` (ADR 0151).
+/// Enabling `session.attended.enabled` on `crawl.run_handler` or `crawl.run_hook` is
+/// refused with `setting_not_applicable` naming `session.attended.enabled` (ADR 0151).
 #[test]
 fn crawl_run_handler_and_run_hook_refuse_session_attended() {
     let env = TestEnv::new();
@@ -510,7 +513,7 @@ fn crawl_run_handler_and_run_hook_refuse_session_attended() {
                         "url": "https://shop.test/item/1",
                         "label": "page",
                         "labels": { "page": {} },
-                        "settings": { "session": { "attended": true } },
+                        "settings": { "session": { "attended": { "enabled": true } } },
                         "response": {
                             "status": 200,
                             "headers": {},
@@ -529,7 +532,7 @@ fn crawl_run_handler_and_run_hook_refuse_session_attended() {
                         "label": "page",
                         "labels": { "page": {} },
                         "hooks": [{ "name": "on_page", "stage": "after_response" }],
-                        "settings": { "session": { "attended": true } },
+                        "settings": { "session": { "attended": { "enabled": true } } },
                         "response": {
                             "status": 200,
                             "headers": {},
@@ -547,7 +550,10 @@ fn crawl_run_handler_and_run_hook_refuse_session_attended() {
             &handler_refused["error"]["data"]["code"],
             &handler_refused["error"]["data"]["key"],
         ),
-        (&json!("setting_not_applicable"), &json!("session.attended")),
+        (
+            &json!("setting_not_applicable"),
+            &json!("session.attended.enabled")
+        ),
         "{handler_refused}"
     );
     assert_eq!(
@@ -555,7 +561,10 @@ fn crawl_run_handler_and_run_hook_refuse_session_attended() {
             &hook_refused["error"]["data"]["code"],
             &hook_refused["error"]["data"]["key"],
         ),
-        (&json!("setting_not_applicable"), &json!("session.attended")),
+        (
+            &json!("setting_not_applicable"),
+            &json!("session.attended.enabled")
+        ),
         "{hook_refused}"
     );
 }

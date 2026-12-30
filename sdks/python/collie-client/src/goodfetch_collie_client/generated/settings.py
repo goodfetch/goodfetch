@@ -1320,6 +1320,16 @@ class ConnectionSecuritySettings(TypedDict):
     """
 
 
+class ConnectionSessionAttendedSettings(TypedDict):
+    """The `session.attended` settings of `Settings`."""
+
+    enabled: NotRequired[bool]
+    """Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.
+
+    `session.attended.enabled`.
+    """
+
+
 class SessionHTTPCredentialsItem(TypedDict):
     """One entry of `session.http_credentials` (ADR 0092)."""
 
@@ -1572,11 +1582,7 @@ class SessionSourceCDPURL(TypedDict):
 class ConnectionSessionSettings(TypedDict):
     """The `session` settings of `Settings`."""
 
-    attended: NotRequired[bool]
-    """Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.
-
-    `session.attended`.
-    """
+    attended: NotRequired[ConnectionSessionAttendedSettings]
 
     http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
     """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
@@ -2895,6 +2901,16 @@ class RunSecuritySettings(TypedDict):
     """
 
 
+class RunSessionAttendedSettings(TypedDict):
+    """The `session.attended` settings of `RunSettings`."""
+
+    enabled: NotRequired[bool]
+    """Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.
+
+    `session.attended.enabled`.
+    """
+
+
 class RunSessionRecoverySettings(TypedDict):
     """The `session.recovery` settings of `RunSettings`."""
 
@@ -2920,11 +2936,7 @@ class RunSessionRecoverySettings(TypedDict):
 class RunSessionSettings(TypedDict):
     """The `session` settings of `RunSettings`."""
 
-    attended: NotRequired[bool]
-    """Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.
-
-    `session.attended`.
-    """
+    attended: NotRequired[RunSessionAttendedSettings]
 
     http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
     """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
@@ -3571,6 +3583,16 @@ class SessionSecretsSettings(TypedDict):
     """
 
 
+class SessionSessionAttendedSettings(TypedDict):
+    """The `session.attended` settings of `SessionSettings`."""
+
+    enabled: NotRequired[bool]
+    """Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.
+
+    `session.attended.enabled`.
+    """
+
+
 class SessionSessionRecoverySettings(TypedDict):
     """The `session.recovery` settings of `SessionSettings`."""
 
@@ -3596,11 +3618,7 @@ class SessionSessionRecoverySettings(TypedDict):
 class SessionSessionSettings(TypedDict):
     """The `session` settings of `SessionSettings`."""
 
-    attended: NotRequired[bool]
-    """Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.
-
-    `session.attended`.
-    """
+    attended: NotRequired[SessionSessionAttendedSettings]
 
     http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
     """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.

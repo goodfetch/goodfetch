@@ -1449,7 +1449,7 @@ static ROWS: [Row; 199] = [
         happens: true,
         valgrind: None,
     },
-    // Zero-cost off state of `session.attended`: no Attended Session turn is
+    // Zero-cost off state of `session.attended.enabled`: no Attended Session turn is
     // built or read when the setting is off (ADR 0151).
     Row {
         name: "C3.turn_reads_off",

@@ -2081,19 +2081,22 @@ fn a_planted_unit_on_observed_body_reads_adds_one_a_command() {
     );
 }
 
-/// With `session.attended` on, B2's C3 action counts and E5 file opens equal
-/// the plain cell while exercising the turn; with `session.attended` off, B2
+/// With `session.attended.enabled` on, B2's C3 action counts and E5 file opens equal
+/// the plain cell while exercising the turn; with `session.attended.enabled` off, B2
 /// reads zero turns (`C3.turn_reads_off == 0`), and planting an extra turn
 /// read adds one per command (#1696, ADR 0151).
 ///
-/// Covers: `setting:session.attended`
+/// Covers: `setting:session.attended.enabled`
 #[test]
 fn an_attended_session_matches_the_plain_cell_and_unattended_counts_zero_turn_reads() {
     let plain = run(None);
     assert_eq!(plain.work.read(Row::ActionTurnReadsOff), 0);
 
     let attended = run_with(
-        Map::from_iter([("session".to_owned(), json!({ "attended": true }))]),
+        Map::from_iter([(
+            "session".to_owned(),
+            json!({ "attended": { "enabled": true } }),
+        )]),
         None,
     );
     for row in [

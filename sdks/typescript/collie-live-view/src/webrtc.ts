@@ -44,14 +44,34 @@ export interface LiveViewCanvasSurface {
   hidden: boolean | string;
 }
 
+/** Metadata from an incoming JPEG `frame` message on the Live view channel. */
+export interface LiveViewJpegFrameInfo {
+  readonly frame?: number | undefined;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+}
+
 /** Dependencies for one `<goodfetch-live-view>` WebRTC session. */
 export interface LiveViewWebRtcSessionOptions {
   readonly video: LiveViewVideoSurface;
   readonly canvas: LiveViewCanvasSurface;
   readonly sendSignal: (signal: LiveViewSignal) => void;
+  /**
+   * Fallback notification of decoded `<video>` pixel dimensions on
+   * `loadedmetadata`, `resize`, and `playing`. Callers should treat these as a
+   * fallback only when no remote CSS viewport dimensions were received on the
+   * channel, since the video stream may be downscaled or HiDPI.
+   */
   readonly onVideoDimensions?: ((width: number, height: number) => void) | undefined;
   readonly createPeer?: (() => LiveViewRtcPeer | null) | undefined;
+  /**
+   * Maximum milliseconds to wait for an `answer` after sending `offer` before
+   * closing the negotiating peer as a silent engine fallback. Defaults to 10s.
+   */
+  readonly answerTimeoutMs?: number | undefined;
 }
+
+const DEFAULT_ANSWER_TIMEOUT_MS = 10_000;
 
 function defaultCreatePeer(): LiveViewRtcPeer | null {
   if (typeof RTCPeerConnection === "undefined") {
@@ -80,6 +100,7 @@ export class LiveViewWebRtcSession {
   readonly #sendSignal: (signal: LiveViewSignal) => void;
   readonly #onVideoDimensions: ((width: number, height: number) => void) | undefined;
   readonly #createPeer: () => LiveViewRtcPeer | null;
+  readonly #answerTimeoutMs: number;
 
   #peer: LiveViewRtcPeer | null = null;
   #active = false;
@@ -87,6 +108,10 @@ export class LiveViewWebRtcSession {
   #offerSent = false;
   #answerReceived = false;
   #remoteDescriptionSet = false;
+  #hasViewportDimensions = false;
+  #postOfferJpegFrames = 0;
+  #lastJpegFrame: number | null = null;
+  #answerTimer: ReturnType<typeof setTimeout> | null = null;
   #pendingLocalCandidates: string[] = [];
   #pendingRemoteCandidates: string[] = [];
   #videoListenersAttached = false;
@@ -108,6 +133,7 @@ export class LiveViewWebRtcSession {
     this.#sendSignal = options.sendSignal;
     this.#onVideoDimensions = options.onVideoDimensions;
     this.#createPeer = options.createPeer ?? defaultCreatePeer;
+    this.#answerTimeoutMs = options.answerTimeoutMs ?? DEFAULT_ANSWER_TIMEOUT_MS;
   }
 
   /** Whether `<video>` is currently active and replacing `<canvas>`. */
@@ -196,6 +222,8 @@ export class LiveViewWebRtcSession {
         const localSdp = peer.localDescription?.sdp ?? offer.sdp;
         this.#sendSignal({ step: "offer", sdp: localSdp });
         this.#offerSent = true;
+        this.#postOfferJpegFrames = 0;
+        this.#armAnswerTimeout(peer);
         const queued = this.#pendingLocalCandidates.splice(0);
         for (const candidate of queued) {
           if (this.#peer !== peer) {
@@ -219,6 +247,7 @@ export class LiveViewWebRtcSession {
     }
     if (signal.step === "answer") {
       this.#answerReceived = true;
+      this.#clearAnswerTimeout();
       void (async () => {
         try {
           await peer.setRemoteDescription({ type: "answer", sdp: signal.sdp });
@@ -260,14 +289,42 @@ export class LiveViewWebRtcSession {
   /**
    * Notifies the session that a JPEG `frame` arrived on the channel.
    *
-   * Pre-offer and pre-answer frames arrive before the engine enters
-   * `WebRtcState::Connecting`; leave the negotiating peer open so `<canvas>`
-   * keeps rendering until WebRTC connects. Once WebRTC became active or an
-   * `answer` was already received, a JPEG frame indicates engine fallback, so
-   * close the peer and restore `<canvas>`.
+   * Pre-offer frames arrive while `createOffer`/`setLocalDescription` is still
+   * pending, and at most one already-in-flight JPEG frame may arrive right
+   * after `offer` is sent before the engine enters `WebRtcState::Connecting`.
+   * Leave the negotiating peer open for those frames. Once WebRTC became
+   * active, an `answer` was received, or the engine keeps streaming JPEG frames
+   * (a re-sent frame number after `resume_jpeg_fallback()` or a second
+   * post-offer JPEG frame) without answering, close the peer and stay on
+   * `<canvas>`.
    */
-  handleJpegFrame(): void {
+  handleJpegFrame(info?: LiveViewJpegFrameInfo): void {
+    if (
+      info?.width !== undefined &&
+      info.width > 0 &&
+      info.height !== undefined &&
+      info.height > 0
+    ) {
+      this.#hasViewportDimensions = true;
+    }
+    const previousFrame = this.#lastJpegFrame;
+    if (info?.frame !== undefined) {
+      this.#lastJpegFrame = info.frame;
+    }
+    if (this.#peer === null) {
+      return;
+    }
     if (this.#active || this.#answerReceived) {
+      this.close();
+      return;
+    }
+    if (!this.#offerSent) {
+      return;
+    }
+    this.#postOfferJpegFrames += 1;
+    const resentFrame =
+      info?.frame !== undefined && previousFrame !== null && info.frame <= previousFrame;
+    if (resentFrame || this.#postOfferJpegFrames >= 2) {
       this.close();
     }
   }
@@ -281,6 +338,10 @@ export class LiveViewWebRtcSession {
     this.#offerSent = false;
     this.#answerReceived = false;
     this.#remoteDescriptionSet = false;
+    this.#hasViewportDimensions = false;
+    this.#postOfferJpegFrames = 0;
+    this.#lastJpegFrame = null;
+    this.#clearAnswerTimeout();
     this.#pendingLocalCandidates = [];
     this.#pendingRemoteCandidates = [];
     this.#detachVideoListeners();
@@ -290,6 +351,26 @@ export class LiveViewWebRtcSession {
     this.#video.srcObject = null;
     this.#video.hidden = true;
     this.#canvas.hidden = false;
+  }
+
+  #armAnswerTimeout(peer: LiveViewRtcPeer): void {
+    this.#clearAnswerTimeout();
+    if (!Number.isFinite(this.#answerTimeoutMs) || this.#answerTimeoutMs <= 0) {
+      return;
+    }
+    this.#answerTimer = setTimeout(() => {
+      this.#answerTimer = null;
+      if (this.#peer === peer && !this.#answerReceived) {
+        this.close();
+      }
+    }, this.#answerTimeoutMs);
+  }
+
+  #clearAnswerTimeout(): void {
+    if (this.#answerTimer !== null) {
+      clearTimeout(this.#answerTimer);
+      this.#answerTimer = null;
+    }
   }
 
   #attachVideoListeners(): void {
@@ -313,7 +394,12 @@ export class LiveViewWebRtcSession {
   }
 
   #syncVideoDimensions(): void {
-    if (this.#video.videoWidth > 0 && this.#video.videoHeight > 0) {
+    if (
+      this.#peer !== null &&
+      !this.#hasViewportDimensions &&
+      this.#video.videoWidth > 0 &&
+      this.#video.videoHeight > 0
+    ) {
       this.#onVideoDimensions?.(this.#video.videoWidth, this.#video.videoHeight);
     }
   }

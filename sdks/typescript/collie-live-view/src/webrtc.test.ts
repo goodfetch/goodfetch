@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { LiveViewChannel } from "./channel.ts";
+import { mapClientPoint } from "./input.ts";
 import {
   LiveViewWebRtcSession,
   type LiveViewCanvasSurface,
@@ -171,6 +172,8 @@ class FakeRtcPeer implements LiveViewRtcPeer {
   close(): void {
     this.closed = true;
     this.iceConnectionState = "closed";
+    this.setLocalGate.resolve();
+    this.setRemoteGate.resolve();
   }
 
   emitIceCandidate(candidate: string): void {
@@ -553,6 +556,260 @@ describe("LiveViewWebRtcSession", () => {
       video.videoHeight = 240;
       video.dispatch("resize");
       expect(dimensions).toHaveLength(3);
+    },
+  );
+
+  test(
+    "closes peer cleanly on pre-answer engine fallback without answer while preserving pre-offer JPEG retention",
+    { tags: ["story:12-39"] },
+    async () => {
+      const video = new FakeVideoSurface();
+      const canvas: LiveViewCanvasSurface = { hidden: false };
+
+      // Case 1: Pre-offer frames keep peer open, 1 in-flight post-offer frame
+      // keeps peer open, and a 2nd post-offer frame without `answer` proves
+      // pre-answer engine fallback and closes the peer.
+      const peer1 = new FakeRtcPeer();
+      peer1.autoResolveLocal = false;
+      const session1 = new LiveViewWebRtcSession({
+        video,
+        canvas,
+        sendSignal: () => {},
+        createPeer: () => peer1,
+      });
+      session1.start();
+      await Promise.resolve();
+
+      session1.handleJpegFrame();
+      session1.handleJpegFrame();
+      expect(peer1.closed).toBe(false);
+      expect(session1.isOpen).toBe(true);
+
+      peer1.setLocalGate.resolve();
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+      // Single in-flight JPEG frame right after offer keeps peer open.
+      session1.handleJpegFrame();
+      expect(peer1.closed).toBe(false);
+      expect(session1.isOpen).toBe(true);
+
+      // Second post-offer JPEG frame without any answer -> pre-answer fallback!
+      session1.handleJpegFrame();
+      expect(peer1.closed).toBe(true);
+      expect(session1.isOpen).toBe(false);
+      expect(video.hidden).toBe(true);
+      expect(canvas.hidden).toBe(false);
+
+      // Case 2: Static page where engine `resume_jpeg_fallback()` re-sends frame 1
+      // right after offer without answering -> closes peer immediately.
+      const peer2 = new FakeRtcPeer();
+      peer2.autoResolveLocal = false;
+      const session2 = new LiveViewWebRtcSession({
+        video,
+        canvas,
+        sendSignal: () => {},
+        createPeer: () => peer2,
+      });
+      session2.start();
+      await Promise.resolve();
+      session2.handleJpegFrame({ frame: 1, width: 800, height: 600 });
+      expect(peer2.closed).toBe(false);
+
+      peer2.setLocalGate.resolve();
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      session2.handleJpegFrame({ frame: 1, width: 800, height: 600 });
+      expect(peer2.closed).toBe(true);
+      expect(session2.isOpen).toBe(false);
+
+      // Case 3: Silent no-WebRTC engine sends neither `answer` nor further JPEG
+      // frames -> answer timeout closes `#peer` cleanly.
+      const peer3 = new FakeRtcPeer();
+      const session3 = new LiveViewWebRtcSession({
+        video,
+        canvas,
+        sendSignal: () => {},
+        createPeer: () => peer3,
+        answerTimeoutMs: 30,
+      });
+      session3.start();
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+      expect(peer3.closed).toBe(true);
+      expect(session3.isOpen).toBe(false);
+      expect(video.hidden).toBe(true);
+      expect(canvas.hidden).toBe(false);
+
+      // Case 4: Receiving `answer` before answer timeout clears the timer so a
+      // healthy negotiating peer is not closed prematurely.
+      const peer4 = new FakeRtcPeer();
+      const session4 = new LiveViewWebRtcSession({
+        video,
+        canvas,
+        sendSignal: () => {},
+        createPeer: () => peer4,
+        answerTimeoutMs: 30,
+      });
+      session4.start();
+      await Promise.resolve();
+      await Promise.resolve();
+      session4.handleSignal({ step: "answer", sdp: "v=0\r\nanswer" });
+      await new Promise<void>((resolve) => setTimeout(resolve, 60));
+      expect(peer4.closed).toBe(false);
+      expect(session4.isOpen).toBe(true);
+      session4.close();
+    },
+  );
+
+  test(
+    "preserves 1280x720 CSS viewport mapping when video is downscaled to 640x360 or HiDPI 2560x1440 and uses video dims only as fallback",
+    { tags: ["story:12-39"] },
+    async () => {
+      const ws = await startWsHarness();
+      const video = new FakeVideoSurface();
+      const canvas: LiveViewCanvasSurface = { hidden: false };
+      const peer = new FakeRtcPeer();
+
+      let frameWidth = 1280;
+      let frameHeight = 720;
+      let hasViewportDimensions = false;
+      const videoDimCallbacks: Array<readonly [number, number]> = [];
+      let session: LiveViewWebRtcSession | null = null;
+      const getSession = (): LiveViewWebRtcSession | null => session;
+
+      const channel = new LiveViewChannel({
+        url: ws.url,
+        session: "ses-vp-scale",
+        token: "tok-vp-scale",
+        screen: { width: 640, height: 360, devicePixelRatio: 1 },
+        onConnection: (detail) => {
+          if (detail.status === "connected") {
+            session = new LiveViewWebRtcSession({
+              video,
+              canvas,
+              sendSignal: (signal) => channel.sendSignal(signal),
+              onVideoDimensions: (width, height) => {
+                videoDimCallbacks.push([width, height]);
+                if (!hasViewportDimensions) {
+                  frameWidth = width;
+                  frameHeight = height;
+                }
+              },
+              createPeer: () => peer,
+            });
+            session.start();
+          }
+        },
+        onSignal: (signal) => getSession()?.handleSignal(signal),
+        onSession: (detail) => {
+          if (detail.kind === "frame") {
+            if (detail.width > 0 && detail.height > 0) {
+              frameWidth = detail.width;
+              frameHeight = detail.height;
+              hasViewportDimensions = true;
+            }
+            getSession()?.handleJpegFrame({
+              frame: detail.frame,
+              width: detail.width,
+              height: detail.height,
+            });
+            channel.acknowledge(detail.frame);
+          }
+        },
+      });
+
+      channel.open();
+      await ws.waitForReceived(1);
+      ws.send({ kind: "opened", session: "ses-vp-scale", tier: "screencast" });
+
+      // Pre-offer JPEG frame establishes authoritative 1280x720 CSS viewport.
+      ws.send({
+        kind: "frame",
+        frame: 1,
+        page: "p1",
+        width: 1280,
+        height: 720,
+        data: "ZmFrZQ==",
+      });
+      await ws.waitForReceived(3); // open + offer + ack(1)
+
+      ws.send({ kind: "signal", signal: { step: "answer", sdp: "v=0\r\nanswer" } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      peer.emitTrack();
+      peer.setIceConnectionState("connected");
+
+      // Downscaled 640x360 <video> fires loadedmetadata/resize/playing.
+      video.videoWidth = 640;
+      video.videoHeight = 360;
+      video.dispatch("loadedmetadata");
+      video.dispatch("resize");
+      video.dispatch("playing");
+
+      const videoRect = { left: 0, top: 0, width: 640, height: 360 };
+      expect(videoDimCallbacks).toEqual([]);
+      expect(frameWidth).toBe(1280);
+      expect(frameHeight).toBe(720);
+      expect(mapClientPoint(320, 180, videoRect, frameWidth, frameHeight)).toEqual({
+        x: 640,
+        y: 360,
+      });
+
+      // HiDPI 2560x1440 video resize also must not overwrite CSS viewport dims.
+      video.videoWidth = 2560;
+      video.videoHeight = 1440;
+      video.dispatch("resize");
+      expect(videoDimCallbacks).toEqual([]);
+      expect(mapClientPoint(320, 180, videoRect, frameWidth, frameHeight)).toEqual({
+        x: 640,
+        y: 360,
+      });
+
+      // Wire frame with resized remote CSS viewport (1000x500) updates mapping.
+      ws.send({
+        kind: "frame",
+        frame: 2,
+        page: "p1",
+        width: 1000,
+        height: 500,
+        data: "ZmFrZQ==",
+      });
+      await ws.waitForReceived(4);
+      expect(frameWidth).toBe(1000);
+      expect(frameHeight).toBe(500);
+      expect(mapClientPoint(320, 180, videoRect, frameWidth, frameHeight)).toEqual({
+        x: 500,
+        y: 250,
+      });
+
+      getSession()?.close();
+      channel.disconnect();
+
+      // Fallback case: when NO wire CSS viewport frame was received, video dims
+      // are emitted as fallback and map the 640x360 center to (320, 180).
+      const fallbackVideo = new FakeVideoSurface();
+      const fallbackCanvas: LiveViewCanvasSurface = { hidden: false };
+      const fallbackPeer = new FakeRtcPeer();
+      let fallbackW = 1280;
+      let fallbackH = 720;
+      const fallbackSession = new LiveViewWebRtcSession({
+        video: fallbackVideo,
+        canvas: fallbackCanvas,
+        sendSignal: () => {},
+        onVideoDimensions: (width, height) => {
+          fallbackW = width;
+          fallbackH = height;
+        },
+        createPeer: () => fallbackPeer,
+      });
+      fallbackSession.start();
+      await Promise.resolve();
+      fallbackPeer.emitTrack();
+      fallbackVideo.videoWidth = 640;
+      fallbackVideo.videoHeight = 360;
+      fallbackVideo.dispatch("loadedmetadata");
+      expect(mapClientPoint(320, 180, videoRect, fallbackW, fallbackH)).toEqual({
+        x: 320,
+        y: 180,
+      });
+      fallbackSession.close();
     },
   );
 });

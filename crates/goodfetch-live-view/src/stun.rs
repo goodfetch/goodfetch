@@ -191,6 +191,9 @@ fn parse_address_attr(body: &[u8], xor_tx_id: Option<[u8; 12]>) -> Option<Socket
         Some(_) => raw_port ^ STUN_MAGIC_COOKIE_HIGH,
         None => raw_port,
     };
+    if port == 0 {
+        return None;
+    }
     match family {
         0x01 if body.len() >= 8 => {
             let mut octets = [body[4], body[5], body[6], body[7]];
@@ -229,9 +232,9 @@ mod tests {
     use goodfetch_protocol::live_view::LiveViewIceServer;
 
     use super::{
-        ATTR_XOR_MAPPED_ADDRESS, STUN_BINDING_SUCCESS, STUN_MAGIC_COOKIE, STUN_MAGIC_COOKIE_HIGH,
-        build_binding_request, gather_srflx, make_tx_id, parse_binding_response,
-        resolve_stun_target,
+        ATTR_MAPPED_ADDRESS, ATTR_XOR_MAPPED_ADDRESS, STUN_BINDING_SUCCESS, STUN_MAGIC_COOKIE,
+        STUN_MAGIC_COOKIE_HIGH, build_binding_request, gather_srflx, make_tx_id,
+        parse_binding_response, resolve_stun_target,
     };
 
     fn build_xor_mapped_response(tx_id: [u8; 12], mapped: SocketAddr) -> Vec<u8> {
@@ -266,6 +269,50 @@ mod tests {
         let resp = build_xor_mapped_response(tx_id, expected);
 
         assert_eq!(parse_binding_response(&resp, tx_id), Some(expected));
+    }
+
+    #[test]
+    fn rejects_mapped_and_xor_mapped_addresses_with_port_zero() {
+        let tx_id = make_tx_id(9);
+
+        // XOR-MAPPED-ADDRESS IPv4 with port == 0.
+        let xor_zero = build_xor_mapped_response(
+            tx_id,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 0),
+        );
+        assert_eq!(parse_binding_response(&xor_zero, tx_id), None);
+
+        // MAPPED-ADDRESS IPv4 with port == 0.
+        let mut mapped_zero = Vec::new();
+        mapped_zero.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+        mapped_zero.extend_from_slice(&12_u16.to_be_bytes());
+        mapped_zero.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        mapped_zero.extend_from_slice(&tx_id);
+        mapped_zero.extend_from_slice(&ATTR_MAPPED_ADDRESS.to_be_bytes());
+        mapped_zero.extend_from_slice(&8_u16.to_be_bytes());
+        mapped_zero.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 203, 0, 113, 42]);
+        assert_eq!(parse_binding_response(&mapped_zero, tx_id), None);
+
+        // XOR-MAPPED-ADDRESS IPv6 with port == 0 (0 ^ magic_cookie_high == magic_cookie_high).
+        let xor_port_zero = STUN_MAGIC_COOKIE_HIGH;
+        let mut mask = [0_u8; 16];
+        mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        mask[4..16].copy_from_slice(&tx_id);
+        let mut xor_v6 = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets();
+        for (b, m) in xor_v6.iter_mut().zip(mask) {
+            *b ^= m;
+        }
+        let mut xor_v6_zero = Vec::new();
+        xor_v6_zero.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+        xor_v6_zero.extend_from_slice(&24_u16.to_be_bytes());
+        xor_v6_zero.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        xor_v6_zero.extend_from_slice(&tx_id);
+        xor_v6_zero.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        xor_v6_zero.extend_from_slice(&20_u16.to_be_bytes());
+        xor_v6_zero.extend_from_slice(&[0x00, 0x02]);
+        xor_v6_zero.extend_from_slice(&xor_port_zero.to_be_bytes());
+        xor_v6_zero.extend_from_slice(&xor_v6);
+        assert_eq!(parse_binding_response(&xor_v6_zero, tx_id), None);
     }
 
     async fn respond_once_with_mapped(

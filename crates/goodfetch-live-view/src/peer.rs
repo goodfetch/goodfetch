@@ -67,12 +67,18 @@ fn resolve_bind_ip(local_ip: Option<IpAddr>) -> IpAddr {
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
-/// Returns whether a UDP `send_to` failure reflects an unreachable remote ICE
-/// candidate rather than a fatal local socket failure.
+/// Returns whether a UDP `send_to` failure reflects an unreachable or
+/// unroutable remote ICE candidate (including `InvalidInput` /
+/// `AddrNotAvailable` when a loopback-bound socket attempts to send to a
+/// non-loopback candidate) rather than a fatal local socket failure.
 fn is_ignorable_udp_send_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
-        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::ConnectionRefused
+        ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::InvalidInput
+            | ErrorKind::AddrNotAvailable
     )
 }
 
@@ -503,8 +509,17 @@ impl Str0mPeer {
                         return Ok(());
                     }
                 };
+                let input = Input::Receive(now, receive);
+                if !self.rtc.accepts(&input) {
+                    tracing::debug!(
+                        %source,
+                        len,
+                        "ignoring UDP datagram not accepted by WebRTC peer"
+                    );
+                    return Ok(());
+                }
                 self.rtc
-                    .handle_input(Input::Receive(now, receive))
+                    .handle_input(input)
                     .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
                 self.drain_rtc_outputs()
             }
@@ -598,11 +613,13 @@ mod tests {
     use crate::vp8::parse_vp8_keyframe_dimensions;
     use crate::vp8::test_helpers::solid_jpeg;
 
-    /// Opens an independent loopback `str0m` viewer peer and completes the
-    /// SDP offer/answer exchange with `server_peer`.
-    async fn negotiate_loopback_viewer(
+    /// Opens an independent loopback `str0m` viewer peer (optionally advertising
+    /// `extra_candidates` before loopback) and completes the SDP offer/answer
+    /// exchange with `server_peer`.
+    async fn negotiate_loopback_viewer_with_candidates(
         server_peer: &mut dyn WebRtcPeer,
         clock: Clock,
+        extra_candidates: &[SocketAddr],
     ) -> (UdpSocket, SocketAddr, Rtc) {
         let viewer_socket = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .await
@@ -613,6 +630,9 @@ mod tests {
             .enable_vp8(true)
             .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
             .build(clock.now().into_std());
+        for &candidate in extra_candidates {
+            viewer_rtc.add_local_candidate(Candidate::host(candidate, "udp").unwrap());
+        }
         viewer_rtc.add_local_candidate(Candidate::host(viewer_addr, "udp").unwrap());
 
         let mut changes = viewer_rtc.sdp_api();
@@ -634,6 +654,43 @@ mod tests {
         let answer = SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
         viewer_rtc.sdp_api().accept_answer(pending, answer).unwrap();
         (viewer_socket, viewer_addr, viewer_rtc)
+    }
+
+    async fn negotiate_loopback_viewer(
+        server_peer: &mut dyn WebRtcPeer,
+        clock: Clock,
+    ) -> (UdpSocket, SocketAddr, Rtc) {
+        negotiate_loopback_viewer_with_candidates(server_peer, clock, &[]).await
+    }
+
+    /// Drives both peers concurrently until connected, runs `after_connected`,
+    /// sends `jpeg`, and returns the decoded VP8 keyframe dimensions.
+    async fn drive_single_keyframe_roundtrip<F>(
+        server_peer: &mut dyn WebRtcPeer,
+        viewer_socket: &UdpSocket,
+        viewer_addr: SocketAddr,
+        viewer_rtc: &mut Rtc,
+        clock: Clock,
+        jpeg: &[u8],
+        after_connected: F,
+    ) -> (u16, u16)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let server_task = async {
+            let connected = server_peer.poll_event().await.unwrap();
+            assert_eq!(connected, WebRtcEvent::Connected);
+            after_connected.await;
+            server_peer.send_frame(jpeg).await.unwrap();
+            // Keep servicing RTCP / pacing until the viewer finishes.
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_peer.poll_event()).await;
+        };
+        let viewer_task =
+            drive_viewer_until_vp8_keyframes(viewer_socket, viewer_addr, viewer_rtc, clock, 1);
+        tokio::select! {
+            dims = viewer_task => dims,
+            () = server_task => panic!("server task ended before viewer received VP8 keyframe"),
+        }
     }
 
     /// Drives the remote `str0m` viewer socket until `needed_keyframes` valid
@@ -715,26 +772,16 @@ mod tests {
             // Drive both peers concurrently until connected and the viewer
             // receives the decoded VP8 frame carrying RFC 6386 dimensions.
             let jpeg = solid_jpeg(320, 240, 200);
-            let server_task = async {
-                let connected = server_peer.poll_event().await.unwrap();
-                assert_eq!(connected, WebRtcEvent::Connected);
-                server_peer.send_frame(&jpeg).await.unwrap();
-                // Keep servicing RTCP / pacing until the viewer finishes.
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(2), server_peer.poll_event()).await;
-            };
-            let viewer_task = drive_viewer_until_vp8_keyframes(
+            let dims = drive_single_keyframe_roundtrip(
+                server_peer.as_mut(),
                 &viewer_socket,
                 viewer_addr,
                 &mut viewer_rtc,
                 clock,
-                1,
-            );
-
-            let dims = tokio::select! {
-                dims = viewer_task => dims,
-                () = server_task => panic!("server task ended before viewer received VP8 keyframe"),
-            };
+                &jpeg,
+                async {},
+            )
+            .await;
             assert_eq!(dims, (320, 240));
             owner.stop().await;
         });
@@ -835,12 +882,133 @@ mod tests {
         assert!(is_ignorable_udp_send_error(&io::Error::from(
             ErrorKind::ConnectionRefused
         )));
+        assert!(is_ignorable_udp_send_error(&io::Error::from(
+            ErrorKind::InvalidInput
+        )));
+        assert!(is_ignorable_udp_send_error(&io::Error::from(
+            ErrorKind::AddrNotAvailable
+        )));
         assert!(!is_ignorable_udp_send_error(&io::Error::from(
             ErrorKind::PermissionDenied
         )));
         assert!(!is_ignorable_udp_send_error(&io::Error::from(
             ErrorKind::BrokenPipe
         )));
+    }
+
+    /// A loopback-bound (`127.0.0.1`) peer must survive per-candidate UDP
+    /// `send_to` failures (`EINVAL`/`EADDRNOTAVAIL`/`ENETUNREACH`) toward a
+    /// non-local remote candidate (`192.0.2.1`) and still connect over loopback.
+    ///
+    /// Covers: `story:12-39`
+    #[test]
+    fn connects_over_loopback_when_offer_includes_non_local_candidate() {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let clock = Clock::system();
+            let mut server_peer = Str0mPeer::open(WebRtcSessionConfig {
+                ice_servers: Vec::new(),
+                local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                connect_timeout: Duration::from_secs(5),
+                clock,
+                tasks: (*owner).clone(),
+            })
+            .await
+            .unwrap();
+
+            // Advertise a non-local RFC 5737 candidate alongside loopback so
+            // the 127.0.0.1-bound server socket attempts to send ICE checks to
+            // an unroutable remote candidate before/while connecting on loopback.
+            let non_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 50_000);
+            let (viewer_socket, viewer_addr, mut viewer_rtc) =
+                negotiate_loopback_viewer_with_candidates(&mut server_peer, clock, &[non_local])
+                    .await;
+
+            let jpeg = solid_jpeg(320, 240, 180);
+            let dims = drive_single_keyframe_roundtrip(
+                &mut server_peer,
+                &viewer_socket,
+                viewer_addr,
+                &mut viewer_rtc,
+                clock,
+                &jpeg,
+                async {},
+            )
+            .await;
+            assert_eq!(dims, (320, 240));
+            owner.stop().await;
+        });
+    }
+
+    /// Forged stray DTLS fatal alert datagrams from an unrelated UDP socket
+    /// must be rejected by `Rtc::accepts` before reaching `Rtc::handle_input`,
+    /// leaving the real viewer's WebRTC connection unaffected.
+    ///
+    /// Covers: `story:12-39`
+    #[test]
+    fn ignores_forged_dtls_fatal_alert_from_unrelated_udp_socket() {
+        // DTLS 1.2 Alert record (type 21, version 0xfefd, epoch 0, seq 0, len 2):
+        // level = fatal (2), description = handshake_failure (40).
+        const FORGED_DTLS_FATAL_ALERT: &[u8] = &[
+            0x15, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,
+            0x28,
+        ];
+
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let clock = Clock::system();
+            let mut server_peer = Str0mPeer::open(WebRtcSessionConfig {
+                ice_servers: Vec::new(),
+                local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                connect_timeout: Duration::from_secs(5),
+                clock,
+                tasks: (*owner).clone(),
+            })
+            .await
+            .unwrap();
+            let server_addr = server_peer.local_addr;
+
+            let (viewer_socket, viewer_addr, mut viewer_rtc) =
+                negotiate_loopback_viewer(&mut server_peer, clock).await;
+
+            // Unrelated local UDP socket sends a forged DTLS fatal alert while
+            // the peer is negotiating and again once connected.
+            let forged_socket = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            forged_socket
+                .send_to(FORGED_DTLS_FATAL_ALERT, server_addr)
+                .await
+                .unwrap();
+
+            // Service incoming UDP on the server peer briefly so the forged
+            // packet is guaranteed to be read before the legitimate handshake.
+            if let Ok(result) =
+                tokio::time::timeout(Duration::from_millis(50), server_peer.poll_event()).await
+            {
+                let event = result.expect("forged DTLS fatal alert must not fail peer");
+                panic!("unexpected event from forged DTLS fatal alert: {event:?}");
+            }
+
+            let jpeg = solid_jpeg(320, 240, 120);
+            let dims = drive_single_keyframe_roundtrip(
+                &mut server_peer,
+                &viewer_socket,
+                viewer_addr,
+                &mut viewer_rtc,
+                clock,
+                &jpeg,
+                async {
+                    forged_socket
+                        .send_to(FORGED_DTLS_FATAL_ALERT, server_addr)
+                        .await
+                        .unwrap();
+                },
+            )
+            .await;
+            assert_eq!(dims, (320, 240));
+            owner.stop().await;
+        });
     }
 
     #[test]

@@ -303,6 +303,7 @@ export class GoodfetchLiveViewElement extends BaseElement {
   #renderGeneration = 0;
   #frameWidth = 1280;
   #frameHeight = 720;
+  #hasViewportDimensions = false;
   #keyboardOpen = false;
   #menuOpen = false;
   #isComposing = false;
@@ -414,6 +415,9 @@ export class GoodfetchLiveViewElement extends BaseElement {
     this.#resetInputState();
     this.#renderGeneration += 1;
     this.#renderingFrame = false;
+    this.#frameWidth = 1280;
+    this.#frameHeight = 720;
+    this.#hasViewportDimensions = false;
     this.#controlHolder = "automation";
     this.#keyboardOpen = false;
     this.#menuOpen = false;
@@ -443,6 +447,9 @@ export class GoodfetchLiveViewElement extends BaseElement {
     this.#resetInputState();
     this.#renderGeneration += 1;
     this.#renderingFrame = false;
+    this.#frameWidth = 1280;
+    this.#frameHeight = 720;
+    this.#hasViewportDimensions = false;
     this.#controlHolder = "automation";
     this.#keyboardOpen = false;
     this.#menuOpen = false;
@@ -698,15 +705,6 @@ export class GoodfetchLiveViewElement extends BaseElement {
     video.playsInline = true;
     video.hidden = true;
     video.setAttribute("aria-label", "Live view WebRTC video of the remote browser page");
-
-    const syncVideoDimensions = (): void => {
-      if (video.videoWidth > 0 && video.videoHeight > 0) {
-        this.#frameWidth = video.videoWidth;
-        this.#frameHeight = video.videoHeight;
-      }
-    };
-    video.addEventListener("loadedmetadata", syncVideoDimensions);
-    video.addEventListener("resize", syncVideoDimensions);
 
     const imeCapture = document.createElement("textarea");
     imeCapture.className = "ime-capture";
@@ -1200,6 +1198,9 @@ export class GoodfetchLiveViewElement extends BaseElement {
       }
     } else {
       this.#closeWebRtc();
+      this.#frameWidth = 1280;
+      this.#frameHeight = 720;
+      this.#hasViewportDimensions = false;
       this.#keyboardOpen = false;
       this.#resetInputState();
     }
@@ -1239,8 +1240,10 @@ export class GoodfetchLiveViewElement extends BaseElement {
         }
       },
       onVideoDimensions: (width, height) => {
-        this.#frameWidth = width;
-        this.#frameHeight = height;
+        if (!this.#hasViewportDimensions) {
+          this.#frameWidth = width;
+          this.#frameHeight = height;
+        }
       },
     });
     this.#webrtc = session;
@@ -1280,13 +1283,20 @@ export class GoodfetchLiveViewElement extends BaseElement {
 
   #onSession(detail: LiveViewSessionEventDetail): void {
     if (detail.kind === "frame") {
-      this.#webrtc?.handleJpegFrame();
       if (detail.width > 0) {
         this.#frameWidth = detail.width;
       }
       if (detail.height > 0) {
         this.#frameHeight = detail.height;
       }
+      if (detail.width > 0 && detail.height > 0) {
+        this.#hasViewportDimensions = true;
+      }
+      this.#webrtc?.handleJpegFrame({
+        frame: detail.frame,
+        width: detail.width,
+        height: detail.height,
+      });
       this.#drawFrame(detail.frame, detail.width, detail.height, detail.data);
     }
     this.#emit("goodfetch-session", detail);

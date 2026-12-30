@@ -855,14 +855,14 @@ fn active_authority_wires_redirect_timeout_from_settings() {
 }
 
 /// A `live_view` Limit row is held by Collie (and Foxhound), carries the
-/// `must_understand` flag, and is refused with `NotUnderstood` by an engine
-/// whose catalog does not understand `live_view` (ADR 0041; issue #1009).
+/// `must_understand` flag, and a `must_understand` row naming a Usage kind the
+/// engine does not understand is classified `NotUnderstood` and refused at
+/// `Placement::holding` and `Charging::may_start` (ADR 0041; issue #1009).
 ///
 /// Covers: `story:12-58`
 #[test]
 fn a_live_view_limit_is_collie_held_and_refused_by_an_engine_that_does_not_understand_it() {
-    use goodfetch_protocol::catalog::SharedType;
-    use goodfetch_protocol::entries::product_of_value;
+    use crate::ledger::standing;
     use goodfetch_protocol::usage::LIVE_VIEW;
 
     let env = TestEnv::new();
@@ -879,22 +879,48 @@ fn a_live_view_limit_is_collie_held_and_refused_by_an_engine_that_does_not_under
     assert!(collie_usage[0].limit.must_understand);
     assert_eq!(foxhound_usage[0].standing, LimitStanding::Held);
 
-    // An older engine whose catalog does not know `live_view` classifies the
-    // stored row as `NotUnderstood` and refuses any run covered by it.
     let stored = ledger.limits().unwrap();
     assert_eq!(stored.len(), 1);
     assert!(stored[0].must_understand);
-    let older_engine_knows = |shared_type: SharedType, name: &str| {
-        if shared_type == SharedType::UsageKind && name == LIVE_VIEW {
-            None
-        } else {
-            product_of_value(shared_type, name)
-        }
-    };
+    assert_eq!(standing(&stored[0], Product::Collie), LimitStanding::Held);
+    assert_eq!(standing(&stored[0], Product::Foxhound), LimitStanding::Held);
     assert_eq!(
-        super::standing::standing_with(&stored[0], Product::Collie, older_engine_knows),
+        placement(Product::Collie)
+            .holding(&stored)
+            .unwrap()
+            .into_iter()
+            .map(super::StoredLimit::limit)
+            .collect::<Vec<_>>(),
+        vec![row]
+    );
+    let mut run = charging(&env, "lv-ok");
+    run.may_start(now()).unwrap();
+
+    // A `must_understand` Limit row whose Usage kind this engine does not
+    // understand is classified `NotUnderstood` and refuses runs at both
+    // `Placement::holding` and `Charging::may_start`.
+    let unknown = limit(install(), "future_live_view_usage_kind", 60);
+    assert!(unknown.must_understand);
+    ledger.add_limit(&unknown, now()).unwrap();
+
+    let all_stored = ledger.limits().unwrap();
+    let unknown_stored = all_stored
+        .iter()
+        .find(|entry| entry.usage_kind == unknown.usage_kind)
+        .expect("unknown must_understand Limit row persisted");
+    assert_eq!(
+        standing(unknown_stored, Product::Collie),
         LimitStanding::NotUnderstood
     );
-    let refused = placement(Product::Collie).holding_with(&stored, older_engine_knows);
-    assert_eq!(refused.map_err(super::StoredLimit::limit), Err(row));
+    assert_eq!(
+        placement(Product::Collie)
+            .holding(&all_stored)
+            .map_err(super::StoredLimit::limit),
+        Err(unknown.clone())
+    );
+    let mut refused_run = charging(&env, "lv-refused");
+    assert_eq!(
+        refused_run.may_start(now()),
+        Err(Refusal::NotUnderstood(Box::new(unknown)))
+    );
 }

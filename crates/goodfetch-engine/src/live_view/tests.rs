@@ -66,6 +66,7 @@ fn source_frame(data: &str) -> SourceFrame {
 #[derive(Clone)]
 enum Start {
     Answers,
+    Delayed(Duration, Clock),
     Fails(WatchFailure),
     Never,
 }
@@ -101,6 +102,10 @@ impl FrameSource for Source {
         Box::pin(async move {
             match start {
                 Start::Answers => Ok(()),
+                Start::Delayed(delay, clock) => {
+                    clock.sleep(delay).await;
+                    Ok(())
+                }
                 Start::Fails(failure) => Err(failure),
                 Start::Never => std::future::pending().await,
             }
@@ -2640,6 +2645,7 @@ mod live_view_usage_tests {
         pause: watch::Sender<Option<super::super::WatchedPause>>,
         charging: RunCharging,
         run_id: RunId,
+        start: Start,
         frame_senders:
             Mutex<Vec<mpsc::UnboundedSender<Result<super::SourceFrame, super::WatchFailure>>>>,
     }
@@ -2656,7 +2662,7 @@ mod live_view_usage_tests {
                 sources: vec![Box::new(Source {
                     name: "s",
                     log: Arc::new(Mutex::new(Log::default())),
-                    start: Start::Answers,
+                    start: self.start.clone(),
                     frames: rx,
                 })],
                 pause: self.pause.subscribe(),
@@ -2675,7 +2681,14 @@ mod live_view_usage_tests {
         clock: Clock,
         owner: &Arc<TaskOwner>,
         limits: &[Limit],
-    ) -> (Ledger, RunState, RunIdentity, RunCharging, TaskOwner) {
+    ) -> (
+        Ledger,
+        RunState,
+        RunIdentity,
+        RunCharging,
+        TaskOwner,
+        Arc<Mutex<Vec<crate::ledger::ThresholdCrossing>>>,
+    ) {
         let ledger = Ledger::at(env.home().join("usage-ledger.sqlite"), None);
         let now = clock.timestamp();
         for lim in limits {
@@ -2737,6 +2750,8 @@ mod live_view_usage_tests {
             SliceSizing::default(),
         );
         charging.may_start(now).unwrap();
+        let recorded_crossings = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded_crossings);
         let run_charging = RunCharging::new(ChargingParts {
             charging,
             identity: identity.clone(),
@@ -2744,9 +2759,21 @@ mod live_view_usage_tests {
             stop,
             journal: test_journal,
             storage_failed: Box::new(|_| Box::pin(async {})),
-            on_crossings: Arc::new(|_| Box::pin(async {})),
+            on_crossings: Arc::new(move |crossed| {
+                let sink = Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock().unwrap().extend(crossed);
+                })
+            }),
         });
-        (ledger, state, identity, run_charging, writer)
+        (
+            ledger,
+            state,
+            identity,
+            run_charging,
+            writer,
+            recorded_crossings,
+        )
     }
 
     fn live_view_limit(scope_kind: &str, scope_id: &str, amount: u64) -> Limit {
@@ -2789,7 +2816,7 @@ mod live_view_usage_tests {
                 live_view_limit(PERSON, "tester", 50),
                 live_view_limit(RUN, "lv-run", 30),
             ];
-            let (ledger, state, _identity, run_charging, writer) =
+            let (ledger, state, _identity, run_charging, writer, _crossings) =
                 make_run_charging(&env, "lv-run", clock, &owner, &limits).await;
 
             let (tabs_tx, _) = watch::channel(vec![page("p1")]);
@@ -2799,6 +2826,7 @@ mod live_view_usage_tests {
                 pause: pause_tx,
                 charging: run_charging.clone(),
                 run_id: RunId::parse("lv-run").unwrap(),
+                start: Start::Answers,
                 frame_senders: Mutex::new(Vec::new()),
             });
             let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
@@ -2886,7 +2914,7 @@ mod live_view_usage_tests {
             let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
             let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
             let limits = [live_view_limit(PERSON, "tester", 3)];
-            let (_ledger, _state, identity, run_charging, writer) =
+            let (_ledger, _state, identity, run_charging, writer, _crossings) =
                 make_run_charging(&env, "lv-cap", clock, &owner, &limits).await;
 
             let (tabs_tx, _) = watch::channel(vec![page("p1")]);
@@ -2896,6 +2924,7 @@ mod live_view_usage_tests {
                 pause: pause_tx,
                 charging: run_charging.clone(),
                 run_id: RunId::parse("lv-cap").unwrap(),
+                start: Start::Answers,
                 frame_senders: Mutex::new(Vec::new()),
             });
             let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
@@ -2942,6 +2971,269 @@ mod live_view_usage_tests {
                     }
                 )),
                 "expected SessionClosed end after live_view Limit reached: {ended_news:?}"
+            );
+        });
+    }
+
+    /// Two concurrent viewers exceeding a 1-second `live_view` Limit in one
+    /// billing step still drain the remaining room to `left == 0`, record the
+    /// 100 % `limit_needs_you` item and 100 % threshold crossing, and block
+    /// new Runs from starting until a person raises the Limit (ADR 0041;
+    /// issue #1009).
+    ///
+    /// Covers: `story:12-58`
+    #[test]
+    fn two_viewers_hitting_a_one_second_live_view_limit_drains_left_to_zero_records_needs_you_and_blocks_restart()
+     {
+        goodfetch_test_support::runtime().block_on(async {
+            let env = TestEnv::new();
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let limits = [live_view_limit(PERSON, "tester", 1)];
+            let (ledger, state, identity, run_charging, writer, crossings) =
+                make_run_charging(&env, "lv-two", clock, &owner, &limits).await;
+
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let (pause_tx, _) = watch::channel(None);
+            let provider: Arc<dyn WatchedSessions> = Arc::new(ChargedSessions {
+                tabs: tabs_tx,
+                pause: pause_tx,
+                charging: run_charging.clone(),
+                run_id: RunId::parse("lv-two").unwrap(),
+                start: Start::Answers,
+                frame_senders: Mutex::new(Vec::new()),
+            });
+            let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+
+            let mut v1 = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            let mut v2 = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "other".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            let _ = v1.news();
+            let _ = v2.news();
+
+            // After 1 second, 2 viewer-seconds are due against a Limit of 1.
+            tick_seconds(clock, 1).await;
+            let stop = identity.stopping().await;
+            let v1_news = v1.news();
+            let v2_news = v2.news();
+
+            drop(v1);
+            drop(v2);
+            live_view.stop().await;
+            let _ = run_charging.give_back(&writer).await;
+
+            let run_live_view: u64 = state
+                .read(|conn| {
+                    conn.prepare_cached(
+                        "SELECT COALESCE(SUM(amount), 0) FROM usage_totals WHERE usage_kind = ?1 AND currency = ''",
+                    )?
+                    .query_row([LIVE_VIEW], |row| row.get::<_, i64>(0))
+                    .map(|v| u64::try_from(v).unwrap_or(0))
+                })
+                .await
+                .unwrap();
+            let usage = ledger.usage(Product::Collie, clock.timestamp()).unwrap();
+            let needs_you = ledger.needs_you_items(clock.timestamp()).unwrap();
+            let saw_100 = crossings.lock().unwrap().iter().any(|c| c.threshold == 100);
+
+            let mut run2 = Charging::new(
+                ledger.clone(),
+                Holder {
+                    run_id: "lv-two-next".to_owned(),
+                    epoch: 1,
+                    folder: env.home().join("runs").join("lv-two-next"),
+                },
+                Placement {
+                    product: Product::Collie,
+                    scopes: vec![LimitScope {
+                        kind: PERSON.to_owned(),
+                        id: "tester".to_owned(),
+                    }],
+                },
+                SliceSizing::default(),
+            );
+            let run2_start = run2.may_start(clock.timestamp());
+
+            writer.stop().await;
+            owner.stop().await;
+
+            assert!(matches!(stop, StopReason::Limit(ref r) if r.usage_kind == LIVE_VIEW));
+            assert!(
+                v1_news.iter().any(|m| matches!(
+                    m,
+                    LiveViewEngineMessage::Ended {
+                        reason: LiveViewEnd::SessionClosed
+                    }
+                )),
+                "v1 should end: {v1_news:?}"
+            );
+            assert!(
+                v2_news.iter().any(|m| matches!(
+                    m,
+                    LiveViewEngineMessage::Ended {
+                        reason: LiveViewEnd::SessionClosed
+                    }
+                )),
+                "v2 should end: {v2_news:?}"
+            );
+            assert_eq!(run_live_view, 1, "drained 1s must be journaled on Run");
+            assert_eq!(usage.len(), 1);
+            assert_eq!((usage[0].charged, usage[0].left), (1, 0));
+            assert_eq!(needs_you.len(), 1, "100% limit_needs_you must be recorded");
+            assert!(saw_100, "100% threshold crossing must fire");
+            assert!(
+                matches!(run2_start, Err(crate::ledger::Refusal::Reached(_))),
+                "new Run must be refused until Limit is raised, got {run2_start:?}"
+            );
+        });
+    }
+
+    /// A viewer that disconnects before a slow `source.start()` completes is
+    /// billed only for whole seconds between its join and leave instants,
+    /// never for time after it left (ADRs 0031, 0041; issue #1009).
+    ///
+    /// Covers: `story:12-58`
+    #[test]
+    fn a_viewer_disconnecting_during_slow_source_start_is_billed_only_its_connected_whole_seconds()
+    {
+        for (run_name, stay_ms, expected_seconds) in
+            [("lv-ghost-0", 200, 0), ("lv-ghost-2", 2_500, 2)]
+        {
+            goodfetch_test_support::runtime().block_on(async {
+                let env = TestEnv::new();
+                let clock =
+                    Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+                let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                let limits = [live_view_limit(PERSON, "tester", 100)];
+                let (ledger, _state, _identity, run_charging, writer, _crossings) =
+                    make_run_charging(&env, run_name, clock, &owner, &limits).await;
+
+                let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+                let (pause_tx, _) = watch::channel(None);
+                let provider: Arc<dyn WatchedSessions> = Arc::new(ChargedSessions {
+                    tabs: tabs_tx,
+                    pause: pause_tx,
+                    charging: run_charging.clone(),
+                    run_id: RunId::parse(run_name).unwrap(),
+                    start: Start::Delayed(Duration::from_millis(3_500), clock),
+                    frame_senders: Mutex::new(Vec::new()),
+                });
+                let live_view =
+                    LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+
+                let viewer = live_view
+                    .watch(
+                        &session(),
+                        screen(800, 600, 1.0),
+                        10,
+                        Tiers::Any,
+                        "tester".to_owned(),
+                        ControlTimings::default(),
+                    )
+                    .unwrap();
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                clock.sleep(Duration::from_millis(stay_ms)).await;
+                drop(viewer);
+                // Let the slow 3.5s start finish and the feed retire.
+                clock.sleep(Duration::from_secs(5)).await;
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+
+                live_view.stop().await;
+                let _ = run_charging.give_back(&writer).await;
+                let usage = ledger.usage(Product::Collie, clock.timestamp()).unwrap();
+                writer.stop().await;
+                owner.stop().await;
+
+                assert_eq!(
+                    usage[0].charged, expected_seconds,
+                    "run {run_name} connected {stay_ms}ms during 3.5s start should bill {expected_seconds}s"
+                );
+            });
+        }
+    }
+
+    /// A non-Limit `ChargeError` (such as a stopped Run-state journal writer)
+    /// ends the Live view feed fail-closed instead of streaming uncharged
+    /// (ADRs 0031, 0041; issue #1009).
+    ///
+    /// Covers: `story:12-58`
+    #[test]
+    fn a_non_limit_live_view_charge_error_ends_the_feed_fail_closed() {
+        goodfetch_test_support::runtime().block_on(async {
+            let env = TestEnv::new();
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let limits = [live_view_limit(PERSON, "tester", 100)];
+            let (_ledger, _state, _identity, run_charging, writer, _crossings) =
+                make_run_charging(&env, "lv-fail-closed", clock, &owner, &limits).await;
+
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let (pause_tx, _) = watch::channel(None);
+            let provider: Arc<dyn WatchedSessions> = Arc::new(ChargedSessions {
+                tabs: tabs_tx,
+                pause: pause_tx,
+                charging: run_charging.clone(),
+                run_id: RunId::parse("lv-fail-closed").unwrap(),
+                start: Start::Answers,
+                frame_senders: Mutex::new(Vec::new()),
+            });
+            let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+
+            let mut viewer = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let _ = viewer.news();
+
+            // Stop the Run state writer so the next charge fails with
+            // `ChargeError::State(...)` (not a Limit refusal).
+            writer.stop().await;
+
+            tick_seconds(clock, 1).await;
+            let ended_news = viewer.news();
+
+            drop(viewer);
+            live_view.stop().await;
+            owner.stop().await;
+
+            assert!(
+                ended_news.iter().any(|msg| matches!(
+                    msg,
+                    LiveViewEngineMessage::Ended {
+                        reason: LiveViewEnd::SessionClosed
+                    }
+                )),
+                "feed must end fail-closed on non-Limit ChargeError: {ended_news:?}"
             );
         });
     }

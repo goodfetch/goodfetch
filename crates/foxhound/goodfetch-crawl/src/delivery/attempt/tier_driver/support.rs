@@ -211,6 +211,9 @@ pub(super) fn map_browser_open_error(
             revisit_meta: None,
         };
     }
+    if super::super::is_limit_stop_error(error.code()) {
+        return Unserved::from(Answer::Released);
+    }
     Unserved::from(failed(error))
 }
 

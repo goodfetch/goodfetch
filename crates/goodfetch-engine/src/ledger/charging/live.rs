@@ -313,6 +313,90 @@ impl RunCharging {
             .map(drop)
     }
 
+    /// Charges `amount` of elapsed continuous Usage (`live_view` seconds or
+    /// `browser_time` milliseconds) through the held-Slice fast path (0 SQL /
+    /// 0 opens when covered, ADR 0140's E3); when a Limit refuses `amount`
+    /// because `0 < left < amount`, drains the remaining room down to
+    /// `left == 0`, journals that drained Usage and dispatches its 100 %
+    /// threshold crossing before asking the Run to stop, so `limit_needs_you`
+    /// fires and `may_start` refuses restarts until `usage.raise` (ADR 0041;
+    /// issue #1009).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunCharging::charge`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`RunCharging::charge`]'s.
+    pub async fn charge_elapsed(&self, usage_kind: &str, amount: u64) -> Result<(), ChargeError> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let place = self.0.state.reserve().await?;
+        let now = self.now();
+        let epoch = self.0.state.epoch();
+        let journal = self.0.journal;
+        let kind = usage_kind.to_owned();
+        let changed = self
+            .on_charging(
+                place,
+                move |charging, place| match charging.charge_held(usage_kind, amount, now) {
+                    Some(charged) => Ok((
+                        Ok(()),
+                        journaled(journal, charging, place, epoch, charged),
+                        Vec::new(),
+                    )),
+                    None => Err(place),
+                },
+                move |charging, place| {
+                    let (outcome, mut crossings) =
+                        charging.charge_with_crossings(&kind, amount, now);
+                    match outcome {
+                        Ok(charged) => (
+                            Ok(()),
+                            journaled(journal, charging, place, epoch, charged),
+                            crossings,
+                        ),
+                        Err(Refusal::Reached(reached)) => {
+                            let (drained, more_crossings) =
+                                charging.drain_remaining(&kind, amount, now);
+                            crossings.extend(more_crossings);
+                            let journaling = drained.and_then(|charged| {
+                                journaled(journal, charging, place, epoch, charged)
+                            });
+                            (Err(Refusal::Reached(reached)), journaling, crossings)
+                        }
+                        Err(other) => (Err(other), None, crossings),
+                    }
+                },
+            )
+            .await;
+        match changed {
+            None => Ok(()),
+            Some((Ok(()), journaling, crossings)) => {
+                if let Some(journaling) = journaling {
+                    journaling.await?;
+                }
+                if !crossings.is_empty() {
+                    (self.0.on_crossings)(crossings).await;
+                }
+                Ok(())
+            }
+            Some((Err(refusal), journaling, crossings)) => {
+                if let Some(journaling) = journaling
+                    && let Err(error) = journaling.await
+                {
+                    tracing::warn!(%error, usage_kind, "could not journal drained Usage before Limit stop");
+                }
+                if !crossings.is_empty() {
+                    (self.0.on_crossings)(crossings).await;
+                }
+                Err(self.refused(refusal).await)
+            }
+        }
+    }
+
     /// Charges `amount` of `usage_kind` as [`RunCharging::charge`] does,
     /// and counts it under `part` of the kind in the Run's Usage, such as
     /// the proxy kind of `proxy_bytes` (ADR 0021), in the same run-state

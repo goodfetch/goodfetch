@@ -63,48 +63,10 @@ impl Primitives for ReachedLimits {
     }
 
     fn changes(&self, context: &SourceContext) -> Changes {
-        let storage = Some(context.storage());
-        let ledger_changes = context.ledger.subscribe_changes();
-        let needs_you = context.ledger.subscribe_needs_you();
-        Changes(
-            futures_util::stream::unfold(
-                (storage, ledger_changes, needs_you),
-                |(mut storage, mut ledger_changes, mut needs_you)| async move {
-                    loop {
-                        tokio::select! {
-                            changed = async {
-                                storage
-                                    .as_mut()
-                                    .expect("invariant: guarded by `if storage.is_some()`")
-                                    .changed()
-                                    .await
-                            }, if storage.is_some() => {
-                                if changed.is_ok() {
-                                    return Some(((), (storage, ledger_changes, needs_you)));
-                                }
-                                storage = None;
-                            }
-                            changed = ledger_changes.recv() => {
-                                match changed {
-                                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                        return Some(((), (storage, ledger_changes, needs_you)));
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                                }
-                            }
-                            changed = needs_you.recv() => {
-                                match changed {
-                                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                        return Some(((), (storage, ledger_changes, needs_you)));
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                                }
-                            }
-                        }
-                    }
-                },
-            )
-            .boxed(),
+        limit_changes_stream(
+            context.storage(),
+            context.ledger.subscribe_changes(),
+            context.ledger.subscribe_needs_you(),
         )
     }
 }
@@ -166,50 +128,63 @@ impl Primitives for RunsStopped {
     }
 
     fn changes(&self, context: &SourceContext) -> Changes {
-        let storage = Some(context.storage());
-        let ledger_changes = context.ledger.subscribe_changes();
-        let run_index_writes = context.run_index.subscribe_writes();
-        Changes(
-            futures_util::stream::unfold(
-                (storage, ledger_changes, run_index_writes),
-                |(mut storage, mut ledger_changes, mut run_index_writes)| async move {
-                    loop {
-                        tokio::select! {
-                            changed = async {
-                                storage
-                                    .as_mut()
-                                    .expect("invariant: guarded by `if storage.is_some()`")
-                                    .changed()
-                                    .await
-                            }, if storage.is_some() => {
-                                if changed.is_ok() {
-                                    return Some(((), (storage, ledger_changes, run_index_writes)));
-                                }
-                                storage = None;
+        limit_changes_stream(
+            context.storage(),
+            context.ledger.subscribe_changes(),
+            context.run_index.subscribe_writes(),
+        )
+    }
+}
+
+/// Wakes a Limit "Needs you" source whenever storage samples advance, the
+/// Usage ledger changes, or a source-specific broadcast (`needs_you` or Run
+/// index writes) fires, continuing cleanly when the governor is unsampled and
+/// drops its storage sender.
+fn limit_changes_stream<T: Clone + Send + 'static>(
+    storage: tokio::sync::watch::Receiver<std::sync::Arc<crate::governor::StorageSample>>,
+    ledger_changes: tokio::sync::broadcast::Receiver<()>,
+    extra: tokio::sync::broadcast::Receiver<T>,
+) -> Changes {
+    Changes(
+        futures_util::stream::unfold(
+            (Some(storage), ledger_changes, extra),
+            |(mut storage, mut ledger_changes, mut extra)| async move {
+                loop {
+                    tokio::select! {
+                        changed = async {
+                            storage
+                                .as_mut()
+                                .expect("invariant: guarded by `if storage.is_some()`")
+                                .changed()
+                                .await
+                        }, if storage.is_some() => {
+                            if changed.is_ok() {
+                                return Some(((), (storage, ledger_changes, extra)));
                             }
-                            changed = ledger_changes.recv() => {
-                                match changed {
-                                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                        return Some(((), (storage, ledger_changes, run_index_writes)));
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                            storage = None;
+                        }
+                        changed = ledger_changes.recv() => {
+                            match changed {
+                                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    return Some(((), (storage, ledger_changes, extra)));
                                 }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                             }
-                            changed = run_index_writes.recv() => {
-                                match changed {
-                                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                        return Some(((), (storage, ledger_changes, run_index_writes)));
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                        changed = extra.recv() => {
+                            match changed {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    return Some(((), (storage, ledger_changes, extra)));
                                 }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                             }
                         }
                     }
-                },
-            )
-            .boxed(),
+                }
+            },
         )
-    }
+        .boxed(),
+    )
 }
 
 /// The items of the Runs of `rows` whose Limit `ledger` says still holds

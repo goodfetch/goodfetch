@@ -33,9 +33,10 @@ use goodfetch_protocol::page::{
     TooManyRedirectsDetails,
 };
 
-use goodfetch_protocol::run::StopReason;
+use goodfetch_protocol::run::{NotUnderstoodLimit, StopReason};
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
+use goodfetch_protocol::usage::LIMIT_NOT_UNDERSTOOD;
 use serde_json::json;
 
 use crate::page_value::Refusal as GateRefusal;
@@ -333,11 +334,43 @@ fn cancelled_for(by: CancelledBy, closed: ClosedValue, person: Option<String>) -
 pub(crate) fn run_stopped(run: &RunIdentity) -> CallError {
     match run.stopping().now_or_never() {
         Some(StopReason::Limit(reached)) => limit_reached(&reached),
+        Some(StopReason::LimitNotUnderstood(limit)) => stop_limit_not_understood(&limit),
         Some(StopReason::Abort { by, person }) => {
             cancelled_for(by.into(), ClosedValue::Run, person)
         }
         _ => cancelled(CancelledBy::Program, ClosedValue::Run),
     }
+}
+
+/// Whether `run` has already been asked to stop because of a Limit
+/// (`Limit` or `LimitNotUnderstood`, ADR 0041; issue #1009).
+pub(crate) fn is_limit_stopping(run: &RunIdentity) -> bool {
+    matches!(
+        run.stop_reason(),
+        Some(StopReason::Limit(_) | StopReason::LimitNotUnderstood(_))
+    )
+}
+
+/// Waits until `run` is asked to stop for a Limit (`Limit` or
+/// `LimitNotUnderstood`) and returns its typed [`CallError`], pending forever
+/// on any non-Limit stop reason (ADR 0041; issue #1009).
+pub(crate) async fn wait_limit_stop(run: &RunIdentity) -> CallError {
+    match run.stopping().await {
+        StopReason::Limit(reached) => limit_reached(&reached),
+        StopReason::LimitNotUnderstood(limit) => stop_limit_not_understood(&limit),
+        _ => std::future::pending().await,
+    }
+}
+
+fn stop_limit_not_understood(limit: &NotUnderstoodLimit) -> CallError {
+    CallError::new(
+        &LIMIT_NOT_UNDERSTOOD,
+        format!(
+            "A newer engine set a {} Limit on {} that this engine cannot evaluate; upgrade it.",
+            limit.scope.kind, limit.usage_kind
+        ),
+        &json!({ "limit": limit }),
+    )
 }
 
 /// `internal` for an event the table of `object` refused in a state that

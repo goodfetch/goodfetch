@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use goodfetch_engine::CallError;
 use goodfetch_engine::live_view::{HandBackOutcome, WatchedPause, Watching};
 use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
+use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::LiveViewPauseAnswer;
 use goodfetch_protocol::needs_you::NeedsYouItem;
@@ -23,7 +24,6 @@ use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::run::{EngineStep, PauseOrigin, RunId};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
 
 use crate::cdp::live_view::{SessionPauseAnswering, WatchedTabs};
 use crate::sync::{AtomicU64, Mutex, Ordering};
@@ -59,7 +59,7 @@ pub(super) struct PauseRegistration {
     pub(super) since: SystemTime,
     pub(super) deadline: Option<SystemTime>,
     pub(super) consent_domain: Option<String>,
-    pub(super) run_stopping: CancellationToken,
+    pub(super) run: RunIdentity,
 }
 
 pub(super) struct ActivePauseEntry {
@@ -73,7 +73,7 @@ pub(super) struct ActivePauseEntry {
     since: SystemTime,
     deadline: Option<SystemTime>,
     consent_domain: Option<String>,
-    run_stopping: CancellationToken,
+    run: RunIdentity,
     sender: mpsc::Sender<AnswerRequest>,
 }
 
@@ -207,7 +207,7 @@ impl ActivePauses {
             since: registration.since,
             deadline: registration.deadline,
             consent_domain: registration.consent_domain,
-            run_stopping: registration.run_stopping,
+            run: registration.run,
             sender: tx,
         };
         self.inner.entries.lock().insert(pause_id.clone(), entry);
@@ -276,7 +276,9 @@ impl ActivePauses {
             .entries
             .lock()
             .values()
-            .filter(|entry| !entry.run_stopping.is_cancelled())
+            .filter(|entry| {
+                !entry.run.owner().is_cancelled() && !crate::errors::is_limit_stopping(&entry.run)
+            })
             .map(ActivePauseEntry::to_needs_you_item)
             .collect();
         items.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.id.cmp(&b.id)));

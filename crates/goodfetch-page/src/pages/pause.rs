@@ -1097,7 +1097,7 @@ async fn wait_for_resolution(
             since,
             deadline: deadline_at,
             consent_domain,
-            run_stopping: page.run.identity.owner().child_token(),
+            run: page.run.identity.clone(),
         },
         watched,
     );
@@ -1110,12 +1110,14 @@ async fn wait_for_resolution(
         since,
     );
 
+    let mut limit_stop_fut = std::pin::pin!(crate::errors::wait_limit_stop(&page.run.identity));
     let mut until_fut = std::pin::pin!(wait_until_opt(page, form, compiled_until));
     let mut timer_fut = std::pin::pin!(wait_deadline_opt(page, deadline));
 
     loop {
         tokio::select! {
             biased;
+            error = &mut limit_stop_fut => return Err(error),
             matched = &mut until_fut => {
                 matched?;
                 let waited = millis(page.clock.now() - pause_started);

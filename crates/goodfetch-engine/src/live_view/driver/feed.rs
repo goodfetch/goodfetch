@@ -29,8 +29,8 @@ use super::super::{
     WatchedPause,
 };
 use super::{
-    FeedCommand, Frame, Kept, MAX_FELL_BEHIND_RESTARTS, Showing, Viewers, permission_denied,
-    protocol_take_outcome, release_reason_name, sleep_until_opt,
+    FeedCommand, Frame, Kept, LeftViewer, MAX_FELL_BEHIND_RESTARTS, Showing, Viewers,
+    permission_denied, protocol_take_outcome, release_reason_name, sleep_until_opt,
 };
 use crate::audit::Origin;
 use crate::call_error::CallError;
@@ -55,6 +55,9 @@ pub(super) struct Feed {
     pub(super) charging: Option<RunCharging>,
     /// Next 1-second billing deadline for each connected viewer.
     pub(super) viewer_ticks: BTreeMap<u64, Instant>,
+    /// Whole viewer-seconds accrued by recently departed viewers up to their
+    /// disconnect instant, awaiting flush on the next charge step.
+    pub(super) departed_due: u64,
     /// Set once a `live_view` Usage charge failed or hit a Limit so the feed
     /// makes no further charges.
     pub(super) charging_stopped: bool,
@@ -74,6 +77,7 @@ pub(super) struct Feed {
     /// How many frames it published, which numbers the next.
     pub(super) frames: u64,
     pub(super) viewers: watch::Receiver<Viewers>,
+    pub(super) viewers_tx: Arc<watch::Sender<Viewers>>,
     pub(super) showing: watch::Sender<Showing>,
     pub(super) pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
     pub(super) input_dispatcher: Option<Arc<dyn LiveViewInputDispatcher>>,
@@ -122,6 +126,7 @@ impl Feed {
         let clock = self.kept.inner.clock;
         loop {
             self.sync_joined_viewers();
+            self.sync_left_viewers().await;
             if self.charge_due_viewer_seconds().await {
                 return Some(LiveViewEnd::SessionClosed);
             }
@@ -130,11 +135,15 @@ impl Feed {
                 self.handle_command(command).await;
             }
             self.sync_left_viewers().await;
-            let size = FrameSize::filling(self.viewers.borrow().values().map(|v| &v.screen));
+            if self.charge_due_viewer_seconds().await {
+                return Some(LiveViewEnd::SessionClosed);
+            }
+            let size = FrameSize::filling(self.viewers.borrow().active.values().map(|v| &v.screen));
             let Some(size) = size else {
                 self.stop_capture().await;
                 if self.kept.retire() {
                     self.sync_left_viewers().await;
+                    let _ = self.charge_due_viewer_seconds().await;
                     return None;
                 }
                 continue;
@@ -156,7 +165,13 @@ impl Feed {
                     self.handle_command(command).await;
                     continue;
                 }
+                // Process viewer joins/departures before billing timers so a
+                // viewer that disconnected during a slow capture start is never
+                // billed for post-disconnect time (ADRs 0031, 0041; #1009).
+                _ = self.viewers.changed() => continue,
                 () = sleep_until_opt(clock, next_charge_at), if next_charge_at.is_some() => {
+                    self.sync_joined_viewers();
+                    self.sync_left_viewers().await;
                     if self.charge_due_viewer_seconds().await {
                         return Some(LiveViewEnd::SessionClosed);
                     }
@@ -190,8 +205,6 @@ impl Feed {
                     self.handle_pause_change(changed.is_ok()).await;
                     continue;
                 }
-                // Its sender is the entry's, which this feed removes.
-                _ = self.viewers.changed() => continue,
                 next = self.source.next(), if self.capturing.is_some() => next,
             };
             match next {
@@ -269,34 +282,70 @@ impl Feed {
         let joined: Vec<_> = {
             let current = self.viewers.borrow();
             current
+                .active
                 .iter()
                 .filter(|(id, _)| !self.mailboxes.contains_key(id))
-                .map(|(&id, viewer)| (id, viewer.holder.clone(), viewer.mailbox.clone()))
+                .map(|(&id, viewer)| {
+                    (
+                        id,
+                        viewer.holder.clone(),
+                        viewer.mailbox.clone(),
+                        viewer.joined_at,
+                    )
+                })
                 .collect()
         };
-        let joined_tick = (self.charging.is_some() && !self.charging_stopped)
-            .then(|| saturating_deadline(self.kept.inner.clock.now(), LIVE_VIEW_TICK));
-        for (viewer, holder, mailbox) in joined {
+        let track_ticks = self.charging.is_some() && !self.charging_stopped;
+        for (viewer, holder, mailbox, joined_at) in joined {
             if self.control_lock.holder().is_some() || self.waiting_after_release {
                 Self::deliver_notice(viewer, &mailbox, self.control_message_for(viewer));
             }
             self.mailboxes.insert(viewer, (holder, mailbox));
-            if let Some(next_at) = joined_tick {
-                self.viewer_ticks.insert(viewer, next_at);
+            if track_ticks {
+                self.viewer_ticks
+                    .insert(viewer, saturating_deadline(joined_at, LIVE_VIEW_TICK));
             }
         }
     }
 
     async fn sync_left_viewers(&mut self) {
-        let left: Vec<_> = {
-            let current = self.viewers.borrow_and_update();
-            self.mailboxes
-                .keys()
-                .filter(|id| !current.contains_key(id))
-                .copied()
-                .collect()
-        };
-        for viewer in left {
+        let _ = self.viewers.borrow_and_update();
+        let mut departed: Vec<LeftViewer> = Vec::new();
+        let mut active_ids: BTreeSet<u64> = BTreeSet::new();
+        self.viewers_tx.send_if_modified(|viewers| {
+            departed = std::mem::take(&mut viewers.left);
+            active_ids = viewers.active.keys().copied().collect();
+            false
+        });
+        let billing_active = self.charging.is_some() && !self.charging_stopped;
+        for LeftViewer {
+            id,
+            joined_at,
+            left_at,
+        } in departed
+        {
+            let next_at = self
+                .viewer_ticks
+                .remove(&id)
+                .unwrap_or_else(|| saturating_deadline(joined_at, LIVE_VIEW_TICK));
+            if billing_active && left_at >= next_at {
+                let ahead = left_at.saturating_duration_since(next_at);
+                let ticks = 1_u64.saturating_add(ahead.as_secs());
+                self.departed_due = self.departed_due.saturating_add(ticks);
+            }
+            if let Some((holder, _)) = self.mailboxes.remove(&id) {
+                let _ = self
+                    .apply_lock_event(ControlLockEvent::ViewerLeft(holder), None)
+                    .await;
+            }
+        }
+        let missing: Vec<u64> = self
+            .mailboxes
+            .keys()
+            .filter(|id| !active_ids.contains(id))
+            .copied()
+            .collect();
+        for viewer in missing {
             self.viewer_ticks.remove(&viewer);
             if let Some((holder, _)) = self.mailboxes.remove(&viewer) {
                 let _ = self
@@ -313,19 +362,20 @@ impl Feed {
         self.viewer_ticks.values().min().copied()
     }
 
-    /// Charges every elapsed whole viewer-second across connected viewers
-    /// through the Run's [`RunCharging`] (`ledger::charging`, ADR 0140's E3).
-    /// Returns `true` when a Limit refused the charge (stopping the Run) so
-    /// the feed ends immediately instead of streaming past the Limit.
+    /// Charges every elapsed whole viewer-second across connected (and
+    /// recently departed up to their disconnect instant) viewers through the
+    /// Run's [`RunCharging`] (`ledger::charging`, ADR 0140's E3).
+    /// Returns `true` on any [`ChargeError`] (fail-closed) so the feed ends
+    /// immediately instead of streaming past a Limit or uncharged.
     async fn charge_due_viewer_seconds(&mut self) -> bool {
         let Some(charging) = self.charging.clone() else {
             return false;
         };
-        if self.charging_stopped || self.viewer_ticks.is_empty() {
+        if self.charging_stopped || (self.viewer_ticks.is_empty() && self.departed_due == 0) {
             return false;
         }
         let now = self.kept.inner.clock.now();
-        let mut due: u64 = 0;
+        let mut due = std::mem::take(&mut self.departed_due);
         for next_at in self.viewer_ticks.values_mut() {
             if now >= *next_at {
                 let ahead = now.saturating_duration_since(*next_at);
@@ -337,7 +387,7 @@ impl Feed {
         if due == 0 {
             return false;
         }
-        match charging.charge(LIVE_VIEW, due).await {
+        match charging.charge_elapsed(LIVE_VIEW, due).await {
             Ok(()) => false,
             Err(error @ ChargeError::Refused(Refusal::Reached(_) | Refusal::NotUnderstood(_))) => {
                 tracing::debug!(%error, seconds = due, "Live view Usage Limit reached; ending feed");
@@ -345,9 +395,9 @@ impl Feed {
                 true
             }
             Err(error) => {
-                tracing::debug!(%error, seconds = due, "Live view Usage charge failed");
+                tracing::warn!(%error, seconds = due, "Live view Usage charge failed; ending feed");
                 self.charging_stopped = true;
-                false
+                true
             }
         }
     }

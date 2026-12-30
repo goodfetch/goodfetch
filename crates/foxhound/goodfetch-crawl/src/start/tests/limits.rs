@@ -574,3 +574,360 @@ fn resuming_a_timed_out_crawl_uses_a_fresh_timeout_clock() {
         "first={first_report:#?}\nshort={resumed_short:#?}\nsecond={second_report:#?}\nnull={resumed_null:#?}\nfinal={final_report:#?}"
     );
 }
+
+/// A Foxhound crawl (`EndedBy::Driver`) with a waiting Human pause does not
+/// deadlock when a `browser_time` Limit is reached: `page.pause` ends with
+/// `limit_reached`, the paused attempt releases its work item back to
+/// `pending`, the crawl stops with `StopReason::Limit(browser_time)` and
+/// `left == 0`, and "Needs you" replaces `human_pause` with
+/// `run_stopped_by_limit` (ADRs 0031, 0041, 0092; issue #1009).
+///
+/// Covers: `story:12-58`
+#[test]
+fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit_is_reached() {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::politeness::PolitenessOptions;
+    use goodfetch_engine::secrets::Keychain;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    struct NoBlocks;
+    impl goodfetch_page::blocks::BlockClassifier for NoBlocks {
+        fn classify(
+            &self,
+            _response: &goodfetch_protocol::page::PageResponse,
+            _party: goodfetch_page::blocks::Party,
+            _markup: &str,
+        ) -> Option<goodfetch_page::blocks::Block> {
+            None
+        }
+    }
+
+    let env = TestEnv::new();
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let tiers = super::tiers();
+    let page_contrib = goodfetch_page::contribution_with(
+        (
+            Vec::new(),
+            goodfetch_page::Launcher::cdp_endpoint(fake.url(), None),
+        ),
+        goodfetch_page::page_value::ProgramPages,
+        Arc::new(NoBlocks),
+    );
+    let engine = Engine::new(
+        Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+            channel: Channel::CratesIo,
+        },
+        &Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(page_contrib)
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_session_pool::contribution())
+            .with(goodfetch_dataset::contribution(crate::url_of))
+            .with(crate::start::contribution(
+                tiers,
+                goodfetch_sink::Sinks::new(),
+            )),
+    )
+    .unwrap()
+    .with_metrics(Metrics::none());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: test runtime starts");
+
+    rt.block_on(async {
+        let clock = Clock::system();
+        let (network, dialer) = transport::in_memory();
+        let mut environment: BTreeMap<OsString, OsString> = BTreeMap::new();
+        environment.insert(OsString::from("USER"), OsString::from("tester"));
+        let deps = Dependencies {
+            environment,
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_path_buf()),
+            clock,
+            entropy: Entropy::seeded(1009),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+
+        let driver = async {
+            async fn send_json(
+                writer: &mut goodfetch_engine::transport::ConnectionWriter,
+                value: &Value,
+            ) {
+                let mut line = value.to_string();
+                line.push('\n');
+                writer.write_all(line.as_bytes()).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+
+            async fn next_json(
+                lines: &mut tokio::io::Lines<BufReader<goodfetch_engine::transport::ConnectionReader>>,
+            ) -> Value {
+                let raw = lines.next_line().await.unwrap().unwrap();
+                serde_json::from_str(&raw).unwrap()
+            }
+
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut next_id = 0_u64;
+
+            let mut send_req = |method: &str, params: Value| -> (u64, Value) {
+                next_id += 1;
+                let id = next_id;
+                (
+                    id,
+                    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                )
+            };
+
+            let (id, msg) = send_req(
+                "hello",
+                json!({
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": "1.4.0",
+                }),
+            );
+            send_json(&mut writer, &msg).await;
+            let hello = next_json(&mut lines).await;
+            assert_eq!(hello["id"], json!(id), "{hello}");
+
+            let (id, msg) = send_req(
+                "usage.set",
+                json!({
+                    "scope": "person",
+                    "usage_kind": "browser_time",
+                    "amount": 1_500,
+                }),
+            );
+            send_json(&mut writer, &msg).await;
+            let set = next_json(&mut lines).await;
+            assert!(set["id"] == json!(id) && set.get("result").is_some(), "{set}");
+
+            let (id, msg) = send_req(
+                "crawl.start",
+                super::as_sent(
+                    "crawl.start",
+                    json!({
+                        "run_id": "crawl-pause-bt",
+                        "seeds": seeds(2),
+                        "labels": { "page": {} },
+                        "settings": {
+                            "browser": { "headless": false },
+                            "timeout": { "handler": 60_000 },
+                            "crawl": { "handler": { "concurrency": 1 } },
+                        },
+                    }),
+                ),
+            );
+            send_json(&mut writer, &msg).await;
+            let started = loop {
+                let m = next_json(&mut lines).await;
+                if m["id"] == json!(id) {
+                    break m;
+                }
+            };
+            assert!(started.get("result").is_some(), "{started}");
+
+            // Start `run.finish` concurrently while driving the crawl handler.
+            let (finish_id, finish_msg) = send_req(
+                "run.finish",
+                json!({ "run_id": "crawl-pause-bt" }),
+            );
+            send_json(&mut writer, &finish_msg).await;
+
+            // Wait for `crawl_request.handle`, open a page on the crawl Run,
+            // enter a long `page.pause`, verify `human_pause` appears, and
+            // propagate `page.pause`'s `limit_reached` error back to the crawl.
+            let mut handle_req_id: Option<Value> = None;
+            let mut new_page_id: Option<u64> = None;
+            let mut pause_req_id: Option<u64> = None;
+            let mut pause_reply: Option<Value> = None;
+            let mut seen_human_pause = false;
+
+            let report = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let msg = next_json(&mut lines).await;
+                    if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+                        handle_req_id = Some(msg["id"].clone());
+                        let (req_id, req) = send_req(
+                            "run.new_page",
+                            json!({ "run_id": "crawl-pause-bt" }),
+                        );
+                        new_page_id = Some(req_id);
+                        send_json(&mut writer, &req).await;
+                    } else if new_page_id.is_some_and(|id| msg["id"] == json!(id)) {
+                        assert!(msg.get("result").is_some(), "run.new_page failed: {msg}");
+                        let page_id = msg["result"]["page_id"].as_str().unwrap().to_owned();
+                        let (req_id, req) = send_req(
+                            "page.pause",
+                            json!({
+                                "page_id": page_id,
+                                "reason": "foxhound waiting pause under browser_time limit",
+                                "timeout": 60_000,
+                            }),
+                        );
+                        pause_req_id = Some(req_id);
+                        send_json(&mut writer, &req).await;
+                        let (_, list_req) = send_req(
+                            "needs_you.list",
+                            json!({ "kinds": ["human_pause"] }),
+                        );
+                        send_json(&mut writer, &list_req).await;
+                    } else if pause_req_id.is_some_and(|id| msg["id"] == json!(id)) {
+                        pause_reply = Some(msg.clone());
+                        let hid = handle_req_id.take().expect("handler request in flight");
+                        let err = msg["error"].clone();
+                        send_json(
+                            &mut writer,
+                            &json!({ "jsonrpc": "2.0", "id": hid, "error": err }),
+                        )
+                        .await;
+                    } else if msg["id"] == json!(finish_id) {
+                        break msg;
+                    } else if let Some(items) = msg["result"]["items"].as_array() {
+                        if items.iter().any(|i| {
+                            i["kind"] == json!("human_pause")
+                                && i["run"] == json!("crawl-pause-bt")
+                        }) {
+                            seen_human_pause = true;
+                        } else if pause_reply.is_none() {
+                            clock.sleep(Duration::from_millis(20)).await;
+                            let (_, list_req) = send_req(
+                                "needs_you.list",
+                                json!({ "kinds": ["human_pause"] }),
+                            );
+                            send_json(&mut writer, &list_req).await;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("Foxhound crawl must not deadlock when browser_time Limit hits during waiting Human pause");
+
+            let pause_reply = pause_reply
+                .unwrap_or_else(|| panic!("page.pause should reply before run.finish: {report}"));
+            assert_eq!(
+                pause_reply["error"]["data"]["code"],
+                json!("limit_reached"),
+                "waiting pause should end with limit_reached: {pause_reply}"
+            );
+            assert_eq!(
+                pause_reply["error"]["data"]["usage_kind"],
+                json!("browser_time"),
+                "{pause_reply}"
+            );
+            assert!(seen_human_pause, "expected active human_pause item");
+            assert_eq!(report["result"]["lifecycle"], json!("stopped"), "{report}");
+            assert_eq!(
+                report["result"]["completeness"],
+                json!("incomplete"),
+                "{report}"
+            );
+            assert_eq!(
+                report["result"]["stop_reason"]["kind"],
+                json!("limit"),
+                "{report}"
+            );
+            assert_eq!(
+                report["result"]["stop_reason"]["usage_kind"],
+                json!("browser_time"),
+                "{report}"
+            );
+
+            // Both seeds remain pending (released, not failed) so resume can finish them.
+            let states: Vec<String> = work_items(&run_file(&env, "crawl-pause-bt"))
+                .into_iter()
+                .map(|(_, state, _, _)| state)
+                .collect();
+            assert_eq!(
+                states,
+                vec!["pending".to_owned(), "pending".to_owned()],
+                "paused work item must be released back to pending"
+            );
+
+            // Needs you replaces `human_pause` with `run_stopped_by_limit` and lists 100% `limit_reached`.
+            let (id, msg) = send_req(
+                "needs_you.list",
+                json!({ "kinds": ["human_pause", "run_stopped_by_limit", "limit_reached"] }),
+            );
+            send_json(&mut writer, &msg).await;
+            let listed = loop {
+                let m = next_json(&mut lines).await;
+                if m["id"] == json!(id) {
+                    break m;
+                }
+            };
+            let items = listed["result"]["items"].as_array().unwrap();
+            assert!(
+                !items.iter().any(|i| i["kind"] == json!("human_pause")),
+                "human_pause must be gone after Limit stop: {listed}"
+            );
+            assert!(
+                items.iter().any(|i| {
+                    i["kind"] == json!("run_stopped_by_limit")
+                        && i["run"] == json!("crawl-pause-bt")
+                }),
+                "run_stopped_by_limit must be listed: {listed}"
+            );
+            assert!(
+                items.iter().any(|i| {
+                    i["kind"] == json!("limit_reached")
+                        && i["details"]["limit"]["usage_kind"] == json!("browser_time")
+                }),
+                "100% limit_reached must be listed: {listed}"
+            );
+
+            let (id, msg) = send_req("usage.list", json!({}));
+            send_json(&mut writer, &msg).await;
+            let usage = loop {
+                let m = next_json(&mut lines).await;
+                if m["id"] == json!(id) {
+                    break m;
+                }
+            };
+            let bt = usage["result"]["limits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["limit"]["usage_kind"] == json!("browser_time"))
+                .expect("browser_time limit");
+            assert_eq!(
+                (&bt["charged"], &bt["left"]),
+                (&json!(1_500), &json!(0)),
+                "browser_time Limit must be fully drained to left=0: {usage}"
+            );
+
+            let _ = writer.shutdown().await;
+        };
+
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver,
+        );
+        ended.expect("Foxhound engine ended cleanly");
+    });
+    fake.shutdown();
+}

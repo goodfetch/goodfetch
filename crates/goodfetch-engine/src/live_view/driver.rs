@@ -50,10 +50,25 @@ struct ActiveViewer {
     screen: LiveViewScreen,
     holder: Holder,
     mailbox: mpsc::Sender<LiveViewEngineMessage>,
+    joined_at: Instant,
 }
 
-/// The active viewers that watch one Session, by viewer connection ID.
-type Viewers = BTreeMap<u64, ActiveViewer>;
+/// Departure record captured at the exact instant a [`Viewing`] drops so the
+/// feed bills only whole seconds between join and leave (ADRs 0031, 0041).
+#[derive(Clone, Copy)]
+pub(super) struct LeftViewer {
+    pub(super) id: u64,
+    pub(super) joined_at: Instant,
+    pub(super) left_at: Instant,
+}
+
+/// The active viewers watching one Session and any departures not yet drained
+/// by its [`Feed`].
+#[derive(Default)]
+struct Viewers {
+    active: BTreeMap<u64, ActiveViewer>,
+    left: Vec<LeftViewer>,
+}
 
 /// A Daemon's Live view; clones are the same one.
 #[derive(Clone)]
@@ -102,6 +117,7 @@ impl Watches {
         screen: LiveViewScreen,
         limit: u64,
         person: String,
+        clock: Clock,
     ) -> Option<Result<Viewing, NotWatched>> {
         let watch = self.open.get(session)?;
         let (mailbox_tx, mailbox_rx) = mpsc::channel(VIEWER_MAILBOX_CAPACITY);
@@ -109,17 +125,18 @@ impl Watches {
             screen,
             holder: Holder::new(viewer, person.clone()),
             mailbox: mailbox_tx,
+            joined_at: clock.now(),
         };
         let mut admitted = false;
         watch.viewers.send_if_modified(|viewers| {
-            admitted = u64::try_from(viewers.len()).is_ok_and(|viewers| viewers < limit);
+            admitted = u64::try_from(viewers.active.len()).is_ok_and(|viewers| viewers < limit);
             if admitted {
-                viewers.insert(viewer, active.clone());
+                viewers.active.insert(viewer, active.clone());
             }
             admitted
         });
         Some(if admitted {
-            Ok(Viewing::new(viewer, person, watch, mailbox_rx))
+            Ok(Viewing::new(viewer, person, watch, mailbox_rx, clock))
         } else {
             Err(NotWatched::ViewerLimit)
         })
@@ -133,7 +150,7 @@ impl Watches {
         let still_viewed = self
             .open
             .get(session)
-            .is_some_and(|watch| !watch.viewers.borrow().is_empty());
+            .is_some_and(|watch| !watch.viewers.borrow().active.is_empty());
         if !still_viewed {
             self.open.remove(session);
         }
@@ -348,11 +365,11 @@ impl LiveView {
         let mut watches = self.0.watches();
         let viewer = watches.next_number();
         if let Some(admitted) =
-            watches.admit_existing(session, viewer, screen, limit, person.clone())
+            watches.admit_existing(session, viewer, screen, limit, person.clone(), self.0.clock)
         {
             return admitted;
         }
-        let (found, control_observer) = self
+        let (mut found, control_observer) = self
             .0
             .sessions
             .iter()
@@ -362,18 +379,45 @@ impl LiveView {
                 Some((entry, observer))
             })
             .ok_or(NotWatched::UnknownSession)?;
-        let mut sources: VecDeque<_> = found
-            .sources
+        let mut sources: VecDeque<_> = std::mem::take(&mut found.sources)
             .into_iter()
             .filter(|source| tiers.take(source.tier()))
             .collect();
         let source = sources.pop_front().ok_or(NotWatched::NoTier)?;
+        let feed_number = watches.next_number();
+        let (watch, viewing, feed) = self.build_feed(
+            session,
+            FirstViewer {
+                feed: feed_number,
+                viewer,
+                screen,
+                person,
+                control_timings,
+                source,
+                sources,
+            },
+            found,
+            control_observer,
+        );
+        watches.insert(session.clone(), watch);
+        drop(watches);
+        self.0.owner.spawn(feed.run());
+        Ok(viewing)
+    }
+
+    fn build_feed(
+        &self,
+        session: &SessionId,
+        first: FirstViewer,
+        found: super::WatchedSession,
+        control_observer: Option<Arc<dyn super::LiveViewControlObserver>>,
+    ) -> (Watch, Viewing, Feed) {
         let mut tabs = found.tabs;
         let mut pause = found.pause;
         let open: Arc<[PageId]> = tabs.borrow_and_update().as_slice().into();
         let initial_pause = pause.borrow_and_update().clone();
         let (showing, shown) = watch::channel(Showing {
-            tier: source.tier(),
+            tier: first.source.tier(),
             shown: open.last().cloned(),
             tabs: open,
             pause: initial_pause,
@@ -382,26 +426,32 @@ impl LiveView {
         });
         let (commands_tx, commands_rx) = mpsc::channel(FEED_COMMAND_CAPACITY);
         let (mailbox_tx, mailbox_rx) = mpsc::channel(VIEWER_MAILBOX_CAPACITY);
-        let holder = Holder::new(viewer, person.clone());
+        let joined_at = self.0.clock.now();
+        let holder = Holder::new(first.viewer, first.person.clone());
         let active = ActiveViewer {
-            screen,
+            screen: first.screen,
             holder: holder.clone(),
             mailbox: mailbox_tx.clone(),
+            joined_at,
         };
-        let (viewers, watching) = watch::channel(Viewers::from([(viewer, active)]));
+        let (viewers, watching) = watch::channel(Viewers {
+            active: BTreeMap::from([(first.viewer, active)]),
+            left: Vec::new(),
+        });
+        let viewers = Arc::new(viewers);
         let watch = Watch {
-            feed: watches.next_number(),
-            viewers: Arc::new(viewers),
+            feed: first.feed,
+            viewers: Arc::clone(&viewers),
             showing: shown,
             pause_responder: found.pause_responder.clone(),
             commands: commands_tx,
         };
-        let viewing = Viewing::new(viewer, person, &watch, mailbox_rx);
-        let mailboxes = BTreeMap::from([(viewer, (holder, mailbox_tx))]);
+        let viewing = Viewing::new(first.viewer, first.person, &watch, mailbox_rx, self.0.clock);
+        let mailboxes = BTreeMap::from([(first.viewer, (holder, mailbox_tx))]);
         let viewer_ticks = if found.charging.is_some() {
             BTreeMap::from([(
-                viewer,
-                crate::waits::saturating_deadline(self.0.clock.now(), feed::LIVE_VIEW_TICK),
+                first.viewer,
+                crate::waits::saturating_deadline(joined_at, feed::LIVE_VIEW_TICK),
             )])
         } else {
             BTreeMap::new()
@@ -415,21 +465,23 @@ impl LiveView {
             run_id: found.run_id,
             charging: found.charging,
             viewer_ticks,
+            departed_due: 0,
             charging_stopped: false,
             tabs,
             pause: Some(pause),
             gone: BTreeSet::new(),
-            source,
-            sources,
+            source: first.source,
+            sources: first.sources,
             capturing: None,
             fell_behind_restarts: 0,
             frames: 0,
             viewers: watching,
+            viewers_tx: viewers,
             showing,
             pause_responder: found.pause_responder,
             input_dispatcher: found.input_dispatcher,
             control_observer,
-            timings: found.control_timings.unwrap_or(control_timings),
+            timings: found.control_timings.unwrap_or(first.control_timings),
             control_lock: ControlLockState::Free,
             waiting_after_release: false,
             input_started: false,
@@ -439,10 +491,7 @@ impl LiveView {
             commands: commands_rx,
             mailboxes,
         };
-        watches.insert(session.clone(), watch);
-        drop(watches);
-        self.0.owner.spawn(feed.run());
-        Ok(viewing)
+        (watch, viewing, feed)
     }
 
     /// Ends every feed and waits until each stopped its capture.
@@ -455,6 +504,16 @@ impl Inner {
     fn watches(&self) -> MutexGuard<'_, Watches> {
         self.watches.lock()
     }
+}
+
+struct FirstViewer {
+    feed: u64,
+    viewer: u64,
+    screen: LiveViewScreen,
+    person: String,
+    control_timings: ControlTimings,
+    source: Box<dyn super::FrameSource>,
+    sources: VecDeque<Box<dyn super::FrameSource>>,
 }
 
 /// A feed's entry among the watched Sessions, removed with it: a viewer
@@ -503,6 +562,7 @@ enum ToldPause {
 pub(super) struct Viewing {
     viewer: u64,
     person: String,
+    clock: Clock,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
     pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
@@ -527,6 +587,7 @@ impl Viewing {
         person: String,
         watch: &Watch,
         mailbox: mpsc::Receiver<LiveViewEngineMessage>,
+        clock: Clock,
     ) -> Self {
         let mut showing = watch.showing.clone();
         showing.mark_changed();
@@ -534,6 +595,7 @@ impl Viewing {
         Self {
             viewer,
             person,
+            clock,
             viewers: Arc::clone(&watch.viewers),
             showing,
             pause_responder: watch.pause_responder.clone(),
@@ -623,7 +685,7 @@ impl Viewing {
     /// The viewer's screen is `screen` now.
     pub(super) fn set_screen(&self, screen: LiveViewScreen) {
         self.viewers.send_if_modified(|viewers| {
-            let Some(entry) = viewers.get_mut(&self.viewer) else {
+            let Some(entry) = viewers.active.get_mut(&self.viewer) else {
                 return false;
             };
             if entry.screen == screen {
@@ -754,8 +816,18 @@ impl Viewing {
 
 impl Drop for Viewing {
     fn drop(&mut self) {
-        self.viewers
-            .send_if_modified(|viewers| viewers.remove(&self.viewer).is_some());
+        let left_at = self.clock.now();
+        self.viewers.send_if_modified(|viewers| {
+            let Some(active) = viewers.active.remove(&self.viewer) else {
+                return false;
+            };
+            viewers.left.push(LeftViewer {
+                id: self.viewer,
+                joined_at: active.joined_at,
+                left_at,
+            });
+            true
+        });
     }
 }
 

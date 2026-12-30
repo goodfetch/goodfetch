@@ -16,19 +16,9 @@ use super::StoredLimit;
 
 /// What `product`'s engine makes of `stored`.
 pub fn standing(stored: &StoredLimit, product: Product) -> LimitStanding {
-    standing_with(stored, product, product_of_value)
-}
-
-/// What `product`'s engine makes of `stored`, under a catalog lookup `knows`
-/// mapping each `(SharedType, name)` to the smallest Product that carries it.
-pub(crate) fn standing_with(
-    stored: &StoredLimit,
-    product: Product,
-    knows: impl Fn(SharedType, &str) -> Option<Product>,
-) -> LimitStanding {
     let values = [
-        knows(SharedType::LimitScope, &stored.scope.kind),
-        knows(SharedType::UsageKind, &stored.usage_kind),
+        product_of_value(SharedType::LimitScope, &stored.scope.kind),
+        product_of_value(SharedType::UsageKind, &stored.usage_kind),
     ];
     if values.contains(&None) || !currency_known(stored) || !period_known(stored) {
         return LimitStanding::NotUnderstood;
@@ -82,27 +72,13 @@ impl Placement {
         &self,
         limits: &'a [StoredLimit],
     ) -> Result<Vec<&'a StoredLimit>, &'a StoredLimit> {
-        self.holding_with(limits, product_of_value)
-    }
-
-    /// As [`Placement::holding`], using `knows` to look up which Product
-    /// carries each `SharedType` value.
-    ///
-    /// # Errors
-    ///
-    /// The first flagged Limit that `knows` cannot evaluate and cannot place
-    /// the run outside of.
-    pub(crate) fn holding_with<'a>(
-        &self,
-        limits: &'a [StoredLimit],
-        knows: impl Fn(SharedType, &str) -> Option<Product>,
-    ) -> Result<Vec<&'a StoredLimit>, &'a StoredLimit> {
         let mut holding = Vec::new();
         for stored in limits {
-            match standing_with(stored, self.product, &knows) {
+            match standing(stored, self.product) {
                 LimitStanding::Held if self.scopes.contains(&stored.scope) => holding.push(stored),
                 LimitStanding::NotUnderstood if stored.must_understand => {
-                    let scope_known = knows(SharedType::LimitScope, &stored.scope.kind).is_some();
+                    let scope_known =
+                        product_of_value(SharedType::LimitScope, &stored.scope.kind).is_some();
                     let outside = scope_known && !self.scopes.contains(&stored.scope);
                     if !outside {
                         return Err(stored);

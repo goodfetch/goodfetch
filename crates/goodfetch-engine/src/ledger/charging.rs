@@ -655,6 +655,70 @@ impl Charging {
         (result, crossings)
     }
 
+    /// Drains any remaining available room below `amount` across all Limits
+    /// capping `usage_kind` after an atomic charge of `amount` was refused with
+    /// [`Refusal::Reached`], so the tightest Limit reaches `left == 0` and
+    /// records its 100 % threshold crossing and "Needs you" item (ADR 0041;
+    /// issue #1009).
+    pub(crate) fn drain_remaining(
+        &mut self,
+        usage_kind: &str,
+        amount: u64,
+        now: Timestamp,
+    ) -> (Option<Charged>, Vec<ThresholdCrossing>) {
+        let mut cap = amount.saturating_sub(1);
+        let mut crossings = Vec::new();
+        for attempt in 0..16_u32 {
+            if cap == 0 {
+                break;
+            }
+            let Ok(Some(available)) = self.remaining_room(usage_kind, now) else {
+                break;
+            };
+            let drain = available.min(cap);
+            if drain == 0 {
+                break;
+            }
+            let (result, crossed) = self.charge_with_crossings(usage_kind, drain, now);
+            crossings.extend(crossed);
+            match result {
+                Ok(charged) => return (Some(charged), crossings),
+                Err(Refusal::Reached(_)) => {
+                    cap = if attempt >= 4 {
+                        drain / 2
+                    } else {
+                        drain.saturating_sub(1)
+                    };
+                }
+                Err(_) => break,
+            }
+        }
+        (None, crossings)
+    }
+
+    /// Smallest remaining room (`held slice room + ledger left`) across every
+    /// Limit capping `usage_kind` at `now`, or `None` when no Limit caps it.
+    fn remaining_room(&mut self, usage_kind: &str, now: Timestamp) -> Result<Option<u64>, Refusal> {
+        let Self {
+            ledger,
+            connection,
+            resolved_authority,
+            limits,
+            held,
+            ..
+        } = self;
+        let mut min_room: Option<u64> = None;
+        for holding in limits.capping(usage_kind, None, now)? {
+            let left = match resolved_authority.as_ref() {
+                Some(authority) => authority.left(&holding.stored, now)?,
+                None => ledger.left_on(connection, &holding.stored, now)?,
+            };
+            let room = holding.room(held).saturating_add(left);
+            min_room = Some(min_room.map_or(room, |current| current.min(room)));
+        }
+        Ok(min_room)
+    }
+
     /// Whether a charge or a reservation of `amount` of `usage_kind` in
     /// `currency` is a step in memory at `now`: the Slices the run holds
     /// cover it, and the Limits it holds are still the ledger's as far as

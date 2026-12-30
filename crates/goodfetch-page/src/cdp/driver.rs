@@ -72,6 +72,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::tasks::{self, TaskOwner, TaskStarter};
@@ -3272,7 +3273,9 @@ fn spawn_browser_time_billing(
     let clock = run.identity.clock();
     tasks.spawn(async move {
         let mut last_charged = clock.now();
-        let mut next_tick = last_charged.checked_add(TICK).unwrap_or(last_charged);
+        let Some(mut next_tick) = last_charged.checked_add(TICK) else {
+            return;
+        };
         let mut stopped_for_limit = false;
         loop {
             tokio::select! {
@@ -3284,23 +3287,48 @@ fn spawn_browser_time_billing(
                     let elapsed_ms = duration_millis(now.saturating_duration_since(last_charged));
                     if elapsed_ms > 0 {
                         last_charged = now;
-                        if let Err(error) = run.charging.charge(BROWSER_TIME, elapsed_ms).await {
-                            tracing::debug!(%error, elapsed_ms, "browser_time Usage charge refused");
-                            stopped_for_limit = true;
-                            break;
+                        match run.charging.charge_elapsed(BROWSER_TIME, elapsed_ms).await {
+                            Ok(()) => {}
+                            Err(
+                                error @ ChargeError::Refused(
+                                    LedgerRefusal::Reached(_) | LedgerRefusal::NotUnderstood(_),
+                                ),
+                            ) => {
+                                tracing::debug!(%error, elapsed_ms, "browser_time Usage Limit reached");
+                                stopped_for_limit = true;
+                                break;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, elapsed_ms, "browser_time Usage charge failed");
+                                stopped_for_limit = true;
+                                break;
+                            }
                         }
                     }
-                    next_tick = last_charged.checked_add(TICK).unwrap_or(last_charged);
+                    let Some(upcoming) = last_charged.checked_add(TICK) else {
+                        break;
+                    };
+                    next_tick = upcoming;
                 }
             }
         }
         if !stopped_for_limit {
             let remaining_ms =
                 duration_millis(clock.now().saturating_duration_since(last_charged));
-            if remaining_ms > 0
-                && let Err(error) = run.charging.charge(BROWSER_TIME, remaining_ms).await
-            {
-                tracing::debug!(%error, remaining_ms, "final browser_time Usage charge refused");
+            if remaining_ms > 0 {
+                match run.charging.charge_elapsed(BROWSER_TIME, remaining_ms).await {
+                    Ok(()) => {}
+                    Err(
+                        error @ ChargeError::Refused(
+                            LedgerRefusal::Reached(_) | LedgerRefusal::NotUnderstood(_),
+                        ),
+                    ) => {
+                        tracing::debug!(%error, remaining_ms, "final browser_time Usage Limit reached");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, remaining_ms, "final browser_time Usage charge failed");
+                    }
+                }
             }
         }
     });

@@ -26,6 +26,7 @@ use crate::sync::{AtomicU64, Ordering};
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
+use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallContext, CallError, EngineContext, host_name};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
@@ -254,6 +255,7 @@ struct PendingApproval {
     item: NeedsYouItem,
     page_id: Option<PageId>,
     expected: ApprovalAnswerKind,
+    run: Option<RunIdentity>,
     tx: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
@@ -334,6 +336,7 @@ impl Approvals {
                     item,
                     page_id,
                     expected,
+                    run: run.map(|r| r.identity.clone()),
                     tx: Some(tx),
                 },
             );
@@ -356,28 +359,9 @@ impl Approvals {
             })
         });
 
-        let mut timer = std::pin::pin!(async {
-            if let Some(limit) = &deadline {
-                clock.sleep(limit.duration()).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        });
-
-        let decision = tokio::select! {
-            biased;
-            res = rx => res.map_err(|_| cancelled(CancelledBy::Program, ClosedValue::Session))?,
-            () = cancellation.cancelled() => {
-                return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
-            }
-            () = &mut timer => {
-                let elapsed = clock.now() - started;
-                let limit = deadline
-                    .as_ref()
-                    .expect("invariant: timer fired only when deadline is Some");
-                return Err(limit.exceeded(WaitedFor::ANSWER, elapsed));
-            }
-        };
+        let decision =
+            await_approval_decision(rx, run, &cancellation, deadline.as_ref(), engine, started)
+                .await?;
 
         record_approval_audit(
             engine,
@@ -554,6 +538,11 @@ impl Primitives for ApprovalNeedsYou {
             let pending = self.0.pending.lock();
             pending
                 .values()
+                .filter(|entry| {
+                    entry.run.as_ref().is_none_or(|run| {
+                        !run.owner().is_cancelled() && !crate::errors::is_limit_stopping(run)
+                    })
+                })
                 .map(|entry| entry.item.clone())
                 .collect::<Vec<_>>()
         };
@@ -562,6 +551,54 @@ impl Primitives for ApprovalNeedsYou {
 
     fn changes(&self, _context: &SourceContext) -> Changes {
         Changes::of(self.0.changed.subscribe())
+    }
+}
+
+async fn await_approval_decision(
+    rx: oneshot::Receiver<ApprovalDecision>,
+    run: Option<&BrowserRun>,
+    cancellation: &CancellationToken,
+    deadline: Option<&Deadline>,
+    engine: &EngineContext,
+    started: tokio::time::Instant,
+) -> Result<ApprovalDecision, CallError> {
+    let clock = engine.clock();
+    let mut timer = std::pin::pin!(async {
+        if let Some(limit) = deadline {
+            clock.sleep(limit.duration()).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    });
+    let mut run_owner_cancelled = std::pin::pin!(async {
+        match run {
+            Some(r) => r.identity.owner().cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    });
+    let mut run_limit_stopped = std::pin::pin!(async {
+        match run {
+            Some(r) => crate::errors::wait_limit_stop(&r.identity).await,
+            None => std::future::pending::<CallError>().await,
+        }
+    });
+
+    tokio::select! {
+        biased;
+        res = rx => res.map_err(|_| cancelled(CancelledBy::Program, ClosedValue::Session)),
+        () = &mut run_owner_cancelled => {
+            let r = run.expect("invariant: run owner cancelled only when run is Some");
+            Err(crate::errors::run_stopped(&r.identity))
+        }
+        error = &mut run_limit_stopped => Err(error),
+        () = cancellation.cancelled() => {
+            Err(cancelled(CancelledBy::Program, ClosedValue::Session))
+        }
+        () = &mut timer => {
+            let elapsed = clock.now() - started;
+            let limit = deadline.expect("invariant: timer fired only when deadline is Some");
+            Err(limit.exceeded(WaitedFor::ANSWER, elapsed))
+        }
     }
 }
 
@@ -986,6 +1023,7 @@ mod tests {
                     item,
                     page_id: action.page_id(),
                     expected: action.expected_answer(),
+                    run: None,
                     tx: Some(tx),
                 },
             );

@@ -39,6 +39,7 @@ use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::page::PageResponse;
 use goodfetch_protocol::settings::SESSION_PAGE_CHECK;
 use goodfetch_protocol::settings::page_check::PageCheck;
+use goodfetch_protocol::usage::{LIMIT_NOT_UNDERSTOOD, LIMIT_REACHED};
 use goodfetch_session_pool::{Effect, PoolKey, PoolSettings, SendsFrom};
 use serde_json::{Map, Value};
 
@@ -802,6 +803,7 @@ async fn handled(
             biased;
             handled = code_free.handled(params, run.identity().point_in_time()) => match handled {
                 Ok(handled) => Answer::Handled(handled),
+                Err(error) if is_limit_stop_error(error.code()) => Answer::Released,
                 Err(error) => failed(&error),
             },
             _ = lease.ended() => Answer::LeaseEnded,
@@ -820,7 +822,9 @@ async fn handled(
             biased;
             answer = sent.answer() => match answer {
                 Ok(handled) => Answer::Handled(handled),
-                Err(ClientRequestError::Failed { code, details, .. }) if given_back(&code, &details) => {
+                Err(ClientRequestError::Failed { code, details, .. })
+                    if given_back(&code, &details) || is_limit_stop_error(&code) =>
+                {
                     Answer::Released
                 }
                 Err(ClientRequestError::Failed { code, retryable, message, details }) => {
@@ -848,6 +852,13 @@ async fn handled(
         },
     };
     (answer, sent_at)
+}
+
+/// Whether `code` is a Usage Limit refusal that stops the Run and should
+/// release the interrupted work item back to `pending` instead of marking it
+/// failed (ADRs 0041, 0092; issue #1009).
+pub(super) fn is_limit_stop_error(code: &str) -> bool {
+    code == LIMIT_REACHED.name || code == LIMIT_NOT_UNDERSTOOD.name
 }
 
 fn given_back(code: &str, details: &Map<String, Value>) -> bool {

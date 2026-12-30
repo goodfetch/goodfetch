@@ -392,6 +392,17 @@ impl<'a> FetchBackendDriver<'a> {
             .map_err(Failure::Refused)?;
         let started = self.clock.now();
         let outcome = self.send(params).await;
+        if let Err(ref failure) = outcome
+            && let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
+                self.implementation.name(),
+                FETCH_REQUEST,
+                Some(params.url.as_str()),
+                failure,
+                FETCH_HANDLER_FAILED.name,
+            )
+        {
+            self.accounts.record_handler_failure(entry).await;
+        }
         let failed = outcome.as_ref().err().map(|failure| failure.error().code());
         let ended = call.ended(self.clock.now().duration_since(started), failed);
         match (outcome, self.accounts.call_ended(&ended).await) {
@@ -2504,5 +2515,121 @@ mod tests {
         let _ = read_sdk_line(&mut lines).await;
         drop((writer, lines));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn fetch_backend_driver_records_handler_failure_on_sdk_exception_and_malformed() {
+        use std::sync::{Arc, Mutex};
+
+        use goodfetch_engine::plugin_kinds::Accounts;
+        use goodfetch_protocol::foxhound::fetch::FETCH_REQUEST;
+        use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+        use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
+
+        struct RecordingAccounts {
+            recorded: Arc<Mutex<Vec<goodfetch_engine::run_trace::HandlerFailureEntry>>>,
+        }
+
+        impl Accounts for RecordingAccounts {
+            fn call_starts<'call>(
+                &'call self,
+                _call: &'call goodfetch_engine::plugin_kinds::PluginCall<'call>,
+            ) -> super::BackendFuture<'call, Result<(), CallError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn call_ended<'call>(
+                &'call self,
+                _call: &'call goodfetch_engine::plugin_kinds::PluginCall<'call>,
+            ) -> super::BackendFuture<'call, Result<(), CallError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn record_handler_failure<'call>(
+                &'call self,
+                entry: goodfetch_engine::run_trace::HandlerFailureEntry,
+            ) -> super::BackendFuture<'call, ()> {
+                self.recorded.lock().unwrap().push(entry);
+                Box::pin(async {})
+            }
+        }
+
+        struct FailingBackend {
+            malformed: bool,
+        }
+
+        impl super::FetchBackendPrimitives for FailingBackend {
+            fn name(&self) -> &'static str {
+                "sdk-fetch"
+            }
+
+            fn request<'call>(
+                &'call self,
+                _params: &'call FetchRequestParams,
+            ) -> super::BackendFuture<'call, Result<Received, CallFailure>> {
+                let malformed = self.malformed;
+                Box::pin(async move {
+                    if malformed {
+                        return Ok(Received::of_json(r#"{"status":999}"#.to_owned()));
+                    }
+                    let mut details = serde_json::Map::new();
+                    details.insert(
+                        "exception_type".to_owned(),
+                        serde_json::Value::from("TlsError"),
+                    );
+                    details.insert(
+                        "exception_message".to_owned(),
+                        serde_json::Value::from("handshake failed"),
+                    );
+                    Err(CallFailure::Answered(ErrorObject {
+                        code: -32000,
+                        message: "handshake failed".to_owned(),
+                        data: ErrorData {
+                            code: FETCH_HANDLER_FAILED.name.to_owned(),
+                            retryable: false,
+                            details,
+                        },
+                    }))
+                })
+            }
+        }
+
+        goodfetch_test_support::runtime().block_on(async {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let accounts = RecordingAccounts {
+                recorded: Arc::clone(&recorded),
+            };
+            let clock = Clock::system();
+            let deadline = Deadline::of_resolved(None, &TIMEOUT_PLUGIN);
+            let params = FetchRequestParams {
+                url: "https://site.test/item".to_owned(),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+                proxy: None,
+                handler: Some("sdk-fetch".to_owned()),
+            };
+
+            let err_backend = FailingBackend { malformed: false };
+            let _ = super::FetchBackendDriver::new(&err_backend, &accounts, &clock, &deadline)
+                .request(&params)
+                .await
+                .unwrap_err();
+
+            let bad_backend = FailingBackend { malformed: true };
+            let _ = super::FetchBackendDriver::new(&bad_backend, &accounts, &clock, &deadline)
+                .request(&params)
+                .await
+                .unwrap_err();
+
+            let entries = recorded.lock().unwrap();
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[0].name.as_deref(), Some("sdk-fetch"));
+            assert_eq!(entries[0].operation.as_deref(), Some(FETCH_REQUEST));
+            assert_eq!(entries[0].url.as_deref(), Some("https://site.test/item"));
+            assert_eq!(entries[0].exception.exception_type, "TlsError");
+            assert_eq!(entries[0].exception.message, "handshake failed");
+            assert_eq!(entries[1].exception.exception_type, "MalformedAnswer");
+        });
     }
 }

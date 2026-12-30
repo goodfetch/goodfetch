@@ -2617,3 +2617,308 @@ fn ended_body_resolves_canonical_encoding_from_headers_meta_and_document_encodin
         tokio::join!(engine, connection);
     });
 }
+
+/// `Refusals::expect_fetch_guard` refcounts overlapping external attachments
+/// (`page.lend` / `page.new_cdp_session`) and clears `is_fetch_expected()` when
+/// all guards drop without affecting permanent `expect_fetch()`.
+#[test]
+fn refusals_expect_fetch_guard_refcounts_and_clears_on_drop() {
+    let refusals = Refusals::default();
+    assert!(!refusals.is_fetch_expected());
+
+    let guard_a = refusals.expect_fetch_guard();
+    assert!(refusals.is_fetch_expected());
+    let guard_b = refusals.expect_fetch_guard();
+    assert!(refusals.is_fetch_expected());
+
+    drop(guard_a);
+    assert!(
+        refusals.is_fetch_expected(),
+        "second attachment still open must keep fetch_expected active"
+    );
+    drop(guard_b);
+    assert!(
+        !refusals.is_fetch_expected(),
+        "dropping all external attachment guards must clear fetch_expected"
+    );
+
+    // Permanent Fetch interception remains active after external guards drop.
+    refusals.expect_fetch();
+    let guard_c = refusals.expect_fetch_guard();
+    drop(guard_c);
+    assert!(refusals.is_fetch_expected());
+}
+
+/// Ungated requests are flagged on `finish_redirected_hop` and `failed_request`
+/// while an external attachment guard is held, and subsequent requests after
+/// detach do NOT leak `ungated: true`.
+#[test]
+fn ungated_flag_recorded_on_failed_request_and_redirect_hop_and_cleared_after_detach() {
+    use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let run_folder = runtime().block_on(async {
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "trace".to_owned(),
+            json!({ "keep": "always", "frame_interval": 0 }),
+        );
+        let (live, mut engine) = LiveRun::start_with_settings(&env, settings).await;
+        let folder = live.run.identity.folder().to_path_buf();
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-ungated".to_owned()));
+        let refusals = Refusals::default();
+        let events = PageEvents::start(
+            cell.subscribe(),
+            driver.clone(),
+            crate::sessions::events_run(&live.run),
+            live.events.clone(),
+            refusals.clone(),
+            Deadline::of_resolved(
+                live.run.identity.settings().map(RunSettings::resolved),
+                &TIMEOUT_WAIT,
+            ),
+            PageEventsOptions::default(),
+        );
+
+        let check = async {
+            let mut loaded = events.listen(PageEventName::Load, false);
+            let guard = refusals.expect_fetch_guard();
+
+            // 1. Ungated redirect hop (`req-redir`) + final response.
+            let redir_batch = vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-redir",
+                        "loaderId": "loader-r",
+                        "documentURL": "https://site.test/start-redir",
+                        "request": {
+                            "url": "https://site.test/start-redir",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.0,
+                        "wallTime": 1.0,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-redir",
+                        "loaderId": "loader-r",
+                        "documentURL": "https://site.test/end-redir",
+                        "request": {
+                            "url": "https://site.test/end-redir",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "redirectResponse": {
+                            "url": "https://site.test/start-redir",
+                            "status": 302,
+                            "statusText": "Found",
+                            "headers": { "Location": "https://site.test/end-redir" },
+                            "mimeType": "text/plain",
+                            "charset": "",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 0.0,
+                            "securityState": "secure",
+                        },
+                        "timestamp": 1.1,
+                        "wallTime": 1.1,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-redir",
+                        "loaderId": "loader-r",
+                        "timestamp": 1.2,
+                        "type": "Document",
+                        "response": {
+                            "url": "https://site.test/end-redir",
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": { "Content-Type": "text/html" },
+                            "mimeType": "text/html",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 10.0,
+                            "securityState": "secure",
+                        },
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.loadingFinished",
+                    json!({
+                        "requestId": "req-redir",
+                        "timestamp": 1.3,
+                        "encodedDataLength": 10.0,
+                    }),
+                ),
+                // 2. Ungated failed request (`req-fail-ungated`).
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-fail-ungated",
+                        "loaderId": "loader-r",
+                        "documentURL": "https://site.test/end-redir",
+                        "request": {
+                            "url": "https://site.test/fail-ungated",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "High",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.4,
+                        "wallTime": 1.4,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Fetch",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.loadingFailed",
+                    json!({
+                        "requestId": "req-fail-ungated",
+                        "timestamp": 1.5,
+                        "type": "Fetch",
+                        "errorText": "net::ERR_CONNECTION_REFUSED",
+                    }),
+                ),
+                // 3. Gated failed request (`req-fail-gated`).
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-fail-gated",
+                        "loaderId": "loader-r",
+                        "documentURL": "https://site.test/end-redir",
+                        "request": {
+                            "url": "https://site.test/fail-gated",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "High",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.6,
+                        "wallTime": 1.6,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Fetch",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.loadingFailed",
+                    json!({
+                        "requestId": "req-fail-gated",
+                        "timestamp": 1.7,
+                        "type": "Fetch",
+                        "errorText": "net::ERR_ABORTED",
+                    }),
+                ),
+                event("Page.loadEventFired", json!({ "timestamp": 1.8 })),
+            ];
+            refusals.mark_gated("req-fail-gated");
+            assert!(played.send(&redir_batch).await);
+            assert!(loaded.heard().await.is_some());
+
+            // Detach external session guard, then send normal + failed requests.
+            drop(guard);
+            let mut after_batch = Vec::new();
+            after_batch.extend(network_events(
+                "req-after-detach",
+                "https://site.test/after-detach",
+                &json!({ "Content-Type": "text/html" }),
+                12.0,
+            ));
+            after_batch.push(event(
+                "Network.requestWillBeSent",
+                json!({
+                    "requestId": "req-fail-after-detach",
+                    "loaderId": "loader-2",
+                    "documentURL": "https://site.test/after-detach",
+                    "request": {
+                        "url": "https://site.test/fail-after-detach",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "High",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                    "timestamp": 2.1,
+                    "wallTime": 2.1,
+                    "initiator": { "type": "other" },
+                    "redirectHasExtraInfo": false,
+                    "type": "Fetch",
+                    "frameId": replay::FRAME,
+                }),
+            ));
+            after_batch.push(event(
+                "Network.loadingFailed",
+                json!({
+                    "requestId": "req-fail-after-detach",
+                    "timestamp": 2.2,
+                    "type": "Fetch",
+                    "errorText": "net::ERR_FAILED",
+                }),
+            ));
+            after_batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.3 })));
+            assert!(played.send(&after_batch).await);
+            assert!(loaded.heard().await.is_some());
+            let _ = live.run.trace.flush_segments_snapshot().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        folder
+    });
+
+    let timeline = read_timeline(TimelineRead {
+        run_folder: &run_folder,
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: Some(&[TimelineKind::Network]),
+    })
+    .expect("read network timeline");
+
+    let find = |url: &str| {
+        timeline
+            .steps
+            .iter()
+            .find(|s| s.url.as_deref() == Some(url))
+            .unwrap_or_else(|| panic!("missing network step `{url}`: {:?}", timeline.steps))
+    };
+
+    assert_eq!(find("https://site.test/start-redir").ungated, Some(true));
+    assert_eq!(find("https://site.test/fail-ungated").ungated, Some(true));
+    assert_eq!(find("https://site.test/fail-gated").ungated, None);
+    assert_eq!(find("https://site.test/after-detach").ungated, None);
+    assert_eq!(find("https://site.test/fail-after-detach").ungated, None);
+}

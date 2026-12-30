@@ -157,13 +157,30 @@ struct RefusalsShared {
     requests: Mutex<BTreeMap<String, (ErrorData, bool)>>,
     /// The latest main-frame navigation refused that no call waited on.
     navigations: watch::Sender<Option<Arc<RefusedNavigation>>>,
-    /// Whether network requests on this page are expected to pass through the
-    /// Fetch gate (or external code attached via `page.lend` / `cdp_session`).
-    fetch_expected: crate::sync::AtomicBool,
+    /// Whether Interception enabled Fetch gating on this page (persists for
+    /// the life of the Fetch-enabled target).
+    fetch_enabled: crate::sync::AtomicBool,
+    /// Active external-code attachments (`page.lend` / `page.new_cdp_session`)
+    /// expecting requests to be checked for ungated bypass, refcounted via
+    /// [`FetchExpectedGuard`] so closing detaches cleanly without leaking
+    /// `ungated: true` onto subsequent Collie requests (ADR 0089).
+    external_attachments: crate::sync::AtomicU64,
     /// Bounded set of CDP `network_id`s seen on `Fetch.requestPaused` so
-    /// `Network.loadingFinished` detects ungated requests with zero `Fetch`
-    /// messages added (ADR 0089, ADR 0140 C5).
+    /// `Network` events detect ungated requests with zero `Fetch` messages
+    /// added (ADR 0089, ADR 0140 C5).
     gated: Mutex<GatedIds>,
+}
+
+/// RAII guard incrementing [`RefusalsShared::external_attachments`] while a
+/// `page.lend` or `cdp_session` attachment is open, and decrementing on drop.
+pub(crate) struct FetchExpectedGuard(Arc<RefusalsShared>);
+
+impl Drop for FetchExpectedGuard {
+    fn drop(&mut self) {
+        self.0
+            .external_attachments
+            .fetch_sub(1, crate::sync::Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
@@ -180,16 +197,30 @@ pub(crate) struct RefusedNavigation {
 }
 
 impl Refusals {
-    /// Marks that network requests on this page are expected to be gated.
+    /// Marks that Interception enabled Fetch gating on this page.
     pub(crate) fn expect_fetch(&self) {
         self.0
-            .fetch_expected
+            .fetch_enabled
             .store(true, crate::sync::Ordering::Release);
+    }
+
+    /// Refcounts an external attachment (`page.lend` or `page.new_cdp_session`)
+    /// expecting ungated-request detection until the returned guard drops.
+    pub(crate) fn expect_fetch_guard(&self) -> FetchExpectedGuard {
+        self.0
+            .external_attachments
+            .fetch_add(1, crate::sync::Ordering::AcqRel);
+        FetchExpectedGuard(Arc::clone(&self.0))
     }
 
     /// Whether ungated-request detection is active on this page.
     pub(crate) fn is_fetch_expected(&self) -> bool {
-        self.0.fetch_expected.load(crate::sync::Ordering::Acquire)
+        self.0.fetch_enabled.load(crate::sync::Ordering::Acquire)
+            || self
+                .0
+                .external_attachments
+                .load(crate::sync::Ordering::Acquire)
+                > 0
     }
 
     /// Notes that `network_id` passed through `Fetch.requestPaused`.
@@ -1118,11 +1149,12 @@ impl PageEvents {
         Self { shared }
     }
 
-    /// Marks that requests on this page are expected to pass through Fetch
-    /// gating so bypassed requests appear on the Timeline as `ungated`
-    /// (ADR 0089, zero `Fetch` messages).
-    pub(crate) fn expect_fetch(&self) {
-        self.shared.refusals.expect_fetch();
+    /// Refcounts an external attachment (`page.lend` or `page.new_cdp_session`)
+    /// so requests bypassing Fetch gating while attached appear on the
+    /// Timeline as `ungated` (ADR 0089, zero `Fetch` messages) and clear on
+    /// detach.
+    pub(crate) fn expect_fetch_guard(&self) -> FetchExpectedGuard {
+        self.shared.refusals.expect_fetch_guard()
     }
 
     /// What the page's events do with each of its out-of-process frames and
@@ -2457,13 +2489,19 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
     // A failed request's refusal and its relay's error are taken before the
     // page's state, so its lock never holds another.
     let how = failure_of(shared, &failed);
-    let mut guard = lock(&shared.state);
-    let state = &mut *guard;
-    state.staged.remove(failed.network_id());
-    failed_request(shared, state, &failed, how);
-    ended(shared, state, failed.network_id());
-    document::ended(shared, state, failed.network_id());
-    shared.changed.notify_waiters();
+    let trace_record = {
+        let mut guard = lock(&shared.state);
+        let state = &mut *guard;
+        state.staged.remove(failed.network_id());
+        let trace_record = failed_request(shared, state, &failed, how);
+        ended(shared, state, failed.network_id());
+        document::ended(shared, state, failed.network_id());
+        shared.changed.notify_waiters();
+        trace_record
+    };
+    if let Some(record) = trace_record {
+        shared.run.trace.timeline_enqueue(record).await;
+    }
 }
 
 /// Takes in an event other than a request's failure, under the page's
@@ -2477,7 +2515,7 @@ fn take_in_locked(
 ) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
     match event {
         FollowedEvent::RequestSent(sent) => {
-            return (sent_request(shared, state, sent, session), None);
+            return sent_request(shared, state, sent, session);
         }
         FollowedEvent::ResponseReceived(received) => {
             let Some(tracked) = state.requests.get_mut(received.network_id()) else {
@@ -2591,30 +2629,31 @@ fn file_chooser_opened(
     }
 }
 
-/// Builds a [`TimelineRecord`] for a completed browser request directly from
-/// its tracked request and response metadata without touching `emit_with`.
-fn timeline_network_record(shared: &Shared, network_id: &str, tracked: &Tracked) -> TimelineRecord {
-    let was_gated = shared.refusals.take_gated(network_id);
-    let is_http =
-        tracked.request.url.starts_with("http://") || tracked.request.url.starts_with("https://");
-    let ungated =
-        shared.refusals.is_fetch_expected() && tracked.from_the_network && is_http && !was_gated;
-    let status = tracked.response.as_ref().map(|resp| resp.status);
-    let mime_type = tracked.response.as_ref().and_then(|resp| {
+/// Shared builder for `TimelineKind::Network` records across finished,
+/// redirected-hop, and failed browser requests.
+fn build_timeline_network_record(
+    shared: &Shared,
+    request: &PageRequest,
+    response: Option<&PageResponse>,
+    started_at: tokio::time::Instant,
+    received: u64,
+    ungated: bool,
+    outcome: Option<String>,
+    message: Option<String>,
+) -> TimelineRecord {
+    let status = response.map(|resp| resp.status);
+    let mime_type = response.and_then(|resp| {
         resp.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.clone())
     });
-    let request_headers = tracked
-        .request
+    let request_headers = request
         .headers
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let response_headers = tracked
-        .response
-        .as_ref()
+    let response_headers = response
         .map(|resp| {
             resp.headers
                 .iter()
@@ -2626,15 +2665,10 @@ fn timeline_network_record(shared: &Shared, network_id: &str, tracked: &Tracked)
         shared
             .clock
             .now()
-            .saturating_duration_since(tracked.started_at)
+            .saturating_duration_since(started_at)
             .as_millis(),
     )
     .unwrap_or(u64::MAX);
-    let outcome = tracked
-        .response
-        .as_ref()
-        .map(|resp| resp.status_text.clone())
-        .filter(|text| !text.is_empty());
     TimelineRecord {
         page_id: Some(shared.page_id().0),
         name: Some(if ungated {
@@ -2642,23 +2676,83 @@ fn timeline_network_record(shared: &Shared, network_id: &str, tracked: &Tracked)
         } else {
             "network".to_owned()
         }),
-        url: Some(tracked.request.url.clone()),
+        url: Some(request.url.clone()),
         duration_ms: Some(duration_ms),
         outcome,
         ungated: ungated.then_some(true),
         status,
-        method: Some(tracked.request.method.clone()),
+        method: Some(request.method.clone()),
         level: Some("browser".to_owned()),
+        message,
         network: Some(NetworkTraceDetail {
-            resource_type: Some(tracked.request.resource_type.clone()),
+            resource_type: Some(request.resource_type.clone()),
             mime_type,
-            body_size: Some(tracked.received),
+            body_size: Some(received),
             tier: Some("browser".to_owned()),
             request_headers,
             response_headers,
         }),
         ..TimelineRecord::new(TimelineKind::Network)
     }
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Builds a [`TimelineRecord`] for a completed browser request directly from
+/// its tracked request and response metadata without touching `emit_with`.
+fn timeline_network_record(shared: &Shared, network_id: &str, tracked: &Tracked) -> TimelineRecord {
+    let was_gated = shared.refusals.take_gated(network_id);
+    let ungated = shared.refusals.is_fetch_expected()
+        && tracked.from_the_network
+        && is_http_url(&tracked.request.url)
+        && !was_gated;
+    let outcome = tracked
+        .response
+        .as_ref()
+        .map(|resp| resp.status_text.clone())
+        .filter(|text| !text.is_empty());
+    build_timeline_network_record(
+        shared,
+        &tracked.request,
+        tracked.response.as_ref(),
+        tracked.started_at,
+        tracked.received,
+        ungated,
+        outcome,
+        None,
+    )
+}
+
+/// Builds a [`TimelineRecord`] for a failed browser request (`LoadingFailed`),
+/// preserving ungated detection when an HTTP request bypassed Fetch gating and
+/// failed without an interception refusal.
+fn timeline_failed_network_record(
+    shared: &Shared,
+    network_id: &str,
+    tracked: &Tracked,
+    refusal: Option<&(ErrorData, bool)>,
+    error: &NetError,
+) -> TimelineRecord {
+    let was_gated = shared.refusals.take_gated(network_id);
+    let from_network_or_unanswered = tracked.response.is_none() || tracked.from_the_network;
+    let ungated = shared.refusals.is_fetch_expected()
+        && refusal.is_none()
+        && from_network_or_unanswered
+        && is_http_url(&tracked.request.url)
+        && !was_gated;
+    let outcome = Some(refusal.map_or_else(|| error.name().to_owned(), |(e, _)| e.code.clone()));
+    build_timeline_network_record(
+        shared,
+        &tracked.request,
+        tracked.response.as_ref(),
+        tracked.started_at,
+        tracked.received,
+        ungated,
+        outcome,
+        Some(error.name().to_owned()),
+    )
 }
 
 /// Records a request's completion (`Network.loadingFinished`), returning any
@@ -2765,37 +2859,62 @@ fn finished_request(
 }
 
 /// Records the redirected prior hop's response and finished events, returning
-/// any queued response-observer job for that hop.
+/// any queued response-observer job and Timeline network record for that hop.
 fn finish_redirected_hop(
     shared: &Arc<Shared>,
     state: &mut State,
     sent: &RequestSent,
     prior_id: &str,
-) -> Option<(Arc<Observing>, ObserveJob)> {
+) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
     let emit_response = will_emit(state, PageEventName::Response);
     let emit_finished = will_emit(state, PageEventName::RequestFinished);
     let needs_exchange = emit_response.is_some()
         || state.observing.is_some()
         || !state.response_waiters.is_empty()
         || !state.waiters.is_empty();
-    if !needs_exchange && emit_finished.is_none() {
-        return None;
+    let timeline_active = shared.run.trace.is_timeline_active();
+    if !needs_exchange && emit_finished.is_none() && !timeline_active {
+        return (None, None);
     }
     let prior = state
         .requests
         .get(sent.network_id())
         .expect("invariant: redirected request is tracked");
+    let redirect = sent
+        .redirect()
+        .expect("invariant: finish_redirected_hop called only for a redirect");
+    let trace_record = if timeline_active {
+        let was_gated = shared.refusals.take_gated(sent.network_id());
+        let ungated = shared.refusals.is_fetch_expected()
+            && redirect.came_from_the_network()
+            && is_http_url(&prior.request.url)
+            && !was_gated;
+        let response = redirect.of(prior_id);
+        let outcome = (!response.status_text.is_empty()).then(|| response.status_text.clone());
+        Some(build_timeline_network_record(
+            shared,
+            &prior.request,
+            Some(&response),
+            prior.started_at,
+            0,
+            ungated,
+            outcome,
+            None,
+        ))
+    } else {
+        None
+    };
+    if !needs_exchange && emit_finished.is_none() {
+        return (None, trace_record);
+    }
     let (prior_request, prior_is_main_frame_document) =
         (prior.request.clone(), prior.is_main_frame_document);
     if !needs_exchange {
         if let Some(permit) = emit_finished {
             send_encoded(state, permit, &PAGE_REQUEST_FINISHED, &prior_request);
         }
-        return None;
+        return (None, trace_record);
     }
-    let redirect = sent
-        .redirect()
-        .expect("invariant: finish_redirected_hop called only for a redirect");
     let exchange = PageExchange {
         request: prior_request,
         response: redirect.of(prior_id),
@@ -2823,7 +2942,7 @@ fn finish_redirected_hop(
     }
     let (request, response) = (exchange.request, exchange.response);
     answer_waiters(shared, state, request, response, None, None);
-    job
+    (job, trace_record)
 }
 
 /// A request sent on `session`, the page's when none, or its next hop
@@ -2834,11 +2953,12 @@ fn sent_request(
     state: &mut State,
     sent: RequestSent,
     session: Option<&TargetSession>,
-) -> Option<(Arc<Observing>, ObserveJob)> {
+) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
     let mut chain = Vec::new();
     let mut redirect_hops = Vec::new();
     let mut from = None;
     let mut job = None;
+    let mut trace_record = None;
     if let Some(redirect) = sent.redirect()
         && let Some(before) = state.requests.get(sent.network_id())
     {
@@ -2849,7 +2969,7 @@ fn sent_request(
         let prior_id = before.request.request_id.clone();
         let prior_url = before.request.url.clone();
         from = Some(prior_id.clone());
-        job = finish_redirected_hop(shared, state, &sent, &prior_id);
+        (job, trace_record) = finish_redirected_hop(shared, state, &sent, &prior_id);
         state.redirected.keep(prior_id, prior_url);
     }
     let request = PageRequest {
@@ -2893,7 +3013,7 @@ fn sent_request(
             ended: None,
         },
     );
-    job
+    (job, trace_record)
 }
 
 /// The request `request_id` ended: the page keeps it among the latest that
@@ -2939,19 +3059,33 @@ fn failure_of(shared: &Shared, failed: &LoadingFailed) -> HowItFailed {
 /// A request failed: its failure carries the interception's refusal, which
 /// the Run trace records when no call waited on the request, as the Run's
 /// outcome record names its Error code.
-fn failed_request(shared: &Shared, state: &mut State, failed: &LoadingFailed, how: HowItFailed) {
+fn failed_request(
+    shared: &Shared,
+    state: &mut State,
+    failed: &LoadingFailed,
+    how: HowItFailed,
+) -> Option<TimelineRecord> {
     let HowItFailed { refusal, error } = how;
     if state.requests.get(failed.network_id()).is_none() {
-        return;
+        return None;
     }
     let record_trace = matches!(&refusal, Some((_, true)));
     let emit_failed = will_emit(state, PageEventName::RequestFailed);
     let Some(tracked) = state.requests.get_mut(failed.network_id()) else {
-        return;
+        return None;
     };
+    let trace_record = shared.run.trace.is_timeline_active().then(|| {
+        timeline_failed_network_record(
+            shared,
+            failed.network_id(),
+            tracked,
+            refusal.as_ref(),
+            &error,
+        )
+    });
     if !record_trace && emit_failed.is_none() {
         tracked.ended = Some(Ended::Failed(error));
-        return;
+        return trace_record;
     }
     let mut request = tracked.request.clone();
     request.failure = Some(RequestFailure {
@@ -2972,6 +3106,7 @@ fn failed_request(shared: &Shared, state: &mut State, failed: &LoadingFailed, ho
     if let Some(permit) = emit_failed {
         send_encoded(state, permit, &PAGE_REQUEST_FAILED, &request);
     }
+    trace_record
 }
 
 /// The events of sockets, of the main frame's document and of the

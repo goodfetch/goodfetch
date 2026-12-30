@@ -77,6 +77,9 @@ pub struct PluginChannelContext<'a> {
     pub sandbox_probe: &'a SandboxProbe,
     /// SDK handlers declared by the Run's owning Connection, if any.
     pub sdk_handlers: Option<&'a SdkHandlers>,
+    /// Run trace for recording failed Notification handler invocations on the
+    /// Timeline when available.
+    pub trace: Option<&'a goodfetch_engine::run_trace::RunTrace>,
 }
 
 /// Shared inputs for building a channel from a [`ChannelSettings`] entry.
@@ -775,7 +778,9 @@ async fn build_process_plugin(
     let call = PluginNotificationCall::new(
         name,
         process,
-        Arc::new(PostRunAccounts),
+        Arc::new(PostRunAccounts {
+            trace: plugin_ctx.trace.cloned(),
+        }),
         inputs.clock,
         deadline,
     );
@@ -806,7 +811,9 @@ fn build_sdk_handler(name: &str, inputs: &BuildInputs<'_>) -> BuildOutcome {
     let call = PluginNotificationCall::new(
         name,
         handler,
-        Arc::new(PostRunAccounts),
+        Arc::new(PostRunAccounts {
+            trace: plugin_ctx.trace.cloned(),
+        }),
         inputs.clock,
         deadline,
     );
@@ -819,7 +826,9 @@ fn build_sdk_handler(name: &str, inputs: &BuildInputs<'_>) -> BuildOutcome {
 
 /// Post-Run `Accounts` implementation used after the Run's charging has
 /// already returned its Slices in `Closing::build_end_facts`.
-struct PostRunAccounts;
+struct PostRunAccounts {
+    trace: Option<goodfetch_engine::run_trace::RunTrace>,
+}
 
 impl Accounts for PostRunAccounts {
     fn call_starts<'call>(
@@ -834,5 +843,16 @@ impl Accounts for PostRunAccounts {
         _call: &'call PluginCall<'call>,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send + 'call>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn record_handler_failure<'call>(
+        &'call self,
+        entry: goodfetch_engine::run_trace::HandlerFailureEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'call>> {
+        Box::pin(async move {
+            if let Some(trace) = &self.trace {
+                let _ = trace.record_handler_failure(entry).await;
+            }
+        })
     }
 }

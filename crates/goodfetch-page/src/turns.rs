@@ -17,6 +17,9 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_protocol::connection::Form;
+use goodfetch_protocol::naming;
+use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::ai_work::{
     PAGE_NAVIGATED_DURING_CALL, PageNavigatedDuringCallDetails,
 };
@@ -50,6 +53,7 @@ pub(crate) enum FrameNavigation {
 
 /// Main-frame watch held by an AI verb or `page.agent` step (ADR 0114).
 pub struct TurnWatch {
+    page_id: Option<String>,
     initial_url: String,
     main_frame_id: String,
     active: bool,
@@ -62,12 +66,14 @@ impl TurnWatch {
     /// Starts a main-frame watch backed by a live page event source when
     /// `active` is true; returns an inactive watch on an engine-only page.
     pub(crate) fn start(
+        page_id: PageId,
         initial_url: impl Into<String>,
         main_frame_id: impl Into<String>,
         active: bool,
         subscription: Option<Box<dyn NavigationEvents>>,
     ) -> Self {
         Self {
+            page_id: Some(page_id.0),
             initial_url: initial_url.into(),
             main_frame_id: main_frame_id.into(),
             active,
@@ -85,6 +91,7 @@ impl TurnWatch {
         other_code_may_read: bool,
     ) -> Self {
         Self {
+            page_id: None,
             initial_url: initial_url.into(),
             main_frame_id: main_frame_id.into(),
             active: other_code_may_read,
@@ -92,6 +99,14 @@ impl TurnWatch {
             subscription: None,
             detected: None,
         }
+    }
+
+    /// Attaches the owning `page_id` so Timeline `navigation` steps recorded
+    /// beside `page_navigated_during_call` carry their Page ID.
+    #[must_use]
+    pub fn with_page_id(mut self, page_id: impl Into<String>) -> Self {
+        self.page_id = Some(page_id.into());
+        self
     }
 
     /// Whether this watch is active (other code may drive the page).
@@ -160,11 +175,16 @@ impl TurnWatch {
     /// Dropping the future after a navigation was taken may skip recording the
     /// Provenance entry in the Run trace; the navigation itself has already
     /// been drained from the watch.
-    pub async fn check(&mut self, run_trace: &RunTrace, operation: &str) -> Result<(), CallError> {
+    pub async fn check(
+        &mut self,
+        run_trace: &RunTrace,
+        operation: &str,
+        form: Form,
+    ) -> Result<(), CallError> {
         let Some(nav) = self.take_navigation() else {
             return Ok(());
         };
-        record_in_trace(run_trace, operation, &nav).await;
+        record_in_trace(run_trace, self.page_id.as_deref(), operation, form, &nav).await;
         Err(page_navigated_during_call_error(&nav))
     }
 
@@ -180,12 +200,13 @@ impl TurnWatch {
     pub async fn check_agent_step(
         &mut self,
         run_trace: &RunTrace,
+        form: Form,
         plan_frozen_or_no_model: bool,
     ) -> Result<Option<NavigatedDuringCall>, CallError> {
         let Some(nav) = self.take_navigation() else {
             return Ok(None);
         };
-        record_in_trace(run_trace, "page.agent", &nav).await;
+        record_in_trace(run_trace, self.page_id.as_deref(), "page.agent", form, &nav).await;
         if plan_frozen_or_no_model {
             return Err(page_navigated_during_call_error(&nav));
         }
@@ -242,11 +263,18 @@ pub fn page_navigated_during_call_error(nav: &NavigatedDuringCall) -> CallError 
     )
 }
 
-async fn record_in_trace(run_trace: &RunTrace, operation: &str, nav: &NavigatedDuringCall) {
+async fn record_in_trace(
+    run_trace: &RunTrace,
+    page_id: Option<&str>,
+    operation: &str,
+    form: Form,
+    nav: &NavigatedDuringCall,
+) {
     trace::provenance(
         run_trace,
         json!({
             "action": "page_navigated_during_call",
+            "page_id": page_id,
             "operation": operation,
             "url": nav.url,
             "navigated_to": nav.navigated_to,
@@ -256,8 +284,10 @@ async fn record_in_trace(run_trace: &RunTrace, operation: &str, nav: &NavigatedD
     if run_trace.is_timeline_active() {
         let _ = run_trace
             .timeline_append(goodfetch_engine::run_trace::TimelineRecord {
-                name: Some(operation.to_owned()),
+                page_id: page_id.map(str::to_owned),
+                name: Some(naming::timeline_call(form, operation)),
                 operation: Some(operation.to_owned()),
+                client_form: Some(form),
                 url: Some(nav.url.clone()),
                 navigated_to: Some(nav.navigated_to.clone()),
                 outcome: Some(PAGE_NAVIGATED_DURING_CALL.name.to_owned()),

@@ -6,16 +6,18 @@
 //! one answer at a time (STYLE.md: every channel is bounded), so one that
 //! comes while the one before is still unread raises it too.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::errors::{Closed, closed};
 use crate::sync::{AtomicU64, Mutex, Ordering};
 
 use goodfetch_engine::CallError;
+use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::route::{
     AbortReason, ROUTE_ALREADY_HANDLED, RouteAlreadyHandledDetails, RouteFetched, RouteId,
 };
+use goodfetch_protocol::run::RunId;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -78,6 +80,25 @@ struct SlotEntry {
 }
 
 #[derive(Default)]
+struct RecentRoutes {
+    order: VecDeque<u64>,
+    owners: BTreeMap<u64, (RunId, Option<String>)>,
+}
+
+impl RecentRoutes {
+    fn insert(&mut self, number: u64, run_id: RunId, page_id: Option<String>) {
+        if self.owners.insert(number, (run_id, page_id)).is_none() {
+            self.order.push_back(number);
+            while self.order.len() > MAX_CLOSED_ROUTES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.owners.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct Shared {
     /// The last number given.
     given: AtomicU64,
@@ -85,6 +106,10 @@ struct Shared {
     /// Route numbers whose slot closed because its page or Run closed rather
     /// than because the route was answered or its handler returned.
     closed_by_page: Mutex<BTreeSet<u64>>,
+    /// Bounded recent `(RunId, Option<PageId>)` ownership table for `route_id`s
+    /// so `route.*` calls resolve their owning Run even if the pipeline already
+    /// consumed and dropped the slot.
+    recent: Mutex<RecentRoutes>,
 }
 
 /// One request's slot, which the pipeline reads its answers from; dropped,
@@ -113,8 +138,11 @@ impl Answers {
         &self,
         closed: CancellationToken,
         run_cancelled: CancellationToken,
+        run_id: RunId,
+        page_id: Option<PageId>,
     ) -> (RouteId, Slot) {
         let number = self.shared.given.fetch_add(1, Ordering::Relaxed) + 1;
+        lock(&self.shared.recent).insert(number, run_id, page_id.map(|id| id.0));
         let (sender, answers) = mpsc::channel(1);
         lock(&self.shared.slots).insert(
             number,
@@ -138,6 +166,13 @@ impl Answers {
                 run_cancelled,
             },
         )
+    }
+
+    /// Resolves the owning `(RunId, Option<page_id>)` for `route_id`
+    /// (`route-<n>`), if known.
+    pub(super) fn run_of(&self, route_id: &str) -> Option<(RunId, Option<String>)> {
+        let number = route_id.strip_prefix("route-")?.parse::<u64>().ok()?;
+        lock(&self.shared.recent).owners.get(&number).cloned()
     }
 
     /// Delivers `answer` to the request `route_id` names, and answers its

@@ -550,6 +550,7 @@ fn store_open_failure_withholds_proxied_hops_while_bypass_and_unproxied_stay_cle
                 charging: live.run.charging.clone(),
                 refusals: live.run.engine.refusals(),
                 plugins: Arc::clone(&live.run.plugins),
+                trace: live.run.trace.clone(),
             };
             let opening = Opening {
                 session: &SessionId("session-broken".to_owned()),

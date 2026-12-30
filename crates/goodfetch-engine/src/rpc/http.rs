@@ -594,6 +594,7 @@ async fn http_connection_context(
         daemon: Some(Arc::clone(&context.daemon)),
         exposed: context.exposed,
         browser_host: false,
+        closing: context.daemon.closing().clone(),
         log: ConnectionLog::none(),
     });
     if accepted.surface.runs_outlive_connection() {

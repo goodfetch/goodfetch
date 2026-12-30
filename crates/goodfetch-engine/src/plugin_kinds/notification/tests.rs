@@ -329,3 +329,102 @@ fn sdk_notification_clean_outcomes_report_no_uncertain() {
         );
     });
 }
+
+#[test]
+fn notification_driver_records_handler_failure_on_sdk_exception_and_malformed() {
+    use std::sync::Mutex;
+
+    struct RecordingAccounts {
+        recorded: Arc<Mutex<Vec<crate::run_trace::HandlerFailureEntry>>>,
+    }
+
+    impl Accounts for RecordingAccounts {
+        fn call_starts<'call>(
+            &'call self,
+            _call: &'call PluginCall<'call>,
+        ) -> BoxFuture<'call, Result<(), CallError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn call_ended<'call>(
+            &'call self,
+            _call: &'call PluginCall<'call>,
+        ) -> BoxFuture<'call, Result<(), CallError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn record_handler_failure<'call>(
+            &'call self,
+            entry: crate::run_trace::HandlerFailureEntry,
+        ) -> BoxFuture<'call, ()> {
+            self.recorded.lock().unwrap().push(entry);
+            Box::pin(async {})
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::system();
+        let deadline = Deadline::of_resolved(None, &TIMEOUT_PLUGIN);
+        let params = sample_params();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let accounts = RecordingAccounts {
+            recorded: Arc::clone(&recorded),
+        };
+
+        // 1. Answered exception.
+        let (client, mut outgoing) = Client::new();
+        let channel =
+            SdkNotificationChannel::new("pager".to_owned(), "pager".to_owned(), client, clock);
+        let driver = NotificationDriver::new("pager", &channel, &accounts, &clock, &deadline);
+        let err_task = tokio::spawn(async move {
+            let Some(Outgoing::Request { reply, .. }) = outgoing.recv().await else {
+                panic!("expected Outgoing::Request");
+            };
+            let mut details = Map::new();
+            details.insert(
+                "exception_type".to_owned(),
+                serde_json::Value::from("WebhookError"),
+            );
+            details.insert(
+                "exception_message".to_owned(),
+                serde_json::Value::from("500 from pager"),
+            );
+            let _ = reply.send(Err(ErrorObject {
+                code: -32000,
+                message: "500 from pager".to_owned(),
+                data: ErrorData {
+                    code: NOTIFICATION_HANDLER_FAILED.name.to_owned(),
+                    retryable: false,
+                    details,
+                },
+            }));
+        });
+        let _ = driver.send(&params).await.unwrap_err();
+        err_task.await.unwrap();
+
+        // 2. Malformed answer (`delivered: false`).
+        let (client, mut outgoing) = Client::new();
+        let channel =
+            SdkNotificationChannel::new("pager".to_owned(), "pager".to_owned(), client, clock);
+        let driver = NotificationDriver::new("pager", &channel, &accounts, &clock, &deadline);
+        let bad_task = tokio::spawn(async move {
+            let Some(Outgoing::Request { reply, .. }) = outgoing.recv().await else {
+                panic!("expected Outgoing::Request");
+            };
+            let _ = reply.send(Ok(Received::of_json(r#"{"delivered":false}"#.to_owned())));
+        });
+        let _ = driver.send(&params).await.unwrap_err();
+        bad_task.await.unwrap();
+
+        let entries = recorded.lock().unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].name.as_deref(), Some("pager"));
+        assert_eq!(
+            entries[0].operation.as_deref(),
+            Some(goodfetch_protocol::plugin::notification::NOTIFICATION_SEND)
+        );
+        assert_eq!(entries[0].exception.exception_type, "WebhookError");
+        assert_eq!(entries[0].exception.message, "500 from pager");
+        assert_eq!(entries[1].exception.exception_type, "MalformedAnswer");
+    });
+}

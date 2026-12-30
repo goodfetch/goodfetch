@@ -937,3 +937,259 @@ fn timeline_records_resumed_settings_lent_page_refused_ungated_and_seeded_entrie
     drop(client);
     assert!(daemon.terminate());
 }
+
+/// End-to-end regression test for R2 blockers:
+/// - Guarded `page.click` whose dialog handler throws does NOT log `outcome: "ok"`,
+///   and the dialog handler failure awaits and records `TimelineKind::Handler`.
+/// - Secondary handle IDs (`cdp_session_id`, `dialog_id`) resolve their Run on the
+///   Timeline, while read-only `run.details` / `run.usage` never mutate it.
+/// - Closing a `cdp_session` clears `fetch_expected` so subsequent normal Collie
+///   navigations do NOT leak `ungated: true`.
+///
+/// Covers: `story:12-66`, `story:12-68`, `operation:run.timeline`
+#[test]
+fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let proving_ground = ProvingGround::start(&env, SEED + 3).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    assert!(took_a_free_port(&endpoint), "{endpoint:?}");
+
+    let mut client = open_surface(&env, &endpoint, Surface::SdkTypescript);
+    let mut dialog_client = open_surface(&env, &endpoint, Surface::SdkTypescript);
+
+    let mut extra = Map::new();
+    extra.insert(
+        "filter_lists".to_owned(),
+        json!({
+            "ads": false,
+            "trackers": false,
+            "annoyances": false,
+            "first_party_scripts": false,
+        }),
+    );
+    extra.insert(
+        "browser".to_owned(),
+        json!({
+            "block_resources": [],
+            "service_workers": "block",
+        }),
+    );
+    extra.insert(
+        "trace".to_owned(),
+        json!({ "keep": "always", "frame_interval": 0 }),
+    );
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "r2-run",
+            "settings": proving_ground_settings(&proving_ground, extra),
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let page = opened(&client.call(2, "run.new_page", &json!({ "run_id": "r2-run" })));
+    let events_url = proving_ground.url("access.test", "/page-events");
+    let went = client.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": events_url }),
+    );
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+
+    // Inject a button that triggers a JS alert on click.
+    let eval = client.call(
+        4,
+        "page.evaluate",
+        &json!({
+            "page_id": page.page_id,
+            "expression": "(() => { const b = document.createElement('button'); b.id = 'dlg-trigger'; b.textContent = 'Trigger'; b.onclick = () => window.alert('r2-dialog'); document.body.appendChild(b); return true; })()",
+        }),
+    );
+    assert!(eval.get("result").is_some(), "{eval}");
+
+    // Arm `page.on_dialog` and fail the handler with a typed exception when clicked.
+    dialog_client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "page.on_dialog",
+        "params": { "page_id": page.page_id },
+    }));
+    std::thread::sleep(Duration::from_millis(120));
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "page.click",
+        "params": { "page_id": page.page_id, "selector": "#dlg-trigger" },
+    }));
+    loop {
+        let msg = dialog_client
+            .next()
+            .expect("expected dialog.handle request");
+        if msg.get("method") == Some(&json!("dialog.handle")) {
+            let req_id = msg["id"].clone();
+            dialog_client.send(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": "dialog handler boom",
+                    "data": {
+                        "code": "page_handler_failed",
+                        "retryable": false,
+                        "exception_type": "TypeError",
+                        "exception_message": "dialog handler boom",
+                    }
+                }
+            }));
+            break;
+        }
+    }
+    let click_reply = wait_for_reply(&mut client, 11);
+    assert_eq!(
+        click_reply["error"]["data"]["code"],
+        json!("page_handler_failed"),
+        "{click_reply}"
+    );
+    let _ = wait_for_reply(&mut dialog_client, 10);
+
+    // Open and close a raw CDP session (secondary handle `cdp_session_id`),
+    // then navigate again to prove `fetch_expected` cleared on detach.
+    let opened_cdp = client.call(
+        12,
+        "page.new_cdp_session",
+        &json!({ "page_id": page.page_id }),
+    );
+    let cdp_session_id = opened_cdp["result"]["cdp_session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected cdp_session_id: {opened_cdp}"))
+        .to_owned();
+    let cdp_send = client.call(
+        13,
+        "cdp_session.send",
+        &json!({
+            "cdp_session_id": cdp_session_id,
+            "method": "Page.getLayoutMetrics",
+            "params": {},
+        }),
+    );
+    assert!(cdp_send.get("result").is_some(), "{cdp_send}");
+    let cdp_close = client.call(
+        14,
+        "cdp_session.close",
+        &json!({ "cdp_session_id": cdp_session_id }),
+    );
+    assert!(cdp_close.get("result").is_some(), "{cdp_close}");
+
+    let post_detach_url = proving_ground.url("access.test", "/page-events/data.json");
+    let post_went = client.call(
+        15,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": post_detach_url }),
+    );
+    assert_eq!(
+        post_went["result"]["response"]["status"],
+        json!(200),
+        "{post_went}"
+    );
+
+    // Read-only inspection calls must not mutate the Timeline.
+    let progress = client.call(16, "run.progress", &json!({ "run_id": "r2-run" }));
+    assert!(progress.get("result").is_some(), "{progress}");
+    let usage = client.call(17, "run.usage", &json!({ "run_id": "r2-run" }));
+    assert!(usage.get("result").is_some(), "{usage}");
+    let started_as = client.call(18, "run.started_as", &json!({ "run_id": "r2-run" }));
+    assert!(started_as.get("result").is_some(), "{started_as}");
+
+    let mut call_id = 30;
+    let steps = read_all_steps(&mut client, &mut call_id, "r2-run");
+
+    // 1. `page.click` must NOT be recorded with `outcome: "ok"`.
+    assert!(
+        !steps.iter().any(|s| {
+            s["kind"] == json!("action")
+                && s["operation"] == json!("page.click")
+                && s["outcome"] == json!("ok")
+        }),
+        "failed dialog click must NOT record outcome:ok: {steps:?}"
+    );
+    assert!(
+        steps.iter().any(|s| {
+            s["kind"] == json!("action")
+                && s["operation"] == json!("page.click")
+                && s["outcome"] == json!("page_handler_failed")
+        }),
+        "expected action step with outcome:page_handler_failed: {steps:?}"
+    );
+
+    // 2. Dialog handler failure recorded `TimelineKind::Handler`.
+    assert!(
+        steps.iter().any(|s| {
+            s["kind"] == json!("handler")
+                && s["operation"] == json!("dialog.handle")
+                && s["exception"]["exception_type"] == json!("TypeError")
+                && s["exception"]["message"] == json!("dialog handler boom")
+        }),
+        "expected dialog.handle TimelineKind::Handler step: {steps:?}"
+    );
+
+    // 3. `cdp_session.send` and `cdp_session.close` resolved the Run and page_id.
+    assert!(
+        steps.iter().any(|s| {
+            s["kind"] == json!("call")
+                && s["operation"] == json!("cdp_session.send")
+                && s["page_id"] == json!(page.page_id.0)
+        }),
+        "expected cdp_session.send call resolved via cdp_session_id: {steps:?}"
+    );
+    assert!(
+        steps.iter().any(|s| {
+            s["kind"] == json!("call")
+                && s["operation"] == json!("cdp_session.close")
+                && s["page_id"] == json!(page.page_id.0)
+        }),
+        "expected cdp_session.close call resolved via cdp_session_id: {steps:?}"
+    );
+
+    // 4. Post-detach navigation must NOT carry `ungated: true`.
+    let post_detach_net = steps
+        .iter()
+        .find(|s| {
+            s["kind"] == json!("network")
+                && s["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with("/page-events/data.json"))
+        })
+        .unwrap_or_else(|| panic!("expected post-detach network step: {steps:?}"));
+    assert!(
+        post_detach_net["ungated"].is_null(),
+        "post-detach Collie navigation must not leak ungated:true: {post_detach_net}"
+    );
+
+    // 5. Read-only `run.progress` / `run.usage` / `run.started_as` must not appear on the Timeline.
+    for excluded in ["run.progress", "run.usage", "run.started_as"] {
+        assert!(
+            steps.iter().all(|s| s["operation"] != json!(excluded)),
+            "read-only `{excluded}` must not appear on Timeline: {steps:?}"
+        );
+    }
+
+    let finished = client.call(call_id, "run.finish", &json!({ "run_id": "r2-run" }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    drop(dialog_client);
+    drop(client);
+    assert!(daemon.terminate());
+}

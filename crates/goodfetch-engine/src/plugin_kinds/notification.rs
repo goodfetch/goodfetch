@@ -18,7 +18,7 @@ use goodfetch_protocol::plugin::notification::{
     NotificationSendParams, NotificationSendResult,
 };
 
-use super::{Accounts, Failure, PluginCall, Primitive};
+use super::{Accounts, Failure, PluginCall, Primitive, handler_failure_entry};
 use crate::call_error::{CallError, named};
 use crate::client::{Client, ClientRawError};
 use crate::clock::Clock;
@@ -432,6 +432,17 @@ impl<'a> NotificationDriver<'a> {
             .map_err(|refused| NotificationSendFailure::Failed(Failure::Refused(refused)))?;
         let started = self.clock.now();
         let outcome = self.deliver(params).await;
+        if let Err(NotificationSendFailure::Failed(ref failure)) = outcome
+            && let Some(entry) = handler_failure_entry(
+                self.implementation.name(),
+                NOTIFICATION_SEND,
+                params.link.as_deref(),
+                failure,
+                NOTIFICATION_HANDLER_FAILED.name,
+            )
+        {
+            self.accounts.record_handler_failure(entry).await;
+        }
         let failed = outcome
             .as_ref()
             .err()

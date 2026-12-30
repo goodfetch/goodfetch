@@ -20,7 +20,7 @@ use goodfetch_protocol::run::PluginConfinement;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler};
+use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler, handler_failure_entry};
 use crate::call_error::{CallError, named};
 use crate::client::Client;
 use crate::clock::Clock;
@@ -434,8 +434,20 @@ impl<'a> ExtractorDriver<'a> {
             .call_starts(&call)
             .await
             .map_err(Failure::Refused)?;
+        let url = params.url.clone();
         let started = self.clock.now();
         let read = self.read_params(params, forbid_network_callbacks).await;
+        if let Err(ref failure) = read
+            && let Some(entry) = handler_failure_entry(
+                self.implementation.name(),
+                EXTRACT_CONTENT,
+                (!url.is_empty()).then_some(url.as_str()),
+                failure,
+                EXTRACT_HANDLER_FAILED.name,
+            )
+        {
+            self.accounts.record_handler_failure(entry).await;
+        }
         let failed = read.as_ref().err().map(|failure| failure.error().code());
         let ended = call.ended(self.clock.now().duration_since(started), failed);
         match (read, self.accounts.call_ended(&ended).await) {
@@ -680,6 +692,113 @@ mod tests {
                 Some(BASE64.encode(b"abc").as_str())
             );
             assert_eq!(params_no_file.filename, None);
+        });
+    }
+
+    #[test]
+    fn extractor_driver_records_handler_failure_on_sdk_exception_and_malformed() {
+        use std::sync::Mutex;
+
+        use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+        use goodfetch_protocol::plugin::extractor::EXTRACT_HANDLER_FAILED;
+
+        struct RecordingAccounts {
+            recorded: Arc<Mutex<Vec<crate::run_trace::HandlerFailureEntry>>>,
+        }
+
+        impl Accounts for RecordingAccounts {
+            fn call_starts<'call>(
+                &'call self,
+                _call: &'call PluginCall<'call>,
+            ) -> BoxFuture<'call, Result<(), CallError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn call_ended<'call>(
+                &'call self,
+                _call: &'call PluginCall<'call>,
+            ) -> BoxFuture<'call, Result<(), CallError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn record_handler_failure<'call>(
+                &'call self,
+                entry: crate::run_trace::HandlerFailureEntry,
+            ) -> BoxFuture<'call, ()> {
+                self.recorded.lock().unwrap().push(entry);
+                Box::pin(async {})
+            }
+        }
+
+        struct FailingExtractor {
+            malformed: bool,
+        }
+
+        impl ExtractPrimitives for FailingExtractor {
+            fn name(&self) -> &'static str {
+                "sdk-ext"
+            }
+
+            fn content<'call>(
+                &'call self,
+                _params: &'call ExtractContentParams,
+            ) -> BoxFuture<'call, Result<Received, CallFailure>> {
+                let malformed = self.malformed;
+                Box::pin(async move {
+                    if malformed {
+                        return Ok(Received::of_json("{not-an-extract-result}".to_owned()));
+                    }
+                    let mut details = serde_json::Map::new();
+                    details.insert(
+                        "exception_type".to_owned(),
+                        serde_json::Value::from("ParseError"),
+                    );
+                    details.insert(
+                        "exception_message".to_owned(),
+                        serde_json::Value::from("bad dom"),
+                    );
+                    Err(CallFailure::Answered(ErrorObject {
+                        code: -32000,
+                        message: "bad dom".to_owned(),
+                        data: ErrorData {
+                            code: EXTRACT_HANDLER_FAILED.name.to_owned(),
+                            retryable: false,
+                            details,
+                        },
+                    }))
+                })
+            }
+        }
+
+        goodfetch_test_support::runtime().block_on(async {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let accounts = RecordingAccounts {
+                recorded: Arc::clone(&recorded),
+            };
+            let clock = Clock::system();
+            let deadline = Deadline::of_resolved(None, &TIMEOUT_PLUGIN);
+            let url = Url::parse("https://site.test/doc").unwrap();
+
+            let err_ext = FailingExtractor { malformed: false };
+            let _ = ExtractorDriver::new(&err_ext, &accounts, &clock, &deadline)
+                .content(&url, "<p>hi</p>".to_owned())
+                .await
+                .unwrap_err();
+
+            let bad_ext = FailingExtractor { malformed: true };
+            let _ = ExtractorDriver::new(&bad_ext, &accounts, &clock, &deadline)
+                .content(&url, "<p>hi</p>".to_owned())
+                .await
+                .unwrap_err();
+
+            let entries = recorded.lock().unwrap();
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[0].name.as_deref(), Some("sdk-ext"));
+            assert_eq!(entries[0].operation.as_deref(), Some(EXTRACT_CONTENT));
+            assert_eq!(entries[0].url.as_deref(), Some("https://site.test/doc"));
+            assert_eq!(entries[0].exception.exception_type, "ParseError");
+            assert_eq!(entries[0].exception.message, "bad dom");
+            assert_eq!(entries[1].exception.exception_type, "MalformedAnswer");
         });
     }
 }

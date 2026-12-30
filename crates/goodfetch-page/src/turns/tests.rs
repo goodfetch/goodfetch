@@ -7,6 +7,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::mask::{Masks, Redaction};
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_protocol::connection::Form;
 use serde_json::json;
 
 use super::{NavigatedDuringCall, TurnWatch, page_navigated_during_call_error};
@@ -108,25 +109,27 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
             true,
         );
 
-        let mut watch = TurnWatch::detached("https://site.test/start", "frame-main", true);
+        let mut watch = TurnWatch::detached("https://site.test/start", "frame-main", true)
+            .with_page_id("page-turn-1");
         watch.observe_cdp_event(
             "Page.frameNavigated",
             &main_frame_navigated("frame-main", "https://site.test/other"),
         );
         let err = watch
-            .check(&run_trace, "page.extract")
+            .check(&run_trace, "page.wait_for_url", Form::Typescript)
             .await
             .expect_err("expected page_navigated_during_call");
         assert_eq!(err.code(), "page_navigated_during_call");
 
         // Agent live loop receives it as a step outcome (Ok(Some)); frozen/no-model fails.
-        let mut agent_live = TurnWatch::detached("https://site.test/s1", "frame-main", true);
+        let mut agent_live = TurnWatch::detached("https://site.test/s1", "frame-main", true)
+            .with_page_id("page-agent-1");
         agent_live.observe_cdp_event(
             "Page.frameNavigated",
             &main_frame_navigated("frame-main", "https://site.test/s2"),
         );
         let outcome = agent_live
-            .check_agent_step(&run_trace, false)
+            .check_agent_step(&run_trace, Form::Python, false)
             .await
             .expect("live agent step should receive outcome, not error");
         assert_eq!(
@@ -137,13 +140,14 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
             })
         );
 
-        let mut agent_frozen = TurnWatch::detached("https://site.test/s1", "frame-main", true);
+        let mut agent_frozen = TurnWatch::detached("https://site.test/s1", "frame-main", true)
+            .with_page_id("page-agent-2");
         agent_frozen.observe_cdp_event(
             "Page.frameNavigated",
             &main_frame_navigated("frame-main", "https://site.test/s2"),
         );
         let frozen_err = agent_frozen
-            .check_agent_step(&run_trace, true)
+            .check_agent_step(&run_trace, Form::Typescript, true)
             .await
             .expect_err("frozen agent step must fail with page_navigated_during_call");
         assert_eq!(frozen_err.code(), "page_navigated_during_call");
@@ -178,12 +182,34 @@ fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
     assert!(
         timeline.steps.iter().any(|step| {
             step.kind == goodfetch_protocol::run_trace::TimelineKind::Navigation
-                && step.operation.as_deref() == Some("page.extract")
+                && step.page_id.as_deref() == Some("page-turn-1")
+                && step.operation.as_deref() == Some("page.wait_for_url")
+                && step.name.as_deref()
+                    == Some(
+                        goodfetch_protocol::naming::timeline_call(
+                            Form::Typescript,
+                            "page.wait_for_url",
+                        )
+                        .as_str(),
+                    )
+                && step.client_form == Some(Form::Typescript)
                 && step.url.as_deref() == Some("https://site.test/start")
                 && step.navigated_to.as_deref() == Some("https://site.test/other")
                 && step.outcome.as_deref() == Some("page_navigated_during_call")
         }),
         "expected Navigation Timeline step beside page_navigated_during_call: {:?}",
+        timeline.steps
+    );
+    assert!(
+        timeline.steps.iter().any(|step| {
+            step.kind == goodfetch_protocol::run_trace::TimelineKind::Navigation
+                && step.page_id.as_deref() == Some("page-agent-1")
+                && step.operation.as_deref() == Some("page.agent")
+                && step.client_form == Some(Form::Python)
+                && step.url.as_deref() == Some("https://site.test/s1")
+                && step.navigated_to.as_deref() == Some("https://site.test/s2")
+        }),
+        "expected agent Navigation Timeline step with page_id + client_form: {:?}",
         timeline.steps
     );
 }

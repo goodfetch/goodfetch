@@ -122,6 +122,7 @@ impl TransportProxy {
             charging: run.charging.clone(),
             refusals: run.engine.refusals(),
             plugins: Arc::clone(&run.plugins),
+            trace: run.trace.clone(),
         };
         let Some(proxy) = SessionProxy::open(settings, &powers, &opening).await? else {
             return Ok(None);

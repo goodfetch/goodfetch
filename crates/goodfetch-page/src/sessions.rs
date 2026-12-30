@@ -1834,6 +1834,7 @@ fn proxy_run(run: &BrowserRun, tasks: &TaskStarter) -> proxy::RunPowers {
         charging: run.charging.clone(),
         refusals: run.engine.refusals(),
         plugins: Arc::clone(&run.plugins),
+        trace: run.trace.clone(),
     }
 }
 

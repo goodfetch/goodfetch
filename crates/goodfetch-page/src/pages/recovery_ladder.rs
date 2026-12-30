@@ -392,7 +392,21 @@ impl Pages {
                                 }
                             }
                         }
-                        Err(ClientRequestError::Failed { message, .. }) => {
+                        Err(ClientRequestError::Failed {
+                            code,
+                            message,
+                            details,
+                            ..
+                        }) => {
+                            record_login_handler_failure(
+                                &page.run.trace,
+                                page_id,
+                                &initial.url,
+                                &code,
+                                &message,
+                                Some(&details),
+                            )
+                            .await;
                             login_error = Some(message.clone());
                             steps.push(RecoveryStepRecord {
                                 step: RecoveryStep::Login,
@@ -409,13 +423,21 @@ impl Pages {
                                 reason,
                             });
                         }
-                        Err(other) => {
-                            let reason = other.to_string();
-                            login_error = Some(reason.clone());
+                        Err(ClientRequestError::Malformed(message)) => {
+                            record_login_handler_failure(
+                                &page.run.trace,
+                                page_id,
+                                &initial.url,
+                                goodfetch_protocol::page::route::PAGE_HANDLER_FAILED.name,
+                                &message,
+                                None,
+                            )
+                            .await;
+                            login_error = Some(message.clone());
                             steps.push(RecoveryStepRecord {
                                 step: RecoveryStep::Login,
                                 outcome: RecoveryStepOutcome::Failed,
-                                reason,
+                                reason: message,
                             });
                         }
                     }
@@ -476,12 +498,14 @@ impl Pages {
                 timeout: None,
             };
             let form = context.map_or(Form::Catalog, CallContext::form);
-            match Box::pin(self.pause_with_origin(
+            let closing = context.map(CallContext::connection_closing);
+            match Box::pin(self.pause_with_origin_closing(
                 pause_params,
                 form,
                 goodfetch_protocol::run::PauseOrigin::Engine {
                     step: goodfetch_protocol::run::EngineStep::LoginRecovery,
                 },
+                closing,
             ))
             .await
             {
@@ -828,6 +852,36 @@ async fn current_page_for_rejudge(
         redirect_chain: Vec::new(),
     };
     Some((response, current.loader))
+}
+
+async fn record_login_handler_failure(
+    trace: &goodfetch_engine::run_trace::RunTrace,
+    page_id: &PageId,
+    url: &str,
+    code: &str,
+    message: &str,
+    details: Option<&serde_json::Map<String, Value>>,
+) {
+    if !trace.is_timeline_active() {
+        return;
+    }
+    let exception = goodfetch_engine::run_trace::handler_exception(
+        details,
+        code,
+        message,
+        &[goodfetch_protocol::page::route::PAGE_HANDLER_FAILED.name],
+    );
+    let _ = trace
+        .record_handler_failure(goodfetch_engine::run_trace::HandlerFailureEntry {
+            name: Some("session.on_login".to_owned()),
+            operation: Some(SESSION_LOGIN_HANDLE.name.to_owned()),
+            page_id: Some(page_id.0.clone()),
+            url: Some(url.to_owned()),
+            outcome: code.to_owned(),
+            exception,
+            message: None,
+        })
+        .await;
 }
 
 #[cfg(test)]

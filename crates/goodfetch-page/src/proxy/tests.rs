@@ -664,6 +664,7 @@ fn hosted_proxy_debug_and_auth_failed_never_expose_sticky_session_token(
                 charging: live.run.charging.clone(),
                 refusals: live.run.engine.refusals(),
                 plugins: Arc::clone(&live.run.plugins),
+                trace: live.run.trace.clone(),
             };
             let mut provider_cfg = serde_json::Map::new();
             provider_cfg.insert("endpoint".to_owned(), json!("http://127.0.0.1:33335"));

@@ -715,6 +715,11 @@ impl RunTrace {
     /// active so subsequent synchronous [`Self::timeline_try_enqueue`] calls
     /// (such as `Drop` cancellation guards) enqueue in strict FIFO order ahead
     /// of any later `run.timeline` flush without spawning.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the writer actor to initialize;
+    /// an already-started writer stays running.
     pub async fn ensure_timeline_writer(&self) {
         if !self.is_timeline_active() {
             return;
@@ -1056,6 +1061,11 @@ impl RunTrace {
     /// # Errors
     ///
     /// Returns an I/O error if writing to the Timeline segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already sent to the writer
+    /// still finishes writing.
     pub async fn timeline_setting_changed(
         &self,
         key: &str,
@@ -1082,6 +1092,11 @@ impl RunTrace {
     /// # Errors
     ///
     /// Returns an I/O error if writing to the Timeline segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already sent to the writer
+    /// still finishes writing.
     pub async fn record_hook_call(&self, entry: HookTimelineEntry) -> io::Result<()> {
         if !self.is_timeline_active() {
             return Ok(());
@@ -1107,6 +1122,11 @@ impl RunTrace {
     /// # Errors
     ///
     /// Returns an I/O error if writing to the Timeline segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already sent to the writer
+    /// still finishes writing.
     pub async fn record_handler_failure(&self, entry: HandlerFailureEntry) -> io::Result<()> {
         if !self.is_timeline_active() {
             return Ok(());
@@ -1131,6 +1151,11 @@ impl RunTrace {
     /// # Errors
     ///
     /// Returns an I/O error if writing to the Timeline segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already sent to the writer
+    /// still finishes writing.
     pub async fn record_agent_tool_failure(
         &self,
         tool: &str,
@@ -1159,6 +1184,11 @@ impl RunTrace {
     /// # Errors
     ///
     /// Returns an I/O error if writing to the Timeline segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already sent to the writer
+    /// still finishes writing.
     pub async fn record_success_check_failure(
         &self,
         check_name: Option<String>,
@@ -1187,6 +1217,11 @@ impl RunTrace {
     /// # Errors
     ///
     /// Returns an I/O error if writing to the Timeline segment fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; a line already sent to the writer
+    /// still finishes writing.
     pub async fn record_consent_decision(&self, entry: ConsentDecisionEntry) -> io::Result<()> {
         if !self.is_timeline_active() {
             return Ok(());
@@ -2032,12 +2067,38 @@ pub fn extract_exception_from_details(
     })
 }
 
-/// Extracts a [`TimelineException`] from a wire [`goodfetch_protocol::jsonrpc::ErrorObject`].
+/// Extracts a [`TimelineException`] from a [`crate::CallError`] when its
+/// details carry exception metadata.
 #[must_use]
-pub fn extract_exception_from_error(
-    error: &goodfetch_protocol::jsonrpc::ErrorObject,
-) -> Option<TimelineException> {
-    extract_exception_from_details(&error.data.details, &error.message)
+pub fn extract_exception_from_call_error(error: &crate::CallError) -> Option<TimelineException> {
+    error
+        .details()
+        .and_then(|details| extract_exception_from_details(details, error.message()))
+}
+
+/// Extracts a [`TimelineException`] for a failed program or SDK handler,
+/// falling back to `"MalformedAnswer"` when `details` is `None`, `"Error"`
+/// when `code` is `"handler_failed"` or listed in `generic_codes`, or `code`
+/// otherwise.
+#[must_use]
+pub fn handler_exception(
+    details: Option<&serde_json::Map<String, serde_json::Value>>,
+    code: &str,
+    message: &str,
+    generic_codes: &[&str],
+) -> TimelineException {
+    details
+        .and_then(|map| extract_exception_from_details(map, message))
+        .unwrap_or_else(|| TimelineException {
+            exception_type: match details {
+                None => "MalformedAnswer".to_owned(),
+                Some(_) if code == "handler_failed" || generic_codes.contains(&code) => {
+                    "Error".to_owned()
+                }
+                Some(_) => code.to_owned(),
+            },
+            message: message.to_owned(),
+        })
 }
 
 /// The writer's state, on its actor: each file's buffered handle, opened at
@@ -2170,7 +2231,23 @@ impl Files {
                     self.append_timeline_entry(&mut batch, seq, &line, written);
                 }
                 Entry::FlushSegments { done } => {
-                    let result = self.segments.snapshot_metas();
+                    // Flush all buffered log writers (such as `requests.jsonl`
+                    // for service worker requests) before replying so
+                    // `run.timeline` sees every preceding entry immediately.
+                    self.flush_touched(batch.touched, &mut batch.pending_lines, &mut batch.failed);
+                    batch.touched = [false; Log::COUNT];
+                    let result = if let Some(kind) = batch.segments_failed {
+                        Err(io::Error::new(
+                            kind,
+                            "the Run trace Timeline segment cannot be written",
+                        ))
+                    } else {
+                        self.segments.snapshot_metas()
+                    };
+                    if let Err(ref error) = result {
+                        tracing::warn!(%error, "the Run trace Timeline segment cannot be flushed");
+                        batch.segments_failed.get_or_insert(error.kind());
+                    }
                     batch.segments_touched = false;
                     let _ = done.send(result);
                 }

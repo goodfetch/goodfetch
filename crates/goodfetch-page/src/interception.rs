@@ -389,6 +389,11 @@ impl Shared {
         self.answers.counting(routed)
     }
 
+    /// Resolves the owning `(RunId, Option<page_id>)` for `route_id`, if known.
+    fn route_run(&self, route_id: &str) -> Option<(RunId, Option<String>)> {
+        self.answers.run_of(route_id)
+    }
+
     /// Delivers `answer` to the route handler waiting on `route_id`.
     fn deliver_answer(
         &self,
@@ -2458,6 +2463,11 @@ impl Interception {
         }
         .ok_or_else(|| closed(scope))?;
         Ok(table.arm(Route::new(pattern, client.clone(), call.clone())))
+    }
+
+    /// Resolves the owning `(RunId, Option<page_id>)` for `route_id`, if known.
+    pub(crate) fn route_run(&self, route_id: &str) -> Option<(RunId, Option<String>)> {
+        self.shared.route_run(route_id)
     }
 
     /// Delivers `answer` to the request `route_id` names, now, and answers

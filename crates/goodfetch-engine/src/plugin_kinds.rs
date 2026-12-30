@@ -222,6 +222,55 @@ pub trait Accounts: Send + Sync {
         &'call self,
         call: &'call PluginCall<'call>,
     ) -> BoxFuture<'call, Result<(), CallError>>;
+
+    /// Records a failed program/SDK handler call on the Run's Timeline when
+    /// this accounting target owns a Run trace (ADRs 0079 and 0104).
+    fn record_handler_failure<'call>(
+        &'call self,
+        _entry: crate::run_trace::HandlerFailureEntry,
+    ) -> BoxFuture<'call, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Builds a [`crate::run_trace::HandlerFailureEntry`] when a Plugin or SDK
+/// handler fails with an answered handler exception or malformed reply
+/// (`Failure::Answered` matching `handler_failed_code` or carrying exception
+/// details, or `Failure::Malformed`). Returns `None` for non-handler failures
+/// such as `limit_reached`, `deadline_exceeded`, or `plugin_crashed`.
+#[must_use]
+pub fn handler_failure_entry(
+    name: &str,
+    operation: &str,
+    url: Option<&str>,
+    failure: &Failure,
+    handler_failed_code: &str,
+) -> Option<crate::run_trace::HandlerFailureEntry> {
+    let (error, details) = match failure {
+        Failure::Answered(error)
+            if error.code() == handler_failed_code
+                || crate::run_trace::extract_exception_from_call_error(error).is_some() =>
+        {
+            (error, error.details())
+        }
+        Failure::Malformed(error) => (error, None),
+        _ => return None,
+    };
+    let exception = crate::run_trace::handler_exception(
+        details,
+        error.code(),
+        error.message(),
+        &[handler_failed_code],
+    );
+    Some(crate::run_trace::HandlerFailureEntry {
+        name: Some(name.to_owned()),
+        operation: Some(operation.to_owned()),
+        page_id: None,
+        url: url.map(str::to_owned),
+        outcome: error.code().to_owned(),
+        exception,
+        message: None,
+    })
 }
 
 /// One call into an implementation, as its driver accounts it and the Run

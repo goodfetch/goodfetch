@@ -3298,6 +3298,7 @@ mod tests {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let Value::Object(map) = run_settings else {
             unreachable!("settings object");

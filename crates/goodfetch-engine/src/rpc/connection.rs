@@ -65,9 +65,9 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{GroupRouting, Product, Reach, SettingScope};
 use goodfetch_protocol::connection::{
-    CALL_CANCELLED, CANCEL, CallCancelledDetails, CancelParams, CancelledBy, Form, HELLO,
-    HelloParams, NETWORK_MAX_HELLO_SIZE, NOT_IN_PRODUCT, PanicEnded, PrivateEndpoint, Surface,
-    TIMEOUT_HELLO, TOO_MANY_CALLS, TooManyCallsDetails,
+    CALL_CANCELLED, CANCEL, CallCancelledDetails, CancelParams, CancelledBy, ClosedValue, Form,
+    HELLO, HelloParams, NETWORK_MAX_HELLO_SIZE, NOT_IN_PRODUCT, PanicEnded, PrivateEndpoint,
+    Surface, TIMEOUT_HELLO, TOO_MANY_CALLS, TooManyCallsDetails,
 };
 use goodfetch_protocol::daemon::{SETUP, SETUP_REQUIRED, SetupRefusal, SetupRequiredDetails};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
@@ -84,7 +84,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use super::raw_call::{Named, RawCall, run_of_call};
+use super::raw_call::{Named, RawCall, run_and_page_of_call};
 use super::websocket::{
     self, Forwarded, LiveViewSocket, MessageReader, MessageWriter, NotOpened, Opened, Path,
     Prefixed, Rejoined,
@@ -891,6 +891,7 @@ async fn serve_carried(
     }
     let authenticated = session.connection.surface.get().is_some();
     logging.cancel();
+    session.close_connection_if_open();
     session.cancel_in_flight();
     session.close_requests().await;
     drop(session);
@@ -923,6 +924,10 @@ fn open_context(
     access: &Access,
     log: ConnectionLog,
 ) -> (Arc<ConnectionContext>, ConnectionState) {
+    let closing = daemon
+        .as_ref()
+        .map(|daemon| daemon.closing().clone())
+        .unwrap_or_default();
     let connection = Arc::new(ConnectionContext {
         identity: Arc::clone(&dispatch.identity),
         client,
@@ -945,6 +950,7 @@ fn open_context(
             access,
             Access::BrowserHost(..) | Access::BrowserHostOutbound(_)
         ),
+        closing,
         log,
     });
     let state = if matches!(access, Access::BrowserHostOutbound(_)) {
@@ -1276,7 +1282,10 @@ impl<'owner> Session<'owner> {
                 if !lost {
                     lost = true;
                     match self.transition(ConnectionEvent::ClientLost) {
-                        Ok(ConnectionEffect::CancelCalls) => self.cancel_in_flight(),
+                        Ok(ConnectionEffect::CancelCalls) => {
+                            self.close_connection_if_open();
+                            self.cancel_in_flight();
+                        }
                         Ok(
                             ConnectionEffect::Handshake
                             | ConnectionEffect::Serve
@@ -1339,7 +1348,7 @@ impl<'owner> Session<'owner> {
                 // The Daemon closed it: its calls in flight are then
                 // cancelled with the close's error and answered before it
                 // ends (ADR 0113).
-                () = &mut closed => return ended,
+                () = &mut closed, if !ended => return ended,
             }
         }
     }
@@ -1424,6 +1433,22 @@ impl<'owner> Session<'owner> {
         );
         self.state = next;
         Ok(effect)
+    }
+
+    /// Records a Client-disconnect `call_cancelled` error on the Connection's
+    /// [`Closing`] handle if `daemon.stop` did not already close it, so
+    /// in-flight cancellation guards distinguish Connection close/disconnect
+    /// from the program's own `$/cancel` (ADR 0113).
+    pub(super) fn close_connection_if_open(&self) {
+        self.connection.closing.close(CallError::new(
+            &CALL_CANCELLED,
+            "the call's Connection closed before the call ended",
+            &CallCancelledDetails {
+                by: CancelledBy::Client,
+                closed: Some(ClosedValue::Connection),
+                person: None,
+            },
+        ));
     }
 
     pub(super) fn cancel_in_flight(&self) {
@@ -2161,7 +2186,7 @@ impl<'owner> Session<'owner> {
         };
         let origin = CallOrigin::Client {
             connection: &self.connection,
-            closing: self.closing.as_ref(),
+            closing: Some(&self.connection.closing),
             fallback_trace: self.fallback_trace.as_ref(),
             channels,
         };
@@ -2173,7 +2198,9 @@ impl<'owner> Session<'owner> {
             Ok(call) => call,
             Err(error) => return Err((id, error)),
         };
-        let closing = self.closing.clone().filter(|_| operation.cancellable);
+        let closing = operation
+            .cancellable
+            .then(|| self.connection.closing.clone());
         self.in_flight.insert(
             id.clone(),
             InFlight {
@@ -2283,7 +2310,9 @@ impl<'owner> Session<'owner> {
         let dispatch = Arc::clone(&self.dispatch);
         let connection = Arc::clone(&self.connection);
         let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
-        let closing = self.closing.clone().filter(|_| operation.cancellable);
+        let closing = operation
+            .cancellable
+            .then(|| self.connection.closing.clone());
         let form = self.form();
         let fallback_trace = self.fallback_trace.clone();
         self.owner.spawn(async move {
@@ -2612,7 +2641,16 @@ fn is_timeline_call_excluded(operation: &str) -> bool {
             | "run.trace"
             | "run.progress"
             | "run.report"
+            | "run.report_so_far"
             | "run.list"
+            | "run.records"
+            | "run.rejected_records"
+            | "run.details"
+            | "run.outcomes"
+            | "run.failed_requests"
+            | "run.usage"
+            | "run.seeds"
+            | "run.started_as"
             | "crawl.start"
             | "crawl.resume"
             | "dataset.records"
@@ -2681,9 +2719,7 @@ impl TimelineCallTracker {
                     )
                 }
                 Err(error) => {
-                    let exception = error.details().and_then(|map| {
-                        crate::run_trace::extract_exception_from_details(map, error.message())
-                    });
+                    let exception = crate::run_trace::extract_exception_from_call_error(error);
                     (
                         Some(error.code().to_owned()),
                         None,
@@ -2743,6 +2779,7 @@ struct StartedWrap<'a> {
     token: &'a CancellationToken,
     preamble: Preamble<'a>,
     page: Option<String>,
+    target: Option<(crate::composition::params::CallTargetKind, String)>,
     answer: GuardAnswer,
     settles_cancellation: bool,
     acting_for_model: bool,
@@ -2829,6 +2866,9 @@ impl Dispatch {
                 run: preamble.ids[0].as_deref().map(str::to_owned),
                 session: preamble.ids[1].as_deref().map(str::to_owned),
                 page: arrived.cached_page().map(Cow::into_owned),
+                target: arrived
+                    .cached_target()
+                    .map(|(kind, id)| (kind, id.into_owned())),
             });
             let acting_for_model =
                 connection_for_model || forwarded_for_model || preamble.acting_for_model;
@@ -2839,12 +2879,21 @@ impl Dispatch {
                 .raw
                 .then(|| arrived.params().page().map(Cow::into_owned))
                 .flatten();
+            let raw_target = preamble
+                .raw
+                .then(|| {
+                    arrived
+                        .cached_target()
+                        .map(|(kind, id)| (kind, id.into_owned()))
+                })
+                .flatten();
             let answer = self.wrap_started_answer(StartedWrap {
                 policy,
                 operation,
                 token,
                 preamble,
                 page: raw_page,
+                target: raw_target,
                 answer: started.answer,
                 settles_cancellation,
                 acting_for_model,
@@ -2891,6 +2940,7 @@ impl Dispatch {
                     run,
                     session,
                     page: wrap.page,
+                    target: wrap.target,
                 },
                 connection: Arc::clone(connection),
                 runs_of_calls: Arc::clone(&self.runs_of_calls),
@@ -2915,11 +2965,14 @@ impl Dispatch {
         recorded: Option<Arc<crate::sync::AtomicBool>>,
         named: Option<Named>,
     ) -> Option<TimelineCallTracker> {
-        let (connection, recorded, named) = (connection?, recorded?, named?);
-        let resolved_run = match &named.run {
-            Some(run) => RunId::parse(run).ok(),
-            None => run_of_call(&self.runs_of_calls, &named).await,
-        }?;
+        let (connection, recorded, mut named) = (connection?, recorded?, named?);
+        let (resolved_run, resolved_page) = match &named.run {
+            Some(run) => (RunId::parse(run).ok()?, None),
+            None => run_and_page_of_call(&self.runs_of_calls, &named).await?,
+        };
+        if named.page.is_none() {
+            named.page = resolved_page;
+        }
         Some(TimelineCallTracker {
             started_at: connection.engine.clock().now(),
             connection,
@@ -3050,6 +3103,7 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 daemon,
                 exposed,
                 browser_host: false,
+                closing: Closing::default(),
                 log: ConnectionLog::none(),
             });
             let token = CancellationToken::new();
@@ -4840,5 +4894,287 @@ mod tests {
             valid_parsed["_meta"]["traceparent"],
             json!("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")
         );
+    }
+
+    #[test]
+    fn is_timeline_call_excluded_covers_readonly_run_operations_and_allows_secondary_handles() {
+        for excluded in [
+            "run.timeline",
+            "run.trace",
+            "trace.step_artifact",
+            "trace.save_as",
+            "trace.stream",
+            "run.records",
+            "run.rejected_records",
+            "run.details",
+            "run.outcomes",
+            "run.failed_requests",
+            "run.usage",
+            "run.report_so_far",
+            "run.seeds",
+            "run.started_as",
+        ] {
+            assert!(
+                super::is_timeline_call_excluded(excluded),
+                "`{excluded}` must be excluded from mutating the Timeline"
+            );
+        }
+        for included in [
+            "page.goto",
+            "route.continue",
+            "dialog.accept",
+            "cdp_session.send",
+            "cdp_endpoint.close",
+            "file_chooser.set_files",
+        ] {
+            assert!(
+                !super::is_timeline_call_excluded(included),
+                "`{included}` must be eligible for Timeline recording"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_target_ids_resolve_run_and_page_and_excluded_run_reads_skip_timeline() {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use crate::composition::{CallTarget, RunOfCall};
+        use goodfetch_protocol::run::RunId;
+
+        const OP_ROUTE: Operation = Operation {
+            name: "route.continue",
+            ..GRAB_CLIENT
+        };
+        const OP_DIALOG: Operation = Operation {
+            name: "dialog.accept",
+            ..GRAB_CLIENT
+        };
+        const OP_CDP_SESSION: Operation = Operation {
+            name: "cdp_session.send",
+            ..GRAB_CLIENT
+        };
+        const OP_CDP_ENDPOINT: Operation = Operation {
+            name: "cdp_endpoint.close",
+            ..GRAB_CLIENT
+        };
+        const OP_FILE_CHOOSER: Operation = Operation {
+            name: "file_chooser.set_files",
+            ..GRAB_CLIENT
+        };
+        const OP_RUN_RECORDS: Operation = Operation {
+            name: "run.records",
+            ..GRAB_CLIENT
+        };
+        const OP_RUN_DETAILS: Operation = Operation {
+            name: "run.details",
+            ..GRAB_CLIENT
+        };
+        const OP_RUN_OUTCOMES: Operation = Operation {
+            name: "run.outcomes",
+            ..GRAB_CLIENT
+        };
+        const OP_RUN_FAILED_REQUESTS: Operation = Operation {
+            name: "run.failed_requests",
+            ..GRAB_CLIENT
+        };
+
+        struct TargetResolver {
+            run_id: RunId,
+        }
+
+        impl RunOfCall for TargetResolver {
+            fn session_run(&self, _session_id: &str) -> Option<RunId> {
+                None
+            }
+
+            fn page_run<'a>(
+                &'a self,
+                _page_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Option<RunId>> + Send + 'a>> {
+                Box::pin(async { None })
+            }
+
+            fn target_run<'a>(
+                &'a self,
+                target: CallTarget<'a>,
+            ) -> Pin<Box<dyn Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>>
+            {
+                let run_id = self.run_id.clone();
+                let resolved = match target {
+                    CallTarget::Route("route-1") => Some((run_id, Some("page-route".to_owned()))),
+                    CallTarget::Dialog("dialog-1") => {
+                        Some((run_id, Some("page-dialog".to_owned())))
+                    }
+                    CallTarget::CdpSession("cdp-1") => Some((run_id, Some("page-cdp".to_owned()))),
+                    CallTarget::CdpEndpoint("lend-1") => {
+                        Some((run_id, Some("page-lend".to_owned())))
+                    }
+                    CallTarget::FileChooser("fc-1") => Some((run_id, Some("page-fc".to_owned()))),
+                    _ => None,
+                };
+                Box::pin(async move { resolved })
+            }
+        }
+
+        let env = TestEnv::new();
+        let run_id = RunId::parse("run-targets").unwrap();
+        let steps: Vec<Value> = goodfetch_test_support::runtime().block_on(async {
+            let identity = Identity {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.1.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let ok_handler = |op: &'static Operation| {
+                Handler::new(op, |_: Value, _: CallContext| async { Ok(json!({})) })
+            };
+            let composition = Composition::default().with(
+                Contribution::new("targets-test")
+                    .with_run_of_call(Arc::new(TargetResolver {
+                        run_id: run_id.clone(),
+                    }))
+                    .with_handler(ok_handler(&OP_ROUTE))
+                    .with_handler(ok_handler(&OP_DIALOG))
+                    .with_handler(ok_handler(&OP_CDP_SESSION))
+                    .with_handler(ok_handler(&OP_CDP_ENDPOINT))
+                    .with_handler(ok_handler(&OP_FILE_CHOOSER))
+                    .with_handler(ok_handler(&OP_RUN_RECORDS))
+                    .with_handler(ok_handler(&OP_RUN_DETAILS))
+                    .with_handler(ok_handler(&OP_RUN_OUTCOMES))
+                    .with_handler(ok_handler(&OP_RUN_FAILED_REQUESTS)),
+            );
+            let mut session = start_session_with(&env, &identity, composition).await;
+
+            let call =
+                async |writer: &mut transport::ConnectionWriter,
+                       lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+                       id: i64,
+                       method: &str,
+                       params: Value|
+                       -> Value {
+                    let req = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": method,
+                        "params": params,
+                    });
+                    writer
+                        .write_all(format!("{req}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    writer.flush().await.unwrap();
+                    let line = lines.next_line().await.unwrap().expect("reply line");
+                    serde_json::from_str(&line).unwrap()
+                };
+
+            let started = call(
+                &mut session.writer,
+                &mut session.lines,
+                2,
+                "run.start",
+                json!({
+                    "run_id": run_id.as_str(),
+                    "settings": { "trace": { "keep": "always", "frame_interval": 0 } },
+                }),
+            )
+            .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            for (id, method, params) in [
+                (3, "route.continue", json!({ "route_id": "route-1" })),
+                (4, "dialog.accept", json!({ "dialog_id": "dialog-1" })),
+                (5, "cdp_session.send", json!({ "cdp_session_id": "cdp-1" })),
+                (
+                    6,
+                    "cdp_endpoint.close",
+                    json!({ "cdp_endpoint_id": "lend-1" }),
+                ),
+                (
+                    7,
+                    "file_chooser.set_files",
+                    json!({ "file_chooser_id": "fc-1" }),
+                ),
+                (8, "run.records", json!({ "run_id": run_id.as_str() })),
+                (9, "run.details", json!({ "run_id": run_id.as_str() })),
+                (10, "run.outcomes", json!({ "run_id": run_id.as_str() })),
+                (
+                    11,
+                    "run.failed_requests",
+                    json!({ "run_id": run_id.as_str() }),
+                ),
+                (12, "run.usage", json!({ "run_id": run_id.as_str() })),
+            ] {
+                let reply = call(&mut session.writer, &mut session.lines, id, method, params).await;
+                assert!(reply.get("result").is_some(), "{method}: {reply}");
+            }
+
+            let tl = call(
+                &mut session.writer,
+                &mut session.lines,
+                13,
+                "run.timeline",
+                json!({ "run_id": run_id.as_str(), "limit": 100 }),
+            )
+            .await;
+            let steps = tl["result"]["steps"]
+                .as_array()
+                .unwrap_or_else(|| panic!("expected timeline steps: {tl}"))
+                .clone();
+
+            let finished = call(
+                &mut session.writer,
+                &mut session.lines,
+                14,
+                "run.finish",
+                json!({ "run_id": run_id.as_str() }),
+            )
+            .await;
+            assert!(finished.get("result").is_some(), "{finished}");
+
+            let SessionParts {
+                client,
+                runs,
+                events,
+                engine_ctx,
+                engine_owner,
+                lines,
+                writer,
+            } = session;
+            drop((client, runs, events, engine_ctx, lines, writer));
+            engine_owner.wait().await;
+            steps
+        });
+
+        for (op, expected_page) in [
+            ("route.continue", "page-route"),
+            ("dialog.accept", "page-dialog"),
+            ("cdp_session.send", "page-cdp"),
+            ("cdp_endpoint.close", "page-lend"),
+            ("file_chooser.set_files", "page-fc"),
+        ] {
+            assert!(
+                steps.iter().any(|step| {
+                    step["kind"] == json!("call")
+                        && step["operation"] == json!(op)
+                        && step["page_id"] == json!(expected_page)
+                }),
+                "expected `{op}` with page `{expected_page}` on Timeline: {steps:?}"
+            );
+        }
+        for excluded in [
+            "run.records",
+            "run.details",
+            "run.outcomes",
+            "run.failed_requests",
+            "run.usage",
+            "run.timeline",
+        ] {
+            assert!(
+                steps
+                    .iter()
+                    .all(|step| step["operation"] != json!(excluded)),
+                "read-only `{excluded}` must NOT appear on Timeline: {steps:?}"
+            );
+        }
     }
 }

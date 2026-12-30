@@ -31,8 +31,8 @@ use crate::wire::{Key, KeySeed, json_string};
 
 mod preamble;
 
+pub(crate) use preamble::{CallTargetKind, Preamble, without_position};
 use preamble::{Found, FoundMeta, MetaMode, MetaSeed, Noted, parse_simple_meta_only};
-pub(crate) use preamble::{Preamble, without_position};
 
 /// Per-call metadata fields applied to [`CallContext`](super::CallContext)
 /// before guards and handlers run, read without any second decode (E1).
@@ -61,6 +61,8 @@ pub(crate) struct Arrived<'a> {
     call_meta: Cell<CallMeta>,
     /// The page they name, as it is written in them, once checked.
     page: Cell<Option<&'a RawValue>>,
+    /// Secondary target handle ID captured during the single params pass.
+    target: Cell<Option<(CallTargetKind, &'a RawValue)>>,
 }
 
 impl<'a> Arrived<'a> {
@@ -75,6 +77,7 @@ impl<'a> Arrived<'a> {
             preamble: Cell::new(None),
             call_meta: Cell::new(CallMeta::default()),
             page: Cell::new(None),
+            target: Cell::new(None),
         }
     }
 
@@ -105,6 +108,15 @@ impl<'a> Arrived<'a> {
         json_string(page.get())
     }
 
+    /// Returns any secondary target handle ID (`route_id`, `dialog_id`,
+    /// `cdp_session_id`, `cdp_endpoint_id`, or `file_chooser_id`) captured
+    /// during the single-pass params/preamble read (`E1.decodes == 1`). Must
+    /// be called after [`Self::preamble`].
+    pub(crate) fn cached_target(&self) -> Option<(CallTargetKind, Cow<'a, str>)> {
+        let (kind, raw) = self.target.get()?;
+        Some((kind, json_string(raw.get())?))
+    }
+
     /// Checks what dispatch takes of them, once, and keeps the page they
     /// name: their own `page_id`, else their locator's.
     fn check(&self) -> Result<(), CallError> {
@@ -114,6 +126,7 @@ impl<'a> Arrived<'a> {
                 self.work.count(Row::MessageDecodes);
                 let noted = scan_noted(self.json);
                 self.page.set(noted.page());
+                self.target.set(noted.target);
                 noted.found
             });
             let preamble = found.checked()?;
@@ -187,6 +200,7 @@ impl<'a> Params<'a> {
         // dispatch reads them itself.
         if noted.found.whole {
             self.0.page.set(noted.page());
+            self.0.target.set(noted.target);
             self.0.found.set(Some(noted.found));
         }
         Ok(params)
@@ -210,6 +224,7 @@ impl<'a> Params<'a> {
             })?;
         if noted.found.whole {
             self.0.page.set(noted.page());
+            self.0.target.set(noted.target);
             self.0.found.set(Some(noted.found));
         }
         Ok(params)
@@ -254,6 +269,7 @@ fn scan_noted(params: &str) -> Noted<'_> {
             },
             page: None,
             located: None,
+            target: None,
             meta_mode: MetaMode::Direct,
         };
     }
@@ -292,6 +308,18 @@ const PAGE_ID: &str = "page_id";
 /// The key of a call's locator.
 const LOCATOR: &str = "locator";
 
+/// Maps a secondary handle-ID parameter key to its [`CallTargetKind`].
+fn target_kind(key: &str) -> Option<CallTargetKind> {
+    match key {
+        "route_id" => Some(CallTargetKind::Route),
+        "dialog_id" => Some(CallTargetKind::Dialog),
+        "cdp_session_id" => Some(CallTargetKind::CdpSession),
+        "cdp_endpoint_id" => Some(CallTargetKind::CdpEndpoint),
+        "file_chooser_id" => Some(CallTargetKind::FileChooser),
+        _ => None,
+    }
+}
+
 /// A member noted where it is taken.
 #[derive(Clone, Copy)]
 enum Note {
@@ -303,6 +331,9 @@ enum Note {
     Locator,
     /// The page their locator names.
     Located,
+    /// A secondary handle ID (`route_id`, `dialog_id`, `cdp_session_id`,
+    /// `cdp_endpoint_id`, `file_chooser_id`).
+    Target(CallTargetKind),
 }
 
 /// Where a read notes what is taken of the params before their handler.
@@ -604,7 +635,8 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Strict<'_, 'de, A> {
                 (true, key) => ID_FIELDS
                     .iter()
                     .position(|field| *field == key)
-                    .map(Note::Id),
+                    .map(Note::Id)
+                    .or_else(|| target_kind(key).map(Note::Target)),
                 (false, PAGE_ID) => Some(Note::Located),
                 (false, _) => None,
             };
@@ -638,6 +670,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Strict<'_, 'de, A> {
             Note::Id(at) => noted.found.ids[at] = json_string(value.get()),
             Note::Page => noted.page = Some(value),
             Note::Located => noted.located = Some(value),
+            Note::Target(kind) => noted.target = Some((kind, value)),
             Note::Locator => {}
         }
         let mut json = serde_json::Deserializer::from_str(value.get());

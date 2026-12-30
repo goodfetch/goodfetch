@@ -59,6 +59,30 @@ pub(super) enum MetaMode {
     Raw,
 }
 
+/// Kind of secondary handle ID captured during a single-pass params decode
+/// when an operation names no `run_id`, `session_id`, or `page_id` directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallTargetKind {
+    Route,
+    Dialog,
+    CdpSession,
+    CdpEndpoint,
+    FileChooser,
+}
+
+impl CallTargetKind {
+    /// Borrows this target kind paired with `id` as a [`crate::composition::CallTarget`].
+    pub(crate) const fn with_id(self, id: &str) -> crate::composition::CallTarget<'_> {
+        match self {
+            Self::Route => crate::composition::CallTarget::Route(id),
+            Self::Dialog => crate::composition::CallTarget::Dialog(id),
+            Self::CdpSession => crate::composition::CallTarget::CdpSession(id),
+            Self::CdpEndpoint => crate::composition::CallTarget::CdpEndpoint(id),
+            Self::FileChooser => crate::composition::CallTarget::FileChooser(id),
+        }
+    }
+}
+
 /// What a pass through a request's params notes where it is, each the
 /// last of its name: what dispatch takes of them and the page they name.
 #[derive(Default)]
@@ -69,6 +93,9 @@ pub(super) struct Noted<'a> {
     pub(super) page: Option<&'a RawValue>,
     /// The page their locator names, its `page_id`, not read yet.
     pub(super) located: Option<&'a RawValue>,
+    /// Secondary target handle ID (`route_id`, `dialog_id`, `cdp_session_id`,
+    /// `cdp_endpoint_id`, `file_chooser_id`), not read yet.
+    pub(super) target: Option<(CallTargetKind, &'a RawValue)>,
     /// How `_meta` is read in this pass and whether a cold raw retry is needed.
     pub(super) meta_mode: MetaMode,
 }

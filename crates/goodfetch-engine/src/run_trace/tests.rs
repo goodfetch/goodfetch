@@ -1847,3 +1847,53 @@ fn timeline_new_helpers_format_nothing_when_trace_keep_never() {
     assert_eq!(work.read(Row::RunTraceFormattingOff), 0);
     assert!(!env.folder().join("trace").exists());
 }
+
+/// `Entry::FlushSegments` must flush touched `Log` writers (such as
+/// `trace/requests.jsonl` populated by fire-and-forget `enqueue`) BEFORE
+/// replying, so a live `run.timeline` call after `flush_segments_snapshot()`
+/// never misses queued service-worker or request lines in the same batch.
+#[test]
+fn flush_segments_snapshot_flushes_pending_log_appends_before_returning() {
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let work = CountedWork::default();
+    let trace = trace(&owner, &env, Redaction::On, &work);
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace.ensure_timeline_writer().await;
+        RequestLog::new(&trace).service_worker_request(
+            &goodfetch_protocol::page::ServiceWorkerRequest {
+                session_id: goodfetch_protocol::page::SessionId("sess-batch".to_owned()),
+                url: "https://example.test/sw-same-batch".to_owned(),
+                method: "POST".to_owned(),
+                resource_type: "fetch".to_owned(),
+                failure: None,
+            },
+        );
+        // Flush immediately BEFORE owner.stop(): requests.jsonl must already
+        // be flushed to disk when flush_segments_snapshot() returns.
+        let _ = trace.flush_segments_snapshot().await.unwrap();
+
+        let timeline = super::read_timeline(super::TimelineRead {
+            run_folder: env.folder(),
+            indexed_segments: &[],
+            no_trace: None,
+            run_ended: false,
+            after: None,
+            limit: Some(20),
+            kinds: Some(&[TimelineKind::Network]),
+        })
+        .expect("read live timeline right after flush_segments_snapshot");
+        assert!(
+            timeline.steps.iter().any(|step| {
+                step.service_worker == Some(true)
+                    && step.url.as_deref() == Some("https://example.test/sw-same-batch")
+            }),
+            "service worker request queued before flush_segments_snapshot must be flushed before reply: {:?}",
+            timeline.steps
+        );
+        owner.stop().await;
+    });
+}

@@ -55,6 +55,23 @@ impl Accounts for RunAccounts<'_> {
             charged
         })
     }
+
+    fn record_handler_failure<'call>(
+        &'call self,
+        entry: crate::run_trace::HandlerFailureEntry,
+    ) -> BoxFuture<'call, ()> {
+        Box::pin(async move {
+            if self.trace.is_timeline_active()
+                && let Err(error) = self.trace.record_handler_failure(entry).await
+            {
+                tracing::warn!(
+                    run_id = %self.identity.id(),
+                    %error,
+                    "a Plugin handler failure cannot be written to the Run trace Timeline"
+                );
+            }
+        })
+    }
 }
 
 /// Charges `amount` of `usage_kind` to the Run `accounts` are of, under the

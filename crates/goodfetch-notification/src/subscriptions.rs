@@ -397,6 +397,7 @@ impl RunEndHandler for SubscriptionRunEndObserver {
                     plugins: plugin_scope.as_ref().map(|(_, plugins)| plugins.as_ref()),
                     sandbox_probe: context.engine.sandbox_probe(),
                     sdk_handlers: context.sdk_handlers,
+                    trace: Some(context.trace),
                 }),
             };
             for event in events {

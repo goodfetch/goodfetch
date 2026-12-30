@@ -3456,6 +3456,7 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                 charging: live.run.charging.clone(),
                 refusals: live.run.engine.refusals(),
                 plugins: Arc::clone(&live.run.plugins),
+                trace: live.run.trace.clone(),
             };
             let settings = proxy_test_settings(json!({
                 "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
@@ -3671,6 +3672,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let settings = proxy_test_settings(json!({
             "proxy": { "server": "http://127.0.0.1:3128", "username": "shared-acct" },
@@ -3906,6 +3908,7 @@ fn proxy_permit_waiting_navigation_leaves_failure_and_cancellation_through_inter
                 charging: live.run.charging.clone(),
                 refusals: live.run.engine.refusals(),
                 plugins: Arc::clone(&live.run.plugins),
+                trace: live.run.trace.clone(),
             };
             let settings = proxy_test_settings(json!({
                 "proxy": { "server": "http://127.0.0.1:3128" },
@@ -4061,6 +4064,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let settings = proxy_test_settings(json!({
             "proxy": { "server": "http://127.0.0.1:3128" },
@@ -4247,6 +4251,7 @@ fn proxy_permit_sent_on_continue_request_error_releases_permits() {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let settings = proxy_test_settings(json!({
             "proxy": { "server": "http://127.0.0.1:3128", "username": "slot-check" },
@@ -4542,6 +4547,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let settings = proxy_test_settings(json!({
             "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
@@ -4652,6 +4658,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let take_proxy = Arc::new(
             SessionProxy::open(
@@ -4878,6 +4885,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                 charging: live.run.charging.clone(),
                 refusals: live.run.engine.refusals(),
                 plugins: Arc::clone(&live.run.plugins),
+                trace: live.run.trace.clone(),
             };
             let settings = proxy_test_settings(json!({
                 "proxy": { "server": "http://127.0.0.1:3128" },
@@ -5284,6 +5292,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let open_settings = proxy_test_settings(json!({
             "proxy": { "server": "http://127.0.0.1:3128", "bypass": "direct.test" },
@@ -5517,6 +5526,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
             charging: live.run.charging.clone(),
             refusals: live.run.engine.refusals(),
             plugins: Arc::clone(&live.run.plugins),
+            trace: live.run.trace.clone(),
         };
         let vfs_settings = proxy_test_settings(json!({
             "proxy": { "server": "http://127.0.0.1:3128" },

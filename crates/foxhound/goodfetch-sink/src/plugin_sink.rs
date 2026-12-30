@@ -223,14 +223,19 @@ impl PluginSink {
         let received = self
             .call_accounted(SINK_PLUGIN_PROBE, &params, None, self.write_timeout)
             .await?;
-        let result: SinkPluginProbeResult = received.read().map_err(|error| {
-            tracing::warn!(
-                sink = %self.name,
-                %error,
-                "a Sink answered `sink.probe` with an unreadable result"
-            );
-            PluginSinkError::Call(handler_failed(&self.name, None))
-        })?;
+        let result: SinkPluginProbeResult = match received.read() {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(
+                    sink = %self.name,
+                    %error,
+                    "a Sink answered `sink.probe` with an unreadable result"
+                );
+                let err = handler_failed(&self.name, None);
+                self.record_malformed_result(SINK_PLUGIN_PROBE, &err).await;
+                return Err(PluginSinkError::Call(err));
+            }
+        };
         Ok(Probe {
             class: result.guarantee_class,
             delivered: result.delivered,
@@ -288,15 +293,21 @@ impl PluginSink {
         let received = self
             .call_accounted(SINK_PLUGIN_DELIVER, &params, Some(&delivery_id), timeout)
             .await?;
-        let result: SinkPluginDeliverResult = received.read().map_err(|error| {
-            tracing::warn!(
-                sink = %self.name,
-                delivery_id = %delivery_id,
-                %error,
-                "a Sink answered `sink.deliver` with an unreadable result"
-            );
-            PluginSinkError::Call(handler_failed(&self.name, Some(&delivery_id)))
-        })?;
+        let result: SinkPluginDeliverResult = match received.read() {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(
+                    sink = %self.name,
+                    delivery_id = %delivery_id,
+                    %error,
+                    "a Sink answered `sink.deliver` with an unreadable result"
+                );
+                let err = handler_failed(&self.name, Some(&delivery_id));
+                self.record_malformed_result(SINK_PLUGIN_DELIVER, &err)
+                    .await;
+                return Err(PluginSinkError::Call(err));
+            }
+        };
         if let Some(epoch) = result.superseded_run_epoch {
             return Ok(Written::Superseded { run_epoch: epoch });
         }
@@ -347,14 +358,19 @@ impl PluginSink {
         let received = self
             .call_accounted(SINK_PLUGIN_FINISH, &params, None, self.write_timeout)
             .await?;
-        let result: SinkPluginFinishResult = received.read().map_err(|error| {
-            tracing::warn!(
-                sink = %self.name,
-                %error,
-                "a Sink answered `sink.finish` with an unreadable result"
-            );
-            PluginSinkError::Call(handler_failed(&self.name, None))
-        })?;
+        let result: SinkPluginFinishResult = match received.read() {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(
+                    sink = %self.name,
+                    %error,
+                    "a Sink answered `sink.finish` with an unreadable result"
+                );
+                let err = handler_failed(&self.name, None);
+                self.record_malformed_result(SINK_PLUGIN_FINISH, &err).await;
+                return Err(PluginSinkError::Call(err));
+            }
+        };
         if let Some(epoch) = result.superseded_run_epoch {
             return Ok(Written::Superseded { run_epoch: epoch });
         }
@@ -461,21 +477,49 @@ impl PluginSink {
                 .await
             }
         };
-        result.map_err(|failure| {
-            let translated = match failure {
-                CallFailure::Unavailable(err) if err.code() != SINK_UNAVAILABLE.name => {
-                    // Preserve `lease_lost` or other refused codes; normalize transport drops
-                    // from process Plugins into `sink_unavailable` (ADR 0104).
-                    if err.code() == goodfetch_protocol::plugin::PLUGIN_CRASHED.name {
-                        unavailable(&self.name)
-                    } else {
-                        err
+        match result {
+            Ok(received) => Ok(received),
+            Err(failure) => {
+                let plugin_failure = match failure {
+                    CallFailure::Unavailable(err) if err.code() != SINK_UNAVAILABLE.name => {
+                        // Preserve `lease_lost` or other refused codes; normalize transport drops
+                        // from process Plugins into `sink_unavailable` (ADR 0104).
+                        if err.code() == goodfetch_protocol::plugin::PLUGIN_CRASHED.name {
+                            PluginFailure::Ended(unavailable(&self.name))
+                        } else {
+                            PluginFailure::Ended(err)
+                        }
                     }
+                    other => PluginFailure::of(other, on_malformed),
+                };
+                if let Some(accounts) = &self.accounts
+                    && let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
+                        &self.name,
+                        method,
+                        None,
+                        &plugin_failure,
+                        SINK_HANDLER_FAILED.name,
+                    )
+                {
+                    let _ = accounts.trace.record_handler_failure(entry).await;
                 }
-                other => PluginFailure::of(other, on_malformed).into_error(),
-            };
-            PluginSinkError::Call(translated)
-        })
+                Err(PluginSinkError::Call(plugin_failure.into_error()))
+            }
+        }
+    }
+
+    async fn record_malformed_result(&self, method: &'static str, error: &CallError) {
+        if let Some(accounts) = &self.accounts
+            && let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
+                &self.name,
+                method,
+                None,
+                &PluginFailure::Malformed(error.clone()),
+                SINK_HANDLER_FAILED.name,
+            )
+        {
+            let _ = accounts.trace.record_handler_failure(entry).await;
+        }
     }
 }
 
@@ -882,5 +926,215 @@ mod tests {
         assert_eq!(unavail.call_error().unwrap().code(), SINK_UNAVAILABLE.name);
         assert_eq!(sink.map_failure(unavail).kind(), FailureKind::Transient);
         owner.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sink_handler_failure_and_malformed_record_on_run_timeline() {
+        use std::collections::BTreeMap;
+
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{
+            CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+            Identity,
+        };
+        use goodfetch_protocol::catalog::{
+            Operation, OperationClass, OperationKind, Reach, Stability, schema_of,
+        };
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_protocol::foxhound::sink::SINK_PLUGIN_DELIVER;
+        use goodfetch_protocol::run::RunId;
+        use goodfetch_protocol::run_trace::TimelineKind;
+        use goodfetch_test_support::TestEnv;
+
+        const RUN_SINK_TEST: Operation = Operation {
+            name: "test.run_sink_timeline",
+            description: "Runs PluginSink failure cases inside a live Run.",
+            class: OperationClass::Effect,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: schema_of::<Value>,
+            result: schema_of::<Value>,
+            events: &[],
+            cancellable: false,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+        };
+
+        let env = TestEnv::new();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(Contribution::new("sink-tl-test").with_handler(Handler::new(
+                &RUN_SINK_TEST,
+                move |_: Value, context: CallContext| async move {
+                    let run = context
+                        .runs()
+                        .live(RunId::parse("run-sink-tl").unwrap())
+                        .await
+                        .expect("live run");
+                    let accounts = super::SinkAccounts {
+                        identity: run.identity.clone(),
+                        charging: run.charging.clone(),
+                        trace: run.trace.clone(),
+                    };
+                    let plugin_owner = TaskOwner::root(BlockingPolicy::Inline);
+                    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let counter = Arc::clone(&call_count);
+                    let instance = start_in_memory_sink(&plugin_owner, clock, move |msg| {
+                        if msg["method"].as_str() == Some("sink.deliver") {
+                            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if n == 0 {
+                                return Some(json!({
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "db write failed",
+                                        "data": {
+                                            "code": SINK_HANDLER_FAILED.name,
+                                            "retryable": false,
+                                            "exception_type": "SqlError",
+                                            "exception_message": "db write failed",
+                                        }
+                                    }
+                                }));
+                            }
+                            return Some(json!({ "result": { "delivered": true, "bogus": 1 } }));
+                        }
+                        None
+                    });
+                    let mut sink = PluginSink::from_resolved(
+                        "sdk-sink",
+                        RunKindPlugin::Process {
+                            instance,
+                            confinement: PluginConfinement::Full,
+                        },
+                        WriteMode::Append,
+                        None,
+                        clock,
+                    )
+                    .with_accounts(accounts);
+                    let batch = sample_batch();
+                    let _ = sink
+                        .deliver_async(&batch, Duration::from_secs(30))
+                        .await
+                        .unwrap_err();
+                    let _ = sink
+                        .deliver_async(&batch, Duration::from_secs(30))
+                        .await
+                        .unwrap_err();
+                    let _ = run.trace.flush_segments_snapshot().await;
+                    drop(sink);
+                    plugin_owner.stop().await;
+                    Ok(json!({ "folder": run.identity.folder().display().to_string() }))
+                },
+            )));
+        let engine = Engine::new(identity, &composition).unwrap();
+        let deps = Dependencies {
+            home: Home::new(env.home().to_owned()),
+            clock,
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let engine_task = tokio::spawn(async move {
+            let _ = engine.run_attached(Network::InMemory(network), deps).await;
+        });
+
+        let conn = dialer.connect().await.unwrap();
+        let (reader, mut writer) = conn.split();
+        let mut lines = BufReader::new(reader).lines();
+        let mut call = async |id: i64, method: &str, params: Value| -> Value {
+            let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            writer
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let line = lines.next_line().await.unwrap().unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let hello = call(
+            1,
+            "hello",
+            json!({
+                "protocol_version": "0.1",
+                "surface": "rust",
+                "needs": "foxhound",
+                "product_version": "0.1.0",
+            }),
+        )
+        .await;
+        assert!(hello.get("result").is_some(), "{hello}");
+
+        let started = call(
+            2,
+            "run.start",
+            json!({
+                "run_id": "run-sink-tl",
+                "settings": { "trace": { "keep": "always", "frame_interval": 0 } },
+            }),
+        )
+        .await;
+        assert!(started.get("result").is_some(), "{started}");
+
+        let ran = call(3, RUN_SINK_TEST.name, json!({})).await;
+        assert!(ran.get("result").is_some(), "{ran}");
+        let run_folder = std::path::PathBuf::from(ran["result"]["folder"].as_str().unwrap());
+
+        let finished = call(4, "run.finish", json!({ "run_id": "run-sink-tl" })).await;
+        assert!(finished.get("result").is_some(), "{finished}");
+        drop((writer, lines));
+        engine_task.await.unwrap();
+
+        let timeline = read_timeline(TimelineRead {
+            run_folder: &run_folder,
+            indexed_segments: &[],
+            no_trace: None,
+            run_ended: true,
+            after: None,
+            limit: Some(20),
+            kinds: Some(&[TimelineKind::Handler]),
+        })
+        .expect("read sink timeline");
+
+        assert_eq!(timeline.steps.len(), 2, "{:?}", timeline.steps);
+        assert_eq!(timeline.steps[0].name.as_deref(), Some("sdk-sink"));
+        assert_eq!(
+            timeline.steps[0].operation.as_deref(),
+            Some(SINK_PLUGIN_DELIVER)
+        );
+        assert_eq!(
+            timeline.steps[0]
+                .exception
+                .as_ref()
+                .map(|e| (e.exception_type.as_str(), e.message.as_str())),
+            Some(("SqlError", "db write failed"))
+        );
+        assert_eq!(
+            timeline.steps[1]
+                .exception
+                .as_ref()
+                .map(|e| e.exception_type.as_str()),
+            Some("MalformedAnswer")
+        );
     }
 }

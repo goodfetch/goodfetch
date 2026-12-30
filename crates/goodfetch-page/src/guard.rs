@@ -474,7 +474,7 @@ impl Action {
     /// `PressAndHold`, `Scroll`, `ScrollIntoViewIfNeeded`) counted on their
     /// own action kind while direct actions keep their standard rows so
     /// `C3.commands.scroll_collect` stays unpolluted.
-    const fn commands(&self, human_input: bool) -> Row {
+    pub(crate) const fn commands(&self, human_input: bool) -> Row {
         if human_input
             && matches!(
                 self,
@@ -1094,21 +1094,22 @@ pub(crate) async fn act(
     outcome
 }
 
-struct ActionTraceInput<'a> {
-    trace: TraceAction<'a>,
-    counted_page: &'a PageDriver,
-    owner: &'a PageOwner,
-    clock: &'a Clock,
-    started: Option<Instant>,
-    operation: &'a str,
-    form: Form,
-    outcome: &'a Result<Acted, CallError>,
+pub(crate) struct ActionTraceInput<'a> {
+    pub(crate) trace: TraceAction<'a>,
+    pub(crate) counted_page: &'a PageDriver,
+    pub(crate) owner: &'a PageOwner,
+    pub(crate) clock: &'a Clock,
+    pub(crate) started: Option<Instant>,
+    pub(crate) operation: &'a str,
+    pub(crate) form: Form,
+    pub(crate) outcome: &'a Result<Acted, CallError>,
 }
 
 /// Records the outcome of a guarded action into the Run trace Timeline,
 /// skipping blocking post-action CDP capture on expired/cancelled/crashed
 /// outcomes so the caller gets its error at the deadline (ADR 0080).
-async fn record_action_trace(input: ActionTraceInput<'_>) {
+/// Returns `true` only when a Timeline record was actually appended.
+pub(crate) async fn record_action_trace(input: ActionTraceInput<'_>) -> bool {
     let completed_at = input.clock.now();
     let duration_ms = input.started.map_or(0, |t| {
         u64::try_from(completed_at.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
@@ -1156,7 +1157,7 @@ async fn record_action_trace(input: ActionTraceInput<'_>) {
                 capture,
             },
         )
-        .await;
+        .await
 }
 
 /// Performs `request` on `page` through the guard, as [`act`] does, until

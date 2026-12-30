@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{cancelled_by_client, resolve_settled_cancel};
 use crate::call_error::CallError;
+use crate::composition::params::CallTargetKind;
 use crate::composition::{Answered, Closing, ConnectionContext, GuardAnswer, RunOfCall};
 use crate::run_trace::RawCallLine;
 use crate::runs;
@@ -31,6 +32,9 @@ pub(super) struct Named {
     pub(super) session: Option<String>,
     /// The page it names.
     pub(super) page: Option<String>,
+    /// A secondary target handle ID (`route_id`, `dialog_id`,
+    /// `cdp_session_id`, `cdp_endpoint_id`, or `file_chooser_id`).
+    pub(super) target: Option<(CallTargetKind, String)>,
 }
 
 /// A raw call on its way: what its line in the Run trace needs once its
@@ -202,15 +206,36 @@ pub(super) async fn run_of_call(
     runs_of_calls: &[Arc<dyn RunOfCall>],
     named: &Named,
 ) -> Option<RunId> {
+    run_and_page_of_call(runs_of_calls, named)
+        .await
+        .map(|(run_id, _)| run_id)
+}
+
+/// Resolves the owning [`RunId`] (and optional resolved `page_id` when found
+/// via a secondary handle ID) from `named`.
+pub(super) async fn run_and_page_of_call(
+    runs_of_calls: &[Arc<dyn RunOfCall>],
+    named: &Named,
+) -> Option<(RunId, Option<String>)> {
     if let Some(session) = &named.session {
         return runs_of_calls
             .iter()
-            .find_map(|runs| runs.session_run(session));
+            .find_map(|runs| runs.session_run(session))
+            .map(|run_id| (run_id, None));
     }
-    let page = named.page.as_ref()?;
+    if let Some(page) = &named.page {
+        for runs in runs_of_calls {
+            if let Some(run_id) = runs.page_run(page).await {
+                return Some((run_id, None));
+            }
+        }
+        return None;
+    }
+    let (kind, id) = named.target.as_ref()?;
+    let target = kind.with_id(id);
     for runs in runs_of_calls {
-        if let Some(run_id) = runs.page_run(page).await {
-            return Some(run_id);
+        if let Some(found) = runs.target_run(target).await {
+            return Some(found);
         }
     }
     None
@@ -238,6 +263,11 @@ fn probe_raw_refused(params: &str) -> Option<Named> {
         session_id: Option<Value>,
         page_id: Option<Value>,
         locator: Option<LocatorProbe>,
+        route_id: Option<Value>,
+        dialog_id: Option<Value>,
+        cdp_session_id: Option<Value>,
+        cdp_endpoint_id: Option<Value>,
+        file_chooser_id: Option<Value>,
     }
     #[derive(Deserialize)]
     struct LocatorProbe {
@@ -255,10 +285,17 @@ fn probe_raw_refused(params: &str) -> Option<Named> {
         return None;
     }
     let string_of = |value: Option<Value>| value.and_then(|v| v.as_str().map(str::to_owned));
+    let target = string_of(probe.route_id)
+        .map(|id| (CallTargetKind::Route, id))
+        .or_else(|| string_of(probe.dialog_id).map(|id| (CallTargetKind::Dialog, id)))
+        .or_else(|| string_of(probe.cdp_session_id).map(|id| (CallTargetKind::CdpSession, id)))
+        .or_else(|| string_of(probe.cdp_endpoint_id).map(|id| (CallTargetKind::CdpEndpoint, id)))
+        .or_else(|| string_of(probe.file_chooser_id).map(|id| (CallTargetKind::FileChooser, id)));
     Some(Named {
         run: string_of(probe.run_id),
         session: string_of(probe.session_id),
         page: string_of(probe.page_id)
             .or_else(|| probe.locator.and_then(|locator| string_of(locator.page_id))),
+        target,
     })
 }

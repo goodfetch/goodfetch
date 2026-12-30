@@ -687,13 +687,15 @@ pub trait BrowserPages: Send + Sync {
     /// (ADR 0114; ticket #752).
     fn start_turn_watch<'a>(
         &'a self,
-        _page_id: &'a PageId,
+        page_id: &'a PageId,
         initial_url: &'a str,
     ) -> Opening<'a, Result<crate::turns::TurnWatch, CallError>> {
         let url = initial_url.to_owned();
+        let page_id = page_id.0.clone();
         Box::pin(std::future::ready(Ok(crate::turns::TurnWatch::detached(
             url, "", false,
-        ))))
+        )
+        .with_page_id(page_id))))
     }
 }
 

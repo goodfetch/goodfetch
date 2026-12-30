@@ -1600,6 +1600,7 @@ async fn exercise_https_provider_proxy(
             charging: browser_run.charging.clone(),
             refusals: browser_run.engine.refusals(),
             plugins: Arc::clone(&browser_run.plugins),
+            trace: browser_run.trace.clone(),
         };
         let opening = crate::proxy::Opening {
             session: &session_id,

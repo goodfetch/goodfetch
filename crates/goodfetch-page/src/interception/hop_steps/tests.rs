@@ -284,6 +284,7 @@ async fn open_proxy_for_test(
         charging: live.run.charging.clone(),
         refusals: live.run.engine.refusals(),
         plugins: Arc::clone(&live.run.plugins),
+        trace: live.run.trace.clone(),
     };
     let raw = json!({
         "proxy": { "server": "http://127.0.0.1:3128" },

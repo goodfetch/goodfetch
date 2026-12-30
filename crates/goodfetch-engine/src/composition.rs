@@ -70,6 +70,7 @@ use goodfetch_protocol::settings::session_source::SessionSource;
 pub use call_streams::{CallInput, CallStream};
 pub(crate) use call_streams::{CallNotifier, InputSender, RecordsCollector};
 pub(crate) use closing::Closing;
+pub use closing::ConnectionClosing;
 pub use params::Params;
 
 /// What a handler is given beside its params: its Connection's handles,
@@ -151,6 +152,9 @@ pub(crate) struct ConnectionContext {
     pub(crate) exposed: bool,
     /// Whether this Connection serves a Browser host link (ADR 0022).
     pub(crate) browser_host: bool,
+    /// Closing state of this Connection (`daemon.stop` or Client disconnect;
+    /// ADR 0113), shared without adding fields to `CallContext`.
+    pub(crate) closing: Closing,
     /// The log events the Connection receives, at the level it asks for.
     pub(crate) log: ConnectionLog,
 }
@@ -352,6 +356,14 @@ impl CallContext {
         if let Some(flag) = &self.timeline_recorded {
             flag.store(true, crate::sync::Ordering::Release);
         }
+    }
+
+    /// Returns a lightweight handle to this Connection's closing error, set
+    /// when `daemon.stop` closes the Connection or the Client disconnects
+    /// (ADR 0113).
+    #[must_use]
+    pub fn connection_closing(&self) -> ConnectionClosing {
+        self.connection.closing.handle()
     }
 
     /// Returns the shared Timeline-recorded flag for this call, if tracking
@@ -767,6 +779,24 @@ pub struct SessionSettingsInfo {
 pub type SessionSettingsAnswer<'a> =
     Pin<Box<dyn Future<Output = Option<Result<SessionSettingsInfo, CallError>>> + Send + 'a>>;
 
+/// Target handle IDs belonging to a page or its interception/dialog/lending
+/// state, used to resolve the owning Run of operations that carry no
+/// `run_id`, `session_id`, or `page_id` parameter (such as `route.*`,
+/// `dialog.*`, `cdp_session.*`, `cdp_endpoint.*`, and `file_chooser.*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallTarget<'a> {
+    /// A `route_id` (`route.continue`, `route.fulfill`, `route.abort`, etc.).
+    Route(&'a str),
+    /// A `dialog_id` (`dialog.accept`, `dialog.dismiss`).
+    Dialog(&'a str),
+    /// A `cdp_session_id` (`cdp_session.send`, `cdp_session.close`, `cdp_session.on`).
+    CdpSession(&'a str),
+    /// A `cdp_endpoint_id` (`cdp_endpoint.close`).
+    CdpEndpoint(&'a str),
+    /// A `file_chooser_id` (`file_chooser.set_files`).
+    FileChooser(&'a str),
+}
+
 /// What finds the Run a call names by its page or its Session, IDs only
 /// the contribution that makes them reads: the Run whose trace records a
 /// raw call (ADR 0099) that names no Run ID.
@@ -781,6 +811,16 @@ pub trait RunOfCall: Send + Sync {
     /// The Run of the Session `session_id`, if it is one of this
     /// contribution's.
     fn session_run(&self, session_id: &str) -> Option<RunId>;
+
+    /// Resolves the Run (and optional Page ID) owning a target handle ID
+    /// (`route_id`, `dialog_id`, `cdp_session_id`, `cdp_endpoint_id`, or
+    /// `file_chooser_id`).
+    fn target_run<'a>(
+        &'a self,
+        _target: CallTarget<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>> {
+        Box::pin(std::future::ready(None))
+    }
 
     /// The live Session's Run, own `settings`, and optional own `source`
     /// argument for `config.explain` (ADR 0083; issue #3082). Returns `None`

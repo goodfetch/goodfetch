@@ -203,12 +203,7 @@ async fn record_page_hook_timeline(
     let (timeline_outcome, exception) = match mapped {
         Ok(()) => ("ok".to_owned(), None),
         Err(error) => {
-            let exception = error.details().and_then(|details| {
-                goodfetch_engine::run_trace::extract_exception_from_details(
-                    details,
-                    error.message(),
-                )
-            });
+            let exception = goodfetch_engine::run_trace::extract_exception_from_call_error(error);
             (error.code().to_owned(), exception)
         }
     };

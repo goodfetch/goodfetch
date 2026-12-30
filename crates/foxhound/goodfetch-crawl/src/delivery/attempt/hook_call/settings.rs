@@ -6,7 +6,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::plugin_kinds::hook::{HookDriver, hook_failed};
 use goodfetch_engine::plugin_kinds::run_plugins::StartError;
 use goodfetch_engine::run::accounts::RunAccounts;
-use goodfetch_engine::run_trace::{HookTimelineEntry, RunTrace, extract_exception_from_details};
+use goodfetch_engine::run_trace::{HookTimelineEntry, RunTrace, extract_exception_from_call_error};
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
@@ -173,9 +173,7 @@ pub(in crate::delivery::attempt) async fn run_settings_hooks<'a>(
             }
             Err(error) => {
                 let mapped = map_settings_hook_error(&stage_id, &entry.name, error);
-                let exception = mapped
-                    .details()
-                    .and_then(|details| extract_exception_from_details(details, mapped.message()));
+                let exception = extract_exception_from_call_error(&mapped);
                 record_hook_timeline(
                     target.run.trace(),
                     HookTimelineCall {

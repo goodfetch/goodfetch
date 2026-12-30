@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Pages, check_chromium_family, in_call};
 use crate::cdp::driver::OtherCodeGuard;
 use crate::lending::{self, AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart};
+use crate::page_events::FetchExpectedGuard;
 use crate::pool::Hold;
 use crate::sessions::{LendRestorationOutcome, OpenPage};
 use crate::sync::Mutex;
@@ -273,6 +274,8 @@ impl<T> LendRegistry<T> {
 
 struct OpenLend {
     id: CdpEndpointId,
+    page_id: PageId,
+    run_id: goodfetch_protocol::run::RunId,
     endpoint: LendEndpoint,
     /// Holds the Session reservation in Foxhound's Session pool (or the
     /// Browser host's active lease entry) until the attach ends (ADR 0003).
@@ -280,6 +283,10 @@ struct OpenLend {
     /// Marks the page as readable by external code while lent so Secrets are
     /// refused and results are marked unguarded (ADRs 0089, 0092).
     _other_code: OtherCodeGuard,
+    /// Refcounts ungated-request detection while this lent endpoint is open,
+    /// clearing on drop so subsequent Collie requests never leak `ungated: true`
+    /// (ADR 0089).
+    _fetch_expected: FetchExpectedGuard,
     /// Holds the page's browser for area 3's pool while lent.
     _pool_hold: Hold,
     /// Keeps the Run's Effect window aware that external code may drive the
@@ -289,6 +296,33 @@ struct OpenLend {
 }
 
 impl ActiveLends {
+    /// Resolves the owning `(RunId, Option<page_id>)` for an active or
+    /// pending-restore `cdp_endpoint_id`, if tracked.
+    pub(super) fn run_of(
+        &self,
+        id: &str,
+    ) -> Option<(goodfetch_protocol::run::RunId, Option<String>)> {
+        let key = CdpEndpointId(id.to_owned());
+        let guard = self.inner.lock();
+        match guard.lends.get(&key) {
+            Some(LendSlot::Active { open, .. }) => {
+                Some((open.run_id.clone(), Some(open.page_id.0.clone())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the `session_id` and `page_id` of an endpoint awaiting
+    /// restoration retry, if tracked.
+    pub(super) fn pending_restore_target(&self, id: &str) -> Option<(SessionId, PageId)> {
+        let key = CdpEndpointId(id.to_owned());
+        match self.inner.lock().lends.get(&key) {
+            Some(LendSlot::NeedsRestore(pending)) => {
+                Some((pending.session_id.clone(), pending.page_id.clone()))
+            }
+            _ => None,
+        }
+    }
     fn next_id(&self, page_id: &PageId) -> CdpEndpointId {
         self.inner.lock().next_id(page_id)
     }
@@ -520,9 +554,12 @@ impl Pages {
         let restore_cancel = CancellationToken::new();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
+            page_id: params.page_id.clone(),
+            run_id: page.run.identity.id().clone(),
             endpoint,
             _reservation: reservation,
             _other_code: page.driver.attach_other_code(),
+            _fetch_expected: page.owner.expect_fetch_guard(),
             _pool_hold: pool_hold,
             _external_driver: external_driver,
         });
@@ -905,7 +942,6 @@ async fn record_lend_opened(
         record_open_in_run_state(page, cdp_endpoint_id, page_id, work_item_id).await;
     }
     record_lend_audit(context, page, page_id, cdp_endpoint_id, work_item_id).await;
-    page.owner.expect_fetch();
     trace::provenance(
         &page.run.trace,
         json!({

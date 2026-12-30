@@ -153,11 +153,12 @@ pub mod wire;
 
 pub use call_error::{CallError, named};
 pub use composition::{
-    AdoptHookOutcome, AdoptPeerClient, Answered, CallContext, CallInput, CallStream, Composition,
-    CompositionError, Contribution, Driver, Enclose, GroupMembershipContext, GroupMembershipHook,
-    GroupRuntimeHandles, Guard, GuardAnswer, Handler, LimitScopeReader, LocalRunCoordinator,
-    Params, PeerExtensionAnswer, PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
-    SampledFolderResolver, SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
+    AdoptHookOutcome, AdoptPeerClient, Answered, CallContext, CallInput, CallStream, CallTarget,
+    Composition, CompositionError, ConnectionClosing, Contribution, Driver, Enclose,
+    GroupMembershipContext, GroupMembershipHook, GroupRuntimeHandles, Guard, GuardAnswer, Handler,
+    LimitScopeReader, LocalRunCoordinator, Params, PeerExtensionAnswer, PeerExtensionHandler,
+    ReadParams, RunAdoptHook, RunOfCall, SampledFolderResolver, SessionSettingsAnswer,
+    SessionSettingsInfo, StorageHolds,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
 pub use engine_context::{

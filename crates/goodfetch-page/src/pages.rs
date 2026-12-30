@@ -59,7 +59,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, SettingsError};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{
-    CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall,
+    CallContext, CallError, CallTarget, Contribution, Enclose, Guard, Handler, RunOfCall,
     SessionSettingsAnswer, named,
 };
 use goodfetch_extractor::{BuiltIn, Serialization};
@@ -297,10 +297,16 @@ pub(super) fn check_lease(page: &OpenPage, method: &str) -> Result<(), CallError
     Ok(())
 }
 
-/// Finds the Run of a local or Browser-host page/Session for `RunOfCall`.
+/// Finds the Run of a local or Browser-host page/Session or secondary target
+/// handle (`route_id`, `dialog_id`, `cdp_session_id`, `cdp_endpoint_id`,
+/// `file_chooser_id`) for `RunOfCall`.
 struct PageRuns {
     sessions: Sessions,
     remote: Arc<RemoteSessions>,
+    interception: Interception,
+    dialogs: Dialogs,
+    cdp_sessions: cdp_session::CdpSessions,
+    lends: lend::ActiveLends,
 }
 
 /// Captures an active browser page's visual frame and DOM snapshot on declared
@@ -350,6 +356,47 @@ impl RunOfCall for PageRuns {
 
     fn session_run(&self, session_id: &str) -> Option<RunId> {
         self.sessions.session_run(session_id)
+    }
+
+    fn target_run<'a>(
+        &'a self,
+        target: CallTarget<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            match target {
+                CallTarget::Route(id) => self.interception.route_run(id),
+                CallTarget::Dialog(id) => self.dialogs.run_of(id),
+                CallTarget::CdpSession(id) => {
+                    if let Some(found) = self.cdp_sessions.run_of(id) {
+                        return Some(found);
+                    }
+                    let (page_id, _) = id.rsplit_once(".cdp-")?;
+                    let run_id = self.page_run(page_id).await?;
+                    Some((run_id, Some(page_id.to_owned())))
+                }
+                CallTarget::CdpEndpoint(id) => {
+                    if let Some(found) = self.lends.run_of(id) {
+                        return Some(found);
+                    }
+                    if let Some((session_id, page_id)) = self.lends.pending_restore_target(id)
+                        && let Some(run_id) = self.sessions.session_run(&session_id.0)
+                    {
+                        return Some((run_id, Some(page_id.0)));
+                    }
+                    let (page_id, _) = id.rsplit_once(".lend-")?;
+                    let run_id = self.page_run(page_id).await?;
+                    Some((run_id, Some(page_id.to_owned())))
+                }
+                CallTarget::FileChooser(id) => {
+                    let page_id =
+                        goodfetch_protocol::page::files::FileChooserId(id.to_owned()).page_id()?;
+                    let run_id = self.page_run(&page_id.0).await?;
+                    Some((run_id, Some(page_id.0)))
+                }
+            }
+        })
     }
 
     fn session_settings<'a>(
@@ -423,6 +470,10 @@ fn build_contribution_and_pages(
             .with_run_of_call(Arc::new(PageRuns {
                 sessions: pages.sessions.clone(),
                 remote: Arc::clone(&remote),
+                interception: pages.interception.clone(),
+                dialogs: pages.dialogs.clone(),
+                cdp_sessions: pages.cdp_sessions.clone(),
+                lends: pages.lends.clone(),
             }))
             .with_watched_sessions(Arc::new(watched))
             .with_trace_page_capturer(Arc::new(PageTraceCapturer {
@@ -772,11 +823,24 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
         ))
 }
 
+/// Whether [`gesture`] records its Timeline action step itself (after dialog
+/// failures settle) or defers recording to its caller (such as [`Pages::act_outcome`],
+/// which also runs code-source pauses and state persistence before settling).
+#[derive(Clone, Copy)]
+enum GestureTrace {
+    AfterGesture,
+    DeferredToCaller,
+}
+
 /// Performs `action`, the call `operation`'s, on the element `locator`
 /// matches on `page`, through the guard: a gesture under the Run's
 /// `timeout.action`, of which `spent` is gone already. A dialog handler
 /// that failed on a dialog the action opened fails it, which the dialog
 /// blocked.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards gesture parameters, timing budget, form, and trace deferral mode"
+)]
 async fn gesture(
     page: &OpenPage,
     operation: &'static str,
@@ -785,7 +849,12 @@ async fn gesture(
     force: bool,
     spent: Duration,
     form: Form,
+    trace_mode: GestureTrace,
 ) -> Result<guard::Acted, CallError> {
+    let commands_row = action.commands(page.human_input.is_some());
+    let started = matches!(trace_mode, GestureTrace::AfterGesture)
+        .then(|| page.trace_capture.as_ref().map(|_| page.clock.now()))
+        .flatten();
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation,
@@ -810,14 +879,9 @@ async fn gesture(
         },
         human_input: page.human_input.clone(),
         test_id_attribute: &page.test_id_attribute,
-        trace: page
-            .trace_capture
-            .as_ref()
-            .map(|stage| crate::guard::TraceAction {
-                stage,
-                page_id: &locator.page_id,
-                latest_frame: &page.latest_frame,
-            }),
+        // Recorded after dialog failures (and for `act_outcome`, code-source
+        // pauses and state persistence) settle the final outcome.
+        trace: None,
     };
     let acted = page
         .life
@@ -826,10 +890,31 @@ async fn gesture(
             guard::act(&page.driver, request, &page.clock),
         )
         .await;
-    if let Some(failure) = page.owner.take_dialog_failure() {
-        return Err(failure);
+    let settled = match page.owner.take_dialog_failure() {
+        Some(failure) => Err(failure),
+        None => acted,
+    };
+    if matches!(trace_mode, GestureTrace::AfterGesture)
+        && let Some(stage) = &page.trace_capture
+    {
+        let counted_page = page.driver.counting(commands_row);
+        let _ = Box::pin(guard::record_action_trace(guard::ActionTraceInput {
+            trace: guard::TraceAction {
+                stage,
+                page_id: &locator.page_id,
+                latest_frame: &page.latest_frame,
+            },
+            counted_page: &counted_page,
+            owner: &page.owner,
+            clock: &page.clock,
+            started,
+            operation,
+            form,
+            outcome: &settled,
+        }))
+        .await;
     }
-    acted
+    settled
 }
 
 /// Records a completed navigation (`page.goto`, `page.reload`, `page.go_back`,
@@ -845,7 +930,6 @@ async fn record_navigation_timeline(
     let Some(stage) = &page.trace_capture else {
         return;
     };
-    context.mark_timeline_recorded();
     let completed_at = page.clock.now();
     let duration_ms = u64::try_from(completed_at.saturating_duration_since(started).as_millis())
         .unwrap_or(u64::MAX);
@@ -854,7 +938,7 @@ async fn record_navigation_timeline(
         .as_ref()
         .map(|resp| resp.url.clone())
         .or_else(|| page.owner.current_url());
-    stage
+    if stage
         .record_action(
             &page.driver,
             &page.latest_frame,
@@ -870,7 +954,10 @@ async fn record_navigation_timeline(
                 capture: crate::cdp::trace_capture::ActionCapture::WithCdp,
             },
         )
-        .await;
+        .await
+    {
+        context.mark_timeline_recorded();
+    }
 }
 
 /// Maps a passage validation failure into a `PASSAGE_INVALID` call error.
@@ -1827,12 +1914,13 @@ impl Opener {
             until: None,
             timeout: None,
         };
-        Box::pin(self.pages.pause_with_origin(
+        Box::pin(self.pages.pause_with_origin_closing(
             pause_params,
             context.form(),
             goodfetch_protocol::run::PauseOrigin::Engine {
                 step: goodfetch_protocol::run::EngineStep::ChallengeLadder,
             },
+            Some(context.connection_closing()),
         ))
         .await?;
         let response = page
@@ -2051,6 +2139,7 @@ impl BrowserPages for Opener {
                 )) as Box<dyn crate::turns::NavigationEvents>
             });
             Ok(crate::turns::TurnWatch::start(
+                page_id.clone(),
                 initial_url,
                 page.driver.main_frame().clone(),
                 active,
@@ -3418,6 +3507,8 @@ impl Pages {
                 "unguarded": true,
             })
         });
+        let commands_row = action.commands(page.human_input.is_some());
+        let started = page.trace_capture.as_ref().map(|_| page.clock.now());
         let in_flight_gesture = self.in_flight_gestures.enter(locator.page_id.clone());
         let (outcome, forced_guard) = Box::pin(guard::track_forced_dispatch(
             forced,
@@ -3429,6 +3520,7 @@ impl Pages {
                 forced,
                 spent,
                 context.form(),
+                GestureTrace::DeferredToCaller,
             ),
             || {
                 if let Some(entry) = entry.clone() {
@@ -3441,9 +3533,6 @@ impl Pages {
         ))
         .await;
         drop(in_flight_gesture);
-        if page.trace_capture.is_some() {
-            context.mark_timeline_recorded();
-        }
         if let Some(entry) = entry.as_ref()
             && (outcome.is_ok() || forced_guard.dispatched())
         {
@@ -3451,28 +3540,61 @@ impl Pages {
             trace::provenance(&page.run.trace, entry.clone()).await;
         }
         forced_guard.disarm();
-        let outcome = outcome?;
-        if let Some(pending) = outcome.needs_human_pause.clone() {
-            self.run_code_source_pause(&locator.page_id, pending, context.form())
-                .await?;
+        let final_outcome = match outcome {
+            Ok(acted) => {
+                let paused = if let Some(pending) = acted.needs_human_pause.clone() {
+                    self.run_code_source_pause(&locator.page_id, pending, context)
+                        .await
+                } else {
+                    Ok(())
+                };
+                match paused {
+                    Ok(()) => {
+                        if acted.password_filled {
+                            page.page_check.login.note_password_filled();
+                        }
+                        self.sessions
+                            .persist_page_state(
+                                &page,
+                                crate::sessions::PersistContext::after_input(operation),
+                            )
+                            .await
+                            .map(|()| acted)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        if let Some(stage) = &page.trace_capture {
+            let counted_page = page.driver.counting(commands_row);
+            if Box::pin(guard::record_action_trace(guard::ActionTraceInput {
+                trace: guard::TraceAction {
+                    stage,
+                    page_id: &locator.page_id,
+                    latest_frame: &page.latest_frame,
+                },
+                counted_page: &counted_page,
+                owner: &page.owner,
+                clock: &page.clock,
+                started,
+                operation,
+                form: context.form(),
+                outcome: &final_outcome,
+            }))
+            .await
+            {
+                context.mark_timeline_recorded();
+            }
         }
-        if outcome.password_filled {
-            page.page_check.login.note_password_filled();
-        }
-        self.sessions
-            .persist_page_state(
-                &page,
-                crate::sessions::PersistContext::after_input(operation),
-            )
-            .await?;
-        Ok(outcome)
+        final_outcome
     }
 
     async fn run_code_source_pause(
         &self,
         page_id: &PageId,
         pending: crate::placeholders::PendingCodePause,
-        form: Form,
+        context: &CallContext,
     ) -> Result<(), CallError> {
         let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
             page_id: page_id.clone(),
@@ -3480,12 +3602,13 @@ impl Pages {
             until: None,
             timeout: None,
         };
-        if let Err(error) = Box::pin(self.pause_with_origin(
+        if let Err(error) = Box::pin(self.pause_with_origin_closing(
             pause_params,
-            form,
+            context.form(),
             goodfetch_protocol::run::PauseOrigin::Engine {
                 step: goodfetch_protocol::run::EngineStep::LoginRecovery,
             },
+            Some(context.connection_closing()),
         ))
         .await
         {
@@ -3898,7 +4021,8 @@ impl Pages {
             return Ok(());
         };
         let form = context.map_or(Form::Catalog, CallContext::form);
-        match Box::pin(self.pause_with_origin(
+        let closing = context.map(CallContext::connection_closing);
+        match Box::pin(self.pause_with_origin_closing(
             goodfetch_protocol::page::pause::PagePauseParams {
                 page_id: page_id.clone(),
                 reason: Some(format!(
@@ -3912,6 +4036,7 @@ impl Pages {
             goodfetch_protocol::run::PauseOrigin::Engine {
                 step: goodfetch_protocol::run::EngineStep::Approval,
             },
+            closing,
         ))
         .await
         {
@@ -4091,6 +4216,7 @@ impl Pages {
                 },
                 form,
                 domain.clone(),
+                context.map(CallContext::connection_closing),
             ))
             .await
             {

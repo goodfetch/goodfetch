@@ -125,3 +125,91 @@ fn current_page_for_rejudge_maps_empty_loader_id_to_none() {
 
     assert_eq!(loader, None);
 }
+
+#[test]
+fn record_login_handler_failure_records_exception_and_malformed_on_timeline() {
+    use std::sync::Arc;
+
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_engine::mask::{Masks, Redaction};
+    use goodfetch_engine::run_trace::{RunTrace, TimelineRead, read_timeline};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::recovery::SESSION_LOGIN_HANDLE;
+    use goodfetch_protocol::page::route::PAGE_HANDLER_FAILED;
+    use goodfetch_protocol::run_trace::TimelineKind;
+    use goodfetch_test_support::TestEnv;
+
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let trace = RunTrace::new(
+            Arc::clone(&owner),
+            env.folder(),
+            Masks::new().for_run(Redaction::On),
+            CountedWork::default(),
+            true,
+        );
+        let page_id = PageId("page-login".to_owned());
+
+        let mut details = serde_json::Map::new();
+        details.insert("exception_type".to_owned(), Value::from("AuthError"));
+        details.insert(
+            "exception_message".to_owned(),
+            Value::from("invalid 2FA code"),
+        );
+        super::record_login_handler_failure(
+            &trace,
+            &page_id,
+            "https://site.test/login",
+            PAGE_HANDLER_FAILED.name,
+            "invalid 2FA code",
+            Some(&details),
+        )
+        .await;
+
+        super::record_login_handler_failure(
+            &trace,
+            &page_id,
+            "https://site.test/login",
+            PAGE_HANDLER_FAILED.name,
+            "malformed login reply",
+            None,
+        )
+        .await;
+
+        owner.stop().await;
+    });
+
+    let timeline = read_timeline(TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(20),
+        kinds: Some(&[TimelineKind::Handler]),
+    })
+    .expect("read login handler timeline");
+
+    assert_eq!(timeline.steps.len(), 2, "{:?}", timeline.steps);
+    assert_eq!(timeline.steps[0].name.as_deref(), Some("session.on_login"));
+    assert_eq!(
+        timeline.steps[0].operation.as_deref(),
+        Some(SESSION_LOGIN_HANDLE.name)
+    );
+    assert_eq!(timeline.steps[0].page_id.as_deref(), Some("page-login"));
+    assert_eq!(
+        timeline.steps[0]
+            .exception
+            .as_ref()
+            .map(|e| (e.exception_type.as_str(), e.message.as_str())),
+        Some(("AuthError", "invalid 2FA code"))
+    );
+    assert_eq!(
+        timeline.steps[1]
+            .exception
+            .as_ref()
+            .map(|e| (e.exception_type.as_str(), e.message.as_str())),
+        Some(("MalformedAnswer", "malformed login reply"))
+    );
+}

@@ -36,6 +36,7 @@ use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
 use crate::errors::{Call, Closed, closed};
 use crate::lending::{self, CommandDecision};
+use crate::page_events::FetchExpectedGuard;
 use crate::pool::Hold;
 use crate::sessions::OpenPage;
 use crate::sync::Mutex;
@@ -74,6 +75,10 @@ struct OpenCdpSession {
     /// Marks the page as readable by other code so Secret placeholders raise
     /// `secret_input_refused` while this CDP session is open (ADR 0092).
     _other_code: OtherCodeGuard,
+    /// Refcounts ungated-request detection while this CDP session is open,
+    /// clearing on drop so subsequent Collie requests never leak
+    /// `ungated: true` (ADR 0089).
+    _fetch_expected: FetchExpectedGuard,
     /// Holds the page's browser for area 3's pool while this CDP session is
     /// open (ADR 0040).
     _pool_hold: Hold,
@@ -93,6 +98,7 @@ impl CdpSessions {
         external_driver: ExternalDriverGuard,
     ) -> (CdpSessionId, Arc<OpenCdpSession>) {
         let other_code = page.driver.attach_other_code();
+        let fetch_expected = page.owner.expect_fetch_guard();
         let pool_hold = page.hold(PageHold::Held);
         let (closed, _) = watch::channel(false);
         let mut state = self.inner.lock();
@@ -109,12 +115,27 @@ impl CdpSessions {
             )]
             runtime_enabled: AtomicBool::new(false),
             _other_code: other_code,
+            _fetch_expected: fetch_expected,
             _pool_hold: pool_hold,
             _external_driver: external_driver,
             closed,
         });
         state.sessions.insert(id.clone(), Arc::clone(&open));
         (id, open)
+    }
+
+    pub(super) fn run_of(
+        &self,
+        id: &str,
+    ) -> Option<(goodfetch_protocol::run::RunId, Option<String>)> {
+        let key = CdpSessionId(id.to_owned());
+        let state = self.inner.lock();
+        state.sessions.get(&key).map(|open| {
+            (
+                open.page.run.identity.id().clone(),
+                Some(open.page_id.0.clone()),
+            )
+        })
     }
 
     fn get(&self, id: &CdpSessionId) -> Option<Arc<OpenCdpSession>> {
@@ -208,7 +229,6 @@ impl Pages {
                 .insert(&params.page_id, page.clone(), shared_host, external_driver);
 
         // Record the attach in the Audit log and mark results unguarded in Provenance.
-        page.owner.expect_fetch();
         record_attach_audit(context, &page, &params.page_id, &cdp_session_id).await;
         trace::provenance(
             &page.run.trace,

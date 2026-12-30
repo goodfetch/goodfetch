@@ -32,7 +32,7 @@ use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::lease::PermitWait;
 use goodfetch_engine::run_trace::TimelineRecord;
 use goodfetch_engine::runs::PauseHeld;
-use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
+use goodfetch_engine::{CallContext, CallError, ConnectionClosing, Contribution, Handler};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::connection::{
     CALL_CANCELLED, CallCancelledDetails, CancelledBy, Form, WaitedFor,
@@ -319,8 +319,148 @@ impl Drop for ReleaseGap {
     }
 }
 
-/// Writes a `cancelled` entry to `trace/pauses.jsonl` and the Timeline if the
-/// `page.pause` future is dropped by `$/cancel` before its outcome is recorded.
+/// Typed ending of a Human pause, shared between `trace/pauses.jsonl` and the
+/// Run trace Timeline without serializing into and re-deserializing from
+/// `serde_json::Value`.
+enum PauseEnd<'a> {
+    Condition,
+    Done {
+        person: &'a str,
+    },
+    HandBack {
+        person: &'a str,
+    },
+    Declined {
+        person: &'a str,
+        note: Option<&'a str>,
+    },
+    Timeout,
+    Cancelled,
+    CallCancelled {
+        details: CallCancelledDetails,
+    },
+    Error {
+        code: &'a str,
+    },
+}
+
+impl PauseEnd<'_> {
+    fn pauses_log_fields(&self) -> (&'static str, Value) {
+        match self {
+            Self::Condition => ("condition", json!({})),
+            Self::Done { person } => ("done", json!({ "person": person })),
+            Self::HandBack { person } => ("hand_back", json!({ "person": person })),
+            Self::Declined { person, note } => match note {
+                Some(note) => ("declined", json!({ "person": person, "note": note })),
+                None => ("declined", json!({ "person": person })),
+            },
+            Self::Timeout => ("timeout", json!({})),
+            Self::Cancelled => ("cancelled", json!({})),
+            Self::CallCancelled { details } => (
+                "stopped",
+                json!({
+                    "by": details.by,
+                    "closed": details.closed,
+                    "person": details.person,
+                }),
+            ),
+            Self::Error { code } => ("stopped", json!({ "error": code })),
+        }
+    }
+
+    fn into_timeline_record(
+        self,
+        session: &SessionId,
+        page_id: &PageId,
+        form: Form,
+        reason: Option<&str>,
+        until: Option<&str>,
+        waited: u64,
+    ) -> TimelineRecord {
+        let (pause_ended, cancelled, call_cancelled, outcome, actor, message) = match self {
+            Self::Condition => (
+                Some(TimelinePauseEnded::Condition),
+                None,
+                None,
+                "ok",
+                None,
+                until.map(str::to_owned),
+            ),
+            Self::Done { person } => (
+                Some(TimelinePauseEnded::Done),
+                None,
+                None,
+                "ok",
+                Some(person.to_owned()),
+                until.map(str::to_owned),
+            ),
+            Self::HandBack { person } => (
+                Some(TimelinePauseEnded::HandBack),
+                None,
+                None,
+                "ok",
+                Some(person.to_owned()),
+                until.map(str::to_owned),
+            ),
+            Self::Declined { person, note } => (
+                Some(TimelinePauseEnded::Declined),
+                None,
+                None,
+                HUMAN_PAUSE_DECLINED.name,
+                Some(person.to_owned()),
+                note.or(until).map(str::to_owned),
+            ),
+            Self::Timeout => (
+                Some(TimelinePauseEnded::Timeout),
+                None,
+                None,
+                "deadline_exceeded",
+                None,
+                until.map(str::to_owned),
+            ),
+            Self::Cancelled => (
+                Some(TimelinePauseEnded::Cancelled),
+                Some(true),
+                None,
+                "cancelled",
+                None,
+                until.map(str::to_owned),
+            ),
+            Self::CallCancelled { details } => {
+                let actor = details.person.clone();
+                (
+                    Some(TimelinePauseEnded::CallCancelled),
+                    None,
+                    Some(details),
+                    CALL_CANCELLED.name,
+                    actor,
+                    until.map(str::to_owned),
+                )
+            }
+            Self::Error { code } => (None, None, None, code, None, until.map(str::to_owned)),
+        };
+        TimelineRecord {
+            page_id: Some(page_id.0.clone()),
+            session_id: Some(session.0.clone()),
+            name: Some(naming::timeline_call(form, PAGE_PAUSE.name)),
+            operation: Some(PAGE_PAUSE.name.to_owned()),
+            client_form: Some(form),
+            duration_ms: Some(waited),
+            outcome: Some(outcome.to_owned()),
+            cancelled,
+            call_cancelled,
+            pause_ended,
+            reason: reason.map(str::to_owned),
+            actor,
+            message,
+            ..TimelineRecord::new(TimelineKind::HumanPause)
+        }
+    }
+}
+
+/// Writes a `cancelled` or Connection-close `call_cancelled` entry to
+/// `trace/pauses.jsonl` and the Timeline if the `page.pause` future is dropped
+/// before `finish_pause` writes its outcome.
 struct CancelTrace {
     run: Arc<BrowserRun>,
     session: SessionId,
@@ -330,48 +470,74 @@ struct CancelTrace {
     until: Option<String>,
     started: tokio::time::Instant,
     gap: PauseGap,
-    recorded: bool,
+    closing: Option<ConnectionClosing>,
+    pause_recorded: bool,
+    timeline_recorded: bool,
 }
 
 impl Drop for CancelTrace {
     fn drop(&mut self) {
-        if self.recorded {
+        if self.pause_recorded && self.timeline_recorded {
             return;
         }
         let waited = millis(self.run.identity.clock().now() - self.started);
         let ended_at =
             Timestamp::try_from(self.run.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
-        let entry = trace_entry(
-            &self.session,
-            &self.page_id,
-            self.reason.as_deref(),
-            self.until.as_deref(),
-            "cancelled",
-            waited,
-            (&self.gap, ended_at),
-            json!({}),
-        );
-        self.run.trace.timeline_try_enqueue(TimelineRecord {
-            page_id: Some(self.page_id.0.clone()),
-            session_id: Some(self.session.0.clone()),
-            name: Some(naming::timeline_call(self.form, PAGE_PAUSE.name)),
-            operation: Some(PAGE_PAUSE.name.to_owned()),
-            client_form: Some(self.form),
-            duration_ms: Some(waited),
-            outcome: Some("cancelled".to_owned()),
-            cancelled: Some(true),
-            pause_ended: Some(TimelinePauseEnded::Cancelled),
-            reason: self.reason.clone(),
-            message: self.until.clone(),
-            ..TimelineRecord::new(TimelineKind::HumanPause)
-        });
-        let trace = self.run.trace.clone();
-        self.run.identity.spawn(async move {
-            if let Err(error) = trace.pause(entry).await {
-                tracing::warn!(%error, "could not record cancelled Human pause in Run trace");
-            }
-        });
+        let close_error = self.closing.as_ref().and_then(ConnectionClosing::error);
+        let end = match close_error.as_ref() {
+            Some(error) => pause_end_for_error(error).0,
+            None => PauseEnd::Cancelled,
+        };
+        let entry = if self.pause_recorded {
+            None
+        } else {
+            let (ended, extra) = end.pauses_log_fields();
+            Some(trace_entry(
+                &self.session,
+                &self.page_id,
+                self.reason.as_deref(),
+                self.until.as_deref(),
+                ended,
+                waited,
+                (&self.gap, ended_at),
+                extra,
+            ))
+        };
+        if !self.timeline_recorded {
+            self.run
+                .trace
+                .timeline_try_enqueue(end.into_timeline_record(
+                    &self.session,
+                    &self.page_id,
+                    self.form,
+                    self.reason.as_deref(),
+                    self.until.as_deref(),
+                    waited,
+                ));
+        }
+        if let Some(entry) = entry {
+            let trace = self.run.trace.clone();
+            self.run.identity.spawn(async move {
+                if let Err(error) = trace.pause(entry).await {
+                    tracing::warn!(%error, "could not record cancelled Human pause in Run trace");
+                }
+            });
+        }
     }
+}
+
+/// Output of `run_pause_wait`, keeping `cancel_trace` armed until
+/// `finish_pause` / `pause_for_agent` finishes writing both `trace/pauses.jsonl`
+/// and the Timeline.
+struct PauseWaitOutput {
+    page: OpenPage,
+    page_id: PageId,
+    reason: Option<String>,
+    until_text: Option<String>,
+    started: tokio::time::Instant,
+    gap: PauseGap,
+    call_result: Result<PauseOutcome, CallError>,
+    cancel_trace: CancelTrace,
 }
 
 impl Pages {
@@ -383,6 +549,7 @@ impl Pages {
         context: CallContext,
     ) -> Result<HumanPauseResult, CallError> {
         let recorded = context.timeline_recorded_flag();
+        let closing = Some(context.connection_closing());
         Box::pin(self.pause_with_details(
             params,
             context.form(),
@@ -390,18 +557,21 @@ impl Pages {
             None,
             PauseJudge::AfterPause,
             recorded,
+            closing,
         ))
         .await
     }
 
-    /// Waits for a person on `params.page_id` using the caller's [`Form`] and
-    /// explicit [`PauseOrigin`], shared by `page.pause`, `code_source` fallback
-    /// pauses (#734), `wall.on_wall: ask`, and recovery ladder Step 5 (#747).
-    pub(super) async fn pause_with_origin(
+    /// Waits for a person on `params.page_id` using the caller's [`Form`],
+    /// explicit [`PauseOrigin`], and optional calling Connection's
+    /// [`ConnectionClosing`] handle so Connection close or `daemon.stop`
+    /// records `call_cancelled` rather than program cancel.
+    pub(super) async fn pause_with_origin_closing(
         &self,
         params: PagePauseParams,
         form: Form,
         raised_by: PauseOrigin,
+        closing: Option<ConnectionClosing>,
     ) -> Result<HumanPauseResult, CallError> {
         Box::pin(self.pause_with_details(
             params,
@@ -410,6 +580,7 @@ impl Pages {
             None,
             PauseJudge::AfterPause,
             None,
+            closing,
         ))
         .await
     }
@@ -430,6 +601,7 @@ impl Pages {
             None,
             PauseJudge::CallerJudges,
             None,
+            None,
         ))
         .await
     }
@@ -442,6 +614,7 @@ impl Pages {
         params: PagePauseParams,
         form: Form,
         domain: String,
+        closing: Option<ConnectionClosing>,
     ) -> Result<HumanPauseResult, CallError> {
         Box::pin(self.pause_with_details(
             params,
@@ -452,6 +625,7 @@ impl Pages {
             Some(domain),
             PauseJudge::AfterPause,
             None,
+            closing,
         ))
         .await
     }
@@ -482,8 +656,17 @@ impl Pages {
         params: PagePauseParams,
         form: Form,
     ) -> Result<AgentPauseOutcome, CallError> {
-        let (page, page_id, reason, until_text, started, gap, call_result) = self
-            .run_pause_wait(params, form, PauseOrigin::Agent, None, None)
+        let PauseWaitOutput {
+            page,
+            page_id,
+            reason,
+            until_text,
+            started,
+            gap,
+            call_result,
+            mut cancel_trace,
+        } = self
+            .run_pause_wait(params, form, PauseOrigin::Agent, None, None, None)
             .await?;
         let ctx = PauseTraceCtx {
             page: &page,
@@ -495,7 +678,7 @@ impl Pages {
         };
         match call_result {
             Ok(PauseOutcome::Condition { waited }) => {
-                record_trace(ctx, "condition", waited, json!({})).await;
+                record_trace(ctx, PauseEnd::Condition, waited, &mut cancel_trace).await;
                 self.judge_after_pause(&page, &page_id).await?;
                 Ok(AgentPauseOutcome::Answered {
                     resolved_by: PauseResolvedBy::Condition,
@@ -508,18 +691,16 @@ impl Pages {
                 person,
                 waited,
             }) => {
-                self.record_person_end(
-                    ctx,
-                    match answer {
-                        PauseAnswer::Done => "done",
-                        PauseAnswer::HandBack => "hand_back",
-                        PauseAnswer::Decline => "decline",
+                let end = match answer {
+                    PauseAnswer::Done => PauseEnd::Done { person: &person },
+                    PauseAnswer::HandBack => PauseEnd::HandBack { person: &person },
+                    PauseAnswer::Decline => PauseEnd::Declined {
+                        person: &person,
+                        note: None,
                     },
-                    waited,
-                    &person,
-                    None,
-                )
-                .await;
+                };
+                self.record_person_end(ctx, end, waited, &person, None, &mut cancel_trace)
+                    .await;
                 self.judge_after_pause(&page, &page_id).await?;
                 Ok(AgentPauseOutcome::Answered {
                     resolved_by: PauseResolvedBy::Person,
@@ -532,8 +713,18 @@ impl Pages {
                 note,
                 waited,
             }) => {
-                self.record_person_end(ctx, "declined", waited, &person, note.as_deref())
-                    .await;
+                self.record_person_end(
+                    ctx,
+                    PauseEnd::Declined {
+                        person: &person,
+                        note: note.as_deref(),
+                    },
+                    waited,
+                    &person,
+                    note.as_deref(),
+                    &mut cancel_trace,
+                )
+                .await;
                 Ok(AgentPauseOutcome::Declined {
                     person: Some(person),
                     note,
@@ -541,16 +732,20 @@ impl Pages {
                 })
             }
             Ok(PauseOutcome::Timeout { waited, .. }) => {
-                record_trace(ctx, "timeout", waited, json!({})).await;
+                record_trace(ctx, PauseEnd::Timeout, waited, &mut cancel_trace).await;
                 Ok(AgentPauseOutcome::TimedOut { waited })
             }
             Err(error) => {
-                record_stopped_error(ctx, started, &error).await;
+                record_stopped_error(ctx, started, &error, &mut cancel_trace).await;
                 Err(error)
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper sharing pause lifecycle parameters across pause entry points"
+    )]
     async fn pause_with_details(
         &self,
         params: PagePauseParams,
@@ -559,9 +754,26 @@ impl Pages {
         consent_domain: Option<String>,
         judge: PauseJudge,
         timeline_recorded: Option<Arc<crate::sync::AtomicBool>>,
+        closing: Option<ConnectionClosing>,
     ) -> Result<HumanPauseResult, CallError> {
-        let (page, page_id, reason, until_text, started, gap, call_result) = self
-            .run_pause_wait(params, form, raised_by, consent_domain, timeline_recorded)
+        let PauseWaitOutput {
+            page,
+            page_id,
+            reason,
+            until_text,
+            started,
+            gap,
+            call_result,
+            mut cancel_trace,
+        } = self
+            .run_pause_wait(
+                params,
+                form,
+                raised_by,
+                consent_domain,
+                timeline_recorded,
+                closing,
+            )
             .await?;
         let ctx = PauseTraceCtx {
             page: &page,
@@ -571,9 +783,14 @@ impl Pages {
             until: until_text.as_deref(),
             gap: &gap,
         };
-        self.finish_pause(ctx, started, call_result, judge).await
+        self.finish_pause(ctx, started, call_result, judge, &mut cancel_trace)
+            .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper assembling wait state and armed CancelTrace"
+    )]
     async fn run_pause_wait(
         &self,
         params: PagePauseParams,
@@ -581,18 +798,8 @@ impl Pages {
         raised_by: PauseOrigin,
         consent_domain: Option<String>,
         timeline_recorded: Option<Arc<crate::sync::AtomicBool>>,
-    ) -> Result<
-        (
-            OpenPage,
-            PageId,
-            Option<String>,
-            Option<String>,
-            tokio::time::Instant,
-            PauseGap,
-            Result<PauseOutcome, CallError>,
-        ),
-        CallError,
-    > {
+        closing: Option<ConnectionClosing>,
+    ) -> Result<PauseWaitOutput, CallError> {
         let compiled_until = params.until.map(CompiledUntil::compile).transpose()?;
         let page = self.sessions.page(&params.page_id).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
@@ -609,13 +816,15 @@ impl Pages {
         }
 
         page.run.trace.ensure_timeline_writer().await;
-        if let Some(flag) = timeline_recorded {
+        if page.run.trace.is_timeline_active()
+            && let Some(flag) = timeline_recorded
+        {
             flag.store(true, crate::sync::Ordering::Release);
         }
 
         let started = page.clock.now();
         let gap = PauseGap::new(page.run.identity.point_in_time());
-        let mut cancel_trace = CancelTrace {
+        let cancel_trace = CancelTrace {
             run: Arc::clone(&page.run),
             session: page.session.clone(),
             page_id: params.page_id.clone(),
@@ -624,7 +833,9 @@ impl Pages {
             until: until_text.clone(),
             started,
             gap: gap.clone(),
-            recorded: false,
+            closing,
+            pause_recorded: false,
+            timeline_recorded: false,
         };
 
         let pauses = self.pauses.clone();
@@ -654,27 +865,28 @@ impl Pages {
         ))
         .await;
 
-        cancel_trace.recorded = true;
-        Ok((
+        Ok(PauseWaitOutput {
             page,
-            params.page_id,
-            params.reason,
+            page_id: params.page_id,
+            reason: params.reason,
             until_text,
             started,
             gap,
             call_result,
-        ))
+            cancel_trace,
+        })
     }
 
     async fn record_person_end(
         &self,
         ctx: PauseTraceCtx<'_>,
-        ended: &str,
+        end: PauseEnd<'_>,
         waited: u64,
         person: &str,
         note: Option<&str>,
+        cancel_trace: &mut CancelTrace,
     ) {
-        let mut trace_extra = json!({ "person": person });
+        let ended = end.pauses_log_fields().0;
         let mut audit_details = json!({
             "session": ctx.page.session.0,
             "page": ctx.page_id.0,
@@ -682,10 +894,9 @@ impl Pages {
             "person": person,
         });
         if let Some(note) = note {
-            trace_extra["note"] = json!(note);
             audit_details["note"] = json!(note);
         }
-        record_trace(ctx, ended, waited, trace_extra).await;
+        record_trace(ctx, end, waited, cancel_trace).await;
         record_audit(
             ctx.page,
             ctx.page_id,
@@ -703,10 +914,11 @@ impl Pages {
         started: tokio::time::Instant,
         call_result: Result<PauseOutcome, CallError>,
         judge: PauseJudge,
+        cancel_trace: &mut CancelTrace,
     ) -> Result<HumanPauseResult, CallError> {
         match call_result {
             Ok(PauseOutcome::Condition { waited }) => {
-                record_trace(ctx, "condition", waited, json!({})).await;
+                record_trace(ctx, PauseEnd::Condition, waited, cancel_trace).await;
                 if judge == PauseJudge::AfterPause {
                     self.judge_after_pause(ctx.page, ctx.page_id).await?;
                 }
@@ -721,18 +933,16 @@ impl Pages {
                 person,
                 waited,
             }) => {
-                self.record_person_end(
-                    ctx,
-                    match answer {
-                        PauseAnswer::Done => "done",
-                        PauseAnswer::HandBack => "hand_back",
-                        PauseAnswer::Decline => "decline",
+                let end = match answer {
+                    PauseAnswer::Done => PauseEnd::Done { person: &person },
+                    PauseAnswer::HandBack => PauseEnd::HandBack { person: &person },
+                    PauseAnswer::Decline => PauseEnd::Declined {
+                        person: &person,
+                        note: None,
                     },
-                    waited,
-                    &person,
-                    None,
-                )
-                .await;
+                };
+                self.record_person_end(ctx, end, waited, &person, None, cancel_trace)
+                    .await;
                 if judge == PauseJudge::AfterPause {
                     self.judge_after_pause(ctx.page, ctx.page_id).await?;
                 }
@@ -747,16 +957,26 @@ impl Pages {
                 note,
                 waited,
             }) => {
-                self.record_person_end(ctx, "declined", waited, &person, note.as_deref())
-                    .await;
+                self.record_person_end(
+                    ctx,
+                    PauseEnd::Declined {
+                        person: &person,
+                        note: note.as_deref(),
+                    },
+                    waited,
+                    &person,
+                    note.as_deref(),
+                    cancel_trace,
+                )
+                .await;
                 Err(declined(Some(person), note))
             }
             Ok(PauseOutcome::Timeout { error, waited }) => {
-                record_trace(ctx, "timeout", waited, json!({})).await;
+                record_trace(ctx, PauseEnd::Timeout, waited, cancel_trace).await;
                 Err(error)
             }
             Err(error) => {
-                record_stopped_error(ctx, started, &error).await;
+                record_stopped_error(ctx, started, &error, cancel_trace).await;
                 Err(error)
             }
         }
@@ -1143,17 +1363,22 @@ async fn record_stopped_error(
     ctx: PauseTraceCtx<'_>,
     started: tokio::time::Instant,
     error: &CallError,
+    cancel_trace: &mut CancelTrace,
 ) {
     let waited = millis(ctx.page.clock.now() - started);
-    let (ended, extra, browser_closed) = stopped_details(error);
-    record_trace(ctx, ended, waited, extra.clone()).await;
+    let (end, browser_closed) = pause_end_for_error(error);
+    let closed_value = match &end {
+        PauseEnd::CallCancelled { details } => details.closed.clone(),
+        _ => None,
+    };
+    record_trace(ctx, end, waited, cancel_trace).await;
     if browser_closed {
         let audit_details = json!({
             "session": ctx.page.session.0,
             "page": ctx.page_id.0,
             "ended": "stopped",
             "by": "browser",
-            "closed": extra.get("closed"),
+            "closed": closed_value,
         });
         record_audit(ctx.page, ctx.page_id, Actor::Engine, audit_details).await;
     }
@@ -1376,24 +1601,16 @@ fn declined(person: Option<String>, note: Option<String>) -> CallError {
     )
 }
 
-fn stopped_details(error: &CallError) -> (&'static str, Value, bool) {
+fn pause_end_for_error(error: &CallError) -> (PauseEnd<'_>, bool) {
     if error.code() == CALL_CANCELLED.name
         && let Some(details) = error.details().and_then(|value| {
             serde_json::from_value::<CallCancelledDetails>(Value::Object(value.clone())).ok()
         })
     {
         let browser_closed = details.by == CancelledBy::Browser;
-        return (
-            "stopped",
-            json!({
-                "by": details.by,
-                "closed": details.closed,
-                "person": details.person,
-            }),
-            browser_closed,
-        );
+        return (PauseEnd::CallCancelled { details }, browser_closed);
     }
-    ("stopped", json!({ "error": error.code() }), false)
+    (PauseEnd::Error { code: error.code() }, false)
 }
 
 #[expect(
@@ -1438,9 +1655,15 @@ fn trace_entry(
     Value::Object(object)
 }
 
-async fn record_trace(ctx: PauseTraceCtx<'_>, ended: &str, waited: u64, extra: Value) {
+async fn record_trace(
+    ctx: PauseTraceCtx<'_>,
+    end: PauseEnd<'_>,
+    waited: u64,
+    cancel_trace: &mut CancelTrace,
+) {
     let ended_at =
         Timestamp::try_from(ctx.page.run.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+    let (ended, extra) = end.pauses_log_fields();
     let entry = trace_entry(
         &ctx.page.session,
         ctx.page_id,
@@ -1449,76 +1672,29 @@ async fn record_trace(ctx: PauseTraceCtx<'_>, ended: &str, waited: u64, extra: V
         ended,
         waited,
         (ctx.gap, ended_at),
-        extra.clone(),
+        extra,
     );
     if let Err(error) = ctx.page.run.trace.pause(entry).await {
         tracing::warn!(%error, "could not record Human pause in Run trace");
     }
-    record_pause_timeline(ctx, ended, waited, &extra).await;
+    cancel_trace.pause_recorded = true;
+    record_pause_timeline(ctx, end, waited).await;
+    cancel_trace.timeline_recorded = true;
 }
 
-async fn record_pause_timeline(ctx: PauseTraceCtx<'_>, ended: &str, waited: u64, extra: &Value) {
+async fn record_pause_timeline(ctx: PauseTraceCtx<'_>, end: PauseEnd<'_>, waited: u64) {
     if !ctx.page.run.trace.is_timeline_active() {
         return;
     }
-    let call_cancelled = (ended == "stopped")
-        .then(|| serde_json::from_value::<CallCancelledDetails>(extra.clone()).ok())
-        .flatten();
-    let (pause_ended, cancelled, outcome) = match ended {
-        "condition" => (TimelinePauseEnded::Condition, None, "ok"),
-        "done" => (TimelinePauseEnded::Done, None, "ok"),
-        "hand_back" => (TimelinePauseEnded::HandBack, None, "ok"),
-        "declined" | "decline" => (
-            TimelinePauseEnded::Declined,
-            None,
-            HUMAN_PAUSE_DECLINED.name,
-        ),
-        "timeout" => (TimelinePauseEnded::Timeout, None, "deadline_exceeded"),
-        "cancelled" => (TimelinePauseEnded::Cancelled, Some(true), "cancelled"),
-        _ => (
-            TimelinePauseEnded::CallCancelled,
-            None,
-            if call_cancelled.is_some() {
-                CALL_CANCELLED.name
-            } else {
-                extra
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or(CALL_CANCELLED.name)
-            },
-        ),
-    };
-    let actor = extra
-        .get("person")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let message = extra
-        .get("note")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| ctx.until.map(str::to_owned));
-    if let Err(error) = ctx
-        .page
-        .run
-        .trace
-        .timeline_append(TimelineRecord {
-            page_id: Some(ctx.page_id.0.clone()),
-            session_id: Some(ctx.page.session.0.clone()),
-            name: Some(naming::timeline_call(ctx.form, PAGE_PAUSE.name)),
-            operation: Some(PAGE_PAUSE.name.to_owned()),
-            client_form: Some(ctx.form),
-            duration_ms: Some(waited),
-            outcome: Some(outcome.to_owned()),
-            cancelled,
-            call_cancelled,
-            pause_ended: Some(pause_ended),
-            reason: ctx.reason.map(str::to_owned),
-            actor,
-            message,
-            ..TimelineRecord::new(TimelineKind::HumanPause)
-        })
-        .await
-    {
+    let record = end.into_timeline_record(
+        &ctx.page.session,
+        ctx.page_id,
+        ctx.form,
+        ctx.reason,
+        ctx.until,
+        waited,
+    );
+    if let Err(error) = ctx.page.run.trace.timeline_append(record).await {
         tracing::warn!(%error, "could not record Human pause on Timeline");
     }
 }
@@ -1704,5 +1880,209 @@ mod page_check_tests {
             DeclaredPageCheckStatus::NotDeclared,
             true
         ));
+    }
+
+    #[test]
+    fn pause_end_for_non_call_cancelled_stops_omits_pause_ended() {
+        use goodfetch_engine::CallError;
+        use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
+        use goodfetch_protocol::page::{PAGE_CRASHED, PageId};
+        use goodfetch_protocol::usage::LIMIT_REACHED;
+
+        for (error, expected_code) in [
+            (
+                CallError::new(&PAGE_CRASHED, "page crashed", &serde_json::json!({})),
+                PAGE_CRASHED.name,
+            ),
+            (
+                CallError::new(&LIMIT_REACHED, "limit reached", &serde_json::json!({})),
+                LIMIT_REACHED.name,
+            ),
+            (
+                CallError::new(&PAGE_EVENTS_LOST, "events lost", &serde_json::json!({})),
+                PAGE_EVENTS_LOST.name,
+            ),
+        ] {
+            let (end, browser_closed) = super::pause_end_for_error(&error);
+            assert!(!browser_closed);
+            assert_eq!(
+                end.pauses_log_fields(),
+                ("stopped", serde_json::json!({ "error": expected_code }))
+            );
+            let record = end.into_timeline_record(
+                &SessionId("sess-1".to_owned()),
+                &PageId("page-1".to_owned()),
+                Form::Typescript,
+                Some("reason"),
+                None,
+                42,
+            );
+            assert_eq!(record.pause_ended, None);
+            assert_eq!(record.cancelled, None);
+            assert_eq!(record.call_cancelled, None);
+            assert_eq!(record.outcome.as_deref(), Some(expected_code));
+        }
+    }
+
+    #[test]
+    fn cancel_trace_drop_records_call_cancelled_on_connection_close_and_cancelled_on_program_cancel()
+     {
+        use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+        use goodfetch_engine::{CallError, ConnectionClosing};
+        use goodfetch_protocol::connection::{
+            CALL_CANCELLED, CallCancelledDetails, CancelledBy, ClosedValue,
+        };
+        use goodfetch_protocol::page::PageId;
+        use goodfetch_protocol::run_trace::{TimelineKind, TimelinePauseEnded};
+        use goodfetch_test_support::{TestEnv, runtime};
+        use serde_json::json;
+
+        let env = TestEnv::new();
+        let run_folder = runtime().block_on(async {
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "trace".to_owned(),
+                json!({ "keep": "always", "frame_interval": 0 }),
+            );
+            let (live, engine) =
+                crate::live_run::LiveRun::start_with_settings(&env, settings).await;
+            live.run.trace.ensure_timeline_writer().await;
+            let folder = live.run.identity.folder().to_path_buf();
+            let make_trace =
+                |reason: &str, closing: Option<ConnectionClosing>| super::CancelTrace {
+                    run: Arc::clone(&live.run),
+                    session: SessionId("sess-pause".to_owned()),
+                    page_id: PageId("page-pause".to_owned()),
+                    form: Form::Typescript,
+                    reason: Some(reason.to_owned()),
+                    until: None,
+                    started: live.run.identity.clock().now(),
+                    gap: super::PauseGap::new(live.run.identity.point_in_time()),
+                    closing,
+                    pause_recorded: false,
+                    timeline_recorded: false,
+                };
+
+            // 1. Daemon stop by person -> `pause_ended: CallCancelled`, `cancelled: None`, `person: Some("alice")`.
+            let person_handle = ConnectionClosing::closed(CallError::new(
+                &CALL_CANCELLED,
+                "daemon stopped",
+                &CallCancelledDetails {
+                    by: CancelledBy::Person,
+                    closed: Some(ClosedValue::Connection),
+                    person: Some("alice".to_owned()),
+                },
+            ));
+            drop(make_trace("daemon-stop", Some(person_handle)));
+
+            // 2. Client disconnect -> `pause_ended: CallCancelled`, `cancelled: None`, `by: Client`.
+            let disconnect_handle = ConnectionClosing::closed(CallError::new(
+                &CALL_CANCELLED,
+                "connection closed",
+                &CallCancelledDetails {
+                    by: CancelledBy::Client,
+                    closed: Some(ClosedValue::Connection),
+                    person: None,
+                },
+            ));
+            drop(make_trace("client-disconnect", Some(disconnect_handle)));
+
+            // 3. Program `$/cancel` (connection still open) -> `pause_ended: Cancelled`, `cancelled: Some(true)`.
+            drop(make_trace(
+                "program-cancel",
+                Some(ConnectionClosing::default()),
+            ));
+
+            // 4. Cancel window closed: `pause_recorded = true, timeline_recorded = false` still writes Timeline
+            //    without duplicating `pauses.jsonl`; fully recorded is a complete no-op.
+            let mut partial = make_trace("cancel-window", None);
+            partial.pause_recorded = true;
+            drop(partial);
+
+            let mut done = make_trace("already-recorded", None);
+            done.pause_recorded = true;
+            done.timeline_recorded = true;
+            drop(done);
+
+            let _ = live.run.trace.flush_segments_snapshot().await;
+            drop(live);
+            engine.await;
+            folder
+        });
+
+        let timeline = read_timeline(TimelineRead {
+            run_folder: &run_folder,
+            indexed_segments: &[],
+            no_trace: None,
+            run_ended: true,
+            after: None,
+            limit: Some(50),
+            kinds: Some(&[TimelineKind::HumanPause]),
+        })
+        .expect("read pause timeline");
+
+        let find = |reason: &str| {
+            timeline
+                .steps
+                .iter()
+                .find(|s| s.reason.as_deref() == Some(reason))
+                .unwrap_or_else(|| panic!("missing pause `{reason}`: {:?}", timeline.steps))
+        };
+
+        let daemon = find("daemon-stop");
+        assert_eq!(daemon.pause_ended, Some(TimelinePauseEnded::CallCancelled));
+        assert_eq!(daemon.cancelled, None);
+        let daemon_cc = daemon.call_cancelled.as_ref().expect("call_cancelled");
+        assert_eq!(daemon_cc.by, CancelledBy::Person);
+        assert_eq!(daemon_cc.closed, Some(ClosedValue::Connection));
+        assert_eq!(daemon_cc.person.as_deref(), Some("alice"));
+        assert_eq!(daemon.actor.as_deref(), Some("alice"));
+
+        let disc = find("client-disconnect");
+        assert_eq!(disc.pause_ended, Some(TimelinePauseEnded::CallCancelled));
+        assert_eq!(disc.cancelled, None);
+        let disc_cc = disc.call_cancelled.as_ref().expect("call_cancelled");
+        assert_eq!(disc_cc.by, CancelledBy::Client);
+        assert_eq!(disc_cc.closed, Some(ClosedValue::Connection));
+        assert_eq!(disc_cc.person, None);
+
+        let prog = find("program-cancel");
+        assert_eq!(prog.pause_ended, Some(TimelinePauseEnded::Cancelled));
+        assert_eq!(prog.cancelled, Some(true));
+        assert_eq!(prog.call_cancelled, None);
+
+        let partial = find("cancel-window");
+        assert_eq!(partial.pause_ended, Some(TimelinePauseEnded::Cancelled));
+
+        assert!(
+            timeline
+                .steps
+                .iter()
+                .all(|s| s.reason.as_deref() != Some("already-recorded")),
+            "fully recorded CancelTrace drop must be a no-op"
+        );
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "synchronous test reads pauses.jsonl after engine exit"
+        )]
+        let pauses_text =
+            std::fs::read_to_string(run_folder.join(goodfetch_protocol::home::RUN_TRACE_PAUSES))
+                .expect("pauses.jsonl written");
+        let reasons: Vec<String> = pauses_text
+            .lines()
+            .filter_map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|v| v["reason"].as_str().map(str::to_owned))
+            })
+            .collect();
+        assert!(reasons.iter().any(|r| r == "daemon-stop"));
+        assert!(reasons.iter().any(|r| r == "client-disconnect"));
+        assert!(reasons.iter().any(|r| r == "program-cancel"));
+        assert!(
+            !reasons.iter().any(|r| r == "cancel-window"),
+            "pause_recorded=true must not duplicate pauses.jsonl: {reasons:?}"
+        );
     }
 }

@@ -251,15 +251,16 @@ impl TraceCaptureStage {
 
     /// Captures and records one completed page action in the Run trace
     /// Timeline, never failing the caller's action if capture or writing fails.
+    /// Returns `true` only when a Timeline record was actually appended.
     pub(crate) async fn record_action(
         &self,
         driver: &PageDriver,
         latest: &LatestFrame,
         not_before: Instant,
         action: ActionTrace<'_>,
-    ) {
+    ) -> bool {
         if !self.trace.is_timeline_active() {
-            return;
+            return false;
         }
         let captured = match action.capture {
             ActionCapture::WithCdp => self.capture_step(driver, latest, not_before).await,
@@ -270,7 +271,7 @@ impl TraceCaptureStage {
                 dom_snapshot: None,
             },
         };
-        if let Err(error) = self
+        match self
             .trace
             .timeline_append(TimelineRecord {
                 page_id: Some(action.page_id.0.clone()),
@@ -287,11 +288,15 @@ impl TraceCaptureStage {
             })
             .await
         {
-            tracing::debug!(
-                %error,
-                operation = action.operation,
-                "failed to append Timeline action step"
-            );
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    operation = action.operation,
+                    "failed to append Timeline action step"
+                );
+                false
+            }
         }
     }
 
@@ -523,6 +528,77 @@ mod tests {
             assert!(!slot.is_active());
             assert!(slot.recent(Duration::from_secs(1), None).is_none());
 
+            owner.stop().await;
+        });
+    }
+
+    #[test]
+    fn record_action_returns_true_only_when_timeline_record_appended() {
+        use goodfetch_protocol::connection::Form;
+        use goodfetch_protocol::page::PageId;
+
+        goodfetch_test_support::runtime().block_on(async {
+            let env = TestEnv::new();
+            let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let clock = Clock::system();
+            let trace = RunTrace::new(
+                std::sync::Arc::clone(&owner),
+                env.folder(),
+                Masks::new().for_run(Redaction::On),
+                CountedWork::default(),
+                true,
+            );
+            let stage = super::TraceCaptureStage::for_run(&trace).expect("active trace");
+            let latest = LatestFrame::disabled();
+            let (driver, played, connection) = crate::live_run::played_page();
+            let page_id = PageId("page-act".to_owned());
+
+            let appended = stage
+                .record_action(
+                    &driver,
+                    &latest,
+                    clock.now(),
+                    super::ActionTrace {
+                        page_id: &page_id,
+                        operation: "page.click",
+                        form: Form::Typescript,
+                        url: Some("https://site.test/btn".to_owned()),
+                        duration_ms: 5,
+                        outcome: Some("ok".to_owned()),
+                        call_cancelled: None,
+                        capture: ActionCapture::SkipCdp,
+                    },
+                )
+                .await;
+            assert!(appended, "active trace must return true on append");
+
+            trace
+                .stop_for_storage(env.folder().to_path_buf(), SystemTime::UNIX_EPOCH)
+                .await;
+            let after_stop = stage
+                .record_action(
+                    &driver,
+                    &latest,
+                    clock.now(),
+                    super::ActionTrace {
+                        page_id: &page_id,
+                        operation: "page.click",
+                        form: Form::Typescript,
+                        url: Some("https://site.test/btn".to_owned()),
+                        duration_ms: 5,
+                        outcome: Some("ok".to_owned()),
+                        call_cancelled: None,
+                        capture: ActionCapture::SkipCdp,
+                    },
+                )
+                .await;
+            assert!(
+                !after_stop,
+                "stopped trace must return false so mark_timeline_recorded() is not set"
+            );
+
+            drop((driver, played));
+            connection.await;
             owner.stop().await;
         });
     }

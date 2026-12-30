@@ -19,7 +19,7 @@ use goodfetch_protocol::page::functions::{
     Declared, LOCATOR_SCROLL_COLLECT, ListEnded, LocatorScrollCollectParams, ScrollCollected, World,
 };
 
-use super::{Pages, gesture, in_call};
+use super::{GestureTrace, Pages, gesture, in_call};
 use crate::cdp::CdpPage;
 use crate::guard::Action;
 use crate::page_functions::{self, Collected, Injection};
@@ -184,6 +184,7 @@ impl Collection<'_> {
             false,
             Duration::ZERO,
             self.form,
+            GestureTrace::AfterGesture,
         )
         .await
         .map(|_| ())

@@ -877,16 +877,12 @@ async fn record_handler_failure_timeline(
     if !run.trace().is_timeline_active() {
         return;
     }
-    let exception = details
-        .and_then(|map| goodfetch_engine::run_trace::extract_exception_from_details(map, message))
-        .unwrap_or_else(|| goodfetch_protocol::run_trace::TimelineException {
-            exception_type: match details {
-                None => "MalformedAnswer".to_owned(),
-                Some(_) if code == HANDLER_FAILED.name => "Error".to_owned(),
-                Some(_) => code.to_owned(),
-            },
-            message: message.to_owned(),
-        });
+    let exception = goodfetch_engine::run_trace::handler_exception(
+        details,
+        code,
+        message,
+        &[HANDLER_FAILED.name],
+    );
     let _ = run
         .trace()
         .record_handler_failure(goodfetch_engine::run_trace::HandlerFailureEntry {

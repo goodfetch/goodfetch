@@ -41,7 +41,7 @@ use crate::gesture_order::{GestureOrder, GestureTurn};
 use crate::hiding::Hiding;
 use crate::init_scripts::InitScripts;
 use crate::interception::PageInterception;
-use crate::page_events::PageEvents;
+use crate::page_events::{FetchExpectedGuard, PageEvents};
 use crate::page_reads::{Reads, Turn};
 use crate::page_worlds::PageWorlds;
 
@@ -444,13 +444,12 @@ impl PageOwner {
         self.parts.request.interception.close();
     }
 
-    /// Marks that network requests on this page are expected to pass through
-    /// Fetch gating (or that external code is attached via `page.lend` /
-    /// `cdp_session`), so requests observed solely via `Network` events without
-    /// hitting `Fetch.requestPaused` are recorded as `ungated` on the Timeline
-    /// with zero `Fetch` messages added (ADR 0089, ADR 0140 C5).
-    pub(crate) fn expect_fetch(&self) {
-        self.parts.request.events.expect_fetch();
+    /// Refcounts an external-code attachment (`page.lend` / `cdp_session`) so
+    /// requests observed solely via `Network` events without hitting
+    /// `Fetch.requestPaused` are recorded as `ungated` on the Timeline while
+    /// attached, clearing automatically on drop (ADR 0089, ADR 0140 C5).
+    pub(crate) fn expect_fetch_guard(&self) -> FetchExpectedGuard {
+        self.parts.request.events.expect_fetch_guard()
     }
 
     fn take_navigation_observation_at(

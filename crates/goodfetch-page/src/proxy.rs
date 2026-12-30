@@ -112,6 +112,9 @@ pub(crate) struct RunPowers {
     pub(crate) refusals: Refusals,
     /// The Run's Plugins and SDK handlers, for SDK Proxy providers (ADR 0104).
     pub(crate) plugins: Arc<RunPlugins>,
+    /// The Run's trace writer, for recording SDK Proxy handler failures on the
+    /// Timeline.
+    pub(crate) trace: goodfetch_engine::run_trace::RunTrace,
 }
 
 /// A Session's proxy, as it opened.
@@ -796,7 +799,7 @@ impl SessionProxy {
                 },
             )
         };
-        let received = call_sdk_handler(
+        let received = match call_sdk_handler(
             &client,
             &clock,
             PROXY_ACQUIRE,
@@ -806,16 +809,42 @@ impl SessionProxy {
             (PROXY_HANDLER_FAILED.name, &[("handler", name)]),
         )
         .await
-        .map_err(|failure| {
-            PluginFailure::of(failure, || {
-                handler_failed("handler returned an unrecognized failure")
-            })
-            .into_error()
-        })?;
-        let acquired: ProxyAcquireResult = received.read().map_err(|error| {
-            tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid shape");
-            handler_failed("invalid `proxy.acquire` answer shape")
-        })?;
+        {
+            Ok(received) => received,
+            Err(failure) => {
+                let plugin_failure = PluginFailure::of(failure, || {
+                    handler_failed("handler returned an unrecognized failure")
+                });
+                if let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
+                    name,
+                    PROXY_ACQUIRE,
+                    None,
+                    &plugin_failure,
+                    PROXY_HANDLER_FAILED.name,
+                ) {
+                    let _ = run.trace.record_handler_failure(entry).await;
+                }
+                return Err(plugin_failure.into_error());
+            }
+        };
+        let acquired: ProxyAcquireResult = match received.read() {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid shape");
+                let err = handler_failed("invalid `proxy.acquire` answer shape");
+                let plugin_failure = PluginFailure::Malformed(err.clone());
+                if let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
+                    name,
+                    PROXY_ACQUIRE,
+                    None,
+                    &plugin_failure,
+                    PROXY_HANDLER_FAILED.name,
+                ) {
+                    let _ = run.trace.record_handler_failure(entry).await;
+                }
+                return Err(err);
+            }
+        };
         let password = acquired.password.map(SecretString::from);
         if let Some(secret) = password.as_ref() {
             run.secrets

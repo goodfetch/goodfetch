@@ -20,7 +20,7 @@
 //! no page's turn (ADR 0085). A dialog of an out-of-process frame is its
 //! frame target's, which no reader follows yet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crate::sync::{AtomicU64, Mutex, MutexGuard, Ordering, StaticAtomicU32 as AtomicU32};
@@ -28,7 +28,7 @@ use crate::sync::{AtomicU64, Mutex, MutexGuard, Ordering, StaticAtomicU32 as Ato
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{Client, ClientRequestError, Sent};
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::{RunTrace, TimelineRecord, extract_exception_from_details};
+use goodfetch_engine::run_trace::{HandlerFailureEntry, RunTrace, handler_exception};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::dialog::{
@@ -36,8 +36,13 @@ use goodfetch_protocol::page::dialog::{
     DialogHandled, DialogId, DialogType, DialogsEnded,
 };
 use goodfetch_protocol::page::route::{PAGE_HANDLER_FAILED, PageHandler, PageHandlerFailedDetails};
-use goodfetch_protocol::run_trace::{TimelineException, TimelineKind};
+use goodfetch_protocol::run::RunId;
 use tokio::sync::{mpsc, oneshot, watch};
+
+/// Maximum number of recent dialog ID -> `(RunId, PageId)` mappings retained so
+/// `dialog.accept`/`dialog.dismiss` resolve their Run even if the dialog slot
+/// already settled before dispatch finishes building its Timeline tracker.
+const MAX_RECENT_DIALOGS: usize = 4096;
 
 use crate::cdp::{CdpPage, DialogEvent, DialogEvents, OpenedDialog};
 use crate::errors::{Closed, closed, page_closed};
@@ -68,11 +73,32 @@ pub(crate) struct Dialogs {
 }
 
 #[derive(Default)]
+struct RecentDialogs {
+    order: VecDeque<u64>,
+    owners: BTreeMap<u64, (RunId, String)>,
+}
+
+impl RecentDialogs {
+    fn insert(&mut self, number: u64, run_id: RunId, page_id: String) {
+        if self.owners.insert(number, (run_id, page_id)).is_none() {
+            self.order.push_back(number);
+            while self.order.len() > MAX_RECENT_DIALOGS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.owners.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct Shared {
     /// The last dialog number given.
     given: AtomicU64,
     /// Each open dialog's slot, by its number.
     slots: Mutex<BTreeMap<u64, mpsc::Sender<Delivered>>>,
+    /// Bounded recent `(RunId, PageId)` ownership table for `dialog_id`s.
+    recent: Mutex<RecentDialogs>,
 }
 
 /// One page's dialog handlers, which a call arms as it arrives and its
@@ -188,40 +214,45 @@ impl PageDialogs {
         lock(&self.page.handlers).retain(|armed| !Arc::ptr_eq(armed, handler));
     }
 
+    /// Records a failed or malformed dialog handler invocation on the Run
+    /// trace Timeline and awaits its write.
+    async fn record_handler_failure_timeline(
+        &self,
+        url: &str,
+        code: &str,
+        message: &str,
+        details: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) {
+        if let Some(trace) = &self.page.trace
+            && trace.is_timeline_active()
+        {
+            let exception = handler_exception(details, code, message, &[PAGE_HANDLER_FAILED.name]);
+            let _ = trace
+                .record_handler_failure(HandlerFailureEntry {
+                    name: Some("dialog".to_owned()),
+                    operation: Some(DIALOG_HANDLE.name.to_owned()),
+                    page_id: Some(self.page.page_id().0),
+                    url: Some(url.to_owned()),
+                    outcome: PAGE_HANDLER_FAILED.name.to_owned(),
+                    exception,
+                    message: None,
+                })
+                .await;
+        }
+    }
+
     /// `handler` failed on a dialog of the document at `url`: it goes, its
     /// subscription ends, and its failure waits for the page's next call.
-    fn handler_failed(
+    async fn handler_failed(
         &self,
         handler: &Arc<Handler>,
         url: &str,
         code: &str,
         message: &str,
-        details: &serde_json::Map<String, serde_json::Value>,
+        details: Option<&serde_json::Map<String, serde_json::Value>>,
     ) {
-        if let Some(trace) = &self.page.trace
-            && trace.is_timeline_active()
-        {
-            let exception = extract_exception_from_details(details, message).unwrap_or_else(|| {
-                TimelineException {
-                    exception_type: if code == PAGE_HANDLER_FAILED.name || code == "handler_failed"
-                    {
-                        "Error".to_owned()
-                    } else {
-                        code.to_owned()
-                    },
-                    message: message.to_owned(),
-                }
-            });
-            trace.timeline_try_enqueue(TimelineRecord {
-                page_id: Some(self.page.page_id().0),
-                name: Some("dialog".to_owned()),
-                operation: Some(DIALOG_HANDLE.name.to_owned()),
-                url: Some(url.to_owned()),
-                outcome: Some(PAGE_HANDLER_FAILED.name.to_owned()),
-                exception: Some(exception),
-                ..TimelineRecord::new(TimelineKind::Handler)
-            });
-        }
+        self.record_handler_failure_timeline(url, code, message, details)
+            .await;
         handler.fail(handler_failed(url, message));
         self.remove(handler);
         lock(&self.page.failure).get_or_insert(handler_failed(url, message));
@@ -314,6 +345,17 @@ impl Dialogs {
         };
         run.spawn(reader.read(events));
         dialogs
+    }
+
+    /// Resolves the owning `(RunId, Option<page_id>)` for `dialog_id`
+    /// (`dialog-<n>`), if known.
+    pub(crate) fn run_of(&self, dialog_id: &str) -> Option<(RunId, Option<String>)> {
+        let number = dialog_id.strip_prefix("dialog-")?.parse::<u64>().ok()?;
+        let recent = lock(&self.shared.recent);
+        recent
+            .owners
+            .get(&number)
+            .map(|(run_id, page_id)| (run_id.clone(), Some(page_id.clone())))
     }
 
     /// Delivers `answer` to the dialog `dialog_id`, and answers once the
@@ -426,6 +468,8 @@ impl Reader {
         events: &mut DialogEvents,
     ) -> Asked {
         let number = self.shared.given.fetch_add(1, Ordering::Relaxed) + 1;
+        let page_id = self.dialogs.page.page_id();
+        lock(&self.shared.recent).insert(number, self.run.id().clone(), page_id.0.clone());
         let (sender, answers) = mpsc::channel(1);
         lock(&self.shared.slots).insert(number, sender);
         let mut slot = Slot {
@@ -436,7 +480,7 @@ impl Reader {
         let params = DialogHandleParams {
             id: handler.call.clone(),
             dialog_id: DialogId(format!("dialog-{number}")),
-            page_id: self.dialogs.page.page_id(),
+            page_id,
             dialog: opened.dialog.clone(),
         };
         let Ok(mut sent) = handler
@@ -466,7 +510,14 @@ impl Reader {
                             ..
                         }) => {
                             self.dialogs
-                                .handler_failed(handler, &opened.url, &code, &message, &details);
+                                .handler_failed(
+                                    handler,
+                                    &opened.url,
+                                    &code,
+                                    &message,
+                                    Some(&details),
+                                )
+                                .await;
                             Asked::Failed
                         }
                         Err(ClientRequestError::Gone) => {
@@ -475,8 +526,16 @@ impl Reader {
                         }
                         // Ended without an answer: it falls through.
                         Ok(DialogHandled {}) => Asked::Through,
-                        Err(error) => {
-                            tracing::warn!(%error, "a dialog handler's reply was not read, so it falls through");
+                        Err(ClientRequestError::Malformed(message)) => {
+                            tracing::warn!(%message, "a dialog handler's reply was not read, so it falls through");
+                            self.dialogs
+                                .record_handler_failure_timeline(
+                                    &opened.url,
+                                    PAGE_HANDLER_FAILED.name,
+                                    &message,
+                                    None,
+                                )
+                                .await;
                             Asked::Through
                         }
                     };
@@ -496,14 +555,29 @@ impl Reader {
     fn watch(&self, handler: &Arc<Handler>, url: &str, mut sent: Sent<DialogHandled>) {
         let (handler, dialogs, url) = (Arc::clone(handler), self.dialogs.clone(), url.to_owned());
         self.run.spawn(async move {
-            if let Err(ClientRequestError::Failed {
-                code,
-                message,
-                details,
-                ..
-            }) = sent.answer().await
-            {
-                dialogs.handler_failed(&handler, &url, &code, &message, &details);
+            match sent.answer().await {
+                Err(ClientRequestError::Failed {
+                    code,
+                    message,
+                    details,
+                    ..
+                }) => {
+                    dialogs
+                        .handler_failed(&handler, &url, &code, &message, Some(&details))
+                        .await;
+                }
+                Err(ClientRequestError::Malformed(message)) => {
+                    tracing::warn!(%message, "a dialog handler's reply was not read");
+                    dialogs
+                        .record_handler_failure_timeline(
+                            &url,
+                            PAGE_HANDLER_FAILED.name,
+                            &message,
+                            None,
+                        )
+                        .await;
+                }
+                Ok(_) | Err(ClientRequestError::Gone) => {}
             }
         });
     }
@@ -565,4 +639,138 @@ fn dialog_gone(page_id: &PageId) -> CallError {
             page_id.0
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_engine::mask::{Masks, Redaction};
+    use goodfetch_engine::run_trace::{RunTrace, TimelineRead, read_timeline};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use goodfetch_protocol::page::PageId;
+    use goodfetch_protocol::page::dialog::DIALOG_HANDLE;
+    use goodfetch_protocol::page::route::PAGE_HANDLER_FAILED;
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_protocol::run_trace::TimelineKind;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Map, Value};
+    use tokio::sync::watch;
+
+    use super::{Dialogs, OfPage, PageDialogs};
+    use crate::sync::Mutex;
+
+    #[test]
+    fn handler_failed_awaits_timeline_record_for_exception_and_malformed_and_tracks_recent_dialogs()
+    {
+        let env = TestEnv::new();
+        let dialogs = Dialogs::default();
+        dialogs.shared.recent.lock().insert(
+            42,
+            RunId::parse("run-dlg").unwrap(),
+            "page-dlg".to_owned(),
+        );
+        assert_eq!(
+            dialogs.run_of("dialog-42"),
+            Some((
+                RunId::parse("run-dlg").unwrap(),
+                Some("page-dlg".to_owned())
+            ))
+        );
+        assert_eq!(dialogs.run_of("not-a-dialog"), None);
+
+        runtime().block_on(async {
+            let (live, engine) = crate::live_run::LiveRun::start(&env).await;
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let trace = RunTrace::new(
+                Arc::clone(&owner),
+                env.folder(),
+                Masks::new().for_run(Redaction::On),
+                CountedWork::default(),
+                true,
+            );
+            let (_tx, page_id) = watch::channel(PageId("page-dlg".to_owned()));
+            let state_owner = owner.state_owner();
+            let page_dialogs = PageDialogs {
+                page: Arc::new(OfPage {
+                    page_id,
+                    handlers: Mutex::owned(Vec::new(), state_owner.clone()),
+                    failure: Mutex::owned(None, state_owner),
+                    open_dialogs: std::sync::atomic::AtomicU32::new(0),
+                    closed: watch::Sender::new(false),
+                    trace: Some(trace.clone()),
+                }),
+            };
+            let armed = page_dialogs
+                .arm(&live.client, &RequestId::Number(1))
+                .expect("arm dialog handler");
+            let handler = Arc::clone(&armed.handler);
+
+            let mut details = Map::new();
+            details.insert("exception_type".to_owned(), Value::from("ReferenceError"));
+            details.insert(
+                "exception_message".to_owned(),
+                Value::from("dialog handler blew up"),
+            );
+            page_dialogs
+                .handler_failed(
+                    &handler,
+                    "https://site.test/alert",
+                    PAGE_HANDLER_FAILED.name,
+                    "dialog handler blew up",
+                    Some(&details),
+                )
+                .await;
+
+            // Malformed reply path also awaits Timeline recording.
+            page_dialogs
+                .record_handler_failure_timeline(
+                    "https://site.test/confirm",
+                    PAGE_HANDLER_FAILED.name,
+                    "invalid dialog reply JSON",
+                    None,
+                )
+                .await;
+
+            // Read BEFORE owner.stop() to prove handler_failed awaited the write.
+            let timeline = read_timeline(TimelineRead {
+                run_folder: env.folder(),
+                indexed_segments: &[],
+                no_trace: None,
+                run_ended: false,
+                after: None,
+                limit: Some(20),
+                kinds: Some(&[TimelineKind::Handler]),
+            })
+            .expect("read dialog handler timeline");
+            assert_eq!(timeline.steps.len(), 2, "{:?}", timeline.steps);
+            assert_eq!(
+                timeline.steps[0].operation.as_deref(),
+                Some(DIALOG_HANDLE.name)
+            );
+            assert_eq!(timeline.steps[0].page_id.as_deref(), Some("page-dlg"));
+            assert_eq!(
+                timeline.steps[0]
+                    .exception
+                    .as_ref()
+                    .map(|e| (e.exception_type.as_str(), e.message.as_str())),
+                Some(("ReferenceError", "dialog handler blew up"))
+            );
+            assert_eq!(
+                timeline.steps[1]
+                    .exception
+                    .as_ref()
+                    .map(|e| (e.exception_type.as_str(), e.message.as_str())),
+                Some(("MalformedAnswer", "invalid dialog reply JSON"))
+            );
+
+            assert!(page_dialogs.take_failure().is_some());
+            drop(armed);
+            owner.stop().await;
+            drop(live);
+            engine.await;
+        });
+    }
 }

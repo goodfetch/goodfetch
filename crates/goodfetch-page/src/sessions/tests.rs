@@ -201,6 +201,18 @@ const CLOSING_RELAYED_SESSION_NEVER_JOINED: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const CLOSING_TERMINAL_UNBLOCKS_ON_RUN_STOP: Operation = Operation {
+    name: "test.closing_terminal_unblocks_on_run_stop",
+    description: "Verifies end_session_with_borrowed waiting on SessionLife::terminal during SessionState::Closing unblocks immediately when open.run.identity.owner() is cancelled.",
+    ..STOPPED_OPEN
+};
+
+const BORROWED_CLOSE_FALLBACK_AND_DRAIN: Operation = Operation {
+    name: "test.borrowed_close_fallback_and_drain",
+    description: "Verifies borrowed close prefers active sibling when place.at is released, preserves targets on Disconnected (not TimedOut), and caps !owns_close relay_ended drain by remaining deadline.",
+    ..STOPPED_OPEN
+};
+
 const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
     name: "test.teardown_flushes_late_failed",
     description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
@@ -940,6 +952,14 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &CLOSING_RELAYED_SESSION_NEVER_JOINED,
                     closing_relayed_session_never_joined,
+                ))
+                .with_handler(Handler::new(
+                    &CLOSING_TERMINAL_UNBLOCKS_ON_RUN_STOP,
+                    closing_terminal_unblocks_on_run_stop,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_CLOSE_FALLBACK_AND_DRAIN,
+                    borrowed_close_fallback_and_drain,
                 ))
                 .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
@@ -4242,6 +4262,353 @@ fn closing_panicking_and_crashing_relayed_session_never_joined_by_open_relayed_s
     assert_eq!(r["crash_sealed"], json!(true), "{reply}");
     assert_eq!(r["crash_skipped"], json!(true), "{reply}");
     assert_eq!(r["leaked"], json!(0), "{reply}");
+}
+
+async fn closing_terminal_unblocks_on_run_stop(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    let b1 = spawn_fake_relayed_browser(&browser_run).await?;
+    let s1 = sessions
+        .open_relayed_session(
+            &run_id,
+            Arc::clone(&b1),
+            "CTX-TERMINAL-RUN-STOP".to_owned(),
+            true,
+            &context,
+        )
+        .await?;
+    let open = sessions.index.session(&s1).expect("s1 indexed");
+
+    // Put `s1` into `SessionState::Closing` directly with no task completing
+    // `ChildrenClosed`, so a racing `Sessions::close` observes
+    // `SessionEffect::Nothing` and awaits `open.life.terminal()`.
+    let effect = open.life.apply(super::SessionEvent::Close, None)?;
+    assert_eq!(open.life.state(), super::SessionState::Closing);
+    assert!(!matches!(effect, super::SessionEffect::Nothing));
+
+    let mut waiter = {
+        let sessions = sessions.clone();
+        let s1 = s1.clone();
+        let context = context.clone();
+        tokio::spawn(async move { sessions.close(&s1, &context).await })
+    };
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let waiting_while_run_live = !waiter.is_finished();
+
+    // Cancelling the Run's owner must unblock `open.life.terminal().await`
+    // immediately instead of hanging forever.
+    let_go(&run).await;
+    let unblocked = match tokio::time::timeout(Duration::from_secs(2), &mut waiter).await {
+        Ok(Ok(Ok(()))) => true,
+        Ok(_) => false,
+        Err(_) => {
+            waiter.abort();
+            let _ = waiter.await;
+            false
+        }
+    };
+
+    b1.stop().await;
+    Ok(json!({
+        "waiting_while_run_live": waiting_while_run_live,
+        "unblocked": unblocked,
+    }))
+}
+
+/// Regression for #1329 R6 blocker 1 (`sessions.rs:4804-4806`): waiting on
+/// `open.life.terminal().await` when `SessionEffect::Nothing` hits
+/// `SessionState::Closing` must unblock promptly when
+/// `open.run.identity.owner()` is cancelled.
+///
+/// Covers: `story:5-70`
+#[test]
+fn closing_session_terminal_wait_unblocks_on_run_stop() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.closing_terminal_unblocks_on_run_stop",
+        json!({ "run": "closing-terminal-run-stop-r6" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["waiting_while_run_live"], json!(true), "{reply}");
+    assert_eq!(r["unblocked"], json!(true), "{reply}");
+}
+
+#[derive(Clone, Copy)]
+enum CloseTargetBehavior {
+    Answer,
+    DisconnectOnFirst,
+    HangNeverAnswer,
+}
+
+async fn spawn_counted_relayed_browser(
+    browser_run: &Arc<BrowserRun>,
+    behavior: CloseTargetBehavior,
+) -> Result<
+    (
+        Arc<crate::cdp::driver::BorrowedBrowser>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ),
+    CallError,
+> {
+    let owner = browser_run.identity.owner().child();
+    let on = browser_run.identity.starting_on(&owner);
+    let (conn, mut out, mut incoming) =
+        crate::cdp::borrowed::connect_relayed((browser_run, &on), "client_browser").await?;
+    let pump_stop = owner.child_token();
+    let close_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let close_count_task = Arc::clone(&close_count);
+    on.spawn(async move {
+        let mut fake = goodfetch_test_support::CertifiedFakeCdp::new();
+        loop {
+            let frame = tokio::select! {
+                () = pump_stop.cancelled() => break,
+                frame = out.next_frame() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let is_close_target = serde_json::from_str::<Value>(&frame)
+                .ok()
+                .and_then(|v| v["method"].as_str().map(|m| m == "Target.closeTarget"))
+                .unwrap_or(false);
+            if is_close_target {
+                close_count_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match behavior {
+                    CloseTargetBehavior::Answer => {}
+                    CloseTargetBehavior::DisconnectOnFirst => {
+                        drop(incoming);
+                        return;
+                    }
+                    CloseTargetBehavior::HangNeverAnswer => {
+                        pump_stop.cancelled().await;
+                        return;
+                    }
+                }
+            }
+            let exchange = fake.handle_raw(&frame);
+            for msg in exchange.messages {
+                if incoming.write_frame(&msg.to_string()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Ok((
+        Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+            Arc::clone(browser_run),
+            crate::cdp::driver::BorrowedSource::Relayed {
+                owner,
+                connection: conn,
+                label: "client_browser".to_owned(),
+            },
+        )),
+        close_count,
+    ))
+}
+
+async fn borrowed_close_fallback_and_drain(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use std::sync::atomic::Ordering;
+
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    // Case 1 (#2b): `place.at` holds `b1`, `b2` joins as an active sibling,
+    // `b1` is released from `relayed_browsers.active` while still `!b1.is_lost()`.
+    // `Sessions::close` (`fallback == None`) must prefer active sibling `b2`
+    // instead of released `b1`.
+    let (b1, b1_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let (b2, b2_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let ctx_active = "CTX-PREFER-ACTIVE-SIBLING".to_owned();
+    let s_active = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b1), ctx_active.clone(), true, &context)
+        .await?;
+    let joined = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b2), ctx_active, true, &context)
+        .await?;
+    assert_eq!(joined, s_active);
+    let _ = sessions
+        .new_page(
+            &s_active,
+            &Map::new(),
+            &HeldPlace::default(),
+            crate::page_value::PageOpening::Program,
+            &context,
+        )
+        .await?;
+    sessions.release_relayed_browser(&s_active, &b1);
+    let b1_still_live_before_close = !b1.is_lost();
+    sessions.close(&s_active, &context).await?;
+    let prefer_active_b1_closes = b1_closes.load(Ordering::SeqCst);
+    let prefer_active_b2_closes = b2_closes.load(Ordering::SeqCst);
+    b1.stop().await;
+    b2.stop().await;
+
+    // Case 2 (#2a TimedOut vs Disconnected):
+    // 2a: `b_hang` times out (`Failure::TimedOut`) while `b_sib_to` is live ->
+    //     targets are NOT re-pushed, so `b_sib_to` receives 0 Target.closeTarget.
+    let (b_hang, hang_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::HangNeverAnswer).await?;
+    let (b_sib_to, sib_to_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let ctx_to = "CTX-TIMEOUT-NO-RETRY".to_owned();
+    let s_to = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b_hang), ctx_to.clone(), true, &context)
+        .await?;
+    let joined_to = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b_sib_to), ctx_to, true, &context)
+        .await?;
+    assert_eq!(joined_to, s_to);
+    let _ = sessions
+        .new_page(
+            &s_to,
+            &Map::new(),
+            &HeldPlace::default(),
+            crate::page_value::PageOpening::Program,
+            &context,
+        )
+        .await?;
+    sessions.close(&s_to, &context).await?;
+    let timeout_primary_closes = hang_closes.load(Ordering::SeqCst);
+    let timeout_sibling_closes = sib_to_closes.load(Ordering::SeqCst);
+    b_hang.stop().await;
+    b_sib_to.stop().await;
+
+    // 2b: `b_disc` disconnects (`Failure::Disconnected`) on first close while
+    //     `b_sib_dc` is live -> all unclosed targets are preserved and retried
+    //     on `b_sib_dc`.
+    let (b_disc, disc_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::DisconnectOnFirst).await?;
+    let (b_sib_dc, sib_dc_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let ctx_dc = "CTX-DISCONNECT-RETRY".to_owned();
+    let s_dc = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b_disc), ctx_dc.clone(), true, &context)
+        .await?;
+    let joined_dc = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b_sib_dc), ctx_dc, true, &context)
+        .await?;
+    assert_eq!(joined_dc, s_dc);
+    for _ in 0..2 {
+        let _ = sessions
+            .new_page(
+                &s_dc,
+                &Map::new(),
+                &HeldPlace::default(),
+                crate::page_value::PageOpening::Program,
+                &context,
+            )
+            .await?;
+    }
+    sessions.close(&s_dc, &context).await?;
+    let disconnect_primary_closes = disc_closes.load(Ordering::SeqCst);
+    let disconnect_sibling_closes = sib_dc_closes.load(Ordering::SeqCst);
+    b_disc.stop().await;
+    b_sib_dc.stop().await;
+
+    // Case 3 (#4): when `!owns_close` and `relay_ended` fires near the end of
+    // `close_limit` (1900ms into a 2000ms limit), the drain wait must be capped
+    // by `250ms.min(remaining)` (~100ms), NOT a fresh 2000ms `close_limit`.
+    let (b_drain, _) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let s_drain = sessions
+        .open_relayed_session(
+            &run_id,
+            Arc::clone(&b_drain),
+            "CTX-DRAIN-REMAINING".to_owned(),
+            true,
+            &context,
+        )
+        .await?;
+    let open_drain = sessions.index.session(&s_drain).expect("s_drain indexed");
+    let _ = open_drain.life.apply(super::SessionEvent::Close, None)?;
+    sessions.release_relayed_browser(&s_drain, &b_drain);
+
+    let clock = browser_run.identity.clock();
+    let relay_ended = tokio_util::sync::CancellationToken::new();
+    let close_limit = Duration::from_secs(2);
+    let start = clock.now();
+    let trigger_relay_ended = relay_ended.clone();
+    let trigger_clock = clock;
+    tokio::spawn(async move {
+        trigger_clock.sleep(Duration::from_millis(1_900)).await;
+        trigger_relay_ended.cancel();
+    });
+    let stopped_flag = sessions
+        .close_if_borrowed_stopped_bounded(&s_drain, &b_drain, &relay_ended, clock, close_limit)
+        .await;
+    let drain_total_ms =
+        u64::try_from(clock.now().saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+    // Transition `s_drain` out of `Closing` cleanly before stopping the Run.
+    let _ = open_drain
+        .life
+        .apply(super::SessionEvent::ChildrenClosed, None);
+    let _ = sessions.session_ended(&open_drain, &s_drain).await;
+    open_drain.owner.stop().await;
+    b_drain.stop().await;
+
+    let_go(&run).await;
+    Ok(json!({
+        "b1_still_live_before_close": b1_still_live_before_close,
+        "prefer_active_b1_closes": prefer_active_b1_closes,
+        "prefer_active_b2_closes": prefer_active_b2_closes,
+        "timeout_primary_closes": timeout_primary_closes,
+        "timeout_sibling_closes": timeout_sibling_closes,
+        "disconnect_primary_closes": disconnect_primary_closes,
+        "disconnect_sibling_closes": disconnect_sibling_closes,
+        "stopped_flag": stopped_flag,
+        "drain_total_ms": drain_total_ms,
+    }))
+}
+
+/// Regression for #1329 R6 blocker 2 and minor 4:
+/// - when `place.at`'s driver is released from `relayed_browsers.active` (even
+///   before `is_lost()`), `close_with_borrowed` prefers an active sibling;
+/// - `Failure::Disconnected` preserves unclosed targets and retries them on a
+///   different live sibling, whereas `Failure::TimedOut` does not re-push;
+/// - when `!owns_close` and `relay_ended` fires near `close_limit`, drain wait
+///   is capped by `250ms.min(remaining)` instead of a fresh `close_limit`.
+///
+/// Covers: `story:5-70`
+#[test]
+fn borrowed_close_prefers_active_sibling_and_retries_disconnect_not_timeout() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.borrowed_close_fallback_and_drain",
+        json!({ "run": "borrowed-close-fallback-drain-r6" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["b1_still_live_before_close"], json!(true), "{reply}");
+    assert_eq!(r["prefer_active_b1_closes"], json!(0), "{reply}");
+    assert_eq!(r["prefer_active_b2_closes"], json!(1), "{reply}");
+    assert_eq!(r["timeout_primary_closes"], json!(1), "{reply}");
+    assert_eq!(r["timeout_sibling_closes"], json!(0), "{reply}");
+    assert_eq!(r["disconnect_primary_closes"], json!(1), "{reply}");
+    assert_eq!(r["disconnect_sibling_closes"], json!(2), "{reply}");
+    assert_eq!(r["stopped_flag"], json!(true), "{reply}");
+    let drain_total_ms = r["drain_total_ms"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        (1_900..=2_050).contains(&drain_total_ms),
+        "drain after relay_ended at 1900ms must stay bounded by remaining deadline (~2000ms, not 3900ms): {reply}"
+    );
 }
 
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:

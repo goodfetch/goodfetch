@@ -132,8 +132,9 @@ impl Sessions {
                 return false;
             }
         };
+        let applied = open.life.apply(event, exit);
         open.seat.seal_relayed();
-        match open.life.apply(event, exit) {
+        match applied {
             Ok(SessionEffect::Quit) => true,
             Ok(SessionEffect::Crash) => {
                 count_browser_crash(open, browser).await;
@@ -176,14 +177,15 @@ impl Sessions {
                 &session,
                 open.owner.panicked_crash_report(),
             );
-            // Seal and record before the Session leaves the index, so no
-            // concurrent borrow joins it and a call that no longer finds it
-            // raises the panic.
-            open.seat.seal_relayed();
+            // Record the panic and transition `life` before sealing the seat
+            // so a concurrent `seal_if_borrowed_stopped` cannot observe
+            // `sealed` while `life` is still `Open` and quit the Session first,
+            // and a call that no longer finds it raises the panic.
             open.life.panicked(error.clone());
             sessions.index.panicked(&session, &open, error.clone());
             let ended = match open.life.apply(SessionEvent::Close, None) {
                 Ok(effect) => {
+                    open.seat.seal_relayed();
                     sessions
                         .end_session_with(&open, &session, effect, &Ending::Panicked(error))
                         .await
@@ -240,7 +242,6 @@ impl Sessions {
             {
                 continue;
             }
-            open.seat.seal_relayed();
             if self
                 .session_lost(&open, loss.at.browser(), &loss.lost)
                 .await
@@ -352,7 +353,8 @@ impl Sessions {
                 }
             }
         });
-        let deadline = clock.sleep(close_limit);
+        let deadline_at = clock.now() + close_limit;
+        let deadline = clock.sleep_until(deadline_at);
         tokio::select! {
             biased;
             () = &mut closing => false,
@@ -361,10 +363,12 @@ impl Sessions {
                 if owns_close {
                     closing.await;
                 } else {
+                    let remaining = deadline_at.saturating_duration_since(clock.now());
+                    let drain = std::time::Duration::from_millis(250).min(remaining);
                     tokio::select! {
                         biased;
                         () = closing => {}
-                        () = clock.sleep(close_limit) => {}
+                        () = clock.sleep(drain) => {}
                     }
                 }
                 true

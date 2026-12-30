@@ -2730,7 +2730,8 @@ impl BorrowedBrowser {
     /// Closes Collie-opened page targets tracked in `opened` over this Borrowed
     /// browser within the bounded close deadline (`timeout.close` capped at
     /// [`BORROWED_CLOSE_TARGET_LIMIT`]), leaving `opened` untouched if this
-    /// browser is already lost or fails to connect.
+    /// browser is already lost or fails to connect and restoring unclosed
+    /// targets if the connection disconnects mid-close.
     pub(crate) async fn close_opened_targets(&self, opened: &OpenedBorrowedTargets) {
         if opened.is_empty() || self.is_lost() {
             return;
@@ -2739,7 +2740,8 @@ impl BorrowedBrowser {
             return;
         };
         let targets = opened.take_all();
-        close_borrowed_targets_bounded(&browser, targets).await;
+        let unclosed = close_borrowed_targets_bounded(&browser, targets).await;
+        opened.restore(unclosed);
     }
 }
 
@@ -3468,6 +3470,15 @@ impl OpenedBorrowedTargets {
         self.0.lock().push(target_id);
     }
 
+    fn restore(&self, mut targets: Vec<target::TargetID>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut guard = self.0.lock();
+        targets.append(&mut *guard);
+        *guard = targets;
+    }
+
     fn remove_last_on_drop(&self, target_id: &target::TargetID) {
         if let Some(mut targets) = self.0.lock_on_drop()
             && let Some(pos) = targets.iter().rposition(|id| id == target_id)
@@ -3485,9 +3496,17 @@ impl OpenedBorrowedTargets {
     }
 }
 
-async fn close_borrowed_targets_bounded(browser: &Browser, targets: Vec<target::TargetID>) {
+/// Sends `Target.closeTarget` for Collie-opened borrowed targets within the
+/// bounded close deadline (`timeout.close` capped at
+/// [`BORROWED_CLOSE_TARGET_LIMIT`]). Returns any remaining unclosed targets
+/// when `Failure::Disconnected` occurs so another live relayed browser can
+/// retry them; returns empty on `Failure::TimedOut` or elapsed deadline.
+async fn close_borrowed_targets_bounded(
+    browser: &Browser,
+    targets: Vec<target::TargetID>,
+) -> Vec<target::TargetID> {
     if targets.is_empty() {
-        return;
+        return Vec::new();
     }
     let limit = browser
         .deadlines
@@ -3495,7 +3514,8 @@ async fn close_borrowed_targets_bounded(browser: &Browser, targets: Vec<target::
         .duration()
         .min(BORROWED_CLOSE_TARGET_LIMIT);
     let deadline = browser.clock.now() + limit;
-    for target_id in targets {
+    let mut iter = targets.into_iter();
+    while let Some(target_id) = iter.next() {
         let remaining = deadline.saturating_duration_since(browser.clock.now());
         if remaining.is_zero() {
             tracing::debug!(
@@ -3504,14 +3524,30 @@ async fn close_borrowed_targets_bounded(browser: &Browser, targets: Vec<target::
             break;
         }
         match browser
-            .try_send_within(None, &target::CloseTargetParams { target_id }, remaining)
+            .try_send_within(
+                None,
+                &target::CloseTargetParams {
+                    target_id: target_id.clone(),
+                },
+                remaining,
+            )
             .await
         {
             Ok(_) => {}
-            Err(failure @ (Failure::TimedOut { .. } | Failure::Disconnected)) => {
+            Err(failure @ Failure::Disconnected) => {
                 tracing::debug!(
                     %failure,
-                    "borrowed browser stopped answering Target.closeTarget; ending close"
+                    "borrowed browser disconnected during Target.closeTarget; preserving remaining targets"
+                );
+                let mut unclosed = Vec::with_capacity(1 + iter.len());
+                unclosed.push(target_id);
+                unclosed.extend(iter);
+                return unclosed;
+            }
+            Err(failure @ Failure::TimedOut { .. }) => {
+                tracing::debug!(
+                    %failure,
+                    "borrowed browser timed out on Target.closeTarget; ending close"
                 );
                 break;
             }
@@ -3520,6 +3556,7 @@ async fn close_borrowed_targets_bounded(browser: &Browser, targets: Vec<target::
             }
         }
     }
+    Vec::new()
 }
 
 /// The Session-level driver: one Session's browser context, its own
@@ -3913,7 +3950,8 @@ impl<B: Connect> SessionDriver<B> {
             browser.state.emulations.forget(context);
             let opened = self.opened.take_all();
             if self.browser.borrowed() {
-                close_borrowed_targets_bounded(&browser, opened).await;
+                let unclosed = close_borrowed_targets_bounded(&browser, opened).await;
+                self.opened.restore(unclosed);
             } else {
                 for target_id in opened {
                     if let Err(failure) = browser

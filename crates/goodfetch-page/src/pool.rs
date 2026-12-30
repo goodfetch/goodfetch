@@ -2131,9 +2131,11 @@ impl Seat {
     }
 
     /// Closes the Session's browser contexts, using `fallback` (the live
-    /// cancelling relayed browser, or another live sibling relay) to close
-    /// Collie-opened borrowed targets whenever `place.at`'s driver is lost or
-    /// belongs to a different relayed browser (#1329).
+    /// cancelling relayed browser, or an active sibling relay) to close
+    /// Collie-opened borrowed targets whenever `place.at`'s driver is lost, no
+    /// longer active in `relayed_browsers.active`, or belongs to a different
+    /// relayed browser, and retrying any targets preserved after a mid-close
+    /// disconnect on another live relayed browser (#1329).
     pub(crate) async fn close_with_borrowed(&self, fallback: Option<&Arc<BorrowedBrowser>>) {
         let (answer, answered) = oneshot::channel();
         if self
@@ -2151,48 +2153,83 @@ impl Seat {
             return;
         };
         if let Some((number, driver)) = at {
+            let mut tried = Vec::new();
             if self.shared.borrowed.is_some() {
+                let driver_active = !driver.browser_lost() && self.is_active_relayed(&driver);
                 let use_fallback = fallback
                     .is_some_and(|browser| !browser.is_lost() && !driver.is_same_borrowed(browser))
-                    || driver.browser_lost();
-                if use_fallback && let Some(live) = self.live_borrowed_fallback(fallback) {
+                    || !driver_active;
+                if use_fallback
+                    && let Some(live) = self.live_borrowed_fallback(fallback, Some(&driver), &tried)
+                {
                     live.close_opened_targets(&self.shared.borrowed_opened_targets)
                         .await;
+                    tried.push(live);
                 }
             }
             driver.close().await;
+            if self.shared.borrowed.is_some() {
+                while !self.shared.borrowed_opened_targets.is_empty() {
+                    let Some(live) = self.live_borrowed_fallback(fallback, Some(&driver), &tried)
+                    else {
+                        break;
+                    };
+                    live.close_opened_targets(&self.shared.borrowed_opened_targets)
+                        .await;
+                    tried.push(live);
+                }
+            }
             self.shared.pool.leave(number, self.shared.number);
-        } else if self.shared.borrowed.is_some()
-            && !self.shared.borrowed_opened_targets.is_empty()
-            && let Some(live) = self.live_borrowed_fallback(fallback)
-        {
-            live.close_opened_targets(&self.shared.borrowed_opened_targets)
-                .await;
+        } else if self.shared.borrowed.is_some() {
+            let mut tried = Vec::new();
+            while !self.shared.borrowed_opened_targets.is_empty() {
+                let Some(live) = self.live_borrowed_fallback(fallback, None, &tried) else {
+                    break;
+                };
+                live.close_opened_targets(&self.shared.borrowed_opened_targets)
+                    .await;
+                tried.push(live);
+            }
         }
         for (_, driver) in left {
             driver.close().await;
         }
     }
 
+    fn is_active_relayed(&self, driver: &Driver) -> bool {
+        let relayed = lock(&self.shared.relayed_browsers);
+        relayed
+            .active
+            .iter()
+            .any(|browser| !browser.is_lost() && driver.is_same_borrowed(browser))
+    }
+
     fn live_borrowed_fallback(
         &self,
         fallback: Option<&Arc<BorrowedBrowser>>,
+        exclude: Option<&Driver>,
+        tried: &[Arc<BorrowedBrowser>],
     ) -> Option<Arc<BorrowedBrowser>> {
-        if let Some(browser) = fallback.filter(|browser| !browser.is_lost()) {
+        let eligible = |browser: &Arc<BorrowedBrowser>| {
+            !browser.is_lost()
+                && !exclude.is_some_and(|driver| driver.is_same_borrowed(browser))
+                && !tried.iter().any(|seen| Arc::ptr_eq(seen, browser))
+        };
+        if let Some(browser) = fallback.filter(|browser| eligible(browser)) {
             return Some(Arc::clone(browser));
         }
         let relayed = lock(&self.shared.relayed_browsers);
         relayed
             .active
             .iter()
-            .find(|browser| !browser.is_lost())
+            .find(|browser| eligible(browser))
             .cloned()
             .or_else(|| {
                 relayed
                     .last_released
                     .as_ref()
                     .and_then(Weak::upgrade)
-                    .filter(|browser| !browser.is_lost())
+                    .filter(eligible)
             })
     }
 }

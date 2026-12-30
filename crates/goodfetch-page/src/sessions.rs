@@ -4585,8 +4585,8 @@ impl Sessions {
                 };
             }
         };
-        open.seat.seal_relayed();
         let effect = open.life.apply(SessionEvent::Close, None)?;
+        open.seat.seal_relayed();
         self.end_session(&open, session, effect, context).await
     }
 
@@ -4797,12 +4797,18 @@ impl Sessions {
         }
         let crashed = match effect {
             // Already closing or closed: when another caller is still closing
-            // its pages/context (`Closing`), wait for `Closed | Crashed` so a
-            // racing borrow cancel does not stop the live relayed browser or
-            // emit `BorrowEnded` before `Target.closeTarget` finishes (#1329).
+            // its pages/context (`Closing`), wait for `Closed | Crashed`
+            // (bounded by Run stop so a cancelled Run never hangs on a stalled
+            // close) so a racing borrow cancel does not stop the live relayed
+            // browser or emit `BorrowEnded` before `Target.closeTarget`
+            // finishes (#1329).
             SessionEffect::Nothing => {
                 if open.life.state() == SessionState::Closing {
-                    open.life.terminal().await;
+                    tokio::select! {
+                        biased;
+                        () = open.life.terminal() => {}
+                        () = open.run.identity.owner().cancelled() => {}
+                    }
                 }
                 return Ok(Ok(()));
             }

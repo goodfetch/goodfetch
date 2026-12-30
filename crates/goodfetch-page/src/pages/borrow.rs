@@ -107,6 +107,22 @@ struct SetupBorrow {
     browser_registration: RelayedBrowserRegistration,
 }
 
+/// Cleanup state returned out of `setup_borrow` when `attach_relayed_page`
+/// fails after `open_relayed_session` succeeded, so bounded Session teardown
+/// runs outside `borrow()`'s `tokio::select!` and cancellation can never drop
+/// an owning `close_if_borrowed_stopped` mid-`Closing` (#1329).
+struct SetupBorrowFailed {
+    error: CallError,
+    session_id: goodfetch_protocol::page::SessionId,
+    browser_claim: RelayedBrowserClaim,
+    browser_registration: RelayedBrowserRegistration,
+}
+
+enum SetupBorrowError {
+    Early(CallError),
+    AfterSessionOpen(Box<SetupBorrowFailed>),
+}
+
 /// Live Run, external-driver guard, and wired CDP relay ready for
 /// `Pages::setup_borrow`, or an early `BorrowEnded` if `$/cancel` or Run end
 /// arrived before setup began.
@@ -271,9 +287,27 @@ impl Pages {
 
         let setup = match setup_result {
             Ok(ready) => ready,
-            Err(error) => {
+            Err(SetupBorrowError::Early(error)) => {
                 relay.borrowed_browser.stop().await;
                 return Err(error);
+            }
+            Err(SetupBorrowError::AfterSessionOpen(failed)) => {
+                failed.browser_registration.release();
+                let browser_stopped = self
+                    .sessions
+                    .close_if_borrowed_stopped_bounded(
+                        &failed.session_id,
+                        &relay.borrowed_browser,
+                        &relay.relay_ended,
+                        relay.run.identity.clock(),
+                        borrowed_close_limit(&relay.run),
+                    )
+                    .await;
+                if !browser_stopped {
+                    relay.borrowed_browser.stop().await;
+                }
+                failed.browser_claim.release();
+                return Err(failed.error);
             }
         };
 
@@ -392,18 +426,22 @@ impl Pages {
         params: &RunBorrowParams,
         borrowed_browser: &Arc<BorrowedBrowser>,
         context: &CallContext,
-    ) -> Result<SetupBorrow, CallError> {
+    ) -> Result<SetupBorrow, SetupBorrowError> {
         let (browser_context_id, default_browser_context_id, is_default_context) =
             match &params.browser_context_id {
                 Some(ctx) if !ctx.is_empty() => {
-                    let resolved = borrowed_browser.resolve_context(None).await?;
+                    let resolved = borrowed_browser
+                        .resolve_context(None)
+                        .await
+                        .map_err(SetupBorrowError::Early)?;
                     let is_default = ctx == &resolved.default_browser_context_id;
                     (ctx.clone(), resolved.default_browser_context_id, is_default)
                 }
                 _ => {
                     let resolved = borrowed_browser
                         .resolve_context(params.target_id.as_deref())
-                        .await?;
+                        .await
+                        .map_err(SetupBorrowError::Early)?;
                     (
                         resolved.browser_context_id,
                         resolved.default_browser_context_id,
@@ -413,7 +451,8 @@ impl Pages {
             };
         let (key, token) = self
             .sessions
-            .claim_relayed_browser(&params.run_id, &default_browser_context_id)?;
+            .claim_relayed_browser(&params.run_id, &default_browser_context_id)
+            .map_err(SetupBorrowError::Early)?;
         let browser_claim = RelayedBrowserClaim {
             sessions: self.sessions.clone(),
             run_id: params.run_id.clone(),
@@ -430,7 +469,8 @@ impl Pages {
                 is_default_context,
                 context,
             )
-            .await?;
+            .await
+            .map_err(SetupBorrowError::Early)?;
         let browser_registration = RelayedBrowserRegistration {
             sessions: self.sessions.clone(),
             session_id: session_id.clone(),
@@ -450,9 +490,14 @@ impl Pages {
             {
                 Ok(pid) => Some(pid),
                 Err(error) => {
-                    browser_registration.release();
-                    self.sessions.close_if_borrowed_stopped(&session_id).await;
-                    return Err(error);
+                    return Err(SetupBorrowError::AfterSessionOpen(Box::new(
+                        SetupBorrowFailed {
+                            error,
+                            session_id,
+                            browser_claim,
+                            browser_registration,
+                        },
+                    )));
                 }
             },
             None => None,

@@ -4,9 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vpx_config.h"
+#include "vp8_rtcd.h"
+#include "vpx_dsp_rtcd.h"
+#include "vpx_scale_rtcd.h"
 #include "vpx/vp8cx.h"
 #include "vpx/vpx_encoder.h"
 #include "vpx/vpx_image.h"
+
+/* Defined in upstream vp8/encoder/onyx_if.c; declared here so the shim avoids
+ * including internal vpx_codec_internal.h ahead of public vpx/vp8cx.h. */
+extern void vp8_initialize_enc(void);
 
 #define GF_VP8_ERR_INVALID_ARG (-1)
 #define GF_VP8_ERR_OOM (-2)
@@ -22,6 +30,13 @@ struct gf_vp8_encoder {
   unsigned char *out_buf;
   size_t out_cap;
 };
+
+void gf_vp8_init_once(void) {
+  vp8_rtcd();
+  vpx_dsp_rtcd();
+  vpx_scale_rtcd();
+  vp8_initialize_enc();
+}
 
 static int copy_plane_padded(unsigned char *dst,
                              int dst_stride,

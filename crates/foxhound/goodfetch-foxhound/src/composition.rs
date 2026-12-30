@@ -26,6 +26,18 @@ pub fn composition() -> Composition {
 /// What Foxhound's standalone executable is composed of: [`composition`] plus
 /// `goodfetch-live-view` for WebRTC VP8 Live view streaming (ADRs 0031, 0087
 /// and 0130). Linked SDK engines use [`composition`] and omit it.
+///
+/// # Examples
+///
+/// ```
+/// let composition = goodfetch_foxhound::executable_composition();
+///
+/// assert!(
+///     composition
+///         .contributions()
+///         .any(|name| name == "goodfetch-live-view")
+/// );
+/// ```
 #[cfg(feature = "executable")]
 pub fn executable_composition() -> Composition {
     composition().with(goodfetch_live_view::contribution())

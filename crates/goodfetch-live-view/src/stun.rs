@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::transport::UdpSocket;
+use goodfetch_engine::waits::{at_least_one_ms, saturating_deadline};
 use goodfetch_protocol::live_view::{IceServerScheme, LiveViewIceServer, parse_ice_server_url};
 
 const STUN_BINDING_REQUEST: u16 = 0x0001;
@@ -33,47 +34,74 @@ pub(crate) async fn gather_srflx(
     if ice_servers.is_empty() {
         return Vec::new();
     }
+    let stun_targets: Vec<(&str, u16)> = ice_servers
+        .iter()
+        .flat_map(|server| server.urls.iter())
+        .filter_map(|raw_url| {
+            let parsed = parse_ice_server_url(raw_url).ok()?;
+            (parsed.scheme == IceServerScheme::Stun)
+                .then_some((parsed.host, parsed.port_or_default()))
+        })
+        .collect();
+    if stun_targets.is_empty() {
+        return Vec::new();
+    }
+
     let mut gathered = Vec::new();
-    let deadline = clock.now() + budget;
+    let deadline = saturating_deadline(clock.now(), budget);
+    let total_targets = stun_targets.len();
     let mut tx_counter: u32 = 1;
 
-    for server in ice_servers {
-        for raw_url in &server.urls {
-            if clock.now() >= deadline {
-                return gathered;
-            }
-            let Ok(parsed) = parse_ice_server_url(raw_url) else {
-                continue;
-            };
-            if parsed.scheme != IceServerScheme::Stun {
-                continue;
-            }
-            let port = parsed.port_or_default();
-            let Some(target) = resolve_stun_target(parsed.host, port, local_addr.is_ipv6()).await
-            else {
-                continue;
-            };
-            let tx_id = make_tx_id(tx_counter);
-            tx_counter = tx_counter.wrapping_add(1);
-            let request = build_binding_request(tx_id);
-            if socket.send_to(&request, target).await.is_err() {
-                continue;
-            }
-            if let Some(mapped) = await_binding_response(socket, tx_id, clock, deadline).await
-                && !gathered.contains(&mapped)
-            {
-                gathered.push(mapped);
-            }
+    for (index, (host, port)) in stun_targets.into_iter().enumerate() {
+        let now = clock.now();
+        if now >= deadline {
+            return gathered;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let remaining_servers = u32::try_from(total_targets - index)
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let per_server_budget = at_least_one_ms(remaining / remaining_servers).min(remaining);
+        let server_deadline = saturating_deadline(now, per_server_budget).min(deadline);
+
+        let Some(target) =
+            resolve_stun_target(host, port, local_addr.is_ipv6(), clock, server_deadline).await
+        else {
+            continue;
+        };
+        if clock.now() >= server_deadline {
+            continue;
+        }
+        let tx_id = make_tx_id(tx_counter);
+        tx_counter = tx_counter.wrapping_add(1);
+        let request = build_binding_request(tx_id);
+        if socket.send_to(&request, target).await.is_err() {
+            continue;
+        }
+        if let Some(mapped) = await_binding_response(socket, tx_id, clock, server_deadline).await
+            && !gathered.contains(&mapped)
+        {
+            gathered.push(mapped);
         }
     }
     gathered
 }
 
-async fn resolve_stun_target(host: &str, port: u16, want_v6: bool) -> Option<SocketAddr> {
+async fn resolve_stun_target(
+    host: &str,
+    port: u16,
+    want_v6: bool,
+    clock: Clock,
+    deadline: tokio::time::Instant,
+) -> Option<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return (ip.is_ipv6() == want_v6).then_some(SocketAddr::new(ip, port));
     }
-    let addrs = tokio::net::lookup_host((host, port)).await.ok()?;
+    let addrs = tokio::select! {
+        biased;
+        () = clock.sleep_until(deadline) => return None,
+        res = tokio::net::lookup_host((host, port)) => res.ok()?,
+    };
     addrs.into_iter().find(|addr| addr.is_ipv6() == want_v6)
 }
 
@@ -194,25 +222,27 @@ fn parse_address_attr(body: &[u8], xor_tx_id: Option<[u8; 12]>) -> Option<Socket
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::{Duration, SystemTime};
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::transport::bind_udp;
+    use goodfetch_protocol::live_view::LiveViewIceServer;
 
     use super::{
         ATTR_XOR_MAPPED_ADDRESS, STUN_BINDING_SUCCESS, STUN_MAGIC_COOKIE, STUN_MAGIC_COOKIE_HIGH,
-        build_binding_request, make_tx_id, parse_binding_response,
+        build_binding_request, gather_srflx, make_tx_id, parse_binding_response,
+        resolve_stun_target,
     };
 
-    #[test]
-    fn parses_xor_mapped_ipv4_stun_response() {
-        let tx_id = make_tx_id(7);
-        let req = build_binding_request(tx_id);
-        assert_eq!(&req[8..20], &tx_id);
-
-        let expected = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 51234);
-        let xor_port = expected.port() ^ STUN_MAGIC_COOKIE_HIGH;
-        let mut xor_ip = [203, 0, 113, 42];
+    fn build_xor_mapped_response(tx_id: [u8; 12], mapped: SocketAddr) -> Vec<u8> {
+        let IpAddr::V4(ip) = mapped.ip() else {
+            panic!("test helper expects IPv4 address");
+        };
+        let xor_port = mapped.port() ^ STUN_MAGIC_COOKIE_HIGH;
+        let mut xor_ip = ip.octets();
         for (b, c) in xor_ip.iter_mut().zip(STUN_MAGIC_COOKIE.to_be_bytes()) {
             *b ^= c;
         }
-
         let mut resp = Vec::new();
         resp.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
         resp.extend_from_slice(&12_u16.to_be_bytes());
@@ -223,7 +253,123 @@ mod tests {
         resp.extend_from_slice(&[0x00, 0x01]);
         resp.extend_from_slice(&xor_port.to_be_bytes());
         resp.extend_from_slice(&xor_ip);
+        resp
+    }
+
+    #[test]
+    fn parses_xor_mapped_ipv4_stun_response() {
+        let tx_id = make_tx_id(7);
+        let req = build_binding_request(tx_id);
+        assert_eq!(&req[8..20], &tx_id);
+
+        let expected = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)), 51234);
+        let resp = build_xor_mapped_response(tx_id, expected);
 
         assert_eq!(parse_binding_response(&resp, tx_id), Some(expected));
+    }
+
+    async fn respond_once_with_mapped(
+        server: &goodfetch_engine::transport::UdpSocket,
+        mapped: SocketAddr,
+    ) {
+        let mut buf = [0_u8; 512];
+        let (len, from) = server.recv_from(&mut buf).await.unwrap();
+        assert!(len >= 20);
+        let mut tx_id = [0_u8; 12];
+        tx_id.copy_from_slice(&buf[8..20]);
+        let resp = build_xor_mapped_response(tx_id, mapped);
+        server.send_to(&resp, from).await.unwrap();
+    }
+
+    #[test]
+    fn caps_per_server_wait_so_second_stun_server_succeeds_after_first_times_out() {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let client = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            let local_addr = client.local_address().unwrap();
+
+            // Server 1 accepts packets silently (never replies).
+            let silent_server = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            let silent_addr = silent_server.local_address().unwrap();
+
+            // Server 2 answers the STUN Binding request with a known mapped address.
+            let live_server = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            let live_addr = live_server.local_address().unwrap();
+            let expected_mapped =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 23)), 45678);
+
+            let ice_servers = vec![LiveViewIceServer {
+                urls: vec![format!("stun:{silent_addr}"), format!("stun:{live_addr}")],
+                username: None,
+                credential: None,
+            }];
+
+            let (gathered, ()) = tokio::join!(
+                gather_srflx(
+                    &client,
+                    local_addr,
+                    &ice_servers,
+                    Clock::system(),
+                    Duration::from_millis(400),
+                ),
+                respond_once_with_mapped(&live_server, expected_mapped),
+            );
+            assert_eq!(gathered, vec![expected_mapped]);
+        });
+    }
+
+    #[test]
+    fn saturating_deadline_handles_max_budget_without_panicking() {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let client = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            let local_addr = client.local_address().unwrap();
+
+            let live_server = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            let live_addr = live_server.local_address().unwrap();
+            let expected_mapped =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), 54321);
+
+            let ice_servers = vec![LiveViewIceServer {
+                urls: vec![format!("stun:{live_addr}")],
+                username: None,
+                credential: None,
+            }];
+
+            let (gathered, ()) = tokio::join!(
+                gather_srflx(
+                    &client,
+                    local_addr,
+                    &ice_servers,
+                    Clock::system(),
+                    Duration::from_millis(u64::MAX),
+                ),
+                respond_once_with_mapped(&live_server, expected_mapped),
+            );
+            assert_eq!(gathered, vec![expected_mapped]);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "paused test Clock verifies lookup_host races cleanly against an expired deadline without network I/O"
+    )]
+    fn resolve_stun_target_respects_deadline_when_clock_expired() {
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let expired = clock.now();
+            let resolved =
+                resolve_stun_target("stun.example.invalid", 3478, false, clock, expired).await;
+            assert_eq!(resolved, None);
+        });
     }
 }

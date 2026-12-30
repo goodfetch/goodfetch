@@ -153,4 +153,31 @@ describe("<goodfetch-live-view> web component", { tags: ["browser"] }, () => {
       expect(button?.disabled).toBe(true);
     },
   );
+
+  test(
+    "mounts hidden muted video beside canvas when webrtc attribute is enabled and resets video on disconnect",
+    { tags: ["story:12-39"] },
+    () => {
+      defineLiveViewElement();
+      const element = document.createElement(GOODFETCH_LIVE_VIEW_TAG);
+      element.setAttribute("webrtc", "true");
+      document.body.appendChild(element);
+
+      const shadow = element.shadowRoot;
+      const canvas = shadow?.querySelector("canvas");
+      const video = shadow?.querySelector("video");
+      expect(canvas).not.toBeNull();
+      expect(video).not.toBeNull();
+      expect(canvas?.hidden).toBe(false);
+      expect(video?.hidden).toBe(true);
+      expect(video?.muted).toBe(true);
+      expect(video?.autoplay).toBe(true);
+      expect(video?.playsInline).toBe(true);
+
+      element.disconnect();
+      expect(canvas?.hidden).toBe(false);
+      expect(video?.hidden).toBe(true);
+      expect(video?.srcObject).toBeNull();
+    },
+  );
 });

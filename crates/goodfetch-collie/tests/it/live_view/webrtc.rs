@@ -409,9 +409,7 @@ fn empty_ice_servers_makes_zero_external_connections_recorded_by_proving_ground(
     let configured_env = TestEnv::new();
     let mut configured = WatchedDaemon::start(
         &configured_env,
-        &format!(
-            "timeout.hello = 1000\nlive_view.webrtc.ice_servers = [{{ urls = [\"stun:{udp_fixture}\"] }}]\n"
-        ),
+        &format!("live_view.webrtc.ice_servers = [{{ urls = [\"stun:{udp_fixture}\"] }}]\n"),
     );
     configured.animate();
     let mut configured_channel = open_channel(&configured_env, &configured, 480, 360);

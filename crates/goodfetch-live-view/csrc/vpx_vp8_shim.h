@@ -10,6 +10,13 @@ extern "C" {
 
 typedef struct gf_vp8_encoder gf_vp8_encoder;
 
+/* Performs libvpx's process-wide one-time initialization (RTCD dispatch and
+ * VP8 intra-predictor tables). Because libvpx is built with
+ * CONFIG_MULTITHREAD=0, vpx_once.h uses an unsynchronized `static volatile
+ * int`; callers must invoke this once under external synchronization (such as
+ * Rust's `std::sync::Once`) before any thread calls `gf_vp8_open`. */
+void gf_vp8_init_once(void);
+
 /* Opens a single-threaded VP8 encoder (g_threads = 1, CONFIG_MULTITHREAD = 0).
  * Returns 0 on success, negative on shim argument/OOM error, or a positive
  * vpx_codec_err_t code on libvpx failure. */

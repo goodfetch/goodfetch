@@ -15,6 +15,7 @@ import {
   modifiersFromEvent,
 } from "./input.ts";
 import type { LiveViewControl, LiveViewInput, LiveViewScreen, LiveViewSignal } from "./protocol.ts";
+import { LiveViewWebRtcSession } from "./webrtc.ts";
 
 /** Custom element tag name for Goodfetch Collie's Live view component. */
 export const GOODFETCH_LIVE_VIEW_TAG = "goodfetch-live-view" as const;
@@ -292,8 +293,7 @@ export class GoodfetchLiveViewElement extends BaseElement {
   #canvas: HTMLCanvasElement | null = null;
   #video: HTMLVideoElement | null = null;
   #stage: HTMLDivElement | null = null;
-  #peer: RTCPeerConnection | null = null;
-  #webrtcActive = false;
+  #webrtc: LiveViewWebRtcSession | null = null;
 
   #connectionStatus: LiveViewConnectionStatus = "disconnected";
   #controlHolder: LiveViewControl = "automation";
@@ -698,6 +698,15 @@ export class GoodfetchLiveViewElement extends BaseElement {
     video.playsInline = true;
     video.hidden = true;
     video.setAttribute("aria-label", "Live view WebRTC video of the remote browser page");
+
+    const syncVideoDimensions = (): void => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        this.#frameWidth = video.videoWidth;
+        this.#frameHeight = video.videoHeight;
+      }
+    };
+    video.addEventListener("loadedmetadata", syncVideoDimensions);
+    video.addEventListener("resize", syncVideoDimensions);
 
     const imeCapture = document.createElement("textarea");
     imeCapture.className = "ime-capture";
@@ -1216,103 +1225,38 @@ export class GoodfetchLiveViewElement extends BaseElement {
   #startWebRtc(): void {
     this.#closeWebRtc();
     const channel = this.#channel;
-    if (channel === null || typeof RTCPeerConnection === "undefined") {
+    const video = this.#video;
+    const canvas = this.#canvas;
+    if (channel === null || video === null || canvas === null) {
       return;
     }
-    let peer: RTCPeerConnection;
-    try {
-      peer = new RTCPeerConnection({ iceServers: [] });
-    } catch {
-      return;
-    }
-    this.#peer = peer;
-    peer.addTransceiver("video", { direction: "recvonly" });
-
-    peer.addEventListener("icecandidate", (event) => {
-      if (this.#peer !== peer || this.#channel !== channel) {
-        return;
-      }
-      if (event.candidate !== null && event.candidate.candidate !== "") {
-        channel.sendSignal({ step: "candidate", candidate: event.candidate.candidate });
-      }
+    const session = new LiveViewWebRtcSession({
+      video,
+      canvas,
+      sendSignal: (signal) => {
+        if (this.#channel === channel) {
+          channel.sendSignal(signal);
+        }
+      },
+      onVideoDimensions: (width, height) => {
+        this.#frameWidth = width;
+        this.#frameHeight = height;
+      },
     });
-
-    peer.addEventListener("track", (event) => {
-      if (this.#peer !== peer || this.#video === null) {
-        return;
-      }
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
-      this.#video.srcObject = stream;
-      this.#webrtcActive = true;
-      this.#video.hidden = false;
-      if (this.#canvas !== null) {
-        this.#canvas.hidden = true;
-      }
-      void this.#video.play().catch(() => {
-        if (this.#peer === peer) {
-          this.#closeWebRtc();
-        }
-      });
-    });
-
-    peer.addEventListener("iceconnectionstatechange", () => {
-      if (this.#peer !== peer) {
-        return;
-      }
-      if (
-        peer.iceConnectionState === "failed" ||
-        peer.iceConnectionState === "disconnected" ||
-        peer.iceConnectionState === "closed"
-      ) {
-        this.#closeWebRtc();
-      }
-    });
-
-    void (async () => {
-      try {
-        const offer = await peer.createOffer();
-        if (this.#peer !== peer || this.#channel !== channel || offer.sdp === undefined) {
-          return;
-        }
-        await peer.setLocalDescription(offer);
-        if (this.#peer !== peer || this.#channel !== channel) {
-          return;
-        }
-        channel.sendSignal({ step: "offer", sdp: offer.sdp });
-      } catch {
-        if (this.#peer === peer) {
-          this.#closeWebRtc();
-        }
-      }
-    })();
+    this.#webrtc = session;
+    session.start();
   }
 
   #onSignal(signal: LiveViewSignal): void {
-    const peer = this.#peer;
-    if (peer === null) {
-      return;
-    }
-    if (signal.step === "answer") {
-      void peer.setRemoteDescription({ type: "answer", sdp: signal.sdp }).catch(() => {
-        if (this.#peer === peer) {
-          this.#closeWebRtc();
-        }
-      });
-    } else if (signal.step === "candidate") {
-      void peer.addIceCandidate({ candidate: signal.candidate, sdpMid: "0" }).catch(() => {
-        if (this.#peer === peer) {
-          this.#closeWebRtc();
-        }
-      });
-    }
+    this.#webrtc?.handleSignal(signal);
   }
 
   #closeWebRtc(): void {
-    const peer = this.#peer;
-    this.#peer = null;
-    this.#webrtcActive = false;
-    if (peer !== null) {
-      peer.close();
+    const session = this.#webrtc;
+    this.#webrtc = null;
+    if (session !== null) {
+      session.close();
+      return;
     }
     if (this.#video !== null) {
       this.#video.srcObject = null;
@@ -1336,9 +1280,7 @@ export class GoodfetchLiveViewElement extends BaseElement {
 
   #onSession(detail: LiveViewSessionEventDetail): void {
     if (detail.kind === "frame") {
-      if (this.#webrtcActive || this.#peer !== null) {
-        this.#closeWebRtc();
-      }
+      this.#webrtc?.handleJpegFrame();
       if (detail.width > 0) {
         this.#frameWidth = detail.width;
       }

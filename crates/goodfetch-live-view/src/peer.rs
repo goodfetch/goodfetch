@@ -3,6 +3,7 @@
 //! (ADRs 0031, 0043, 0059, 0060 and 0130).
 
 use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use goodfetch_protocol::live_view::LiveViewSignal;
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
-use str0m::net::{Protocol, Receive};
+use str0m::net::{Protocol, Receive, Transmit};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -53,6 +54,28 @@ impl WebRtcPeerFactory for Str0mPeerFactory {
     }
 }
 
+/// Resolves the host-candidate UDP bind IP from the accepted channel socket's
+/// local address, unmapping IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) and
+/// avoiding unspecified addresses (`0.0.0.0` / `::`).
+fn resolve_bind_ip(local_ip: Option<IpAddr>) -> IpAddr {
+    local_ip
+        .map(|ip| match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        })
+        .filter(|ip| !ip.is_unspecified())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// Returns whether a UDP `send_to` failure reflects an unreachable remote ICE
+/// candidate rather than a fatal local socket failure.
+fn is_ignorable_udp_send_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::ConnectionRefused
+    )
+}
+
 /// One viewer's active `str0m` WebRTC peer.
 pub(crate) struct Str0mPeer {
     rtc: Box<Rtc>,
@@ -60,6 +83,7 @@ pub(crate) struct Str0mPeer {
     local_addr: SocketAddr,
     clock: Clock,
     start_instant: Instant,
+    connect_timeout: std::time::Duration,
     connect_deadline: Instant,
     next_timeout: Instant,
     connected: bool,
@@ -69,16 +93,15 @@ pub(crate) struct Str0mPeer {
     force_keyframe: bool,
     last_jpeg: Option<Vec<u8>>,
     pending_events: VecDeque<WebRtcEvent>,
+    pending_transmits: VecDeque<Transmit>,
+    pending_keyframe_encode: Option<oneshot::Receiver<Result<EncodedVp8Frame, Vp8Error>>>,
     encoder_tx: mpsc::Sender<EncodeRequest>,
     recv_buf: Vec<u8>,
 }
 
 impl Str0mPeer {
     async fn open(config: WebRtcSessionConfig) -> Result<Self, WebRtcFailure> {
-        let bind_ip = config
-            .local_ip
-            .filter(|ip| !ip.is_unspecified())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let bind_ip = resolve_bind_ip(config.local_ip);
         let socket = bind_udp(SocketAddr::new(bind_ip, 0))
             .await
             .map_err(|err| translate_peer_error(&PeerSourceError::Socket(err)))?;
@@ -138,8 +161,10 @@ impl Str0mPeer {
             }
         }
 
-        let connect_deadline =
-            goodfetch_engine::waits::saturating_deadline(start_instant, config.connect_timeout);
+        let connect_deadline = goodfetch_engine::waits::saturating_deadline(
+            config.clock.now(),
+            config.connect_timeout,
+        );
 
         let mut peer = Self {
             rtc,
@@ -147,6 +172,7 @@ impl Str0mPeer {
             local_addr,
             clock: config.clock,
             start_instant,
+            connect_timeout: config.connect_timeout,
             connect_deadline,
             next_timeout: start_instant,
             connected: false,
@@ -156,16 +182,19 @@ impl Str0mPeer {
             force_keyframe: true,
             last_jpeg: None,
             pending_events: VecDeque::new(),
+            pending_transmits: VecDeque::new(),
+            pending_keyframe_encode: None,
             encoder_tx,
             recv_buf: vec![0_u8; UDP_RECV_BUFFER],
         };
-        peer.drain_outputs().await?;
+        peer.drain_and_flush().await?;
         Ok(peer)
     }
 
-    /// Drains `str0m`'s output queue until `Output::Timeout` (honoring str0m's
-    /// single-mutation invariant).
-    async fn drain_outputs(&mut self) -> Result<(), WebRtcFailure> {
+    /// Synchronously drains `str0m`'s output queue until `Output::Timeout`,
+    /// buffering outgoing datagrams in `pending_transmits` so `str0m`'s
+    /// single-mutation invariant is never broken across `.await` cancellation.
+    fn drain_rtc_outputs(&mut self) -> Result<(), WebRtcFailure> {
         loop {
             match self
                 .rtc
@@ -177,16 +206,43 @@ impl Str0mPeer {
                     return Ok(());
                 }
                 Output::Transmit(transmit) => {
-                    self.socket
-                        .send_to(&transmit.contents, transmit.destination)
-                        .await
-                        .map_err(|err| translate_peer_error(&PeerSourceError::Socket(err)))?;
+                    self.pending_transmits.push_back(transmit);
                 }
                 Output::Event(event) => {
                     self.handle_event(event)?;
                 }
             }
         }
+    }
+
+    /// Sends buffered outgoing UDP datagrams in FIFO order.
+    ///
+    /// Strictly cancel-safe: peeks the head transmit before `.await` and pops
+    /// it only after `send_to` completes. Per-candidate unreachable errors are
+    /// logged at `debug` and ignored rather than tearing down the peer.
+    async fn flush_transmits(&mut self) -> Result<(), WebRtcFailure> {
+        while let Some(transmit) = self.pending_transmits.front() {
+            let destination = transmit.destination;
+            let result = self.socket.send_to(&transmit.contents, destination).await;
+            self.pending_transmits.pop_front();
+            if let Err(err) = result {
+                if is_ignorable_udp_send_error(&err) {
+                    tracing::debug!(
+                        %err,
+                        %destination,
+                        "ignoring per-candidate UDP send error"
+                    );
+                } else {
+                    return Err(translate_peer_error(&PeerSourceError::Socket(err)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn drain_and_flush(&mut self) -> Result<(), WebRtcFailure> {
+        self.drain_rtc_outputs()?;
+        self.flush_transmits().await
     }
 
     fn handle_event(&mut self, event: Event) -> Result<(), WebRtcFailure> {
@@ -237,17 +293,44 @@ impl Str0mPeer {
     async fn accept_offer(&mut self, sdp: &str) -> Result<(), WebRtcFailure> {
         let offer = SdpOffer::from_sdp_string(sdp)
             .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err.into())))?;
+        let now = self.clock.now();
+        self.rtc
+            .handle_input(Input::Timeout(now.into_std()))
+            .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
+        self.drain_rtc_outputs()?;
         let answer = self
             .rtc
             .sdp_api()
             .accept_offer(offer)
             .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
         let answer_sdp = answer.to_sdp_string();
-        let has_vp8_video = answer_sdp.contains("m=video ") && answer_sdp.contains("VP8/90000");
-        if !has_vp8_video {
+        self.drain_rtc_outputs()?;
+        if self.video_track.is_none() {
+            for mid_str in answer_sdp
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("a=mid:"))
+            {
+                let mid = Mid::from(mid_str);
+                let is_sending_video = self.rtc.media(mid).is_some_and(|media| {
+                    !media.disabled()
+                        && !media.stopped()
+                        && media.kind() == MediaKind::Video
+                        && media.direction().is_sending()
+                });
+                if is_sending_video {
+                    self.select_vp8_track(mid);
+                    if self.video_track.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        if self.video_track.is_none() {
             return Err(translate_peer_error(&PeerSourceError::NoVideoTrack));
         }
-        self.drain_outputs().await?;
+        self.flush_transmits().await?;
+        self.connect_deadline =
+            goodfetch_engine::waits::saturating_deadline(self.clock.now(), self.connect_timeout);
         self.pending_events
             .push_back(WebRtcEvent::Signal(LiveViewSignal::Answer {
                 sdp: answer_sdp,
@@ -261,16 +344,53 @@ impl Str0mPeer {
             return Ok(());
         }
         let line = trimmed.strip_prefix("a=").unwrap_or(trimmed);
-        let candidate = Candidate::from_sdp_string(line)
-            .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err.into())))?;
+        let candidate = match Candidate::from_sdp_string(line) {
+            Ok(candidate) => candidate,
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    "ignoring unparsable or mDNS trickled ICE candidate"
+                );
+                return Ok(());
+            }
+        };
         self.rtc.add_remote_candidate(candidate);
-        self.drain_outputs().await
+        self.drain_and_flush().await
     }
 
-    async fn encode_and_write(&mut self, jpeg: &[u8]) -> Result<(), WebRtcFailure> {
+    fn write_encoded_frame(&mut self, encoded: EncodedVp8Frame) -> Result<(), WebRtcFailure> {
         let Some((mid, pt)) = self.video_track else {
             return Err(translate_peer_error(&PeerSourceError::NoVideoTrack));
         };
+        let now = self.clock.now();
+        let elapsed_ticks = u64::try_from(
+            now.saturating_duration_since(self.start_instant)
+                .as_micros(),
+        )
+        .unwrap_or(u64::MAX)
+        .saturating_mul(90)
+            / 1000;
+        let ticks = elapsed_ticks.max(self.last_rtp_ticks.saturating_add(1));
+        self.last_rtp_ticks = ticks;
+
+        let Some(writer) = self.rtc.writer(mid) else {
+            return Err(translate_peer_error(&PeerSourceError::NoVideoTrack));
+        };
+        writer
+            .write(
+                pt,
+                now.into_std(),
+                MediaTime::from_90khz(ticks),
+                encoded.data,
+            )
+            .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
+        self.drain_rtc_outputs()
+    }
+
+    async fn encode_and_write(&mut self, jpeg: &[u8]) -> Result<(), WebRtcFailure> {
+        if self.video_track.is_none() {
+            return Err(translate_peer_error(&PeerSourceError::NoVideoTrack));
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.encoder_tx
             .send(EncodeRequest {
@@ -297,34 +417,103 @@ impl Str0mPeer {
             })?
             .map_err(|err| translate_peer_error(&PeerSourceError::Encoder(err)))?;
         self.force_keyframe = false;
+        self.write_encoded_frame(encoded)?;
+        self.flush_transmits().await
+    }
 
-        let now = self.clock.now();
-        let elapsed_ticks = u64::try_from(
-            now.saturating_duration_since(self.start_instant)
-                .as_micros(),
-        )
-        .unwrap_or(u64::MAX)
-        .saturating_mul(90)
-            / 1000;
-        let ticks = elapsed_ticks.max(self.last_rtp_ticks.saturating_add(1));
-        self.last_rtp_ticks = ticks;
-
-        let Some(writer) = self.rtc.writer(mid) else {
+    /// Reserves a slot on the VP8 actor and starts a PLI keyframe re-encode
+    /// when connected with a pending keyframe request. Strictly cancel-safe:
+    /// dropping `reserve().await` loses no state.
+    async fn enqueue_keyframe_if_needed(&mut self) -> Result<(), WebRtcFailure> {
+        if self.pending_keyframe_encode.is_some()
+            || !self.notified_connected
+            || !self.force_keyframe
+            || self.last_jpeg.is_none()
+        {
+            return Ok(());
+        }
+        if self.video_track.is_none() {
             return Err(translate_peer_error(&PeerSourceError::NoVideoTrack));
-        };
-        writer
-            .write(
-                pt,
-                now.into_std(),
-                MediaTime::from_90khz(ticks),
-                encoded.data,
-            )
-            .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
-        self.drain_outputs().await
+        }
+        let permit = self.encoder_tx.reserve().await.map_err(|_| {
+            translate_peer_error(&PeerSourceError::Encoder(Vp8Error::Libvpx {
+                stage: "actor",
+                code: -1,
+                message: "VP8 encoder actor stopped".to_owned(),
+            }))
+        })?;
+        if let Some(jpeg) = self.last_jpeg.clone() {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            permit.send(EncodeRequest {
+                jpeg,
+                force_keyframe: true,
+                reply: reply_tx,
+            });
+            self.pending_keyframe_encode = Some(reply_rx);
+            self.force_keyframe = false;
+        }
+        Ok(())
+    }
+
+    /// Applies one completed `poll_event` wake step synchronously, leaving
+    /// `str0m` fully drained before any subsequent `.await`.
+    fn apply_poll_step(&mut self, step: PollStep) -> Result<(), WebRtcFailure> {
+        match step {
+            PollStep::KeyframeEncoded(reply) => {
+                let encoded = reply
+                    .map_err(|_| {
+                        translate_peer_error(&PeerSourceError::Encoder(Vp8Error::Libvpx {
+                            stage: "actor",
+                            code: -1,
+                            message: "VP8 encoder actor dropped reply".to_owned(),
+                        }))
+                    })?
+                    .map_err(|err| translate_peer_error(&PeerSourceError::Encoder(err)))?;
+                self.write_encoded_frame(encoded)
+            }
+            PollStep::Timer => {
+                let now = self.clock.now();
+                if !self.notified_connected && now >= self.connect_deadline {
+                    return Err(translate_peer_error(&PeerSourceError::IceTimedOut));
+                }
+                self.rtc
+                    .handle_input(Input::Timeout(now.into_std()))
+                    .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
+                self.drain_rtc_outputs()
+            }
+            PollStep::Datagram(Err(io_err)) => {
+                Err(translate_peer_error(&PeerSourceError::Socket(io_err)))
+            }
+            PollStep::Datagram(Ok((len, source))) => {
+                let now = self.clock.now().into_std();
+                let receive = match Receive::new(
+                    Protocol::Udp,
+                    source,
+                    self.local_addr,
+                    &self.recv_buf[..len],
+                ) {
+                    Ok(receive) => receive,
+                    Err(err) => {
+                        tracing::debug!(
+                            %err,
+                            %source,
+                            len,
+                            "ignoring stray or malformed UDP datagram"
+                        );
+                        return Ok(());
+                    }
+                };
+                self.rtc
+                    .handle_input(Input::Receive(now, receive))
+                    .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
+                self.drain_rtc_outputs()
+            }
+        }
     }
 }
 
 enum PollStep {
+    KeyframeEncoded(Result<Result<EncodedVp8Frame, Vp8Error>, oneshot::error::RecvError>),
     Timer,
     Datagram(std::io::Result<(usize, SocketAddr)>),
 }
@@ -345,16 +534,11 @@ impl WebRtcPeer for Str0mPeer {
     fn poll_event(&mut self) -> Watching<'_, Result<WebRtcEvent, WebRtcFailure>> {
         Box::pin(async move {
             loop {
+                self.flush_transmits().await?;
                 if let Some(event) = self.pending_events.pop_front() {
                     return Ok(event);
                 }
-                if self.notified_connected
-                    && self.force_keyframe
-                    && let Some(jpeg) = self.last_jpeg.clone()
-                {
-                    self.encode_and_write(&jpeg).await?;
-                    continue;
-                }
+                self.enqueue_keyframe_if_needed().await?;
                 let wake_at = if self.notified_connected {
                     self.next_timeout
                 } else {
@@ -362,38 +546,19 @@ impl WebRtcPeer for Str0mPeer {
                 };
                 let step = tokio::select! {
                     biased;
+                    encoded = async {
+                        match self.pending_keyframe_encode.as_mut() {
+                            Some(rx) => rx.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if self.pending_keyframe_encode.is_some() => {
+                        self.pending_keyframe_encode = None;
+                        PollStep::KeyframeEncoded(encoded)
+                    }
                     () = self.clock.sleep_until(wake_at) => PollStep::Timer,
                     recv = self.socket.recv_from(&mut self.recv_buf) => PollStep::Datagram(recv),
                 };
-                match step {
-                    PollStep::Timer => {
-                        let now = self.clock.now();
-                        if !self.notified_connected && now >= self.connect_deadline {
-                            return Err(translate_peer_error(&PeerSourceError::IceTimedOut));
-                        }
-                        self.rtc
-                            .handle_input(Input::Timeout(now.into_std()))
-                            .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
-                        self.drain_outputs().await?;
-                    }
-                    PollStep::Datagram(Err(io_err)) => {
-                        return Err(translate_peer_error(&PeerSourceError::Socket(io_err)));
-                    }
-                    PollStep::Datagram(Ok((len, source))) => {
-                        let now = self.clock.now().into_std();
-                        let receive = Receive::new(
-                            Protocol::Udp,
-                            source,
-                            self.local_addr,
-                            &self.recv_buf[..len],
-                        )
-                        .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err.into())))?;
-                        self.rtc
-                            .handle_input(Input::Receive(now, receive))
-                            .map_err(|err| translate_peer_error(&PeerSourceError::Rtc(err)))?;
-                        self.drain_outputs().await?;
-                    }
-                }
+                self.apply_poll_step(step)?;
             }
         })
     }
@@ -401,6 +566,9 @@ impl WebRtcPeer for Str0mPeer {
     fn send_frame<'a>(&'a mut self, jpeg: &'a [u8]) -> Watching<'a, Result<(), WebRtcFailure>> {
         Box::pin(async move {
             self.last_jpeg = Some(jpeg.to_vec());
+            if self.pending_keyframe_encode.take().is_some() {
+                self.force_keyframe = true;
+            }
             self.encode_and_write(jpeg).await
         })
     }
@@ -408,26 +576,117 @@ impl WebRtcPeer for Str0mPeer {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::io::{self, ErrorKind};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
     use std::time::Duration;
 
     use goodfetch_engine::clock::Clock;
     use goodfetch_engine::live_view::{
-        WebRtcEvent, WebRtcFailure, WebRtcPeerFactory as _, WebRtcSessionConfig,
+        WebRtcEvent, WebRtcFailure, WebRtcPeer, WebRtcPeerFactory as _, WebRtcSessionConfig,
     };
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-    use goodfetch_engine::transport::bind_udp;
+    use goodfetch_engine::transport::{UdpSocket, bind_udp};
     use goodfetch_protocol::live_view::LiveViewSignal;
     use str0m::change::SdpAnswer;
     use str0m::format::Codec;
     use str0m::media::{Direction, MediaKind};
     use str0m::net::{Protocol, Receive};
-    use str0m::{Candidate, Event, Input, Output, RtcConfig};
+    use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
 
-    use super::Str0mPeerFactory;
+    use super::{Str0mPeer, Str0mPeerFactory, is_ignorable_udp_send_error, resolve_bind_ip};
     use crate::vp8::parse_vp8_keyframe_dimensions;
     use crate::vp8::test_helpers::solid_jpeg;
+
+    /// Opens an independent loopback `str0m` viewer peer and completes the
+    /// SDP offer/answer exchange with `server_peer`.
+    async fn negotiate_loopback_viewer(
+        server_peer: &mut dyn WebRtcPeer,
+        clock: Clock,
+    ) -> (UdpSocket, SocketAddr, Rtc) {
+        let viewer_socket = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let viewer_addr = viewer_socket.local_address().unwrap();
+        let mut viewer_rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_vp8(true)
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .build(clock.now().into_std());
+        viewer_rtc.add_local_candidate(Candidate::host(viewer_addr, "udp").unwrap());
+
+        let mut changes = viewer_rtc.sdp_api();
+        let _mid = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = changes.apply().unwrap();
+
+        server_peer
+            .accept_signal(LiveViewSignal::Offer {
+                sdp: offer.to_sdp_string(),
+            })
+            .await
+            .unwrap();
+
+        let WebRtcEvent::Signal(LiveViewSignal::Answer { sdp: answer_sdp }) =
+            server_peer.poll_event().await.unwrap()
+        else {
+            panic!("expected Signal::Answer after accept_signal(Offer)");
+        };
+        let answer = SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+        viewer_rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        (viewer_socket, viewer_addr, viewer_rtc)
+    }
+
+    /// Drives the remote `str0m` viewer socket until `needed_keyframes` valid
+    /// RFC 6386 VP8 keyframes arrive, returning the last keyframe's dimensions.
+    async fn drive_viewer_until_vp8_keyframes(
+        viewer_socket: &UdpSocket,
+        viewer_addr: SocketAddr,
+        viewer_rtc: &mut Rtc,
+        clock: Clock,
+        needed_keyframes: usize,
+    ) -> (u16, u16) {
+        let mut buf = vec![0_u8; 65_536];
+        let deadline = clock.now() + Duration::from_secs(5);
+        let mut seen = 0_usize;
+        loop {
+            let next_timeout = loop {
+                match viewer_rtc.poll_output().unwrap() {
+                    Output::Timeout(t) => break tokio::time::Instant::from_std(t),
+                    Output::Transmit(tx) => {
+                        viewer_socket
+                            .send_to(&tx.contents, tx.destination)
+                            .await
+                            .unwrap();
+                    }
+                    Output::Event(Event::MediaData(data)) => {
+                        assert_eq!(data.params.spec().codec, Codec::Vp8);
+                        if let Some(dims) = parse_vp8_keyframe_dimensions(&data.data) {
+                            seen += 1;
+                            if seen >= needed_keyframes {
+                                return dims;
+                            }
+                        }
+                    }
+                    Output::Event(_) => {}
+                }
+            };
+            assert!(
+                clock.now() < deadline,
+                "timed out waiting for {needed_keyframes} VP8 keyframe(s) on remote str0m peer (saw {seen})"
+            );
+            let wake = next_timeout.min(deadline);
+            tokio::select! {
+                () = clock.sleep_until(wake) => {
+                    viewer_rtc.handle_input(Input::Timeout(clock.now().into_std())).unwrap();
+                }
+                res = viewer_socket.recv_from(&mut buf) => {
+                    let (n, src) = res.unwrap();
+                    let rx = Receive::new(Protocol::Udp, src, viewer_addr, &buf[..n]).unwrap();
+                    viewer_rtc.handle_input(Input::Receive(clock.now().into_std(), rx)).unwrap();
+                }
+            }
+        }
+    }
 
     /// In-process round trip between `Str0mPeer` and an independent `str0m`
     /// remote viewer over loopback `transport::UdpSocket`, proving genuine VP8
@@ -450,36 +709,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Independent remote viewer using its own UDP socket and str0m Rtc.
-            let viewer_socket = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-                .await
-                .unwrap();
-            let viewer_addr = viewer_socket.local_address().unwrap();
-            let mut viewer_rtc = RtcConfig::new()
-                .clear_codecs()
-                .enable_vp8(true)
-                .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
-                .build(clock.now().into_std());
-            viewer_rtc.add_local_candidate(Candidate::host(viewer_addr, "udp").unwrap());
-
-            let mut changes = viewer_rtc.sdp_api();
-            let _mid = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-            let (offer, pending) = changes.apply().unwrap();
-
-            server_peer
-                .accept_signal(LiveViewSignal::Offer {
-                    sdp: offer.to_sdp_string(),
-                })
-                .await
-                .unwrap();
-
-            let WebRtcEvent::Signal(LiveViewSignal::Answer { sdp: answer_sdp }) =
-                server_peer.poll_event().await.unwrap()
-            else {
-                panic!("expected Signal::Answer after accept_signal(Offer)");
-            };
-            let answer = SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
-            viewer_rtc.sdp_api().accept_answer(pending, answer).unwrap();
+            let (viewer_socket, viewer_addr, mut viewer_rtc) =
+                negotiate_loopback_viewer(server_peer.as_mut(), clock).await;
 
             // Drive both peers concurrently until connected and the viewer
             // receives the decoded VP8 frame carrying RFC 6386 dimensions.
@@ -489,44 +720,16 @@ mod tests {
                 assert_eq!(connected, WebRtcEvent::Connected);
                 server_peer.send_frame(&jpeg).await.unwrap();
                 // Keep servicing RTCP / pacing until the viewer finishes.
-                let _ = tokio::time::timeout(Duration::from_secs(2), server_peer.poll_event()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), server_peer.poll_event()).await;
             };
-            let viewer_task = async {
-                let mut buf = vec![0_u8; 65_536];
-                let deadline = clock.now() + Duration::from_secs(5);
-                loop {
-                    let next_timeout = loop {
-                        match viewer_rtc.poll_output().unwrap() {
-                            Output::Timeout(t) => break tokio::time::Instant::from_std(t),
-                            Output::Transmit(tx) => {
-                                viewer_socket.send_to(&tx.contents, tx.destination).await.unwrap();
-                            }
-                            Output::Event(Event::MediaData(data)) => {
-                                assert_eq!(data.params.spec().codec, Codec::Vp8);
-                                if let Some(dims) = parse_vp8_keyframe_dimensions(&data.data) {
-                                    return dims;
-                                }
-                            }
-                            Output::Event(_) => {}
-                        }
-                    };
-                    assert!(
-                        clock.now() < deadline,
-                        "timed out waiting for VP8 keyframe on remote str0m peer"
-                    );
-                    let wake = next_timeout.min(deadline);
-                    tokio::select! {
-                        () = clock.sleep_until(wake) => {
-                            viewer_rtc.handle_input(Input::Timeout(clock.now().into_std())).unwrap();
-                        }
-                        res = viewer_socket.recv_from(&mut buf) => {
-                            let (n, src) = res.unwrap();
-                            let rx = Receive::new(Protocol::Udp, src, viewer_addr, &buf[..n]).unwrap();
-                            viewer_rtc.handle_input(Input::Receive(clock.now().into_std(), rx)).unwrap();
-                        }
-                    }
-                }
-            };
+            let viewer_task = drive_viewer_until_vp8_keyframes(
+                &viewer_socket,
+                viewer_addr,
+                &mut viewer_rtc,
+                clock,
+                1,
+            );
 
             let dims = tokio::select! {
                 dims = viewer_task => dims,
@@ -590,6 +793,242 @@ mod tests {
                 matches!(err, WebRtcFailure::IceFailed(_)),
                 "expected IceFailed on refused ICE exchange, got {err:?}"
             );
+            owner.stop().await;
+        });
+    }
+
+    #[test]
+    fn unmaps_ipv4_mapped_local_ip_before_binding() {
+        assert_eq!(
+            resolve_bind_ip(Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()))),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            resolve_bind_ip(Some(IpAddr::V6(
+                Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped()
+            ))),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        assert_eq!(
+            resolve_bind_ip(Some(IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()))),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            resolve_bind_ip(Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED))),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            resolve_bind_ip(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(resolve_bind_ip(None), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn classifies_ignorable_per_candidate_udp_send_errors() {
+        assert!(is_ignorable_udp_send_error(&io::Error::from(
+            ErrorKind::HostUnreachable
+        )));
+        assert!(is_ignorable_udp_send_error(&io::Error::from(
+            ErrorKind::NetworkUnreachable
+        )));
+        assert!(is_ignorable_udp_send_error(&io::Error::from(
+            ErrorKind::ConnectionRefused
+        )));
+        assert!(!is_ignorable_udp_send_error(&io::Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!is_ignorable_udp_send_error(&io::Error::from(
+            ErrorKind::BrokenPipe
+        )));
+    }
+
+    #[test]
+    fn ignores_mdns_local_and_unparsable_trickled_candidates() {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let clock = Clock::system();
+            let mut server_peer = Str0mPeer::open(WebRtcSessionConfig {
+                ice_servers: Vec::new(),
+                local_ip: Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())),
+                connect_timeout: Duration::from_secs(5),
+                clock,
+                tasks: (*owner).clone(),
+            })
+            .await
+            .unwrap();
+            assert!(
+                server_peer.local_addr.is_ipv4(),
+                "IPv4-mapped local_ip must bind an IPv4 UDP socket, got {}",
+                server_peer.local_addr
+            );
+
+            // Browser-style mDNS `.local` candidate and malformed/garbage
+            // candidate lines must be ignored cleanly rather than failing the peer.
+            server_peer
+                .accept_signal(LiveViewSignal::Candidate {
+                    candidate: "candidate:1234 1 udp 2122260223 12345678-1234-1234-1234-1234567890ab.local 54321 typ host".to_owned(),
+                })
+                .await
+                .unwrap();
+            server_peer
+                .accept_signal(LiveViewSignal::Candidate {
+                    candidate: "not a valid ice candidate line".to_owned(),
+                })
+                .await
+                .unwrap();
+
+            owner.stop().await;
+        });
+    }
+
+    #[test]
+    fn accept_offer_rejects_offer_without_sending_vp8_video_track() {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let clock = Clock::system();
+
+            // Case 1: viewer offers video as `SendOnly` (so server answer is
+            // `RecvOnly` — still carries `m=video` and `VP8/90000`, yet
+            // `self.video_track` is `None` because server is not sending!).
+            let mut server_peer = Str0mPeerFactory
+                .open(WebRtcSessionConfig {
+                    ice_servers: Vec::new(),
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    connect_timeout: Duration::from_secs(5),
+                    clock,
+                    tasks: (*owner).clone(),
+                })
+                .await
+                .unwrap();
+            let mut viewer_rtc = RtcConfig::new()
+                .clear_codecs()
+                .enable_vp8(true)
+                .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+                .build(clock.now().into_std());
+            viewer_rtc.add_local_candidate(
+                Candidate::host(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9), "udp")
+                    .unwrap(),
+            );
+            let mut changes = viewer_rtc.sdp_api();
+            let _mid = changes.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+            let (sendonly_offer, _) = changes.apply().unwrap();
+
+            let err = server_peer
+                .accept_signal(LiveViewSignal::Offer {
+                    sdp: sendonly_offer.to_sdp_string(),
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, WebRtcFailure::SdpRejected(_)),
+                "sendonly viewer video offer must be rejected as SdpRejected, got {err:?}"
+            );
+
+            // Case 2: audio-only offer.
+            let mut server_peer_audio = Str0mPeerFactory
+                .open(WebRtcSessionConfig {
+                    ice_servers: Vec::new(),
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    connect_timeout: Duration::from_secs(5),
+                    clock,
+                    tasks: (*owner).clone(),
+                })
+                .await
+                .unwrap();
+            let mut audio_rtc = RtcConfig::new()
+                .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+                .build(clock.now().into_std());
+            audio_rtc.add_local_candidate(
+                Candidate::host(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9), "udp")
+                    .unwrap(),
+            );
+            let mut changes = audio_rtc.sdp_api();
+            let _mid = changes.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let (audio_offer, _) = changes.apply().unwrap();
+
+            let err = server_peer_audio
+                .accept_signal(LiveViewSignal::Offer {
+                    sdp: audio_offer.to_sdp_string(),
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, WebRtcFailure::SdpRejected(_)),
+                "audio-only offer must be rejected as SdpRejected, got {err:?}"
+            );
+
+            owner.stop().await;
+        });
+    }
+
+    #[test]
+    fn ignores_stray_udp_datagrams_and_is_cancel_safe_across_poll_event_cancellations() {
+        goodfetch_test_support::real_time_runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let clock = Clock::system();
+            let mut server_peer = Str0mPeer::open(WebRtcSessionConfig {
+                ice_servers: Vec::new(),
+                local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                connect_timeout: Duration::from_secs(5),
+                clock,
+                tasks: (*owner).clone(),
+            })
+            .await
+            .unwrap();
+            let server_addr = server_peer.local_addr;
+
+            // Send stray / malformed UDP datagrams to the server peer before
+            // and during negotiation.
+            let stray = bind_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .unwrap();
+            stray.send_to(b"\x00\x01bad", server_addr).await.unwrap();
+            stray.send_to(b"stray-udp-garbage", server_addr).await.unwrap();
+
+            let (viewer_socket, viewer_addr, mut viewer_rtc) =
+                negotiate_loopback_viewer(&mut server_peer, clock).await;
+
+            let jpeg = solid_jpeg(240, 160, 140);
+            let server_task = async {
+                // Repeatedly cancel `poll_event()` via short select timeouts
+                // during ICE+DTLS handshake and post-connect PLI re-encode to
+                // verify strict cancel safety.
+                let connected = loop {
+                    tokio::select! {
+                        biased;
+                        ev = server_peer.poll_event() => break ev.unwrap(),
+                        () = clock.sleep(Duration::from_millis(2)) => {}
+                    }
+                };
+                assert_eq!(connected, WebRtcEvent::Connected);
+                server_peer.send_frame(&jpeg).await.unwrap();
+                // Trigger a PLI-style keyframe re-encode while repeatedly
+                // cancelling `poll_event()` on a tight cadence.
+                server_peer.force_keyframe = true;
+                for _ in 0..200 {
+                    tokio::select! {
+                        biased;
+                        res = server_peer.poll_event() => {
+                            let _ = res.unwrap();
+                        }
+                        () = clock.sleep(Duration::from_millis(2)) => {}
+                    }
+                }
+            };
+            let viewer_task = drive_viewer_until_vp8_keyframes(
+                &viewer_socket,
+                viewer_addr,
+                &mut viewer_rtc,
+                clock,
+                2,
+            );
+
+            let dims = tokio::select! {
+                dims = viewer_task => dims,
+                () = server_task => panic!("server task ended before viewer received both VP8 keyframes"),
+            };
+            assert_eq!(dims, (240, 160));
             owner.stop().await;
         });
     }

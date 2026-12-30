@@ -8,6 +8,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_uchar, c_uint, c_ulong};
 use std::ptr::NonNull;
+use std::sync::Once;
 
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -28,6 +29,10 @@ const MAX_BITRATE_KBPS: c_uint = 4000;
 /// Nominal per-frame duration in 90 kHz ticks (30 fps = 3000 ticks).
 const NOMINAL_FRAME_DURATION: c_ulong = 3000;
 
+/// Serializes libvpx's process-wide one-time initialization before any encoder
+/// opens so `vpx_once.h` (`CONFIG_MULTITHREAD=0`) never races across threads.
+static LIBVPX_INIT: Once = Once::new();
+
 #[expect(
     unsafe_code,
     reason = "C ABI declarations for the bundled single-threaded libvpx VP8 shim (ADR 0130)"
@@ -42,6 +47,8 @@ mod ffi {
     }
 
     unsafe extern "C" {
+        pub(super) fn gf_vp8_init_once();
+
         pub(super) fn gf_vp8_open(
             out: *mut *mut GfVp8Encoder,
             width: c_uint,
@@ -119,13 +126,33 @@ struct RawEncoder {
     reason = "GfVp8Encoder owns all libvpx state with CONFIG_MULTITHREAD=0 and no thread-local storage"
 )]
 // SAFETY: `GfVp8Encoder` holds its own `vpx_codec_ctx_t`, `vpx_image_t`, and
-// heap output buffer with no shared mutable globals or thread-local state;
-// moving `RawEncoder` onto the single VP8 actor thread transfers exclusive
-// ownership. `RawEncoder` is deliberately `!Sync`.
+// heap output buffer with no thread-local state. Process-wide libvpx globals
+// (RTCD dispatch and VP8 intra-predictor tables) are initialized exactly once
+// under `LIBVPX_INIT` (`std::sync::Once`) before any `gf_vp8_open` runs, so
+// all subsequent accesses across threads are read-only. Moving `RawEncoder`
+// onto one VP8 actor thread transfers exclusive ownership; `RawEncoder` is
+// deliberately `!Sync`.
 unsafe impl Send for RawEncoder {}
+
+fn ensure_libvpx_initialized() {
+    LIBVPX_INIT.call_once(|| {
+        #[expect(
+            unsafe_code,
+            reason = "serializes libvpx one-time init under std::sync::Once because CONFIG_MULTITHREAD=0 makes vpx_once.h unsynchronized"
+        )]
+        // SAFETY: `LIBVPX_INIT` guarantees `gf_vp8_init_once` executes on a
+        // single thread and happens-before every subsequent `gf_vp8_open`,
+        // eliminating C11 data races on `vpx_once.h`'s `static volatile int`
+        // flags and global intra-predictor tables.
+        unsafe {
+            ffi::gf_vp8_init_once();
+        }
+    });
+}
 
 impl RawEncoder {
     fn open(width: u32, height: u32) -> Result<Self, Vp8Error> {
+        ensure_libvpx_initialized();
         let target_kbps = target_bitrate_kbps(width, height);
         let mut raw: *mut ffi::GfVp8Encoder = std::ptr::null_mut();
         #[expect(
@@ -603,5 +630,48 @@ mod tests {
         let mut encoder = Vp8Encoder::default();
         let err = encoder.encode_jpeg(b"not a jpeg", false).unwrap_err();
         assert!(matches!(err, Vp8Error::JpegDecode(_)));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns concurrent OS threads behind a Barrier to verify race-free libvpx initialization and encoding"
+    )]
+    fn encodes_vp8_concurrently_across_multiple_threads() {
+        const THREADS: usize = 8;
+
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|idx| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let luma = u8::try_from((idx * 29 + 32) % 256).unwrap();
+                        let jpeg_small = solid_jpeg(160, 120, luma);
+                        let jpeg_large = solid_jpeg(320, 240, luma.wrapping_add(40));
+
+                        barrier.wait();
+                        let mut encoder = Vp8Encoder::default();
+                        let first = encoder.encode_jpeg(&jpeg_small, false).unwrap();
+                        assert!(first.keyframe);
+                        assert_eq!(parse_vp8_keyframe_dimensions(&first.data), Some((160, 120)));
+
+                        let inter = encoder.encode_jpeg(&jpeg_small, false).unwrap();
+                        assert_ne!(inter.data.len(), 0);
+
+                        let resized = encoder.encode_jpeg(&jpeg_large, false).unwrap();
+                        assert!(resized.keyframe);
+                        assert_eq!(
+                            parse_vp8_keyframe_dimensions(&resized.data),
+                            Some((320, 240))
+                        );
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
     }
 }

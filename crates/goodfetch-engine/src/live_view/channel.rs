@@ -614,7 +614,6 @@ where
         }
         let webrtc_active = webrtc.is_active();
         let wake = tokio::select! {
-            biased;
             event = webrtc.poll_event(), if webrtc_active => WatchWake::WebRtc(event),
             () = viewing.changed() => WatchWake::ViewingChanged,
             message = stream.next() => match message {

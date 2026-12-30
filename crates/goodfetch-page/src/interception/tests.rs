@@ -574,3 +574,76 @@ fn take_navigation_observation_is_destructive_and_resets_to_live() {
         NavigationObservation::Live
     );
 }
+
+/// Revoking routes for a Step 4 Challenge solver Connection removes and retires
+/// every page-level and Session-level route owned by that Connection without
+/// disturbing routes owned by unrelated Connections (ADR 0033; #4400).
+#[test]
+fn revoke_routes_for_client_retires_only_matching_connection_routes_across_page_and_session() {
+    let (page, session) = page_and_session();
+    let held = hold_page(&page, &session);
+    let matcher = UrlMatcher::Glob {
+        pattern: "**/*".to_owned(),
+    };
+
+    runtime().block_on(async {
+        let env1 = TestEnv::new();
+        let env2 = TestEnv::new();
+        let (solver, engine1) = LiveRun::start(&env1).await;
+        let (other, engine2) = LiveRun::start(&env2).await;
+
+        let solver_page_route = Interception::arm(
+            Scope::Page(&held),
+            &matcher,
+            &solver.client,
+            &RequestId::Number(1),
+        )
+        .expect("page route arms");
+        let solver_session_route = Interception::arm(
+            Scope::Session(&session),
+            &matcher,
+            &solver.client,
+            &RequestId::Number(2),
+        )
+        .expect("solver session route arms");
+        let other_session_route = Interception::arm(
+            Scope::Session(&session),
+            &matcher,
+            &other.client,
+            &RequestId::Number(3),
+        )
+        .expect("unrelated session route arms");
+
+        assert!(held.has_routes_for_client(&solver.client));
+        assert!(held.has_routes_for_client(&other.client));
+
+        let revoked = held.revoke_routes_for_client(&solver.client);
+        assert_eq!(
+            revoked, 2,
+            "must revoke both page and Session solver routes"
+        );
+        assert!(!held.has_routes_for_client(&solver.client));
+        assert!(
+            held.has_routes_for_client(&other.client),
+            "unrelated Connection route must stay armed"
+        );
+
+        assert!(matches!(
+            solver_page_route.ended().now_or_never(),
+            Some(Ok(RouteEnded {}))
+        ));
+        assert!(matches!(
+            solver_session_route.ended().now_or_never(),
+            Some(Ok(RouteEnded {}))
+        ));
+        let mut other_ended = Box::pin(other_session_route.ended());
+        assert!(
+            other_ended.as_mut().now_or_never().is_none(),
+            "unrelated Connection route must stay live until closed"
+        );
+
+        drop(other_ended);
+        drop((solver, other));
+        tokio::join!(engine1, engine2);
+    });
+}

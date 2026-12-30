@@ -74,16 +74,27 @@ pub(super) struct Step4Context<'a> {
     pub(super) events: Option<&'a Events>,
 }
 
+/// Tracks the resolved SDK solver Connection and whether any route owned by
+/// that Connection was active on the page or Session before or during Step 4
+/// (ADR 0033; #4400).
+#[derive(Clone, Copy, Default)]
+struct SolverRouteAudit<'a> {
+    client: Option<&'a goodfetch_engine::client::Client>,
+    had_active_route: bool,
+}
+
 impl<'a> Step4Context<'a> {
     const fn recheck(
         self,
         identity: Option<&'a ChallengedPageIdentity>,
         challenged_response: &'a PageResponse,
+        solver_routes: SolverRouteAudit<'a>,
     ) -> RecheckContext<'a> {
         RecheckContext {
             ctx: self,
             identity,
             challenged_response,
+            solver_routes,
         }
     }
 }
@@ -154,6 +165,7 @@ struct RecheckContext<'a> {
     ctx: Step4Context<'a>,
     identity: Option<&'a ChallengedPageIdentity>,
     challenged_response: &'a PageResponse,
+    solver_routes: SolverRouteAudit<'a>,
 }
 
 impl Pages {
@@ -192,7 +204,7 @@ impl Pages {
             SolverStart::Unavailable(code) => {
                 return self
                     .finish_solver_not_passed(
-                        ctx.recheck(identity.as_ref(), doc.response),
+                        ctx.recheck(identity.as_ref(), doc.response, SolverRouteAudit::default()),
                         ladder,
                         ChallengeStepOutcome::ServiceFailed,
                         code,
@@ -215,12 +227,24 @@ impl Pages {
         doc: &mut ChallengedDocument<'_>,
         ladder: &mut ChallengeLadder,
     ) -> Result<SolverStepOutcome, CallError> {
+        let solver_client = resolved.sdk_client().cloned();
+        let pre_existing_solver_route = solver_client
+            .as_ref()
+            .is_some_and(|client| ctx.page.owner.has_routes_for_client(client));
         let settings = ctx.page.run.identity.settings().map(RunSettings::resolved);
         let plugin_timeout = Deadline::of_resolved(settings, &TIMEOUT_PLUGIN).duration();
         let window = ladder.solver_window(plugin_timeout);
         if window.duration().is_zero() {
+            let solver_routes = SolverRouteAudit {
+                client: solver_client.as_ref(),
+                had_active_route: pre_existing_solver_route,
+            };
             return self
-                .finish_solver_timeout(ctx.recheck(identity, doc.response), ladder, window)
+                .finish_solver_timeout(
+                    ctx.recheck(identity, doc.response, solver_routes),
+                    ladder,
+                    window,
+                )
                 .await;
         }
         let step_deadline = deadline_for_window(window);
@@ -244,9 +268,12 @@ impl Pages {
 
         let driver =
             ChallengeSolverDriver::new(resolved, &accounts, &ctx.page.clock, &step_deadline);
-        let solver_scope = resolved
-            .sdk_client()
+        let solver_scope = solver_client
+            .as_ref()
             .map(|client| ctx.page.owner.authorize_challenge_solver(client.clone()));
+        let revoked_routes = solver_scope
+            .as_ref()
+            .map(crate::page_owner::ChallengeSolverGuard::revoked_routes_counter);
         let answer = tokio::select! {
             biased;
             ended = ctx.page.life.wait_ended() => {
@@ -256,20 +283,30 @@ impl Pages {
             answer = driver.solve(params) => answer,
         };
         drop(solver_scope);
+        let solver_routes = SolverRouteAudit {
+            client: solver_client.as_ref(),
+            had_active_route: pre_existing_solver_route
+                || revoked_routes
+                    .is_some_and(|count| count.load(std::sync::atomic::Ordering::Acquire) > 0),
+        };
 
         match answer {
             Ok(result) => {
-                self.handle_solver_result(ctx, identity, doc, ladder, result)
+                self.handle_solver_result(ctx, identity, doc, ladder, solver_routes, result)
                     .await
             }
             Err(Failure::Refused(error)) => Ok(SolverStepOutcome::Fatal(error)),
             Err(Failure::DeadlineExceeded(_)) => {
-                self.finish_solver_timeout(ctx.recheck(identity, doc.response), ladder, window)
-                    .await
+                self.finish_solver_timeout(
+                    ctx.recheck(identity, doc.response, solver_routes),
+                    ladder,
+                    window,
+                )
+                .await
             }
             Err(failure) => {
                 self.finish_solver_not_passed(
-                    ctx.recheck(identity, doc.response),
+                    ctx.recheck(identity, doc.response, solver_routes),
                     ladder,
                     ChallengeStepOutcome::ServiceFailed,
                     failure.error().code(),
@@ -286,11 +323,15 @@ impl Pages {
         identity: Option<&ChallengedPageIdentity>,
         doc: &mut ChallengedDocument<'_>,
         ladder: &mut ChallengeLadder,
+        solver_routes: SolverRouteAudit<'_>,
         result: ChallengeSolveResult,
     ) -> Result<SolverStepOutcome, CallError> {
         if result.needs_human {
             return self
-                .handle_solver_needs_human(ctx.recheck(identity, doc.response), ladder)
+                .handle_solver_needs_human(
+                    ctx.recheck(identity, doc.response, solver_routes),
+                    ladder,
+                )
                 .await;
         }
         if result.solved {
@@ -321,7 +362,7 @@ impl Pages {
                         (&pre_solver_response, RecheckMode::StrictSameDocument)
                     };
                     self.finish_solver_not_passed(
-                        ctx.recheck(identity, probe_response),
+                        ctx.recheck(identity, probe_response, solver_routes),
                         ladder,
                         ChallengeStepOutcome::NotCleared,
                         reason,
@@ -338,7 +379,7 @@ impl Pages {
         }
         let reason = bounded_reason(result.reason.as_deref(), "not_cleared");
         self.finish_solver_not_passed(
-            ctx.recheck(identity, doc.response),
+            ctx.recheck(identity, doc.response, solver_routes),
             ladder,
             ChallengeStepOutcome::NotCleared,
             reason,
@@ -452,6 +493,14 @@ impl Pages {
             return Ok(NeedsHumanCheck::Refused("page_identity_unavailable"));
         };
         let page = recheck.ctx.page;
+        if recheck.solver_routes.had_active_route
+            || recheck
+                .solver_routes
+                .client
+                .is_some_and(|client| page.owner.has_routes_for_client(client))
+        {
+            return Ok(NeedsHumanCheck::Refused("page_dom_tampered"));
+        }
         let gen_before = page.owner.document_generation();
         let epochs_before = read_mutator_epochs(page);
         let snap = match page_reads::challenge_page_snapshot(&CdpPage::of(&page.driver)).await {
@@ -513,7 +562,12 @@ impl Pages {
             return Ok(NeedsHumanCheck::Refused("page_document_changed"));
         }
         let epochs_after = read_mutator_epochs(page);
-        if epochs_after != expected.mutator_epochs {
+        if epochs_after != expected.mutator_epochs
+            || recheck
+                .solver_routes
+                .client
+                .is_some_and(|client| page.owner.has_routes_for_client(client))
+        {
             return Ok(NeedsHumanCheck::Refused("page_dom_tampered"));
         }
         let detected_cause = detected

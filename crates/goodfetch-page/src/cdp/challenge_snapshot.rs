@@ -114,8 +114,8 @@ impl CdpPage {
     /// # Errors
     ///
     /// Returns the browser failure under `call`, or an internal protocol error
-    /// if an attached OOPIF still listed in `child_frames` detaches
-    /// mid-snapshot so Step 4 fails closed (`page_identity_unavailable`).
+    /// if any attached OOPIF detaches mid-snapshot so Step 4 fails closed
+    /// (`page_identity_unavailable`).
     pub(crate) async fn challenge_page_snapshot(
         &self,
         call: &Call,
@@ -137,7 +137,6 @@ impl CdpPage {
         }
 
         let mut live_oopifs: Vec<(String, String, TargetSession, page::FrameTree)> = Vec::new();
-        let mut gone_targets: Vec<String> = Vec::new();
         for entry in self.page.worlds().oopifs() {
             let session = TargetSession(entry.session);
             match self
@@ -154,13 +153,8 @@ impl CdpPage {
                 Err(Failure::Refused {
                     refusal: Refusal::TargetGone,
                     ..
-                }) => gone_targets.push(entry.target),
+                }) => return Err(oopif_detached_error()),
                 Err(failure) => return Err(self.page.raised(call, &failure).await),
-            }
-        }
-        for target in gone_targets {
-            if child_frames.contains_key(&target) {
-                return Err(oopif_detached_error());
             }
         }
         live_oopifs.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1163,5 +1157,107 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn loop1_oopif_target_gone_fails_closed_even_when_missing_from_main_child_frames() {
+        use goodfetch_test_support::runtime;
+        use serde_json::json;
+
+        use crate::cdp::CdpPage;
+        use crate::cdp::driver::replay;
+        use crate::errors::Call;
+        use crate::live_run::played_page;
+
+        runtime().block_on(async {
+            let (driver, mut played, mut connection) = played_page();
+            // Register a nested OOPIF whose target ID does NOT appear in `main_tree.child_frames`.
+            driver.worlds().register_oopif(
+                "S-OOPIF-NESTED".to_owned(),
+                "S-OOPIF-PARENT".to_owned(),
+                "T-OOPIF-NESTED".to_owned(),
+            );
+            let cdp = CdpPage::of(&driver);
+            let outcome = {
+                let snapshot_fut = cdp.challenge_page_snapshot(&Call::Document);
+                tokio::pin!(snapshot_fut);
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut snapshot_fut => break res,
+                        () = &mut connection => panic!("played CDP connection ended early"),
+                        cmd = played.command() => match (cmd["method"].as_str(), cmd["sessionId"].as_str()) {
+                            (Some("Page.getFrameTree"), Some("S-OOPIF-NESTED")) => {
+                                let _ = played
+                                    .send(&[json!({
+                                        "id": cmd["id"],
+                                        "sessionId": "S-OOPIF-NESTED",
+                                        "error": {
+                                            "code": -32001,
+                                            "message": "Session with given id not found",
+                                        },
+                                    })])
+                                    .await;
+                            }
+                            (Some("Page.getFrameTree"), _) => {
+                                let _ = played
+                                    .send(&[replay::answer(
+                                        &cmd,
+                                        json!({
+                                            "frameTree": {
+                                                "frame": {
+                                                    "id": replay::FRAME,
+                                                    "loaderId": "L-MAIN",
+                                                    "url": "http://127.0.0.1:18080/challenge",
+                                                    "domainAndRegistry": "127.0.0.1",
+                                                    "securityOrigin": "http://127.0.0.1:18080",
+                                                    "mimeType": "text/html",
+                                                    "secureContextType": "Secure",
+                                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                                    "gatedAPIFeatures": [],
+                                                },
+                                                "childFrames": [],
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            (Some("DOM.getDocument"), _) => {
+                                let _ = played
+                                    .send(&[replay::answer(
+                                        &cmd,
+                                        json!({
+                                            "root": {
+                                                "nodeId": 1,
+                                                "backendNodeId": 1,
+                                                "nodeType": 9,
+                                                "nodeName": "#document",
+                                                "localName": "",
+                                                "nodeValue": "",
+                                                "children": [],
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            other => panic!("unexpected CDP command: {other:?} {cmd}"),
+                        },
+                    }
+                }
+            };
+
+            drop((cdp, driver, played));
+            connection.await;
+
+            let err = outcome.expect_err(
+                "Loop 1 Page.getFrameTree Refusal::TargetGone must fail closed unconditionally",
+            );
+            assert!(
+                err.message()
+                    .contains("out-of-process child frame detached"),
+                "expected oopif_detached_error, got: {err}"
+            );
+        });
     }
 }

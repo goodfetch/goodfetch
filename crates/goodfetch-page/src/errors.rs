@@ -303,6 +303,19 @@ pub(crate) fn cancelled(by: CancelledBy, closed: ClosedValue) -> CallError {
     cancelled_for(by, closed, None)
 }
 
+/// `call_cancelled` when a Client explicitly cancelled its own in-flight call.
+pub(crate) fn cancelled_by_client() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "The call was cancelled by its Client.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
+}
+
 /// As [`cancelled`], naming `person`, whom the stopping Client acts for
 /// (ADR 0031), when known.
 fn cancelled_for(by: CancelledBy, closed: ClosedValue, person: Option<String>) -> CallError {

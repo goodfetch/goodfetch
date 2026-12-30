@@ -352,7 +352,7 @@ impl Pages {
                 .mark(&page.run.trace, &page.session, wait.page_id, injection)
                 .await;
         }
-        page.owner.record_js_evaluation();
+        page.record_js_evaluation();
         page.life
             .call(PageEvent::read(context.acts_for_model()), async {
                 let cdp = CdpPage::of(&page.driver);

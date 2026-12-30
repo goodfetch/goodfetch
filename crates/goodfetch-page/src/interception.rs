@@ -2536,6 +2536,21 @@ impl PageInterception {
             .wrapping_add(self.state.session.armed_count())
     }
 
+    /// Whether either this page or its Session currently has any live route
+    /// owned by `client`'s Connection (ADR 0033; #4400).
+    pub(crate) fn has_routes_for_client(&self, client: &Client) -> bool {
+        self.state.routes.has_client_routes(client) || self.state.session.has_client_routes(client)
+    }
+
+    /// Removes and retires every live route on this page and its Session owned
+    /// by `client`'s Connection so Step 4 solver routes cannot outlive
+    /// `solver_scope` (ADR 0033; #4400). Safe to call from `Drop`.
+    pub(crate) fn revoke_routes_for_client(&self, client: &Client) -> usize {
+        let page_revoked = self.state.routes.revoke_client_routes(client);
+        let session_revoked = self.state.session.revoke_client_routes(client);
+        page_revoked + session_revoked
+    }
+
     /// Enables CDP `Fetch` on this page if it was deferred for a clean relayed
     /// Session (#1895).
     pub(crate) async fn ensure_fetch(&self) -> Result<(), CallError> {

@@ -635,9 +635,22 @@ impl PageOwner {
     }
 
     /// Authorizes `client` as the active Step 4 Challenge solver on this Page
-    /// until the returned guard drops (ADR 0033; #4400).
+    /// until the returned guard drops, revoking any page/Session routes owned
+    /// by `client`'s Connection on drop (ADR 0033; #4400).
     pub(crate) fn authorize_challenge_solver(&self, client: Client) -> ChallengeSolverGuard {
-        self.parts.request.challenge.authorize_solver(client)
+        self.parts
+            .request
+            .challenge
+            .authorize_solver(client, self.parts.request.interception.clone())
+    }
+
+    /// Whether this Page or its Session currently holds any live route owned
+    /// by `client`'s Connection (ADR 0033; #4400).
+    pub(crate) fn has_routes_for_client(&self, client: &Client) -> bool {
+        self.parts
+            .request
+            .interception
+            .has_routes_for_client(client)
     }
 
     /// Whether `client` is the Connection of the active Step 4 Challenge
@@ -649,24 +662,6 @@ impl PageOwner {
     /// Waits until no Challenge ladder is running on this Page.
     pub(crate) async fn wait_until_challenge_idle(&self) {
         self.parts.request.challenge.wait_until_idle().await;
-    }
-
-    /// Records that a caller-supplied JavaScript evaluation started on this
-    /// Page, across either `World::Main` or `World::Isolated` (ADR 0033; #4400).
-    pub(crate) fn record_js_evaluation(&self) {
-        self.parts
-            .request
-            .js_evaluations
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
-
-    /// Returns the lock-free monotonic count of caller-supplied JavaScript
-    /// evaluations started on this Page (ADR 0033; #4400).
-    pub(crate) fn js_evaluation_generation(&self) -> u64 {
-        self.parts
-            .request
-            .js_evaluations
-            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     // ── Consent prompt walls ────────────────────────────────────────────────

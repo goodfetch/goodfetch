@@ -493,10 +493,6 @@ fn spare_release_activation_and_close_parts_unify_page_owner_lifecycle() {
             .enter_challenge()
             .expect("challenge gate should be idle before enter");
         assert!(page.is_challenge_active());
-        assert_eq!(page.js_evaluation_generation(), 0);
-        page.record_js_evaluation();
-        page.record_js_evaluation();
-        assert_eq!(page.js_evaluation_generation(), 2);
         assert_eq!(page.record_recovery_attempt(3), Some(1));
         page.put_wall_ask(crate::wall_state::WallAsk {
             domain: "example.test".to_owned(),
@@ -865,6 +861,108 @@ fn challenge_solver_scope_authorizes_solver_connection_without_allowing_reentry(
         }
         drop(live1);
         drop(live2);
+        drop((driver, played));
+        tokio::join!(engine1, engine2, connection);
+    });
+}
+
+/// Dropping `ChallengeSolverGuard` (`solver_scope`) clears solver authorization
+/// and revokes every page-scoped and Session-scoped route owned by the solver's
+/// Connection while leaving unrelated Connections' routes intact (ADR 0033; #4400).
+#[test]
+fn dropping_challenge_solver_guard_revokes_solver_page_and_session_routes_only() {
+    use futures_util::FutureExt as _;
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use goodfetch_protocol::page::route::{RouteEnded, UrlMatcher};
+
+    use crate::interception::{Interception, Scope};
+
+    let page_id = PageId("page-solver-route-revoke".to_owned());
+
+    runtime().block_on(async {
+        let env1 = TestEnv::new();
+        let env2 = TestEnv::new();
+        let (solver, mut engine1): (LiveRun, Served) = LiveRun::start(&env1).await;
+        let (other, mut engine2): (LiveRun, Served) = LiveRun::start(&env2).await;
+        let (driver, played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let session_interception = session_side();
+        let start = parts(
+            (&cell, &driver, &solver),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &solver),
+                hold_serving(&cell.subscribe(), &session_interception),
+            ),
+        );
+
+        let body = async {
+            let session = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session, session.child()),
+                &tracing::Span::none(),
+                (start, GestureOrder::new().0),
+                page_closed(&page_id),
+                &Metrics::default(),
+            );
+            let matcher = UrlMatcher::Glob {
+                pattern: "**/*".to_owned(),
+            };
+            let _ladder_guard = owner.enter_challenge().expect("challenge enters");
+            let solver_guard = owner.authorize_challenge_solver(solver.client.clone());
+            let revoked = solver_guard.revoked_routes_counter();
+
+            let solver_page_route = owner
+                .arm_route(&matcher, &solver.client, &RequestId::Number(1))
+                .expect("solver page route arms");
+            let solver_session_route = Interception::arm(
+                Scope::Session(&session_interception),
+                &matcher,
+                &solver.client,
+                &RequestId::Number(2),
+            )
+            .expect("solver session route arms");
+            let other_session_route = Interception::arm(
+                Scope::Session(&session_interception),
+                &matcher,
+                &other.client,
+                &RequestId::Number(3),
+            )
+            .expect("unrelated session route arms");
+
+            assert!(owner.has_routes_for_client(&solver.client));
+            assert!(owner.has_routes_for_client(&other.client));
+
+            drop(solver_guard);
+
+            assert!(!owner.is_authorized_challenge_solver(&solver.client));
+            assert_eq!(revoked.load(std::sync::atomic::Ordering::Acquire), 2);
+            assert!(!owner.has_routes_for_client(&solver.client));
+            assert!(owner.has_routes_for_client(&other.client));
+            assert!(matches!(
+                solver_page_route.ended().now_or_never(),
+                Some(Ok(RouteEnded {}))
+            ));
+            assert!(matches!(
+                solver_session_route.ended().now_or_never(),
+                Some(Ok(RouteEnded {}))
+            ));
+            let mut other_ended = Box::pin(other_session_route.ended());
+            assert!(other_ended.as_mut().now_or_never().is_none());
+            drop(other_ended);
+
+            session.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = body => {}
+            () = &mut engine1 => panic!("engine1 ended before test"),
+            () = &mut engine2 => panic!("engine2 ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(solver);
+        drop(other);
         drop((driver, played));
         tokio::join!(engine1, engine2, connection);
     });

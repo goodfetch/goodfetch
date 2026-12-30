@@ -59,7 +59,7 @@ pub(super) fn read_mutator_epochs(page: &OpenPage) -> PageMutatorEpochs {
         init_scripts: page.owner.init_script_generation(),
         routes: page.owner.route_generation(),
         external_drivers: page.driver.other_code_generation(),
-        js_evaluations: page.owner.js_evaluation_generation(),
+        js_evaluations: page.js_evaluation_generation(),
         session_pages: page.session_pages_generation(),
     }
 }

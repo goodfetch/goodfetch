@@ -510,6 +510,7 @@ impl Sessions {
             in_browser: Arc::new(in_browser),
             open_popups: super::new_popup_counter(),
             session_pages_opened: open.pages.pages_opened_counter(),
+            session_js_evaluations: open.pages.js_evaluations_counter(),
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
             lend_teardown: open.lend_teardown.clone(),

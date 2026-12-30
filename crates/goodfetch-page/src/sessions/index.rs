@@ -239,6 +239,13 @@ impl Index {
         Ok(Arc::clone(&self.entries().reached(identity)?.default))
     }
 
+    /// The default Session ID of `run_id`, if already initialized.
+    pub(super) fn default_session_id(&self, run_id: &RunId) -> Option<SessionId> {
+        let entries = self.entries();
+        let position = entries.runs.get(run_id)?.default.get().copied()?;
+        Some(session_id(run_id, position))
+    }
+
     /// Whether the pooled Session `pooled` in `run_id` has initialized its
     /// browser context.
     pub(super) fn is_pool_session_open(&self, run_id: &RunId, pooled: &SessionId) -> bool {
@@ -815,6 +822,10 @@ pub(super) struct HeldPages {
     /// Lock-free monotonic count of pages and popups opened in this Session,
     /// shared with open pages for Step 4 handover checks (ADR 0033; #4400).
     pages_opened: Arc<crate::sync::AtomicU64>,
+    /// Lock-free monotonic count of caller-supplied JavaScript evaluations
+    /// started on any page of this Session, shared with open pages for Step 4
+    /// handover checks (ADR 0033; #4400).
+    js_evaluations: Arc<crate::sync::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -832,6 +843,7 @@ impl HeldPages {
             held: crate::sync::Mutex::owned(Held::default(), owner),
             login: Arc::default(),
             pages_opened: Arc::new(crate::sync::AtomicU64::new(0)),
+            js_evaluations: Arc::new(crate::sync::AtomicU64::new(0)),
         }
     }
 
@@ -839,6 +851,12 @@ impl HeldPages {
     /// Session (ADR 0033; #4400).
     pub(super) fn pages_opened_counter(&self) -> Arc<crate::sync::AtomicU64> {
         Arc::clone(&self.pages_opened)
+    }
+
+    /// Shared lock-free monotonic counter of caller-supplied JavaScript
+    /// evaluations started on any page of this Session (ADR 0033; #4400).
+    pub(super) fn js_evaluations_counter(&self) -> Arc<crate::sync::AtomicU64> {
+        Arc::clone(&self.js_evaluations)
     }
 
     /// Records that a page or popup opened in this Session (ADR 0033; #4400).

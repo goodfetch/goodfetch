@@ -331,7 +331,7 @@ pub(super) async fn page_after_challenge_idle(
 /// while letting the authorized Step 4 Challenge solver through immediately so
 /// solver-side `session.route` mutations remain tracked by `PageMutatorEpochs`
 /// (ADR 0033; #4400).
-async fn session_interception_after_challenge_idle(
+pub(crate) async fn session_interception_after_challenge_idle(
     sessions: &Sessions,
     session_id: &SessionId,
     context: &CallContext,
@@ -346,7 +346,6 @@ async fn session_interception_after_challenge_idle(
             () = context.cancelled() => {
                 return Err(crate::browser_host::cancelled_by_client());
             }
-            _ended = blocking.life.wait_ended() => {}
             () = blocking.owner.wait_until_challenge_idle() => {}
         }
     }
@@ -997,6 +996,9 @@ fn with_session_handlers(
                 let sessions = paging.clone();
                 let code_sources = paging_sources.clone();
                 async move {
+                    sessions
+                        .wait_until_challenge_idle(&params.session_id, &context)
+                        .await?;
                     let opened = Box::pin(sessions.new_page(
                         &params.session_id,
                         &params.settings,
@@ -1335,6 +1337,12 @@ async fn open_default_page(
         return serde_json::from_value::<PageOpened>(opened).map_err(|error| {
             CallError::protocol(ProtocolFailure::InternalError, error.to_string())
         });
+    }
+    if let Some(default_session) = pages.sessions.default_session_id(&params.run_id) {
+        pages
+            .sessions
+            .wait_until_challenge_idle(&default_session, &context)
+            .await?;
     }
     let opened = Box::pin(pages.sessions.new_default_page(
         &params.run_id,
@@ -2466,7 +2474,7 @@ async fn admit_navigation(
         egress::Destination::JavaScript => {
             let document = page_reads::document_url(&CdpPage::of(&page.driver)).await?;
             page.owner.judge_javascript_navigation(url, &document)?;
-            page.owner.record_js_evaluation();
+            page.record_js_evaluation();
             Ok(None)
         }
         egress::Destination::Network if charge == Charge::OneRequest => {
@@ -3771,7 +3779,7 @@ impl Pages {
                 .await;
         }
         page.sending(operation).await?;
-        page.owner.record_js_evaluation();
+        page.record_js_evaluation();
         let locator_ref = crate::locator::LocatorRef::of(locator);
         let returns = page
             .life
@@ -3823,7 +3831,7 @@ impl Pages {
                 .await;
         }
         page.sending(operation).await?;
-        page.owner.record_js_evaluation();
+        page.record_js_evaluation();
         let returns = page
             .life
             .call(PageEvent::read(context.acts_for_model()), async {

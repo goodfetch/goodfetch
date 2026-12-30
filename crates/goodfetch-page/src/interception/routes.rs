@@ -106,10 +106,14 @@ impl Route {
     }
 
     /// Ends its subscription without a failure, as its page's request part
-    /// is replaced.
+    /// is replaced or a Step 4 Challenge solver scope drops. Safe to call
+    /// from `Drop`.
     fn retire(&self) {
-        let retired = std::mem::replace(&mut *lock(&self.failed), Failed::Retired);
-        drop(retired);
+        if let Some(mut failed) = self.failed.lock_on_drop() {
+            let retired = std::mem::replace(&mut *failed, Failed::Retired);
+            drop(failed);
+            drop(retired);
+        }
     }
 }
 
@@ -194,6 +198,38 @@ impl RouteTable {
         for route in earlier {
             route.retire();
         }
+    }
+
+    /// Whether this table currently holds any live route owned by `client`'s
+    /// Connection (ADR 0033; #4400).
+    pub(super) fn has_client_routes(&self, client: &Client) -> bool {
+        lock(&self.routes)
+            .iter()
+            .any(|route| route.client.same_connection(client))
+    }
+
+    /// Removes and retires every live route in this table owned by `client`'s
+    /// Connection so Step 4 solver routes cannot outlive `solver_scope`
+    /// (ADR 0033; #4400). Safe to call from `Drop`; returns how many routes
+    /// were revoked.
+    pub(super) fn revoke_client_routes(&self, client: &Client) -> usize {
+        let mut revoked = Vec::new();
+        if let Some(mut routes) = self.routes.lock_on_drop() {
+            let mut kept = Vec::with_capacity(routes.len());
+            for route in routes.drain(..) {
+                if route.client.same_connection(client) {
+                    revoked.push(route);
+                } else {
+                    kept.push(route);
+                }
+            }
+            *routes = kept;
+        }
+        let count = revoked.len();
+        for route in revoked {
+            route.retire();
+        }
+        count
     }
 
     /// Whether it closed.

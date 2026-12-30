@@ -161,7 +161,7 @@ use crate::document_request::{DocumentRequest, Unread};
 use crate::egress_relay::{self, EgressRelay};
 use crate::emulation::{self, SessionEmulation};
 pub(crate) use crate::errors::page_closed;
-use crate::errors::{cancelled, invalid_transition, run_stopped};
+use crate::errors::{cancelled, cancelled_by_client, invalid_transition, run_stopped};
 use crate::fingerprint_method::FingerprintPlan;
 use crate::hiding::SessionHiding;
 use crate::human_input;
@@ -975,18 +975,18 @@ struct SessionPopups {
 }
 
 impl PopupHandler for SessionPopups {
+    fn note_page_attach(&self) {
+        self.pages_opened
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let held = self.held.clone();
-        let pages_opened = Arc::clone(&self.pages_opened);
         Box::pin(async move {
-            let matched = match held {
+            match held {
                 Some(held) => held.0.lock().await.contains(&opener),
                 None => true,
-            };
-            if matched {
-                pages_opened.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
-            matched
         })
     }
 
@@ -1326,6 +1326,9 @@ pub(crate) struct OpenPageInner {
     /// Lock-free monotonic count of pages and popups opened in this page's
     /// Session (ADR 0033; #4400).
     session_pages_opened: Arc<crate::sync::AtomicU64>,
+    /// Lock-free monotonic count of caller-supplied JavaScript evaluations
+    /// started on any page of this page's Session (ADR 0033; #4400).
+    session_js_evaluations: Arc<crate::sync::AtomicU64>,
     /// When this page is a popup, decrements its opener's `open_popups` on drop.
     _popup_of: Option<Arc<PopupOfOpener>>,
     /// The `Page.addScriptToEvaluateOnNewDocument` identifier for
@@ -1598,6 +1601,21 @@ impl OpenPage {
     /// this page's Session (ADR 0033; #4400).
     pub(crate) fn session_pages_generation(&self) -> u64 {
         self.session_pages_opened
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records that a caller-supplied JavaScript evaluation started on any
+    /// page of this Session, across either `World::Main` or `World::Isolated`
+    /// (ADR 0033; #4400).
+    pub(crate) fn record_js_evaluation(&self) {
+        self.session_js_evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Returns the lock-free monotonic count of caller-supplied JavaScript
+    /// evaluations started on any page of this Session (ADR 0033; #4400).
+    pub(crate) fn js_evaluation_generation(&self) -> u64 {
+        self.session_js_evaluations
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -2617,6 +2635,7 @@ impl Sessions {
             ));
         }
         let session = session_id(run.identity.id(), position);
+        self.wait_until_challenge_idle(&session, context).await?;
         Box::pin(self.new_page(
             &session,
             settings,
@@ -4542,6 +4561,33 @@ impl Sessions {
                     && !page.owner.is_authorized_challenge_solver(client)
             })
             .map(|(_, page)| page)
+    }
+
+    /// Returns the default Session ID of `run_id`, if already initialized.
+    pub(crate) fn default_session_id(&self, run_id: &RunId) -> Option<SessionId> {
+        self.index.default_session_id(run_id)
+    }
+
+    /// Waits until every page of `session` running a Challenge ladder for
+    /// another Connection has finished, while letting the authorized Step 4
+    /// Challenge solver through immediately (ADR 0033; #4400).
+    pub(crate) async fn wait_until_challenge_idle(
+        &self,
+        session: &SessionId,
+        context: &CallContext,
+    ) -> Result<(), CallError> {
+        loop {
+            let Some(blocking) = self.active_challenge_blocker(session, context.client()) else {
+                return Ok(());
+            };
+            tokio::select! {
+                biased;
+                () = context.cancelled() => {
+                    return Err(cancelled_by_client());
+                }
+                () = blocking.owner.wait_until_challenge_idle() => {}
+            }
+        }
     }
 
     /// Retires the Session a crawl's Session pool names `pooled` in the

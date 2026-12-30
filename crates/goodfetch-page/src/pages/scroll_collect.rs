@@ -63,7 +63,7 @@ impl Collection<'_> {
     /// Reads every match once through the program's page function.
     async fn read(&self) -> Result<Collected, CallError> {
         let operation = LOCATOR_SCROLL_COLLECT.name;
-        self.page.owner.record_js_evaluation();
+        self.page.record_js_evaluation();
         if self.locator.frames.is_empty() {
             let returns = self
                 .page

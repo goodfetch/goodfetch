@@ -29,8 +29,11 @@ pub(super) enum AttachDisposition<H> {
     /// Attached by the engine itself (not waiting for debugger): keep the
     /// session untouched.
     OwnTarget,
-    /// Not owned by any followed Session: let it run and detach.
-    LetGo,
+    /// Not owned by any followed Session as a popup or lent tab: let it run
+    /// and detach, carrying any Session handlers following the target's
+    /// browser context so they can record the non-`OwnTarget` page attach
+    /// (ADR 0033; #4400).
+    LetGo { handlers: Vec<H> },
     /// A popup opened by a page in a followed browser context, with every
     /// live Session handler currently following that context.
     Popup {
@@ -336,7 +339,7 @@ impl<H> Popups<H> {
 
 impl<H: Clone> Popups<H> {
     /// All registered live popup handlers for `context`.
-    fn handlers_of(&self, context: &browser::BrowserContextID) -> Vec<H> {
+    pub(super) fn handlers_of(&self, context: &browser::BrowserContextID) -> Vec<H> {
         lock(&self.contexts)
             .get(context)
             .map(|handlers| handlers.values().cloned().collect())
@@ -363,12 +366,14 @@ impl<H: Clone> Popups<H> {
             return AttachDisposition::OwnTarget;
         }
         let Some(context) = info.browser_context_id.as_ref() else {
-            return AttachDisposition::LetGo;
+            return AttachDisposition::LetGo {
+                handlers: Vec::new(),
+            };
         };
         if let Some(opener) = info.opener_id.as_ref() {
             let handlers = self.handlers_of(context);
             if handlers.is_empty() {
-                return AttachDisposition::LetGo;
+                return AttachDisposition::LetGo { handlers };
             }
             return AttachDisposition::Popup {
                 opener: TargetId(opener.clone()),
@@ -399,7 +404,9 @@ impl<H: Clone> Popups<H> {
                 Ok(entry) => {
                     let Some(handler) = entry.handler.or_else(|| self.fallback_handler(context))
                     else {
-                        return AttachDisposition::LetGo;
+                        return AttachDisposition::LetGo {
+                            handlers: self.handlers_of(context),
+                        };
                     };
                     return AttachDisposition::LentTab {
                         opener: entry.opener,
@@ -410,10 +417,16 @@ impl<H: Clone> Popups<H> {
                 }
                 Err(true) => {
                     if rx.changed().await.is_err() {
-                        return AttachDisposition::LetGo;
+                        return AttachDisposition::LetGo {
+                            handlers: self.handlers_of(context),
+                        };
                     }
                 }
-                Err(false) => return AttachDisposition::LetGo,
+                Err(false) => {
+                    return AttachDisposition::LetGo {
+                        handlers: self.handlers_of(context),
+                    };
+                }
             }
         }
     }
@@ -515,7 +528,7 @@ mod tests {
             let session = TargetSession("sess-other".into());
             let disposition = popups.resolve_attach(&info, &session, true).await;
 
-            assert!(matches!(disposition, AttachDisposition::LetGo));
+            assert!(matches!(disposition, AttachDisposition::LetGo { .. }));
         });
     }
 
@@ -549,7 +562,7 @@ mod tests {
                 loan_fut.await,
                 AttachDisposition::LentTab { opener, .. } if opener == TargetId("lent-1".into())
             ));
-            assert!(matches!(other_fut.await, AttachDisposition::LetGo));
+            assert!(matches!(other_fut.await, AttachDisposition::LetGo { .. }));
         });
     }
 
@@ -577,13 +590,13 @@ mod tests {
             let second = popups
                 .resolve_attach(&loan_info, &TargetSession("sess-2".into()), true)
                 .await;
-            assert!(matches!(second, AttachDisposition::LetGo));
+            assert!(matches!(second, AttachDisposition::LetGo { .. }));
 
             let other_info = page_target("other-owner-tab", "default-ctx");
             let other = popups
                 .resolve_attach(&other_info, &TargetSession("sess-3".into()), true)
                 .await;
-            assert!(matches!(other, AttachDisposition::LetGo));
+            assert!(matches!(other, AttachDisposition::LetGo { .. }));
         });
     }
 
@@ -604,14 +617,14 @@ mod tests {
             tokio::pin!(fut);
             assert!(fut.as_mut().now_or_never().is_none());
             drop(create_drop);
-            assert!(matches!(fut.await, AttachDisposition::LetGo));
+            assert!(matches!(fut.await, AttachDisposition::LetGo { .. }));
 
             let create_none = scope.begin_create();
             let fut_none = popups.resolve_attach(&info, &session, true);
             tokio::pin!(fut_none);
             assert!(fut_none.as_mut().now_or_never().is_none());
             let _ = create_none.finish(None);
-            assert!(matches!(fut_none.await, AttachDisposition::LetGo));
+            assert!(matches!(fut_none.await, AttachDisposition::LetGo { .. }));
         });
     }
 
@@ -658,7 +671,7 @@ mod tests {
                 loan2_fut.await,
                 AttachDisposition::LentTab { opener, .. } if opener == TargetId("lent-1".into())
             ));
-            assert!(matches!(other_fut.await, AttachDisposition::LetGo));
+            assert!(matches!(other_fut.await, AttachDisposition::LetGo { .. }));
         });
     }
 
@@ -688,7 +701,7 @@ mod tests {
                     true,
                 )
                 .await;
-            assert!(matches!(gone, AttachDisposition::LetGo));
+            assert!(matches!(gone, AttachDisposition::LetGo { .. }));
 
             let kept = popups
                 .resolve_attach(
@@ -766,6 +779,45 @@ mod tests {
                 after_close,
                 AttachDisposition::Popup { handlers, .. } if handlers == vec!["session-2"]
             ));
+        });
+    }
+
+    #[test]
+    fn openerless_attach_in_followed_context_carries_handlers_while_unfollowed_and_own_do_not() {
+        runtime().block_on(async {
+            let popups = Popups::<&'static str>::default();
+            let ctx = "followed-ctx".to_owned();
+            popups.follow(&ctx, SessionKey(1), "session-1");
+            popups.follow(&ctx, SessionKey(2), "session-2");
+
+            // Openerless attach (e.g. middle-click) in a followed context returns all handlers.
+            let middle_click = page_target("middle-tab", "followed-ctx");
+            let disp = popups
+                .resolve_attach(&middle_click, &TargetSession("sess-mid".into()), true)
+                .await;
+            assert!(matches!(
+                disp,
+                AttachDisposition::LetGo { handlers } if handlers == vec!["session-1", "session-2"]
+            ));
+
+            // Openerless attach in an unfollowed context carries no handlers.
+            let other_ctx = page_target("other-tab", "unfollowed-ctx");
+            let other_disp = popups
+                .resolve_attach(&other_ctx, &TargetSession("sess-other".into()), true)
+                .await;
+            assert!(matches!(
+                other_disp,
+                AttachDisposition::LetGo { handlers } if handlers.is_empty()
+            ));
+
+            // Engine-initiated OwnTarget attach is classified as OwnTarget (not counted).
+            let own_target = page_target("own-tab", "followed-ctx");
+            let guard = popups.begin_attaching(&own_target.target_id);
+            guard.finish(Some("sess-own"));
+            let own_disp = popups
+                .resolve_attach(&own_target, &TargetSession("sess-own".into()), false)
+                .await;
+            assert!(matches!(own_disp, AttachDisposition::OwnTarget));
         });
     }
 }

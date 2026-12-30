@@ -267,6 +267,12 @@ const MODEL_SESSION_PROXY_ISOLATION: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const CHALLENGE_IDLE_AND_SESSION_JS_EVAL: Operation = Operation {
+    name: "test.challenge_idle_and_session_js_eval",
+    description: "Verifies current_thread session_interception_after_challenge_idle does not livelock on ended blocking.life, wait_until_challenge_idle gates unrelated callers, and js_evaluations is Session-wide.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -952,6 +958,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &MODEL_SESSION_PROXY_ISOLATION,
                     model_session_proxy_isolation,
+                ))
+                .with_handler(Handler::new(
+                    &CHALLENGE_IDLE_AND_SESSION_JS_EVAL,
+                    challenge_idle_and_session_js_eval,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -7889,4 +7899,168 @@ fn membership_table_panic_notifies_state_owner_and_blocks_later_reads() {
         "subsequent reads must panic instead of reading interrupted membership state"
     );
     rt.block_on(owner.stop());
+}
+
+async fn challenge_idle_and_session_js_eval(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use futures_util::FutureExt as _;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "security": { "raw_cdp_egress_proxy": false }
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+
+    let p1 = sessions
+        .new_default_page(&run_id, &Map::new(), None, &context)
+        .await?;
+    let default_session = p1.session_id.clone();
+    assert_eq!(
+        sessions.default_session_id(&run_id),
+        Some(default_session.clone())
+    );
+    let p2 = sessions
+        .new_page(
+            &default_session,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let s2 = sessions
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let p3 = sessions
+        .new_page(
+            &s2.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+
+    let page1 = sessions.page_raw(&p1.page_id).expect("page1 open");
+    let page2 = sessions.page_raw(&p2.page_id).expect("page2 open");
+    let page3 = sessions.page_raw(&p3.page_id).expect("page3 open");
+
+    // Blocker 2: Session-wide `js_evaluations` shared across sibling pages of one Session.
+    assert_eq!(page1.js_evaluation_generation(), 0);
+    assert_eq!(page2.js_evaluation_generation(), 0);
+    assert_eq!(page3.js_evaluation_generation(), 0);
+    page2.record_js_evaluation();
+    let p1_after_p2 = page1.js_evaluation_generation();
+    let p2_after_p2 = page2.js_evaluation_generation();
+    let p3_after_p2 = page3.js_evaluation_generation();
+
+    // Blocker 3(b): `wait_until_challenge_idle` parks non-solver callers until
+    // the Challenge ladder finishes while letting the authorized solver pass.
+    let ladder_guard = page1.owner.enter_challenge().expect("challenge enters");
+    let parked_wait = sessions.wait_until_challenge_idle(&default_session, &context);
+    tokio::pin!(parked_wait);
+    let unrelated_parked = parked_wait.as_mut().now_or_never().is_none();
+    let solver_guard = page1
+        .owner
+        .authorize_challenge_solver(context.client().clone());
+    let solver_passed = sessions
+        .wait_until_challenge_idle(&default_session, &context)
+        .now_or_never()
+        .is_some_and(|res| res.is_ok());
+    drop(solver_guard);
+    drop(ladder_guard);
+    parked_wait.await?;
+
+    // Blocker 1: on a `current_thread` runtime, if `blocking.life` has already
+    // ended BEFORE `InChallengeGuard` drops, `session_interception_after_challenge_idle`
+    // must yield cleanly on `wait_until_challenge_idle()` instead of busy-spinning.
+    let ladder_guard2 = page1.owner.enter_challenge().expect("challenge re-enters");
+    let _ = page1.life.end(&Ending::Closed(
+        goodfetch_protocol::connection::ClosedValue::Page,
+    ));
+    let releaser = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        drop(ladder_guard2);
+    });
+    let interception_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::pages::session_interception_after_challenge_idle(
+            &sessions,
+            &default_session,
+            &context,
+        ),
+    )
+    .await
+    .expect("session_interception_after_challenge_idle must not livelock on current_thread");
+    releaser.await.expect("releaser finishes");
+    let interception_ok = interception_res.is_ok();
+
+    let_go(&run).await;
+    fake.shutdown();
+    Ok(json!({
+        "p1_after_p2": p1_after_p2,
+        "p2_after_p2": p2_after_p2,
+        "p3_after_p2": p3_after_p2,
+        "unrelated_parked": unrelated_parked,
+        "solver_passed": solver_passed,
+        "interception_ok": interception_ok,
+    }))
+}
+
+/// Proves Blockers 1, 2, and 3(b) deterministically on a `current_thread`
+/// runtime without launching Chromium (ADR 0033; #4400).
+#[test]
+fn challenge_idle_avoids_current_thread_livelock_gates_new_page_and_shares_session_js_evals() {
+    let env = TestEnv::new();
+    let [reply] = calls_on(
+        &env,
+        [(
+            "test.challenge_idle_and_session_js_eval",
+            json!({ "run_id": "challenge-r6-unit" }),
+        )],
+        false,
+    );
+    assert_eq!(
+        reply["result"],
+        json!({
+            "p1_after_p2": 1,
+            "p2_after_p2": 1,
+            "p3_after_p2": 0,
+            "unrelated_parked": true,
+            "solver_passed": true,
+            "interception_ok": true,
+        }),
+        "{reply}"
+    );
 }

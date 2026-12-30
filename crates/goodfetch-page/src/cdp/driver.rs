@@ -181,6 +181,11 @@ impl AttachedTarget {
 /// What a browser context's Session does with a page target one of the
 /// context's pages opened, before it runs.
 pub(crate) trait PopupHandler: Send + Sync {
+    /// Records that a non-`OwnTarget` page target attached in this Session's
+    /// followed browser context (even with `opener_id: None`, e.g. middle-click),
+    /// before asynchronous adoption or let-go finishes (ADR 0033; #4400).
+    fn note_page_attach(&self) {}
+
     /// Whether the page whose target is `opener` is, or was, one of the
     /// Session's: only such a page's popups are the Session's.
     fn holds(&self, opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -1643,30 +1648,43 @@ impl Browser {
         }
     }
 
-    /// Handles a newly attached page target: hands a Session's popup (or lent
-    /// tab) to its Session before letting it run, closes it if not taken in,
-    /// leaves engine-attached targets untouched, and lets any other page target
-    /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
-    async fn handle_popup_attach(self, attached: target::AttachedToTargetEvent) {
-        let session = TargetSession(attached.session_id);
-        let mut waiting = attached.waiting_for_debugger;
-        let info = attached.target_info;
-        let (opener, handler, context, adopted) = match self
+    /// Classifies a newly attached page target, notifies every followed
+    /// Session handler in its browser context of any non-`OwnTarget` page
+    /// attach, and returns the handler adopting the target (or `None` after
+    /// letting unowned targets go; ADR 0033, ADR 0056, ADR 0085, ADR 0089).
+    async fn resolve_popup_attach(
+        &self,
+        info: &target::TargetInfo,
+        session: &TargetSession,
+        waiting: bool,
+    ) -> Option<(
+        TargetId,
+        OnPopup,
+        browser::BrowserContextID,
+        Option<tokio::sync::oneshot::Sender<Option<TargetSession>>>,
+    )> {
+        match self
             .state
             .popups
-            .resolve_attach(&info, &session, waiting)
+            .resolve_attach(info, session, waiting)
             .await
         {
-            AttachDisposition::OwnTarget => return,
-            AttachDisposition::LetGo => {
-                self.let_go_target(&session, waiting).await;
-                return;
+            AttachDisposition::OwnTarget => None,
+            AttachDisposition::LetGo { handlers } => {
+                for handler in &handlers {
+                    handler.note_page_attach();
+                }
+                self.let_go_target(session, waiting).await;
+                None
             }
             AttachDisposition::Popup {
                 opener,
                 handlers,
                 context,
             } => {
+                for handler in &handlers {
+                    handler.note_page_attach();
+                }
                 let mut matched = None;
                 for candidate in handlers {
                     if candidate.holds(opener.clone()).await {
@@ -1675,17 +1693,37 @@ impl Browser {
                     }
                 }
                 let Some(handler) = matched else {
-                    self.let_go_target(&session, waiting).await;
-                    return;
+                    self.let_go_target(session, waiting).await;
+                    return None;
                 };
-                (opener, handler, context, None)
+                Some((opener, handler, context, None))
             }
             AttachDisposition::LentTab {
                 opener,
                 handler,
                 context,
                 adopted,
-            } => (opener, handler, context, Some(adopted)),
+            } => {
+                for followed in self.state.popups.handlers_of(&context) {
+                    followed.note_page_attach();
+                }
+                Some((opener, handler, context, Some(adopted)))
+            }
+        }
+    }
+
+    /// Handles a newly attached page target: hands a Session's popup (or lent
+    /// tab) to its Session before letting it run, closes it if not taken in,
+    /// leaves engine-attached targets untouched, and lets any other page target
+    /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
+    async fn handle_popup_attach(self, attached: target::AttachedToTargetEvent) {
+        let session = TargetSession(attached.session_id);
+        let mut waiting = attached.waiting_for_debugger;
+        let info = attached.target_info;
+        let Some((opener, handler, context, adopted)) =
+            self.resolve_popup_attach(&info, &session, waiting).await
+        else {
+            return;
         };
         let target = info.target_id.clone();
         let emulation = if self.launched {
@@ -6161,6 +6199,141 @@ mod lent_tests {
                 methods.iter().any(|m| m == "Target.closeTarget"),
                 "rejected noopener popup must be closed via Target.closeTarget: {methods:?}"
             );
+        });
+    }
+
+    /// A non-`OwnTarget` page attach with `opener_id: None` (e.g. middle-click)
+    /// in a followed `BrowserContextID` notifies the Session's `PopupHandler`
+    /// via `note_page_attach()` before letting the target go, while an
+    /// `OwnTarget` attach does not (ADR 0033; #4400).
+    #[test]
+    fn openerless_page_attach_in_followed_context_notifies_handler_before_let_go() {
+        struct CountingPopupHandler {
+            attaches: Arc<crate::sync::AtomicU64>,
+        }
+
+        impl PopupHandler for CountingPopupHandler {
+            fn note_page_attach(&self) {
+                self.attaches.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn holds(&self, _opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+                Box::pin(async { false })
+            }
+
+            fn take_in(
+                &self,
+                _target: AttachedTarget,
+                _opener: TargetId,
+            ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+                Box::pin(async { false })
+            }
+
+            fn take_in_lent(
+                &self,
+                _target: AttachedTarget,
+                _lent_page: TargetId,
+            ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+                Box::pin(async { false })
+            }
+        }
+
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let opener_page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&opener_page.browser.shared));
+            let attaches = Arc::new(crate::sync::AtomicU64::new(0));
+            let handler: OnPopup = Arc::new(CountingPopupHandler {
+                attaches: Arc::clone(&attaches),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+
+            let own_target_id = "OWN-TAB".to_owned();
+            let own_guard = browser.state.popups.begin_attaching(&own_target_id);
+            own_guard.finish(Some("S-OWN"));
+            let own_attached = target::AttachedToTargetEvent {
+                session_id: "S-OWN".to_owned(),
+                target_info: target::TargetInfo {
+                    target_id: own_target_id,
+                    r#type: "page".to_owned(),
+                    title: String::new(),
+                    url: "about:blank".to_owned(),
+                    attached: true,
+                    opener_id: None,
+                    can_access_opener: false,
+                    opener_frame_id: None,
+                    parent_frame_id: None,
+                    parent_id: None,
+                    browser_context_id: Some("context".to_owned()),
+                    subtype: None,
+                    embedder_data: None,
+                },
+                waiting_for_debugger: false,
+            };
+            let middle_click_attached = target::AttachedToTargetEvent {
+                session_id: "S-MID".to_owned(),
+                target_info: target::TargetInfo {
+                    target_id: "MID-TAB".to_owned(),
+                    r#type: "page".to_owned(),
+                    title: String::new(),
+                    url: "http://127.0.0.1:18080/middle".to_owned(),
+                    attached: true,
+                    opener_id: None,
+                    can_access_opener: false,
+                    opener_frame_id: None,
+                    parent_frame_id: None,
+                    parent_id: None,
+                    browser_context_id: Some("context".to_owned()),
+                    subtype: None,
+                    embedder_data: None,
+                },
+                waiting_for_debugger: true,
+            };
+
+            let (_, (), saw_at_let_go) = tokio::join!(
+                driver.run(),
+                async {
+                    browser.clone().handle_popup_attach(own_attached).await;
+                    assert_eq!(
+                        attaches.load(Ordering::Acquire),
+                        0,
+                        "OwnTarget attach must not bump pages_opened"
+                    );
+                    browser
+                        .clone()
+                        .handle_popup_attach(middle_click_attached)
+                        .await;
+                    drop(browser);
+                    drop(opener_page);
+                },
+                async {
+                    let run_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("expected Runtime.runIfWaitingForDebugger");
+                    assert_eq!(run_cmd["method"], json!("Runtime.runIfWaitingForDebugger"));
+                    let count_before_unpause = attaches.load(Ordering::Acquire);
+                    played.send(&[session_answer(&run_cmd, &json!({}))]).await;
+
+                    let detach_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("expected Target.detachFromTarget");
+                    assert_eq!(detach_cmd["method"], json!("Target.detachFromTarget"));
+                    played
+                        .send(&[browser_answer(&detach_cmd, &json!({}))])
+                        .await;
+                    drop(played);
+                    count_before_unpause
+                }
+            );
+
+            assert_eq!(
+                saw_at_let_go, 1,
+                "opener_id: None attach must notify PopupHandler BEFORE unpausing target"
+            );
+            assert_eq!(attaches.load(Ordering::Acquire), 1);
         });
     }
 }

@@ -159,11 +159,6 @@ struct RequestPart {
     /// observation time, if known (for localized date/date-time field
     /// evidence; ADR 0123).
     observed_document: ObservedDocument,
-    /// Lock-free monotonic count of caller-supplied JavaScript evaluations
-    /// (`page.evaluate`, `locator.evaluate_all`, `wait_for_function`,
-    /// `locator.scroll_collect`, `javascript:` navigations) started on this
-    /// Page (ADR 0033; #4400).
-    js_evaluations: Arc<crate::sync::AtomicU64>,
 }
 
 /// Per-request recorded observation time paired with the document `loaderId`
@@ -220,14 +215,30 @@ impl Drop for InChallengeGuard {
 
 /// RAII guard authorizing the active Step 4 Challenge solver's [`Client`]
 /// Connection to invoke `page.*` operations on this page without blocking on
-/// `wait_until_idle()` (ADR 0033; #4400).
+/// `wait_until_idle()`, and revoking any page/Session routes owned by that
+/// Connection when the scope drops (ADR 0033; #4400).
 pub(crate) struct ChallengeSolverGuard {
     state: Arc<watch::Sender<ChallengeGateState>>,
+    interception: PageInterception,
+    client: Client,
+    revoked_routes: Arc<crate::sync::AtomicUsize>,
+}
+
+impl ChallengeSolverGuard {
+    /// Shared counter recording how many solver-owned page/Session routes
+    /// were revoked when this scope dropped (ADR 0033; #4400).
+    pub(crate) fn revoked_routes_counter(&self) -> Arc<crate::sync::AtomicUsize> {
+        Arc::clone(&self.revoked_routes)
+    }
 }
 
 impl Drop for ChallengeSolverGuard {
     fn drop(&mut self) {
         self.state.send_modify(|gate| gate.solver = None);
+        let revoked = self.interception.revoke_routes_for_client(&self.client);
+        if revoked > 0 {
+            self.revoked_routes.fetch_add(revoked, Ordering::AcqRel);
+        }
     }
 }
 
@@ -256,11 +267,20 @@ impl PageChallenge {
     }
 
     /// Authorizes `client` as the active Step 4 Challenge solver until the
-    /// returned guard drops.
-    fn authorize_solver(&self, client: Client) -> ChallengeSolverGuard {
-        self.state.send_modify(|gate| gate.solver = Some(client));
+    /// returned guard drops, revoking any page/Session routes owned by
+    /// `client`'s Connection on drop (ADR 0033; #4400).
+    fn authorize_solver(
+        &self,
+        client: Client,
+        interception: PageInterception,
+    ) -> ChallengeSolverGuard {
+        self.state
+            .send_modify(|gate| gate.solver = Some(client.clone()));
         ChallengeSolverGuard {
             state: Arc::clone(&self.state),
+            interception,
+            client,
+            revoked_routes: Arc::new(crate::sync::AtomicUsize::new(0)),
         }
     }
 
@@ -425,7 +445,6 @@ impl PageOwner {
                 challenge: PageChallenge::default(),
                 wall_ask: crate::wall_state::WallAskSlot::default(),
                 observed_document: ObservedDocument::default(),
-                js_evaluations: Arc::new(crate::sync::AtomicU64::new(0)),
             },
             tasks: start.tasks,
         };

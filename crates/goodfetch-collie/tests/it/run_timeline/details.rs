@@ -963,7 +963,6 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
     assert!(took_a_free_port(&endpoint), "{endpoint:?}");
 
     let mut client = open_surface(&env, &endpoint, Surface::SdkTypescript);
-    let mut dialog_client = open_surface(&env, &endpoint, Surface::SdkTypescript);
 
     let mut extra = Map::new();
     extra.insert(
@@ -1016,15 +1015,15 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
     );
     assert!(eval.get("result").is_some(), "{eval}");
 
-    // Arm `page.on_dialog` and fail the handler with a typed exception when clicked.
-    dialog_client.send(&json!({
+    // Arm `page.on_dialog` and trigger the alert on the same Connection
+    // (ADR 0080 arrival-order arming: `page.on_dialog` arms the dialog handler
+    // synchronously inside `start_call` before the Connection reads id=11).
+    client.send(&json!({
         "jsonrpc": "2.0",
         "id": 10,
         "method": "page.on_dialog",
         "params": { "page_id": page.page_id },
     }));
-    std::thread::sleep(Duration::from_millis(120));
-
     client.send(&json!({
         "jsonrpc": "2.0",
         "id": 11,
@@ -1032,17 +1031,20 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
         "params": { "locator": { "page_id": page.page_id, "selector": "#dlg-trigger" } },
     }));
     loop {
-        let msg = dialog_client
-            .next()
-            .expect("expected dialog.handle request");
+        let msg = client.next().expect("expected dialog.handle request");
         assert_ne!(
             msg.get("id"),
             Some(&json!(10)),
             "page.on_dialog ended before dialog.handle: {msg}"
         );
+        assert_ne!(
+            msg.get("id"),
+            Some(&json!(11)),
+            "locator.click ended before dialog.handle: {msg}"
+        );
         if msg.get("method") == Some(&json!("dialog.handle")) {
             let req_id = msg["id"].clone();
-            dialog_client.send(&json!({
+            client.send(&json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {
@@ -1059,13 +1061,25 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
             break;
         }
     }
-    let click_reply = wait_for_reply(&mut client, 11);
+    let mut on_dialog_reply = None;
+    let mut click_reply = None;
+    while on_dialog_reply.is_none() || click_reply.is_none() {
+        let msg = client
+            .next()
+            .expect("expected replies for page.on_dialog (10) and locator.click (11)");
+        if msg.get("id") == Some(&json!(10)) {
+            on_dialog_reply = Some(msg);
+        } else if msg.get("id") == Some(&json!(11)) {
+            click_reply = Some(msg);
+        }
+    }
+    let click_reply = click_reply.expect("locator.click reply");
     assert_eq!(
         click_reply["error"]["data"]["code"],
         json!("page_handler_failed"),
         "{click_reply}"
     );
-    let _ = wait_for_reply(&mut dialog_client, 10);
+    let _ = on_dialog_reply.expect("page.on_dialog reply");
 
     // Open and close a raw CDP session (secondary handle `cdp_session_id`),
     // then navigate again to prove `fetch_expected` cleared on detach.
@@ -1197,7 +1211,6 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
         json!("finished"),
         "{finished}"
     );
-    drop(dialog_client);
     drop(client);
     assert!(daemon.terminate());
 }

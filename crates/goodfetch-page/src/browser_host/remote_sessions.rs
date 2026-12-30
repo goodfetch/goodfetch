@@ -641,6 +641,7 @@ impl RemoteSessions {
                 handler,
                 is_streaming,
                 lend_generation,
+                Some(context.form()),
             );
             let remote = Arc::clone(&remote);
             let context = context.clone();
@@ -720,6 +721,7 @@ impl RemoteSessions {
             handler,
             is_streaming,
             pending_grant.as_ref().map(PendingAttachGrant::generation),
+            Some(context.form()),
         ) {
             Ok(enqueued) => enqueued,
             Err(error) => {

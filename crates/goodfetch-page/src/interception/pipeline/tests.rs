@@ -6500,3 +6500,288 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
         (h, ())
     });
 }
+
+/// `PageContext::dispatch_paused` calls `refusals.mark_gated` ONLY at the
+/// request stage (`!paused.at_response()`), so a response-stage pause can
+/// neither mask an ungated request nor double-credit a redirect hop.
+#[test]
+fn dispatch_paused_marks_gated_only_at_request_stage_not_response_stage() {
+    use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let run_folder = runtime().block_on(async {
+        let mut settings = Map::new();
+        settings.insert(
+            "trace".to_owned(),
+            json!({ "keep": "always", "frame_interval": 0 }),
+        );
+        let (live, mut engine) = LiveRun::start_with_settings(&env, settings).await;
+        let folder = live.run.identity.folder().to_path_buf();
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-dispatch-gated".to_owned()));
+        let refusals = Refusals::default();
+        let events = PageEvents::start(
+            cell.subscribe(),
+            driver.clone(),
+            crate::sessions::events_run(&live.run),
+            live.events.clone(),
+            refusals.clone(),
+            goodfetch_engine::deadline::Deadline::of_resolved(
+                live.run
+                    .identity
+                    .settings()
+                    .map(goodfetch_engine::settings::RunSettings::resolved),
+                &goodfetch_protocol::settings::TIMEOUT_WAIT,
+            ),
+            PageEventsOptions::default(),
+        );
+        let context = Arc::new(page_context_with_options(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            None,
+            false,
+            refusals.clone(),
+            None,
+        ));
+        let cdp = CdpPage::of(&driver);
+        let mut loaded = events.listen(PageEventName::Load, false);
+
+        let check = async {
+            let _guard = refusals.expect_fetch_guard();
+            let mut answering = super::Answering::new(live.run.identity.clone());
+
+            // 1. Response-stage pause ONLY on `n-resp-only` must NOT mark gated.
+            let resp_only = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "r-resp-only",
+                    "n-resp-only",
+                    replay::FRAME,
+                    "https://site.test/resp-only",
+                    200,
+                    &[("Content-Type", "text/html")],
+                ),
+            )
+            .await;
+            context.dispatch_paused(resp_only, &mut answering);
+
+            // 2. Request-stage + response-stage pause on `n-redir` must mark
+            //    gated ONCE (for hop 0 only), never crediting ungated hop 1.
+            let req_hop0 = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("r-redir-req", "n-redir", "https://site.test/redir-0"),
+            )
+            .await;
+            context.dispatch_paused(req_hop0, &mut answering);
+            let resp_hop0 = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "r-redir-resp",
+                    "n-redir",
+                    replay::FRAME,
+                    "https://site.test/redir-0",
+                    302,
+                    &[("Location", "https://site.test/redir-1")],
+                ),
+            )
+            .await;
+            context.dispatch_paused(resp_hop0, &mut answering);
+
+            // Drain any Fetch continue commands produced by answering tasks.
+            let drain = answering.drain();
+            tokio::pin!(drain);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut drain => break,
+                    cmd = played.command() => {
+                        assert!(played.send(&[answer(&cmd, json!({}))]).await);
+                    }
+                }
+            }
+
+            // Deliver Network lifecycle events for `n-resp-only` and two-hop `n-redir`.
+            let batch = [
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "n-resp-only",
+                        "loaderId": "loader-dp",
+                        "documentURL": "https://site.test/resp-only",
+                        "request": {
+                            "url": "https://site.test/resp-only",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.0,
+                        "wallTime": 1.0,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "n-resp-only",
+                        "loaderId": "loader-dp",
+                        "timestamp": 1.1,
+                        "type": "Document",
+                        "response": {
+                            "url": "https://site.test/resp-only",
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": { "Content-Type": "text/html" },
+                            "mimeType": "text/html",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 8.0,
+                            "securityState": "secure",
+                        },
+                        "frameId": replay::FRAME,
+                        "hasExtraInfo": false,
+                    }),
+                ),
+                event(
+                    "Network.loadingFinished",
+                    json!({
+                        "requestId": "n-resp-only",
+                        "timestamp": 1.2,
+                        "encodedDataLength": 8.0,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "n-redir",
+                        "loaderId": "loader-dp",
+                        "documentURL": "https://site.test/redir-0",
+                        "request": {
+                            "url": "https://site.test/redir-0",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.3,
+                        "wallTime": 1.3,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "n-redir",
+                        "loaderId": "loader-dp",
+                        "documentURL": "https://site.test/redir-1",
+                        "request": {
+                            "url": "https://site.test/redir-1",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "redirectResponse": {
+                            "url": "https://site.test/redir-0",
+                            "status": 302,
+                            "statusText": "Found",
+                            "headers": { "Location": "https://site.test/redir-1" },
+                            "mimeType": "text/plain",
+                            "charset": "",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 0.0,
+                            "securityState": "secure",
+                        },
+                        "timestamp": 1.4,
+                        "wallTime": 1.4,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "n-redir",
+                        "loaderId": "loader-dp",
+                        "timestamp": 1.5,
+                        "type": "Document",
+                        "response": {
+                            "url": "https://site.test/redir-1",
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": { "Content-Type": "text/html" },
+                            "mimeType": "text/html",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 8.0,
+                            "securityState": "secure",
+                        },
+                        "frameId": replay::FRAME,
+                        "hasExtraInfo": false,
+                    }),
+                ),
+                event(
+                    "Network.loadingFinished",
+                    json!({
+                        "requestId": "n-redir",
+                        "timestamp": 1.6,
+                        "encodedDataLength": 8.0,
+                    }),
+                ),
+                event("Page.loadEventFired", json!({ "timestamp": 1.7 })),
+            ];
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+            let _ = live.run.trace.flush_segments_snapshot().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop((cdp, context, events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        folder
+    });
+
+    let timeline = read_timeline(TimelineRead {
+        run_folder: &run_folder,
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: Some(&[TimelineKind::Network]),
+    })
+    .expect("read network timeline");
+    let find = |url: &str| {
+        timeline
+            .steps
+            .iter()
+            .find(|s| s.url.as_deref() == Some(url))
+            .unwrap_or_else(|| panic!("missing `{url}`: {:?}", timeline.steps))
+    };
+    assert_eq!(find("https://site.test/resp-only").ungated, Some(true));
+    assert_eq!(find("https://site.test/redir-0").ungated, None);
+    assert_eq!(find("https://site.test/redir-1").ungated, Some(true));
+}

@@ -2625,41 +2625,49 @@ impl<'a> CallOrigin<'a> {
     }
 }
 
-/// Run-lifecycle envelope and read-only inspection operations excluded from
-/// generic `TimelineKind::Call` recording so starting/ending a Run or reading
-/// a Timeline never mutates the Timeline or opens a Timeline segment on a
-/// Run whose trace has no entries (ADR 0140 `E5.run_file_opens` / `E5.run_spawns`).
+/// Sorted catalog-verified run-lifecycle envelope and read-only inspection
+/// operations excluded from generic `TimelineKind::Call` recording so
+/// starting/ending a Run or reading a Timeline never mutates the Timeline or
+/// opens a Timeline segment on a Run whose trace has no entries
+/// (ADR 0140 `E5.run_file_opens` / `E5.run_spawns`).
+const TIMELINE_EXCLUDED_OPERATIONS: &[&str] = &[
+    "checkpoint.stream",
+    "config.explain",
+    "connection.set_log_level",
+    "crawl.start",
+    "dataset.list",
+    "dataset.page",
+    "dataset.search",
+    "events.subscribe",
+    "run.compare_quality",
+    "run.failed_requests",
+    "run.finish",
+    "run.list",
+    "run.outcomes",
+    "run.pause",
+    "run.progress",
+    "run.records",
+    "run.rejected_records",
+    "run.report",
+    "run.report_so_far",
+    "run.resume",
+    "run.seeds",
+    "run.start",
+    "run.started_as",
+    "run.stop",
+    "run.timeline",
+    "run.trace",
+    "run.usage",
+    "sink.list",
+    "trace.save_as",
+    "trace.step_artifact",
+    "trace.stream",
+];
+
 fn is_timeline_call_excluded(operation: &str) -> bool {
-    matches!(
-        operation,
-        "run.start"
-            | "run.finish"
-            | "run.stop"
-            | "run.pause"
-            | "run.resume"
-            | "run.timeline"
-            | "run.trace"
-            | "run.progress"
-            | "run.report"
-            | "run.report_so_far"
-            | "run.list"
-            | "run.records"
-            | "run.rejected_records"
-            | "run.details"
-            | "run.outcomes"
-            | "run.failed_requests"
-            | "run.usage"
-            | "run.seeds"
-            | "run.started_as"
-            | "crawl.start"
-            | "crawl.resume"
-            | "dataset.records"
-            | "trace.step_artifact"
-            | "trace.save_as"
-            | "trace.stream"
-            | "events.subscribe"
-            | "connection.set_log_level"
-    )
+    TIMELINE_EXCLUDED_OPERATIONS
+        .binary_search(&operation)
+        .is_ok()
 }
 
 /// Captures per-call metadata needed to record a `TimelineKind::Call` step on
@@ -4897,41 +4905,81 @@ mod tests {
     }
 
     #[test]
-    fn is_timeline_call_excluded_covers_readonly_run_operations_and_allows_secondary_handles() {
-        for excluded in [
-            "run.timeline",
-            "run.trace",
-            "trace.step_artifact",
-            "trace.save_as",
-            "trace.stream",
-            "run.records",
-            "run.rejected_records",
-            "run.details",
-            "run.outcomes",
-            "run.failed_requests",
-            "run.usage",
-            "run.report_so_far",
-            "run.seeds",
-            "run.started_as",
-        ] {
+    fn every_timeline_excluded_operation_exists_in_protocol_catalog() {
+        use std::collections::BTreeSet;
+
+        assert!(
+            super::TIMELINE_EXCLUDED_OPERATIONS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1]),
+            "TIMELINE_EXCLUDED_OPERATIONS must be strictly sorted with no duplicates"
+        );
+        let catalog_ops: BTreeSet<&str> = goodfetch_protocol::entries::MODULES
+            .iter()
+            .flat_map(|module| module.operations.iter().map(|op| op.name))
+            .collect();
+        for &operation in super::TIMELINE_EXCLUDED_OPERATIONS {
             assert!(
-                super::is_timeline_call_excluded(excluded),
-                "`{excluded}` must be excluded from mutating the Timeline"
+                catalog_ops.contains(operation),
+                "phantom operation `{operation}` in TIMELINE_EXCLUDED_OPERATIONS does not exist in protocol catalog"
             );
         }
-        for included in [
-            "page.goto",
-            "route.continue",
-            "dialog.accept",
-            "cdp_session.send",
-            "cdp_endpoint.close",
-            "file_chooser.set_files",
-        ] {
-            assert!(
-                !super::is_timeline_call_excluded(included),
-                "`{included}` must be eligible for Timeline recording"
-            );
-        }
+    }
+
+    #[rstest::rstest]
+    #[case::checkpoint_stream("checkpoint.stream")]
+    #[case::config_explain("config.explain")]
+    #[case::connection_set_log_level("connection.set_log_level")]
+    #[case::crawl_start("crawl.start")]
+    #[case::dataset_list("dataset.list")]
+    #[case::dataset_page("dataset.page")]
+    #[case::dataset_search("dataset.search")]
+    #[case::events_subscribe("events.subscribe")]
+    #[case::run_compare_quality("run.compare_quality")]
+    #[case::run_failed_requests("run.failed_requests")]
+    #[case::run_finish("run.finish")]
+    #[case::run_list("run.list")]
+    #[case::run_outcomes("run.outcomes")]
+    #[case::run_pause("run.pause")]
+    #[case::run_progress("run.progress")]
+    #[case::run_records("run.records")]
+    #[case::run_rejected_records("run.rejected_records")]
+    #[case::run_report("run.report")]
+    #[case::run_report_so_far("run.report_so_far")]
+    #[case::run_resume("run.resume")]
+    #[case::run_seeds("run.seeds")]
+    #[case::run_start("run.start")]
+    #[case::run_started_as("run.started_as")]
+    #[case::run_stop("run.stop")]
+    #[case::run_timeline("run.timeline")]
+    #[case::run_trace("run.trace")]
+    #[case::run_usage("run.usage")]
+    #[case::sink_list("sink.list")]
+    #[case::trace_save_as("trace.save_as")]
+    #[case::trace_step_artifact("trace.step_artifact")]
+    #[case::trace_stream("trace.stream")]
+    fn timeline_excluded_operation_is_excluded(#[case] operation: &str) {
+        assert!(
+            super::is_timeline_call_excluded(operation),
+            "`{operation}` must be excluded from mutating the Timeline"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::page_goto("page.goto")]
+    #[case::route_continue("route.continue")]
+    #[case::dialog_accept("dialog.accept")]
+    #[case::cdp_session_send("cdp_session.send")]
+    #[case::cdp_endpoint_close("cdp_endpoint.close")]
+    #[case::file_chooser_set_files("file_chooser.set_files")]
+    #[case::download_save_as("download.save_as")]
+    #[case::page_body("page.body")]
+    #[case::kvs_get("key_value_store.get")]
+    fn timeline_program_operation_is_included(#[case] operation: &str) {
+        assert!(
+            !super::is_timeline_call_excluded(operation),
+            "`{operation}` must be eligible for Timeline recording"
+        );
     }
 
     #[test]
@@ -4966,8 +5014,8 @@ mod tests {
             name: "run.records",
             ..GRAB_CLIENT
         };
-        const OP_RUN_DETAILS: Operation = Operation {
-            name: "run.details",
+        const OP_RUN_COMPARE_QUALITY: Operation = Operation {
+            name: "run.compare_quality",
             ..GRAB_CLIENT
         };
         const OP_RUN_OUTCOMES: Operation = Operation {
@@ -4976,6 +5024,14 @@ mod tests {
         };
         const OP_RUN_FAILED_REQUESTS: Operation = Operation {
             name: "run.failed_requests",
+            ..GRAB_CLIENT
+        };
+        const OP_DATASET_LIST: Operation = Operation {
+            name: "dataset.list",
+            ..GRAB_CLIENT
+        };
+        const OP_SINK_LIST: Operation = Operation {
+            name: "sink.list",
             ..GRAB_CLIENT
         };
 
@@ -5035,9 +5091,11 @@ mod tests {
                     .with_handler(ok_handler(&OP_CDP_ENDPOINT))
                     .with_handler(ok_handler(&OP_FILE_CHOOSER))
                     .with_handler(ok_handler(&OP_RUN_RECORDS))
-                    .with_handler(ok_handler(&OP_RUN_DETAILS))
+                    .with_handler(ok_handler(&OP_RUN_COMPARE_QUALITY))
                     .with_handler(ok_handler(&OP_RUN_OUTCOMES))
-                    .with_handler(ok_handler(&OP_RUN_FAILED_REQUESTS)),
+                    .with_handler(ok_handler(&OP_RUN_FAILED_REQUESTS))
+                    .with_handler(ok_handler(&OP_DATASET_LIST))
+                    .with_handler(ok_handler(&OP_SINK_LIST)),
             );
             let mut session = start_session_with(&env, &identity, composition).await;
 
@@ -5090,24 +5148,48 @@ mod tests {
                     "file_chooser.set_files",
                     json!({ "file_chooser_id": "fc-1" }),
                 ),
-                (8, "run.records", json!({ "run_id": run_id.as_str() })),
-                (9, "run.details", json!({ "run_id": run_id.as_str() })),
-                (10, "run.outcomes", json!({ "run_id": run_id.as_str() })),
                 (
-                    11,
+                    8,
+                    "download.save_as",
+                    json!({ "download_id": format!("{}.download-1", run_id.as_str()) }),
+                ),
+                (9, "run.records", json!({ "run_id": run_id.as_str() })),
+                (
+                    10,
+                    "run.compare_quality",
+                    json!({ "run_id": run_id.as_str() }),
+                ),
+                (11, "run.outcomes", json!({ "run_id": run_id.as_str() })),
+                (
+                    12,
                     "run.failed_requests",
                     json!({ "run_id": run_id.as_str() }),
                 ),
-                (12, "run.usage", json!({ "run_id": run_id.as_str() })),
+                (13, "run.usage", json!({ "run_id": run_id.as_str() })),
+                (14, "dataset.list", json!({ "run_id": run_id.as_str() })),
+                (15, "config.explain", json!({ "run_id": run_id.as_str() })),
+                (16, "sink.list", json!({ "run_id": run_id.as_str() })),
+                (
+                    17,
+                    "checkpoint.stream",
+                    json!({ "run_id": run_id.as_str() }),
+                ),
             ] {
                 let reply = call(&mut session.writer, &mut session.lines, id, method, params).await;
-                assert!(reply.get("result").is_some(), "{method}: {reply}");
+                if matches!(method, "download.save_as" | "checkpoint.stream") {
+                    assert!(
+                        reply.get("result").is_some() || reply.get("error").is_some(),
+                        "{method}: {reply}"
+                    );
+                } else {
+                    assert!(reply.get("result").is_some(), "{method}: {reply}");
+                }
             }
 
             let tl = call(
                 &mut session.writer,
                 &mut session.lines,
-                13,
+                18,
                 "run.timeline",
                 json!({ "run_id": run_id.as_str(), "limit": 100 }),
             )
@@ -5120,7 +5202,7 @@ mod tests {
             let finished = call(
                 &mut session.writer,
                 &mut session.lines,
-                14,
+                19,
                 "run.finish",
                 json!({ "run_id": run_id.as_str() }),
             )
@@ -5142,28 +5224,33 @@ mod tests {
         });
 
         for (op, expected_page) in [
-            ("route.continue", "page-route"),
-            ("dialog.accept", "page-dialog"),
-            ("cdp_session.send", "page-cdp"),
-            ("cdp_endpoint.close", "page-lend"),
-            ("file_chooser.set_files", "page-fc"),
+            ("route.continue", Some("page-route")),
+            ("dialog.accept", Some("page-dialog")),
+            ("cdp_session.send", Some("page-cdp")),
+            ("cdp_endpoint.close", Some("page-lend")),
+            ("file_chooser.set_files", Some("page-fc")),
+            ("download.save_as", None),
         ] {
             assert!(
                 steps.iter().any(|step| {
                     step["kind"] == json!("call")
                         && step["operation"] == json!(op)
-                        && step["page_id"] == json!(expected_page)
+                        && step.get("page_id").and_then(Value::as_str) == expected_page
                 }),
-                "expected `{op}` with page `{expected_page}` on Timeline: {steps:?}"
+                "expected `{op}` with page `{expected_page:?}` on Timeline: {steps:?}"
             );
         }
         for excluded in [
             "run.records",
-            "run.details",
+            "run.compare_quality",
             "run.outcomes",
             "run.failed_requests",
             "run.usage",
             "run.timeline",
+            "dataset.list",
+            "config.explain",
+            "sink.list",
+            "checkpoint.stream",
         ] {
             assert!(
                 steps

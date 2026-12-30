@@ -144,7 +144,7 @@ fn cancelled_queued_request_settles_immediately_without_writing() {
 
         let started = link.clock.now();
         let err = link
-            .await_call(enqueued, cancel, false)
+            .await_call(enqueued, cancel, false, None)
             .await
             .expect_err("cancelled queued call must return call_cancelled");
         assert_eq!(err.code(), CALL_CANCELLED.name);
@@ -3364,6 +3364,7 @@ fn attach_lease_grant_lend_and_revoke_stay_pinned_to_single_generation() {
             None,
             false,
             Some(reserved.pending_grant.generation()),
+            None,
         );
         let Err(err) = enqueued else {
             panic!("gen-1 PAGE_LEND must fail after gen 2 attached");
@@ -4445,6 +4446,7 @@ fn deferred_forward_page_lend_never_writes_grant_or_lend_to_unready_offline_gen2
                 None,
                 false,
                 None,
+                None,
             )
             .err()
             .expect("unleased PAGE_LEND must reject unready/offline gen2");
@@ -5249,4 +5251,343 @@ fn late_mirrored_pause_started_mid_finish_and_close_does_not_repause_progress() 
         assert!(link.mirrored_pauses.lock().is_empty());
         assert!(!run.progress.is_paused());
     });
+}
+
+/// Forwarded requests from a `Form::Typescript` caller propagate
+/// `_meta.form == "typescript"` to the Browser host even when OTLP tracing is
+/// off; remote wire `Ok` and `Err` replies mark `context.timeline_recorded` so
+/// the driving engine emits zero duplicate `TimelineKind::Call` steps, while
+/// local `refuse_remote_goto` and `browser_host_unreachable` leave it unset.
+#[test]
+fn forwarded_calls_propagate_client_form_and_avoid_duplicate_timeline_steps() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+    use goodfetch_engine::transport::{self, Connection, Network};
+    use goodfetch_engine::{Handler, RunOfCall};
+    use goodfetch_protocol::catalog::{Operation, PROTOCOL_VERSION};
+    use goodfetch_protocol::connection::{Form, ProductVersion};
+    use goodfetch_protocol::page::PAGE_GOTO;
+    use goodfetch_protocol::run::{RUN_START, RunId};
+    use goodfetch_protocol::run_trace::TimelineKind;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::Map;
+
+    use crate::sync::Mutex as StdMutex;
+
+    const SETUP_OP: Operation = Operation {
+        name: "test.bh_timeline_setup",
+        description: "Registers a fake remote BrowserHostLink for Timeline forwarding tests.",
+        ..RUN_START
+    };
+
+    struct FixedPageRun(RunId);
+
+    impl RunOfCall for FixedPageRun {
+        fn session_run(&self, _session_id: &str) -> Option<RunId> {
+            None
+        }
+
+        fn page_run<'a>(
+            &'a self,
+            page_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Option<RunId>> + Send + 'a>> {
+            let found = (page_id == "bh-page-tl").then(|| self.0.clone());
+            Box::pin(async move { found })
+        }
+    }
+
+    let env = TestEnv::new();
+    let run_id = RunId::parse("bh-timeline-run").unwrap();
+    let remote = Arc::new(RemoteSessions::default());
+    let link_holder: Arc<StdMutex<Option<Arc<BrowserHostLink>>>> = Arc::new(StdMutex::new(None));
+    let peer_holder: Arc<StdMutex<Option<Connection>>> = Arc::new(StdMutex::new(None));
+
+    let remote_setup = Arc::clone(&remote);
+    let link_setup = Arc::clone(&link_holder);
+    let peer_setup = Arc::clone(&peer_holder);
+    let setup_run_id = run_id.clone();
+    let setup_handler = Handler::new::<Value, Value, _, _>(&SETUP_OP, move |_params, context| {
+        let remote = Arc::clone(&remote_setup);
+        let link_holder = Arc::clone(&link_setup);
+        let peer_holder = Arc::clone(&peer_setup);
+        let run_id = setup_run_id.clone();
+        async move {
+            let run = context.runs().live(run_id).await.expect("live run");
+            let link = BrowserHostLink::construct(
+                1,
+                HostKind::Hosted,
+                &run,
+                Map::new(),
+                context.events().clone(),
+                context.engine().clone(),
+                Arc::downgrade(&remote),
+                None,
+            );
+            let (peer_conn, link_conn) = in_memory_pair().await;
+            if let (Some(generation), _) = link.attach_connection(link_conn, Arc::clone(&remote)) {
+                let _ = link.mark_generation_ready(generation);
+            }
+            link.tracker.mark_opened().await;
+            remote.lock_state().pages.insert(
+                PageId("bh-page-tl".to_owned()),
+                (Arc::clone(&link), PageId("remote-page-tl".to_owned())),
+            );
+            *link_holder.lock() = Some(link);
+            *peer_holder.lock() = Some(peer_conn);
+            Ok(json!({}))
+        }
+    });
+
+    let dummy_goto = Handler::new::<Value, Value, _, _>(&PAGE_GOTO, |_params, _context| async {
+        panic!("guard must intercept remote page.goto")
+    });
+    let guard = remote.guard();
+    let engine = unit_test_engine(
+        goodfetch_engine::Contribution::new("test-bh-timeline")
+            .with_run_of_call(Arc::new(FixedPageRun(run_id.clone())))
+            .with_handler(setup_handler)
+            .with_handler(dummy_goto)
+            .guarded_settling_cancellation(&guard),
+    );
+
+    let observed_forms = Arc::new(StdMutex::new(Vec::<Option<String>>::new()));
+    let observed_forms_bg = Arc::clone(&observed_forms);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let deps = unit_test_deps(&env);
+        let (network, dialer) = transport::in_memory();
+        let client_run_id = run_id.clone();
+
+        let client_fut = async move {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+                let mut bytes = serde_json::to_vec(&msg).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).await.unwrap();
+                writer.flush().await.unwrap();
+            };
+            let call =
+                async |writer: &mut transport::ConnectionWriter,
+                       lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+                       id: i64,
+                       method: &str,
+                       params: Value|
+                       -> Value {
+                    send(
+                        writer,
+                        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                    )
+                    .await;
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    serde_json::from_str(&line).unwrap()
+                };
+
+            let hello = call(
+                &mut writer,
+                &mut lines,
+                0,
+                "hello",
+                json!({
+                    "protocol_version": PROTOCOL_VERSION.to_string(),
+                    "surface": "sdk_typescript",
+                    "needs": "collie",
+                    "product_version": "1.4.0",
+                }),
+            )
+            .await;
+            assert!(hello.get("result").is_some(), "{hello}");
+
+            let started = call(
+                &mut writer,
+                &mut lines,
+                1,
+                "run.start",
+                json!({
+                    "run_id": client_run_id.as_str(),
+                    "settings": { "trace": { "keep": "always", "frame_interval": 0 } },
+                }),
+            )
+            .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let setup = call(&mut writer, &mut lines, 2, SETUP_OP.name, json!({})).await;
+            assert!(setup.get("result").is_some(), "{setup}");
+
+            let link = link_holder.lock().take().expect("link");
+            let peer = peer_holder.lock().take().expect("peer");
+
+            // Peer answers call 1 with Ok, call 2 with wire Err, then drops on call 3.
+            let peer_tasks = tokio_util::task::TaskTracker::new();
+            peer_tasks.spawn(async move {
+                let (peer_reader, mut peer_writer) = peer.split();
+                let mut peer_lines = BufReader::new(peer_reader).lines();
+
+                // 1. Remote Ok reply.
+                let line1 = peer_lines.next_line().await.unwrap().expect("req 1");
+                let msg1: Value = serde_json::from_str(&line1).unwrap();
+                observed_forms_bg
+                    .lock()
+                    .push(msg1["params"]["_meta"]["form"].as_str().map(str::to_owned));
+                let reply1 = json!({
+                    "jsonrpc": "2.0",
+                    "id": msg1["id"],
+                    "result": { "url": "https://example.test/ok" },
+                });
+                peer_writer
+                    .write_all(format!("{reply1}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_writer.flush().await.unwrap();
+
+                // 2. Remote wire Err reply.
+                let line2 = peer_lines.next_line().await.unwrap().expect("req 2");
+                let msg2: Value = serde_json::from_str(&line2).unwrap();
+                observed_forms_bg
+                    .lock()
+                    .push(msg2["params"]["_meta"]["form"].as_str().map(str::to_owned));
+                let reply2 = json!({
+                    "jsonrpc": "2.0",
+                    "id": msg2["id"],
+                    "error": {
+                        "code": -32000,
+                        "message": "remote page closed",
+                        "data": { "code": "closed", "retryable": false, "what": "page" },
+                    },
+                });
+                peer_writer
+                    .write_all(format!("{reply2}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_writer.flush().await.unwrap();
+
+                // 3. Receive request 3 and drop connection without replying -> BROWSER_HOST_UNREACHABLE.
+                let line3 = peer_lines.next_line().await.unwrap().expect("req 3");
+                let msg3: Value = serde_json::from_str(&line3).unwrap();
+                observed_forms_bg
+                    .lock()
+                    .push(msg3["params"]["_meta"]["form"].as_str().map(str::to_owned));
+                drop(peer_writer);
+                drop(peer_lines);
+            });
+            peer_tasks.close();
+
+            // 1. Forwarded Ok -> marked timeline_recorded (0 duplicate Call steps).
+            let r_ok = call(
+                &mut writer,
+                &mut lines,
+                3,
+                PAGE_GOTO.name,
+                json!({ "page_id": "bh-page-tl", "url": "https://example.test/ok" }),
+            )
+            .await;
+            assert!(r_ok.get("result").is_some(), "{r_ok}");
+
+            // 2. Forwarded wire Err -> marked timeline_recorded (0 duplicate Call steps).
+            let r_err = call(
+                &mut writer,
+                &mut lines,
+                4,
+                PAGE_GOTO.name,
+                json!({ "page_id": "bh-page-tl", "url": "https://example.test/err" }),
+            )
+            .await;
+            assert_eq!(r_err["error"]["data"]["code"], json!("closed"), "{r_err}");
+
+            // 3. Local `refuse_remote_goto` (never sent to peer) -> NOT marked recorded.
+            let r_local = call(
+                &mut writer,
+                &mut lines,
+                5,
+                PAGE_GOTO.name,
+                json!({ "page_id": "bh-page-tl", "url": "file:///etc/passwd" }),
+            )
+            .await;
+            assert!(r_local.get("error").is_some(), "{r_local}");
+
+            // 4. Transport drop (`browser_host_unreachable`) -> NOT marked recorded.
+            let r_drop = call(
+                &mut writer,
+                &mut lines,
+                6,
+                PAGE_GOTO.name,
+                json!({ "page_id": "bh-page-tl", "url": "https://example.test/drop" }),
+            )
+            .await;
+            assert_eq!(
+                r_drop["error"]["data"]["code"],
+                json!("browser_host_unreachable"),
+                "{r_drop}"
+            );
+
+            peer_tasks.wait().await;
+            link.shutdown().await;
+
+            let finished = call(
+                &mut writer,
+                &mut lines,
+                7,
+                "run.finish",
+                json!({ "run_id": client_run_id.as_str() }),
+            )
+            .await;
+            assert!(finished.get("result").is_some(), "{finished}");
+            let _ = writer.shutdown().await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            client_fut
+        );
+        served.unwrap();
+    });
+
+    assert_eq!(
+        *observed_forms.lock(),
+        vec![
+            Some("typescript".to_owned()),
+            Some("typescript".to_owned()),
+            Some("typescript".to_owned()),
+        ],
+        "every forwarded request must carry _meta.form == typescript without OTLP tracing"
+    );
+
+    let run_folder = Home::new(env.home().to_owned())
+        .runs(&ProductVersion::parse("1.4.0").unwrap())
+        .join(run_id.as_str());
+    let timeline = read_timeline(TimelineRead {
+        run_folder: &run_folder,
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: Some(&[TimelineKind::Call]),
+    })
+    .expect("read call timeline");
+
+    let goto_steps: Vec<_> = timeline
+        .steps
+        .iter()
+        .filter(|s| s.operation.as_deref() == Some(PAGE_GOTO.name))
+        .collect();
+    assert_eq!(
+        goto_steps.len(),
+        2,
+        "remote Ok and remote wire Err must NOT duplicate Call steps; only local refusal + unreachable stay: {goto_steps:?}"
+    );
+    assert!(
+        goto_steps
+            .iter()
+            .all(|s| s.client_form == Some(Form::Typescript)),
+        "driving engine steps must record Form::Typescript: {goto_steps:?}"
+    );
+    assert_eq!(
+        goto_steps[1].outcome.as_deref(),
+        Some("browser_host_unreachable"),
+        "{goto_steps:?}"
+    );
 }

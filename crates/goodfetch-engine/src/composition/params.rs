@@ -316,6 +316,7 @@ fn target_kind(key: &str) -> Option<CallTargetKind> {
         "cdp_session_id" => Some(CallTargetKind::CdpSession),
         "cdp_endpoint_id" => Some(CallTargetKind::CdpEndpoint),
         "file_chooser_id" => Some(CallTargetKind::FileChooser),
+        "download_id" => Some(CallTargetKind::Download),
         _ => None,
     }
 }
@@ -332,7 +333,7 @@ enum Note {
     /// The page their locator names.
     Located,
     /// A secondary handle ID (`route_id`, `dialog_id`, `cdp_session_id`,
-    /// `cdp_endpoint_id`, `file_chooser_id`).
+    /// `cdp_endpoint_id`, `file_chooser_id`, `download_id`).
     Target(CallTargetKind),
 }
 

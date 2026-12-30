@@ -785,9 +785,10 @@ pub type TargetRunAnswer<'a> =
     Pin<Box<dyn Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>>;
 
 /// Target handle IDs belonging to a page or its interception/dialog/lending
-/// state, used to resolve the owning Run of operations that carry no
-/// `run_id`, `session_id`, or `page_id` parameter (such as `route.*`,
-/// `dialog.*`, `cdp_session.*`, `cdp_endpoint.*`, and `file_chooser.*`).
+/// state, or a Run's Download, used to resolve the owning Run of operations
+/// that carry no `run_id`, `session_id`, or `page_id` parameter (such as
+/// `route.*`, `dialog.*`, `cdp_session.*`, `cdp_endpoint.*`, `file_chooser.*`,
+/// and `download.save_as`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallTarget<'a> {
     /// A `route_id` (`route.continue`, `route.fulfill`, `route.abort`, etc.).
@@ -800,6 +801,8 @@ pub enum CallTarget<'a> {
     CdpEndpoint(&'a str),
     /// A `file_chooser_id` (`file_chooser.set_files`).
     FileChooser(&'a str),
+    /// A `download_id` (`download.save_as`).
+    Download(&'a str),
 }
 
 /// What finds the Run a call names by its page or its Session, IDs only

@@ -325,10 +325,10 @@ impl PageContext {
     /// Hands `paused` to the `fetch` that waits for its response, or runs it
     /// through the pipeline.
     fn dispatch_paused(self: &Arc<Self>, paused: PausedRequest, answering: &mut Answering) {
-        if let Some(network_id) = paused.network_id() {
+        let at_response = paused.at_response();
+        if !at_response && let Some(network_id) = paused.network_id() {
             self.refusals.mark_gated(network_id.as_str());
         }
-        let at_response = paused.at_response();
         if !at_response && self.main_document(&paused) {
             self.record_navigation_guard(&paused);
         }

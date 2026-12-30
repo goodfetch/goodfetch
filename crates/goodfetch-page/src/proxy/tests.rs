@@ -753,6 +753,195 @@ fn hosted_proxy_debug_and_auth_failed_never_expose_sticky_session_token(
     });
 }
 
+/// An SDK `proxy.acquire` handler returning an invalid proxy `server` URL
+/// fails with `proxy_handler_failed` AND records a `TimelineKind::Handler`
+/// step (`operation: "proxy.acquire"`, `outcome: "proxy_handler_failed"`).
+#[test]
+fn sdk_proxy_invalid_server_url_records_timeline_handler_failure() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::politeness::PolitenessOptions;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+    use goodfetch_engine::secrets::Keychain;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::run_trace::TimelineKind;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use crate::blocks::NoBlocks;
+    use crate::cdp::launch::Launcher;
+    use crate::page_value::ProgramPages;
+    use crate::pages::contribution_with;
+
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let run_id = "sdk-proxy-bad-url";
+
+    runtime().block_on(async {
+        let launcher = Launcher::cdp_endpoint("ws://127.0.0.1:1/unused".to_owned(), None);
+        let page_contrib =
+            contribution_with((Vec::new(), launcher), ProgramPages, Arc::new(NoBlocks));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: version.clone(),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(page_contrib);
+        let engine = Engine::new(identity, &composition)
+            .unwrap()
+            .with_metrics(Metrics::none());
+        let (network, dialer) = transport::in_memory();
+
+        let client_fut = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+                let mut bytes = serde_json::to_vec(&msg).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).await.unwrap();
+                writer.flush().await.unwrap();
+            };
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "hello",
+                    "params": {
+                        "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
+                        "surface": "sdk_typescript",
+                        "needs": "collie",
+                        "product_version": "1.4.0",
+                        "handlers": { "proxy": ["bad-sdk"] },
+                    }
+                }),
+            )
+            .await;
+            let hello = serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap())
+                .unwrap();
+            assert!(hello.get("result").is_some(), "{hello}");
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "run.start",
+                    "params": {
+                        "run_id": run_id,
+                        "settings": { "trace": { "keep": "always", "frame_interval": 0 } },
+                    }
+                }),
+            )
+            .await;
+            let started = serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap())
+                .unwrap();
+            assert!(started.get("result").is_some(), "{started}");
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "run.new_session",
+                    "params": {
+                        "run_id": run_id,
+                        "settings": { "proxy": { "provider": "bad-sdk" } },
+                    }
+                }),
+            )
+            .await;
+
+            // Answer `proxy.acquire` with an invalid proxy server URL, then read the
+            // `run.new_session` error reply.
+            let session_reply = loop {
+                let raw = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if msg.get("method") == Some(&json!("proxy.acquire")) {
+                    send(
+                        &mut writer,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": { "server": "ftp://bad-proxy.example:8080" },
+                        }),
+                    )
+                    .await;
+                } else if msg.get("id") == Some(&json!(3)) {
+                    break msg;
+                }
+            };
+            assert_eq!(
+                session_reply["error"]["data"]["code"],
+                json!("proxy_handler_failed"),
+                "{session_reply}"
+            );
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }),
+            )
+            .await;
+            let finished =
+                serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(finished.get("result").is_some(), "{finished}");
+            let _ = writer.shutdown().await;
+        };
+
+        let deps = Dependencies {
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (served, ()) = tokio::join!(engine.run_attached(Network::InMemory(network), deps), client_fut);
+        served.unwrap();
+    });
+
+    let run_folder = Home::new(env.home().to_owned()).runs(&version).join(run_id);
+    let timeline = read_timeline(TimelineRead {
+        run_folder: &run_folder,
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: Some(&[TimelineKind::Handler]),
+    })
+    .expect("read handler timeline");
+    let step = timeline
+        .steps
+        .iter()
+        .find(|s| s.operation.as_deref() == Some("proxy.acquire"))
+        .unwrap_or_else(|| panic!("expected proxy.acquire handler step: {:?}", timeline.steps));
+    assert_eq!(step.outcome.as_deref(), Some("proxy_handler_failed"));
+    assert!(step.exception.is_some(), "expected exception: {step:?}");
+}
+
 #[test]
 fn invalid_sticky_session_refusal_maps_to_setting_invalid() {
     use goodfetch_engine::settings::{Layers, resolve};

@@ -2762,6 +2762,7 @@ fn ungated_flag_recorded_on_failed_request_and_redirect_hop_and_cleared_after_de
                             "securityState": "secure",
                         },
                         "frameId": replay::FRAME,
+                        "hasExtraInfo": false,
                     }),
                 ),
                 event(
@@ -2917,8 +2918,490 @@ fn ungated_flag_recorded_on_failed_request_and_redirect_hop_and_cleared_after_de
     };
 
     assert_eq!(find("https://site.test/start-redir").ungated, Some(true));
+    let end_redir = find("https://site.test/end-redir");
+    assert_eq!(end_redir.ungated, Some(true));
+    assert_eq!(end_redir.status, Some(200));
     assert_eq!(find("https://site.test/fail-ungated").ungated, Some(true));
     assert_eq!(find("https://site.test/fail-gated").ungated, None);
     assert_eq!(find("https://site.test/after-detach").ungated, None);
     assert_eq!(find("https://site.test/fail-after-detach").ungated, None);
+}
+
+fn redirect_hop_batch(request_id: &str, hop0_url: &str, hop1_url: &str) -> Vec<Value> {
+    vec![
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": format!("loader-{request_id}"),
+                "documentURL": hop0_url,
+                "request": {
+                    "url": hop0_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id,
+                "loaderId": format!("loader-{request_id}"),
+                "documentURL": hop1_url,
+                "request": {
+                    "url": hop1_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "redirectResponse": {
+                    "url": hop0_url,
+                    "status": 302,
+                    "statusText": "Found",
+                    "headers": { "Location": hop1_url },
+                    "mimeType": "text/plain",
+                    "charset": "",
+                    "connectionReused": false,
+                    "connectionId": 1,
+                    "encodedDataLength": 0.0,
+                    "securityState": "secure",
+                },
+                "timestamp": 1.1,
+                "wallTime": 1.1,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": replay::FRAME,
+            }),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({
+                "requestId": request_id,
+                "loaderId": format!("loader-{request_id}"),
+                "timestamp": 1.2,
+                "type": "Document",
+                "response": {
+                    "url": hop1_url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": { "Content-Type": "text/html" },
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1,
+                    "encodedDataLength": 10.0,
+                    "securityState": "secure",
+                },
+                "frameId": replay::FRAME,
+                "hasExtraInfo": false,
+            }),
+        ),
+        event(
+            "Network.loadingFinished",
+            json!({
+                "requestId": request_id,
+                "timestamp": 1.3,
+                "encodedDataLength": 10.0,
+            }),
+        ),
+        event("Page.loadEventFired", json!({ "timestamp": 1.4 })),
+    ]
+}
+
+/// `GatedIds` counts every request-stage pause sharing a CDP `network_id`:
+/// two gated redirect hops both emit `ungated: None` even when hop 1 pauses
+/// before hop 0 completes, while one gated hop + one ungated hop flags only
+/// hop 1 as `ungated: Some(true)`.
+#[rstest]
+#[case::both_hops_gated(2, None, None)]
+#[case::hop0_gated_hop1_ungated(1, None, Some(true))]
+#[case::neither_hop_gated(0, Some(true), Some(true))]
+fn redirect_hop_counter_tracks_each_hop_independently(
+    #[case] gated_pauses: usize,
+    #[case] expected_hop0_ungated: Option<bool>,
+    #[case] expected_hop1_ungated: Option<bool>,
+) {
+    use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let run_folder = runtime().block_on(async {
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "trace".to_owned(),
+            json!({ "keep": "always", "frame_interval": 0 }),
+        );
+        let (live, mut engine) = LiveRun::start_with_settings(&env, settings).await;
+        let folder = live.run.identity.folder().to_path_buf();
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-hop-counter".to_owned()));
+        let refusals = Refusals::default();
+        let events = PageEvents::start(
+            cell.subscribe(),
+            driver.clone(),
+            crate::sessions::events_run(&live.run),
+            live.events.clone(),
+            refusals.clone(),
+            Deadline::of_resolved(
+                live.run.identity.settings().map(RunSettings::resolved),
+                &TIMEOUT_WAIT,
+            ),
+            PageEventsOptions::default(),
+        );
+
+        let check = async {
+            let mut loaded = events.listen(PageEventName::Load, false);
+            let _guard = refusals.expect_fetch_guard();
+            for _ in 0..gated_pauses {
+                refusals.mark_gated("req-hops");
+            }
+            let batch = redirect_hop_batch(
+                "req-hops",
+                "https://site.test/hop-0",
+                "https://site.test/hop-1",
+            );
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+            let _ = live.run.trace.flush_segments_snapshot().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        folder
+    });
+
+    let timeline = read_timeline(TimelineRead {
+        run_folder: &run_folder,
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: Some(&[TimelineKind::Network]),
+    })
+    .expect("read network timeline");
+
+    let hop0 = timeline
+        .steps
+        .iter()
+        .find(|s| s.url.as_deref() == Some("https://site.test/hop-0"))
+        .expect("hop-0 network step");
+    let hop1 = timeline
+        .steps
+        .iter()
+        .find(|s| s.url.as_deref() == Some("https://site.test/hop-1"))
+        .expect("hop-1 network step");
+    assert_eq!(hop0.status, Some(302));
+    assert_eq!(hop0.ungated, expected_hop0_ungated);
+    assert_eq!(hop1.status, Some(200));
+    assert_eq!(hop1.ungated, expected_hop1_ungated);
+}
+
+/// `Tracked.fetch_expected` is snapshotted at `Network.requestWillBeSent`:
+/// (a) an in-flight ungated request started while `FetchExpectedGuard` is held
+/// still records `ungated: Some(true)` if the guard drops before
+/// `loadingFinished`; (b) a normal request started before the guard is acquired
+/// still records `ungated: None` when it finishes while the guard is held; and
+/// (c) a pre-guard hop 0 never steals a post-guard hop 1's `mark_gated` credit.
+#[test]
+fn fetch_expected_snapshot_at_request_start_survives_mid_flight_attach_and_detach() {
+    use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let run_folder = runtime().block_on(async {
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "trace".to_owned(),
+            json!({ "keep": "always", "frame_interval": 0 }),
+        );
+        let (live, mut engine) = LiveRun::start_with_settings(&env, settings).await;
+        let folder = live.run.identity.folder().to_path_buf();
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-snapshot".to_owned()));
+        let refusals = Refusals::default();
+        let events = PageEvents::start(
+            cell.subscribe(),
+            driver.clone(),
+            crate::sessions::events_run(&live.run),
+            live.events.clone(),
+            refusals.clone(),
+            Deadline::of_resolved(
+                live.run.identity.settings().map(RunSettings::resolved),
+                &TIMEOUT_WAIT,
+            ),
+            PageEventsOptions::default(),
+        );
+
+        let check = async {
+            let mut requests = events.listen(PageEventName::Request, false);
+            let mut loaded = events.listen(PageEventName::Load, false);
+
+            // 1. Start `req-pre-attach` and hop 0 of `req-redir-attach` BEFORE guard attaches.
+            let pre_events = [
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-pre-attach",
+                        "loaderId": "loader-s",
+                        "documentURL": "https://site.test/pre-attach",
+                        "request": {
+                            "url": "https://site.test/pre-attach",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "High",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.0,
+                        "wallTime": 1.0,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Fetch",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-redir-attach",
+                        "loaderId": "loader-s",
+                        "documentURL": "https://site.test/pre-hop0",
+                        "request": {
+                            "url": "https://site.test/pre-hop0",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.1,
+                        "wallTime": 1.1,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+            ];
+            assert!(played.send(&pre_events).await);
+            assert!(requests.heard().await.is_some());
+            assert!(requests.heard().await.is_some());
+
+            // 2. Acquire guard: finish `req-pre-attach`, mark hop 1 of `req-redir-attach`
+            //    gated and complete it, and start `req-mid-detach` (ungated).
+            let guard = refusals.expect_fetch_guard();
+            refusals.mark_gated("req-redir-attach");
+            let mid_events = [
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-pre-attach",
+                        "loaderId": "loader-s",
+                        "timestamp": 1.2,
+                        "type": "Fetch",
+                        "response": {
+                            "url": "https://site.test/pre-attach",
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": { "Content-Type": "text/plain" },
+                            "mimeType": "text/plain",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 4.0,
+                            "securityState": "secure",
+                        },
+                        "frameId": replay::FRAME,
+                        "hasExtraInfo": false,
+                    }),
+                ),
+                event(
+                    "Network.loadingFinished",
+                    json!({
+                        "requestId": "req-pre-attach",
+                        "timestamp": 1.3,
+                        "encodedDataLength": 4.0,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-redir-attach",
+                        "loaderId": "loader-s",
+                        "documentURL": "https://site.test/post-hop1",
+                        "request": {
+                            "url": "https://site.test/post-hop1",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "redirectResponse": {
+                            "url": "https://site.test/pre-hop0",
+                            "status": 302,
+                            "statusText": "Found",
+                            "headers": { "Location": "https://site.test/post-hop1" },
+                            "mimeType": "text/plain",
+                            "charset": "",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 0.0,
+                            "securityState": "secure",
+                        },
+                        "timestamp": 1.4,
+                        "wallTime": 1.4,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Document",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-redir-attach",
+                        "loaderId": "loader-s",
+                        "timestamp": 1.5,
+                        "type": "Document",
+                        "response": {
+                            "url": "https://site.test/post-hop1",
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": { "Content-Type": "text/html" },
+                            "mimeType": "text/html",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 10.0,
+                            "securityState": "secure",
+                        },
+                        "frameId": replay::FRAME,
+                        "hasExtraInfo": false,
+                    }),
+                ),
+                event(
+                    "Network.loadingFinished",
+                    json!({
+                        "requestId": "req-redir-attach",
+                        "timestamp": 1.6,
+                        "encodedDataLength": 10.0,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-mid-detach",
+                        "loaderId": "loader-s",
+                        "documentURL": "https://site.test/mid-detach",
+                        "request": {
+                            "url": "https://site.test/mid-detach",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "High",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.7,
+                        "wallTime": 1.7,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Fetch",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+            ];
+            assert!(played.send(&mid_events).await);
+            assert!(requests.heard().await.is_some());
+            assert!(requests.heard().await.is_some());
+
+            // 3. Drop guard BEFORE `req-mid-detach` finishes.
+            drop(guard);
+            let post_events = [
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-mid-detach",
+                        "loaderId": "loader-s",
+                        "timestamp": 1.8,
+                        "type": "Fetch",
+                        "response": {
+                            "url": "https://site.test/mid-detach",
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": { "Content-Type": "text/plain" },
+                            "mimeType": "text/plain",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 1,
+                            "encodedDataLength": 6.0,
+                            "securityState": "secure",
+                        },
+                        "frameId": replay::FRAME,
+                        "hasExtraInfo": false,
+                    }),
+                ),
+                event(
+                    "Network.loadingFinished",
+                    json!({
+                        "requestId": "req-mid-detach",
+                        "timestamp": 1.9,
+                        "encodedDataLength": 6.0,
+                    }),
+                ),
+                event("Page.loadEventFired", json!({ "timestamp": 2.0 })),
+            ];
+            assert!(played.send(&post_events).await);
+            assert!(loaded.heard().await.is_some());
+            let _ = live.run.trace.flush_segments_snapshot().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+        folder
+    });
+
+    let timeline = read_timeline(TimelineRead {
+        run_folder: &run_folder,
+        indexed_segments: &[],
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: Some(&[TimelineKind::Network]),
+    })
+    .expect("read network timeline");
+
+    let find = |url: &str| {
+        timeline
+            .steps
+            .iter()
+            .find(|s| s.url.as_deref() == Some(url))
+            .unwrap_or_else(|| panic!("missing network step `{url}`: {:?}", timeline.steps))
+    };
+    assert_eq!(find("https://site.test/pre-attach").ungated, None);
+    assert_eq!(find("https://site.test/pre-hop0").ungated, None);
+    assert_eq!(find("https://site.test/post-hop1").ungated, None);
+    assert_eq!(find("https://site.test/mid-detach").ungated, Some(true));
 }

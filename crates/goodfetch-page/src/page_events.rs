@@ -185,8 +185,9 @@ impl Drop for FetchExpectedGuard {
 
 #[derive(Default)]
 struct GatedIds {
-    order: VecDeque<String>,
-    set: std::collections::BTreeSet<String>,
+    next_seq: u64,
+    order: VecDeque<(u64, String)>,
+    counts: BTreeMap<String, (usize, u64)>,
 }
 
 /// A main-frame navigation refused with no navigation call waiting on it:
@@ -223,23 +224,52 @@ impl Refusals {
                 > 0
     }
 
-    /// Notes that `network_id` passed through `Fetch.requestPaused`.
+    /// Notes that `network_id` passed through request-stage
+    /// `Fetch.requestPaused`.
     pub(crate) fn mark_gated(&self, network_id: &str) {
         let mut gated = lock(&self.0.gated);
-        if gated.set.insert(network_id.to_owned()) {
-            gated.order.push_back(network_id.to_owned());
-            while gated.order.len() > ENDED_LIMIT {
-                if let Some(evicted) = gated.order.pop_front() {
-                    gated.set.remove(&evicted);
-                }
+        let GatedIds {
+            next_seq,
+            order,
+            counts,
+        } = &mut *gated;
+        if let Some((count, _)) = counts.get_mut(network_id) {
+            *count = count.saturating_add(1);
+            return;
+        }
+        let seq = next_seq.wrapping_add(1);
+        *next_seq = seq;
+        counts.insert(network_id.to_owned(), (1, seq));
+        order.push_back((seq, network_id.to_owned()));
+        if order.len() > ENDED_LIMIT * 2 {
+            order.retain(|(s, id)| counts.get(id).is_some_and(|(_, cur)| *cur == *s));
+        }
+        while counts.len() > ENDED_LIMIT {
+            let Some((evicted_seq, evicted)) = order.pop_front() else {
+                break;
+            };
+            if counts
+                .get(&evicted)
+                .is_some_and(|(_, cur)| *cur == evicted_seq)
+            {
+                counts.remove(&evicted);
             }
         }
     }
 
-    /// Returns true if `network_id` was observed on `Fetch.requestPaused` and
-    /// removes it from the bounded set.
+    /// Consumes one request-stage `Fetch.requestPaused` observation for
+    /// `network_id`, returning `true` if a gated hop was recorded.
     fn take_gated(&self, network_id: &str) -> bool {
-        lock(&self.0.gated).set.remove(network_id)
+        let mut gated = lock(&self.0.gated);
+        let Some((count, _)) = gated.counts.get_mut(network_id) else {
+            return false;
+        };
+        if *count <= 1 {
+            gated.counts.remove(network_id);
+        } else {
+            *count -= 1;
+        }
+        true
     }
 
     /// Leaves `refusal` for the request `request_id`, before the browser
@@ -696,6 +726,10 @@ struct Tracked {
     /// Whether the response came from the network rather than a cache or
     /// service worker.
     from_the_network: bool,
+    /// Whether Fetch gating was expected when this hop started, snapshotted so
+    /// in-flight requests are neither missed on detach nor falsely flagged on
+    /// later attach.
+    fetch_expected: bool,
     ended: Option<Ended>,
 }
 
@@ -2716,8 +2750,8 @@ fn is_http_url(url: &str) -> bool {
 /// Builds a [`TimelineRecord`] for a completed browser request directly from
 /// its tracked request and response metadata without touching `emit_with`.
 fn timeline_network_record(shared: &Shared, network_id: &str, tracked: &Tracked) -> TimelineRecord {
-    let was_gated = shared.refusals.take_gated(network_id);
-    let ungated = shared.refusals.is_fetch_expected()
+    let was_gated = tracked.fetch_expected && shared.refusals.take_gated(network_id);
+    let ungated = tracked.fetch_expected
         && tracked.from_the_network
         && is_http_url(&tracked.request.url)
         && !was_gated;
@@ -2750,9 +2784,9 @@ fn timeline_failed_network_record(
     refusal: Option<&(ErrorData, bool)>,
     error: &NetError,
 ) -> TimelineRecord {
-    let was_gated = shared.refusals.take_gated(network_id);
+    let was_gated = tracked.fetch_expected && shared.refusals.take_gated(network_id);
     let from_network_or_unanswered = tracked.response.is_none() || tracked.from_the_network;
-    let ungated = shared.refusals.is_fetch_expected()
+    let ungated = tracked.fetch_expected
         && refusal.is_none()
         && from_network_or_unanswered
         && is_http_url(&tracked.request.url)
@@ -2901,8 +2935,8 @@ fn finish_redirected_hop(
         .redirect()
         .expect("invariant: finish_redirected_hop called only for a redirect");
     let trace_record = if timeline_active {
-        let was_gated = shared.refusals.take_gated(sent.network_id());
-        let ungated = shared.refusals.is_fetch_expected()
+        let was_gated = prior.fetch_expected && shared.refusals.take_gated(sent.network_id());
+        let ungated = prior.fetch_expected
             && redirect.came_from_the_network()
             && is_http_url(&prior.request.url)
             && !was_gated;
@@ -3029,6 +3063,7 @@ fn sent_request(
             answered_at: None,
             received: 0,
             from_the_network: false,
+            fetch_expected: shared.refusals.is_fetch_expected(),
             ended: None,
         },
     );

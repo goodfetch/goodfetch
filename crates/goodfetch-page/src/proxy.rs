@@ -862,9 +862,16 @@ impl SessionProxy {
                 .mask()
                 .join(PROXY_PASSWORD.name, secret, Reach::Value);
         }
-        let server = parse_sdk_proxy_server(name, &acquired.server, &|reason| {
+        let server = match parse_sdk_proxy_server(name, &acquired.server, &|reason| {
             sdk_proxy_handler_failed(name, reason)
-        })?;
+        }) {
+            Ok(server) => server,
+            Err(error) => {
+                let plugin_failure = PluginFailure::Malformed(error.clone());
+                record_sdk_proxy_failure(run, name, &plugin_failure).await;
+                return Err(error);
+            }
+        };
         let judged = EndpointPolicy::of(settings);
         let addresses =
             proxy_addresses(&server, judged, true, || lookup(&server, settings)).await?;

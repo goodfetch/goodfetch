@@ -18,8 +18,8 @@
 
 use std::sync::Arc;
 
-use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
+use goodfetch_engine::{CallError, ConnectionClosing};
 use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, DEADLINE_EXCEEDED, Form};
 use goodfetch_protocol::page::challenge::{ChallengeStep, ChallengeStepOutcome};
 use goodfetch_protocol::page::pause::{HUMAN_PAUSE_DECLINED, PagePauseParams};
@@ -167,11 +167,13 @@ struct LadderNavTarget<'a> {
     wait_until: WaitUntil,
 }
 
-/// Event stream and call form context for [`Pages::run_human_pause`].
-#[derive(Clone, Copy)]
+/// Event stream, call form, and Connection closing handle for
+/// [`Pages::run_human_pause`].
+#[derive(Clone)]
 struct HumanPauseContext<'a> {
     events: Option<&'a Events>,
     form: Form,
+    closing: Option<ConnectionClosing>,
 }
 
 impl Pages {
@@ -219,6 +221,7 @@ impl Pages {
         initial: ChallengeInitial,
         events: Option<&Events>,
         form: Form,
+        closing: Option<ConnectionClosing>,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let Some(_in_ladder) = page.owner.enter_challenge() else {
             page.owner.discard_cached_navigation();
@@ -297,7 +300,11 @@ impl Pages {
                         destination,
                         wait_until,
                     },
-                    HumanPauseContext { events, form },
+                    HumanPauseContext {
+                        events,
+                        form,
+                        closing,
+                    },
                     &mut ladder,
                     &mut cancel_trace,
                 )
@@ -673,7 +680,11 @@ impl Pages {
         ladder: &mut ChallengeLadder,
         cancel_trace: &mut CancelTrace,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
-        let HumanPauseContext { events, form } = ctx;
+        let HumanPauseContext {
+            events,
+            form,
+            closing,
+        } = ctx;
         let params = PagePauseParams {
             page_id: page_id.clone(),
             reason: Some(format!(
@@ -690,6 +701,7 @@ impl Pages {
             PauseOrigin::Engine {
                 step: EngineStep::ChallengeLadder,
             },
+            closing,
         ))
         .await;
         match paused {

@@ -232,6 +232,11 @@ pub(super) async fn run_and_page_of_call(
         return None;
     }
     let (kind, id) = named.target.as_ref()?;
+    if *kind == CallTargetKind::Download {
+        return goodfetch_protocol::download::DownloadId(id.clone())
+            .split()
+            .map(|(run_id, _)| (run_id, None));
+    }
     let target = kind.with_id(id);
     for runs in runs_of_calls {
         if let Some(found) = runs.target_run(target).await {
@@ -268,6 +273,7 @@ fn probe_raw_refused(params: &str) -> Option<Named> {
         cdp_session_id: Option<Value>,
         cdp_endpoint_id: Option<Value>,
         file_chooser_id: Option<Value>,
+        download_id: Option<Value>,
     }
     #[derive(Deserialize)]
     struct LocatorProbe {
@@ -290,7 +296,8 @@ fn probe_raw_refused(params: &str) -> Option<Named> {
         .or_else(|| string_of(probe.dialog_id).map(|id| (CallTargetKind::Dialog, id)))
         .or_else(|| string_of(probe.cdp_session_id).map(|id| (CallTargetKind::CdpSession, id)))
         .or_else(|| string_of(probe.cdp_endpoint_id).map(|id| (CallTargetKind::CdpEndpoint, id)))
-        .or_else(|| string_of(probe.file_chooser_id).map(|id| (CallTargetKind::FileChooser, id)));
+        .or_else(|| string_of(probe.file_chooser_id).map(|id| (CallTargetKind::FileChooser, id)))
+        .or_else(|| string_of(probe.download_id).map(|id| (CallTargetKind::Download, id)));
     Some(Named {
         run: string_of(probe.run_id),
         session: string_of(probe.session_id),

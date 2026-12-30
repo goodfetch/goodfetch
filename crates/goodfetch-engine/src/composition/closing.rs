@@ -11,16 +11,10 @@ use crate::call_error::CallError;
 /// in-flight cancellation guards (such as `page.pause`) to distinguish a
 /// Connection close (`daemon.stop` or Client disconnect) from the program's own
 /// `$/cancel` without holding a strong reference to `ConnectionContext`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ConnectionClosing(Arc<OnceLock<CallError>>);
 
 impl ConnectionClosing {
-    /// Constructs a handle already closed with `error`.
-    #[must_use]
-    pub fn closed(error: CallError) -> Self {
-        Self(Arc::new(OnceLock::from(error)))
-    }
-
     /// Returns the `call_cancelled` error that closed the Connection, if the
     /// Connection is closing or disconnected.
     #[must_use]

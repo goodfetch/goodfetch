@@ -7,7 +7,7 @@ use std::sync::Arc;
 use goodfetch_engine::client::Client;
 use goodfetch_engine::framing::Received;
 use goodfetch_engine::{CallContext, CallError, trace, wire};
-use goodfetch_protocol::connection::{CANCEL, CancelParams};
+use goodfetch_protocol::connection::{CANCEL, CancelParams, Form};
 use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS};
 use goodfetch_protocol::jsonrpc::{
     ErrorObject, META, ProtocolFailure, RequestId, RequestMeta, TraceContext,
@@ -199,6 +199,7 @@ enum EnqueueMode {
     /// Ordinary program call: requires a ready transport on an online, open Session.
     Program {
         expected_generation: Option<TransportGeneration>,
+        client_form: Option<Form>,
     },
     /// Connection setup RPC (`hello`, `run.start`): pinned to `generation` even
     /// while `!ready` or `tracker.is_offline()`, rejecting once `tracker.is_closed()`.
@@ -284,22 +285,15 @@ pub(super) struct EnqueuedCall {
 }
 
 impl BrowserHostLink {
-    /// Synchronously assigns an ID, attaches `_meta` Trace context, and queues
-    /// one outbound JSON-RPC call in strict arrival order before returning.
-    pub(super) fn enqueue_call(
-        self: &Arc<Self>,
-        method: &'static str,
-        params: Value,
-        with_trace: bool,
-        handler: Option<(RequestId, Client)>,
-        streaming: bool,
-    ) -> Result<EnqueuedCall, CallError> {
-        self.enqueue_call_for_generation(method, params, with_trace, handler, streaming, None)
-    }
-
-    /// Like [`Self::enqueue_call`], optionally pinning enqueue atomically to
-    /// `expected_generation` under `self.calls.lock()` so a stale lend close
-    /// never crosses onto a reconnected transport generation.
+    /// Synchronously assigns an ID, attaches `_meta` Trace context and caller
+    /// `client_form`, and queues one outbound JSON-RPC call in strict arrival
+    /// order, optionally pinning enqueue atomically to `expected_generation`
+    /// under `self.calls.lock()` so a stale lend close never crosses onto a
+    /// reconnected transport generation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards method, params, trace flag, handler registration, stream flag, transport generation pin, and caller form"
+    )]
     pub(super) fn enqueue_call_for_generation(
         self: &Arc<Self>,
         method: &'static str,
@@ -308,6 +302,7 @@ impl BrowserHostLink {
         handler: Option<(RequestId, Client)>,
         streaming: bool,
         expected_generation: Option<TransportGeneration>,
+        client_form: Option<Form>,
     ) -> Result<EnqueuedCall, CallError> {
         self.enqueue_call_with_mode(
             method,
@@ -317,6 +312,7 @@ impl BrowserHostLink {
             streaming,
             EnqueueMode::Program {
                 expected_generation,
+                client_form,
             },
         )
     }
@@ -339,9 +335,15 @@ impl BrowserHostLink {
             tracing::Span::none()
         };
         let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed).cast_signed());
+        let client_form = match mode {
+            EnqueueMode::Program { client_form, .. } => client_form,
+            EnqueueMode::Setup { .. } | EnqueueMode::Teardown => None,
+        };
         if with_trace {
             trace::record_id(&span, &id);
-            inject_meta(&span, &mut params);
+        }
+        if with_trace || client_form.is_some() {
+            inject_meta(&span, &mut params, client_form);
         }
         let bytes = wire::request_line(&id, method, &params).map_err(|error| {
             CallError::protocol(ProtocolFailure::InternalError, error.to_string())
@@ -363,6 +365,7 @@ impl BrowserHostLink {
             let active = match mode {
                 EnqueueMode::Program {
                     expected_generation,
+                    ..
                 } => {
                     if self.tracker.is_offline() || self.tracker.is_closed() {
                         None
@@ -519,6 +522,7 @@ impl BrowserHostLink {
         enqueued: EnqueuedCall,
         cancel: CancellationToken,
         with_trace: bool,
+        timeline_context: Option<&CallContext>,
     ) -> Result<Value, CallError> {
         let EnqueuedCall {
             id,
@@ -560,6 +564,7 @@ impl BrowserHostLink {
             with_trace,
             self.link_id,
             remote.as_deref(),
+            timeline_context,
             || "the Browser host closed the connection before answering",
         )
     }
@@ -638,6 +643,7 @@ impl BrowserHostLink {
             true,
             self.link_id,
             Some(remote.as_ref()),
+            Some(context),
             || "the Browser host closed the connection while streaming",
         )
     }
@@ -799,14 +805,18 @@ impl BrowserHostLink {
     }
 
     /// Sends one JSON-RPC request to the Browser host under a `CLIENT` span
-    /// (ADR 0132), injecting `params._meta` while the engine exports spans.
+    /// (ADR 0132), injecting `params._meta` with caller `client_form` and
+    /// marking `timeline_context` recorded whenever the Browser host replies.
     pub(crate) async fn call(
         self: &Arc<Self>,
         method: &'static str,
         params: Value,
         cancel: CancellationToken,
+        client_form: Option<Form>,
+        timeline_context: Option<&CallContext>,
     ) -> Result<Value, CallError> {
-        self.call_raw(method, params, cancel, true).await
+        self.call_raw(method, params, cancel, true, client_form, timeline_context)
+            .await
     }
 
     pub(super) async fn call_raw(
@@ -815,9 +825,20 @@ impl BrowserHostLink {
         params: Value,
         cancel: CancellationToken,
         with_trace: bool,
+        client_form: Option<Form>,
+        timeline_context: Option<&CallContext>,
     ) -> Result<Value, CallError> {
-        let enqueued = self.enqueue_call(method, params, with_trace, None, false)?;
-        self.await_call(enqueued, cancel, with_trace).await
+        let enqueued = self.enqueue_call_for_generation(
+            method,
+            params,
+            with_trace,
+            None,
+            false,
+            None,
+            client_form,
+        )?;
+        self.await_call(enqueued, cancel, with_trace, timeline_context)
+            .await
     }
 
     /// Sends one JSON-RPC request pinned atomically to `generation`, failing
@@ -830,9 +851,16 @@ impl BrowserHostLink {
         params: Value,
         cancel: CancellationToken,
     ) -> Result<Value, CallError> {
-        let enqueued =
-            self.enqueue_call_for_generation(method, params, true, None, false, Some(generation))?;
-        self.await_call(enqueued, cancel, true).await
+        let enqueued = self.enqueue_call_for_generation(
+            method,
+            params,
+            true,
+            None,
+            false,
+            Some(generation),
+            None,
+        )?;
+        self.await_call(enqueued, cancel, true, None).await
     }
 
     /// Sends one connection-setup JSON-RPC request (`hello` or `run.start`)
@@ -853,7 +881,7 @@ impl BrowserHostLink {
             false,
             EnqueueMode::Setup { generation },
         )?;
-        self.await_call(enqueued, CancellationToken::new(), with_trace)
+        self.await_call(enqueued, CancellationToken::new(), with_trace, None)
             .await
     }
 
@@ -878,7 +906,7 @@ impl BrowserHostLink {
             EnqueueMode::Teardown,
         ) {
             let _ = self
-                .await_call(enqueued, CancellationToken::new(), false)
+                .await_call(enqueued, CancellationToken::new(), false, None)
                 .await;
         }
         self.shutdown().await;
@@ -934,11 +962,11 @@ fn stream_reply_outcome(
     }
 }
 
-fn inject_meta(span: &tracing::Span, params: &mut Value) {
+fn inject_meta(span: &tracing::Span, params: &mut Value, client_form: Option<Form>) {
     let sent = trace::sent(span);
     let raw = trace::in_raw_call();
     let acting_for_model = trace::in_model_call();
-    if (raw || acting_for_model || sent.is_some())
+    if (raw || acting_for_model || client_form.is_some() || sent.is_some())
         && let Value::Object(members) = params
     {
         let TraceContext {
@@ -949,7 +977,7 @@ fn inject_meta(span: &tracing::Span, params: &mut Value) {
             traceparent,
             tracestate,
             raw,
-            form: None,
+            form: client_form,
             acting_for_model,
         };
         members.insert(
@@ -965,13 +993,22 @@ fn decode_reply(
     with_trace: bool,
     link_id: u64,
     remote: Option<&RemoteSessions>,
+    timeline_context: Option<&CallContext>,
     closed_message: impl FnOnce() -> &'static str,
 ) -> Result<Value, CallError> {
     match answer {
-        Ok(Ok(received)) => received.read::<Value>().map_err(|error| {
-            CallError::protocol(ProtocolFailure::InternalError, error.to_string())
-        }),
+        Ok(Ok(received)) => {
+            if let Some(ctx) = timeline_context {
+                ctx.mark_timeline_recorded();
+            }
+            received.read::<Value>().map_err(|error| {
+                CallError::protocol(ProtocolFailure::InternalError, error.to_string())
+            })
+        }
         Ok(Err(mut error)) => {
+            if let Some(ctx) = timeline_context {
+                ctx.mark_timeline_recorded();
+            }
             if let Some(remote) = remote {
                 remote.translate_error_object(link_id, &mut error);
             }

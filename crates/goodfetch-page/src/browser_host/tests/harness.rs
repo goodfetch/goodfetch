@@ -34,10 +34,25 @@ use tokio::sync::mpsc;
 
 use crate::sync::Mutex as StdMutex;
 
-use super::super::calls::{Outbound, TransportGeneration};
+use super::super::calls::{EnqueuedCall, Outbound, TransportGeneration};
 use super::super::offline::HostKind;
 use super::super::reader::LinkReader;
 use super::super::{BrowserHostLink, RemoteSessions};
+
+impl BrowserHostLink {
+    /// Test convenience wrapper for [`Self::enqueue_call_for_generation`] with
+    /// no generation pin or caller form override.
+    pub(super) fn enqueue_call(
+        self: &Arc<Self>,
+        method: &'static str,
+        params: Value,
+        with_trace: bool,
+        handler: Option<(RequestId, goodfetch_engine::client::Client)>,
+        streaming: bool,
+    ) -> Result<EnqueuedCall, CallError> {
+        self.enqueue_call_for_generation(method, params, with_trace, handler, streaming, None, None)
+    }
+}
 
 /// Runs `body` inside an in-process Engine call with a live Run and `CallContext`.
 pub(super) fn run_with_context<F, Fut>(body: F)

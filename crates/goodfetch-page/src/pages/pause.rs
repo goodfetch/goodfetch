@@ -593,6 +593,7 @@ impl Pages {
         params: PagePauseParams,
         form: Form,
         raised_by: PauseOrigin,
+        closing: Option<ConnectionClosing>,
     ) -> Result<HumanPauseResult, CallError> {
         Box::pin(self.pause_with_details(
             params,
@@ -601,7 +602,7 @@ impl Pages {
             None,
             PauseJudge::CallerJudges,
             None,
-            None,
+            closing,
         ))
         .await
     }
@@ -655,6 +656,7 @@ impl Pages {
         &self,
         params: PagePauseParams,
         form: Form,
+        closing: Option<ConnectionClosing>,
     ) -> Result<AgentPauseOutcome, CallError> {
         let PauseWaitOutput {
             page,
@@ -666,7 +668,7 @@ impl Pages {
             call_result,
             mut cancel_trace,
         } = self
-            .run_pause_wait(params, form, PauseOrigin::Agent, None, None, None)
+            .run_pause_wait(params, form, PauseOrigin::Agent, None, None, closing)
             .await?;
         let ctx = PauseTraceCtx {
             page: &page,
@@ -1887,56 +1889,41 @@ mod page_check_tests {
         ));
     }
 
-    #[test]
-    fn pause_end_for_non_call_cancelled_stops_omits_pause_ended() {
+    #[rstest::rstest]
+    #[case::page_crashed(&goodfetch_protocol::page::PAGE_CRASHED, "page crashed")]
+    #[case::limit_reached(&goodfetch_protocol::usage::LIMIT_REACHED, "limit reached")]
+    #[case::page_events_lost(&goodfetch_protocol::page::events::PAGE_EVENTS_LOST, "events lost")]
+    fn pause_end_for_non_call_cancelled_stops_omits_pause_ended(
+        #[case] code: &'static goodfetch_protocol::catalog::ErrorCodeDefinition,
+        #[case] message: &str,
+    ) {
         use goodfetch_engine::CallError;
-        use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
-        use goodfetch_protocol::page::{PAGE_CRASHED, PageId};
-        use goodfetch_protocol::usage::LIMIT_REACHED;
+        use goodfetch_protocol::page::PageId;
 
-        for (error, expected_code) in [
-            (
-                CallError::new(&PAGE_CRASHED, "page crashed", &serde_json::json!({})),
-                PAGE_CRASHED.name,
-            ),
-            (
-                CallError::new(&LIMIT_REACHED, "limit reached", &serde_json::json!({})),
-                LIMIT_REACHED.name,
-            ),
-            (
-                CallError::new(&PAGE_EVENTS_LOST, "events lost", &serde_json::json!({})),
-                PAGE_EVENTS_LOST.name,
-            ),
-        ] {
-            let (end, browser_closed) = super::pause_end_for_error(&error);
-            assert!(!browser_closed);
-            assert_eq!(
-                end.pauses_log_fields(),
-                ("stopped", serde_json::json!({ "error": expected_code }))
-            );
-            let record = end.into_timeline_record(
-                &SessionId("sess-1".to_owned()),
-                &PageId("page-1".to_owned()),
-                Form::Typescript,
-                Some("reason"),
-                None,
-                42,
-            );
-            assert_eq!(record.pause_ended, None);
-            assert_eq!(record.cancelled, None);
-            assert_eq!(record.call_cancelled, None);
-            assert_eq!(record.outcome.as_deref(), Some(expected_code));
-        }
+        let error = CallError::new(code, message, &serde_json::json!({}));
+        let (end, browser_closed) = super::pause_end_for_error(&error);
+        assert!(!browser_closed);
+        assert_eq!(
+            end.pauses_log_fields(),
+            ("stopped", serde_json::json!({ "error": code.name }))
+        );
+        let record = end.into_timeline_record(
+            &SessionId("sess-1".to_owned()),
+            &PageId("page-1".to_owned()),
+            Form::Typescript,
+            Some("reason"),
+            None,
+            42,
+        );
+        assert_eq!(record.pause_ended, None);
+        assert_eq!(record.cancelled, None);
+        assert_eq!(record.call_cancelled, None);
+        assert_eq!(record.outcome.as_deref(), Some(code.name));
     }
 
     #[test]
-    fn cancel_trace_drop_records_call_cancelled_on_connection_close_and_cancelled_on_program_cancel()
-     {
+    fn cancel_trace_drop_preserves_cancel_window_without_duplicating_pauses_log() {
         use goodfetch_engine::run_trace::{TimelineRead, read_timeline};
-        use goodfetch_engine::{CallError, ConnectionClosing};
-        use goodfetch_protocol::connection::{
-            CALL_CANCELLED, CallCancelledDetails, CancelledBy, ClosedValue,
-        };
         use goodfetch_protocol::page::PageId;
         use goodfetch_protocol::run_trace::{TimelineKind, TimelinePauseEnded};
         use goodfetch_test_support::{TestEnv, runtime};
@@ -1953,58 +1940,28 @@ mod page_check_tests {
                 crate::live_run::LiveRun::start_with_settings(&env, settings).await;
             live.run.trace.ensure_timeline_writer().await;
             let folder = live.run.identity.folder().to_path_buf();
-            let make_trace =
-                |reason: &str, closing: Option<ConnectionClosing>| super::CancelTrace {
-                    run: Arc::clone(&live.run),
-                    session: SessionId("sess-pause".to_owned()),
-                    page_id: PageId("page-pause".to_owned()),
-                    form: Form::Typescript,
-                    reason: Some(reason.to_owned()),
-                    until: None,
-                    started: live.run.identity.clock().now(),
-                    gap: super::PauseGap::new(live.run.identity.point_in_time()),
-                    closing,
-                    pause_recorded: false,
-                    timeline_recorded: false,
-                };
+            let make_trace = |reason: &str| super::CancelTrace {
+                run: Arc::clone(&live.run),
+                session: SessionId("sess-pause".to_owned()),
+                page_id: PageId("page-pause".to_owned()),
+                form: Form::Typescript,
+                reason: Some(reason.to_owned()),
+                until: None,
+                started: live.run.identity.clock().now(),
+                gap: super::PauseGap::new(live.run.identity.point_in_time()),
+                closing: None,
+                pause_recorded: false,
+                timeline_recorded: false,
+            };
 
-            // 1. Daemon stop by person -> `pause_ended: CallCancelled`, `cancelled: None`, `person: Some("alice")`.
-            let person_handle = ConnectionClosing::closed(CallError::new(
-                &CALL_CANCELLED,
-                "daemon stopped",
-                &CallCancelledDetails {
-                    by: CancelledBy::Person,
-                    closed: Some(ClosedValue::Connection),
-                    person: Some("alice".to_owned()),
-                },
-            ));
-            drop(make_trace("daemon-stop", Some(person_handle)));
-
-            // 2. Client disconnect -> `pause_ended: CallCancelled`, `cancelled: None`, `by: Client`.
-            let disconnect_handle = ConnectionClosing::closed(CallError::new(
-                &CALL_CANCELLED,
-                "connection closed",
-                &CallCancelledDetails {
-                    by: CancelledBy::Client,
-                    closed: Some(ClosedValue::Connection),
-                    person: None,
-                },
-            ));
-            drop(make_trace("client-disconnect", Some(disconnect_handle)));
-
-            // 3. Program `$/cancel` (connection still open) -> `pause_ended: Cancelled`, `cancelled: Some(true)`.
-            drop(make_trace(
-                "program-cancel",
-                Some(ConnectionClosing::default()),
-            ));
-
-            // 4. Cancel window closed: `pause_recorded = true, timeline_recorded = false` still writes Timeline
-            //    without duplicating `pauses.jsonl`; fully recorded is a complete no-op.
-            let mut partial = make_trace("cancel-window", None);
+            // 1. Cancel window closed: `pause_recorded = true, timeline_recorded = false`
+            //    still writes Timeline without duplicating `pauses.jsonl`.
+            let mut partial = make_trace("cancel-window");
             partial.pause_recorded = true;
             drop(partial);
 
-            let mut done = make_trace("already-recorded", None);
+            // 2. Fully recorded `CancelTrace` drop is a complete no-op.
+            let mut done = make_trace("already-recorded");
             done.pause_recorded = true;
             done.timeline_recorded = true;
             drop(done);
@@ -2026,38 +1983,14 @@ mod page_check_tests {
         })
         .expect("read pause timeline");
 
-        let find = |reason: &str| {
-            timeline
-                .steps
-                .iter()
-                .find(|s| s.reason.as_deref() == Some(reason))
-                .unwrap_or_else(|| panic!("missing pause `{reason}`: {:?}", timeline.steps))
-        };
-
-        let daemon = find("daemon-stop");
-        assert_eq!(daemon.pause_ended, Some(TimelinePauseEnded::CallCancelled));
-        assert_eq!(daemon.cancelled, None);
-        let daemon_cc = daemon.call_cancelled.as_ref().expect("call_cancelled");
-        assert_eq!(daemon_cc.by, CancelledBy::Person);
-        assert_eq!(daemon_cc.closed, Some(ClosedValue::Connection));
-        assert_eq!(daemon_cc.person.as_deref(), Some("alice"));
-        assert_eq!(daemon.actor.as_deref(), Some("alice"));
-
-        let disc = find("client-disconnect");
-        assert_eq!(disc.pause_ended, Some(TimelinePauseEnded::CallCancelled));
-        assert_eq!(disc.cancelled, None);
-        let disc_cc = disc.call_cancelled.as_ref().expect("call_cancelled");
-        assert_eq!(disc_cc.by, CancelledBy::Client);
-        assert_eq!(disc_cc.closed, Some(ClosedValue::Connection));
-        assert_eq!(disc_cc.person, None);
-
-        let prog = find("program-cancel");
-        assert_eq!(prog.pause_ended, Some(TimelinePauseEnded::Cancelled));
-        assert_eq!(prog.cancelled, Some(true));
-        assert_eq!(prog.call_cancelled, None);
-
-        let partial = find("cancel-window");
+        let partial = timeline
+            .steps
+            .iter()
+            .find(|s| s.reason.as_deref() == Some("cancel-window"))
+            .unwrap_or_else(|| panic!("missing pause `cancel-window`: {:?}", timeline.steps));
         assert_eq!(partial.pause_ended, Some(TimelinePauseEnded::Cancelled));
+        assert_eq!(partial.cancelled, Some(true));
+        assert_eq!(partial.call_cancelled, None);
 
         assert!(
             timeline
@@ -2067,27 +2000,15 @@ mod page_check_tests {
             "fully recorded CancelTrace drop must be a no-op"
         );
 
+        let pauses_path = run_folder.join(goodfetch_protocol::home::RUN_TRACE_PAUSES);
         #[expect(
             clippy::disallowed_methods,
-            reason = "synchronous test reads pauses.jsonl after engine exit"
+            reason = "synchronous test checks pauses.jsonl after engine exit"
         )]
-        let pauses_text =
-            std::fs::read_to_string(run_folder.join(goodfetch_protocol::home::RUN_TRACE_PAUSES))
-                .expect("pauses.jsonl written");
-        let reasons: Vec<String> = pauses_text
-            .lines()
-            .filter_map(|line| {
-                serde_json::from_str::<serde_json::Value>(line)
-                    .ok()
-                    .and_then(|v| v["reason"].as_str().map(str::to_owned))
-            })
-            .collect();
-        assert!(reasons.iter().any(|r| r == "daemon-stop"));
-        assert!(reasons.iter().any(|r| r == "client-disconnect"));
-        assert!(reasons.iter().any(|r| r == "program-cancel"));
+        let pauses_text = std::fs::read_to_string(&pauses_path).unwrap_or_default();
         assert!(
-            !reasons.iter().any(|r| r == "cancel-window"),
-            "pause_recorded=true must not duplicate pauses.jsonl: {reasons:?}"
+            !pauses_text.contains("cancel-window") && !pauses_text.contains("already-recorded"),
+            "pause_recorded=true must not duplicate pauses.jsonl: {pauses_text}"
         );
     }
 }

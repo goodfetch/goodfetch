@@ -390,6 +390,7 @@ impl RunOfCall for PageRuns {
                     let run_id = self.page_run(&page_id.0).await?;
                     Some((run_id, Some(page_id.0)))
                 }
+                CallTarget::Download(_) => None,
             }
         })
     }
@@ -3053,6 +3054,7 @@ impl Pages {
             initial,
             Some(events),
             context.form(),
+            Some(context.connection_closing()),
         ))
         .await?;
         self.complete_settled_navigation(
@@ -4365,6 +4367,7 @@ impl Pages {
                 Err(UnjudgedOutcome::Challenge { initial, requested }) => {
                     let events = context.map(CallContext::events);
                     let form = context.map_or(Form::Catalog, CallContext::form);
+                    let closing = context.map(CallContext::connection_closing);
                     let (_, consent_observed) = Box::pin(self.run_challenge_ladder(
                         page_id,
                         page,
@@ -4373,6 +4376,7 @@ impl Pages {
                         *initial,
                         events,
                         form,
+                        closing,
                     ))
                     .await?;
                     if let Err(error) = self

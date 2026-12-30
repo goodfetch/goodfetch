@@ -224,11 +224,30 @@ impl<'a> HookDriver<'a> {
             CallFailure::Answered(answer) => {
                 let wrapped = goodfetch_protocol::entries::error_code(&answer.data.code)
                     .map(|definition| definition.name.to_owned());
+                let extracted = crate::run_trace::extract_exception_from_details(
+                    &answer.data.details,
+                    &answer.message,
+                );
+                let exception_type = extracted
+                    .as_ref()
+                    .map_or("PluginHookError", |ex| ex.exception_type.as_str());
+                let exception_message = extracted
+                    .as_ref()
+                    .map(|ex| ex.message.as_str())
+                    .or_else(|| {
+                        answer
+                            .data
+                            .details
+                            .get("exception_message")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or(&answer.message);
                 hook_failed(
                     stage,
                     self.hook_name,
-                    "PluginHookError",
-                    &answer.message,
+                    exception_type,
+                    exception_message,
                     wrapped,
                 )
             }
@@ -573,6 +592,108 @@ mod tests {
             .await
             .expect_err("missing EffectsGate must fail closed");
         assert_eq!(err.code(), PLUGIN_CALL_BACK_REFUSED.name);
+        owner.stop().await;
+    }
+
+    #[rstest::rstest]
+    #[case::preserves_exception_details(
+        json!({ "exception_type": "ValueError", "exception_message": "bad hook payload" }),
+        "outer rpc message",
+        "ValueError",
+        "bad hook payload"
+    )]
+    #[case::empty_details_falls_back(
+        json!({}),
+        "outer rpc message",
+        "PluginHookError",
+        "outer rpc message"
+    )]
+    #[case::message_only_detail_falls_back_type(
+        json!({ "exception_message": "detail message only" }),
+        "outer rpc message",
+        "PluginHookError",
+        "detail message only"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn hook_driver_answered_error_preserves_exception_details_or_falls_back(
+        #[case] details: Value,
+        #[case] rpc_message: &str,
+        #[case] expected_type: &str,
+        #[case] expected_message: &str,
+    ) {
+        let clock = Clock::paused(std::time::UNIX_EPOCH);
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+        let fetch =
+            PluginFetch::of(&resolved, "guard-hook", clock, owner.blocking_threads()).unwrap();
+        let (instance, mut peer) = PluginInstance::start_in_memory(
+            &owner,
+            InMemoryPlugin {
+                manifest: hook_manifest(),
+                product: Product::Collie,
+                fetch: Arc::new(fetch),
+                clock,
+                spend: None,
+            },
+            Scope::Run(run_id("hook-exc")),
+        );
+        let rpc_message_owned = rpc_message.to_owned();
+        owner.spawn(async move {
+            let mut reader = BufReader::new(peer.from_engine);
+            answer_hook_hello(&mut reader, &mut peer.to_engine).await;
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let call: Value = serde_json::from_str(&line).unwrap();
+            let mut data = serde_json::Map::new();
+            data.insert("code".to_owned(), json!("hook_failed"));
+            data.insert("retryable".to_owned(), json!(false));
+            if let Value::Object(map) = details {
+                data.extend(map);
+            }
+            let err_reply = json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {
+                    "code": -32000,
+                    "message": rpc_message_owned,
+                    "data": Value::Object(data),
+                },
+            });
+            peer.to_engine
+                .write_all(format!("{err_reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let hook = ProcessHook::new(
+            "guard-hook".to_owned(),
+            instance,
+            None,
+            BTreeSet::from([HookStageName::BEFORE_NAVIGATION]),
+        );
+        let deadline = Deadline::of_resolved(Some(&resolved), &TIMEOUT_HOOK);
+        let params = HookCallParams {
+            stage: HookStageName::BEFORE_NAVIGATION,
+            page: None,
+            url: Some("https://shop.test/".to_owned()),
+            run: run_id("hook-exc"),
+        };
+        let err = HookDriver::new("guard", &hook, &NoopAccounts, &clock, &deadline)
+            .call(&params, None)
+            .await
+            .expect_err("answered hook error must fail");
+        assert_eq!(err.code(), super::HOOK_FAILED.name);
+        let err_details = err.details().expect("HookFailedDetails");
+        assert_eq!(
+            err_details.get("exception_type").and_then(Value::as_str),
+            Some(expected_type),
+            "{err_details:?}"
+        );
+        assert_eq!(
+            err_details.get("exception_message").and_then(Value::as_str),
+            Some(expected_message),
+            "{err_details:?}"
+        );
         owner.stop().await;
     }
 }

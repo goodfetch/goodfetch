@@ -68,6 +68,7 @@ pub(crate) enum CallTargetKind {
     CdpSession,
     CdpEndpoint,
     FileChooser,
+    Download,
 }
 
 impl CallTargetKind {
@@ -79,6 +80,7 @@ impl CallTargetKind {
             Self::CdpSession => crate::composition::CallTarget::CdpSession(id),
             Self::CdpEndpoint => crate::composition::CallTarget::CdpEndpoint(id),
             Self::FileChooser => crate::composition::CallTarget::FileChooser(id),
+            Self::Download => crate::composition::CallTarget::Download(id),
         }
     }
 }
@@ -94,7 +96,7 @@ pub(super) struct Noted<'a> {
     /// The page their locator names, its `page_id`, not read yet.
     pub(super) located: Option<&'a RawValue>,
     /// Secondary target handle ID (`route_id`, `dialog_id`, `cdp_session_id`,
-    /// `cdp_endpoint_id`, `file_chooser_id`), not read yet.
+    /// `cdp_endpoint_id`, `file_chooser_id`, `download_id`), not read yet.
     pub(super) target: Option<(CallTargetKind, &'a RawValue)>,
     /// How `_meta` is read in this pass and whether a cold raw retry is needed.
     pub(super) meta_mode: MetaMode,

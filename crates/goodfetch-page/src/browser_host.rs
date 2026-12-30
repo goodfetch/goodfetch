@@ -183,7 +183,7 @@ impl RemoteSessions {
         let call_result = if is_streaming {
             link.await_streaming(enqueued, &context, &self).await
         } else {
-            link.await_call(enqueued, context.child_cancellation(), true)
+            link.await_call(enqueued, context.child_cancellation(), true, Some(&context))
                 .await
         };
         let mut result = match call_result {
@@ -714,7 +714,13 @@ pub(crate) async fn maybe_open_remote(
         *link.allowed_saved_identity.lock() = Some(saved_identity.to_owned());
     }
     let mut result = match link
-        .call(operation.name, params_value, context.child_cancellation())
+        .call(
+            operation.name,
+            params_value,
+            context.child_cancellation(),
+            Some(context.form()),
+            Some(context),
+        )
         .await
     {
         Ok(result) => result,

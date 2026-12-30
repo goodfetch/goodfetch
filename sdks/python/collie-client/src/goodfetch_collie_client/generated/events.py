@@ -67,6 +67,7 @@ EVENTS: Final[Mapping[str, type[BaseModel]]] = _LazyEventModels({
     "run.progress": ("goodfetch_collie_client.generated.models", "RunProgress"),
     "run.stopping": ("goodfetch_collie_client.generated.models", "RunStopping"),
     "sample.echoed": ("goodfetch_collie_client.generated.models", "SampleEchoed"),
+    "session.control": ("goodfetch_collie_client.generated.models", "SessionControlState"),
     "session.page": ("goodfetch_collie_client.generated.models", "PageOpened"),
     "web_socket.close": ("goodfetch_collie_client.generated.models", "WebSocketClosed"),
     "web_socket.frame_received": ("goodfetch_collie_client.generated.models", "WebSocketFrame"),
@@ -103,6 +104,7 @@ EVENTS: Final[Mapping[str, type[BaseModel]]] = _LazyEventModels({
 - `run.progress`: A Run's progress changed, such as the program's own status line, a Human pause beginning or ending, or its end. Telemetry: a newer value of the same Run replaces an unsent one.
 - `run.stopping`: A Run is stopping at its next safe point, with its cause: an abort, a pause or a migration. Lossless.
 - `sample.echoed`: A text was repeated.
+- `session.control`: An Attended Session's turn or Control lock state changed. Telemetry: a newer value of the same Session replaces an unsent one.
 - `session.page`: A page opened in the Session: one `session.new_page` or `run.new_page` opened, or a popup one of its pages opened. Published while `session.on` listens to `page`.
 - `web_socket.close`: A page's WebSocket closed.
 - `web_socket.frame_received`: A page's WebSocket received a message frame: its text, or a binary frame's bytes in Base64.
@@ -138,6 +140,7 @@ EXPERIMENTAL_EVENTS: Final[frozenset[str]] = frozenset({
     "run.progress",
     "run.stopping",
     "sample.echoed",
+    "session.control",
     "session.page",
     "web_socket.close",
     "web_socket.frame_received",

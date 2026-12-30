@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from .connection import ClientConnection
     from .portal import PrivateLoop
+    from .sequence import AsyncSequence, Sequence
 
 __all__ = [
     "AsyncHandleHost",
@@ -321,6 +322,17 @@ class AsyncHandleHost(Protocol[_Id]):
         """
         ...
 
+    def follow(
+        self,
+        operation: str,
+        params_of: Callable[[int | None], BaseModel],
+        model: type[_Model],
+        position: Callable[[_Model], int],
+        last: Callable[[_Model], bool],
+    ) -> AsyncSequence[_Model]:
+        """Follows a coalescing read (`OperationKind::Followed`, ADR 0102)."""
+        ...
+
 
 class HandleHost(Protocol[_Id]):
     """What a sync handle of ID `_Id` reaches its engine through."""
@@ -413,4 +425,15 @@ class HandleHost(Protocol[_Id]):
         `event` of the Connection's Subscription whose payload names the
         handle by `param`, in the order the program called, as `listen`.
         """
+        ...
+
+    def follow(
+        self,
+        operation: str,
+        params_of: Callable[[int | None], BaseModel],
+        model: type[_Model],
+        position: Callable[[_Model], int],
+        last: Callable[[_Model], bool],
+    ) -> Sequence[_Model]:
+        """Follows a coalescing read (`OperationKind::Followed`, ADR 0102)."""
         ...

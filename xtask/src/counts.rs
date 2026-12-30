@@ -279,7 +279,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 198] = [
+static ROWS: [Row; 199] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -1447,6 +1447,15 @@ static ROWS: [Row; 198] = [
         family: "B2",
         unit: "attempts",
         happens: true,
+        valgrind: None,
+    },
+    // Zero-cost off state of `session.attended`: no Attended Session turn is
+    // built or read when the setting is off (ADR 0151).
+    Row {
+        name: "C3.turn_reads_off",
+        family: "B2",
+        unit: "attempts",
+        happens: false,
         valgrind: None,
     },
     Row {

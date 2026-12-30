@@ -17,6 +17,10 @@
 //! for (#698; P37, decision 15), and the page leaves `Navigating` once the
 //! latest navigation ended.
 
+mod ending;
+
+pub(crate) use ending::Ending;
+
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -27,13 +31,13 @@ use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue, ENGINE_PA
 use goodfetch_protocol::governor::PAGE_MEMORY_EXCEEDED;
 use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
 use goodfetch_protocol::page::{BrowserExit, PAGE_CRASHED, PageId, SessionId};
-use goodfetch_protocol::settings::SettingLimit;
 use tokio::sync::watch;
 
 use super::lifecycle::{
     self, Attributes, Owner, PageEffect, PageEvent, PageState, SessionEffect, SessionEvent,
     SessionState,
 };
+use super::turn::SessionTurn;
 use crate::cdp::driver::ENDING_KNOWN_WITHIN;
 pub(super) use crate::errors::session_closed;
 use crate::errors::{
@@ -46,59 +50,6 @@ use crate::errors::{
 /// command's failure: the driver's [`ENDING_KNOWN_WITHIN`], and a second
 /// more for the Session's own tasks to take the end.
 const ENDING_WAIT: Duration = Duration::from_secs(ENDING_KNOWN_WITHIN.as_secs() + 1);
-
-/// How a page ended, as its table's event names it.
-#[derive(Clone, Debug)]
-pub(crate) enum Ending {
-    /// The program closed it or its Session (`Close`): what was closed.
-    Closed(ClosedValue),
-    /// Its target was destroyed (`TargetDestroyed`).
-    Destroyed,
-    /// Its renderer crashed (`RendererCrash`).
-    RendererCrash,
-    /// Its browser quit (`BrowserQuit`).
-    BrowserQuit,
-    /// Its browser crashed (`BrowserCrash`), with how it exited.
-    BrowserCrash(Option<BrowserExit>),
-    /// The Resource governor ended it (`MemoryExceeded`): it held `memory`
-    /// past `limit`, `governor.browser.page_memory_cap`.
-    MemoryExceeded {
-        /// What it held, in bytes.
-        memory: u64,
-        /// The cap, with its value and layer.
-        limit: SettingLimit,
-    },
-    /// Its crawl handler's lease ended (`LeaseEnded`): what its lease check
-    /// raised for the command it withheld, which its calls in flight raise
-    /// too.
-    LeaseEnded(CallError),
-    /// Its Run stopped (a `Close` the engine makes, S7): what the Run's
-    /// stop raises for its calls in flight, the Limit it reached or the
-    /// program's close of its Session.
-    RunStopped(CallError),
-    /// A panic of one of its owner's tasks closed it (a `Close` the engine
-    /// makes, ADR 0148): the `engine_panicked` its calls in flight and its
-    /// later calls raise.
-    Panicked(CallError),
-    /// Its reader fell 4,096 events behind (`EventsLost`, ADR 0146): its
-    /// calls in flight and its later calls raise `page_events_lost`.
-    EventsLost,
-}
-
-impl Ending {
-    fn event(&self) -> PageEvent {
-        match self {
-            Self::Closed(_) | Self::RunStopped(_) | Self::Panicked(_) => PageEvent::Close,
-            Self::EventsLost => PageEvent::EventsLost,
-            Self::Destroyed => PageEvent::TargetDestroyed,
-            Self::RendererCrash => PageEvent::RendererCrash,
-            Self::BrowserQuit => PageEvent::BrowserQuit,
-            Self::BrowserCrash(_) => PageEvent::BrowserCrash,
-            Self::MemoryExceeded { .. } => PageEvent::MemoryExceeded,
-            Self::LeaseEnded(_) => PageEvent::LeaseEnded,
-        }
-    }
-}
 
 /// One page's state. Clones share it.
 #[derive(Clone)]
@@ -129,6 +80,9 @@ struct PageShared {
     /// The number of its latest navigation call, which alone leaves
     /// `Navigating` when it ends.
     navigation: watch::Sender<u64>,
+    /// Attended Session turn coordinator (ADR 0151); `None` when
+    /// `session.attended` is off so unattended pages do zero turn work.
+    turn: Option<SessionTurn>,
 }
 
 /// The request a page serves now.
@@ -142,11 +96,14 @@ struct LifeRequest {
 impl PageLife {
     /// The page `page_id`, `Open`, under the lease check `lease` when its
     /// request is a crawl handler's, `routed` counting its requests that
-    /// wait on a route handler.
+    /// wait on a route handler, and `turn` attaching an Attended Session's
+    /// [`SessionTurn`] when `session.attended` is enabled (`None` when off,
+    /// zero overhead).
     pub(crate) fn new(
         page_id: PageId,
         lease: Option<Arc<dyn LeaseCheck>>,
         routed: watch::Receiver<usize>,
+        turn: Option<SessionTurn>,
     ) -> Self {
         Self {
             shared: Arc::new(PageShared {
@@ -159,6 +116,7 @@ impl PageLife {
                 close_asked: OnceLock::new(),
                 routed,
                 navigation: watch::Sender::new(0),
+                turn,
             }),
         }
     }
@@ -344,11 +302,38 @@ impl PageLife {
     /// # Cancel safety
     ///
     /// Dropping the future drops `work`.
-    pub(crate) async fn call<T>(
+    pub(crate) fn call<'a, T: 'a>(
+        &'a self,
+        event: PageEvent,
+        work: impl Future<Output = Result<T, CallError>> + 'a,
+    ) -> impl Future<Output = Result<T, CallError>> + 'a {
+        self.call_for(event, false, work)
+    }
+
+    /// Like [`Self::call`], carrying whether the caller acts for a model so an
+    /// Attended Session's `session_control_held` refusal redacts person
+    /// identity (ADR 0151).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future drops `work` and releases any acquired automation
+    /// turn slot.
+    pub(crate) async fn call_for<T>(
         &self,
         event: PageEvent,
+        acts_for_model: bool,
         work: impl Future<Output = Result<T, CallError>>,
     ) -> Result<T, CallError> {
+        let _turn = if matches!(event, PageEvent::Gesture | PageEvent::Goto)
+            && let Some(turn) = &self.shared.turn
+            && !matches!(
+                *self.shared.state.borrow(),
+                PageState::Closing | PageState::Closed | PageState::Crashed
+            ) {
+            Some(turn.enter_automation(acts_for_model)?)
+        } else {
+            None
+        };
         let _in_flight = InFlight::new(&self.shared.calls);
         let mut request = self.shared.request.subscribe();
         let admitted = self.admit(event).await?;

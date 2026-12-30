@@ -572,7 +572,9 @@ async fn http_connection_context(
     } else {
         Carriage::Local
     };
+    let connection_id = context.engine.next_connection_id();
     let connection = Arc::new(ConnectionContext {
+        connection_id,
         identity: Arc::clone(&context.dispatch.identity),
         client: client.clone(),
         surface: OnceLock::from(accepted.surface),

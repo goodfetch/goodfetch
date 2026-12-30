@@ -382,6 +382,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "readOnly": false,
     },
     {
+      "description": "Reads an Attended Session's turn and Control lock state (ADR 0151). Without \`after\`, it answers at once; given \`after\`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose \`last\` is true ends the sequence when the Session closes. Callers acting for a model see \`acting\` without person identities. Refused with \`setting_not_applicable\` on a Session without \`session.attended\`.",
+      "hasObjectSchema": true,
+      "name": "session_control",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises \`closed\`.",
       "hasObjectSchema": true,
       "name": "session_new_page",
@@ -774,6 +781,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "session_close",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads an Attended Session's turn and Control lock state (ADR 0151). Without \`after\`, it answers at once; given \`after\`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose \`last\` is true ends the sequence when the Session closes. Callers acting for a model see \`acting\` without person identities. Refused with \`setting_not_applicable\` on a Session without \`session.attended\`.",
+      "hasObjectSchema": true,
+      "name": "session_control",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises \`closed\`.",
@@ -1246,6 +1260,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "session_close",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads an Attended Session's turn and Control lock state (ADR 0151). Without \`after\`, it answers at once; given \`after\`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose \`last\` is true ends the sequence when the Session closes. Callers acting for a model see \`acting\` without person identities. Refused with \`setting_not_applicable\` on a Session without \`session.attended\`.",
+      "hasObjectSchema": true,
+      "name": "session_control",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises \`closed\`.",
@@ -2258,6 +2279,13 @@ exports[`@goodfetch/foxhound-ai-sdk converted tools and bridge > snapshots conve
       "name": "session_close",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads an Attended Session's turn and Control lock state (ADR 0151). Without \`after\`, it answers at once; given \`after\`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose \`last\` is true ends the sequence when the Session closes. Callers acting for a model see \`acting\` without person identities. Refused with \`setting_not_applicable\` on a Session without \`session.attended\`.",
+      "hasObjectSchema": true,
+      "name": "session_control",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises \`closed\`.",

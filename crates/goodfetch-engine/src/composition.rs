@@ -109,6 +109,7 @@ impl CallChannels {
 /// Runs, event stream and context, and on a Daemon the Daemon itself. The protocol
 /// server builds it once per Connection and sets the surface at `hello`.
 pub(crate) struct ConnectionContext {
+    pub(crate) connection_id: u64,
     pub(crate) identity: Arc<Identity>,
     pub(crate) client: Client,
     pub(crate) surface: OnceLock<Surface>,
@@ -408,6 +409,88 @@ impl CallContext {
     /// call sends its handler requests.
     pub fn client(&self) -> &Client {
         &self.connection.client
+    }
+
+    /// The engine-local ID of this call's JSON-RPC Connection, distinguishing
+    /// two Connections of the same OS user for Control lock ownership (ADR 0151).
+    #[must_use]
+    pub fn connection_id(&self) -> u64 {
+        self.connection.connection_id
+    }
+
+    /// The principal name acting on this call's Connection (Named token name
+    /// when authenticated with one, otherwise the host OS user).
+    #[must_use]
+    pub fn holder_principal(&self) -> String {
+        self.principal_token_name()
+            .unwrap_or_else(|| self.engine().person())
+            .to_owned()
+    }
+
+    /// Takes the Control lock of `session` for this RPC Connection (ADR 0151).
+    ///
+    /// # Errors
+    ///
+    /// Returns `closed` if `session` is not open or no Live view driver is
+    /// running.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the command reaches the Feed actor does not
+    /// undo an already-applied takeover; closing the Connection releases it.
+    pub async fn take_session_control(
+        &self,
+        session: &goodfetch_protocol::page::SessionId,
+    ) -> Result<goodfetch_protocol::page::attended::TakeControlOutcome, CallError> {
+        let Some(live_view) = self.engine().live_view_handle::<LiveView>() else {
+            return Err(CallError::new(
+                &goodfetch_protocol::connection::CLOSED,
+                format!("the Session `{}` is closed", session.0),
+                &serde_json::json!({ "session_id": session }),
+            ));
+        };
+        live_view
+            .take_control(
+                session,
+                self.connection_id(),
+                self.holder_principal(),
+                self.surface(),
+            )
+            .await
+    }
+
+    /// Hands back the Control lock of `session` held by this RPC Connection
+    /// (ADR 0151).
+    ///
+    /// # Errors
+    ///
+    /// Returns `permission_denied` if this Connection does not hold control.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the command reaches the Feed actor does not
+    /// undo an already-applied hand-back.
+    pub async fn hand_back_session_control(
+        &self,
+        session: &goodfetch_protocol::page::SessionId,
+    ) -> Result<(), CallError> {
+        let Some(live_view) = self.engine().live_view_handle::<LiveView>() else {
+            return Err(CallError::new(
+                &goodfetch_protocol::accounts::PERMISSION_DENIED,
+                "Live view control action requires `current control holder`",
+                &goodfetch_protocol::accounts::PermissionDeniedDetails {
+                    required: "current control holder".to_owned(),
+                },
+            ));
+        };
+        live_view
+            .hand_back(
+                session,
+                self.connection_id(),
+                self.holder_principal(),
+                self.surface(),
+            )
+            .await
     }
 
     /// The surface the Connection's `hello` named, in whose language the
@@ -940,6 +1023,24 @@ impl Handler {
             let context = context.with_call_meta(meta.acting_for_model, meta.form);
             if operation.reach == Reach::PersonOnly && !context.answers_as_a_person() {
                 let error = person_required(operation.name, context.identity().product);
+                return Ok(StartedCall {
+                    answer: Box::pin(std::future::ready(Err(error))),
+                    settles_cancellation: false,
+                });
+            }
+            if matches!(operation.name, "session.take_control" | "session.hand_back")
+                && context.acts_for_model()
+            {
+                let error = CallError::new(
+                    &goodfetch_protocol::accounts::PERMISSION_DENIED,
+                    format!(
+                        "`{}` cannot be called by a Client acting for a model",
+                        operation.name
+                    ),
+                    &goodfetch_protocol::accounts::PermissionDeniedDetails {
+                        required: "non-model surface".to_owned(),
+                    },
+                );
                 return Ok(StartedCall {
                     answer: Box::pin(std::future::ready(Err(error))),
                     settles_cancellation: false,

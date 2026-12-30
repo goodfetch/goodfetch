@@ -137,5 +137,8 @@ pub(super) fn returned(
             "        {awaits}self._host.close({:?}, {sent})\n",
             member.operation.name
         ),
+        Form::Followed => {
+            unreachable!("invariant: followed members are emitted directly in handle_classes")
+        }
     }
 }

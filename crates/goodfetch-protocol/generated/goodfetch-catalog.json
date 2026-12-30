@@ -5678,6 +5678,21 @@
         }
       ]
     },
+    "ControlReleasedReason": {
+      "description": "Why a person lost control of an Attended Session without handing back\n(ADR 0151).",
+      "oneOf": [
+        {
+          "const": "idle",
+          "description": "No input arrived before `live_view.control.idle_release`.",
+          "type": "string"
+        },
+        {
+          "const": "lost",
+          "description": "The holder's Live view channel or Connection dropped.",
+          "type": "string"
+        }
+      ]
+    },
     "ConvertEncodingSource": {
       "description": "Where the character encoding of converted text/HTML bytes came from\n(ADR 0119 decoding order).",
       "oneOf": [
@@ -36757,6 +36772,27 @@
       ],
       "type": "object"
     },
+    "SessionActing": {
+      "description": "Who is currently acting on an Attended Session (ADRs 0079 and 0151).",
+      "oneOf": [
+        {
+          "const": "waiting",
+          "description": "Nobody holds control and no Automation call is running.",
+          "type": "string"
+        },
+        {
+          "const": "person",
+          "description": "A person holds the Session's Control lock.",
+          "type": "string"
+        },
+        {
+          "const": "automation",
+          "description": "One or more Automation calls are running.",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
     "SessionBoundToMachineDetails": {
       "description": "What `session_bound_to_machine` details.",
       "properties": {
@@ -36773,6 +36809,156 @@
     },
     "SessionClosed": {
       "description": "What `session.close` answers once the Session is closed.",
+      "type": "object"
+    },
+    "SessionControlHeldDetails": {
+      "description": "What `session_control_held` details (ADR 0151).",
+      "properties": {
+        "holder": {
+          "arrived_in": "0.1",
+          "description": "The principal holding control; omitted when the caller acts for a model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "released": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlReleasedReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Why a waited call was released without running (`idle` or `lost`);\nabsent when refused immediately."
+        },
+        "setting": {
+          "arrived_in": "0.1",
+          "description": "The setting governing Automation calls while control is held\n(`session.attended.when_held`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "setting"
+      ],
+      "type": "object"
+    },
+    "SessionControlParams": {
+      "additionalProperties": false,
+      "description": "What `session.control` takes: the Session and an optional position to wait\nafter (ADRs 0102 and 0151).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "arrived_in": "0.1",
+          "description": "The position of the value the reader last read: the answer is the\nlatest value after it, once one comes. Absent, the current state at\nonce.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionControlState": {
+      "description": "The turn and Control lock state of an Attended Session (ADR 0151): what\n`session.control` answers and the `session.control` telemetry event carries.",
+      "properties": {
+        "acting": {
+          "$ref": "#/$defs/SessionActing",
+          "arrived_in": "0.1",
+          "description": "Who is acting now (`waiting`, `person`, or `automation`)."
+        },
+        "holder": {
+          "arrived_in": "0.1",
+          "description": "The principal holding control when `acting` is `person`; omitted for\ncallers acting for a model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last": {
+          "arrived_in": "0.1",
+          "description": "Whether this is the sequence's last value: the Session closed, so no\nnewer state will follow.",
+          "type": "boolean"
+        },
+        "pauses": {
+          "arrived_in": "0.1",
+          "description": "How many Human pauses are currently waiting on pages of this Session.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending_request": {
+          "arrived_in": "0.1",
+          "description": "The principal of a pending control request, if any; omitted for callers\nacting for a model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position": {
+          "arrived_in": "0.1",
+          "description": "Its place among the Session's control states, which only goes up:\n`session.control`'s `after` takes it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session."
+        },
+        "since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PointInTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "When the current holder took control; absent when nobody holds it."
+        },
+        "stopping": {
+          "arrived_in": "0.1",
+          "description": "How many Automation calls are currently stopping at their next safe\npoint.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "watchers": {
+          "arrived_in": "0.1",
+          "description": "Principals currently watching the Session through Live view; empty for\ncallers acting for a model.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "session_id",
+        "position",
+        "acting",
+        "stopping",
+        "pauses",
+        "watchers",
+        "last"
+      ],
       "type": "object"
     },
     "SessionCookiesChanged": {
@@ -36930,6 +37116,10 @@
         "mode",
         "ttl"
       ],
+      "type": "object"
+    },
+    "SessionHandedBack": {
+      "description": "What `session.hand_back` answers once control is released.",
       "type": "object"
     },
     "SessionId": {
@@ -42352,6 +42542,43 @@
       },
       "maxItems": 16,
       "type": "array"
+    },
+    "TakeControlOutcome": {
+      "description": "What `session.take_control` answers (ADRs 0079 and 0151): taking control\nreturns a value rather than an error when another Connection holds it.",
+      "oneOf": [
+        {
+          "description": "Control is held by this Connection.",
+          "properties": {
+            "status": {
+              "const": "granted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Another Connection holds control; this request is queued.",
+          "properties": {
+            "holder": {
+              "arrived_in": "0.1",
+              "description": "The principal currently holding control.",
+              "type": "string"
+            },
+            "status": {
+              "const": "queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "holder"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "TargetMatch": {
       "description": "One element an ambiguous locator matched.",
@@ -48190,6 +48417,19 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended.when_held`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.",
+        "details": {
+          "$ref": "#/$defs/SessionControlHeldDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "session_control_held",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A session export bundle, encrypted with age to a public key or a passphrase, did not open under the Secret reference given as its `key`: the value opens none of its recipients, is no age identity where the bundle was sealed to a public key, or the file is no bundle, asks more scrypt work than an import does, or holds more than the engine reads. `failure` says which, and the details name the reference, never its value. Give the reference of the identity or passphrase the bundle was exported to, or export it again.",
         "details": {
           "$ref": "#/$defs/SessionExportOpenFailedDetails"
@@ -48958,6 +49198,18 @@
       },
       {
         "arrived_in": "0.1",
+        "class": "telemetry",
+        "deprecated": null,
+        "description": "An Attended Session's turn or Control lock state changed. Telemetry: a newer value of the same Session replaces an unsent one.",
+        "name": "session.control",
+        "payload": {
+          "$ref": "#/$defs/SessionControlState"
+        },
+        "product": "collie",
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "class": "lossless",
         "deprecated": null,
         "description": "A page opened in the Session: one `session.new_page` or `run.new_page` opened, or a popup one of its pages opened. Published while `session.on` listens to `page`.",
@@ -49518,6 +49770,7 @@
               "syncs",
               "transactions",
               "tree_copies",
+              "turn_reads_off",
               "url_parses",
               "validations",
               "validator_builds",
@@ -54104,6 +54357,25 @@
       },
       {
         "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.",
+        "events": [],
+        "kind": "followed",
+        "name": "session.control",
+        "params": {
+          "$ref": "#/$defs/SessionControlParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/SessionControlState"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "cancellable": false,
         "class": "read",
         "deprecated": null,
@@ -54156,6 +54428,25 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/LiveViewGrant"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "session.hand_back",
+        "params": {
+          "$ref": "#/$defs/SessionParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/SessionHandedBack"
         },
         "stability": "experimental"
       },
@@ -54291,6 +54582,25 @@
         "reach": "all_surfaces",
         "result": {
           "$ref": "#/$defs/IdentitySaved"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "session.take_control",
+        "params": {
+          "$ref": "#/$defs/SessionParams"
+        },
+        "product": "collie",
+        "reach": "sdk_only",
+        "result": {
+          "$ref": "#/$defs/TakeControlOutcome"
         },
         "stability": "experimental"
       },
@@ -66255,6 +66565,31 @@
             ]
           },
           "type": "array"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": false,
+        "deprecated": null,
+        "description": "Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.",
+        "fixed_for_run": false,
+        "name": "session.attended",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "session"
+        ],
+        "value": {
+          "type": "boolean"
         },
         "weakening": null,
         "weakens": false

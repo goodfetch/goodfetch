@@ -246,6 +246,8 @@ struct MemberModel {
     /// The setting of the timeout the builder sends in the params, such as
     /// `timeout.wait`, when it sends one (ADR 0080).
     wire_timeout: Option<String>,
+    /// The field name of the handle ID inside `params`, for `Form::Followed`.
+    id_field: String,
     /// What it answers of its result.
     answers: Answers,
     /// Whether what it answers is a page's response, which it wraps.
@@ -358,6 +360,14 @@ impl MemberModel {
 
     /// Its return type, as `twin` spells it.
     fn returns(&self, twin: Twin) -> String {
+        if self.form == Form::Followed {
+            return match twin {
+                Twin::Async => format!("crate::EventStream<crate::Answer<{}>>", self.result),
+                Twin::Blocking => {
+                    format!("crate::blocking::EventIter<crate::Answer<{}>>", self.result)
+                }
+            };
+        }
         let answered = match (&self.form, &self.answers) {
             (Form::Closes, _) => "()".to_owned(),
             (_, Answers::Opened { handle, .. }) => handle.clone(),
@@ -860,7 +870,16 @@ fn member_model(
     let result = index.type_path(&operation.result.0)?;
     let wire_timeout = wire_timeout(member, &owner)?;
     let builds = Builds::of(&member.form);
-    collect_member_setters(index, layer, member, builds, &params, &owner, setters)?;
+    if member.form != Form::Followed {
+        collect_member_setters(index, layer, member, builds, &params, &owner, setters)?;
+    }
+    let id_field = if member.form == Form::Followed {
+        field(&index.fields(params_name)?, &id.param, &owner)?
+            .ident
+            .clone()
+    } else {
+        String::new()
+    };
     let answers = match (&member.form, &member.unwrapped) {
         (Form::Opens(opened), _) => {
             let results = index.fields(&operation.result.0)?;
@@ -892,10 +911,14 @@ fn member_model(
             &operation.description,
             operation.stability,
             operation.deprecated.as_ref(),
-            Some(match builds {
-                Builds::Call => CALL_ERRORS,
-                Builds::Query => QUERY_ERRORS,
-            }),
+            if member.form == Form::Followed {
+                None
+            } else {
+                Some(match builds {
+                    Builds::Call => CALL_ERRORS,
+                    Builds::Query => QUERY_ERRORS,
+                })
+            },
         ),
         warning: warning(
             &operation.name,
@@ -909,6 +932,7 @@ fn member_model(
             Form::Waiter => Form::Waiter,
             Form::Opens(opened) => Form::Opens(opened.clone()),
             Form::Closes => Form::Closes,
+            Form::Followed => Form::Followed,
         },
         method: operation.name.clone(),
         params,
@@ -916,6 +940,7 @@ fn member_model(
         positional,
         literal,
         wire_timeout,
+        id_field,
         answers,
         responds,
     })
@@ -1285,6 +1310,10 @@ impl Module {
                     .map_or_else(String::new, |setting| format!(".wire_timeout({setting:?})"));
                 match (&member.form, &member.answers) {
                     (Form::Closes, _) => format!("self.host.close({sent})"),
+                    (Form::Followed, _) => format!(
+                        "self.host.follow(\n            {:?},\n            |id, after| {} {{ {}: id.clone(), after }},\n            |value: &{}| value.position,\n            |value: &{}| value.last,\n        )",
+                        member.method, member.params, member.id_field, member.result, member.result
+                    ),
                     (Form::Query, Answers::Field { ident, .. }) => format!(
                         "let query: crate::Query<{}, {}> = self.host.query({sent});\n        query.map(|result| result.{ident})",
                         member.result, member.params
@@ -1328,17 +1357,24 @@ impl Module {
                 }
             }
             Twin::Blocking => {
-                let mut built = format!("self.inner.{}({})", member.ident, member.forwarded());
-                if let Answers::Opened { handle, .. } = &member.answers {
-                    let _ = write!(built, ".map(|inner| {handle} {{ inner }})");
+                if member.form == Form::Followed {
+                    format!(
+                        "crate::blocking::EventIter::new(self.inner.{}(), self.inner.host.runtime())",
+                        member.ident
+                    )
+                } else {
+                    let mut built = format!("self.inner.{}({})", member.ident, member.forwarded());
+                    if let Answers::Opened { handle, .. } = &member.answers {
+                        let _ = write!(built, ".map(|inner| {handle} {{ inner }})");
+                    }
+                    if member.responds != Responds::No {
+                        let _ = write!(built, ".map({})", member.responds.blocking());
+                    }
+                    format!(
+                        "crate::blocking::{}::new({built}, self.inner.host.runtime())",
+                        member.builds().name()
+                    )
                 }
-                if member.responds != Responds::No {
-                    let _ = write!(built, ".map({})", member.responds.blocking());
-                }
-                format!(
-                    "crate::blocking::{}::new({built}, self.inner.host.runtime())",
-                    member.builds().name()
-                )
             }
         };
         if let (Twin::Async, Some(warning)) = (self.twin, &member.warning) {

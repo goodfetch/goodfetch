@@ -9,6 +9,11 @@ import type { RawHost } from "./raw-call.ts";
 // handles that import this module.
 import { SettingInvalidError } from "./generated/errors.ts";
 
+/** A followed sequence read from a handle (`OperationKind::Followed`). */
+export interface HandleSequence<Item> extends AsyncIterableIterator<Item>, Disposable {
+  close(): void;
+}
+
 /** The narrow stream handle `saveFile` and Run copies read from a Connection. */
 export interface HandleStream {
   readonly id?: MessageId;
@@ -79,6 +84,18 @@ export interface HandleHost<Id, Types extends Record<keyof Types, OperationTypes
     param: string,
     listener: Listener<Payload>,
   ): Subscription;
+  /**
+   * Follows a coalescing read (`OperationKind::Followed`, ADR 0102): the first
+   * read sends `after: undefined`, each next read sends the last value's
+   * `position`, until a value whose `last` is true.
+   */
+  follow<Name extends keyof Types & string>(
+    operation: Name,
+    paramsOf: (after: number | undefined) => Types[Name]["params"],
+    position: (value: Types[Name]["result"]) => number,
+    last: (value: Types[Name]["result"]) => boolean,
+    signal?: AbortSignal,
+  ): HandleSequence<Types[Name]["result"]>;
 }
 
 /**

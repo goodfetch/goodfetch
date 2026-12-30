@@ -19,6 +19,7 @@ from goodfetch_collie_client.raw_call import AsyncHandle, Handle
 from goodfetch_collie_client.response import AsyncResponse, Response
 from goodfetch_collie_client.run_copies import AsyncCheckpoint, AsyncRunTrace, Checkpoint, RunTrace
 from goodfetch_collie_client.secrets import SecretPlaceholder
+from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 from goodfetch_collie_client.locator import AsyncLocatorMethods, AsyncPageLocators, LocatorMethods, PageLocators, pause_until_on_wire
 from goodfetch_collie_client.settings import settings_on_wire
 
@@ -260,6 +261,26 @@ class AsyncSession(AsyncHandle):
         warn_experimental("session.close")
         await self._host.close("session.close", models.SessionParams(session_id=self._host.id))
 
+    def control(self) -> AsyncSequence[models.SessionControlState]:
+        """Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.control")
+        def _params(after: int | None) -> models.SessionControlParams:
+            params = models.SessionControlParams(session_id=self._host.id)
+            if after is not None:
+                params.after = after
+            return params
+
+        return self._host.follow(
+            "session.control",
+            _params,
+            models.SessionControlState,
+            lambda value: value.position,
+            lambda value: value.last,
+        )
+
     async def cookies(self, *, urls: list[str] | None | NotGiven = not_given) -> list[models.Cookie]:
         """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
 
@@ -289,6 +310,14 @@ class AsyncSession(AsyncHandle):
         if not isinstance(origins, NotGiven):
             params.origins = origins
         return result_of(models.LiveViewGrant, await self._host.call("session.grant_live_view", params))
+
+    async def hand_back(self) -> models.SessionHandedBack:
+        """Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.hand_back")
+        return result_of(models.SessionHandedBack, await self._host.call("session.hand_back", models.SessionParams(session_id=self._host.id)))
 
     async def new_page(self, *, settings: PageSettings | NotGiven = not_given) -> AsyncPage:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -326,6 +355,14 @@ class AsyncSession(AsyncHandle):
         """
         warn_experimental("session.save_identity")
         return result_of(models.IdentitySaved, await self._host.call("session.save_identity", models.SaveIdentityParams(session_id=self._host.id, name=name))).name
+
+    async def take_control(self) -> models.TakeControlOutcome:
+        """Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.take_control")
+        return result_of(models.TakeControlOutcome, await self._host.call("session.take_control", models.SessionParams(session_id=self._host.id)))
 
     async def explain_settings(self, keys: Iterable[str] | None = None) -> models.SettingsExplanation:
         """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's."""
@@ -1696,6 +1733,26 @@ class Session(Handle):
         warn_experimental("session.close")
         self._host.close("session.close", models.SessionParams(session_id=self._host.id))
 
+    def control(self) -> Sequence[models.SessionControlState]:
+        """Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.control")
+        def _params(after: int | None) -> models.SessionControlParams:
+            params = models.SessionControlParams(session_id=self._host.id)
+            if after is not None:
+                params.after = after
+            return params
+
+        return self._host.follow(
+            "session.control",
+            _params,
+            models.SessionControlState,
+            lambda value: value.position,
+            lambda value: value.last,
+        )
+
     def cookies(self, *, urls: list[str] | None | NotGiven = not_given) -> list[models.Cookie]:
         """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
 
@@ -1725,6 +1782,14 @@ class Session(Handle):
         if not isinstance(origins, NotGiven):
             params.origins = origins
         return result_of(models.LiveViewGrant, self._host.call("session.grant_live_view", params))
+
+    def hand_back(self) -> models.SessionHandedBack:
+        """Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.hand_back")
+        return result_of(models.SessionHandedBack, self._host.call("session.hand_back", models.SessionParams(session_id=self._host.id)))
 
     def new_page(self, *, settings: PageSettings | NotGiven = not_given) -> Page:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -1762,6 +1827,14 @@ class Session(Handle):
         """
         warn_experimental("session.save_identity")
         return result_of(models.IdentitySaved, self._host.call("session.save_identity", models.SaveIdentityParams(session_id=self._host.id, name=name))).name
+
+    def take_control(self) -> models.TakeControlOutcome:
+        """Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.take_control")
+        return result_of(models.TakeControlOutcome, self._host.call("session.take_control", models.SessionParams(session_id=self._host.id)))
 
     def explain_settings(self, keys: Iterable[str] | None = None) -> models.SettingsExplanation:
         """Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's."""

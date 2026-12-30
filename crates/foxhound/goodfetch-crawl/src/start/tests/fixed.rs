@@ -459,3 +459,38 @@ fn a_resume_refuses_malformed_preflight_data(#[case] update: &str, #[case] damag
         .unwrap();
     assert_eq!(epoch, 1);
 }
+
+/// Enabling `session.attended` on a crawl's Session pool is refused with
+/// `setting_not_applicable` naming `session.attended` before the crawl starts
+/// (#1696, ADR 0151).
+///
+/// Covers: `setting:session.attended`, `error:setting_not_applicable`, `operation:crawl.start`
+#[test]
+fn crawl_start_refuses_session_attended_on_a_crawls_session_pool() {
+    let env = TestEnv::new();
+    let refused = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "crawl-attended-refused",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": { "session": { "attended": true } }
+                    }),
+                    &mut answer_all,
+                )
+                .await
+        },
+    );
+    assert_eq!(
+        (
+            &refused["error"]["data"]["code"],
+            &refused["error"]["data"]["key"],
+        ),
+        (&json!("setting_not_applicable"), &json!("session.attended")),
+        "{refused}"
+    );
+}

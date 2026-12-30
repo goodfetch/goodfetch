@@ -822,7 +822,7 @@ fn overloads(
 /// One member, a method of the class that holds `host`.
 pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method> {
     let operation = member.operation;
-    let (params, result) = (&operation.params.0, &operation.result.0);
+    let params = &operation.params.0;
     let typed = member.typed_by.as_ref();
     let settings_type = super::settings_tree::scope_settings(member)?;
     let signature_of = |overload: Overload<'_>| {
@@ -864,12 +864,32 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
     let name = camel(member.name);
     let warn = warnings(operation);
     // The type parameters, the result type and the body of the method.
-    let (generics, returns, body) = match &member.form {
-        Form::RoundTrip | Form::Query | Form::Waiter => match typed {
+    let (generics, returns, body, is_async) = member_body(member, id, &sent, &call);
+    let (mut source, public) = overloads(member, &name, &generics, &returns, signature_of);
+    let prefix = if is_async { "async " } else { "" };
+    let implementation = format!("{prefix}{name}{generics}({declared}): {returns}");
+    let _ = write!(source, "  {implementation} {{\n{warn}{body}  }}\n");
+    Ok(super::Method {
+        declaration: public.unwrap_or(implementation),
+        source,
+    })
+}
+
+fn member_body(
+    member: &Member<'_>,
+    id: &HandleId,
+    sent: &str,
+    call: &str,
+) -> (String, String, String, bool) {
+    let operation = member.operation;
+    let (params, result) = (&operation.params.0, &operation.result.0);
+    match &member.form {
+        Form::RoundTrip | Form::Query | Form::Waiter => match member.typed_by.as_ref() {
             None => (
                 String::new(),
                 format!("Promise<{}>", answered(member, result)),
-                answer(member, &call),
+                answer(member, call),
+                true,
             ),
             // Its result is typed by the fields the caller passes, which
             // the member takes as a type parameter (ADR 0147).
@@ -886,6 +906,7 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
                     "    return typedBy<types.{result}, {:?}, {FIELDS}>(await {call});\n",
                     camel(&typed.property)
                 ),
+                true,
             ),
         },
         Form::Opens(opened) => {
@@ -898,6 +919,7 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
                     "    const opened = await {call};\n{}",
                     holders::opened(member.holding.as_ref(), &class, &id)
                 ),
+                true,
             )
         }
         Form::Closes => (
@@ -907,14 +929,35 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
                 "    await this.#host.close({:?}, {sent});\n",
                 operation.name
             ),
+            true,
         ),
-    };
-    let (mut source, public) = overloads(member, &name, &generics, &returns, signature_of);
-    let implementation = format!("async {name}{generics}({declared}): {returns}");
-    let _ = write!(source, "  {implementation} {{\n{warn}{body}  }}\n");
-    Ok(super::Method {
-        declaration: public.unwrap_or(implementation),
-        source,
+        Form::Followed => {
+            let id_field = camel(&id.param);
+            let signal = if operation.cancellable {
+                ", options.signal"
+            } else {
+                ""
+            };
+            (
+                String::new(),
+                format!("HandleSequence<types.{result}>"),
+                format!(
+                    "    return this.#host.follow(\n      {:?},\n      (after) => defined({{ {id_field}: this.#host.id, after }}),\n      (value) => value.position,\n      (value) => value.last{signal},\n    );\n",
+                    operation.name
+                ),
+                false,
+            )
+        }
+    }
+}
+
+fn any_handle_member(handles: &[Handle<'_>], predicate: impl Fn(&Member<'_>) -> bool) -> bool {
+    handles.iter().any(|handle| {
+        handle
+            .members
+            .iter()
+            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+            .any(&predicate)
     })
 }
 
@@ -928,26 +971,12 @@ fn handles_imports(
     operation_types: &str,
     events: &str,
 ) -> Result<String> {
-    let typed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.typed_by.is_some())
-    });
-    let field_values = if typed {
+    let field_values = if any_handle_member(handles, |member| member.typed_by.is_some()) {
         format!("import {{ typedBy, type TypedBy }} from \"{FIELD_VALUES_MODULE}\";\n")
     } else {
         String::new()
     };
-    let timed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.timeout_setting.is_some())
-    });
-    let timeout_of = if timed {
+    let timeout_of = if any_handle_member(handles, |member| member.timeout_setting.is_some()) {
         format!(", {TIMEOUT_OF}")
     } else {
         String::new()
@@ -992,25 +1021,18 @@ fn handles_imports(
     };
     let settings = settings::handles_import(handles)?;
     let response = response_import(handles);
-    let has_secrets = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.secret_params.is_empty())
-    });
-    let secrets = if has_secrets {
+    let secrets = if any_handle_member(handles, |member| !member.secret_params.is_empty()) {
         format!("import {{ SecretPlaceholder }} from \"{SECRETS_MODULE}\";\n")
     } else {
         String::new()
     };
-    let has_pause_until = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.pause_until_params.is_empty())
-    });
+    let has_pause_until =
+        any_handle_member(handles, |member| !member.pause_until_params.is_empty());
+    let followed_type = if any_handle_member(handles, |member| member.form == Form::Followed) {
+        ", type HandleSequence"
+    } else {
+        ""
+    };
     let locators = if composed_locators && has_pause_until {
         format!(
             "import {{ LocatorMethods, PageLocators, pauseUntilOnWire, type PauseUntilInput }} from \"{LOCATOR_MODULE}\";\n"
@@ -1021,7 +1043,7 @@ fn handles_imports(
         String::new()
     };
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{followed_type}{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 

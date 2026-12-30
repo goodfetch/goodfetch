@@ -1316,6 +1316,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C3.commands.human_input", 0),
         ("C3.commands.scroll_collect", 1),
         ("C3.owner_round_trips", 4),
+        ("C3.turn_reads_off", 0),
         ("C4.detection_reads", 12),
         ("C4.compilations", 0),
         ("C4.script_compilations", 0),
@@ -1709,6 +1710,7 @@ fn c3_rows() -> String {
             "{ by_kind = { click = 6, fill = 2, press = 4, human_input = 15, scroll_collect = 1 } }",
         ),
         ("C3.owner_round_trips", "B2", Some("1"), "1"),
+        ("C3.turn_reads_off", "B2", Some("0"), "0"),
     ])
 }
 
@@ -1719,7 +1721,7 @@ fn c3_benchmark(workspace: &Workspace, click: u64) -> String {
         workspace,
         "B2.sh",
         &format!(
-            "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"checks\":3,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"human_input_attempts\":0,\"scroll_collect_attempts\":1}},\"counts\":{{\"C3.script_sends\":3,\"C3.check_commands\":3,\"C3.commands.click\":{click},\"C3.commands.fill\":2,\"C3.commands.press\":4,\"C3.commands.human_input\":0,\"C3.commands.scroll_collect\":1}}}}'\n"
+            "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"checks\":3,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"human_input_attempts\":0,\"scroll_collect_attempts\":1,\"attempts\":4}},\"counts\":{{\"C3.script_sends\":3,\"C3.check_commands\":3,\"C3.commands.click\":{click},\"C3.commands.fill\":2,\"C3.commands.press\":4,\"C3.commands.human_input\":0,\"C3.commands.scroll_collect\":1,\"C3.owner_round_trips\":4,\"C3.turn_reads_off\":0}}}}'\n"
         ),
     );
     format!("B2={}", path.display())

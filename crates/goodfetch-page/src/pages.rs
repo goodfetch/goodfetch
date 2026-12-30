@@ -66,6 +66,10 @@ use goodfetch_extractor::{BuiltIn, Serialization};
 use goodfetch_protocol::connection::{Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::SESSION_FOCUS_WINDOW;
+use goodfetch_protocol::page::attended::{
+    SESSION_CONTROL, SESSION_CONTROL_HELD, SESSION_HAND_BACK, SESSION_TAKE_CONTROL,
+    SessionControlParams,
+};
 use goodfetch_protocol::page::dialog::{
     DIALOG_ACCEPT, DIALOG_DISMISS, DialogAcceptParams, DialogAnswered, DialogDismissParams,
     PAGE_ON_DIALOG, PageOnDialogParams,
@@ -777,6 +781,22 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
 /// `timeout.action`, of which `spent` is gone already. A dialog handler
 /// that failed on a dialog the action opened fails it, which the dialog
 /// blocked.
+/// Calling surface metadata for [`gesture`].
+#[derive(Clone, Copy)]
+struct GestureCaller {
+    form: Form,
+    acts_for_model: bool,
+}
+
+impl GestureCaller {
+    fn from_context(context: &CallContext) -> Self {
+        Self {
+            form: context.form(),
+            acts_for_model: context.acts_for_model(),
+        }
+    }
+}
+
 async fn gesture(
     page: &OpenPage,
     operation: &'static str,
@@ -784,7 +804,7 @@ async fn gesture(
     action: Action,
     force: bool,
     spent: Duration,
-    form: Form,
+    caller: GestureCaller,
 ) -> Result<guard::Acted, CallError> {
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
@@ -799,7 +819,7 @@ async fn gesture(
             spent,
             progress: Some(page.run.progress.clone()),
         },
-        form,
+        form: caller.form,
         hiding: page
             .owner
             .hidden(&page.run.trace, (&locator.page_id, &page.session)),
@@ -821,8 +841,9 @@ async fn gesture(
     };
     let acted = page
         .life
-        .call(
+        .call_for(
             PageEvent::Gesture,
+            caller.acts_for_model,
             guard::act(&page.driver, request, &page.clock),
         )
         .await;
@@ -897,6 +918,35 @@ fn pattern_of(matcher: &UrlMatcher) -> Result<UrlPattern, CallError> {
     })
 }
 
+/// Adds the Attended Session turn-taking handlers (`session.take_control`,
+/// `session.hand_back`, `session.control`).
+fn with_attended_session_handlers(contribution: Contribution, sessions: &Sessions) -> Contribution {
+    let (taking_control, handing_back, reading_control) =
+        (sessions.clone(), sessions.clone(), sessions.clone());
+    contribution
+        .with_handler(Handler::new(
+            &SESSION_TAKE_CONTROL,
+            move |params: SessionParams, context: CallContext| {
+                let sessions = taking_control.clone();
+                async move { sessions.take_control(&params.session_id, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
+            &SESSION_HAND_BACK,
+            move |params: SessionParams, context: CallContext| {
+                let sessions = handing_back.clone();
+                async move { sessions.hand_back(&params.session_id, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
+            &SESSION_CONTROL,
+            move |params: SessionControlParams, context: CallContext| {
+                let sessions = reading_control.clone();
+                async move { sessions.control(params, &context).await }
+            },
+        ))
+}
+
 /// Adds the handlers of `run.new_session`, `session.new_page`,
 /// `session.close`, `session.pages`, `session.on` and `page.close`.
 fn with_session_handlers(
@@ -909,7 +959,7 @@ fn with_session_handlers(
     let paging_sources = code_sources.clone();
     let opening_remote = Arc::clone(remote);
     let (listing, listening, closing_page) = (sessions.clone(), sessions.clone(), sessions.clone());
-    contribution
+    with_attended_session_handlers(contribution, sessions)
         .with_handler(Handler::new(
             &SESSION_PAGES,
             move |params: SessionParams, context: CallContext| {
@@ -2452,13 +2502,15 @@ async fn run_navigation(
     resolved_going: Option<crate::cdp::Going>,
     wait_until: WaitUntil,
     deadline: Option<Deadline>,
+    acts_for_model: bool,
 ) -> Result<page_navigation::NavigationArrived, CallError> {
     let driver = page.driver.having_spent(spent).into_owned();
     match resolved_going {
         Some(going) => {
             page.life
-                .call(
+                .call_for(
                     PageEvent::Goto,
+                    acts_for_model,
                     page_navigation::navigate_going(
                         &page.owner,
                         driver,
@@ -2471,8 +2523,9 @@ async fn run_navigation(
         }
         None => {
             page.life
-                .call(
+                .call_for(
                     PageEvent::Goto,
+                    acts_for_model,
                     page_navigation::navigate(
                         &page.owner,
                         driver,
@@ -2705,14 +2758,14 @@ impl Pages {
             resolved_going,
             wait_until,
             deadline,
+            context.acts_for_model(),
         )
         .await;
-        settle_request(
-            &page,
-            request_reservation,
-            page.owner.take_navigation_cache_hit(),
-        )
-        .await;
+        let not_charged = page.owner.take_navigation_cache_hit()
+            || navigated
+                .as_ref()
+                .is_err_and(|error| error.code() == SESSION_CONTROL_HELD.name);
+        settle_request(&page, request_reservation, not_charged).await;
         // A failure the interception left while the navigation ran, such
         // as a route's handler failing on its document, is the
         // navigation's.
@@ -3377,7 +3430,7 @@ impl Pages {
                 action,
                 forced,
                 spent,
-                context.form(),
+                GestureCaller::from_context(context),
             ),
             || {
                 if let Some(entry) = entry.clone() {

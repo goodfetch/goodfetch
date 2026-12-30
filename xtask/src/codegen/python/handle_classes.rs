@@ -102,6 +102,7 @@ const RAW_CALL_MODULE: &str = "goodfetch_collie_client.raw_call";
 const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
 const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
+const SEQUENCE_MODULE: &str = "goodfetch_collie_client.sequence";
 const LOCATOR_MODULE: &str = "goodfetch_collie_client.locator";
 
 /// The markers module's function a listener warns of its event's markers
@@ -194,6 +195,7 @@ struct Imports {
     response: BTreeSet<&'static str>,
     run_copies: BTreeSet<&'static str>,
     secrets: BTreeSet<&'static str>,
+    sequence: BTreeSet<&'static str>,
     locator_bases: BTreeSet<&'static str>,
 }
 
@@ -745,23 +747,22 @@ fn member(
     let signature = signature_of(Overload::Every, imports)?;
     let answered = answered(layer, member, imports)?;
     let result = imports.model(result);
-    let returns = match &member.form {
-        Form::RoundTrip | Form::Query | Form::Waiter => answered
-            .as_ref()
-            .map_or_else(|| result.clone(), |(returns, _)| returns.clone()),
-        Form::Opens(opened) => format!("{}{}", mode.prefix, pascal(opened)),
-        Form::Closes => "None".to_owned(),
-    };
+    let returns = member_return_type(member, answered.as_ref(), &result, mode, imports);
     let (response, returns) = responded(member, mode.prefix, returns, imports);
     let mut text = String::new();
     if let Some(deprecated) = &operation.deprecated {
         imports.deprecated = true;
         text.push_str(&deprecated_decorator(deprecated));
     }
+    let def_prefix = if member.form == Form::Followed {
+        ""
+    } else {
+        mode.asynchronous
+    };
     let header = |form: &Signature| {
         format!(
-            "{}def {}(self{}) -> {returns}",
-            mode.asynchronous, member.name, form.declared
+            "{def_prefix}def {}(self{}) -> {returns}",
+            member.name, form.declared
         )
     };
     let implementation = header(&signature);
@@ -797,23 +798,90 @@ fn member(
         operation.deprecated.as_ref(),
         &mut imports.markers,
     ));
-    let sent = build(&signature, "params", &mut text);
-    let property = answered.map(|(_, property)| property);
-    text.push_str(&returned(
+    write_member_body(
         member,
-        Returned {
-            result: &result,
-            returns: &returns,
-            property: property.as_deref(),
-            response: response.as_deref(),
-        },
-        mode.awaits,
-        &sent,
-    ));
+        id,
+        &signature,
+        params,
+        &result,
+        &returns,
+        answered,
+        response.as_deref(),
+        mode,
+        imports,
+        &mut text,
+    );
     Ok(super::super::Method {
         declaration: public.unwrap_or(implementation),
         source: text,
     })
+}
+
+fn member_return_type(
+    member: &Member<'_>,
+    answered: Option<&(String, String)>,
+    result: &str,
+    mode: Mode,
+    imports: &mut Imports,
+) -> String {
+    match &member.form {
+        Form::RoundTrip | Form::Query | Form::Waiter => {
+            answered.map_or_else(|| result.to_owned(), |(returns, _)| returns.clone())
+        }
+        Form::Opens(opened) => format!("{}{}", mode.prefix, pascal(opened)),
+        Form::Closes => "None".to_owned(),
+        Form::Followed => {
+            let seq = if mode.prefix == ASYNC.prefix {
+                "AsyncSequence"
+            } else {
+                "Sequence"
+            };
+            imports.sequence.insert(seq);
+            format!("{seq}[{result}]")
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders either a followed or round-trip method body from already-resolved member parts"
+)]
+fn write_member_body(
+    member: &Member<'_>,
+    id: &HandleId,
+    signature: &Signature,
+    params: &str,
+    result: &str,
+    returns: &str,
+    answered: Option<(String, String)>,
+    response: Option<&str>,
+    mode: Mode,
+    imports: &mut Imports,
+    text: &mut String,
+) {
+    if member.form == Form::Followed {
+        let params_model = imports.model(params);
+        let id_field = snake(&id.param);
+        let _ = write!(
+            text,
+            "        def _params(after: int | None) -> {params_model}:\n            params = {params_model}({id_field}=self._host.id)\n            if after is not None:\n                params.after = after\n            return params\n\n        return self._host.follow(\n            {:?},\n            _params,\n            {result},\n            lambda value: value.position,\n            lambda value: value.last,\n        )\n",
+            member.operation.name
+        );
+    } else {
+        let sent = build(signature, "params", text);
+        let property = answered.map(|(_, property)| property);
+        text.push_str(&returned(
+            member,
+            Returned {
+                result,
+                returns,
+                property: property.as_deref(),
+                response,
+            },
+            mode.awaits,
+            &sent,
+        ));
+    }
 }
 
 pub(in crate::codegen) fn member_declaration(
@@ -1304,6 +1372,10 @@ fn push_client_imports(text: &mut String, imports: &Imports) {
     if !imports.secrets.is_empty() {
         let classes = imports.secrets.iter().copied().collect::<Vec<_>>();
         let _ = writeln!(text, "from {SECRETS_MODULE} import {}", classes.join(", "));
+    }
+    if !imports.sequence.is_empty() {
+        let classes = imports.sequence.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {SEQUENCE_MODULE} import {}", classes.join(", "));
     }
     if !imports.locator_bases.is_empty() {
         let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();

@@ -251,7 +251,7 @@ impl Pages {
         });
         let sent = tokio::select! {
             biased;
-            result = page.life.call(PageEvent::Gesture, input) => result,
+            result = page.life.call_for(PageEvent::Gesture, context.acts_for_model(), input) => result,
             () = page.run.progress.sleep_unpaused(&page.clock, remaining) => {
                 Err(deadline.exceeded(WaitedFor::BROWSER_ANSWER, deadline.duration()))
             }

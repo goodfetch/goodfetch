@@ -463,6 +463,40 @@ function hostIn<Id>(
         listeningTo(operation, event, listener),
       );
     },
+    follow<Name extends keyof CollieOperationTypes>(
+      operation: Name,
+      paramsOf: (after: number | undefined) => CollieOperationTypes[Name]["params"],
+      position: (value: CollieOperationTypes[Name]["result"]) => number,
+      last: (value: CollieOperationTypes[Name]["result"]) => boolean,
+      signal?: AbortSignal,
+    ): Sequence<CollieOperationTypes[Name]["result"]> {
+      ensureCallable(operation);
+      let take: (() => CollieOperationTypes[Name]["result"] | undefined) | undefined;
+      return new Sequence({
+        open: (opened) => {
+          const reading = followed<CollieOperationTypes[Name]["result"]>(
+            {
+              read: async (after, readSignal) => {
+                // Once opened on a live value, subsequent reads stay open while
+                // the Run is open so closing the value lets the follower read
+                // its terminal `last: true` state instead of racing into `closed`.
+                ensureOpen(run, operation);
+                return calls.call(operation, paramsOf(after), { signal: readSignal });
+              },
+              position,
+              last,
+            },
+            opened,
+          );
+          take = reading.take;
+          return reading.stream;
+        },
+        itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
+        credits: 1,
+        regrant: 1,
+        signal,
+      });
+    },
   };
   return host;
 }

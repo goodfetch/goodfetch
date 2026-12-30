@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 100] = [
+pub const MODULES: [&Entries; 101] = [
     &connection::ENTRIES,
     &convert::ENTRIES,
     &log::ENTRIES,
@@ -41,6 +41,7 @@ pub const MODULES: [&Entries; 100] = [
     &needs_you::ENTRIES,
     &notifications::ENTRIES,
     &page::ENTRIES,
+    &page::attended::ENTRIES,
     &page::proxy::ENTRIES,
     &page::access_mode::ENTRIES,
     &page::emulation::ENTRIES,
@@ -739,7 +740,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 196] = [
+    const COLLIE: [&str; 199] = [
         "document.convert",
         "connection.set_log_level",
         "daemon.status",
@@ -859,6 +860,9 @@ mod tests {
         "run.borrow",
         "run.upload_file",
         "file_chooser.set_files",
+        "session.control",
+        "session.take_control",
+        "session.hand_back",
         "identity.list",
         "identity.import",
         "identity.delete",

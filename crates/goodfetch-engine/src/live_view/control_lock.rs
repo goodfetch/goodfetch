@@ -14,13 +14,25 @@ mod tests;
 
 use goodfetch_protocol::live_view::LiveViewReleaseReason;
 
-/// A viewer connection together with its principal: two distinct connections
-/// of the same OS user are distinct holders, while the principal names who
-/// holds control in `queued` replies, requests, and Audit log entries.
+/// Which connection holds or requests the Control lock: a Live view channel
+/// viewer or a JSON-RPC Connection. Keeping the two namespaces disjoint ensures
+/// two Connections of the same OS user (or an RPC Connection and a Live view
+/// channel) never alias (ADR 0151).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum HolderConnection {
+    /// A Live view WebSocket viewer connection number within the driver.
+    LiveView(u64),
+    /// A JSON-RPC Connection ID within the engine.
+    Rpc(u64),
+}
+
+/// A viewer or RPC connection together with its principal: two distinct
+/// connections of the same OS user are distinct holders, while the principal
+/// names who holds control in `queued` replies, requests, and Audit log entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Holder {
-    /// The Live view channel's connection number within the Daemon.
-    pub(crate) connection: u64,
+    /// The connection holding or requesting control.
+    pub(crate) connection: HolderConnection,
     /// The principal acting on that connection (the OS user or account name).
     pub(crate) principal: String,
 }
@@ -28,7 +40,14 @@ pub(crate) struct Holder {
 impl Holder {
     pub(crate) fn new(connection: u64, principal: impl Into<String>) -> Self {
         Self {
-            connection,
+            connection: HolderConnection::LiveView(connection),
+            principal: principal.into(),
+        }
+    }
+
+    pub(crate) fn rpc(connection: u64, principal: impl Into<String>) -> Self {
+        Self {
+            connection: HolderConnection::Rpc(connection),
             principal: principal.into(),
         }
     }
@@ -58,6 +77,14 @@ impl ControlLockState {
         match self {
             Self::Free | Self::Ended => None,
             Self::Held(holder) | Self::Contested { holder, .. } => Some(holder),
+        }
+    }
+
+    /// The pending requester, if contested.
+    pub(crate) fn requester(&self) -> Option<&Holder> {
+        match self {
+            Self::Free | Self::Held(_) | Self::Ended => None,
+            Self::Contested { requester, .. } => Some(requester),
         }
     }
 }

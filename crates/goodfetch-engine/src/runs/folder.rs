@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::page::attended::SESSION_ATTENDED;
 use goodfetch_protocol::run::{
     Lifecycle, MAX_TAG_CHARACTERS, RunId, RunInstance, RunKind, RunReport, StartInput, Tags,
 };
@@ -212,6 +213,7 @@ impl FixedSettings {
         };
         Self(
             fixed_keys()
+                .chain(std::iter::once(&SESSION_ATTENDED))
                 .filter_map(|setting| {
                     let effective = resolved.effective(setting)?;
                     let mut kept = effective.value.clone();
@@ -337,6 +339,7 @@ impl ChangeableSettings {
         Self(
             resolved
                 .changeable()
+                .filter(|(key, _, _)| *key != SESSION_ATTENDED.name)
                 .map(|(key, effective, default)| ChangeableSetting {
                     key,
                     digest: value_digest(&effective.value),

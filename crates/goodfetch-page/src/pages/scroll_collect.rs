@@ -183,7 +183,10 @@ impl Collection<'_> {
             Action::Scroll,
             false,
             Duration::ZERO,
-            self.form,
+            super::GestureCaller {
+                form: self.form,
+                acts_for_model: self.for_model,
+            },
         )
         .await
         .map(|_| ())

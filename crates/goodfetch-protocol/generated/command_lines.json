@@ -256,6 +256,10 @@
           },
           {
             "commands": [],
+            "name": "control"
+          },
+          {
+            "commands": [],
             "name": "focus-window"
           },
           {
@@ -1011,6 +1015,10 @@
           {
             "commands": [],
             "name": "save-identity"
+          },
+          {
+            "commands": [],
+            "name": "control"
           },
           {
             "commands": [],

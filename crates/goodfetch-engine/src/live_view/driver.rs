@@ -5,6 +5,8 @@
 //! holds up neither the capture nor another viewer, and no frame waits behind
 //! another.
 
+mod rpc_control;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -12,11 +14,13 @@ use std::time::Duration;
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_protocol::accounts::{PERMISSION_DENIED, PermissionDeniedDetails};
+use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
     LiveViewControlAct, LiveViewControlOutcome, LiveViewEnd, LiveViewEngineMessage, LiveViewInput,
     LiveViewPauseAnswer, LiveViewReleaseReason, LiveViewScreen, LiveViewTab, LiveViewTier,
 };
+use goodfetch_protocol::page::attended::TakeControlOutcome;
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::RunId;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -151,10 +155,10 @@ impl Watches {
     }
 }
 
-/// Commands routed from viewer channels to the single per-Session [`Feed`]
-/// actor that owns the control lock (ADR 0128).
+/// Commands routed from viewer channels or RPC control handlers to the single
+/// per-Session [`Feed`] actor that owns the Control lock (ADR 0128).
 enum FeedCommand {
-    /// A viewer sent a control act (`take`, `hand_back`, `force`, `grant`, `deny`).
+    /// A Live view viewer sent a control act (`take`, `hand_back`, `force`, `grant`, `deny`).
     Control {
         holder: Holder,
         role: ViewerRole,
@@ -166,6 +170,23 @@ enum FeedCommand {
         holder: Holder,
         role: ViewerRole,
         input: LiveViewInput,
+        done: oneshot::Sender<()>,
+    },
+    /// A JSON-RPC Connection called `session.take_control` (ADR 0151).
+    RpcTakeControl {
+        holder: Holder,
+        surface: Surface,
+        reply: oneshot::Sender<Result<TakeControlOutcome, CallError>>,
+    },
+    /// A JSON-RPC Connection called `session.hand_back` (ADR 0151).
+    RpcHandBack {
+        holder: Holder,
+        surface: Surface,
+        reply: oneshot::Sender<Result<(), CallError>>,
+    },
+    /// A JSON-RPC Connection disconnected; release any lock held by it.
+    RpcConnectionClosed {
+        connection_id: u64,
         done: oneshot::Sender<()>,
     },
 }
@@ -352,14 +373,15 @@ impl LiveView {
         {
             return admitted;
         }
-        let (found, control_observer) = self
+        let (found, control_observer, run_trace) = self
             .0
             .sessions
             .iter()
             .find_map(|sessions| {
                 let entry = sessions.watch(session)?;
                 let observer = sessions.control_observer(session);
-                Some((entry, observer))
+                let trace = sessions.run_trace(session);
+                Some((entry, observer, trace))
             })
             .ok_or(NotWatched::UnknownSession)?;
         let mut sources: VecDeque<_> = found
@@ -405,10 +427,11 @@ impl LiveView {
                 feed: watch.feed,
             },
             run_id: found.run_id,
+            run_trace,
             tabs,
             pause: Some(pause),
             gone: BTreeSet::new(),
-            source,
+            source: Some(source),
             sources,
             capturing: None,
             fell_behind_restarts: 0,
@@ -420,6 +443,8 @@ impl LiveView {
             control_observer,
             timings: found.control_timings.unwrap_or(control_timings),
             control_lock: ControlLockState::Free,
+            holder_since: None,
+            holder_surface: None,
             waiting_after_release: false,
             input_started: false,
             idle_warning_at: None,

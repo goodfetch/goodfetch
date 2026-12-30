@@ -614,6 +614,35 @@ class _AsyncHost(Generic[_Id]):
         self.run.listening(self._value, subscribed)
         return subscribed.subscription()
 
+    def follow(
+        self,
+        operation: str,
+        params_of: Callable[[int | None], BaseModel],
+        model: type[_Model],
+        position: Callable[[_Model], int],
+        last: Callable[[_Model], bool],
+    ) -> AsyncSequence[_Model]:
+        """Follows a coalescing read (`OperationKind::Followed`, ADR 0102)."""
+        self._ensure_callable(operation)
+
+        async def read(after: int | None) -> _Model:
+            self.run.ensure_open(operation)
+            await self.run.order.settled()
+            return result_of(
+                model, await self._connection.call(operation, params_of(after))
+            )
+
+        reading = PagedReading(
+            read,
+            items=lambda value: (value,),
+            position=position,
+            last=last,
+            credits=1,
+            regrant=1,
+        )
+        spawner()(reading.run)
+        return AsyncSequence(reading)
+
     def _listening(
         self,
         operation: str,
@@ -805,6 +834,27 @@ class _SyncHost(Generic[_Id]):
             lambda in_worker: self._host.listen_published(
                 operation, params, event, param, payload, in_worker
             ),
+        )
+
+    def follow(
+        self,
+        operation: str,
+        params_of: Callable[[int | None], BaseModel],
+        model: type[_Model],
+        position: Callable[[_Model], int],
+        last: Callable[[_Model], bool],
+    ) -> Sequence[_Model]:
+        """Follows a coalescing read on the private loop, as an iterator."""
+
+        async def reading() -> AsyncSequence[_Model]:
+            return self._host.follow(operation, params_of, model, position, last)
+
+        try:
+            sequence = self._loop.call(reading)
+        except LoopStopped:
+            raise self._host.run.closed_error(operation) from None
+        return Sequence(
+            self._loop, sequence, lambda: self._host.run.closed_error(operation)
         )
 
     def _on_loop(

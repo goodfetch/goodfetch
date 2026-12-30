@@ -308,6 +308,16 @@ class AttemptAsyncHost(_AttemptHostBase[_HostId]):
             operation, params, event, param, payload, listener
         )
 
+    def follow(
+        self,
+        operation: str,
+        params_of: Callable[[int | None], BaseModel],
+        model: type[_EventModel],
+        position: Callable[[_EventModel], int],
+        last: Callable[[_EventModel], bool],
+    ) -> AsyncSequence[_EventModel]:
+        return self._inner.follow(operation, params_of, model, position, last)
+
 
 class AttemptSyncHost(_AttemptHostBase[_HostId]):
     """Sync handle host bound to one attempt's `(crawl_request_id, lease_epoch)`."""
@@ -365,6 +375,16 @@ class AttemptSyncHost(_AttemptHostBase[_HostId]):
         return self._inner.listen_published(
             operation, params, event, param, payload, listener
         )
+
+    def follow(
+        self,
+        operation: str,
+        params_of: Callable[[int | None], BaseModel],
+        model: type[_EventModel],
+        position: Callable[[_EventModel], int],
+        last: Callable[[_EventModel], bool],
+    ) -> Sequence[_EventModel]:
+        return self._inner.follow(operation, params_of, model, position, last)
 
 
 @final

@@ -56,6 +56,7 @@ pub mod access_mode;
 pub mod actions;
 pub mod ai_work;
 pub mod aria_snapshot;
+pub mod attended;
 pub mod borrow;
 pub mod browser_host;
 pub mod cdp_session;

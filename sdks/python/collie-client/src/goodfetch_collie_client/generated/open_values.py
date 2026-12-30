@@ -222,6 +222,18 @@ A value this package does not know, which a newer engine may send, is kept as re
 Experimental: outside semver until it is promoted (ADR 0030).
 """
 
+SessionActing: TypeAlias = Literal["waiting", "person", "automation"] | str
+"""Who is currently acting on an Attended Session (ADRs 0079 and 0151).
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `waiting`: Nobody holds control and no Automation call is running.
+- `person`: A person holds the Session's Control lock.
+- `automation`: One or more Automation calls are running.
+
+Experimental: outside semver until it is promoted (ADR 0030).
+"""
+
 TimelineKind: TypeAlias = Literal["action", "effect", "frame", "network", "console"] | str
 """Kind of step recorded on a Run's Timeline.
 

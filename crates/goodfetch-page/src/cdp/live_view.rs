@@ -9,7 +9,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::sync::{Mutex, MutexGuard};
@@ -497,6 +497,12 @@ struct Tabs {
     control_timings: Option<ControlTimings>,
     /// Observes Live view control ownership changes for this Session.
     control_observer: Option<Arc<dyn LiveViewControlObserver>>,
+    /// The Run's trace writer so control takeovers and hand-backs are recorded
+    /// in the Run trace (respecting `trace.keep: never`, ADR 0151).
+    run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
+    /// Active Human pause IDs on pages of this Session, counted for
+    /// `SessionControlState::pauses`.
+    active_pauses: BTreeSet<String>,
 }
 
 impl WatchedTabs {
@@ -507,13 +513,14 @@ impl WatchedTabs {
     }
 
     /// The Session `session` opened, with its Run ID, resolved control-lock
-    /// timings, and control-ownership observer.
+    /// timings, control-ownership observer, and Run trace.
     pub(crate) fn session_opened_with(
         &self,
         session: &SessionId,
         run_id: Option<RunId>,
         control_timings: Option<ControlTimings>,
         control_observer: Option<Arc<dyn LiveViewControlObserver>>,
+        run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
     ) {
         lock(&self.sessions)
             .entry(session.clone())
@@ -524,6 +531,8 @@ impl WatchedTabs {
                 run_id,
                 control_timings,
                 control_observer,
+                run_trace,
+                active_pauses: BTreeSet::new(),
             });
     }
 
@@ -560,22 +569,40 @@ impl WatchedTabs {
 
     /// Announces that a Human pause started on `session`.
     pub(crate) fn pause_started(&self, session: &SessionId, pause: WatchedPause) {
-        if let Some(tabs) = lock(&self.sessions).get(session) {
-            tabs.pause.send_replace(Some(pause));
+        let notify = {
+            let mut sessions = lock(&self.sessions);
+            sessions.get_mut(session).map(|tabs| {
+                tabs.active_pauses.insert(pause.id.clone());
+                let count = tabs.active_pauses.len() as u64;
+                tabs.pause.send_replace(Some(pause));
+                (tabs.control_observer.clone(), count)
+            })
+        };
+        if let Some((Some(observer), count)) = notify {
+            observer.pauses_changed(count);
         }
     }
 
     /// Clears the active Human pause on `session` if its ID matches `pause_id`.
     pub(crate) fn pause_ended(&self, session: &SessionId, pause_id: &str) {
-        if let Some(tabs) = lock(&self.sessions).get(session) {
-            tabs.pause.send_if_modified(|current| {
-                if current.as_ref().is_some_and(|p| p.id == pause_id) {
-                    *current = None;
-                    true
-                } else {
-                    false
-                }
-            });
+        let notify = {
+            let mut sessions = lock(&self.sessions);
+            sessions.get_mut(session).and_then(|tabs| {
+                let removed = tabs.active_pauses.remove(pause_id);
+                let count = tabs.active_pauses.len() as u64;
+                tabs.pause.send_if_modified(|current| {
+                    if current.as_ref().is_some_and(|p| p.id == pause_id) {
+                        *current = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                removed.then_some((tabs.control_observer.clone(), count))
+            })
+        };
+        if let Some((Some(observer), count)) = notify {
+            observer.pauses_changed(count);
         }
     }
 
@@ -633,6 +660,12 @@ impl WatchedSessions for WatchedTabs {
         lock(&self.sessions)
             .get(session)
             .and_then(|entry| entry.control_observer.clone())
+    }
+
+    fn run_trace(&self, session: &SessionId) -> Option<goodfetch_engine::run_trace::RunTrace> {
+        lock(&self.sessions)
+            .get(session)
+            .and_then(|entry| entry.run_trace.clone())
     }
 }
 

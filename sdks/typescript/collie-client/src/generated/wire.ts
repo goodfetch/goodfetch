@@ -371,6 +371,8 @@ export type CollieWireType =
   | "Seed"
   | "SeedBatch"
   | "SelectOptionParams"
+  | "SessionControlParams"
+  | "SessionControlState"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
   | "SessionGrantLiveViewParams"
@@ -817,6 +819,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "Seed": t("RequestSeed"),
     "SeedBatch": f(["seeds", i(t("Seed"))]),
     "SelectOptionParams": f(["locator", t("Locator")]),
+    "SessionControlParams": f("session_id"),
+    "SessionControlState": f("pending_request", "session_id", ["since", "time"]),
     "SessionCookiesParams": f("session_id"),
     "SessionCookiesResult": f(["cookies", i(t("Cookie"))]),
     "SessionGrantLiveViewParams": f("session_id"),
@@ -1031,9 +1035,11 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.add_cookies": t("AddCookiesParams"),
     "session.clear_cookies": t("ClearCookiesParams"),
     "session.close": t("SessionParams"),
+    "session.control": t("SessionControlParams"),
     "session.cookies": t("SessionCookiesParams"),
     "session.focus_window": t("SessionParams"),
     "session.grant_live_view": t("SessionGrantLiveViewParams"),
+    "session.hand_back": t("SessionParams"),
     "session.new_page": t("NewSessionPageParams"),
     "session.on": t("SessionOnParams"),
     "session.on_login": t("SessionOnLoginParams"),
@@ -1041,6 +1047,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.revoke_live_view": t("SessionRevokeLiveViewParams"),
     "session.route": t("SessionRouteParams"),
     "session.save_identity": t("SaveIdentityParams"),
+    "session.take_control": t("SessionParams"),
     "signing_key.create": t("SigningKeyCreateParams"),
     "signing_key.directory": t("SigningKeyDirectoryParams"),
     "trace.save_as": t("TraceSaveAsParams"),
@@ -1125,6 +1132,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "schedule.info": t("ScheduleInfo"),
     "schedule.list": t("ScheduleList"),
     "schedule.preview": t("SchedulePreview"),
+    "session.control": t("SessionControlState"),
     "session.cookies": t("SessionCookiesResult"),
     "session.focus_window": t("SessionWindowFocused"),
     "session.grant_live_view": t("LiveViewGrant"),
@@ -1164,6 +1172,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "run.migrating": t("RunMigrating"),
     "run.progress": t("RunProgress"),
     "run.stopping": t("RunStopping"),
+    "session.control": t("SessionControlState"),
     "session.page": t("PageOpened"),
     "web_socket.close": t("WebSocketClosed"),
     "web_socket.frame_received": t("WebSocketFrame"),

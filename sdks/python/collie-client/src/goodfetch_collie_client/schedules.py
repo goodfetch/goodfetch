@@ -485,6 +485,18 @@ class _AsyncScheduleHost:
         del operation, params, event, param, payload, listener
         _nothing_held("has no listener")
 
+    def follow(
+        self,
+        operation: str,
+        params_of: object,
+        model: object,
+        position: object,
+        last: object,
+    ) -> NoReturn:
+        """A Schedule has no followed read."""
+        del operation, params_of, model, position, last
+        _nothing_held("has no followed read")
+
 
 class _SyncScheduleHost:
     """What a sync `Schedule` reaches its engine through: its async twin's host."""
@@ -565,3 +577,15 @@ class _SyncScheduleHost:
         """A Schedule has no listener."""
         del operation, params, event, param, payload, listener
         _nothing_held("has no listener")
+
+    def follow(
+        self,
+        operation: str,
+        params_of: object,
+        model: object,
+        position: object,
+        last: object,
+    ) -> NoReturn:
+        """A Schedule has no followed read."""
+        del operation, params_of, model, position, last
+        _nothing_held("has no followed read")

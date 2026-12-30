@@ -25,6 +25,8 @@ mod accounts;
 mod advisories;
 mod ai_work;
 mod attached;
+#[cfg(unix)]
+mod attended;
 mod audit;
 #[cfg(unix)]
 mod background_traffic;

@@ -229,8 +229,9 @@ async fn click_one(
     };
     let acted = page
         .life
-        .call(
+        .call_for(
             PageEvent::Gesture,
+            context.acts_for_model(),
             guard::act(&page.driver, request, &page.clock),
         )
         .await;

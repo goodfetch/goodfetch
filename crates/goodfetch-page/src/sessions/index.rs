@@ -12,11 +12,18 @@
 //! `RunSessions`, governor `Permit`, `InBrowser`) always run strictly outside
 //! all locks.
 
+mod held_pages;
+
+pub(super) use held_pages::HeldPages;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::live_view::{ControlTimings, LiveViewControlObserver};
+use goodfetch_engine::live_view::{
+    ControlLockRelease, ControlLockUpdate, ControlLockUpdateKind, ControlTimings,
+    LiveViewControlObserver,
+};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, value_as};
 use goodfetch_protocol::live_view::{
@@ -77,6 +84,11 @@ pub(super) struct Entries {
     /// What a call on a Session a panic of one of its owner's tasks closed
     /// raises, by its ID with its Run's, until its Run ends (ADR 0148).
     panicked: BTreeMap<SessionId, (RunId, CallError)>,
+    /// The ended Attended Session turns of a live Run, retained until their
+    /// Run stops so a `session.control` follower racing with `session.close`
+    /// still receives the terminal `last: true` state instead of `closed`
+    /// (ADR 0151).
+    ended_turns: BTreeMap<SessionId, (RunId, super::turn::SessionTurn)>,
     /// Borrowed browsers currently held by live Runs, keyed by canonical target
     /// identity (`running_browser` data dir or normalized `cdp_url`), with
     /// `(owning_run_id, open_session_count)` so a second Run is refused with
@@ -240,8 +252,13 @@ impl Index {
         };
         let observer: Arc<dyn LiveViewControlObserver> =
             Arc::new(SessionControlObserver(Arc::downgrade(open)));
-        self.watched
-            .session_opened_with(session, Some(run_id), Some(timings), Some(observer));
+        self.watched.session_opened_with(
+            session,
+            Some(run_id),
+            Some(timings),
+            Some(observer),
+            Some(open.run.trace.clone()),
+        );
     }
 
     /// Whether `run_id` has already been reached in this membership table.
@@ -554,6 +571,16 @@ impl Index {
             .collect()
     }
 
+    /// The ended Attended Session turn for `session`, retained while its Run is
+    /// live so a `session.control` follower racing with `session.close` still
+    /// receives the terminal `last: true` state instead of `closed`.
+    pub(super) fn ended_turn(&self, session: &SessionId) -> Option<super::turn::SessionTurn> {
+        self.entries()
+            .ended_turns
+            .get(session)
+            .map(|(_, turn)| turn.clone())
+    }
+
     /// The Session `open`, named `session`, ends: records it closed in its
     /// Run when `record_closed`, releases `borrowed_key` if held, and removes
     /// it and its pages from the membership table. Releases Live view control,
@@ -567,20 +594,35 @@ impl Index {
         record_closed: bool,
     ) {
         open.live_view_control.release();
-        let (removed_session, removed_holders) = {
+        if let Some(turn) = &open.turn {
+            turn.on_session_ended();
+        }
+        let (removed_session, removed_holders, replaced_turn) = {
             let mut entries = self.entries();
-            if record_closed && let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
+            let run_id = open.run.identity.id();
+            if record_closed && let Some(runs) = entries.runs.get_mut(run_id) {
                 runs.closed.insert(open.position);
             }
+            let replaced_turn = if let Some(turn) = &open.turn
+                && entries.runs.contains_key(run_id)
+            {
+                entries
+                    .ended_turns
+                    .insert(session.clone(), (run_id.clone(), turn.clone()))
+            } else {
+                None
+            };
             if let Some(key) = borrowed_key {
-                entries.release_borrowed_browser(open.run.identity.id(), &key);
+                entries.release_borrowed_browser(run_id, &key);
             }
-            entries.remove_session_entries(session, open)
+            let (removed_session, removed_holders) = entries.remove_session_entries(session, open);
+            (removed_session, removed_holders, replaced_turn)
         };
         if removed_session.is_some() {
             self.watched.session_closed(session);
         }
         // Dropped strictly outside the lock.
+        drop(replaced_turn);
         drop(removed_holders);
         drop(removed_session);
     }
@@ -590,24 +632,21 @@ impl Index {
     /// one critical section. Notifies [`WatchedTabs`] and drops non-returned
     /// handles strictly outside the lock.
     pub(super) fn run_ended(&self, run: &RunId) -> RunEnded {
-        let (runs, removed_uploads, ended, removed_holders, removed_crashed, removed_panicked) = {
+        let (
+            runs,
+            removed_uploads,
+            ended,
+            removed_holders,
+            removed_crashed,
+            removed_panicked,
+            removed_ended_turns,
+        ) = {
             let mut entries = self.entries();
             let runs = entries.runs.remove(run);
             let removed_uploads = entries.uploads.remove(run);
             entries.borrowed_browsers.retain(|_, (r, _)| r != run);
 
-            let crashed_keys: Vec<PageId> = entries
-                .crashed
-                .iter()
-                .filter(|(_, (r, _))| r == run)
-                .map(|(k, _)| k.clone())
-                .collect();
-            let mut removed_crashed = Vec::with_capacity(crashed_keys.len());
-            for key in crashed_keys {
-                if let Some(entry) = entries.crashed.remove(&key) {
-                    removed_crashed.push(entry);
-                }
-            }
+            let removed_crashed = drain_run_entries(&mut entries.crashed, run);
 
             let page_keys: Vec<PageId> = entries
                 .pages
@@ -622,18 +661,8 @@ impl Index {
                 }
             }
 
-            let panicked_keys: Vec<SessionId> = entries
-                .panicked
-                .iter()
-                .filter(|(_, (of, _))| of == run)
-                .map(|(k, _)| k.clone())
-                .collect();
-            let mut removed_panicked = Vec::with_capacity(panicked_keys.len());
-            for key in panicked_keys {
-                if let Some(entry) = entries.panicked.remove(&key) {
-                    removed_panicked.push(entry);
-                }
-            }
+            let removed_panicked = drain_run_entries(&mut entries.panicked, run);
+            let removed_ended_turns = drain_run_entries(&mut entries.ended_turns, run);
 
             let session_keys: Vec<SessionId> = entries
                 .sessions
@@ -656,10 +685,14 @@ impl Index {
                 removed_holders,
                 removed_crashed,
                 removed_panicked,
+                removed_ended_turns,
             )
         };
         for (session, open) in &ended {
             open.live_view_control.release();
+            if let Some(turn) = &open.turn {
+                turn.on_session_ended();
+            }
             self.watched.session_closed(session);
         }
         let had_uploads = removed_uploads.is_some();
@@ -668,6 +701,7 @@ impl Index {
         drop(removed_holders);
         drop(removed_crashed);
         drop(removed_panicked);
+        drop(removed_ended_turns);
         RunEnded {
             runs,
             had_uploads,
@@ -847,6 +881,26 @@ impl Index {
     }
 }
 
+/// Removes every entry owned by `run` from `map`, returning the removed values
+/// so callers drop handles strictly outside the membership lock.
+fn drain_run_entries<K: Ord + Clone, V>(
+    map: &mut BTreeMap<K, (RunId, V)>,
+    run: &RunId,
+) -> Vec<(RunId, V)> {
+    let keys: Vec<K> = map
+        .iter()
+        .filter(|(_, (owner, _))| owner == run)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut removed = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(entry) = map.remove(&key) {
+            removed.push(entry);
+        }
+    }
+    removed
+}
+
 /// Forwards Live view control ownership changes to a Session's
 /// [`SessionLiveViewControl`] without extending the Session's lifetime.
 struct SessionControlObserver(Weak<Session>);
@@ -863,136 +917,40 @@ impl LiveViewControlObserver for SessionControlObserver {
             session.live_view_control.release();
         }
     }
-}
 
-/// The pages a Session holds, by ID, until it ends.
-pub(super) struct HeldPages {
-    held: crate::sync::Mutex<Held>,
-    /// Whether this Session holds a login for ADR 0006's built-in detector
-    /// (ticket #2447), shared by every page of the Session.
-    login: Arc<crate::recovery::LoginState>,
-}
-
-#[derive(Default)]
-struct Held {
-    pages: BTreeMap<PageId, OpenPage>,
-    /// Open page IDs in insertion order (oldest first, newest last).
-    order: Vec<PageId>,
-    /// Set once the Session ended: it takes in no page after.
-    ended: bool,
-}
-
-impl HeldPages {
-    /// An empty table of a Session's pages whose lock notifies `owner` on
-    /// panic (ADR 0148).
-    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
-        Self {
-            held: crate::sync::Mutex::owned(Held::default(), owner),
-            login: Arc::default(),
-        }
-    }
-
-    /// Marks that the Session holds a login, for ADR 0006's built-in
-    /// detector.
-    pub(super) fn mark_login_held(&self) {
-        self.login.mark_held();
-    }
-
-    /// Whether the Session currently holds a login (#4784).
-    pub(super) fn holds_login(&self) -> bool {
-        self.login.holds_login()
-    }
-
-    /// The Session's shared login state for one page's built-in detector,
-    /// marked held first when `held`.
-    pub(super) fn login_for_page(&self, held: bool) -> Arc<crate::recovery::LoginState> {
-        if held {
-            self.login.mark_held();
-        }
-        Arc::clone(&self.login)
-    }
-
-    /// The pages, for one operation.
-    fn held(&self) -> crate::sync::MutexGuard<'_, Held> {
-        self.held.lock()
-    }
-
-    /// Whether the Session has not ended yet.
-    pub(super) fn open(&self) -> bool {
-        !self.held().ended
-    }
-
-    /// Holds the page `page`, `opened`, unless the Session ended: whether
-    /// it did.
-    #[must_use]
-    pub(super) fn hold(&self, page: PageId, opened: OpenPage) -> bool {
-        let mut held = self.held();
-        if held.ended {
-            drop(held);
-            // Dropped outside the lock, as a page that goes is.
-            drop(opened);
-            return false;
-        }
-        if held.pages.insert(page.clone(), opened).is_none() {
-            held.order.push(page);
-        }
-        true
-    }
-
-    /// The page `page`.
-    pub(super) fn get(&self, page: &PageId) -> Option<OpenPage> {
-        self.held().pages.get(page).cloned()
-    }
-
-    /// The most recently opened page still held, in insertion order.
-    pub(super) fn newest(&self) -> Option<(PageId, OpenPage)> {
-        let held = self.held();
-        held.order
-            .iter()
-            .rev()
-            .find_map(|id| held.pages.get(id).map(|page| (id.clone(), page.clone())))
-    }
-
-    /// Every page, by ID.
-    pub(super) fn all(&self) -> Vec<(PageId, OpenPage)> {
-        self.held()
-            .pages
-            .iter()
-            .map(|(page_id, page)| (page_id.clone(), page.clone()))
-            .collect()
-    }
-
-    /// Every page's ID.
-    pub(super) fn ids(&self) -> Vec<PageId> {
-        self.held().pages.keys().cloned().collect()
-    }
-
-    /// The first page `found` finds, by ID.
-    pub(super) fn find(&self, found: impl Fn(&OpenPage) -> bool) -> Option<(PageId, OpenPage)> {
-        self.held()
-            .pages
-            .iter()
-            .find(|(_, page)| found(page))
-            .map(|(page_id, page)| (page_id.clone(), page.clone()))
-    }
-
-    /// The page `page` goes.
-    pub(super) fn remove(&self, page: &PageId) -> Option<OpenPage> {
-        let mut held = self.held();
-        held.order.retain(|id| id != page);
-        held.pages.remove(page)
-    }
-
-    /// The Session ends: it takes in no page after, and every page it held
-    /// goes, returned to the caller so Page-parts teardown and handle drops
-    /// (`Permit`, `InBrowser`) run strictly outside every lock.
-    pub(super) fn end(&self) -> Vec<(PageId, OpenPage)> {
-        let pages = {
-            let mut held = self.held();
-            held.ended = true;
-            held.order.clear();
-            std::mem::take(&mut held.pages)
+    fn lock_updated(&self, update: ControlLockUpdate) {
+        let Some(session) = self.0.upgrade() else {
+            return;
         };
-        pages.into_iter().collect()
+        let Some(turn) = &session.turn else {
+            return;
+        };
+        let snapshot = super::turn::ControlLockSnapshot {
+            holder: update.holder,
+            since: update.since,
+            pending_request: update.pending_request,
+            watchers: update.watchers,
+        };
+        match update.kind {
+            ControlLockUpdateKind::Taken => turn.on_lock_taken(snapshot),
+            ControlLockUpdateKind::Released(reason) => {
+                let release = match reason {
+                    ControlLockRelease::Explicit => super::turn::TurnRelease::Explicit,
+                    ControlLockRelease::Idle => super::turn::TurnRelease::Idle,
+                    ControlLockRelease::Lost => super::turn::TurnRelease::Lost,
+                };
+                turn.on_lock_released(release, snapshot);
+            }
+            ControlLockUpdateKind::MetadataChanged => turn.on_lock_metadata_changed(snapshot),
+            ControlLockUpdateKind::SessionEnded => turn.on_session_ended(),
+        }
+    }
+
+    fn pauses_changed(&self, pauses: u64) {
+        if let Some(session) = self.0.upgrade()
+            && let Some(turn) = &session.turn
+        {
+            turn.set_pauses(pauses);
+        }
     }
 }

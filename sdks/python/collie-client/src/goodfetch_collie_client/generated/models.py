@@ -25,6 +25,7 @@ from goodfetch_collie_client.generated.open_values import (
     ReportedHookStage,
     ScheduleCapKind,
     ScheduleState,
+    SessionActing,
     TimelineKind,
     TriggerInvalidReason,
     Verdict,
@@ -1698,6 +1699,18 @@ class ContinuationUnsupportedReason(StrEnum):
     """A requested wait, read, or timeout bound was invalid or exceeded configured Limits."""
     unconfigured_limits = "unconfigured_limits"
     """One or more required `mcp.continuation.*` Limit settings are unset or zero."""
+
+
+class ControlReleasedReason(StrEnum):
+    """
+    Why a person lost control of an Attended Session without handing back
+    (ADR 0151).
+    """
+
+    idle = "idle"
+    """No input arrived before `live_view.control.idle_release`."""
+    lost = "lost"
+    """The holder's Live view channel or Connection dropped."""
 
 
 class ConvertEncodingSource(StrEnum):
@@ -9259,6 +9272,26 @@ class SessionClosed(BaseModel):
     )
 
 
+class SessionControlHeldDetails(BaseModel):
+    """What `session_control_held` details (ADR 0151)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    holder: str | None = None
+    """The principal holding control; omitted when the caller acts for a model."""
+    released: ControlReleasedReason | None = None
+    """
+    Why a waited call was released without running (`idle` or `lost`);
+    absent when refused immediately.
+    """
+    setting: str
+    """
+    The setting governing Automation calls while control is held
+    (`session.attended.when_held`).
+    """
+
+
 class SessionCookiesChanged(BaseModel):
     """
     What `session.add_cookies` and `session.clear_cookies` answer once applied.
@@ -9322,6 +9355,18 @@ class SessionExportOpenFailedDetails(BaseModel):
     """What failed."""
     reference: str
     """The Secret reference given as the bundle's key."""
+
+
+class SessionHandedBack(BaseModel):
+    """
+    What `session.hand_back` answers once control is released.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
 
 
 class SessionId(RootModel[str]):
@@ -10970,6 +11015,46 @@ class Tags(RootModel[list[Tag]]):
     root: Annotated[list[Tag], Field(max_length=16)]
     """
     A Run's tags, in the order given.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class TakeControlOutcome1(BaseModel):
+    """
+    Control is held by this Connection.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    status: Literal["granted"]
+
+
+class TakeControlOutcome2(BaseModel):
+    """
+    Another Connection holds control; this request is queued.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    holder: str
+    """The principal currently holding control."""
+    status: Literal["queued"]
+
+
+class TakeControlOutcome(RootModel[TakeControlOutcome1 | TakeControlOutcome2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: TakeControlOutcome1 | TakeControlOutcome2
+    """
+    What `session.take_control` answers (ADRs 0079 and 0151): taking control
+    returns a value rather than an error when another Connection holds it.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -17511,6 +17596,83 @@ class SecretInputRefusedDetails(BaseModel):
     """Why it may not go there."""
     reference: str
     """The Secret reference."""
+
+
+class SessionControlParams(BaseModel):
+    """
+    What `session.control` takes: the Session and an optional position to wait
+    after (ADRs 0102 and 0151).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    after: Annotated[int | None, Field(ge=0)] = None
+    """
+    The position of the value the reader last read: the answer is the
+    latest value after it, once one comes. Absent, the current state at
+    once.
+    """
+    session_id: SessionId
+    """The Session."""
+
+
+class SessionControlState(BaseModel):
+    """
+    The turn and Control lock state of an Attended Session (ADR 0151): what
+    `session.control` answers and the `session.control` telemetry event carries.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    acting: SessionActing
+    """Who is acting now (`waiting`, `person`, or `automation`)."""
+    holder: str | None = None
+    """
+    The principal holding control when `acting` is `person`; omitted for
+    callers acting for a model.
+    """
+    last: bool
+    """
+    Whether this is the sequence's last value: the Session closed, so no
+    newer state will follow.
+    """
+    pauses: Annotated[int, Field(ge=0)]
+    """How many Human pauses are currently waiting on pages of this Session."""
+    pending_request: str | None = None
+    """
+    The principal of a pending control request, if any; omitted for callers
+    acting for a model.
+    """
+    position: Annotated[int, Field(ge=0)]
+    """
+    Its place among the Session's control states, which only goes up:
+    `session.control`'s `after` takes it.
+    """
+    session_id: SessionId
+    """The Session."""
+    since: PointInTime | None = None
+    """
+    When the current holder took control; absent when nobody holds it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    stopping: Annotated[int, Field(ge=0)]
+    """
+    How many Automation calls are currently stopping at their next safe
+    point.
+    """
+    watchers: list[str]
+    """
+    Principals currently watching the Session through Live view; empty for
+    callers acting for a model.
+    """
 
 
 class SessionCookiesParams(BaseModel):

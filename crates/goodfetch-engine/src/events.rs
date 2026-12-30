@@ -152,6 +152,8 @@ pub struct Events {
     /// Whether the stream holds any non-model subscription, as its actor last
     /// said.
     non_model_subscribed: watch::Receiver<bool>,
+    /// Whether the stream holds any model subscription, as its actor last said.
+    model_subscribed: watch::Receiver<bool>,
     /// Scopes currently withheld from Clients acting for a model.
     held_from_models: Arc<HeldScopes>,
 }
@@ -273,6 +275,7 @@ struct Publish {
     event: &'static Event,
     scope: Option<EventScope>,
     data: EventData,
+    model_data: Option<EventData>,
     fold: Option<Fold>,
     accepted: oneshot::Sender<()>,
 }
@@ -352,6 +355,7 @@ impl Events {
         let (commands, mailbox) = mpsc::channel(COMMANDS);
         let (subscribed, followed) = watch::channel(false);
         let (non_model_subscribed, followed_non_model) = watch::channel(false);
+        let (model_subscribed, followed_model) = watch::channel(false);
         let held_from_models = Arc::new(HeldScopes::default());
         let stream = Stream {
             options,
@@ -365,6 +369,7 @@ impl Events {
             work: work.clone(),
             subscribed,
             non_model_subscribed,
+            model_subscribed,
             held_from_models: Arc::clone(&held_from_models),
         };
         let token = owner.token().clone();
@@ -380,6 +385,7 @@ impl Events {
             work,
             subscribed: followed,
             non_model_subscribed: followed_non_model,
+            model_subscribed: followed_model,
             held_from_models,
         }
     }
@@ -431,7 +437,7 @@ impl Events {
     /// once it is answered reaches it; one still on its way to the stream
     /// when this is read starts with the next event, as one that opens
     /// just after a publish does.
-    pub(crate) fn subscribed(&self) -> bool {
+    pub fn subscribed(&self) -> bool {
         *self.subscribed.borrow()
     }
 
@@ -460,8 +466,54 @@ impl Events {
             EventClass::Lossless => EventScope::Owned(Box::from(scope)),
             EventClass::Telemetry => EventScope::Shared(Arc::from(scope)),
         });
-        self.send(event, scope, EventData::encode(data, &self.work), None)
-            .await;
+        self.send(
+            event,
+            scope,
+            EventData::encode(data, &self.work),
+            None,
+            None,
+        )
+        .await;
+    }
+
+    /// Like [`Self::publish`], delivering `model_data` to subscribers acting
+    /// for a model while encoding `model_data` only when a model subscriber is
+    /// present (ADR 0092, ADR 0151).
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Events::publish`]'s.
+    pub async fn publish_with_model_redaction(
+        &self,
+        event: &'static Event,
+        scope: Option<&str>,
+        data: &impl Serialize,
+        model_data: &impl Serialize,
+    ) {
+        if event.class == EventClass::Telemetry
+            && let Some(scope) = scope
+            && self.held_from_models.is_held(scope)
+            && !*self.non_model_subscribed.borrow()
+        {
+            if *self.subscribed.borrow() {
+                self.held_from_models.record_withheld(scope);
+            }
+            return;
+        }
+        let scope = scope.map(|scope| match event.class {
+            EventClass::Lossless => EventScope::Owned(Box::from(scope)),
+            EventClass::Telemetry => EventScope::Shared(Arc::from(scope)),
+        });
+        let encoded_model =
+            (*self.model_subscribed.borrow()).then(|| EventData::encode(model_data, &self.work));
+        self.send(
+            event,
+            scope,
+            EventData::encode(data, &self.work),
+            encoded_model,
+            None,
+        )
+        .await;
     }
 
     /// Publishes a Run's axes as `run.axes_changed`, which a resync then
@@ -473,7 +525,7 @@ impl Events {
     pub(crate) async fn publish_axes(&self, axes: RunAxes) {
         let data = EventData::encode(&axes, &self.work);
         let scope = Some(EventScope::Owned(Box::from(axes.run_id.as_str())));
-        self.send(&RUN_AXES_CHANGED, scope, data, Some(Fold::Axes(axes)))
+        self.send(&RUN_AXES_CHANGED, scope, data, None, Some(Fold::Axes(axes)))
             .await;
     }
 
@@ -489,6 +541,7 @@ impl Events {
             &NEEDS_YOU_CHANGED,
             None,
             data,
+            None,
             Some(Fold::NeedsYou(Box::new(change))),
         )
         .await;
@@ -499,6 +552,7 @@ impl Events {
         event: &'static Event,
         scope: Option<EventScope>,
         data: EventData,
+        model_data: Option<EventData>,
         fold: Option<Fold>,
     ) {
         let (accepted, acceptance) = oneshot::channel();
@@ -506,6 +560,7 @@ impl Events {
             event,
             scope,
             data,
+            model_data,
             fold,
             accepted,
         };
@@ -783,6 +838,9 @@ struct Stream {
     /// Tells [`Events::publish`] whether `subscriptions` holds a non-model
     /// subscriber.
     non_model_subscribed: watch::Sender<bool>,
+    /// Tells [`Events::publish_with_model_redaction`] whether `subscriptions`
+    /// holds a model subscriber.
+    model_subscribed: watch::Sender<bool>,
     /// Scopes currently withheld from Clients acting for a model.
     held_from_models: Arc<HeldScopes>,
 }
@@ -836,6 +894,9 @@ impl Stream {
         let non_model = self.subscriptions.values().any(|queue| !queue.for_model);
         self.non_model_subscribed
             .send_if_modified(|told| std::mem::replace(told, non_model) != non_model);
+        let model = self.subscriptions.values().any(|queue| queue.for_model);
+        self.model_subscribed
+            .send_if_modified(|told| std::mem::replace(told, model) != model);
     }
 
     fn accept(&mut self, publish: Publish) {
@@ -843,6 +904,7 @@ impl Stream {
             event,
             scope,
             data,
+            model_data,
             fold,
             accepted,
         } = publish;
@@ -888,7 +950,14 @@ impl Stream {
                     dropped: 0,
                 };
                 let shared_scope = effective_scope.map(EventScope::into_shared);
-                self.accept_telemetry(event, &envelope, shared_scope.as_ref(), opted_in, withheld);
+                self.accept_telemetry(
+                    event,
+                    &envelope,
+                    model_data.as_ref(),
+                    shared_scope.as_ref(),
+                    opted_in,
+                    withheld,
+                );
             }
         }
         let _ = accepted.send(());
@@ -961,6 +1030,7 @@ impl Stream {
         &mut self,
         event: &'static Event,
         envelope: &Envelope,
+        model_data: Option<&EventData>,
         effective_scope: Option<&Arc<str>>,
         opted_in: bool,
         withheld: bool,
@@ -981,9 +1051,17 @@ impl Stream {
                 .telemetry
                 .get(&key)
                 .map_or(0, |unsent| unsent.dropped + 1);
+            let data = if queue.for_model
+                && let Some(redacted) = model_data
+            {
+                redacted.clone()
+            } else {
+                envelope.data.clone()
+            };
             queue.telemetry.insert(
                 key,
                 Envelope {
+                    data,
                     dropped,
                     ..envelope.clone()
                 },

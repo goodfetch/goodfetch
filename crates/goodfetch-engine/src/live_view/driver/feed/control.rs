@@ -1,0 +1,493 @@
+//! Control-lock command handling, transitions, and observer notifications on [`Feed`].
+
+use goodfetch_protocol::connection::Surface;
+use goodfetch_protocol::live_view::{
+    LIVE_VIEW_CONTROL_TAKEN, LiveViewControlAct, LiveViewControlRequestEnd, LiveViewEngineMessage,
+    LiveViewInput, LiveViewReleaseReason,
+};
+use goodfetch_protocol::page::attended::TakeControlOutcome;
+use serde_json::json;
+
+use super::super::super::control_lock::{
+    self, ControlAudit, ControlDecision, ControlEffect, ControlLockEvent, ControlLockState,
+    ControlRefusal, Holder, HolderConnection, TakeOutcome,
+};
+use super::super::super::{
+    ControlLockRelease, ControlLockUpdate, ControlLockUpdateKind, ViewerRole,
+};
+use super::super::{FeedCommand, permission_denied, protocol_take_outcome, release_reason_name};
+use super::Feed;
+use crate::call_error::CallError;
+use crate::waits::saturating_deadline;
+
+impl Feed {
+    pub(super) async fn handle_command(&mut self, command: FeedCommand) {
+        match command {
+            FeedCommand::Control {
+                holder,
+                role,
+                act,
+                reply,
+            } => {
+                let answer = self.handle_live_view_control(holder, role, act).await;
+                let _ = reply.send(answer);
+            }
+            FeedCommand::Input {
+                holder,
+                role,
+                input,
+                done,
+            } => {
+                if let HolderConnection::LiveView(viewer_id) = holder.connection
+                    && self.mailboxes.contains_key(&viewer_id)
+                    && role != ViewerRole::Viewer
+                {
+                    let _ = self
+                        .apply_lock_event(
+                            ControlLockEvent::Input(holder),
+                            Some(input),
+                            Some(Surface::Kennel),
+                        )
+                        .await;
+                }
+                let _ = done.send(());
+            }
+            FeedCommand::RpcTakeControl {
+                holder,
+                surface,
+                reply,
+            } => {
+                let answer = self.handle_rpc_take_control(holder, surface).await;
+                let _ = reply.send(answer);
+            }
+            FeedCommand::RpcHandBack {
+                holder,
+                surface,
+                reply,
+            } => {
+                let answer = self.handle_rpc_hand_back(holder, surface).await;
+                let _ = reply.send(answer);
+            }
+            FeedCommand::RpcConnectionClosed {
+                connection_id,
+                done,
+            } => {
+                self.handle_rpc_connection_closed(connection_id).await;
+                let _ = done.send(());
+            }
+        }
+    }
+
+    async fn handle_live_view_control(
+        &mut self,
+        holder: Holder,
+        role: ViewerRole,
+        act: LiveViewControlAct,
+    ) -> Option<CallError> {
+        let HolderConnection::LiveView(viewer_id) = holder.connection else {
+            return None;
+        };
+        if !self.mailboxes.contains_key(&viewer_id) {
+            return None;
+        }
+        let surface = Some(Surface::Kennel);
+        match act {
+            LiveViewControlAct::Take => {
+                if role == ViewerRole::Viewer {
+                    Some(permission_denied("member or operator"))
+                } else {
+                    self.apply_lock_event(ControlLockEvent::Take(holder), None, surface)
+                        .await
+                        .0
+                }
+            }
+            LiveViewControlAct::HandBack => {
+                if role == ViewerRole::Viewer {
+                    Some(permission_denied("member or operator"))
+                } else {
+                    let require_condition_or_page_check = role == ViewerRole::ControlGrant;
+                    self.apply_lock_event_with_options(
+                        ControlLockEvent::HandBack(holder),
+                        None,
+                        surface,
+                        require_condition_or_page_check,
+                    )
+                    .await
+                    .0
+                }
+            }
+            LiveViewControlAct::Force => {
+                if role == ViewerRole::Operator {
+                    self.apply_lock_event(ControlLockEvent::Force(holder), None, surface)
+                        .await
+                        .0
+                } else {
+                    Some(permission_denied("operator"))
+                }
+            }
+            LiveViewControlAct::Grant => {
+                self.apply_lock_event(
+                    ControlLockEvent::Answer {
+                        by: holder,
+                        decision: ControlDecision::Grant,
+                    },
+                    None,
+                    surface,
+                )
+                .await
+                .0
+            }
+            LiveViewControlAct::Deny => {
+                self.apply_lock_event(
+                    ControlLockEvent::Answer {
+                        by: holder,
+                        decision: ControlDecision::Deny,
+                    },
+                    None,
+                    surface,
+                )
+                .await
+                .0
+            }
+        }
+    }
+
+    async fn handle_rpc_take_control(
+        &mut self,
+        holder: Holder,
+        surface: Surface,
+    ) -> Result<TakeControlOutcome, CallError> {
+        let (error, take_outcome) = self
+            .apply_lock_event(ControlLockEvent::Take(holder), None, Some(surface))
+            .await;
+        match error {
+            Some(err) => Err(err),
+            None => match take_outcome {
+                Some(TakeOutcome::Granted) => Ok(TakeControlOutcome::Granted),
+                Some(TakeOutcome::Queued { holder, .. }) => Ok(TakeControlOutcome::Queued {
+                    holder: holder.principal,
+                }),
+                None => Err(CallError::new(
+                    &goodfetch_protocol::connection::CLOSED,
+                    format!("the Session `{}` is closed", self.kept.session.0),
+                    &json!({ "session_id": self.kept.session }),
+                )),
+            },
+        }
+    }
+
+    async fn handle_rpc_hand_back(
+        &mut self,
+        holder: Holder,
+        surface: Surface,
+    ) -> Result<(), CallError> {
+        if self.control_lock.holder() == Some(&holder) {
+            let (error, _) = self
+                .apply_lock_event_with_options(
+                    ControlLockEvent::HandBack(holder),
+                    None,
+                    Some(surface),
+                    false,
+                )
+                .await;
+            match error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        } else {
+            Err(permission_denied("current control holder"))
+        }
+    }
+
+    async fn handle_rpc_connection_closed(&mut self, connection_id: u64) {
+        let target = HolderConnection::Rpc(connection_id);
+        let matching = self
+            .control_lock
+            .holder()
+            .filter(|h| h.connection == target)
+            .or_else(|| {
+                self.control_lock
+                    .requester()
+                    .filter(|r| r.connection == target)
+            })
+            .cloned();
+        if let Some(holder) = matching {
+            let _ = self
+                .apply_lock_event(ControlLockEvent::ViewerLeft(holder), None, None)
+                .await;
+        }
+    }
+
+    pub(super) async fn apply_lock_event(
+        &mut self,
+        event: ControlLockEvent,
+        input: Option<LiveViewInput>,
+        surface: Option<Surface>,
+    ) -> (Option<CallError>, Option<TakeOutcome>) {
+        self.apply_lock_event_with_options(event, input, surface, false)
+            .await
+    }
+
+    async fn apply_lock_event_with_options(
+        &mut self,
+        event: ControlLockEvent,
+        mut input: Option<LiveViewInput>,
+        surface: Option<Surface>,
+        require_condition_or_page_check: bool,
+    ) -> (Option<CallError>, Option<TakeOutcome>) {
+        let prev_holder = self.control_lock.holder().cloned();
+        let prev_requester = self.control_lock.requester().cloned();
+        let prev_surface = self.holder_surface;
+        let was_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
+        let was_waiting = self.waiting_after_release;
+        let is_idle_release = matches!(event, ControlLockEvent::IdleRelease);
+        let is_viewer_left = matches!(event, ControlLockEvent::ViewerLeft(_));
+        let current = std::mem::replace(&mut self.control_lock, ControlLockState::Free);
+        let outcome = control_lock::transition(current, event);
+        self.control_lock = outcome.state;
+        if let Some(ControlRefusal::PermissionDenied) = outcome.refusal {
+            return (Some(permission_denied("current control holder")), None);
+        }
+
+        let mut take_reply: Option<TakeOutcome> = None;
+        let mut recorded_release_for_prev = false;
+        for effect in outcome.effects {
+            if let ControlEffect::TakeReply { outcome, .. } = &effect {
+                take_reply = Some(outcome.clone());
+            }
+            self.apply_effect(
+                effect,
+                prev_holder.as_ref(),
+                surface.or(prev_surface),
+                &mut input,
+                &mut recorded_release_for_prev,
+                require_condition_or_page_check,
+            )
+            .await;
+        }
+
+        if matches!(self.control_lock, ControlLockState::Ended)
+            && self.input_started
+            && let Some(prev) = &prev_holder
+        {
+            self.record_input_ended(&prev.principal, "session_ended", prev_surface)
+                .await;
+        }
+
+        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
+        let requester_changed = prev_requester.as_ref() != self.control_lock.requester();
+        if holder_changed {
+            if self.control_lock.holder().is_some() {
+                self.holder_since = Some(self.kept.inner.clock.timestamp().into());
+                self.holder_surface = surface.or(prev_surface);
+            } else {
+                self.holder_since = None;
+                self.holder_surface = None;
+            }
+        }
+        let release = if is_idle_release {
+            ControlLockRelease::Idle
+        } else if is_viewer_left {
+            ControlLockRelease::Lost
+        } else {
+            ControlLockRelease::Explicit
+        };
+        self.notify_lock_observer(
+            prev_holder.is_some(),
+            holder_changed,
+            requester_changed,
+            release,
+        );
+        self.update_lock_timers(holder_changed, was_contested);
+        if holder_changed || was_waiting != self.waiting_after_release {
+            self.broadcast_control();
+        }
+        (None, take_reply)
+    }
+
+    fn notify_lock_observer(
+        &self,
+        had_holder: bool,
+        holder_changed: bool,
+        requester_changed: bool,
+        release: ControlLockRelease,
+    ) {
+        let Some(observer) = &self.control_observer else {
+            return;
+        };
+        if matches!(self.control_lock, ControlLockState::Ended) {
+            if had_holder {
+                observer.control_released();
+            }
+            observer.lock_updated(ControlLockUpdate {
+                kind: ControlLockUpdateKind::SessionEnded,
+                holder: None,
+                since: None,
+                pending_request: None,
+                watchers: Vec::new(),
+            });
+            return;
+        }
+        let kind = if holder_changed {
+            if let Some(holder) = self.control_lock.holder() {
+                observer.control_taken(&holder.principal);
+                ControlLockUpdateKind::Taken
+            } else {
+                observer.control_released();
+                ControlLockUpdateKind::Released(release)
+            }
+        } else if requester_changed {
+            ControlLockUpdateKind::MetadataChanged
+        } else {
+            return;
+        };
+        observer.lock_updated(ControlLockUpdate {
+            kind,
+            holder: self
+                .control_lock
+                .holder()
+                .map(|holder| holder.principal.clone()),
+            since: self.holder_since,
+            pending_request: self
+                .control_lock
+                .requester()
+                .map(|requester| requester.principal.clone()),
+            watchers: self.watcher_principals(),
+        });
+    }
+
+    async fn apply_effect(
+        &mut self,
+        effect: ControlEffect,
+        prev_holder: Option<&Holder>,
+        surface: Option<Surface>,
+        input: &mut Option<LiveViewInput>,
+        recorded_release_for_prev: &mut bool,
+        require_condition_or_page_check: bool,
+    ) {
+        match effect {
+            ControlEffect::TakeReply { to, outcome } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlResult {
+                        outcome: protocol_take_outcome(outcome),
+                    },
+                );
+            }
+            ControlEffect::ShowRequest { to, requester } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlRequest {
+                        requester: requester.principal,
+                    },
+                );
+            }
+            ControlEffect::RequestDenied { to } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlRequestEnded {
+                        reason: LiveViewControlRequestEnd::Denied,
+                    },
+                );
+            }
+            ControlEffect::RequestDropped { to } => {
+                self.send_to(
+                    to.connection,
+                    LiveViewEngineMessage::ControlRequestEnded {
+                        reason: LiveViewControlRequestEnd::Dropped,
+                    },
+                );
+            }
+            ControlEffect::Released { to, reason } => {
+                self.send_to(to.connection, LiveViewEngineMessage::Released { reason });
+                let reason_str = release_reason_name(reason);
+                self.record_release(
+                    &to.principal,
+                    reason_str,
+                    prev_holder == Some(&to),
+                    surface,
+                    !matches!(reason, LiveViewReleaseReason::PauseResolved),
+                )
+                .await;
+                *recorded_release_for_prev = true;
+            }
+            ControlEffect::Granted { .. } | ControlEffect::DropInput => {}
+            ControlEffect::IdleWarning { to } => {
+                self.send_to(to.connection, LiveViewEngineMessage::IdleWarning);
+            }
+            ControlEffect::DispatchInput { by } => {
+                self.dispatch_holder_input(&by.principal, input.take(), surface)
+                    .await;
+            }
+            ControlEffect::RestartIdleTimers => {
+                let now = self.kept.inner.clock.now();
+                self.idle_warning_at = Some(saturating_deadline(now, self.timings.idle_warning));
+                self.idle_release_at = Some(saturating_deadline(now, self.timings.idle_release));
+            }
+            ControlEffect::RunPageCheckAndEndPause => {
+                self.handle_hand_back_effect(prev_holder, require_condition_or_page_check)
+                    .await;
+            }
+            ControlEffect::ResumeAutomation => {
+                self.waiting_after_release = false;
+            }
+            ControlEffect::ReturnToWaiting => {
+                self.waiting_after_release = true;
+                if !*recorded_release_for_prev && let Some(prev) = prev_holder {
+                    self.record_release(&prev.principal, "viewer_left", true, surface, true)
+                        .await;
+                    *recorded_release_for_prev = true;
+                }
+            }
+            ControlEffect::Audit(ControlAudit::Taken { holder, forced }) => {
+                self.record_control_taken(
+                    &holder,
+                    forced,
+                    prev_holder,
+                    surface,
+                    *recorded_release_for_prev,
+                )
+                .await;
+            }
+            ControlEffect::Audit(ControlAudit::HandedBack { holder }) => {
+                self.record_release(&holder.principal, "hand_back", true, surface, true)
+                    .await;
+            }
+        }
+    }
+
+    async fn record_control_taken(
+        &mut self,
+        holder: &Holder,
+        forced: bool,
+        prev_holder: Option<&Holder>,
+        surface: Option<Surface>,
+        recorded_release_for_prev: bool,
+    ) {
+        if !recorded_release_for_prev
+            && let Some(prev) = prev_holder
+            && prev != holder
+        {
+            let reason = if forced { "forced" } else { "granted" };
+            self.record_release(&prev.principal, reason, true, surface, true)
+                .await;
+        }
+        self.waiting_after_release = false;
+        let session_id = self.kept.session.0.clone();
+        let details = json!({ "session_id": session_id, "forced": forced });
+        self.record_audit(
+            &LIVE_VIEW_CONTROL_TAKEN,
+            &holder.principal,
+            surface,
+            details.clone(),
+        )
+        .await;
+        self.record_control_trace(
+            &LIVE_VIEW_CONTROL_TAKEN,
+            &holder.principal,
+            surface,
+            details,
+        )
+        .await;
+    }
+}

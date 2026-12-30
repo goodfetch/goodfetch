@@ -177,6 +177,7 @@ Blocking internal invariants (`tier = "enforced"`). Historical per-row measureme
 | `C2.read_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C3.script_sends` | C3 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C3.check_commands` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
+| `C3.turn_reads_off` | C3 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C4.detection_reads` | C4 | B2 | `marginal_slope` | `counts_fast` | ≤ 2 | 2 | must not grow | 0 | — |
 | `C4.compilations` | C4 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `C4.script_compilations` | C4 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |

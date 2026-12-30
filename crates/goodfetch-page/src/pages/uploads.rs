@@ -170,7 +170,7 @@ impl Pages {
         .await?;
         let set = page
             .life
-            .call(PageEvent::Gesture, async {
+            .call_for(PageEvent::Gesture, context.acts_for_model(), async {
                 let _turn = page.owner.turn().await?;
                 let Some(chooser) = page.owner.take_file_chooser(&params.file_chooser_id) else {
                     return Err(CallError::protocol(

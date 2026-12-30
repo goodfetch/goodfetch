@@ -1,13 +1,16 @@
 //! Per-Session Live view capture loop and control-lock actor (`Feed`, ADR 0128).
 
+mod control;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::SharedTypeValue;
+use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::live_view::{
-    LIVE_VIEW_CONTROL_HANDED_BACK, LIVE_VIEW_CONTROL_TAKEN, LIVE_VIEW_INPUT_ENDED,
-    LIVE_VIEW_INPUT_STARTED, LiveViewControl, LiveViewControlAct, LiveViewControlRequestEnd,
+    LIVE_VIEW_CONTROL_HANDED_BACK, LIVE_VIEW_INPUT_ENDED, LIVE_VIEW_INPUT_STARTED, LiveViewControl,
     LiveViewEnd, LiveViewEngineMessage, LiveViewInput,
 };
 use goodfetch_protocol::page::PageId;
@@ -16,21 +19,17 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use super::super::control_lock::{
-    self, ControlAudit, ControlDecision, ControlEffect, ControlLockEvent, ControlLockState,
-    ControlRefusal, Holder,
-};
+use super::super::control_lock::{ControlLockEvent, ControlLockState, Holder, HolderConnection};
 use super::super::{
-    ControlTimings, FrameSize, FrameSource, HandBackOutcome, LiveViewControlObserver,
-    LiveViewInputDispatcher, LiveViewPauseResponder, SourceFrame, ViewerRole, WatchFailure,
-    WatchedPause,
+    ControlLockRelease, ControlLockUpdate, ControlLockUpdateKind, ControlTimings, FrameSize,
+    FrameSource, HandBackOutcome, LiveViewControlObserver, LiveViewInputDispatcher,
+    LiveViewPauseResponder, SourceFrame, WatchFailure, WatchedPause,
 };
 use super::{
-    FeedCommand, Frame, Kept, MAX_FELL_BEHIND_RESTARTS, Showing, Viewers, permission_denied,
-    protocol_take_outcome, release_reason_name, sleep_until_opt,
+    FeedCommand, Frame, Kept, MAX_FELL_BEHIND_RESTARTS, Showing, Viewers, sleep_until_opt,
 };
 use crate::audit::Origin;
-use crate::call_error::CallError;
+use crate::run_trace::RunTrace;
 use crate::waits::saturating_deadline;
 
 /// What feeds one watched Session, owning its capture loop and its control
@@ -38,12 +37,13 @@ use crate::waits::saturating_deadline;
 pub(super) struct Feed {
     pub(super) kept: Kept,
     pub(super) run_id: Option<RunId>,
+    pub(super) run_trace: Option<RunTrace>,
     pub(super) tabs: watch::Receiver<Vec<PageId>>,
     pub(super) pause: Option<watch::Receiver<Option<WatchedPause>>>,
     /// The tabs whose page its browser said is gone, until the Session
     /// drops them.
     pub(super) gone: BTreeSet<PageId>,
-    pub(super) source: Box<dyn FrameSource>,
+    pub(super) source: Option<Box<dyn FrameSource>>,
     /// The tiers left, the best first.
     pub(super) sources: VecDeque<Box<dyn FrameSource>>,
     /// What the source captures, once it started.
@@ -60,6 +60,11 @@ pub(super) struct Feed {
     pub(super) control_observer: Option<Arc<dyn LiveViewControlObserver>>,
     pub(super) timings: ControlTimings,
     pub(super) control_lock: ControlLockState,
+    /// When the current holder took control; `None` when `Free` or `Ended`.
+    pub(super) holder_since: Option<SystemTime>,
+    /// The surface from which the current holder took control (for Audit log
+    /// and Run trace entries).
+    pub(super) holder_surface: Option<Surface>,
     /// `true` after an idle release or holder disconnect: control stays at
     /// `Waiting`, never returning to `Automation`, until taken again or
     /// handed back/resolved (ADR 0031, story:12-52).
@@ -79,12 +84,19 @@ impl Feed {
         let ended = self.feed().await;
         if matches!(ended, Some(LiveViewEnd::SessionClosed)) {
             let _ = self
-                .apply_lock_event(ControlLockEvent::SessionEnded, None)
+                .apply_lock_event(ControlLockEvent::SessionEnded, None, None)
                 .await;
         } else if self.control_lock.holder().is_some()
             && let Some(observer) = &self.control_observer
         {
             observer.control_released();
+            observer.lock_updated(ControlLockUpdate {
+                kind: ControlLockUpdateKind::Released(ControlLockRelease::Lost),
+                holder: None,
+                since: None,
+                pending_request: None,
+                watchers: Vec::new(),
+            });
         }
         self.stop_capture().await;
         let Self { kept, showing, .. } = self;
@@ -96,43 +108,48 @@ impl Feed {
         }
     }
 
+    async fn drain_commands(&mut self) {
+        while let Ok(command) = self.commands.try_recv() {
+            self.sync_joined_viewers();
+            self.handle_command(command).await;
+        }
+    }
+
     /// Feeds the viewers until the last left, or until the end it answers.
     async fn feed(&mut self) -> Option<LiveViewEnd> {
         let stopping = self.kept.inner.owner.token().clone();
         let clock = self.kept.inner.clock;
         loop {
             self.sync_joined_viewers();
-            while let Ok(command) = self.commands.try_recv() {
-                self.sync_joined_viewers();
-                self.handle_command(command).await;
-            }
+            self.drain_commands().await;
             self.sync_left_viewers().await;
             let size = FrameSize::filling(self.viewers.borrow().values().map(|v| &v.screen));
-            let Some(size) = size else {
+            if let Some(size) = size {
+                let shown = self.read_tabs();
+                let wanted = shown.map(|page| (page, size));
+                if wanted != self.capturing {
+                    self.stop_capture().await;
+                    if let Some((page, size)) = wanted {
+                        let started = tokio::select! {
+                            biased;
+                            () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
+                            started = self.start(&page, size) => started,
+                        };
+                        if let Err(failure) = started {
+                            if let Some(ended) = self.failed(page, failure).await {
+                                return Some(ended);
+                            }
+                            continue;
+                        }
+                        self.capturing = Some((page, size));
+                    }
+                }
+            } else {
                 self.stop_capture().await;
-                if self.kept.retire() {
+                self.drain_commands().await;
+                if self.control_lock.holder().is_none() && self.kept.retire() {
                     self.sync_left_viewers().await;
                     return None;
-                }
-                continue;
-            };
-            let shown = self.read_tabs();
-            let wanted = shown.map(|page| (page, size));
-            if wanted != self.capturing {
-                self.stop_capture().await;
-                if let Some((page, size)) = wanted {
-                    let started = tokio::select! {
-                        biased;
-                        () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
-                        started = self.start(&page, size) => started,
-                    };
-                    if let Err(failure) = started {
-                        if let Some(ended) = self.failed(page, failure).await {
-                            return Some(ended);
-                        }
-                        continue;
-                    }
-                    self.capturing = Some((page, size));
                 }
             }
             let idle_warning_at = self.idle_warning_at;
@@ -148,17 +165,17 @@ impl Feed {
                 }
                 () = sleep_until_opt(clock, idle_warning_at), if idle_warning_at.is_some() => {
                     self.idle_warning_at = None;
-                    let _ = self.apply_lock_event(ControlLockEvent::IdleWarning, None).await;
+                    let _ = self.apply_lock_event(ControlLockEvent::IdleWarning, None, None).await;
                     continue;
                 }
                 () = sleep_until_opt(clock, request_timeout_at), if request_timeout_at.is_some() => {
                     self.request_timeout_at = None;
-                    let _ = self.apply_lock_event(ControlLockEvent::RequestTimeout, None).await;
+                    let _ = self.apply_lock_event(ControlLockEvent::RequestTimeout, None, None).await;
                     continue;
                 }
                 () = sleep_until_opt(clock, idle_release_at), if idle_release_at.is_some() => {
                     self.idle_release_at = None;
-                    let _ = self.apply_lock_event(ControlLockEvent::IdleRelease, None).await;
+                    let _ = self.apply_lock_event(ControlLockEvent::IdleRelease, None, None).await;
                     continue;
                 }
                 changed = self.tabs.changed() => match changed {
@@ -176,7 +193,12 @@ impl Feed {
                 }
                 // Its sender is the entry's, which this feed removes.
                 _ = self.viewers.changed() => continue,
-                next = self.source.next(), if self.capturing.is_some() => next,
+                next = async {
+                    match self.source.as_mut() {
+                        Some(source) => source.next().await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.capturing.is_some() => next,
             };
             match next {
                 Ok(frame) => self.publish(frame),
@@ -213,12 +235,38 @@ impl Feed {
         if pause_resolved {
             let was_free = self.control_lock.holder().is_none();
             let _ = self
-                .apply_lock_event(ControlLockEvent::PauseResolved, None)
+                .apply_lock_event(ControlLockEvent::PauseResolved, None, None)
                 .await;
             if was_free {
                 self.waiting_after_release = false;
                 self.broadcast_control();
             }
+        }
+    }
+
+    fn watcher_principals(&self) -> Vec<String> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for (holder, _) in self.mailboxes.values() {
+            names.insert(holder.principal.clone());
+        }
+        names.into_iter().collect()
+    }
+
+    fn notify_lock_metadata(&self) {
+        if let Some(observer) = &self.control_observer {
+            observer.lock_updated(ControlLockUpdate {
+                kind: ControlLockUpdateKind::MetadataChanged,
+                holder: self
+                    .control_lock
+                    .holder()
+                    .map(|holder| holder.principal.clone()),
+                since: self.holder_since,
+                pending_request: self
+                    .control_lock
+                    .requester()
+                    .map(|requester| requester.principal.clone()),
+                watchers: self.watcher_principals(),
+            });
         }
     }
 
@@ -231,11 +279,15 @@ impl Feed {
                 .map(|(&id, viewer)| (id, viewer.holder.clone(), viewer.mailbox.clone()))
                 .collect()
         };
+        let any_joined = !joined.is_empty();
         for (viewer, holder, mailbox) in joined {
             if self.control_lock.holder().is_some() || self.waiting_after_release {
                 Self::deliver_notice(viewer, &mailbox, self.control_message_for(viewer));
             }
             self.mailboxes.insert(viewer, (holder, mailbox));
+        }
+        if any_joined {
+            self.notify_lock_metadata();
         }
     }
 
@@ -248,252 +300,16 @@ impl Feed {
                 .copied()
                 .collect()
         };
+        let any_left = !left.is_empty();
         for viewer in left {
             if let Some((holder, _)) = self.mailboxes.remove(&viewer) {
                 let _ = self
-                    .apply_lock_event(ControlLockEvent::ViewerLeft(holder), None)
+                    .apply_lock_event(ControlLockEvent::ViewerLeft(holder), None, None)
                     .await;
             }
         }
-    }
-
-    async fn handle_command(&mut self, command: FeedCommand) {
-        match command {
-            FeedCommand::Control {
-                holder,
-                role,
-                act,
-                reply,
-            } => {
-                if !self.mailboxes.contains_key(&holder.connection) {
-                    let _ = reply.send(None);
-                    return;
-                }
-                let answer = match act {
-                    LiveViewControlAct::Take => {
-                        if role == ViewerRole::Viewer {
-                            Some(permission_denied("member or operator"))
-                        } else {
-                            self.apply_lock_event(ControlLockEvent::Take(holder), None)
-                                .await
-                        }
-                    }
-                    LiveViewControlAct::HandBack => {
-                        if role == ViewerRole::Viewer {
-                            Some(permission_denied("member or operator"))
-                        } else {
-                            let require_condition_or_page_check = role == ViewerRole::ControlGrant;
-                            self.apply_lock_event_with_options(
-                                ControlLockEvent::HandBack(holder),
-                                None,
-                                require_condition_or_page_check,
-                            )
-                            .await
-                        }
-                    }
-                    LiveViewControlAct::Force => {
-                        if role == ViewerRole::Operator {
-                            self.apply_lock_event(ControlLockEvent::Force(holder), None)
-                                .await
-                        } else {
-                            Some(permission_denied("operator"))
-                        }
-                    }
-                    LiveViewControlAct::Grant => {
-                        self.apply_lock_event(
-                            ControlLockEvent::Answer {
-                                by: holder,
-                                decision: ControlDecision::Grant,
-                            },
-                            None,
-                        )
-                        .await
-                    }
-                    LiveViewControlAct::Deny => {
-                        self.apply_lock_event(
-                            ControlLockEvent::Answer {
-                                by: holder,
-                                decision: ControlDecision::Deny,
-                            },
-                            None,
-                        )
-                        .await
-                    }
-                };
-                let _ = reply.send(answer);
-            }
-            FeedCommand::Input {
-                holder,
-                role,
-                input,
-                done,
-            } => {
-                if self.mailboxes.contains_key(&holder.connection) && role != ViewerRole::Viewer {
-                    let _ = self
-                        .apply_lock_event(ControlLockEvent::Input(holder), Some(input))
-                        .await;
-                }
-                let _ = done.send(());
-            }
-        }
-    }
-
-    async fn apply_lock_event(
-        &mut self,
-        event: ControlLockEvent,
-        input: Option<LiveViewInput>,
-    ) -> Option<CallError> {
-        self.apply_lock_event_with_options(event, input, false)
-            .await
-    }
-
-    async fn apply_lock_event_with_options(
-        &mut self,
-        event: ControlLockEvent,
-        mut input: Option<LiveViewInput>,
-        require_condition_or_page_check: bool,
-    ) -> Option<CallError> {
-        let prev_holder = self.control_lock.holder().cloned();
-        let was_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
-        let was_waiting = self.waiting_after_release;
-        let current = std::mem::replace(&mut self.control_lock, ControlLockState::Free);
-        let outcome = control_lock::transition(current, event);
-        self.control_lock = outcome.state;
-        if let Some(ControlRefusal::PermissionDenied) = outcome.refusal {
-            return Some(permission_denied("current control holder"));
-        }
-
-        let mut recorded_release_for_prev = false;
-        for effect in outcome.effects {
-            self.apply_effect(
-                effect,
-                prev_holder.as_ref(),
-                &mut input,
-                &mut recorded_release_for_prev,
-                require_condition_or_page_check,
-            )
-            .await;
-        }
-
-        if matches!(self.control_lock, ControlLockState::Ended)
-            && self.input_started
-            && let Some(prev) = &prev_holder
-        {
-            self.record_input_ended(&prev.principal, "session_ended")
-                .await;
-        }
-
-        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
-        if holder_changed && let Some(observer) = &self.control_observer {
-            match self.control_lock.holder() {
-                Some(holder) => observer.control_taken(&holder.principal),
-                None => observer.control_released(),
-            }
-        }
-        self.update_lock_timers(holder_changed, was_contested);
-        if holder_changed || was_waiting != self.waiting_after_release {
-            self.broadcast_control();
-        }
-        None
-    }
-
-    async fn apply_effect(
-        &mut self,
-        effect: ControlEffect,
-        prev_holder: Option<&Holder>,
-        input: &mut Option<LiveViewInput>,
-        recorded_release_for_prev: &mut bool,
-        require_condition_or_page_check: bool,
-    ) {
-        match effect {
-            ControlEffect::TakeReply { to, outcome } => {
-                self.send_to(
-                    to.connection,
-                    LiveViewEngineMessage::ControlResult {
-                        outcome: protocol_take_outcome(outcome),
-                    },
-                );
-            }
-            ControlEffect::ShowRequest { to, requester } => {
-                self.send_to(
-                    to.connection,
-                    LiveViewEngineMessage::ControlRequest {
-                        requester: requester.principal,
-                    },
-                );
-            }
-            ControlEffect::RequestDenied { to } => {
-                self.send_to(
-                    to.connection,
-                    LiveViewEngineMessage::ControlRequestEnded {
-                        reason: LiveViewControlRequestEnd::Denied,
-                    },
-                );
-            }
-            ControlEffect::RequestDropped { to } => {
-                self.send_to(
-                    to.connection,
-                    LiveViewEngineMessage::ControlRequestEnded {
-                        reason: LiveViewControlRequestEnd::Dropped,
-                    },
-                );
-            }
-            ControlEffect::Released { to, reason } => {
-                self.send_to(to.connection, LiveViewEngineMessage::Released { reason });
-                let reason_str = release_reason_name(reason);
-                self.record_release(&to.principal, reason_str, prev_holder == Some(&to))
-                    .await;
-                *recorded_release_for_prev = true;
-            }
-            ControlEffect::Granted { .. } | ControlEffect::DropInput => {}
-            ControlEffect::IdleWarning { to } => {
-                self.send_to(to.connection, LiveViewEngineMessage::IdleWarning);
-            }
-            ControlEffect::DispatchInput { by } => {
-                self.dispatch_holder_input(&by.principal, input.take())
-                    .await;
-            }
-            ControlEffect::RestartIdleTimers => {
-                let now = self.kept.inner.clock.now();
-                self.idle_warning_at = Some(saturating_deadline(now, self.timings.idle_warning));
-                self.idle_release_at = Some(saturating_deadline(now, self.timings.idle_release));
-            }
-            ControlEffect::RunPageCheckAndEndPause => {
-                self.handle_hand_back_effect(prev_holder, require_condition_or_page_check)
-                    .await;
-            }
-            ControlEffect::ResumeAutomation => {
-                self.waiting_after_release = false;
-            }
-            ControlEffect::ReturnToWaiting => {
-                self.waiting_after_release = true;
-                if !*recorded_release_for_prev && let Some(prev) = prev_holder {
-                    self.record_release(&prev.principal, "viewer_left", true)
-                        .await;
-                    *recorded_release_for_prev = true;
-                }
-            }
-            ControlEffect::Audit(ControlAudit::Taken { holder, forced }) => {
-                if !*recorded_release_for_prev
-                    && let Some(prev) = prev_holder
-                    && prev != &holder
-                {
-                    let reason = if forced { "forced" } else { "granted" };
-                    self.record_release(&prev.principal, reason, true).await;
-                }
-                self.waiting_after_release = false;
-                let session_id = self.kept.session.0.clone();
-                self.record_audit(
-                    &LIVE_VIEW_CONTROL_TAKEN,
-                    &holder.principal,
-                    json!({ "session_id": session_id, "forced": forced }),
-                )
-                .await;
-            }
-            ControlEffect::Audit(ControlAudit::HandedBack { holder }) => {
-                self.record_release(&holder.principal, "hand_back", true)
-                    .await;
-            }
+        if any_left {
+            self.notify_lock_metadata();
         }
     }
 
@@ -537,13 +353,19 @@ impl Feed {
         }
     }
 
-    async fn dispatch_holder_input(&mut self, person: &str, input: Option<LiveViewInput>) {
+    async fn dispatch_holder_input(
+        &mut self,
+        person: &str,
+        input: Option<LiveViewInput>,
+        surface: Option<Surface>,
+    ) {
         if !self.input_started {
             self.input_started = true;
             let session_id = self.kept.session.0.clone();
             self.record_audit(
                 &LIVE_VIEW_INPUT_STARTED,
                 person,
+                surface,
                 json!({ "session_id": session_id }),
             )
             .await;
@@ -557,28 +379,42 @@ impl Feed {
         }
     }
 
-    async fn record_input_ended(&mut self, person: &str, reason: &str) {
+    async fn record_input_ended(&mut self, person: &str, reason: &str, surface: Option<Surface>) {
         self.input_started = false;
         let session_id = self.kept.session.0.clone();
         self.record_audit(
             &LIVE_VIEW_INPUT_ENDED,
             person,
+            surface,
             json!({ "session_id": session_id, "reason": reason }),
         )
         .await;
     }
 
-    async fn record_release(&mut self, person: &str, reason: &str, close_input: bool) {
+    async fn record_release(
+        &mut self,
+        person: &str,
+        reason: &str,
+        close_input: bool,
+        surface: Option<Surface>,
+        write_trace: bool,
+    ) {
         if close_input && self.input_started {
-            self.record_input_ended(person, reason).await;
+            self.record_input_ended(person, reason, surface).await;
         }
         let session_id = self.kept.session.0.clone();
+        let details = json!({ "session_id": session_id, "reason": reason });
         self.record_audit(
             &LIVE_VIEW_CONTROL_HANDED_BACK,
             person,
-            json!({ "session_id": session_id, "reason": reason }),
+            surface,
+            details.clone(),
         )
         .await;
+        if write_trace {
+            self.record_control_trace(&LIVE_VIEW_CONTROL_HANDED_BACK, person, surface, details)
+                .await;
+        }
     }
 
     fn update_lock_timers(&mut self, holder_changed: bool, was_contested: bool) {
@@ -621,7 +457,10 @@ impl Feed {
         }
     }
 
-    fn send_to(&self, viewer: u64, message: LiveViewEngineMessage) {
+    fn send_to(&self, viewer: HolderConnection, message: LiveViewEngineMessage) {
+        let HolderConnection::LiveView(viewer) = viewer else {
+            return;
+        };
         if let Some((_, mailbox)) = self.mailboxes.get(&viewer) {
             Self::deliver_notice(viewer, mailbox, message);
         }
@@ -629,10 +468,12 @@ impl Feed {
 
     fn control_message_for(&self, viewer: u64) -> LiveViewEngineMessage {
         match self.control_lock.holder() {
-            Some(holder) if holder.connection == viewer => LiveViewEngineMessage::Control {
-                holder: LiveViewControl::You,
-                holder_name: Some(holder.principal.clone()),
-            },
+            Some(holder) if holder.connection == HolderConnection::LiveView(viewer) => {
+                LiveViewEngineMessage::Control {
+                    holder: LiveViewControl::You,
+                    holder_name: Some(holder.principal.clone()),
+                }
+            }
             Some(holder) => LiveViewEngineMessage::Control {
                 holder: LiveViewControl::Another,
                 holder_name: Some(holder.principal.clone()),
@@ -656,7 +497,13 @@ impl Feed {
         }
     }
 
-    async fn record_audit(&mut self, kind: &'static SharedTypeValue, person: &str, details: Value) {
+    async fn record_audit(
+        &mut self,
+        kind: &'static SharedTypeValue,
+        person: &str,
+        surface: Option<Surface>,
+        details: Value,
+    ) {
         let Some(audit) = self.kept.inner.audit.get() else {
             return;
         };
@@ -664,13 +511,40 @@ impl Feed {
             actor: Actor::Person {
                 name: person.to_owned(),
             },
-            surface: None,
+            surface,
             layer: None,
             run_id: self.run_id.clone(),
         };
         let now = self.kept.inner.clock.timestamp();
         if let Err(error) = audit.record(&origin, kind, details, now).await {
             tracing::warn!(%error, kind = kind.name, "could not record Live view control entry in Audit log");
+        }
+    }
+
+    async fn record_control_trace(
+        &mut self,
+        kind: &'static SharedTypeValue,
+        person: &str,
+        surface: Option<Surface>,
+        details: Value,
+    ) {
+        let Some(trace) = &self.run_trace else {
+            return;
+        };
+        if trace.is_stopped() {
+            return;
+        }
+        let at = self.kept.inner.clock.timestamp().to_string();
+        let entry = json!({
+            "kind": kind.name,
+            "session_id": self.kept.session.0,
+            "actor": person,
+            "surface": surface.map(Surface::as_str),
+            "details": details,
+            "at": at,
+        });
+        if let Err(error) = trace.pause(entry).await {
+            tracing::warn!(%error, kind = kind.name, "could not record control transition in Run trace");
         }
     }
 
@@ -701,11 +575,16 @@ impl Feed {
 
     /// Starts capturing `page` at `size`, within the derived capture timeout.
     async fn start(&mut self, page: &PageId, size: FrameSize) -> Result<(), WatchFailure> {
+        let Some(source) = self.source.as_mut() else {
+            return Err(WatchFailure::CaptureRefused(super::super::Diagnosis(
+                "no capture tier available".to_owned(),
+            )));
+        };
         let clock = self.kept.inner.clock;
         let within = self.kept.inner.start_within();
         tokio::select! {
             biased;
-            started = self.source.start(page, size) => started,
+            started = source.start(page, size) => started,
             () = clock.sleep(within) => Err(WatchFailure::CaptureTimedOut),
         }
     }
@@ -719,11 +598,14 @@ impl Feed {
     }
 
     async fn stop_source(&mut self) {
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
         let clock = self.kept.inner.clock;
         let within = self.kept.inner.start_within();
         tokio::select! {
             biased;
-            () = self.source.stop() => {}
+            () = source.stop() => {}
             () = clock.sleep(within) => {}
         }
     }
@@ -769,14 +651,14 @@ impl Feed {
     /// Takes the next tier after `failure`, telling every viewer; the end
     /// when none is left.
     fn fall_back(&mut self, failure: &WatchFailure) -> Option<LiveViewEnd> {
-        let failed = self.source.tier();
+        let failed = self.source.as_ref().map(|source| source.tier());
         let Some(source) = self.sources.pop_front() else {
             tracing::warn!(%failure, tier = ?failed, "a Live view lost its Session's capture");
             return Some(LiveViewEnd::CaptureLost);
         };
-        self.source = source;
+        let tier = source.tier();
+        self.source = Some(source);
         self.fell_behind_restarts = 0;
-        let tier = self.source.tier();
         tracing::warn!(%failure, tier = ?failed, next = ?tier, "a Live view falls back to another tier");
         self.showing.send_modify(|showing| showing.tier = tier);
         None

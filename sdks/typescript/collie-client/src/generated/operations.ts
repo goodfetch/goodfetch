@@ -3,7 +3,7 @@
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
 import { wireOperationNames } from "../wire.ts";
-import type { Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FileChooserSetFilesParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupBackupParams, GroupBackupTaken, GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LiveViewGrant, LiveViewGrantRevoked, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTimelineParams, RunTimelineResult, RunTraceResult, RunUploadFileParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionGrantLiveViewParams, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRevokeLiveViewParams, SessionRouteParams, SessionWindowFocused, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStepArtifact, TraceStepArtifactParams, TraceStreamParams, TraceStreamed, UploadedFile, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FileChooserSetFilesParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupBackupParams, GroupBackupTaken, GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LiveViewGrant, LiveViewGrantRevoked, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTimelineParams, RunTimelineResult, RunTraceResult, RunUploadFileParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionControlParams, SessionControlState, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionGrantLiveViewParams, SessionHandedBack, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRevokeLiveViewParams, SessionRouteParams, SessionWindowFocused, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TakeControlOutcome, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStepArtifact, TraceStepArtifactParams, TraceStreamParams, TraceStreamed, UploadedFile, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -962,6 +962,12 @@ export interface CollieOperationTypes {
    */
   "session.close": { params: SessionParams; result: SessionClosed };
   /**
+   * Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.
+   *
+   * @experimental
+   */
+  "session.control": { params: SessionControlParams; result: SessionControlState };
+  /**
    * Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
    *
    * @experimental
@@ -979,6 +985,12 @@ export interface CollieOperationTypes {
    * @experimental
    */
   "session.grant_live_view": { params: SessionGrantLiveViewParams; result: LiveViewGrant };
+  /**
+   * Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.
+   *
+   * @experimental
+   */
+  "session.hand_back": { params: SessionParams; result: SessionHandedBack };
   /**
    * Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
    *
@@ -1021,6 +1033,12 @@ export interface CollieOperationTypes {
    * @experimental
    */
   "session.save_identity": { params: SaveIdentityParams; result: IdentitySaved };
+  /**
+   * Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.
+   *
+   * @experimental
+   */
+  "session.take_control": { params: SessionParams; result: TakeControlOutcome };
   /**
    * Makes a new Ed25519 key for an `identified` Session's Web Bot Auth signatures, from the OS generator, and keeps it as a private JSON Web Key in the item a `keychain:` or `secretfile:` Secret reference names; answers the reference, the key's ID and its public key, never the private key. An item that holds an Ed25519 key already keeps it and answers it with `created` false; one that holds anything else is refused. Set `identified.signing_key` to the reference, then export the key directory with `signing_key.directory`.
    *
@@ -1231,9 +1249,11 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "session.add_cookies": EXPERIMENTAL,
   "session.clear_cookies": EXPERIMENTAL,
   "session.close": EXPERIMENTAL,
+  "session.control": EXPERIMENTAL,
   "session.cookies": EXPERIMENTAL,
   "session.focus_window": EXPERIMENTAL,
   "session.grant_live_view": EXPERIMENTAL,
+  "session.hand_back": EXPERIMENTAL,
   "session.new_page": EXPERIMENTAL,
   "session.on": EXPERIMENTAL,
   "session.on_login": EXPERIMENTAL,
@@ -1241,6 +1261,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "session.revoke_live_view": EXPERIMENTAL,
   "session.route": EXPERIMENTAL,
   "session.save_identity": EXPERIMENTAL,
+  "session.take_control": EXPERIMENTAL,
   "signing_key.create": EXPERIMENTAL,
   "signing_key.directory": EXPERIMENTAL,
   "trace.save_as": EXPERIMENTAL,
@@ -1416,9 +1437,11 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "session.add_cookies": "effect",
   "session.clear_cookies": "idempotent_write",
   "session.close": "idempotent_write",
+  "session.control": "read",
   "session.cookies": "read",
   "session.focus_window": "effect",
   "session.grant_live_view": "effect",
+  "session.hand_back": "idempotent_write",
   "session.new_page": "effect",
   "session.on": "read",
   "session.on_login": "effect",
@@ -1426,6 +1449,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "session.revoke_live_view": "idempotent_write",
   "session.route": "idempotent_write",
   "session.save_identity": "effect",
+  "session.take_control": "idempotent_write",
   "signing_key.create": "idempotent_write",
   "signing_key.directory": "read",
   "trace.save_as": "idempotent_write",
@@ -3029,6 +3053,16 @@ export class CollieOperations {
   }
 
   /**
+   * Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.
+   *
+   * @experimental
+   */
+  sessionControl(params: SessionControlParams, options: CallOptions = {}): Promise<SessionControlState> {
+    warnExperimental("session.control");
+    return this.#caller.call("session.control", params, options);
+  }
+
+  /**
    * Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
    *
    * @experimental
@@ -3056,6 +3090,16 @@ export class CollieOperations {
   sessionGrantLiveView(params: SessionGrantLiveViewParams): Promise<LiveViewGrant> {
     warnExperimental("session.grant_live_view");
     return this.#caller.call("session.grant_live_view", params, {});
+  }
+
+  /**
+   * Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.
+   *
+   * @experimental
+   */
+  sessionHandBack(params: SessionParams): Promise<SessionHandedBack> {
+    warnExperimental("session.hand_back");
+    return this.#caller.call("session.hand_back", params, {});
   }
 
   /**
@@ -3127,6 +3171,16 @@ export class CollieOperations {
   sessionSaveIdentity(params: SaveIdentityParams): Promise<IdentitySaved> {
     warnExperimental("session.save_identity");
     return this.#caller.call("session.save_identity", params, {});
+  }
+
+  /**
+   * Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.
+   *
+   * @experimental
+   */
+  sessionTakeControl(params: SessionParams): Promise<TakeControlOutcome> {
+    warnExperimental("session.take_control");
+    return this.#caller.call("session.take_control", params, {});
   }
 
   /**

@@ -115,6 +115,11 @@ pub(super) const LISTENERS: [&str; 1] = ["page"];
 /// Connection's own Subscription reads; the call only arms it.
 pub(super) const PUBLISHED_LISTENERS: [&str; 1] = ["session"];
 
+/// The namespaces whose followed reads (ADR 0102) the generators write as
+/// sequence-returning handle members; `run.progress` stays hand-written so
+/// Foxhound can specialize its progress model.
+pub(super) const FOLLOWED_HANDLES: [&str; 1] = ["session"];
+
 /// The parameter that names a handle in its operations' params.
 pub(super) struct HandleId {
     /// The parameter, such as `page_id`.
@@ -150,6 +155,10 @@ pub(super) enum Form {
     /// The handle's own `close` (ADR 0078): idempotent, it answers nothing,
     /// and every other call on the value then fails with `closed`.
     Closes,
+    /// A coalescing read (`OperationKind::Followed`, ADR 0102) whose wire
+    /// params take `<handle_id>` and optional `after`, and whose result carries
+    /// `position` and `last`.
+    Followed,
 }
 
 /// A handle's `on`, which registers a listener for one of its events (ADR
@@ -994,7 +1003,12 @@ fn resolve_pause_until_params(layer: &Layer, handles: &mut [Handle<'_>]) {
         }
     }
 }
-fn form(operation: &Operation, name: &str, schema: &Value) -> Result<Option<Form>> {
+fn form(
+    namespace: &str,
+    operation: &Operation,
+    name: &str,
+    schema: &Value,
+) -> Result<Option<Form>> {
     Ok(match operation.kind {
         Kind::RoundTrip => Some(
             name.strip_prefix("new_")
@@ -1010,6 +1024,7 @@ fn form(operation: &Operation, name: &str, schema: &Value) -> Result<Option<Form
             Some(Form::Query)
         }
         Kind::Waiter => Some(Form::Waiter),
+        Kind::Followed if FOLLOWED_HANDLES.contains(&namespace) => Some(Form::Followed),
         Kind::Read | Kind::Opener | Kind::Sequence | Kind::Followed | Kind::Event => None,
     })
 }
@@ -1261,7 +1276,9 @@ fn handle_of_namespace<'a>(
                 .push_read(opened, read);
             continue;
         }
-        let Some(member) = build_member(layer, operation, name, sub_object, schema, &id)? else {
+        let Some(member) =
+            build_member(layer, namespace, operation, name, sub_object, schema, &id)?
+        else {
             continue;
         };
         found
@@ -1280,17 +1297,46 @@ fn handle_of_namespace<'a>(
 /// its shape is not a handle member form.
 fn build_member<'a>(
     layer: &'a Layer,
+    namespace: &'static str,
     operation: &'a Operation,
     name: &'a str,
     sub_object: Option<&'a str>,
     schema: &'a Value,
     id: &HandleId,
 ) -> Result<Option<Member<'a>>> {
-    let Some(form) = form(operation, name, schema)? else {
+    let Some(form) = form(namespace, operation, name, schema)? else {
         return Ok(None);
     };
     let owner = format!("operation `{}`", operation.name);
-    let parameters = parameters(&owner, schema, &id.param)?;
+    let mut parameters = parameters(&owner, schema, &id.param)?;
+    if form == Form::Followed {
+        if !parameters.positional.is_empty()
+            || !parameters.named.is_empty()
+            || parameters.optional != ["after"]
+        {
+            bail!(
+                "{owner}: a followed handle member takes only its handle ID and optional `after` (ADR 0102)"
+            );
+        }
+        let result = layer
+            .definitions
+            .get(&operation.result.0)
+            .with_context(|| {
+                format!(
+                    "{owner}: missing result definition `{}`",
+                    operation.result.0
+                )
+            })?;
+        let required = names(result, "required");
+        if !required.iter().any(|field| field == "position")
+            || !required.iter().any(|field| field == "last")
+        {
+            bail!(
+                "{owner}: a followed handle member's result must require `position` and `last` (ADR 0102)"
+            );
+        }
+        parameters.optional.clear();
+    }
     let typed_by = typed_by(layer, operation, &form, &parameters)?;
     let timeout_setting = timeout_setting(operation, schema)?;
     // A handle's own `close` that takes nothing a caller must pass

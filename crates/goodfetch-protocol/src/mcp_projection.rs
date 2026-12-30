@@ -89,12 +89,14 @@ pub const KEPT_OFF_OPERATIONS: &[&str] = &[
     "token.rotate",
     "step_up.start",
     "step_up.verify",
-    // Live view grants (#1014) and headful desktop window focus (#974)
+    // Live view grants (#1014), headful window focus (#974), and Attended Session control writes (#1696)
     "live_view.grant",
     "live_view.revoke",
     "session.grant_live_view",
     "session.revoke_live_view",
     "session.focus_window",
+    "session.take_control",
+    "session.hand_back",
     // Config & policy writes, certs, consent/wall/pay widening, prices
     "config.user_write",
     "config.policy_write",
@@ -481,7 +483,10 @@ fn in_browser_profile(operation: &Operation) -> bool {
                 | "run.report"
                 | "run.new_session"
         ),
-        "session" => matches!(name, "session.close" | "session.new_page" | "session.pages"),
+        "session" => matches!(
+            name,
+            "session.close" | "session.new_page" | "session.pages" | "session.control"
+        ),
         "page" => {
             name != "page.agent"
                 && name != "page.site_tools"

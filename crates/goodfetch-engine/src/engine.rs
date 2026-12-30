@@ -935,6 +935,14 @@ impl Engine {
         for hook in self.group_membership_hooks.iter() {
             hook.bind_stores(&context).await;
         }
+        let live_view = crate::live_view::LiveView::with_settings(
+            Arc::clone(&self.dispatch.watched_sessions),
+            &owner.part("Live view"),
+            dependencies.clock,
+            Some(context.settings().clone()),
+        )
+        .with_audit(context.audit().clone());
+        context.set_live_view_handle(Some(Arc::new(live_view)));
         let runs = self.start_runs_registry(
             context.clone(),
             secrets,

@@ -573,6 +573,15 @@ expression: "serde_json::to_string_pretty(&summary).unwrap()"
   },
   {
     "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "input_schema_type": "object",
+    "name": "session_control",
+    "operation": "session.control"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,

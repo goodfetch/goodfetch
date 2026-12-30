@@ -437,7 +437,12 @@ impl Sessions {
         if !open.pages.open() {
             return Err(self.closed_session(&session));
         }
-        let life = PageLife::new(page.clone(), driver.value().lease().cloned(), routed);
+        let life = PageLife::new(
+            page.clone(),
+            driver.value().lease().cloned(),
+            routed,
+            open.turn.clone(),
+        );
         let page_check = open.checking(driver.value().page_check())?;
         let human_input = match &open.human_input {
             Some(plan) => {

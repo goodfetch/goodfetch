@@ -165,6 +165,11 @@ const RECORDING: &str = "recording";
 /// chunked 200 documents, measuring `C5.charset_refetches` (spec #4662, #4698).
 const CHARSET_REFETCH: &str = "charset_refetch";
 
+/// A Borrowed cell with `session.attended: true` proving C3 action counts and
+/// E5 file opens equal the plain cell while `session.attended: false` cells
+/// read no turn (`C3.turn_reads_off == 0`; ADR 0151, #1696).
+const ATTENDED: &str = "attended";
+
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
@@ -215,6 +220,17 @@ fn cells() -> Vec<Cell> {
             browsers: session::Browsers::Borrowed,
             viewer: session::Viewer::Off,
             settings: json!({}),
+            removes: &[],
+            counts_none_of: LIVE_VIEW_FRAME,
+        },
+        // With `session.attended: true`, an Attended Session's turn adds zero
+        // CDP commands, zero check commands, zero script sends, and zero Run
+        // trace file opens beyond the plain cell (ADR 0151, #1696).
+        Cell {
+            name: ATTENDED,
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({ "session": { "attended": true } }),
             removes: &[],
             counts_none_of: LIVE_VIEW_FRAME,
         },
@@ -1305,6 +1321,12 @@ fn cell_counts(cell: &Counted, planted: Option<&str>) -> Map<String, Value> {
     if cell.name == ROUTED {
         counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
     }
+    // `attended` has `session.attended: true` (so its own turn reads are
+    // expected and checked in `attended_cell_checked`); every other cell has
+    // `session.attended: false` and must keep `C3.turn_reads_off == 0`.
+    if cell.name == ATTENDED && planted != Some(Row::ActionTurnReadsOff.name()) {
+        counts.insert(Row::ActionTurnReadsOff.name().to_owned(), json!(0));
+    }
     // Promoted `#4662`/`#4729` browser-observed counters:
     // - `C2.closed_root_commands`: CDP commands across closed-shadow reads in `closed_shadow`.
     // - `C5.body_reads`: `Fetch.getResponseBody` calls per recorded response in `recording`
@@ -1477,6 +1499,10 @@ fn main() {
             .collect()
     });
     let default = &counted[0].session;
+    let no_viewer = &counted
+        .iter()
+        .find(|cell| cell.name == "no_viewer")
+        .map_or(default, |cell| &cell.session);
     let pool = &counted
         .iter()
         .find(|cell| cell.name == "pool")
@@ -1493,7 +1519,49 @@ fn main() {
         } else {
             default
         };
+        attended_cell_checked(cell, no_viewer, planted);
         check_and_print_cell(cell, baseline, planted);
+    }
+}
+
+/// Verifies ADR 0151's attended cell matches the plain (`no_viewer`) cell on
+/// C3 action rows and E5 file opens while exercising its turn, and that every
+/// unattended cell reads zero turns (`C3.turn_reads_off == 0`; #1696).
+fn attended_cell_checked(cell: &Counted, plain: &session::Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    if cell.name == ATTENDED {
+        if planted.is_none() {
+            const MATCHING: [Row; 8] = [
+                Row::ActionClickCommands,
+                Row::ActionFillCommands,
+                Row::ActionPressCommands,
+                Row::ActionScrollCollectCommands,
+                Row::ActionCheckCommands,
+                Row::ActionScriptSends,
+                Row::ActionOwnerRoundTrips,
+                Row::RunTraceFileOpens,
+            ];
+            for row in MATCHING {
+                assert_eq!(
+                    session.count(row),
+                    plain.count(row),
+                    "attended cell diverged from plain cell on {}",
+                    row.name()
+                );
+            }
+            assert!(
+                session.work.read(Row::ActionTurnReadsOff) > 0,
+                "attended cell expected non-zero turn reads across actions and navigations"
+            );
+        }
+    } else if planted != Some(Row::ActionTurnReadsOff.name()) {
+        assert_eq!(
+            session.work.read(Row::ActionTurnReadsOff),
+            0,
+            "unattended cell {} read an Attended Session turn ({} times)",
+            cell.name,
+            session.work.read(Row::ActionTurnReadsOff)
+        );
     }
 }
 

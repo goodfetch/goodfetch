@@ -6,6 +6,8 @@
 //! with `closed` before it is sent, and a reply that says the Run
 //! ended notes it, which `close()` and the handle's drop read (ADR 0078).
 
+mod followed;
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

@@ -1044,6 +1044,11 @@ impl ErrorCode {
     /// The Run is bound to the machine its Session source is on, and this is another machine: its login would reach sites from a new IP under the same cookies. Resume it on its own machine, or serve its Session source through a Browser host.
     pub const SESSION_BOUND_TO_MACHINE: Self = ErrorCode::from_static("session_bound_to_machine");
 
+    /// `session_control_held`, in the `refused` group, retryable.
+    ///
+    /// A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended.when_held`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.
+    pub const SESSION_CONTROL_HELD: Self = ErrorCode::from_static("session_control_held");
+
     /// `session_export_open_failed`, in the `program` group, not retryable.
     ///
     /// A session export bundle, encrypted with age to a public key or a passphrase, did not open under the Secret reference given as its `key`: the value opens none of its recipients, is no age identity where the bundle was sealed to a public key, or the file is no bundle, asks more scrypt work than an import does, or holds more than the engine reads. `failure` says which, and the details name the reference, never its value. Give the reference of the identity or passphrase the bundle was exported to, or export it again.
@@ -1369,6 +1374,7 @@ impl ErrorCode {
         Self::SECRET_UNBOUND,
         Self::SELECTOR_INVALID,
         Self::SESSION_BOUND_TO_MACHINE,
+        Self::SESSION_CONTROL_HELD,
         Self::SESSION_EXPORT_OPEN_FAILED,
         Self::SESSION_NOT_SAVABLE,
         Self::SESSION_PERSISTENCE_FAILED,

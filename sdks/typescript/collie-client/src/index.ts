@@ -67,7 +67,7 @@ export {
   type PageEvents,
   type WebSocketEvents,
 } from "./generated/handles.ts";
-export type { Listener, Subscription } from "./handle.ts";
+export type { HandleSequence, Listener, Subscription } from "./handle.ts";
 export type { Handle, RawCallOptions, RawParams } from "./raw-call.ts";
 export type { Sequence } from "./sequence.ts";
 export {
@@ -141,6 +141,7 @@ export type {
   CodeReadResult,
   Completeness,
   ConsoleMessage,
+  ControlReleasedReason,
   DeadlineExceededDetails,
   DecisionDecideParams,
   DecisionDecideResult,
@@ -228,7 +229,11 @@ export type {
   SecretResolveParams,
   SecretResolveResult,
   SavedIdentityInfo,
+  SessionActing,
   SessionClosed,
+  SessionControlHeldDetails,
+  SessionControlState,
+  SessionHandedBack,
   SettingsExplanation,
   SettingsFile,
   SettingsLayer,
@@ -260,6 +265,7 @@ export type {
   TableTruncationReason,
   TablesFormat,
   TablesOptions,
+  TakeControlOutcome,
   TextLocationMatch,
   TextPatternInvalidDetails,
   TextQuery,

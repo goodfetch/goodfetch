@@ -1053,6 +1053,14 @@ export type ContinuationUnsupportedReason =
   | "invalid_bound"
   | "unconfigured_limits";
 /**
+ * Why a person lost control of an Attended Session without handing back
+ * (ADR 0151).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ControlReleasedReason".
+ */
+export type ControlReleasedReason = "idle" | "lost";
+/**
  * Where the character encoding of converted text/HTML bytes came from
  * (ADR 0119 decoding order).
  *
@@ -3770,6 +3778,21 @@ export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_
  */
 export type Seed = RequestSeed | SitemapSeed | SyndicationSeed;
 /**
+ * Who is currently acting on an Attended Session (ADRs 0079 and 0151).
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `waiting`: Nobody holds control and no Automation call is running.
+ * - `person`: A person holds the Session's Control lock.
+ * - `automation`: One or more Automation calls are running.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionActing".
+ */
+export type SessionActing = "waiting" | "person" | "automation" | (string & {});
+/**
  * A Session's event a program listens to.
  *
  * @experimental
@@ -3854,6 +3877,26 @@ export type SuggestTruncation =
  */
 export type SuggestionExampleInvalidReason =
   "example_not_found" | "ambiguous_example" | "scope_not_found" | "example_outside_subtree";
+/**
+ * What `session.take_control` answers (ADRs 0079 and 0151): taking control
+ * returns a value rather than an error when another Connection holds it.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TakeControlOutcome".
+ */
+export type TakeControlOutcome =
+  | {
+      status: "granted";
+    }
+  | {
+      /**
+       * The principal currently holding control.
+       */
+      holder: string;
+      status: "queued";
+    };
 /**
  * Why a Named token was refused authority for an operation.
  *
@@ -19309,6 +19352,106 @@ export interface SessionBoundToMachineDetails {}
  */
 export interface SessionClosed {}
 /**
+ * What `session_control_held` details (ADR 0151).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionControlHeldDetails".
+ */
+export interface SessionControlHeldDetails {
+  /**
+   * The principal holding control; omitted when the caller acts for a model.
+   */
+  holder?: string | null;
+  /**
+   * Why a waited call was released without running (`idle` or `lost`);
+   * absent when refused immediately.
+   */
+  released?: ControlReleasedReason | null;
+  /**
+   * The setting governing Automation calls while control is held
+   * (`session.attended.when_held`).
+   */
+  setting: string;
+}
+/**
+ * What `session.control` takes: the Session and an optional position to wait
+ * after (ADRs 0102 and 0151).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionControlParams".
+ */
+export interface SessionControlParams {
+  /**
+   * The position of the value the reader last read: the answer is the
+   * latest value after it, once one comes. Absent, the current state at
+   * once.
+   */
+  after?: number | null;
+  /**
+   * The Session.
+   */
+  sessionId: SessionId;
+}
+/**
+ * The turn and Control lock state of an Attended Session (ADR 0151): what
+ * `session.control` answers and the `session.control` telemetry event carries.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionControlState".
+ */
+export interface SessionControlState {
+  /**
+   * Who is acting now (`waiting`, `person`, or `automation`).
+   */
+  acting: SessionActing;
+  /**
+   * The principal holding control when `acting` is `person`; omitted for
+   * callers acting for a model.
+   */
+  holder?: string | null;
+  /**
+   * Whether this is the sequence's last value: the Session closed, so no
+   * newer state will follow.
+   */
+  last: boolean;
+  /**
+   * How many Human pauses are currently waiting on pages of this Session.
+   */
+  pauses: number;
+  /**
+   * The principal of a pending control request, if any; omitted for callers
+   * acting for a model.
+   */
+  pendingRequest?: string | null;
+  /**
+   * Its place among the Session's control states, which only goes up:
+   * `session.control`'s `after` takes it.
+   */
+  position: number;
+  /**
+   * The Session.
+   */
+  sessionId: SessionId;
+  /**
+   * When the current holder took control; absent when nobody holds it.
+   */
+  since?: PointInTime | null;
+  /**
+   * How many Automation calls are currently stopping at their next safe
+   * point.
+   */
+  stopping: number;
+  /**
+   * Principals currently watching the Session through Live view; empty for
+   * callers acting for a model.
+   */
+  watchers: string[];
+}
+/**
  * What `session.add_cookies` and `session.clear_cookies` answer once applied.
  *
  * @experimental
@@ -19398,6 +19541,15 @@ export interface SessionGrantLiveViewParams {
    */
   ttl: Milliseconds;
 }
+/**
+ * What `session.hand_back` answers once control is released.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionHandedBack".
+ */
+export interface SessionHandedBack {}
 /**
  * What `session.on_login` answers when its Session closes.
  *

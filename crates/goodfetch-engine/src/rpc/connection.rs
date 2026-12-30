@@ -890,6 +890,7 @@ async fn serve_carried(
     logging.cancel();
     session.cancel_in_flight();
     session.close_requests().await;
+    release_rpc_live_view_control(&session.connection).await;
     drop(session);
     owner.wait().await;
     let panicked = owner.has_panicked();
@@ -901,6 +902,17 @@ async fn serve_carried(
         linger(&mut reading, clock, linger_for).await;
     }
     authenticated
+}
+
+async fn release_rpc_live_view_control(connection: &ConnectionContext) {
+    if let Some(live_view) = connection
+        .engine
+        .live_view_handle::<crate::live_view::LiveView>()
+    {
+        live_view
+            .rpc_connection_closed(connection.connection_id)
+            .await;
+    }
 }
 
 /// Builds the Connection's [`ConnectionContext`] and initial [`ConnectionState`],
@@ -920,7 +932,9 @@ fn open_context(
     access: &Access,
     log: ConnectionLog,
 ) -> (Arc<ConnectionContext>, ConnectionState) {
+    let connection_id = engine.next_connection_id();
     let connection = Arc::new(ConnectionContext {
+        connection_id,
         identity: Arc::clone(&dispatch.identity),
         client,
         surface: OnceLock::new(),
@@ -2806,7 +2820,9 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 Some(dispatch) => (Some(Arc::clone(&dispatch.side)), dispatch.exposed),
                 None => (None, engine.daemon_exposed()),
             };
+            let connection_id = engine.next_connection_id();
             let connection = Arc::new(ConnectionContext {
+                connection_id,
                 identity: Arc::clone(&dispatch.identity),
                 client,
                 surface: OnceLock::from(call.surface),

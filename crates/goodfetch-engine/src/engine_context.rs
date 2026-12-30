@@ -967,6 +967,8 @@ struct Held {
     daemon_exposed: AtomicBool,
     runs_handle: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     live_view_handle: Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>,
+    daemon_live_view: AtomicBool,
+    next_connection_id: AtomicU64,
     websub: Arc<WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
@@ -1082,6 +1084,8 @@ impl EngineContext {
                 daemon_exposed: AtomicBool::new(false),
                 runs_handle: Mutex::owned(None, engine_owner.clone()),
                 live_view_handle: Arc::new(Mutex::owned(None, engine_owner)),
+                daemon_live_view: AtomicBool::new(false),
+                next_connection_id: AtomicU64::new(1),
                 websub,
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
@@ -1772,13 +1776,14 @@ impl EngineContext {
             .and_then(|held| Arc::clone(held).downcast::<T>().ok())
     }
 
-    /// Stores the Daemon's `LiveView` driver handle for group peer handlers.
+    /// Stores the engine's `LiveView` driver handle (shared by Attached
+    /// engines for RPC control lock and Daemons for Live view + RPC).
     pub(crate) fn set_live_view_handle<T: Send + Sync + 'static>(&self, handle: Option<Arc<T>>) {
         *self.held.live_view_handle.lock() =
             handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
     }
 
-    /// Retrieves the Daemon's `LiveView` driver handle as `T`.
+    /// Retrieves the engine's `LiveView` driver handle as `T`.
     pub(crate) fn live_view_handle<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.held
             .live_view_handle
@@ -1787,10 +1792,20 @@ impl EngineContext {
             .and_then(|held| Arc::clone(held).downcast::<T>().ok())
     }
 
-    /// Whether this engine has a running Live view driver (true on a Daemon,
-    /// false on an Attached engine).
+    /// Allocates a unique JSON-RPC connection ID within this engine (ADR 0151).
+    pub(crate) fn next_connection_id(&self) -> u64 {
+        self.held.next_connection_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Marks whether this engine serves Daemon Live view WebSocket channels.
+    pub(crate) fn set_daemon_live_view(&self, active: bool) {
+        self.held.daemon_live_view.store(active, Ordering::Release);
+    }
+
+    /// Whether this engine has a running Daemon Live view listener (true on a
+    /// Daemon, false on an Attached engine).
     pub fn has_live_view(&self) -> bool {
-        self.held.live_view_handle.lock().is_some()
+        self.held.daemon_live_view.load(Ordering::Acquire)
     }
 
     /// Returns a shared slot handle for reading the Daemon's `LiveView` once
@@ -1828,6 +1843,7 @@ impl EngineContext {
         *self.held.daemon_dispatch.lock() = None;
         *self.held.runs_handle.lock() = None;
         *self.held.live_view_handle.lock() = None;
+        self.held.daemon_live_view.store(false, Ordering::Release);
         *self.held.erasure.lock() = None;
         *self.held.peer_link.lock() = None;
         self.ledger().set_authority(None);

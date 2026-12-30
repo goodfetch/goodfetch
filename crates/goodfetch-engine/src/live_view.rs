@@ -114,6 +114,13 @@ pub trait WatchedSessions: Send + Sync {
     fn control_observer(&self, _session: &SessionId) -> Option<Arc<dyn LiveViewControlObserver>> {
         None
     }
+
+    /// The Run trace of `session`, if it belongs to a live Run, so control
+    /// takeovers and hand-backs are recorded in the Run trace (respecting
+    /// `trace.keep: never`, ADR 0151).
+    fn run_trace(&self, _session: &SessionId) -> Option<crate::run_trace::RunTrace> {
+        None
+    }
 }
 
 /// One waiting Human pause on a watched Session, published to Live view
@@ -189,6 +196,48 @@ pub trait LiveViewPauseResponder: Send + Sync {
     }
 }
 
+/// Why the Control lock left `Held` (ADR 0151).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlLockRelease {
+    /// Explicit hand back (or a Human pause resolving under a take made during
+    /// that pause).
+    Explicit,
+    /// `live_view.control.idle_release` elapsed without holder input.
+    Idle,
+    /// The holder's Live view channel or RPC Connection disconnected.
+    Lost,
+}
+
+/// Kind of Control lock state change delivered to [`LiveViewControlObserver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlLockUpdateKind {
+    /// Control became held (or changed holder).
+    Taken,
+    /// Control left `Held`.
+    Released(ControlLockRelease),
+    /// Metadata (pending request or Live view watchers) changed without
+    /// changing ownership.
+    MetadataChanged,
+    /// The Session ended.
+    SessionEnded,
+}
+
+/// Snapshot of Control lock ownership and watchers pushed synchronously to
+/// [`LiveViewControlObserver::lock_updated`] on every transition (ADR 0151).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlLockUpdate {
+    /// What changed.
+    pub kind: ControlLockUpdateKind,
+    /// Current holder's principal, if held.
+    pub holder: Option<String>,
+    /// When the current holder took control, if held.
+    pub since: Option<SystemTime>,
+    /// Principal of a pending control request, if contested.
+    pub pending_request: Option<String>,
+    /// Principals currently watching through Live view channels.
+    pub watchers: Vec<String>,
+}
+
 /// Observes Live view control-lock ownership changes on a Session so the page
 /// crate can hold `PageHold::Person` on its pages (ADRs 0040, 0122) and stop
 /// or resume the Consent prompt runner (ADR 0048) without polling.
@@ -199,6 +248,15 @@ pub trait LiveViewControlObserver: Send + Sync {
     /// Called when control leaves every person (hand back, idle release,
     /// holder disconnect, pause resolved, or Session end).
     fn control_released(&self);
+
+    /// Called synchronously on every Control lock transition, pending-request
+    /// change, watcher change, or Session end so Attended Sessions update
+    /// their turn state without polling (ADR 0151).
+    fn lock_updated(&self, _update: ControlLockUpdate) {}
+
+    /// Called synchronously when the number of active Human pauses on pages of
+    /// the Session changes (ADR 0151).
+    fn pauses_changed(&self, _pauses: u64) {}
 }
 
 /// Dispatches a holder's Live view input event (`Pointer`, `Wheel`, `Key`,

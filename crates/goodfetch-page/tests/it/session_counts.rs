@@ -462,6 +462,7 @@ fn a_planted_unit_adds_one_a_read(#[case] row: Row, #[case] per_read: u64) {
 #[case::press_commands(Row::ActionPressCommands)]
 #[case::scroll_collect_commands(Row::ActionScrollCollectCommands)]
 #[case::owner_round_trips(Row::ActionOwnerRoundTrips)]
+#[case::turn_reads_off(Row::ActionTurnReadsOff)]
 fn a_planted_unit_adds_one_a_command_to_an_actions_row(#[case] row: Row) {
     let unplanted = run(None);
 
@@ -2077,5 +2078,50 @@ fn a_planted_unit_on_observed_body_reads_adds_one_a_command() {
     assert_eq!(
         planted.work.read(Row::ObservedBodyReads),
         unplanted.work.read(Row::ObservedBodyReads) + planted.commands
+    );
+}
+
+/// With `session.attended` on, B2's C3 action counts and E5 file opens equal
+/// the plain cell while exercising the turn; with `session.attended` off, B2
+/// reads zero turns (`C3.turn_reads_off == 0`), and planting an extra turn
+/// read adds one per command (#1696, ADR 0151).
+///
+/// Covers: `setting:session.attended`
+#[test]
+fn an_attended_session_matches_the_plain_cell_and_unattended_counts_zero_turn_reads() {
+    let plain = run(None);
+    assert_eq!(plain.work.read(Row::ActionTurnReadsOff), 0);
+
+    let attended = run_with(
+        Map::from_iter([("session".to_owned(), json!({ "attended": true }))]),
+        None,
+    );
+    for row in [
+        Row::ActionClickCommands,
+        Row::ActionFillCommands,
+        Row::ActionPressCommands,
+        Row::ActionScrollCollectCommands,
+        Row::ActionCheckCommands,
+        Row::ActionScriptSends,
+        Row::ActionOwnerRoundTrips,
+        Row::RunTraceFileOpens,
+    ] {
+        assert_eq!(
+            attended.count(row),
+            plain.count(row),
+            "attended cell differed from plain cell on {}",
+            row.name()
+        );
+    }
+    assert!(
+        attended.work.read(Row::ActionTurnReadsOff) >= attended.checks,
+        "attended cell should exercise its turn on every action/navigation"
+    );
+
+    let planted = run(Some(Row::ActionTurnReadsOff));
+    assert_eq!(
+        planted.work.read(Row::ActionTurnReadsOff),
+        planted.commands,
+        "planted extra turn read must register on C3.turn_reads_off"
     );
 }

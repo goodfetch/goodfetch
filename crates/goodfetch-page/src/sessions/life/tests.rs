@@ -41,7 +41,7 @@ const KILLED: BrowserExit = BrowserExit {
 };
 
 fn page() -> PageLife {
-    PageLife::new(PageId("page-1".to_owned()), None, no_routes())
+    PageLife::new(PageId("page-1".to_owned()), None, no_routes(), None)
 }
 
 /// How many of a page's requests wait on a route handler, for a page none
@@ -56,7 +56,7 @@ fn no_routes() -> watch::Receiver<usize> {
 /// ran.
 fn behind_a_pending_navigation(second: PageEvent, routed: usize) -> Vec<&'static str> {
     let (held, routed_now) = watch::channel(routed);
-    let life = PageLife::new(PageId("page-1".to_owned()), None, routed_now);
+    let life = PageLife::new(PageId("page-1".to_owned()), None, routed_now, None);
     let ran = std::cell::RefCell::new(Vec::new());
     runtime().block_on(async {
         let (navigated, navigation) = tokio::sync::oneshot::channel::<()>();
@@ -318,6 +318,7 @@ fn a_call_its_lease_withheld_moves_its_page_to_closing() {
         PageId("page-1".to_owned()),
         Some(Arc::new(Ended)),
         no_routes(),
+        None,
     );
 
     let (answered, later, closing) = runtime().block_on(async {
@@ -355,6 +356,7 @@ fn a_failed_call_under_a_lease_that_holds_leaves_its_page_open() {
         PageId("page-1".to_owned()),
         Some(Arc::new(Holds)),
         no_routes(),
+        None,
     );
 
     let answered = runtime().block_on(life.call(PageEvent::Gesture, async {
@@ -376,6 +378,7 @@ fn a_replaced_request_s_ended_lease_leaves_its_page_open() {
         PageId("page-1".to_owned()),
         Some(Arc::new(Ended)),
         no_routes(),
+        None,
     );
     life.renamed(PageId("page-2".to_owned()), Some(Arc::new(Holds)));
 

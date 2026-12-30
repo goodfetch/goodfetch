@@ -55,6 +55,7 @@ mod spare;
 mod spare_store;
 #[cfg(test)]
 mod tests;
+pub(crate) mod turn;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -101,6 +102,10 @@ use goodfetch_protocol::live_view::{
     TIER as LIVE_VIEW_TIER,
 };
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
+use goodfetch_protocol::page::attended::{
+    SESSION_ATTENDED, SessionControlParams, SessionControlState, SessionHandedBack,
+    TakeControlOutcome,
+};
 use goodfetch_protocol::page::borrow::RUN_BORROW;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::session::{
@@ -117,8 +122,9 @@ use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_SOURCE,
-    SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer, TIMEOUT_ACTION,
-    TIMEOUT_CLOSE, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
+    SETTING_INVALID, SETTING_NOT_APPLICABLE, SettingInvalidDetails, SettingLimit,
+    SettingNotApplicableDetails, SettingsLayer, TIMEOUT_ACTION, TIMEOUT_CLOSE, TIMEOUT_NAVIGATION,
+    TIMEOUT_WAIT,
 };
 use goodfetch_protocol::tls::{
     CERTIFICATE_EXCEPTION_UNSUPPORTED, CertificateExceptionUnsupportedDetails,
@@ -473,6 +479,9 @@ struct Session {
     /// Consent prompt runner (ADR 0048) and holds `PageHold::Person` on the
     /// Session's open pages while a person holds control (ADRs 0040, 0122).
     live_view_control: Arc<SessionLiveViewControl>,
+    /// Attended Session turn coordinator (ADR 0151); `None` when
+    /// `session.attended` is off so unattended Sessions perform zero turn work.
+    turn: Option<turn::SessionTurn>,
 }
 
 /// Tracks Live view control ownership for one Session (ADRs 0040, 0048, 0122).
@@ -600,6 +609,8 @@ impl Session {
         let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
         let trace_capture = crate::cdp::TraceCaptureStage::for_run(&init.run.trace);
         let defer_state_writes = is_sync_off(&init.run);
+        let session = session_id(init.run.identity.id(), init.position);
+        let turn = build_session_turn(session, &init.settings, &init.run, &init.owner, context);
         let open = Arc::new(Self {
             pages: HeldPages::owned(init.owner.state_owner()),
             spares: spare_store::SessionSpares::owned(init.owner.state_owner()),
@@ -657,6 +668,7 @@ impl Session {
             defer_state_writes,
             unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
             live_view_control: Arc::default(),
+            turn,
         });
         if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
             open.pages.mark_login_held();
@@ -2762,6 +2774,22 @@ impl Sessions {
             emulation,
         } = plans;
         let HeldSettings { own, own_source } = held_settings;
+        if matches!(opener, Opener::Pool { .. }) && session_attended(own, run) {
+            return Err(CallError::new(
+                &SETTING_NOT_APPLICABLE,
+                format!(
+                    "`{}` cannot be enabled on a crawl's Session pool",
+                    SESSION_ATTENDED.name
+                ),
+                &SettingNotApplicableDetails {
+                    key: SESSION_ATTENDED.name.to_owned(),
+                    layer: SettingsLayer::Run,
+                    fix:
+                        "set `session.attended` to `false` for crawl Runs, or open a Collie Session"
+                            .to_owned(),
+                },
+            ));
+        }
         let own_source = own_source.map(|inner| inner.map(|source| source.redacted()));
         let source = &resolved.opened;
         let borrowed = source.borrowed();
@@ -3270,6 +3298,7 @@ impl Sessions {
                     emulation: &SessionEmulation::borrowed(),
                 }));
                 let state_owner = owner.state_owner();
+                let turn = build_session_turn(session.clone(), &settings, &run, &owner, context);
                 Arc::new(Session {
                     owner,
                     pages: HeldPages::owned(state_owner.clone()),
@@ -3327,6 +3356,7 @@ impl Sessions {
                     defer_state_writes: is_sync_off(&run),
                     unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
                     live_view_control: Arc::default(),
+                    turn,
                 })
             },
         )? {
@@ -4568,6 +4598,98 @@ async fn check_focus_window_settings(
 }
 
 impl Sessions {
+    /// Takes the Control lock of an Attended Session for the calling RPC
+    /// Connection (ADR 0151).
+    pub(crate) async fn take_control(
+        &self,
+        session_id: &SessionId,
+        context: &CallContext,
+    ) -> Result<TakeControlOutcome, CallError> {
+        if context.acts_for_model() {
+            return Err(CallError::new(
+                &goodfetch_protocol::accounts::PERMISSION_DENIED,
+                format!(
+                    "`{}` is not available on model surfaces",
+                    goodfetch_protocol::page::attended::SESSION_TAKE_CONTROL.name
+                ),
+                &goodfetch_protocol::accounts::PermissionDeniedDetails {
+                    required: "person surface".to_owned(),
+                },
+            ));
+        }
+        let open = self.session(session_id, context).await?;
+        open.life.call().await?;
+        if open.turn.is_none() {
+            return Err(not_attended_error(
+                goodfetch_protocol::page::attended::SESSION_TAKE_CONTROL.name,
+            ));
+        }
+        context.take_session_control(session_id).await
+    }
+
+    /// Hands back the Control lock of an Attended Session held by the calling
+    /// RPC Connection (ADR 0151).
+    pub(crate) async fn hand_back(
+        &self,
+        session_id: &SessionId,
+        context: &CallContext,
+    ) -> Result<SessionHandedBack, CallError> {
+        if context.acts_for_model() {
+            return Err(CallError::new(
+                &goodfetch_protocol::accounts::PERMISSION_DENIED,
+                format!(
+                    "`{}` is not available on model surfaces",
+                    goodfetch_protocol::page::attended::SESSION_HAND_BACK.name
+                ),
+                &goodfetch_protocol::accounts::PermissionDeniedDetails {
+                    required: "person surface".to_owned(),
+                },
+            ));
+        }
+        let open = self.session(session_id, context).await?;
+        open.life.call().await?;
+        if open.turn.is_none() {
+            return Err(not_attended_error(
+                goodfetch_protocol::page::attended::SESSION_HAND_BACK.name,
+            ));
+        }
+        context.hand_back_session_control(session_id).await?;
+        Ok(SessionHandedBack {})
+    }
+
+    /// Reads or follows the turn and Control lock state of an Attended Session
+    /// (ADR 0151).
+    pub(crate) async fn control(
+        &self,
+        params: SessionControlParams,
+        context: &CallContext,
+    ) -> Result<SessionControlState, CallError> {
+        let turn = match self.session(&params.session_id, context).await {
+            Ok(open) => {
+                let Some(turn) = open.turn.clone() else {
+                    open.life.call().await?;
+                    return Err(not_attended_error(
+                        goodfetch_protocol::page::attended::SESSION_CONTROL.name,
+                    ));
+                };
+                if let Err(error) = open.life.call().await
+                    && !turn.is_ended()
+                {
+                    return Err(error);
+                }
+                turn
+            }
+            Err(error) => {
+                if let Some(turn) = self.index.ended_turn(&params.session_id) {
+                    turn
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        Ok(turn.read(params.after, context.acts_for_model()).await)
+    }
+
     /// Brings a headful desktop browser Session's real window to the front
     /// (the Live view `window` tier, ADR 0031) and records the takeover in
     /// the Audit log.
@@ -7552,6 +7674,7 @@ async fn reopened_session(
         pages.mark_login_held();
     }
     warn_gpc(run, &session, gpc).await;
+    let turn = build_session_turn(session.clone(), &settings, run, &owner, context);
     Ok(Session {
         pages,
         spares: spare_store::SessionSpares::owned(owner.state_owner()),
@@ -7607,7 +7730,49 @@ async fn reopened_session(
         defer_state_writes: is_sync_off(run),
         unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(unconfirmed_recovery)),
         live_view_control: Arc::default(),
+        turn,
     })
+}
+
+fn session_attended(settings: &Values, run: &BrowserRun) -> bool {
+    let resolved =
+        SessionSettings::new(settings, run.identity.settings().map(RunSettings::resolved));
+    value_as(&SESSION_ATTENDED, resolved.scoped(&SESSION_ATTENDED).0)
+}
+
+fn build_session_turn(
+    session: SessionId,
+    settings: &Values,
+    run: &BrowserRun,
+    owner: &TaskOwner,
+    context: &CallContext,
+) -> Option<turn::SessionTurn> {
+    if !session_attended(settings, run) {
+        return None;
+    }
+    Some(turn::SessionTurn::new(
+        session,
+        run.identity.metrics().counted_work().clone(),
+        Some((context.events().clone(), TaskStarter::clone(owner))),
+    ))
+}
+
+fn not_attended_error(operation: &str) -> CallError {
+    CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        format!(
+            "`{operation}` requires `{}` to be enabled on this Session",
+            SESSION_ATTENDED.name
+        ),
+        &SettingNotApplicableDetails {
+            key: SESSION_ATTENDED.name.to_owned(),
+            layer: SettingsLayer::Run,
+            fix: format!(
+                "enable `{}: true` when starting the Run or opening the Session",
+                SESSION_ATTENDED.name
+            ),
+        },
+    )
 }
 
 /// Checks a Session's own source against ADR 0056's `session.source` rules

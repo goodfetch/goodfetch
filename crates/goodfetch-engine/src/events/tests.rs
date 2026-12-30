@@ -34,6 +34,7 @@ fn waiting_for_a_command_the_stopped_stream_never_read_ends_with_the_stream() {
                 &Value::Null,
                 &goodfetch_counted_work::CountedWork::default(),
             ),
+            model_data: None,
             fold: None,
             accepted,
         }));

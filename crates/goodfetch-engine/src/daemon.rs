@@ -1556,16 +1556,22 @@ fn live_view_of(
     clock: Clock,
     at: Option<LiveViewAt>,
 ) -> (LiveView, Option<SocketAddr>, LiveViewAccepts) {
-    let live_view = LiveView::with_settings(
-        Arc::clone(&serving.dispatch.watched_sessions),
-        &owner.part("Live view"),
-        clock,
-        Some(serving.engine.settings().clone()),
-    )
-    .with_audit(serving.engine.audit().clone());
-    serving
-        .engine
-        .set_live_view_handle(Some(Arc::new(live_view.clone())));
+    let live_view = if let Some(existing) = serving.engine.live_view_handle::<LiveView>() {
+        (*existing).clone()
+    } else {
+        let created = LiveView::with_settings(
+            Arc::clone(&serving.dispatch.watched_sessions),
+            &owner.part("Live view"),
+            clock,
+            Some(serving.engine.settings().clone()),
+        )
+        .with_audit(serving.engine.audit().clone());
+        serving
+            .engine
+            .set_live_view_handle(Some(Arc::new(created.clone())));
+        created
+    };
+    serving.engine.set_daemon_live_view(true);
     let address = at.as_ref().map(LiveViewAt::address);
     let accepts = match at {
         Some(LiveViewAt::Address(listener, address)) => Some((

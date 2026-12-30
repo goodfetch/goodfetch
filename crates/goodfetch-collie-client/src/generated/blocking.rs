@@ -337,6 +337,17 @@ impl Session {
         crate::blocking::Call::new(self.inner.close(), self.inner.host.runtime())
     }
 
+    /// Reads an Attended Session's turn and Control lock state (ADR 0151). Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, coalescing intermediate values. The value whose `last` is true ends the sequence when the Session closes. Callers acting for a model see `acting` without person identities. Refused with `setting_not_applicable` on a Session without `session.attended`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn control(
+        &self,
+    ) -> crate::blocking::EventIter<
+        crate::Answer<::goodfetch_protocol::page::attended::SessionControlState>,
+    > {
+        crate::blocking::EventIter::new(self.inner.control(), self.inner.host.runtime())
+    }
+
     /// Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -388,6 +399,22 @@ impl Session {
             self.inner.grant_live_view(mode, ttl),
             self.inner.host.runtime(),
         )
+    }
+
+    /// Hands back the Control lock of an Attended Session held by this Connection, returning the Session to `waiting` (ADR 0151). Fails with `permission_denied` if this Connection does not hold control or acts for a model, and with `setting_not_applicable` when `session.attended` is off. Kept off MCP, Framework adapters, Integrations, skills and Code mode.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn hand_back(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::attended::SessionHandedBack>,
+        ::goodfetch_protocol::page::session::SessionParams,
+    > {
+        crate::blocking::Call::new(self.inner.hand_back(), self.inner.host.runtime())
     }
 
     /// Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -456,6 +483,22 @@ impl Session {
     ) -> crate::blocking::Call<String, ::goodfetch_protocol::page::session::SaveIdentityParams>
     {
         crate::blocking::Call::new(self.inner.save_identity(name), self.inner.host.runtime())
+    }
+
+    /// Takes the Control lock of an Attended Session for this Connection (ADR 0151). Answers `granted` when free or already held by this Connection, and `queued` naming the current holder when another Connection holds control. Kept off MCP, Framework adapters, Integrations, skills and Code mode; refused with `permission_denied` for callers acting for a model and with `setting_not_applicable` when `session.attended` is off.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn take_control(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::attended::TakeControlOutcome>,
+        ::goodfetch_protocol::page::session::SessionParams,
+    > {
+        crate::blocking::Call::new(self.inner.take_control(), self.inner.host.runtime())
     }
 
     /// Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's.

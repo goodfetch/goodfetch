@@ -324,6 +324,9 @@ rows! {
     /// `C3.owner_round_trips`: an ask an action's attempt sends its Page's
     /// owner and awaits the answer to (ADR 0146).
     ActionOwnerRoundTrips => "C3.owner_round_trips", "action", "owner_round_trips";
+    /// `C3.turn_reads_off`: a read of an Attended Session turn on an action
+    /// attempt while `session.attended` is off (ADR 0151).
+    ActionTurnReadsOff => "C3.turn_reads_off", "action", "turn_reads_off";
     /// `F2.transactions`: a transaction on a run file: a commit its commit
     /// hook saw, and each job the writer folded into a commit's group, so the
     /// count does not depend on how commits group (ADR 0138's note).

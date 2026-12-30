@@ -132,6 +132,7 @@ impl Sessions {
                 return false;
             }
         };
+        open.seat.seal_relayed();
         match open.life.apply(event, exit) {
             Ok(SessionEffect::Quit) => true,
             Ok(SessionEffect::Crash) => {
@@ -175,8 +176,10 @@ impl Sessions {
                 &session,
                 open.owner.panicked_crash_report(),
             );
-            // Recorded before the Session leaves the index, so a call that
-            // no longer finds it raises the panic.
+            // Seal and record before the Session leaves the index, so no
+            // concurrent borrow joins it and a call that no longer finds it
+            // raises the panic.
+            open.seat.seal_relayed();
             open.life.panicked(error.clone());
             sessions.index.panicked(&session, &open, error.clone());
             let ended = match open.life.apply(SessionEvent::Close, None) {
@@ -237,6 +240,7 @@ impl Sessions {
             {
                 continue;
             }
+            open.seat.seal_relayed();
             if self
                 .session_lost(&open, loss.at.browser(), &loss.lost)
                 .await
@@ -301,29 +305,83 @@ impl Sessions {
     /// ended via `$/cancel` while `browser` is still connected so Collie-opened
     /// tabs receive `Target.closeTarget`, bounded by `relay_ended` and
     /// `close_limit` on `clock` so an unresponsive client never hangs
-    /// `CancelMode::Settle`. Returns `true` when `browser.stop().await` was
-    /// already called to break an unresponsive or closed relay.
+    /// `CancelMode::Settle`. When another caller already moved the Session into
+    /// `SessionState::Closing`, waits for `Closed | Crashed` under the same
+    /// bounds before stopping `browser` and emitting `BorrowEnded`. Returns
+    /// `true` when `browser.stop().await` was already called to break an
+    /// unresponsive or closed relay.
     pub(crate) async fn close_if_borrowed_stopped_bounded(
         &self,
         session: &SessionId,
-        browser: &crate::cdp::driver::BorrowedBrowser,
+        browser: &Arc<crate::cdp::driver::BorrowedBrowser>,
         relay_ended: &tokio_util::sync::CancellationToken,
         clock: goodfetch_engine::clock::Clock,
         close_limit: std::time::Duration,
     ) -> bool {
-        let mut closing = std::pin::pin!(self.close_if_borrowed_stopped(session));
+        let Some(open) = self.index.session(session) else {
+            return false;
+        };
+        if !open.seat.seal_if_borrowed_stopped() {
+            return false;
+        }
+        let effect = match open.life.apply(SessionEvent::Close, None) {
+            Ok(effect) => effect,
+            Err(error) => {
+                tracing::error!(%error, "a borrowed Session's close after cancel was refused");
+                return false;
+            }
+        };
+        let owns_close = !matches!(effect, SessionEffect::Nothing);
+        let mut closing = std::pin::pin!(async {
+            let ended = self
+                .end_session_with_borrowed(
+                    &open,
+                    session,
+                    effect,
+                    &Ending::Closed(ClosedValue::Session),
+                    Some(browser),
+                )
+                .await;
+            match ended {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "a borrowed Session closed by cancel is not recorded closed");
+                }
+                Err(error) => {
+                    tracing::error!(%error, "a borrowed Session's close after cancel was refused");
+                }
+            }
+        });
         let deadline = clock.sleep(close_limit);
         tokio::select! {
+            biased;
             () = &mut closing => false,
             () = relay_ended.cancelled() => {
                 browser.stop().await;
-                closing.await;
+                if owns_close {
+                    closing.await;
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = closing => {}
+                        () = clock.sleep(close_limit) => {}
+                    }
+                }
                 true
             }
             () = deadline => {
                 relay_ended.cancel();
                 browser.stop().await;
-                closing.await;
+                if owns_close {
+                    closing.await;
+                } else {
+                    let drain = std::time::Duration::from_millis(250).min(close_limit);
+                    tokio::select! {
+                        biased;
+                        () = closing => {}
+                        () = clock.sleep(drain) => {}
+                    }
+                }
                 true
             }
         }
@@ -334,6 +392,7 @@ impl Sessions {
     /// watcher lost the race to `browser_lost` or a sibling page still resolves
     /// its calls in flight with `BrowserQuit` rather than stalling on `closed`.
     async fn session_quit(&self, open: Arc<Session>, session: &SessionId) {
+        open.seat.seal_relayed();
         for (_, page) in open.pages.all() {
             match page.life.end(&Ending::BrowserQuit) {
                 Ok(effect) => self.page_ended(&open.run, &page.life, effect).await,
@@ -422,7 +481,7 @@ impl Sessions {
                     return;
                 }
                 Lost::BrowserQuit => {
-                    if open.seat.is_borrowed() && !open.seat.is_borrowed_stopped() {
+                    if open.seat.is_borrowed() && !open.seat.seal_if_borrowed_stopped() {
                         match life.destroyed() {
                             Ok(effect) => sessions.page_ended(&run, &life, effect).await,
                             Err(error) => tracing::error!(%error, "a page's end was refused"),

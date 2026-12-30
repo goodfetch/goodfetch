@@ -3152,9 +3152,10 @@ impl Sessions {
                 if !self.armed {
                     return;
                 }
-                // Remove from `self.index` strictly before waking parked
-                // joiners via `open_failed` so a woken joiner on another
+                // Seal and remove from `self.index` strictly before waking
+                // parked joiners via `open_failed` so a woken joiner on another
                 // worker thread deterministically observes `removed == true`.
+                self.open.seat.seal_relayed_on_drop();
                 self.index.session_ended_on_drop(
                     &self.session,
                     &self.open,
@@ -3187,6 +3188,7 @@ impl Sessions {
                 .index
                 .borrowed_context_session(run.identity.id(), &browser_context_id)
                 && !open.seat.is_borrowed_stopped()
+                && !open.life.is_ending()
             {
                 match self
                     .try_join_relayed_session(
@@ -3334,9 +3336,10 @@ impl Sessions {
         self.watch_session(session.clone(), &open);
         if let Err(error) = open.seat.open().await {
             opening_guard.disarm();
-            // Remove from `self.index` strictly before waking parked joiners
-            // via `open_failed` so a woken joiner on another worker thread
-            // deterministically observes `removed == true`.
+            // Seal and remove from `self.index` strictly before waking parked
+            // joiners via `open_failed` so a woken joiner on another worker
+            // thread deterministically observes `removed == true`.
+            open.seat.seal_relayed();
             self.index.session_ended(&session, &open, None, false);
             let _ = open.life.open_failed(error.clone());
             open.interception.close();
@@ -3372,13 +3375,18 @@ impl Sessions {
                 && last_abandoned != Some(&session_id)
         };
         match open.life.call().await {
-            Ok(()) if open.seat.try_add_relayed_browser(browser) => {
+            Ok(())
+                if open
+                    .seat
+                    .try_add_relayed_browser(browser, || open.life.serves()) =>
+            {
                 JoinRelayedAttempt::Joined(session_id)
             }
             Ok(()) if can_retry() => JoinRelayedAttempt::Retry(session_id),
             Ok(()) => JoinRelayedAttempt::Failed(session_closed(&session_id)),
             Err(error) => {
                 let gone = open.seat.is_borrowed_stopped()
+                    || open.life.is_ending()
                     || self
                         .index
                         .session(&session_id)
@@ -4577,6 +4585,7 @@ impl Sessions {
                 };
             }
         };
+        open.seat.seal_relayed();
         let effect = open.life.apply(SessionEvent::Close, None)?;
         self.end_session(&open, session, effect, context).await
     }
@@ -4767,12 +4776,36 @@ impl Sessions {
         effect: SessionEffect,
         ending: &Ending,
     ) -> Result<Result<(), RunStateError>, CallError> {
+        self.end_session_with_borrowed(open, session, effect, ending, None)
+            .await
+    }
+
+    /// Like [`Self::end_session_with`], optionally carrying a live cancelling
+    /// relayed `BorrowedBrowser` used to close Collie-opened borrowed targets
+    /// if `place.at`'s earlier driver was already lost (#1329).
+    async fn end_session_with_borrowed(
+        &self,
+        open: &Arc<Session>,
+        session: &SessionId,
+        effect: SessionEffect,
+        ending: &Ending,
+        borrowed_close_browser: Option<&Arc<crate::cdp::driver::BorrowedBrowser>>,
+    ) -> Result<Result<(), RunStateError>, CallError> {
+        open.seat.seal_relayed();
         if let Some(proxy) = &open.proxy {
             proxy.warn_if_outlived(&open.run.warnings, session).await;
         }
         let crashed = match effect {
-            // Already closing or closed: `close()` changes nothing (C).
-            SessionEffect::Nothing => return Ok(Ok(())),
+            // Already closing or closed: when another caller is still closing
+            // its pages/context (`Closing`), wait for `Closed | Crashed` so a
+            // racing borrow cancel does not stop the live relayed browser or
+            // emit `BorrowEnded` before `Target.closeTarget` finishes (#1329).
+            SessionEffect::Nothing => {
+                if open.life.state() == SessionState::Closing {
+                    open.life.terminal().await;
+                }
+                return Ok(Ok(()));
+            }
             SessionEffect::AbandonOpen
             | SessionEffect::CloseChildren
             | SessionEffect::EndAttachAndClose => false,
@@ -4836,7 +4869,7 @@ impl Sessions {
             kept.driver.close().await;
             drop(kept);
         }
-        open.seat.close().await;
+        open.seat.close_with_borrowed(borrowed_close_browser).await;
         for page in &closing {
             // The context's disposal destroyed each target: the close the
             // engine sent is confirmed (P29).
@@ -5884,6 +5917,7 @@ impl Sessions {
             // once the Run's tasks, this one among them, have ended (ADR
             // 0021's #882 note).
             for (session, open) in &ended {
+                open.seat.seal_relayed();
                 if let Some(proxy) = &open.proxy {
                     proxy.warn_if_outlived(&open.run.warnings, session).await;
                 }

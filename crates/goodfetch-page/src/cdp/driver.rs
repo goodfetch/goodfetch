@@ -2726,6 +2726,21 @@ impl BorrowedBrowser {
         }
         matches!(&self.source, BorrowedOrigin::Relayed { connection, .. } if connection.is_closed())
     }
+
+    /// Closes Collie-opened page targets tracked in `opened` over this Borrowed
+    /// browser within the bounded close deadline (`timeout.close` capped at
+    /// [`BORROWED_CLOSE_TARGET_LIMIT`]), leaving `opened` untouched if this
+    /// browser is already lost or fails to connect.
+    pub(crate) async fn close_opened_targets(&self, opened: &OpenedBorrowedTargets) {
+        if opened.is_empty() || self.is_lost() {
+            return;
+        }
+        let Ok(browser) = self.connect().await else {
+            return;
+        };
+        let targets = opened.take_all();
+        close_borrowed_targets_bounded(&browser, targets).await;
+    }
 }
 
 impl Drop for BorrowedBrowser {
@@ -3435,6 +3450,78 @@ pub(crate) struct SessionEgress {
     pub(crate) http_credentials: Option<Arc<HttpCredentials>>,
 }
 
+/// Collie-opened page targets in a Borrowed browser context, shared across a
+/// `Seat` and every [`SessionDriver`] it creates so targets opened on an
+/// earlier relayed browser survive re-seating onto a sibling relay and still
+/// close via a live relayed browser when the Session ends (ADR 0056, #1329).
+#[derive(Default)]
+pub(crate) struct OpenedBorrowedTargets(Arc<SyncMutex<Vec<target::TargetID>>>);
+
+impl Clone for OpenedBorrowedTargets {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl OpenedBorrowedTargets {
+    fn push(&self, target_id: target::TargetID) {
+        self.0.lock().push(target_id);
+    }
+
+    fn remove_last_on_drop(&self, target_id: &target::TargetID) {
+        if let Some(mut targets) = self.0.lock_on_drop()
+            && let Some(pos) = targets.iter().rposition(|id| id == target_id)
+        {
+            targets.remove(pos);
+        }
+    }
+
+    fn take_all(&self) -> Vec<target::TargetID> {
+        std::mem::take(&mut *self.0.lock())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+}
+
+async fn close_borrowed_targets_bounded(browser: &Browser, targets: Vec<target::TargetID>) {
+    if targets.is_empty() {
+        return;
+    }
+    let limit = browser
+        .deadlines
+        .close
+        .duration()
+        .min(BORROWED_CLOSE_TARGET_LIMIT);
+    let deadline = browser.clock.now() + limit;
+    for target_id in targets {
+        let remaining = deadline.saturating_duration_since(browser.clock.now());
+        if remaining.is_zero() {
+            tracing::debug!(
+                "borrowed browser close deadline elapsed; skipping remaining Target.closeTarget calls"
+            );
+            break;
+        }
+        match browser
+            .try_send_within(None, &target::CloseTargetParams { target_id }, remaining)
+            .await
+        {
+            Ok(_) => {}
+            Err(failure @ (Failure::TimedOut { .. } | Failure::Disconnected)) => {
+                tracing::debug!(
+                    %failure,
+                    "borrowed browser stopped answering Target.closeTarget; ending close"
+                );
+                break;
+            }
+            Err(failure) => {
+                tracing::debug!(%failure, "a page of the Session was gone already");
+            }
+        }
+    }
+}
+
 /// The Session-level driver: one Session's browser context, its own
 /// cookies and storage (ADR 0037 / SA-10) and its one proxy, set on the
 /// context so no page or request has another (SA-22), in which it opens its
@@ -3453,7 +3540,7 @@ pub(crate) struct SessionDriver<B> {
     explicit_non_default_context: bool,
     /// The pages it opened in a Borrowed browser's default context, which
     /// its close closes.
-    opened: SyncMutex<Vec<target::TargetID>>,
+    opened: OpenedBorrowedTargets,
     /// Unique identifier for registering and cleaning up this Session's popup
     /// handler in `Popups` when multiple Sessions share a browser context.
     session_key: SessionKey,
@@ -3520,7 +3607,7 @@ struct OpeningTarget<'a> {
     context: browser::BrowserContextID,
     target_id: Option<target::TargetID>,
     session: Option<TargetSession>,
-    opened: Option<&'a SyncMutex<Vec<target::TargetID>>>,
+    opened: Option<&'a OpenedBorrowedTargets>,
     hidden: bool,
 }
 
@@ -3529,13 +3616,13 @@ impl<'a> OpeningTarget<'a> {
         browser: &Browser,
         context: &browser::BrowserContextID,
         target_id: target::TargetID,
-        opened: &'a SyncMutex<Vec<target::TargetID>>,
+        opened: &'a OpenedBorrowedTargets,
         uses_default_context: bool,
         visibility: Visibility,
     ) -> Self {
         let hidden = !uses_default_context && visibility == Visibility::Hidden;
         let opened = if uses_default_context {
-            opened.lock().push(target_id.clone());
+            opened.push(target_id.clone());
             Some(opened)
         } else {
             if hidden {
@@ -3572,11 +3659,8 @@ impl<'a> OpeningTarget<'a> {
         if let Some(session) = self.session.take() {
             self.browser.state.popups.forget_on_drop(&session);
         }
-        if let Some(opened) = self.opened
-            && let Some(mut targets) = opened.lock_on_drop()
-            && let Some(pos) = targets.iter().rposition(|id| id == target_id)
-        {
-            targets.remove(pos);
+        if let Some(opened) = self.opened {
+            opened.remove_last_on_drop(target_id);
         }
     }
 
@@ -3626,6 +3710,12 @@ impl SessionDriver<Behind> {
             Behind::Borrowed(browser) => browser.is_lost(),
         }
     }
+
+    /// Whether this driver is backed by the exact same `BorrowedBrowser`
+    /// instance as `other`.
+    pub(crate) fn is_same_borrowed(&self, other: &Arc<BorrowedBrowser>) -> bool {
+        matches!(&self.browser, Behind::Borrowed(browser) if Arc::ptr_eq(browser, other))
+    }
 }
 
 impl<B: Connect> SessionDriver<B> {
@@ -3653,9 +3743,16 @@ impl<B: Connect> SessionDriver<B> {
             emulation,
             context,
             explicit_non_default_context,
-            opened: SyncMutex::new(Vec::new()),
+            opened: OpenedBorrowedTargets::default(),
             session_key: SessionKey::next(),
         }
+    }
+
+    /// Shares `opened` with the owning `Seat` so Collie-opened target IDs
+    /// survive re-seating onto a sibling relayed browser (#1329).
+    pub(crate) fn with_opened_targets(mut self, opened: OpenedBorrowedTargets) -> Self {
+        self.opened = opened;
+        self
     }
 
     /// Connects to (or launches) the browser behind this Session, under
@@ -3814,39 +3911,9 @@ impl<B: Connect> SessionDriver<B> {
         browser.state.service_workers.forget(context);
         if self.browser.uses_default_context() {
             browser.state.emulations.forget(context);
-            let opened = std::mem::take(&mut *self.opened.lock());
+            let opened = self.opened.take_all();
             if self.browser.borrowed() {
-                let limit = browser
-                    .deadlines
-                    .close
-                    .duration()
-                    .min(BORROWED_CLOSE_TARGET_LIMIT);
-                let deadline = browser.clock.now() + limit;
-                for target_id in opened {
-                    let remaining = deadline.saturating_duration_since(browser.clock.now());
-                    if remaining.is_zero() {
-                        tracing::debug!(
-                            "borrowed browser close deadline elapsed; skipping remaining Target.closeTarget calls"
-                        );
-                        break;
-                    }
-                    match browser
-                        .try_send_within(None, &target::CloseTargetParams { target_id }, remaining)
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(failure @ (Failure::TimedOut { .. } | Failure::Disconnected)) => {
-                            tracing::debug!(
-                                %failure,
-                                "borrowed browser stopped answering Target.closeTarget; ending close"
-                            );
-                            break;
-                        }
-                        Err(failure) => {
-                            tracing::debug!(%failure, "a page of the Session was gone already");
-                        }
-                    }
-                }
+                close_borrowed_targets_bounded(&browser, opened).await;
             } else {
                 for target_id in opened {
                     if let Err(failure) = browser

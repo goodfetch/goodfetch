@@ -778,6 +778,28 @@ impl SessionLife {
         self.shared.attributes.owner == Owner::Pool
     }
 
+    /// Whether the Session is closing, closed, or crashed and can no longer be
+    /// joined or served.
+    pub(crate) fn is_ending(&self) -> bool {
+        matches!(
+            self.state(),
+            SessionState::Closing | SessionState::Closed | SessionState::Crashed
+        )
+    }
+
+    /// Waits until the Session reaches a terminal state (`Closed` or
+    /// `Crashed`), after its pages and browser context have finished closing.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future gives up the wait.
+    pub(crate) async fn terminal(&self) {
+        let mut state = self.shared.state.subscribe();
+        let _ = state
+            .wait_for(|state| matches!(state, SessionState::Closed | SessionState::Crashed))
+            .await;
+    }
+
     /// Waits until the Session closes or crashes.
     ///
     /// # Cancel safety

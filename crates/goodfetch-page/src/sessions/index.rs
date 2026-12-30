@@ -475,6 +475,7 @@ impl Index {
                 let id = session_id(identity.id(), pos);
                 if let Some(open) = entries.sessions.get(&id)
                     && !open.seat.is_borrowed_stopped()
+                    && !open.life.is_ending()
                 {
                     return Ok(RelayedOpen::Existing(id, Arc::clone(open)));
                 }

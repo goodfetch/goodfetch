@@ -2227,7 +2227,10 @@ fn cancelling_borrowed_page_with_unresponsive_client_settles_within_deadline_and
             // completely unanswered.
             client.relays.remove(&borrow_a);
             client.cancel(borrow_a).await;
-            let ended_a = client.wait_reply(borrow_a).await;
+            let ended_a =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_a))
+                    .await
+                    .expect("case A: unresponsive client cancel must finish within 10s");
             assert_eq!(
                 ended_a["result"]["reason"],
                 json!("cancelled"),
@@ -2244,37 +2247,77 @@ fn cancelling_borrowed_page_with_unresponsive_client_settles_within_deadline_and
             );
 
             // Case B: client sends `$/cancel` and immediately sends `end: true`
-            // without answering `Target.closeTarget` — `relay_ended` must
-            // unblock teardown immediately.
-            let (borrow_b, ready_b) = client
-                .start_borrow(
-                    json!({ "run_id": RUN, "target_id": target_1 }),
-                    browser.clone(),
-                )
-                .await;
-            let session_b = ready_b["session_id"].as_str().unwrap().to_owned();
-            let extra_b = client
-                .call("session.new_page", json!({ "session_id": session_b }))
-                .await;
-            assert!(extra_b.get("result").is_some(), "case B: {extra_b}");
+            // without answering `Target.closeTarget` — `biased;` select and
+            // `end_reason(..., context.is_cancelled())` must deterministically
+            // report `cancelled`, and `relay_ended` must unblock teardown
+            // immediately on the paused clock (before the 2s close deadline).
+            // Alternate separate writes (`cancel` then `end: true`) and a
+            // coalesced write (`end: true` + `cancel` in one buffer) so both
+            // `context.cancelled()` and `relay_ended.cancelled()` are ready at
+            // `borrow()`'s `select!`.
+            for round in 0..8 {
+                let (borrow_b, ready_b) = client
+                    .start_borrow(
+                        json!({ "run_id": RUN, "target_id": target_1 }),
+                        browser.clone(),
+                    )
+                    .await;
+                let session_b = ready_b["session_id"].as_str().unwrap().to_owned();
+                let extra_b = client
+                    .call("session.new_page", json!({ "session_id": session_b }))
+                    .await;
+                assert!(
+                    extra_b.get("result").is_some(),
+                    "case B round {round}: {extra_b}"
+                );
 
-            client.relays.remove(&borrow_b);
-            client.cancel(borrow_b).await;
-            client.send_borrow_end(borrow_b).await;
-            let ended_b = client.wait_reply(borrow_b).await;
-            assert_eq!(
-                ended_b["result"]["reason"],
-                json!("cancelled"),
-                "case B: $/cancel + end:true must settle with BorrowEnded(cancelled): {ended_b}"
-            );
-            let cookies_b = client
-                .call("session.cookies", json!({ "session_id": session_b }))
-                .await;
-            assert_eq!(
-                cookies_b["error"]["data"]["code"],
-                json!("closed"),
-                "case B: Session must be cleanly closed: {cookies_b}"
-            );
+                client.relays.remove(&borrow_b);
+                let before_b = tokio::time::Instant::now();
+                if round % 2 == 0 {
+                    client.cancel(borrow_b).await;
+                    client.send_borrow_end(borrow_b).await;
+                } else {
+                    let end_line = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/borrow_frame",
+                        "params": { "id": borrow_b, "end": true },
+                    }))
+                    .unwrap();
+                    let cancel_line = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/cancel",
+                        "params": { "id": borrow_b },
+                    }))
+                    .unwrap();
+                    client
+                        .writer
+                        .write_all(format!("{end_line}\n{cancel_line}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let ended_b =
+                    tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_b))
+                        .await
+                        .expect("case B: $/cancel + end:true must not hang");
+                let elapsed_b = before_b.elapsed();
+                assert_eq!(
+                    ended_b["result"]["reason"],
+                    json!("cancelled"),
+                    "case B round {round}: $/cancel + end:true must deterministically settle with BorrowEnded(cancelled): {ended_b}"
+                );
+                assert!(
+                    elapsed_b < Duration::from_secs(1),
+                    "case B round {round}: relay_ended must unblock teardown immediately on paused clock before 2s deadline (elapsed={elapsed_b:?})"
+                );
+                let cookies_b = client
+                    .call("session.cookies", json!({ "session_id": session_b }))
+                    .await;
+                assert_eq!(
+                    cookies_b["error"]["data"]["code"],
+                    json!("closed"),
+                    "case B round {round}: Session must be cleanly closed: {cookies_b}"
+                );
+            }
 
             // Case C: client has 0 remaining `$/credit` when sending `$/cancel`
             // while an extra tab is open (so `out_pump` cannot even send
@@ -2368,7 +2411,10 @@ fn cancelling_borrowed_page_with_unresponsive_client_settles_within_deadline_and
             // Now 0 credits remain; remove relay and cancel.
             client.relays.remove(&borrow_c);
             client.cancel(borrow_c).await;
-            let ended_c = client.wait_reply(borrow_c).await;
+            let ended_c =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_c))
+                    .await
+                    .expect("case C: 0-credit $/cancel must settle within 10s");
             assert_eq!(
                 ended_c["result"]["reason"],
                 json!("cancelled"),
@@ -2393,13 +2439,411 @@ fn cancelling_borrowed_page_with_unresponsive_client_settles_within_deadline_and
                 .await;
             assert!(other_ready["session_id"].is_string());
             client.cancel(other_borrow).await;
-            let other_ended = client.wait_reply(other_borrow).await;
+            let other_ended =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(other_borrow))
+                    .await
+                    .expect("other_borrow cancel must settle within 10s");
             assert_eq!(other_ended["result"]["reason"], json!("cancelled"));
 
             let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
             let _ = client
                 .call("run.finish", json!({ "run_id": SECOND_RUN }))
                 .await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Regression for #1329 R5 blocker 3 (multi-relay FIFO and re-seat tab leak):
+/// Collie-opened tabs (`session.new_page`) in a shared borrowed context must be
+/// tracked on `SeatShared` across re-seating and closed via the live cancelling
+/// `BorrowedBrowser` when `place.at`'s earlier relay already stopped — both
+/// when the second relay cancels with no intervening re-seat (FIFO) and when an
+/// intervening `session.new_page` re-seats onto the second relay.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:session.new_page`, `operation:session.cookies`
+#[test]
+fn multi_relay_fifo_and_reseat_cancel_closes_all_collie_opened_tabs() {
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = FakeCrawlerBrowser::new(2, 0);
+            let target_1 = browser.target(0).await;
+            let target_2 = browser.target(1).await;
+
+            // Case 1: Multi-relay FIFO with NO intervening re-seat.
+            // `borrow_1` seats `place.at` and opens `fifo_extra`, then cancels.
+            // `borrow_2` cancels next without re-seating: `fifo_extra` MUST
+            // still receive `Target.closeTarget` over live `borrow_2`.
+            let (borrow_1, ready_1) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_1 = ready_1["session_id"].as_str().unwrap().to_owned();
+            let (borrow_2, ready_2) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_2 }),
+                    browser.clone(),
+                )
+                .await;
+            assert_eq!(ready_2["session_id"], json!(session_1));
+
+            let extra_fifo = client
+                .call("session.new_page", json!({ "session_id": session_1 }))
+                .await;
+            assert!(extra_fifo.get("result").is_some(), "fifo new_page: {extra_fifo}");
+            let fifo_target = browser
+                .last_created_target()
+                .await
+                .expect("fifo session.new_page creates target");
+
+            client.cancel(borrow_1).await;
+            let ended_1 =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_1))
+                    .await
+                    .expect("fifo borrow_1 cancel settles");
+            assert_eq!(ended_1["result"]["reason"], json!("cancelled"));
+
+            // Do NOT call any `session.*` op here so `place.at` still holds
+            // stopped `borrow_1`'s driver. Now cancel the last relay `borrow_2`.
+            client.cancel(borrow_2).await;
+            let ended_2 =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_2))
+                    .await
+                    .expect("fifo borrow_2 cancel settles");
+            assert_eq!(ended_2["result"]["reason"], json!("cancelled"));
+
+            let closed_after_fifo = browser.closed_targets().await;
+            assert!(
+                closed_after_fifo.iter().any(|tid| tid == &fifo_target),
+                "multi-relay FIFO cancel must close Collie-opened tab {fifo_target} via live borrow_2: {closed_after_fifo:?}"
+            );
+            assert!(
+                !closed_after_fifo.iter().any(|tid| tid == &target_1 || tid == &target_2),
+                "borrowed user tabs must never be closed: {closed_after_fifo:?}"
+            );
+            let cookies_after_fifo = client
+                .call("session.cookies", json!({ "session_id": session_1 }))
+                .await;
+            assert_eq!(cookies_after_fifo["error"]["data"]["code"], json!("closed"));
+
+            // Case 2: Multi-relay WITH re-seat.
+            // `borrow_a` opens `extra_a`, then cancels. `session.new_page`
+            // re-seats onto `borrow_b` and opens `extra_b`. Cancelling
+            // `borrow_b` must close BOTH `extra_a` and `extra_b`.
+            let (borrow_a, ready_a) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_2 = ready_a["session_id"].as_str().unwrap().to_owned();
+            assert_ne!(session_2, session_1);
+            let (borrow_b, ready_b) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_2 }),
+                    browser.clone(),
+                )
+                .await;
+            assert_eq!(ready_b["session_id"], json!(session_2));
+
+            let open_a = client
+                .call("session.new_page", json!({ "session_id": session_2 }))
+                .await;
+            assert!(open_a.get("result").is_some(), "reseat open_a: {open_a}");
+            let target_extra_a = browser
+                .last_created_target()
+                .await
+                .expect("extra_a created");
+
+            client.cancel(borrow_a).await;
+            let ended_a =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_a))
+                    .await
+                    .expect("reseat borrow_a cancel settles");
+            assert_eq!(ended_a["result"]["reason"], json!("cancelled"));
+
+            // Re-seat onto `borrow_b` and open a second Collie tab.
+            let open_b = client
+                .call("session.new_page", json!({ "session_id": session_2 }))
+                .await;
+            assert!(open_b.get("result").is_some(), "reseat open_b: {open_b}");
+            let target_extra_b = browser
+                .last_created_target()
+                .await
+                .expect("extra_b created");
+            assert_ne!(target_extra_a, target_extra_b);
+
+            client.cancel(borrow_b).await;
+            let ended_b =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_b))
+                    .await
+                    .expect("reseat borrow_b cancel settles");
+            assert_eq!(ended_b["result"]["reason"], json!("cancelled"));
+
+            let closed_after_reseat = browser.closed_targets().await;
+            assert!(
+                closed_after_reseat.iter().any(|tid| tid == &target_extra_a),
+                "re-seat must preserve earlier Collie-opened tab {target_extra_a}: {closed_after_reseat:?}"
+            );
+            assert!(
+                closed_after_reseat.iter().any(|tid| tid == &target_extra_b),
+                "re-seat must also close newly opened tab {target_extra_b}: {closed_after_reseat:?}"
+            );
+            assert!(
+                !closed_after_reseat.iter().any(|tid| tid == &target_1 || tid == &target_2),
+                "borrowed user tabs must never be closed: {closed_after_reseat:?}"
+            );
+            let cookies_after_reseat = client
+                .call("session.cookies", json!({ "session_id": session_2 }))
+                .await;
+            assert_eq!(cookies_after_reseat["error"]["data"]["code"], json!("closed"));
+
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Services `$/borrow_command` on `borrow_id` until `Target.closeTarget` for
+/// `target_id` arrives, returning that raw CDP command frame without replying
+/// so the caller holds the Session deterministically in `SessionState::Closing`.
+async fn await_in_flight_close_target(
+    client: &mut BorrowRpcClient,
+    browser: &FakeCrawlerBrowser,
+    borrow_id: u64,
+    target_id: &str,
+) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = client.pump_one().await;
+            if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                && msg["params"]["id"].as_u64() == Some(borrow_id)
+            {
+                let frame = msg["params"]["frame"].as_str().unwrap().to_owned();
+                let parsed: Value = serde_json::from_str(&frame).unwrap();
+                if parsed["method"].as_str() == Some("Target.closeTarget")
+                    && parsed["params"]["targetId"].as_str() == Some(target_id)
+                {
+                    break frame;
+                }
+                let reply = browser.handle_command(&frame).await;
+                client.send_borrow_frame(borrow_id, &reply).await;
+                client.grant_credits(borrow_id, 1).await;
+            } else if let Some(reply_id) = msg.get("id").and_then(Value::as_u64) {
+                client.buffered_replies.insert(reply_id, msg);
+            }
+        }
+    })
+    .await
+    .expect("session.close must issue Target.closeTarget")
+}
+
+/// Regression for #1329 R5 blocker 4: when `session.close` has already moved a
+/// relayed borrowed Session into `SessionState::Closing` (in flight on
+/// `Target.closeTarget`), a racing `run.borrow` `$/cancel` observing
+/// `SessionEffect::Nothing` must wait for `Closed | Crashed` (bounded by
+/// `relay_ended` and `close_limit`) rather than immediately stopping the live
+/// `BorrowedBrowser` and emitting `BorrowEnded` mid-teardown.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:session.close`, `operation:session.new_page`, `operation:session.cookies`
+#[test]
+fn cancelling_borrowed_page_during_session_close_waits_for_closing_bounded() {
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = FakeCrawlerBrowser::new(1, 0);
+            let target_1 = browser.target(0).await;
+
+            // Case A: cooperative completion — `$/cancel` waits while
+            // `Target.closeTarget` is held, then both finish once replied.
+            let (borrow_a, ready_a) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_a = ready_a["session_id"].as_str().unwrap().to_owned();
+            let extra_a = client
+                .call("session.new_page", json!({ "session_id": session_a }))
+                .await;
+            assert!(
+                extra_a.get("result").is_some(),
+                "case A new_page: {extra_a}"
+            );
+            let extra_target_a = browser
+                .last_created_target()
+                .await
+                .expect("case A extra target");
+
+            client.relays.remove(&borrow_a);
+            let close_req_a = client
+                .send_request("session.close", json!({ "session_id": session_a }))
+                .await;
+            let close_cmd_a =
+                await_in_flight_close_target(&mut client, &browser, borrow_a, &extra_target_a)
+                    .await;
+
+            // Now `session_a` is deterministically in `SessionState::Closing`
+            // awaiting `Target.closeTarget`. Send `$/cancel` and prove
+            // `borrow_a` waits (does not prematurely emit `BorrowEnded`).
+            client.cancel(borrow_a).await;
+            let mut probe_buf = String::new();
+            let premature = tokio::time::timeout(
+                Duration::from_millis(200),
+                client.reader.read_line(&mut probe_buf),
+            )
+            .await;
+            assert!(
+                premature.is_err(),
+                "case A: $/cancel must wait for in-flight SessionState::Closing instead of emitting early wire message: {probe_buf}"
+            );
+
+            // Now deliver the `Target.closeTarget` reply -> both `session.close`
+            // and `run.borrow` must finish cleanly with `extra_target_a` closed.
+            let close_cdp_reply = browser.handle_command(&close_cmd_a).await;
+            client.send_borrow_frame(borrow_a, &close_cdp_reply).await;
+
+            let close_reply_a =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(close_req_a))
+                    .await
+                    .expect("case A: session.close must finish once Target.closeTarget answers");
+            assert!(
+                close_reply_a.get("result").is_some(),
+                "case A: session.close failed: {close_reply_a}"
+            );
+            let ended_a =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_a))
+                    .await
+                    .expect("case A: borrow_a must finish once session.close reaches Closed");
+            assert_eq!(ended_a["result"]["reason"], json!("cancelled"));
+            let closed_targets = browser.closed_targets().await;
+            assert!(
+                closed_targets.iter().any(|tid| tid == &extra_target_a),
+                "case A: Target.closeTarget must complete for {extra_target_a}: {closed_targets:?}"
+            );
+            let cookies_a = client
+                .call("session.cookies", json!({ "session_id": session_a }))
+                .await;
+            assert_eq!(cookies_a["error"]["data"]["code"], json!("closed"));
+
+            // Case B: `relay_ended` (`end: true`) unblocks the `Closing` wait
+            // immediately on the paused clock without waiting for `close_limit`.
+            let (borrow_b, ready_b) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_b = ready_b["session_id"].as_str().unwrap().to_owned();
+            let extra_b = client
+                .call("session.new_page", json!({ "session_id": session_b }))
+                .await;
+            assert!(
+                extra_b.get("result").is_some(),
+                "case B new_page: {extra_b}"
+            );
+            let extra_target_b = browser
+                .last_created_target()
+                .await
+                .expect("case B extra target");
+
+            client.relays.remove(&borrow_b);
+            let close_req_b = client
+                .send_request("session.close", json!({ "session_id": session_b }))
+                .await;
+            let _ = await_in_flight_close_target(&mut client, &browser, borrow_b, &extra_target_b)
+                .await;
+
+            let before_b = tokio::time::Instant::now();
+            client.cancel(borrow_b).await;
+            client.send_borrow_end(borrow_b).await;
+            let ended_b =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_b))
+                    .await
+                    .expect("case B: $/cancel + end:true during Closing must not hang");
+            let elapsed_b = before_b.elapsed();
+            assert_eq!(ended_b["result"]["reason"], json!("cancelled"));
+            assert!(
+                elapsed_b < Duration::from_secs(1),
+                "case B: relay_ended must unblock Closing wait immediately (elapsed={elapsed_b:?})"
+            );
+            let close_reply_b =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(close_req_b))
+                    .await
+                    .expect("case B: session.close must unblock once browser stops");
+            assert!(close_reply_b.get("result").is_some(), "{close_reply_b}");
+
+            // Case C: silent client during `Closing` is bounded by `close_limit`.
+            let (borrow_c, ready_c) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_c = ready_c["session_id"].as_str().unwrap().to_owned();
+            let extra_c = client
+                .call("session.new_page", json!({ "session_id": session_c }))
+                .await;
+            assert!(
+                extra_c.get("result").is_some(),
+                "case C new_page: {extra_c}"
+            );
+            let extra_target_c = browser
+                .last_created_target()
+                .await
+                .expect("case C extra target");
+
+            client.relays.remove(&borrow_c);
+            let close_req_c = client
+                .send_request("session.close", json!({ "session_id": session_c }))
+                .await;
+            let _ = await_in_flight_close_target(&mut client, &browser, borrow_c, &extra_target_c)
+                .await;
+
+            client.cancel(borrow_c).await;
+            let ended_c =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(borrow_c))
+                    .await
+                    .expect("case C: silent $/cancel during Closing must settle within close_limit");
+            assert_eq!(ended_c["result"]["reason"], json!("cancelled"));
+            let close_reply_c =
+                tokio::time::timeout(Duration::from_secs(10), client.wait_reply(close_req_c))
+                    .await
+                    .expect("case C: session.close must unblock after deadline stops browser");
+            assert!(close_reply_c.get("result").is_some(), "{close_reply_c}");
+            let cookies_c = client
+                .call("session.cookies", json!({ "session_id": session_c }))
+                .await;
+            assert_eq!(cookies_c["error"]["data"]["code"], json!("closed"));
+
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
             client.close().await;
         };
         let deps = Dependencies {

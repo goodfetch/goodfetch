@@ -195,6 +195,12 @@ const CLOSE_STOPPED_RELAYED_ZERO_ZOMBIES: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const CLOSING_RELAYED_SESSION_NEVER_JOINED: Operation = Operation {
+    name: "test.closing_relayed_session_never_joined",
+    description: "Verifies Sessions::close, watch_session panic, and browser_lost crash unconditionally seal relayed_browsers and open_relayed_session never joins Closing/Closed/Crashed Sessions.",
+    ..STOPPED_OPEN
+};
+
 const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
     name: "test.teardown_flushes_late_failed",
     description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
@@ -930,6 +936,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &CLOSE_STOPPED_RELAYED_ZERO_ZOMBIES,
                     close_stopped_relayed_zero_zombies,
+                ))
+                .with_handler(Handler::new(
+                    &CLOSING_RELAYED_SESSION_NEVER_JOINED,
+                    closing_relayed_session_never_joined,
                 ))
                 .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
@@ -3747,6 +3757,10 @@ fn multi_thread_three_way_open_relayed_session_survives_two_sequential_opener_fa
         json!(0),
         "healthy 3rd concurrent joiner must survive two sequential opener failures: {reply}"
     );
+    assert!(
+        reply["result"]["t2_won_s2"].as_u64().unwrap_or(0) > 0,
+        "expected t2 to win S2 at least once so the double-retry path is proven: {reply}"
+    );
     assert_eq!(
         reply["result"]["leaked"],
         json!(0),
@@ -3889,6 +3903,345 @@ fn closing_last_relayed_borrow_by_cancel_leaves_zero_zombie_sessions() {
     assert_eq!(reply["result"]["after_last_ctx"], json!(false), "{reply}");
     assert_eq!(reply["result"]["max_after_cycle"], json!(0), "{reply}");
     assert_eq!(reply["result"]["leaked_sessions"], json!(0), "{reply}");
+}
+
+async fn spawn_gated_close_relayed_browser(
+    browser_run: &Arc<BrowserRun>,
+) -> Result<
+    (
+        Arc<crate::cdp::driver::BorrowedBrowser>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ),
+    CallError,
+> {
+    let owner = browser_run.identity.owner().child();
+    let on = browser_run.identity.starting_on(&owner);
+    let (conn, mut out, mut incoming) =
+        crate::cdp::borrowed::connect_relayed((browser_run, &on), "client_browser").await?;
+    let pump_stop = owner.child_token();
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    on.spawn(async move {
+        let mut fake = goodfetch_test_support::CertifiedFakeCdp::new();
+        let mut reached = Some(reached_tx);
+        let mut release = Some(release_rx);
+        loop {
+            let frame = tokio::select! {
+                () = pump_stop.cancelled() => break,
+                frame = out.next_frame() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let is_close_target = serde_json::from_str::<Value>(&frame)
+                .ok()
+                .and_then(|v| v["method"].as_str().map(|m| m == "Target.closeTarget"))
+                .unwrap_or(false);
+            if is_close_target && let (Some(tx), Some(rx)) = (reached.take(), release.take()) {
+                let _ = tx.send(());
+                tokio::select! {
+                    () = pump_stop.cancelled() => break,
+                    _ = rx => {}
+                }
+            }
+            let exchange = fake.handle_raw(&frame);
+            for msg in exchange.messages {
+                if incoming.write_frame(&msg.to_string()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Ok((
+        Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+            Arc::clone(browser_run),
+            crate::cdp::driver::BorrowedSource::Relayed {
+                owner,
+                connection: conn,
+                label: "client_browser".to_owned(),
+            },
+        )),
+        reached_rx,
+        release_tx,
+    ))
+}
+
+async fn closing_relayed_session_never_joined(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let race_rounds = usize::try_from(params["race_rounds"].as_u64().unwrap_or(40)).unwrap_or(40);
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    // 1. Deterministic `Sessions::close` in `SessionState::Closing` while `b1`
+    //    is still live (`!b1.is_lost()`): `s1` must be sealed immediately,
+    //    `open_relayed_session` must skip `Closing` `s1` and open a fresh `s2`,
+    //    and finishing `s1`'s close must leave `s2` live and indexed.
+    let ctx_close = "CTX-CLOSING-SEAL".to_owned();
+    let (b1, close_reached, release_close) =
+        spawn_gated_close_relayed_browser(&browser_run).await?;
+    let s1 = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b1), ctx_close.clone(), true, &context)
+        .await?;
+    let _ = sessions
+        .new_page(
+            &s1,
+            &Map::new(),
+            &HeldPlace::default(),
+            crate::page_value::PageOpening::Program,
+            &context,
+        )
+        .await?;
+    let s1_open = sessions.index.session(&s1).expect("s1 indexed");
+
+    let close_task = {
+        let sessions = sessions.clone();
+        let s1 = s1.clone();
+        let context = context.clone();
+        tokio::spawn(async move { sessions.close(&s1, &context).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), close_reached)
+        .await
+        .expect("Sessions::close must reach Target.closeTarget")
+        .expect("close_reached channel open");
+
+    let s1_closing = s1_open.life.state() == super::SessionState::Closing;
+    let b1_still_live = !b1.is_lost();
+    let s1_sealed_while_live = s1_open.seat.is_borrowed_stopped();
+
+    let b2 = spawn_fake_relayed_browser(&browser_run).await?;
+    let s2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        sessions.open_relayed_session(&run_id, Arc::clone(&b2), ctx_close.clone(), true, &context),
+    )
+    .await
+    .expect("open_relayed_session during Closing must not hang")?;
+    let skipped_closing = s2 != s1;
+    let s2_open_before_s1_done = sessions
+        .index
+        .session(&s2)
+        .is_some_and(|open| open.life.state() == super::SessionState::Open);
+
+    let _ = release_close.send(());
+    tokio::time::timeout(Duration::from_secs(5), close_task)
+        .await
+        .expect("Sessions::close must finish after Target.closeTarget unblocks")
+        .expect("close_task did not panic")?;
+
+    let s1_gone_after_close = sessions.index.session(&s1).is_none();
+    let s2_preserved_after_s1_close = sessions
+        .index
+        .borrowed_context_session(&run_id, &ctx_close)
+        .is_some_and(|(id, open)| id == s2 && open.life.state() == super::SessionState::Open);
+
+    sessions.release_relayed_browser(&s2, &b2);
+    sessions.close_if_borrowed_stopped(&s2).await;
+    b1.stop().await;
+    b2.stop().await;
+
+    // 2. Multi-threaded race between `Sessions::close` and concurrent
+    //    `open_relayed_session`: a joiner that opens/retries past a closing
+    //    Session must land on an `Open`, unsealed Session (and never leak
+    //    `b2`'s `followed` OnceLock onto the closing Session).
+    let mut race_bad_joins = 0usize;
+    let mut race_fresh_opens = 0usize;
+    for round in 0..race_rounds {
+        let ctx_race = format!("CTX-CLOSE-JOIN-RACE-{round}");
+        let br1 = spawn_fake_relayed_browser(&browser_run).await?;
+        let br2 = spawn_fake_relayed_browser(&browser_run).await?;
+        let sid1 = sessions
+            .open_relayed_session(&run_id, Arc::clone(&br1), ctx_race.clone(), true, &context)
+            .await?;
+
+        let closer = {
+            let sessions = sessions.clone();
+            let sid1 = sid1.clone();
+            let context = context.clone();
+            tokio::spawn(async move { sessions.close(&sid1, &context).await })
+        };
+        let joiner = {
+            let sessions = sessions.clone();
+            let run_id = run_id.clone();
+            let br2 = Arc::clone(&br2);
+            let ctx_race = ctx_race.clone();
+            let context = context.clone();
+            tokio::spawn(async move {
+                sessions
+                    .open_relayed_session(&run_id, br2, ctx_race, true, &context)
+                    .await
+            })
+        };
+
+        let close_res = tokio::time::timeout(Duration::from_secs(5), closer)
+            .await
+            .expect("race closer finishes")
+            .expect("closer did not panic");
+        assert!(
+            close_res.is_ok(),
+            "round {round}: close failed: {close_res:?}"
+        );
+        let join_res = tokio::time::timeout(Duration::from_secs(5), joiner)
+            .await
+            .expect("race joiner finishes")
+            .expect("joiner did not panic");
+        match join_res {
+            Ok(opened_sid) if opened_sid != sid1 => {
+                race_fresh_opens += 1;
+                let live_open = sessions.index.session(&opened_sid).is_some_and(|open| {
+                    open.life.state() == super::SessionState::Open
+                        && !open.seat.is_borrowed_stopped()
+                });
+                if !live_open {
+                    race_bad_joins += 1;
+                }
+                sessions.release_relayed_browser(&opened_sid, &br2);
+                sessions.close_if_borrowed_stopped(&opened_sid).await;
+            }
+            Ok(opened_sid) => {
+                // Linearized strictly before `Sessions::close`; `sid1` must now
+                // be closed and removed from `index`.
+                if sessions.index.session(&opened_sid).is_some() {
+                    race_bad_joins += 1;
+                }
+            }
+            Err(_) => {
+                race_bad_joins += 1;
+            }
+        }
+        br1.stop().await;
+        br2.stop().await;
+    }
+
+    // 3. `watch_session` panic seals `s_panic` even while `bp1` stays live.
+    let ctx_panic = "CTX-PANIC-SEAL".to_owned();
+    let bp1 = spawn_fake_relayed_browser(&browser_run).await?;
+    let sp1 = sessions
+        .open_relayed_session(&run_id, Arc::clone(&bp1), ctx_panic.clone(), true, &context)
+        .await?;
+    let panicking_session = sessions.index.session(&sp1).expect("sp1 indexed");
+    panicking_session
+        .owner
+        .spawn(async { panic!("simulated relayed session task panic") });
+    for _ in 0..5_000 {
+        if panicking_session.life.state() == super::SessionState::Closed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let panic_sealed = panicking_session.seat.is_borrowed_stopped();
+    let bp2 = spawn_fake_relayed_browser(&browser_run).await?;
+    let sp2 = sessions
+        .open_relayed_session(&run_id, Arc::clone(&bp2), ctx_panic.clone(), true, &context)
+        .await?;
+    let panic_skipped = sp2 != sp1
+        && sessions
+            .index
+            .session(&sp2)
+            .is_some_and(|open| open.life.state() == super::SessionState::Open);
+    sessions.release_relayed_browser(&sp2, &bp2);
+    sessions.close_if_borrowed_stopped(&sp2).await;
+    bp1.stop().await;
+    bp2.stop().await;
+
+    // 4. `browser_lost` (`BrowserCrash` via borrowed browser owner panic)
+    //    seals `sc1` and `open_relayed_session` skips `Crashed` `sc1`.
+    let ctx_crash = "CTX-CRASH-SEAL".to_owned();
+    let bc1 = spawn_fake_relayed_browser(&browser_run).await?;
+    let sc1 = sessions
+        .open_relayed_session(&run_id, Arc::clone(&bc1), ctx_crash.clone(), true, &context)
+        .await?;
+    let crashed_session = sessions.index.session(&sc1).expect("sc1 indexed");
+    bc1.tasks()
+        .spawn(async { panic!("simulated borrowed browser owner panic") });
+    for _ in 0..5_000 {
+        if crashed_session.life.state() == super::SessionState::Crashed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let crash_reached = crashed_session.life.state() == super::SessionState::Crashed;
+    let crash_still_indexed = sessions.index.session(&sc1).is_some();
+    let crash_sealed = crashed_session.seat.is_borrowed_stopped();
+    let bc2 = spawn_fake_relayed_browser(&browser_run).await?;
+    let sc2 = sessions
+        .open_relayed_session(&run_id, Arc::clone(&bc2), ctx_crash.clone(), true, &context)
+        .await?;
+    let crash_skipped = sc2 != sc1
+        && sessions
+            .index
+            .session(&sc2)
+            .is_some_and(|open| open.life.state() == super::SessionState::Open);
+    let _ = sessions.close(&sc1, &context).await;
+    sessions.release_relayed_browser(&sc2, &bc2);
+    sessions.close_if_borrowed_stopped(&sc2).await;
+    bc1.stop().await;
+    bc2.stop().await;
+
+    let leaked = sessions
+        .index
+        .sessions_of(&run_id)
+        .into_iter()
+        .filter(|(id, _)| id != &sc1)
+        .count();
+    let_go(&run).await;
+
+    Ok(json!({
+        "s1_closing": s1_closing,
+        "b1_still_live": b1_still_live,
+        "s1_sealed_while_live": s1_sealed_while_live,
+        "skipped_closing": skipped_closing,
+        "s2_open_before_s1_done": s2_open_before_s1_done,
+        "s1_gone_after_close": s1_gone_after_close,
+        "s2_preserved_after_s1_close": s2_preserved_after_s1_close,
+        "race_bad_joins": race_bad_joins,
+        "race_fresh_opens": race_fresh_opens,
+        "panic_sealed": panic_sealed,
+        "panic_skipped": panic_skipped,
+        "crash_reached": crash_reached,
+        "crash_still_indexed": crash_still_indexed,
+        "crash_sealed": crash_sealed,
+        "crash_skipped": crash_skipped,
+        "leaked": leaked,
+    }))
+}
+
+/// Regression for #1329 R5 blocker 2: `Sessions::close`, `watch_session` panic,
+/// and `browser_lost` crash must unconditionally seal `Seat::relayed_browsers`,
+/// `open_relayed_session` / `index.open_relayed_session` must skip
+/// `Closing | Closed | Crashed` Sessions, and `try_join_relayed_session` must
+/// re-check `open.life.serves()` after attaching so a racing joiner retries
+/// cleanly onto a live Session.
+///
+/// Covers: `story:5-70`
+#[test]
+fn closing_panicking_and_crashing_relayed_session_never_joined_by_open_relayed_session() {
+    let env = TestEnv::new();
+    let reply = call_multi_thread(
+        &env,
+        "test.closing_relayed_session_never_joined",
+        json!({ "run": "relayed-close-seal-r5", "race_rounds": 40 }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["s1_closing"], json!(true), "{reply}");
+    assert_eq!(r["b1_still_live"], json!(true), "{reply}");
+    assert_eq!(r["s1_sealed_while_live"], json!(true), "{reply}");
+    assert_eq!(r["skipped_closing"], json!(true), "{reply}");
+    assert_eq!(r["s2_open_before_s1_done"], json!(true), "{reply}");
+    assert_eq!(r["s1_gone_after_close"], json!(true), "{reply}");
+    assert_eq!(r["s2_preserved_after_s1_close"], json!(true), "{reply}");
+    assert_eq!(r["race_bad_joins"], json!(0), "{reply}");
+    assert_eq!(r["panic_sealed"], json!(true), "{reply}");
+    assert_eq!(r["panic_skipped"], json!(true), "{reply}");
+    assert_eq!(r["crash_reached"], json!(true), "{reply}");
+    assert_eq!(r["crash_still_indexed"], json!(true), "{reply}");
+    assert_eq!(r["crash_sealed"], json!(true), "{reply}");
+    assert_eq!(r["crash_skipped"], json!(true), "{reply}");
+    assert_eq!(r["leaked"], json!(0), "{reply}");
 }
 
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:

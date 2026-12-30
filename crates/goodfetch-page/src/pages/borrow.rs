@@ -254,10 +254,11 @@ impl Pages {
         };
 
         let setup_result = tokio::select! {
-            res = self.setup_borrow(&params, &relay.borrowed_browser, &context) => Some(res),
+            biased;
+            () = relay.run_ended.cancelled() => None,
             () = context.cancelled() => None,
             () = relay.relay_ended.cancelled() => None,
-            () = relay.run_ended.cancelled() => None,
+            res = self.setup_borrow(&params, &relay.borrowed_browser, &context) => Some(res),
         };
 
         let Some(setup_result) = setup_result else {
@@ -303,18 +304,19 @@ impl Pages {
             };
             tokio::select! {
                 biased;
+                () = relay.run_ended.cancelled() => false,
                 () = context.cancelled() => false,
                 () = relay.relay_ended.cancelled() => false,
-                () = relay.run_ended.cancelled() => false,
                 sent = context.stream().notify(BORROW_READY, &ready) => sent,
             }
         };
 
         let reason = if ready_sent {
             tokio::select! {
-                () = context.cancelled() => end_reason(&relay.run_ended, context.is_cancelled()),
-                () = relay.relay_ended.cancelled() => if relay.run_ended.is_cancelled() { "run_ended" } else { "browser_closed" },
+                biased;
                 () = relay.run_ended.cancelled() => "run_ended",
+                () = context.cancelled() => end_reason(&relay.run_ended, true),
+                () = relay.relay_ended.cancelled() => end_reason(&relay.run_ended, context.is_cancelled()),
             }
         } else {
             end_reason(&relay.run_ended, context.is_cancelled())

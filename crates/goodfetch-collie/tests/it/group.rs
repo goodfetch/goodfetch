@@ -7,10 +7,11 @@
     reason = "the tests write Operator policy files and read the Run index SQLite file from their own threads"
 )]
 
+use std::cell::RefMut;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -81,22 +82,52 @@ pub(crate) fn answered_with_browsers(
     checked.documents[0].clone()
 }
 
+/// A tracked Collie Daemon started via `daemon launched` that stops and waits
+/// for its child process to exit on teardown without killing a genuinely hung
+/// Daemon (so `TestEnv::drop` still fails per ADR 0069).
+pub(crate) struct LaunchedDaemon<'env> {
+    env: &'env TestEnv,
+    process: Process,
+}
+
+impl LaunchedDaemon<'_> {
+    /// The underlying child process, for tests that inspect or kill it directly.
+    pub(crate) fn child(&self) -> RefMut<'_, Child> {
+        self.process.child()
+    }
+}
+
+impl Drop for LaunchedDaemon<'_> {
+    fn drop(&mut self) {
+        if matches!(self.process.child().try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if runtime_file(self.env).exists() {
+            let _ = cli(self.env, COLLIE).args(["daemon", "stop"]).run();
+        }
+        let _ = self.process.wait_within(Duration::from_secs(10));
+    }
+}
+
 /// Starts a tracked Collie Daemon via `daemon launched` with
 /// `BROWSERS_PATH_VARIABLE` set to `browsers`, waiting for its ready line.
-pub(crate) fn spawn_launched_daemon(env: &TestEnv, browsers: &str) -> Process {
+pub(crate) fn spawn_launched_daemon<'env>(
+    env: &'env TestEnv,
+    browsers: &str,
+) -> LaunchedDaemon<'env> {
     let mut command = env.process_command(COLLIE);
     command
         .env(BROWSERS_PATH_VARIABLE, browsers)
         .args(["daemon", "launched"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let proc = env.spawn(&mut command).unwrap();
+    let process = env.spawn(&mut command).unwrap();
     let mut ready_line = String::new();
-    BufReader::new(proc.child().stdout.take().unwrap())
+    BufReader::new(process.child().stdout.take().unwrap())
         .read_line(&mut ready_line)
         .unwrap();
     let _runtime: RuntimeFile = serde_json::from_str(&ready_line).unwrap();
-    proc
+    LaunchedDaemon { env, process }
 }
 
 /// Writes an Operator policy setting `politeness.sharing = "per_daemon"` so

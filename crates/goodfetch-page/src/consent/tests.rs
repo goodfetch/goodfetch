@@ -9434,3 +9434,236 @@ fn eval_toctou_replies_paused_and_pending_handoff_marks_armed_only_on_completion
         }
     });
 }
+
+/// Regression for R8 B2 (#1615): when a consent runner click or state-changing
+/// main-world eval triggers an immediate same-page reload that moves the
+/// originating loader into `past_loaders` (and destroys the eval context mid-
+/// flight), `consent_intervened` must STILL latch on the active page, while a
+/// late `Message::Outcome` naming that superseded loader stays rejected.
+///
+/// Covers: `story:6-255`
+#[test]
+fn click_and_eval_triggered_reload_still_latch_consent_intervened_when_loader_moves_to_past_loaders()
+ {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.played
+            .send(&[frame_navigated("loader-click-reload", WALL_URL)])
+            .await;
+        let create_1 = h.next_command().await;
+        assert_eq!(create_1["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_1, 72).await;
+
+        // 1. Click triggers immediate reload (`loader-after-click`), moving
+        //    `loader-click-reload` into `past_loaders` BEFORE `click()` returns `Landed`.
+        h.played
+            .send(&[binding_called(
+                72,
+                &json!({ "kind": "click", "id": 1, "handle": 7 }),
+            )])
+            .await;
+        let mut saw_click_answer = false;
+        let mut reloaded_after_click = false;
+        let mut started_73 = false;
+        while !saw_click_answer || !started_73 {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str() {
+                Some("Runtime.evaluate") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "result": { "type": "object", "objectId": "guard-handle-7" } }),
+                        )])
+                        .await;
+                }
+                Some("Input.dispatchMouseEvent") => {
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                Some("Page.createIsolatedWorld") => {
+                    h.answer_bind_and_start(&cmd, 73).await;
+                    started_73 = true;
+                }
+                Some("Runtime.callFunctionOn") => {
+                    let decl = cmd["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if decl.contains("this.check(") {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "value": { "state": "armed", "x": 120.0, "y": 240.0 } } }),
+                            )])
+                            .await;
+                    } else if decl.contains("this.disarm()") {
+                        assert!(!reloaded_after_click);
+                        reloaded_after_click = true;
+                        // Simulate reload committing `loader-after-click` while click disarm is in flight.
+                        h.played
+                            .send(&[frame_navigated(
+                                "loader-after-click",
+                                "https://consent.test/after-click",
+                            )])
+                            .await;
+                        let create_2 = h.next_command().await;
+                        assert_eq!(create_2["method"], "Page.createIsolatedWorld");
+                        h.answer_bind_and_start(&create_2, 73).await;
+                        started_73 = true;
+                        assert_eq!(
+                            h.walls.current_loader().as_deref(),
+                            Some("loader-after-click"),
+                            "loader-click-reload must already be in past_loaders before disarm answers"
+                        );
+                        // Context destroyed by the reload -> `guard::landed_on` treats as `Landed`.
+                        h.played
+                            .send(&[json!({
+                                "id": cmd["id"],
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Execution context was destroyed.",
+                                },
+                            })])
+                            .await;
+                    } else if decl.contains("function answer(") {
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["id"], json!(1));
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["value"], json!(true));
+                        saw_click_answer = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    } else {
+                        panic!("unexpected callFunctionOn in click reload test: {cmd}");
+                    }
+                }
+                other => panic!("unexpected CDP command in click reload test: {other:?} ({cmd})"),
+            }
+        }
+        assert!(
+            h.walls.take_consent_intervened(),
+            "click-triggered reload moving loader into past_loaders must still arm consent_intervened"
+        );
+
+        // Stale `Message::Outcome(Refused)` from the superseded context must stay rejected.
+        h.played
+            .send(&[binding_called(
+                72,
+                &json!({
+                    "kind": "outcome",
+                    "url": WALL_URL,
+                    "action": "refused",
+                    "rule": "Onetrust",
+                }),
+            )])
+            .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !h.walls.take_consent_intervened(),
+            "stale Outcome naming a superseded loader must not arm consent_intervened"
+        );
+
+        // 2. State-changing main-world eval whose context is destroyed mid-eval
+        //    by its own reload must still arm `consent_intervened`.
+        h.played
+            .send(&[binding_called(
+                73,
+                &json!({
+                    "kind": "eval",
+                    "id": 2,
+                    "snippet": "EVAL_COOKIEBOT_3",
+                    "code": "Cookiebot.decline()",
+                }),
+            )])
+            .await;
+        let mut saw_eval_answer = false;
+        let mut started_74 = false;
+        while !saw_eval_answer || !started_74 {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str() {
+                Some("Runtime.evaluate") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "result": { "type": "object", "objectId": "isolated-doc-73" } }),
+                        )])
+                        .await;
+                }
+                Some("DOM.describeNode") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "node": { "nodeId": 1, "backendNodeId": 42, "nodeType": 9, "nodeName": "#document", "localName": "", "nodeValue": "" } }),
+                        )])
+                        .await;
+                }
+                Some("DOM.resolveNode") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "object": { "type": "object", "objectId": "main-doc-73" } }),
+                        )])
+                        .await;
+                }
+                Some("Runtime.releaseObject") => {
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                Some("Runtime.callFunctionOn") => {
+                    let decl = cmd["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if decl.contains("Cookiebot.decline()") {
+                        // Simulate reload committing `loader-after-eval` while main-world
+                        // eval is in flight so `loader-after-click` moves into `past_loaders`
+                        // before `Runtime.callFunctionOn` fails with context destroyed.
+                        h.played
+                            .send(&[frame_navigated(
+                                "loader-after-eval",
+                                "https://consent.test/after-eval",
+                            )])
+                            .await;
+                        let create_3 = h.next_command().await;
+                        assert_eq!(create_3["method"], "Page.createIsolatedWorld");
+                        h.answer_bind_and_start(&create_3, 74).await;
+                        started_74 = true;
+                        assert_eq!(
+                            h.walls.current_loader().as_deref(),
+                            Some("loader-after-eval"),
+                            "loader-after-click must already be in past_loaders before eval fails"
+                        );
+                        h.played
+                            .send(&[json!({
+                                "id": cmd["id"],
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Execution context was destroyed.",
+                                },
+                            })])
+                            .await;
+                    } else if decl.contains("function answer(") {
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["id"], json!(2));
+                        saw_eval_answer = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    } else {
+                        panic!("unexpected callFunctionOn in eval reload test: {cmd}");
+                    }
+                }
+                other => panic!("unexpected CDP command in eval reload test: {other:?} ({cmd})"),
+            }
+        }
+        assert!(
+            h.walls.take_consent_intervened(),
+            "state-changing main-world eval destroyed mid-eval by reload must arm consent_intervened"
+        );
+
+        h.finish().await;
+    });
+}

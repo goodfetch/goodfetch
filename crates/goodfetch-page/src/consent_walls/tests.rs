@@ -714,23 +714,34 @@ fn verdict_for_until_returns_retired_immediately_for_superseded_loader_and_prese
     });
 }
 
-/// The `consent_intervened` sticky latch (#1615) stays false across promptless
-/// `settled_for`, latches true on `mark_consent_intervened` until consumed by
-/// `take_consent_intervened`, and clears on spare release (`new_document`) and
-/// page close (`close`).
+/// The `consent_intervened` sticky latch (#1615) stays false while detached or
+/// across promptless `settled_for`, latches true under lock on
+/// `mark_consent_intervened_for` (current loader only) and
+/// `mark_consent_intervened_if_active` (including after a reload moves the
+/// prior loader to `past_loaders`), and clears on spare release
+/// (`new_document`), spare resume (`resume_from_spare`), and page close
+/// (`close`).
 ///
 /// Covers: `story:6-255`
 #[test]
 fn consent_intervened_latch_stays_clear_on_promptless_settle_and_resets_on_take_release_close() {
     let walls = Walls::default();
     walls.navigated("loader-1");
+    walls.mark_consent_intervened_if_active();
+    walls.mark_consent_intervened_for("loader-1");
+    assert!(
+        !walls.take_consent_intervened(),
+        "detached runner must never arm consent_intervened"
+    );
+
+    walls.attach_runner();
     walls.settled_for("loader-1");
     assert!(
         !walls.take_consent_intervened(),
         "promptless settle must never arm consent_intervened"
     );
 
-    walls.mark_consent_intervened();
+    walls.mark_consent_intervened_for("loader-1");
     assert!(
         walls.take_consent_intervened(),
         "first take must observe intervention"
@@ -740,17 +751,49 @@ fn consent_intervened_latch_stays_clear_on_promptless_settle_and_resets_on_take_
         "second take must observe cleared latch"
     );
 
-    walls.mark_consent_intervened();
+    // Reload moves `loader-1` into `past_loaders`: outcome-scoped marking for
+    // `loader-1` is rejected, while active-page click/eval marking still arms.
+    walls.navigated("loader-2");
+    walls.mark_consent_intervened_for("loader-1");
+    assert!(
+        !walls.take_consent_intervened(),
+        "superseded loader must not arm consent_intervened via mark_consent_intervened_for"
+    );
+    walls.mark_consent_intervened_if_active();
+    assert!(
+        walls.take_consent_intervened(),
+        "active page must arm consent_intervened via mark_consent_intervened_if_active after reload"
+    );
+
+    walls.mark_consent_intervened_for("loader-2");
     walls.new_document();
     assert!(
         !walls.take_consent_intervened(),
         "spare release must clear consent_intervened"
     );
+    walls.mark_consent_intervened_if_active();
+    walls.mark_consent_intervened_for("loader-2");
+    assert!(
+        !walls.take_consent_intervened(),
+        "parked spare must reject consent_intervened marking"
+    );
 
-    walls.mark_consent_intervened();
+    walls.resume_from_spare();
+    assert!(
+        !walls.take_consent_intervened(),
+        "resume_from_spare must leave consent_intervened clear"
+    );
+    walls.navigated("loader-3");
+    walls.mark_consent_intervened_for("loader-3");
     walls.close();
     assert!(
         !walls.take_consent_intervened(),
         "close must clear consent_intervened"
+    );
+    walls.mark_consent_intervened_if_active();
+    walls.mark_consent_intervened_for("loader-3");
+    assert!(
+        !walls.take_consent_intervened(),
+        "closed page must reject consent_intervened marking"
     );
 }

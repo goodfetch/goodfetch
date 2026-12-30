@@ -1100,7 +1100,9 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
                 outcome.action,
                 Action::Accepted | Action::Refused | Action::Hidden
             ) {
-                shared.walls.mark_consent_intervened();
+                shared
+                    .walls
+                    .mark_consent_intervened_for(&frame.navigation.loader_id);
             }
             let top_wall = if !main(shared, &frame)
                 && matches!(outcome.action, Action::Wall | Action::Accepted)
@@ -1434,8 +1436,8 @@ async fn answer_click(shared: &Shared, frame: &Frame, handle: u64) -> Value {
     }
     match click(shared, frame, handle).await {
         ClickOutcome::Landed => {
-            if frame_navigation_live(shared, frame) {
-                shared.walls.mark_consent_intervened();
+            if frame.navigation.page_id == *shared.page_id.borrow() {
+                shared.walls.mark_consent_intervened_if_active();
             }
             shared.navigation_provenance.record_witness(
                 &frame.navigation,
@@ -1459,11 +1461,14 @@ async fn answer_eval(shared: &Shared, frame: &Frame, snippet: String, code: Stri
         return json!("paused");
     }
     let eval_result = main_world(shared, frame, &code).await;
-    if eval_result.is_ok()
-        && is_vendor_state_changing_snippet(&snippet)
-        && frame_navigation_live(shared, frame)
+    if is_vendor_state_changing_snippet(&snippet)
+        && (eval_result.is_ok()
+            || eval_result
+                .as_ref()
+                .is_err_and(|err| shared.cdp.is_frame_gone(Some(&frame.session), err)))
+        && frame.navigation.page_id == *shared.page_id.borrow()
     {
-        shared.walls.mark_consent_intervened();
+        shared.walls.mark_consent_intervened_if_active();
     }
     let ran = eval_result.unwrap_or(false);
     if ran {

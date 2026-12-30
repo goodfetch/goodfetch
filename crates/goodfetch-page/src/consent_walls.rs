@@ -193,10 +193,10 @@ impl Walls {
     /// `lock_on_drop` so teardown or `Drop` guards unwinding past an
     /// interrupted lock never double-panic (ADR 0148).
     pub(crate) fn close(&self) {
-        self.0.consent_intervened.store(false, Ordering::Release);
         if let Some(mut page) = self.0.page.lock_on_drop() {
             page.runner_active = false;
             page.clear_document();
+            self.0.consent_intervened.store(false, Ordering::Release);
         }
         self.0.changed.notify_waiters();
     }
@@ -259,11 +259,27 @@ impl Walls {
         self.0.changed.notify_waiters();
     }
 
-    /// Records that the Consent prompt runner actually intervened (`Click`,
-    /// state-changing `Eval`, or `Outcome(Accepted | Refused | Hidden)`) on
-    /// any frame (main or child `<iframe>`) of this page (#1615).
-    pub(crate) fn mark_consent_intervened(&self) {
-        self.0.consent_intervened.store(true, Ordering::Release);
+    /// Records that the Consent prompt runner intervened via a landed click or
+    /// state-changing main-world eval while the runner is active and the page
+    /// is not parked in the Spare pool, without rejecting a loader that moved
+    /// into `past_loaders` because the intervention itself triggered a reload
+    /// or navigation on the same request (#1615).
+    pub(crate) fn mark_consent_intervened_if_active(&self) {
+        let page = self.lock();
+        if page.runner_active && !page.parked_spare {
+            self.0.consent_intervened.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records that the Consent prompt runner reported an intervening outcome
+    /// (`Accepted | Refused | Hidden`) for `loader`, rejecting stale outcomes
+    /// once `loader` was superseded (`past_loaders`), parked in the Spare
+    /// pool, or closed (#1615).
+    pub(crate) fn mark_consent_intervened_for(&self, loader: &str) {
+        let page = self.lock();
+        if page.runner_active && !page.parked_spare && !page.is_past(loader) {
+            self.0.consent_intervened.store(true, Ordering::Release);
+        }
     }
 
     /// Returns whether the Consent prompt runner intervened since the last
@@ -274,9 +290,12 @@ impl Walls {
 
     /// Resumes a Spare page for its next request (ADR 0143), leaving prior
     /// loaders in `past_loaders` so stale events from the earlier request's
-    /// document remain rejected.
+    /// document remain rejected, and ensuring the intervention latch starts
+    /// cleared (#1615).
     pub(crate) fn resume_from_spare(&self) {
-        self.lock().parked_spare = false;
+        let mut page = self.lock();
+        page.parked_spare = false;
+        self.0.consent_intervened.store(false, Ordering::Release);
     }
 
     /// Whether `consent::listen` may accept binding messages for `loader`:

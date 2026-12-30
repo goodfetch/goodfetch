@@ -5028,15 +5028,16 @@ async fn capture_pool_page_staged(
 /// Captures and persists a crawl pool page's state using [`StagedPoolCapture`],
 /// committing `saved.storage`, `saved.pending_departed` removals, and
 /// `saved.latest_observation` only when [`finish_pool_state_write`] returns
-/// `true` (#1615).
+/// `true` (#1615). Returns `true` only when the capture succeeded and was
+/// persisted.
 async fn persist_staged_pool_page(
     open: &Session,
     page: &OpenPage,
     saved: &mut SavedState,
     kind: &str,
-) {
+) -> bool {
     let Ok(staged) = capture_pool_page_staged(open, page, saved).await else {
-        return;
+        return false;
     };
     if finish_pool_state_write(
         open,
@@ -5053,6 +5054,9 @@ async fn persist_staged_pool_page(
             saved.pending_departed.remove(&departed);
         }
         saved.latest_observation = staged.to_persist;
+        true
+    } else {
+        false
     }
 }
 
@@ -5889,11 +5893,11 @@ impl Sessions {
     ) -> Option<(OpenPage, Arc<Session>)> {
         let page = self.index.page(page_id)?;
         let open = self.index.session(&page.session)?;
+        let page_state_ok = page.life.open() || (allow_navigating && page.life.navigating());
         if !open.life.pooled()
             || !should_persist_session(&open)
-            || !page.life.open()
+            || !page_state_ok
             || page.driver.is_lost()
-            || (!allow_navigating && page.life.navigating())
         {
             return None;
         }
@@ -5953,7 +5957,7 @@ impl Sessions {
                     .await;
                 }
                 PoolNavigationObservation::UnknownNeedsCapture => {
-                    persist_staged_pool_page(&open, &page, &mut saved, "navigation").await;
+                    let _ = persist_staged_pool_page(&open, &page, &mut saved, "navigation").await;
                 }
             }
         })
@@ -5996,23 +6000,24 @@ impl Sessions {
 
     /// Captures and persists a crawl pool Session's cookies and current-origin
     /// `localStorage` from `page_id` to `pool_session_state` (ADRs 0056, 0092;
-    /// #1615). Triggered only on cookie/storage mutations (`Set-Cookie`
+    /// #1615). Returns `true` only when the capture succeeded and was
+    /// persisted. Triggered only on cookie/storage mutations (`Set-Cookie`
     /// responses, `page.evaluate`, `page.local_storage` writes, gestures,
     /// program `page.goto`, and login-recovery success), issuing zero CDP
     /// commands on clean/anonymous pool page releases (ADR 0140, ADR 0143).
     pub(crate) fn persist_pool_page_state<'a>(
         &'a self,
         page_id: &'a PageId,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let Some((page, open)) = self.persistable_pool_page(page_id, false) else {
-                return;
+                return false;
             };
             let mut saved = open.saved_state.lock().await;
             if !open.life.serves() {
-                return;
+                return false;
             }
-            persist_staged_pool_page(&open, &page, &mut saved, "page").await;
+            persist_staged_pool_page(&open, &page, &mut saved, "page").await
         })
     }
 

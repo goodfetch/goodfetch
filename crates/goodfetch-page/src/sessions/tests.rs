@@ -11461,12 +11461,45 @@ mod r6_nav_persistence {
     };
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::sync::Notify;
 
     use crate::blocks::NoBlocks;
     use crate::cdp::launch::Launcher;
-    use crate::page_value::{HeldPlace, PageOpening, PooledSession, ProgramPages};
+    use crate::page_value::{
+        BrowserPages, HandlerPages, HeldPlace, Observer, PageOpening, PageValue, PooledSession,
+        ReleaseOptions,
+    };
     use crate::pages::build_contribution_and_pages;
     use crate::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct CapturingPages {
+        opener: Arc<std::sync::OnceLock<Arc<dyn BrowserPages>>>,
+    }
+
+    impl HandlerPages for CapturingPages {
+        fn value(
+            &self,
+            _run: &RunId,
+            _session: &SessionId,
+            _opening: PageOpening<'_>,
+        ) -> PageValue {
+            PageValue::empty()
+        }
+
+        fn observer(
+            &self,
+            _run: &RunId,
+            _session: &SessionId,
+            _opening: PageOpening<'_>,
+        ) -> Option<Observer> {
+            None
+        }
+
+        fn opened(&self, pages: Arc<dyn BrowserPages>) {
+            let _ = self.opener.set(pages);
+        }
+    }
 
     const POOL_COL: SecretColumn = SecretColumn {
         table: "pool_session_state",
@@ -11499,6 +11532,7 @@ mod r6_nav_persistence {
         ConsentDetectingStalePreConsent,
         LateMainSettledStalePreConsent,
         ChildIframeCmpStalePreConsent,
+        NavigatingWithSetCookieAndRefused,
         Unreadable,
         WorldGone,
     }
@@ -11515,8 +11549,14 @@ mod r6_nav_persistence {
         /// runs (simulating a late CMP settling after `page.goto` before the
         /// next `opened()` call).
         inject_late_cmp_on_html: Option<(bool, u64)>,
+        /// When true, `READ_PAGE_STORAGE` returns a CDP error so full
+        /// `persist_pool_page_state` fails and `Opener::release` must fall back
+        /// to cookie-only capture.
+        fail_read_storage: bool,
         /// Barrier IDs whose consent `answer()` has been received over CDP.
         answered_barriers: BTreeSet<u64>,
+        /// Woken whenever `child_ctx_id` is recorded or a barrier is answered.
+        event_notify: Arc<Notify>,
         get_cookies_calls: usize,
         read_storage_calls: usize,
         next_loader_seq: u64,
@@ -11534,7 +11574,9 @@ mod r6_nav_persistence {
                 consent_ctx_id: None,
                 child_ctx_id: None,
                 inject_late_cmp_on_html: None,
+                fail_read_storage: false,
                 answered_barriers: BTreeSet::new(),
+                event_notify: Arc::new(Notify::new()),
                 get_cookies_calls: 0,
                 read_storage_calls: 0,
                 next_loader_seq: 0,
@@ -11655,6 +11697,26 @@ mod r6_nav_persistence {
         panic!("timed out waiting for active Human pause");
     }
 
+    async fn wait_for_nav_event(
+        state: &Arc<Mutex<FakeNavState>>,
+        mut ready: impl FnMut(&FakeNavState) -> bool,
+        what: &str,
+    ) {
+        let notify = Arc::clone(&state.lock().event_notify);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ready(&state.lock()) {
+                return;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+    }
+
     fn start_fake_nav_cdp(state: &Arc<Mutex<FakeNavState>>) -> CertifiedFakeCdpWs {
         let hook_state = Arc::clone(state);
         CertifiedFakeCdpWs::start_with_hook(
@@ -11734,10 +11796,31 @@ mod r6_nav_persistence {
                                             "encodedDataLength": 32.0,
                                             "securityState": "secure",
                                         },
-                                        "hasExtraInfo": false,
+                                        "hasExtraInfo": matches!(
+                                            st.mode,
+                                            PageCheckBehavior::NavigatingWithSetCookieAndRefused
+                                        ),
                                         "frameId": frame_id,
                                     }
                                 }),
+                            ];
+                            if matches!(
+                                st.mode,
+                                PageCheckBehavior::NavigatingWithSetCookieAndRefused
+                            ) {
+                                messages.push(json!({
+                                    "method": "Network.responseReceivedExtraInfo",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "requestId": loader,
+                                        "blockedCookies": [],
+                                        "headers": { "set-cookie": "nav_sc=yes; Path=/; Secure" },
+                                        "resourceIPAddressSpace": "Public",
+                                        "statusCode": 200,
+                                    }
+                                }));
+                            }
+                            messages.extend([
                                 json!({
                                     "method": "Network.loadingFinished",
                                     "sessionId": sid,
@@ -11765,7 +11848,7 @@ mod r6_nav_persistence {
                                         "type": "Navigation",
                                     }
                                 }),
-                            ];
+                            ]);
                             if matches!(
                                 st.mode,
                                 PageCheckBehavior::ChildIframeCmpStalePreConsent
@@ -11792,43 +11875,48 @@ mod r6_nav_persistence {
                                     }
                                 }));
                             }
-                            messages.extend([
-                                json!({
-                                    "method": "Page.domContentEventFired",
-                                    "sessionId": sid,
-                                    "params": { "timestamp": 1.2 }
-                                }),
-                                json!({
-                                    "method": "Page.lifecycleEvent",
-                                    "sessionId": sid,
-                                    "params": {
-                                        "frameId": frame_id,
-                                        "loaderId": loader,
-                                        "name": "DOMContentLoaded",
-                                        "timestamp": 1.2,
-                                    }
-                                }),
-                                json!({
-                                    "method": "Page.loadEventFired",
-                                    "sessionId": sid,
-                                    "params": { "timestamp": 1.25 }
-                                }),
-                                json!({
-                                    "method": "Page.lifecycleEvent",
-                                    "sessionId": sid,
-                                    "params": {
-                                        "frameId": frame_id,
-                                        "loaderId": loader,
-                                        "name": "load",
-                                        "timestamp": 1.25,
-                                    }
-                                }),
-                                json!({
-                                    "id": id,
-                                    "sessionId": sid,
-                                    "result": { "frameId": frame_id, "loaderId": loader }
-                                }),
-                            ]);
+                            if !matches!(
+                                st.mode,
+                                PageCheckBehavior::NavigatingWithSetCookieAndRefused
+                            ) {
+                                messages.extend([
+                                    json!({
+                                        "method": "Page.domContentEventFired",
+                                        "sessionId": sid,
+                                        "params": { "timestamp": 1.2 }
+                                    }),
+                                    json!({
+                                        "method": "Page.lifecycleEvent",
+                                        "sessionId": sid,
+                                        "params": {
+                                            "frameId": frame_id,
+                                            "loaderId": loader,
+                                            "name": "DOMContentLoaded",
+                                            "timestamp": 1.2,
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "Page.loadEventFired",
+                                        "sessionId": sid,
+                                        "params": { "timestamp": 1.25 }
+                                    }),
+                                    json!({
+                                        "method": "Page.lifecycleEvent",
+                                        "sessionId": sid,
+                                        "params": {
+                                            "frameId": frame_id,
+                                            "loaderId": loader,
+                                            "name": "load",
+                                            "timestamp": 1.25,
+                                        }
+                                    }),
+                                ]);
+                            }
+                            messages.push(json!({
+                                "id": id,
+                                "sessionId": sid,
+                                "result": { "frameId": frame_id, "loaderId": loader }
+                            }));
                             CdpPipeAction::Respond {
                                 messages,
                                 close_transport: false,
@@ -11841,6 +11929,7 @@ mod r6_nav_persistence {
                             let mut st = hook_state.lock();
                             let ctx_id = 9000 + i64::try_from(st.next_loader_seq).unwrap_or(0);
                             st.child_ctx_id = Some(ctx_id);
+                            st.event_notify.notify_waiters();
                             CdpPipeAction::Respond {
                                 messages: vec![json!({
                                     "id": id,
@@ -11997,6 +12086,41 @@ mod r6_nav_persistence {
                                             "executionContextId": ctx_id,
                                         }
                                     }));
+                                } else if !is_child
+                                    && matches!(
+                                        st.mode,
+                                        PageCheckBehavior::NavigatingWithSetCookieAndRefused
+                                    )
+                                {
+                                    messages.push(json!({
+                                        "method": "Runtime.bindingCalled",
+                                        "sessionId": sid,
+                                        "params": {
+                                            "name": "__goodfetch_consent__",
+                                            "payload": json!({
+                                                "kind": "outcome",
+                                                "url": url,
+                                                "action": "refused",
+                                                "rule": "nav-refused-cmp",
+                                            })
+                                            .to_string(),
+                                            "executionContextId": ctx_id,
+                                        }
+                                    }));
+                                    messages.push(json!({
+                                        "method": "Runtime.bindingCalled",
+                                        "sessionId": sid,
+                                        "params": {
+                                            "name": "__goodfetch_consent__",
+                                            "payload": json!({
+                                                "kind": "sheet",
+                                                "id": 83,
+                                                "text": "",
+                                            })
+                                            .to_string(),
+                                            "executionContextId": ctx_id,
+                                        }
+                                    }));
                                 } else if is_child
                                     && matches!(
                                         st.mode,
@@ -12056,6 +12180,7 @@ mod r6_nav_persistence {
                                 })];
                                 if let Some(barrier_id) = answer_id {
                                     st.answered_barriers.insert(barrier_id);
+                                    st.event_notify.notify_waiters();
                                     if barrier_id == 77
                                         && matches!(
                                             st.mode,
@@ -12081,7 +12206,8 @@ mod r6_nav_persistence {
                             }
                             if decl.contains("function pageCheck(") {
                                 match st.mode {
-                                    PageCheckBehavior::CleanObserved => {
+                                    PageCheckBehavior::NavigatingWithSetCookieAndRefused
+                                    | PageCheckBehavior::CleanObserved => {
                                         return CdpPipeAction::Respond {
                                             messages: vec![json!({
                                                 "id": id,
@@ -12366,6 +12492,19 @@ mod r6_nav_persistence {
                             }
                             if decl.contains("Object.entries(localStorage)") {
                                 st.read_storage_calls += 1;
+                                if st.fail_read_storage {
+                                    return CdpPipeAction::Respond {
+                                        messages: vec![json!({
+                                            "id": id,
+                                            "sessionId": sid,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "Execution context was destroyed."
+                                            }
+                                        })],
+                                        close_transport: false,
+                                    };
+                                }
                                 let items: Vec<Value> = st
                                     .storage_items
                                     .iter()
@@ -12409,17 +12548,84 @@ mod r6_nav_persistence {
         rt.block_on(async {
             let clock = Clock::system();
             let launcher = Launcher::cdp_endpoint(fake.url(), None);
+            let capturing = CapturingPages::default();
             let (page_contrib, pages) = build_contribution_and_pages(
                 (Vec::new(), launcher),
-                ProgramPages,
+                capturing.clone(),
                 Arc::new(NoBlocks),
             );
             let pages_for_handler = pages.clone();
+            let opener_for_handler = Arc::clone(&capturing.opener);
             let test_contrib = Contribution::new("test-r6-nav").with_handler(Handler::new(
                 &R6_OPEN_POOL_PAGE,
                 move |params: Value, context: CallContext| {
                     let pages = pages_for_handler.clone();
+                    let opener_cell = Arc::clone(&opener_for_handler);
                     async move {
+                        if params
+                            .get("close_opener")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || params
+                                .get("release_opener")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        {
+                            let page_id = PageId(params["page_id"].as_str().unwrap().to_owned());
+                            let read_pool = params["read_pool"].as_str().unwrap();
+                            let page = pages.sessions.page(&page_id).await?;
+                            let was_navigating = page.life.navigating();
+                            let run = Arc::clone(&page.run);
+                            drop(page);
+                            let opener = Arc::clone(
+                                opener_cell
+                                    .get()
+                                    .expect("Opener captured via HandlerPages::opened"),
+                            );
+                            if params
+                                .get("close_opener")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                opener.close(&page_id).await;
+                            } else {
+                                opener
+                                    .release(
+                                        &page_id,
+                                        ReleaseOptions {
+                                            reuse: false,
+                                            ..ReleaseOptions::default()
+                                        },
+                                    )
+                                    .await;
+                            }
+                            run.state.write(|_| Ok(())).await.unwrap();
+                            let key = read_pool.to_owned();
+                            let sealed: Option<Sealed> = run
+                                .state
+                                .read(move |conn| {
+                                    use rusqlite::OptionalExtension as _;
+                                    conn.prepare_cached(
+                                        "SELECT state FROM pool_session_state WHERE pool_id = ?1",
+                                    )?
+                                    .query_row(rusqlite::params![key], |row| row.get(0))
+                                    .optional()
+                                })
+                                .await
+                                .unwrap();
+                            let persisted = match sealed {
+                                Some(blob) => {
+                                    let bytes =
+                                        run.keys.open(&POOL_COL, read_pool, &blob).await.unwrap();
+                                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                                }
+                                None => Value::Null,
+                            };
+                            return Ok::<Value, CallError>(json!({
+                                "was_navigating": was_navigating,
+                                "persisted": persisted,
+                            }));
+                        }
                         if let Some(read_pool) = params.get("read_pool").and_then(Value::as_str) {
                             let page_id = PageId(params["page_id"].as_str().unwrap().to_owned());
                             let page = pages.sessions.page(&page_id).await?;
@@ -13025,11 +13231,9 @@ mod r6_nav_persistence {
     }
 
     /// Regression for R7 Blocker 2 (#1615): late main-frame CMP settlement and
-    /// child `<iframe>` CMP settlement (both during `page.goto` with stale
-    /// pre-consent `PoolStateRead::Observed` and after `page.goto` before
-    /// `opened()`) must persist post-consent cookies & `localStorage` without
-    /// stale pre-consent overwrite, and a subsequent clean `"settled"` page
-    /// must not pay an extra capture.
+    /// child `<iframe>` CMP settlement during `page.goto` with stale
+    /// pre-consent `PoolStateRead::Observed` must persist post-consent cookies
+    /// & `localStorage` without stale pre-consent overwrite.
     ///
     /// Covers: `story:6-255`
     #[test]
@@ -13160,127 +13364,294 @@ mod r6_nav_persistence {
                 read_iframe["result"]["saved_storage"]
             );
 
-            // 3. Late async CMP settling AFTER `page.goto` returned, BEFORE `opened()`
-            //    (tested for both main frame and child `<iframe>`), followed by a clean
-            //    `page.content` call asserting the latch was consumed cleanly.
-            for (is_child, pool_late, url, domain, cookie_name, stage_val, barrier_id) in [
-                (
-                    false,
-                    "r7-after-goto-main.session-1",
-                    "https://after-goto-main.test/",
-                    "after-goto-main.test",
-                    "cmp_after_goto_main",
-                    "post_after_goto_main",
-                    81_u64,
-                ),
-                (
-                    true,
-                    "r7-after-goto-iframe.session-1",
-                    "https://after-goto-iframe.test/",
-                    "after-goto-iframe.test",
-                    "cmp_after_goto_iframe",
-                    "post_after_goto_iframe",
-                    82_u64,
-                ),
-            ] {
-                {
-                    let mut st = state_driver.lock();
-                    st.mode = PageCheckBehavior::CleanSettledObserved;
-                    st.cookies.clear();
-                    st.storage_items.clear();
-                    st.post_consent_cookies =
-                        vec![FakeNavState::make_cookie(cookie_name, "yes", domain)];
-                    st.post_consent_storage = vec![("stage".to_owned(), stage_val.to_owned())];
-                    st.child_ctx_id = None;
-                    st.inject_late_cmp_on_html = Some((is_child, barrier_id));
-                }
-                let opened_late = client
-                    .call(
-                        "test.r6_open_pool_page",
-                        &json!({ "run_id": run_id, "pool_id": pool_late }),
-                    )
-                    .await;
-                let page_late = opened_late["result"]["page_id"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-                let goto_late = client
-                    .call("page.goto", &json!({ "page_id": page_late, "url": url }))
-                    .await;
-                assert!(goto_late.get("error").is_none(), "{goto_late}");
-                if is_child {
-                    // Wait deterministically for the child iframe's runner to start.
-                    for _ in 0..200 {
-                        if state_driver.lock().child_ctx_id.is_some() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    assert!(
-                        state_driver.lock().child_ctx_id.is_some(),
-                        "child iframe context must start before late CMP injection"
-                    );
-                }
-                // `page.content` #1 runs `opened()` (before late CMP), then `DOM.getOuterHTML`
-                // injects the late CMP outcome + settled + sheet barrier.
-                let content_1 = client
-                    .call("page.content", &json!({ "page_id": page_late }))
-                    .await;
-                assert!(content_1.get("error").is_none(), "{content_1}");
-                for _ in 0..200 {
-                    if state_driver.lock().answered_barriers.contains(&barrier_id) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                assert!(
-                    state_driver.lock().answered_barriers.contains(&barrier_id),
-                    "consent listener must process late CMP outcome before opened()"
-                );
-                // `page.content` #2 enters `opened()` -> `consent_verdict(ConsentObserved::None)`
-                // and must persist the post-consent cookies & localStorage.
-                let content_2 = client
-                    .call("page.content", &json!({ "page_id": page_late }))
-                    .await;
-                assert!(content_2.get("error").is_none(), "{content_2}");
-                let read_late = client
-                    .call(
-                        "test.r6_open_pool_page",
-                        &json!({ "page_id": page_late, "read_pool": pool_late }),
-                    )
-                    .await;
-                let persisted_late = &read_late["result"]["persisted"];
-                assert!(
-                    persisted_late["cookies"].as_array().is_some_and(|c| c
-                        .iter()
-                        .any(|x| x["name"] == json!(cookie_name) && x["value"] == json!("yes"))),
-                    "R7 late CMP before opened() (is_child={is_child}) must persist cookie: {persisted_late}"
-                );
-                let expected_origin = url.trim_end_matches('/');
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_id }))
+                .await;
+            client.close().await;
+        });
+    }
+
+    /// Regression for R7 Blocker 2 / R8 B3 (#1615): late async CMP settling
+    /// AFTER `page.goto` returned, BEFORE `opened()` (parameterized over main
+    /// frame and child `<iframe>`), persists post-consent cookies &
+    /// `localStorage` and consumes the latch so a subsequent clean
+    /// `page.content` emits zero capture CDP commands.
+    ///
+    /// Covers: `story:6-255`
+    #[rstest::rstest]
+    #[case::main_frame(false, "main", 81, 66)]
+    #[case::child_iframe(true, "iframe", 82, 67)]
+    fn pool_nav_late_cmp_after_goto_before_opened_persists_and_consumes_latch(
+        #[case] is_child: bool,
+        #[case] label: &str,
+        #[case] barrier_id: u64,
+        #[case] seed: u64,
+    ) {
+        let pool_late = format!("r7-after-goto-{label}.session-1");
+        let url = format!("https://after-goto-{label}.test/");
+        let domain = format!("after-goto-{label}.test");
+        let cookie_name = format!("cmp_after_goto_{label}");
+        let stage_val = format!("post_after_goto_{label}");
+
+        let mut init = FakeNavState::new(PageCheckBehavior::CleanSettledObserved);
+        init.post_consent_cookies = vec![FakeNavState::make_cookie(&cookie_name, "yes", &domain)];
+        init.post_consent_storage = vec![("stage".to_owned(), stage_val.clone())];
+        init.inject_late_cmp_on_html = Some((is_child, barrier_id));
+        let state = Arc::new(Mutex::new(init));
+        let state_driver = Arc::clone(&state);
+
+        run_with_nav_engine(&state, seed, |mut client| async move {
+            let run_id = format!("r7-b2-after-goto-{label}");
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let opened_late = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_late }),
+                )
+                .await;
+            let page_late = opened_late["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let goto_late = client
+                .call("page.goto", &json!({ "page_id": page_late, "url": url }))
+                .await;
+            assert!(goto_late.get("error").is_none(), "{goto_late}");
+            if is_child {
+                wait_for_nav_event(
+                    &state_driver,
+                    |st| st.child_ctx_id.is_some(),
+                    "child iframe context to start before late CMP injection",
+                )
+                .await;
+            }
+            // `page.content` #1 runs `opened()` (before late CMP), then `DOM.getOuterHTML`
+            // injects the late CMP outcome + settled + sheet barrier.
+            let content_1 = client
+                .call("page.content", &json!({ "page_id": page_late }))
+                .await;
+            assert!(content_1.get("error").is_none(), "{content_1}");
+            wait_for_nav_event(
+                &state_driver,
+                |st| st.answered_barriers.contains(&barrier_id),
+                "consent listener to process late CMP outcome before opened()",
+            )
+            .await;
+            // `page.content` #2 enters `opened()` -> `consent_verdict(ConsentObserved::None)`
+            // and must persist the post-consent cookies & localStorage.
+            let content_2 = client
+                .call("page.content", &json!({ "page_id": page_late }))
+                .await;
+            assert!(content_2.get("error").is_none(), "{content_2}");
+            let read_late = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_late, "read_pool": pool_late }),
+                )
+                .await;
+            let persisted_late = &read_late["result"]["persisted"];
+            assert!(
+                persisted_late["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!(cookie_name) && x["value"] == json!("yes"))),
+                "R7 late CMP before opened() (is_child={is_child}) must persist cookie: {persisted_late}"
+            );
+            let expected_origin = url.trim_end_matches('/');
+            assert_eq!(
+                persisted_late["storage"],
+                json!([[expected_origin, [["stage", stage_val]]]]),
+                "R7 late CMP before opened() (is_child={is_child}) must persist localStorage: {persisted_late}"
+            );
+            // Subsequent `page.content` #3 must NOT capture again (latch consumed).
+            let (before_c, before_s) = {
+                let st = state_driver.lock();
+                (st.get_cookies_calls, st.read_storage_calls)
+            };
+            let content_3 = client
+                .call("page.content", &json!({ "page_id": page_late }))
+                .await;
+            assert!(content_3.get("error").is_none(), "{content_3}");
+            let (after_c, after_s) = {
+                let st = state_driver.lock();
+                (st.get_cookies_calls, st.read_storage_calls)
+            };
+            assert_eq!(
+                (after_c, after_s),
+                (before_c, before_s),
+                "R7 latch must be consumed so next clean opened() emits 0 capture CDP"
+            );
+
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_id }))
+                .await;
+            client.close().await;
+        });
+    }
+
+    /// Regression for R8 B1 (#1615): when `Set-Cookie` and Consent
+    /// `Outcome(Refused)` both arrive while the page is still `Navigating`,
+    /// `Opener::close` must fall back from skipped `persist_pool_page_state`
+    /// to `persist_pool_session_cookies_for_page` and persist the cookies, and
+    /// `Opener::release` must likewise fall back when full page-state capture
+    /// fails.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn pool_nav_set_cookie_and_consent_refused_while_navigating_persists_on_opener_close() {
+        let mut init = FakeNavState::new(PageCheckBehavior::NavigatingWithSetCookieAndRefused);
+        init.cookies
+            .push(FakeNavState::make_cookie("nav_sc", "yes", "nav-close.test"));
+        init.storage_items = vec![("nav_ls".to_owned(), "v1".to_owned())];
+        let state = Arc::new(Mutex::new(init));
+        let state_driver = Arc::clone(&state);
+
+        run_with_nav_engine(&state, 68, |mut client| async move {
+            let run_id = "r8-b1-nav-close";
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            // 1. `Set-Cookie` + `Outcome(Refused)` while `Navigating` -> `Opener::close`.
+            let pool_close = "r8-b1-close.session-1";
+            let opened = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_close }),
+                )
+                .await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_id = client
+                .start(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": "https://nav-close.test/page" }),
+                )
+                .await;
+            wait_for_nav_event(
+                &state_driver,
+                |st| st.answered_barriers.contains(&83),
+                "Outcome(Refused) barrier 83 while Navigating",
+            )
+            .await;
+
+            let closed = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({
+                        "page_id": page_id,
+                        "close_opener": true,
+                        "read_pool": pool_close,
+                    }),
+                )
+                .await;
+            assert!(closed.get("error").is_none(), "{closed}");
+            assert_eq!(
+                closed["result"]["was_navigating"],
+                json!(true),
+                "page must be in Navigating state when Opener::close runs"
+            );
+            let persisted = &closed["result"]["persisted"];
+            assert!(
+                persisted["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!("nav_sc") && x["value"] == json!("yes"))),
+                "R8 B1 Opener::close while Navigating must persist cookies via fallback: {persisted}"
+            );
+            {
+                let st = state_driver.lock();
                 assert_eq!(
-                    persisted_late["storage"],
-                    json!([[expected_origin, [["stage", stage_val]]]]),
-                    "R7 late CMP before opened() (is_child={is_child}) must persist localStorage: {persisted_late}"
+                    st.read_storage_calls, 0,
+                    "full page-state capture must be skipped while Navigating"
                 );
-                // Subsequent `page.content` #3 must NOT capture again (latch consumed).
-                let (before_c, before_s) = {
-                    let st = state_driver.lock();
-                    (st.get_cookies_calls, st.read_storage_calls)
-                };
-                let content_3 = client
-                    .call("page.content", &json!({ "page_id": page_late }))
-                    .await;
-                assert!(content_3.get("error").is_none(), "{content_3}");
-                let (after_c, after_s) = {
-                    let st = state_driver.lock();
-                    (st.get_cookies_calls, st.read_storage_calls)
-                };
                 assert_eq!(
-                    (after_c, after_s),
-                    (before_c, before_s),
-                    "R7 latch must be consumed so next clean opened() emits 0 capture CDP"
+                    st.get_cookies_calls, 1,
+                    "cookie-only fallback must run once on Opener::close"
                 );
             }
+            let goto_res = client.wait_for(goto_id).await;
+            assert!(
+                goto_res.get("error").is_some(),
+                "in-flight page.goto must end when Opener::close closes page: {goto_res}"
+            );
+
+            // 2. Open page where `consent_intervened` is armed and full capture
+            //    (`READ_PAGE_STORAGE`) fails -> `Opener::release` falls back to
+            //    cookie-only persistence inside `counted_as_releasing`.
+            {
+                let mut st = state_driver.lock();
+                st.mode = PageCheckBehavior::CleanSettledObserved;
+                st.cookies.clear();
+                st.storage_items.clear();
+                st.post_consent_cookies = vec![FakeNavState::make_cookie(
+                    "rel_sc",
+                    "yes",
+                    "rel-fallback.test",
+                )];
+                st.post_consent_storage = vec![("k".to_owned(), "v".to_owned())];
+                st.inject_late_cmp_on_html = Some((false, 84));
+                st.fail_read_storage = true;
+                st.get_cookies_calls = 0;
+                st.read_storage_calls = 0;
+            }
+            let pool_release = "r8-b1-release.session-1";
+            let opened_rel = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_release }),
+                )
+                .await;
+            let page_rel = opened_rel["result"]["page_id"].as_str().unwrap().to_owned();
+            let release_goto = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_rel, "url": "https://rel-fallback.test/page" }),
+                )
+                .await;
+            assert!(release_goto.get("error").is_none(), "{release_goto}");
+            let content_rel = client
+                .call("page.content", &json!({ "page_id": page_rel }))
+                .await;
+            assert!(content_rel.get("error").is_none(), "{content_rel}");
+            wait_for_nav_event(
+                &state_driver,
+                |st| st.answered_barriers.contains(&84),
+                "late Outcome(Refused) barrier 84 before Opener::release",
+            )
+            .await;
+            let released = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({
+                        "page_id": page_rel,
+                        "release_opener": true,
+                        "read_pool": pool_release,
+                    }),
+                )
+                .await;
+            assert!(released.get("error").is_none(), "{released}");
+            let persisted_rel = &released["result"]["persisted"];
+            assert!(
+                persisted_rel["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!("rel_sc") && x["value"] == json!("yes"))),
+                "R8 B1 Opener::release must fall back to cookie-only persistence when full capture fails: {persisted_rel}"
+            );
 
             let _ = client
                 .call("run.finish", &json!({ "run_id": run_id }))

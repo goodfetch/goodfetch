@@ -2164,9 +2164,12 @@ impl BrowserPages for Opener {
                 set_cookie_observed = owner.take_set_cookie_observed();
                 consent_intervened = owner.take_consent_intervened();
             }
-            if consent_intervened {
-                self.pages.sessions.persist_pool_page_state(page_id).await;
-            } else if set_cookie_observed {
+            let persisted = if consent_intervened {
+                self.pages.sessions.persist_pool_page_state(page_id).await
+            } else {
+                false
+            };
+            if !persisted && (consent_intervened || set_cookie_observed) {
                 self.pages
                     .sessions
                     .persist_pool_session_cookies_for_page(page_id)
@@ -2189,17 +2192,20 @@ impl BrowserPages for Opener {
                 set_cookie_observed = owner.take_set_cookie_observed();
                 consent_intervened = owner.take_consent_intervened();
             }
-            if consent_intervened {
-                crate::cdp::driver::counted_as_releasing(
-                    self.pages.sessions.persist_pool_page_state(page_id),
-                )
-                .await;
-            } else if set_cookie_observed {
-                crate::cdp::driver::counted_as_releasing(
-                    self.pages
-                        .sessions
-                        .persist_pool_session_cookies_for_page(page_id),
-                )
+            if consent_intervened || set_cookie_observed {
+                crate::cdp::driver::counted_as_releasing(async {
+                    let persisted = if consent_intervened {
+                        self.pages.sessions.persist_pool_page_state(page_id).await
+                    } else {
+                        false
+                    };
+                    if !persisted {
+                        self.pages
+                            .sessions
+                            .persist_pool_session_cookies_for_page(page_id)
+                            .await;
+                    }
+                })
                 .await;
             }
             self.pages

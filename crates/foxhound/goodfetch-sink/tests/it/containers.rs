@@ -3,22 +3,22 @@
 //! 1156, 1159, 1162 and 1163).
 #![expect(
     clippy::disallowed_methods,
-    reason = "integration test container harness runs docker/podman and locates prebuilt sink binaries from Cargo/test env"
+    reason = "integration test container harness runs docker/podman, polls loopback TCP on the real clock, and locates prebuilt sink binaries from Cargo/test env"
 )]
 #![cfg_attr(
     target_os = "linux",
     expect(
         clippy::disallowed_types,
-        reason = "integration test binds ephemeral loopback TCP port"
+        reason = "integration test binds ephemeral loopback TCP port and polls loopback TCP readiness"
     )
 )]
 
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
-use std::io::Read as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 #[cfg(target_os = "linux")]
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
@@ -27,13 +27,16 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
 use std::sync::OnceLock;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 use goodfetch_protocol::foxhound::sink::SinkType;
 use goodfetch_sink::{default_search_dirs, first_party_sink_process};
 #[cfg(target_os = "linux")]
 use goodfetch_test_support::{
-    ContainerStartFailure, MAX_CONTAINER_BIND_ATTEMPTS, container_engine, detached_run_args,
-    force_remove_container, is_bind_conflict_text, published_port, retry_on_bind_conflict,
+    ContainerStartFailure, ContainerState, MAX_CONTAINER_BIND_ATTEMPTS, container_engine,
+    container_logs, container_state, detached_run_args, force_remove_container,
+    is_bind_conflict_text, published_port, retry_on_bind_conflict,
 };
 use goodfetch_test_support::{child_cargo, unicode_record};
 use serde_json::Value;
@@ -318,6 +321,68 @@ fn is_container_port_conflict(stderr: &str) -> bool {
     is_bind_conflict_text(stderr) || lower.contains("port is already in use")
 }
 
+/// HTTP method for [`HttpReadiness`] container probes.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum HttpProbeMethod {
+    Get,
+    Head,
+}
+
+#[cfg(target_os = "linux")]
+impl HttpProbeMethod {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+        }
+    }
+}
+
+/// Loopback HTTP readiness probe parameters for [`ContainerGuard::wait_http`].
+#[cfg(target_os = "linux")]
+pub(crate) struct HttpReadiness<'a> {
+    pub(crate) service: &'a str,
+    pub(crate) port: u16,
+    pub(crate) method: HttpProbeMethod,
+    pub(crate) path: &'a str,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_http_status_line(status_line: &str) -> Result<u16, String> {
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line:?}"))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_http_status(probe: &HttpReadiness<'_>) -> Result<u16, String> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, probe.port));
+    let timeout = Duration::from_millis(500);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|err| err.to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        probe.method.as_str(),
+        probe.path,
+        probe.port
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| err.to_string())?;
+    let mut status_line = String::new();
+    let n = BufReader::new(stream.take(256))
+        .read_line(&mut status_line)
+        .map_err(|err| err.to_string())?;
+    if n == 0 {
+        return Err("EOF before HTTP status line".to_owned());
+    }
+    parse_http_status_line(&status_line)
+}
+
 /// Detached container handle that removes the container on drop, constructed
 /// immediately after `run --detach` so port-lookup or readiness panics never
 /// leak containers.
@@ -341,11 +406,13 @@ impl ContainerGuard {
 
     /// Starts a pinned container from `image_toml` with `run_args` and
     /// optional trailing `cmd_args`, returning the RAII guard immediately.
+    /// Passes `auto_remove = false` so readiness helpers can inspect exit
+    /// state and logs on early exit before [`Drop`] force-removes the container.
     pub(crate) fn spawn(image_toml: &str, run_args: &[&str], cmd_args: &[&str]) -> Self {
         let engine = container_engine();
         let image = Self::pinned_image(image_toml);
         let mut cmd = Command::new(engine);
-        cmd.args(detached_run_args(true));
+        cmd.args(detached_run_args(false));
         cmd.args(run_args);
         cmd.arg(&image);
         cmd.args(cmd_args);
@@ -395,6 +462,39 @@ impl ContainerGuard {
     /// Queries the published host port for `container_port` (e.g. `"22/tcp"`).
     pub(crate) fn published_port(&self, container_port: &str) -> u16 {
         published_port(self.engine, &self.id, container_port)
+    }
+
+    /// Polls a loopback HTTP endpoint until `accept_status` returns `true`,
+    /// failing fast with container logs if the container exits early.
+    pub(crate) fn wait_http(&self, probe: &HttpReadiness<'_>, accept_status: impl Fn(u16) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last_err = String::new();
+        while Instant::now() < deadline {
+            match probe_http_status(probe) {
+                Ok(status) if accept_status(status) => return,
+                Ok(status) => last_err = format!("HTTP {status}"),
+                Err(err) => last_err = err,
+            }
+            if let ContainerState::Exited { exit_code } = container_state(self.engine, &self.id) {
+                panic!(
+                    "{} container {} exited early (code {exit_code:?}) before serving 127.0.0.1:{}:\n{}",
+                    probe.service,
+                    self.id,
+                    probe.port,
+                    container_logs(self.engine, &self.id)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "{} container {} did not pass HTTP readiness ({} {}) on 127.0.0.1:{} within 20s (last: {last_err}):\n{}",
+            probe.service,
+            self.id,
+            probe.method.as_str(),
+            probe.path,
+            probe.port,
+            container_logs(self.engine, &self.id)
+        );
     }
 }
 
@@ -462,5 +562,18 @@ mod tests {
                 Some("ci-test".to_owned()),
             )
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_http_status_line_accepts_valid_codes_and_rejects_malformed_lines() {
+        assert_eq!(parse_http_status_line("HTTP/1.1 200 OK\r\n"), Ok(200));
+        assert_eq!(
+            parse_http_status_line("HTTP/1.0 403 Forbidden\r\n"),
+            Ok(403)
+        );
+        assert!(parse_http_status_line("").is_err());
+        assert!(parse_http_status_line("garbage").is_err());
+        assert!(parse_http_status_line("HTTP/1.1 notacode OK\r\n").is_err());
     }
 }

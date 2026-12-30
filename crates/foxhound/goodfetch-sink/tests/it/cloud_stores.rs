@@ -17,8 +17,6 @@
 )]
 
 #[cfg(target_os = "linux")]
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-#[cfg(target_os = "linux")]
 use std::net::TcpStream;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
@@ -36,9 +34,7 @@ use goodfetch_sink::{
 #[cfg(target_os = "linux")]
 use goodfetch_sink::{FailureKind, FileDestination as _, GuaranteeClass, ObjectStoreError};
 #[cfg(target_os = "linux")]
-use goodfetch_test_support::{
-    Canaries, ContainerState, Output, SecretKind, container_logs, container_state,
-};
+use goodfetch_test_support::{Canaries, Output, SecretKind};
 #[cfg(target_os = "linux")]
 use hmac::{Hmac, Mac as _};
 #[cfg(target_os = "linux")]
@@ -58,7 +54,10 @@ use sha2::Sha256;
 use tempfile::TempDir;
 
 #[cfg(target_os = "linux")]
-use crate::containers::{ContainerGuard, decode_zstd_jsonl, unicode_value, url_with_credentials};
+use crate::containers::{
+    ContainerGuard, HttpProbeMethod, HttpReadiness, decode_zstd_jsonl, unicode_value,
+    url_with_credentials,
+};
 #[cfg(target_os = "linux")]
 use crate::faults::{Fault, Faulty};
 #[cfg(target_os = "linux")]
@@ -82,58 +81,6 @@ fn wait_tcp(addr: &str) {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("container did not listen on {addr} within 20s");
-}
-
-#[cfg(target_os = "linux")]
-fn fake_gcs_http_status(host_port: &str, bucket: &str) -> Result<u16, String> {
-    let mut stream = TcpStream::connect(host_port).map_err(|err| err.to_string())?;
-    let timeout = Some(Duration::from_millis(500));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-    let req = format!(
-        "GET /storage/v1/b/{bucket} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|err| err.to_string())?;
-    let mut status_line = String::new();
-    let n = BufReader::new(stream.take(256))
-        .read_line(&mut status_line)
-        .map_err(|err| err.to_string())?;
-    if n == 0 {
-        return Err("EOF before HTTP status line".to_owned());
-    }
-    status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP status line: {status_line:?}"))
-}
-
-#[cfg(target_os = "linux")]
-fn wait_fake_gcs_http(guard: &ContainerGuard, host_port: &str, bucket: &str) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut last_err = String::new();
-    while Instant::now() < deadline {
-        match fake_gcs_http_status(host_port, bucket) {
-            Ok(200) => return,
-            Ok(status) => last_err = format!("HTTP {status}"),
-            Err(err) => last_err = err,
-        }
-        if let ContainerState::Exited { exit_code } = container_state(guard.engine, &guard.id) {
-            panic!(
-                "fake-gcs-server container {} exited early (code {exit_code:?}) before serving {host_port}:\n{}",
-                guard.id,
-                container_logs(guard.engine, &guard.id)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!(
-        "fake-gcs-server container {} did not return HTTP 200 for /storage/v1/b/{bucket} on {host_port} within 20s (last: {last_err}):\n{}",
-        guard.id,
-        container_logs(guard.engine, &guard.id)
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -231,13 +178,19 @@ impl FakeGcs {
             ],
         );
         let port = guard.published_port("4443/tcp");
-        let host_port = format!("127.0.0.1:{port}");
-        let endpoint = format!("http://{host_port}");
-        wait_tcp(&host_port);
-        wait_fake_gcs_http(&guard, &host_port, bucket);
+        let path = format!("/storage/v1/b/{bucket}");
+        guard.wait_http(
+            &HttpReadiness {
+                service: "fake-gcs-server",
+                port,
+                method: HttpProbeMethod::Get,
+                path: &path,
+            },
+            |status| status == 200,
+        );
         Self {
             _guard: guard,
-            endpoint,
+            endpoint: format!("http://127.0.0.1:{port}"),
             _data_dir: data_dir,
         }
     }

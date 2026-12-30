@@ -170,16 +170,49 @@ mod storage;
 mod uploads;
 mod waits;
 
-/// Whether `recovery`'s composed detection read saw a Consent prompt runner
-/// first pass on the winning navigation document, paired with that document's
-/// committed `loaderId` when known (#4553).
+/// What `recovery`'s composed detection read saw for the Consent prompt
+/// runner's first pass on the winning navigation document, paired with that
+/// document's committed `loaderId` when known (#4553, #1615).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum ConsentObserved {
     #[default]
     None,
-    Detected {
-        loader: Option<String>,
-    },
+    /// `page_check.js` read `"settled"`: the first pass already ended on the
+    /// main document (either a promptless clean page or a fast CMP whose
+    /// `Message::Outcome` + `Message::Settled` may still be draining).
+    Settled { loader: Option<String> },
+    /// `page_check.js` read active detection (`"detecting"`, etc.).
+    Detected { loader: Option<String> },
+}
+
+impl ConsentObserved {
+    pub(super) fn loader(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Settled { loader } | Self::Detected { loader } => loader.as_deref(),
+        }
+    }
+
+    pub(super) fn into_loader(self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Settled { loader } | Self::Detected { loader } => loader,
+        }
+    }
+
+    fn set_loader(&mut self, next: String) {
+        if let Self::Settled { loader } | Self::Detected { loader } = self {
+            *loader = Some(next);
+        }
+    }
+
+    pub(super) fn is_observed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn is_active_detection(&self) -> bool {
+        matches!(self, Self::Detected { .. })
+    }
 }
 
 /// What a navigation's one composed detection read found (ADR 0140's C4):
@@ -2125,11 +2158,15 @@ impl BrowserPages for Opener {
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
         Box::pin(async move {
             let mut set_cookie_observed = false;
+            let mut consent_intervened = false;
             if let Some(owner) = self.pages.sessions.page_owner(page_id) {
                 owner.flush_observer().await;
                 set_cookie_observed = owner.take_set_cookie_observed();
+                consent_intervened = owner.take_consent_intervened();
             }
-            if set_cookie_observed {
+            if consent_intervened {
+                self.pages.sessions.persist_pool_page_state(page_id).await;
+            } else if set_cookie_observed {
                 self.pages
                     .sessions
                     .persist_pool_session_cookies_for_page(page_id)
@@ -2146,11 +2183,18 @@ impl BrowserPages for Opener {
     ) -> Opening<'a, ()> {
         Box::pin(async move {
             let mut set_cookie_observed = false;
+            let mut consent_intervened = false;
             if let Some(owner) = self.pages.sessions.page_owner(page_id) {
                 owner.flush_observer().await;
                 set_cookie_observed = owner.take_set_cookie_observed();
+                consent_intervened = owner.take_consent_intervened();
             }
-            if set_cookie_observed {
+            if consent_intervened {
+                crate::cdp::driver::counted_as_releasing(
+                    self.pages.sessions.persist_pool_page_state(page_id),
+                )
+                .await;
+            } else if set_cookie_observed {
                 crate::cdp::driver::counted_as_releasing(
                     self.pages
                         .sessions
@@ -3101,9 +3145,7 @@ impl Pages {
             record_navigation_observation(page, Some(&replacement_loader));
             read.set_loader(replacement_loader.clone());
             read.invalidate_pool_state();
-            if let ConsentObserved::Detected { loader } = consent_observed {
-                *loader = Some(replacement_loader);
-            }
+            consent_observed.set_loader(replacement_loader);
         }
         block
     }
@@ -3309,6 +3351,7 @@ impl Pages {
         }
         if page.owner.current_document().is_some() {
             if navigating == Navigating::Program {
+                let _ = page.owner.take_consent_intervened();
                 self.sessions.persist_pool_page_state(page_id).await;
             }
             self.sessions
@@ -4249,8 +4292,12 @@ impl Pages {
                     .record_document_encoding(&response.request_id, encoding);
             }
         }
-        let consent_observed = if read.consent_detected() {
+        let consent_observed = if read.consent_actively_detecting() {
             ConsentObserved::Detected {
+                loader: resolved_loader.map(str::to_owned),
+            }
+        } else if read.consent_detected() {
+            ConsentObserved::Settled {
                 loader: resolved_loader.map(str::to_owned),
             }
         } else {
@@ -4291,9 +4338,10 @@ impl Pages {
         context: Option<&CallContext>,
     ) -> Result<ConsentVerdictOutcome, CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
-        let had_pending = matches!(consent_observed, ConsentObserved::Detected { .. })
-            || page.owner.has_pending_consent();
-        let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
+        let had_active_pending =
+            consent_observed.is_active_detection() || page.owner.has_pending_consent();
+        let detected_loader = if consent_observed.is_observed() {
+            let loader = consent_observed.into_loader();
             page.owner
                 .note_consent_detected_in_frame(page.driver.main_frame(), loader.as_deref());
             loader
@@ -4321,7 +4369,8 @@ impl Pages {
                 page.life.call(PageEvent::Read, async { Ok(()) }).await?;
                 recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref())
                     .await;
-                return Ok(if had_pending {
+                let intervened = page.owner.take_consent_intervened();
+                return Ok(if had_active_pending || intervened {
                     ConsentVerdictOutcome::RunnerSettled
                 } else {
                     ConsentVerdictOutcome::Unchanged
@@ -4333,10 +4382,12 @@ impl Pages {
         if let Some(outcome) =
             Box::pin(self.resolve_consent_ask(page_id, page, form, context)).await?
         {
+            let _ = page.owner.take_consent_intervened();
             return Ok(outcome);
         }
         self.consent_wall(page_id)?;
-        Ok(if had_pending {
+        let intervened = page.owner.take_consent_intervened();
+        Ok(if had_active_pending || intervened {
             ConsentVerdictOutcome::RunnerSettled
         } else {
             ConsentVerdictOutcome::Unchanged

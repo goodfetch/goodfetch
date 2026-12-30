@@ -713,3 +713,44 @@ fn verdict_for_until_returns_retired_immediately_for_superseded_loader_and_prese
         );
     });
 }
+
+/// The `consent_intervened` sticky latch (#1615) stays false across promptless
+/// `settled_for`, latches true on `mark_consent_intervened` until consumed by
+/// `take_consent_intervened`, and clears on spare release (`new_document`) and
+/// page close (`close`).
+///
+/// Covers: `story:6-255`
+#[test]
+fn consent_intervened_latch_stays_clear_on_promptless_settle_and_resets_on_take_release_close() {
+    let walls = Walls::default();
+    walls.navigated("loader-1");
+    walls.settled_for("loader-1");
+    assert!(
+        !walls.take_consent_intervened(),
+        "promptless settle must never arm consent_intervened"
+    );
+
+    walls.mark_consent_intervened();
+    assert!(
+        walls.take_consent_intervened(),
+        "first take must observe intervention"
+    );
+    assert!(
+        !walls.take_consent_intervened(),
+        "second take must observe cleared latch"
+    );
+
+    walls.mark_consent_intervened();
+    walls.new_document();
+    assert!(
+        !walls.take_consent_intervened(),
+        "spare release must clear consent_intervened"
+    );
+
+    walls.mark_consent_intervened();
+    walls.close();
+    assert!(
+        !walls.take_consent_intervened(),
+        "close must clear consent_intervened"
+    );
+}

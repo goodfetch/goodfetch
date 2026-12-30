@@ -381,13 +381,24 @@ impl NavigationRead {
         &self.read.markers
     }
 
-    /// Whether the Consent prompt runner's first pass found a prompt on the
-    /// main document.
+    /// Whether the Consent prompt runner's first pass reported any state
+    /// (`"detecting"`, `"settled"`, etc.) other than `"none"` on the main
+    /// document.
     pub(crate) fn consent_detected(&self) -> bool {
         self.read
             .consent
             .as_deref()
             .is_some_and(|stands| stands != "none")
+    }
+
+    /// Whether the Consent prompt runner's first pass is actively detecting a
+    /// prompt on the main document (`"detecting"`, etc.), excluding promptless
+    /// `"settled"` (#1615).
+    pub(crate) fn consent_actively_detecting(&self) -> bool {
+        self.read
+            .consent
+            .as_deref()
+            .is_some_and(|stands| stands != "none" && stands != "settled")
     }
 
     /// Updates the navigation's browser `loaderId` when `reclassify_replaced_document`

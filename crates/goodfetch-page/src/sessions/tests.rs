@@ -11431,7 +11431,7 @@ fn pool_session_initial_seal_failure_retries_on_next_clean_nav() {
 /// `page.goto` -> `complete_settled_navigation` -> `persist_pool_navigation_state`
 /// over an in-process `Engine` + fake CDP server.
 mod r6_nav_persistence {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::sync::Arc;
     use std::time::Duration;
@@ -11493,8 +11493,12 @@ mod r6_nav_persistence {
     #[derive(Clone, Copy)]
     enum PageCheckBehavior {
         CleanObserved,
+        CleanSettledObserved,
+        CleanSettledInFlight,
         WallWithPageLoadState,
         ConsentDetectingStalePreConsent,
+        LateMainSettledStalePreConsent,
+        ChildIframeCmpStalePreConsent,
         Unreadable,
         WorldGone,
     }
@@ -11506,6 +11510,13 @@ mod r6_nav_persistence {
         post_consent_cookies: Vec<Value>,
         post_consent_storage: Vec<(String, String)>,
         consent_ctx_id: Option<i64>,
+        child_ctx_id: Option<i64>,
+        /// Optional `(ctx_is_child, barrier_id)` injected when `DOM.getOuterHTML`
+        /// runs (simulating a late CMP settling after `page.goto` before the
+        /// next `opened()` call).
+        inject_late_cmp_on_html: Option<(bool, u64)>,
+        /// Barrier IDs whose consent `answer()` has been received over CDP.
+        answered_barriers: BTreeSet<u64>,
         get_cookies_calls: usize,
         read_storage_calls: usize,
         next_loader_seq: u64,
@@ -11521,6 +11532,9 @@ mod r6_nav_persistence {
                 post_consent_cookies: Vec::new(),
                 post_consent_storage: Vec::new(),
                 consent_ctx_id: None,
+                child_ctx_id: None,
+                inject_late_cmp_on_html: None,
+                answered_barriers: BTreeSet::new(),
                 get_cookies_calls: 0,
                 read_storage_calls: 0,
                 next_loader_seq: 0,
@@ -11677,7 +11691,7 @@ mod r6_nav_persistence {
                                 .ok()
                                 .and_then(|p| p.host_str().map(str::to_owned))
                                 .unwrap_or_default();
-                            let messages = vec![
+                            let mut messages = vec![
                                 json!({
                                     "method": "Network.requestWillBeSent",
                                     "sessionId": sid,
@@ -11751,6 +11765,34 @@ mod r6_nav_persistence {
                                         "type": "Navigation",
                                     }
                                 }),
+                            ];
+                            if matches!(
+                                st.mode,
+                                PageCheckBehavior::ChildIframeCmpStalePreConsent
+                            ) || st.inject_late_cmp_on_html.is_some_and(|(is_child, _)| is_child)
+                            {
+                                let child_loader = format!("loader-child-{}", st.next_loader_seq);
+                                messages.push(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "frame": {
+                                            "id": "frame-child",
+                                            "parentId": frame_id,
+                                            "loaderId": child_loader,
+                                            "url": "https://cmp-frame.test/",
+                                            "domainAndRegistry": "cmp-frame.test",
+                                            "securityOrigin": "https://cmp-frame.test",
+                                            "mimeType": "text/html",
+                                            "secureContextType": "Secure",
+                                            "crossOriginIsolatedContextType": "NotIsolated",
+                                            "gatedAPIFeatures": [],
+                                        },
+                                        "type": "Navigation",
+                                    }
+                                }));
+                            }
+                            messages.extend([
                                 json!({
                                     "method": "Page.domContentEventFired",
                                     "sessionId": sid,
@@ -11786,7 +11828,117 @@ mod r6_nav_persistence {
                                     "sessionId": sid,
                                     "result": { "frameId": frame_id, "loaderId": loader }
                                 }),
-                            ];
+                            ]);
+                            CdpPipeAction::Respond {
+                                messages,
+                                close_transport: false,
+                            }
+                        }
+                        "Page.createIsolatedWorld"
+                            if cmd.params.get("frameId").and_then(Value::as_str)
+                                == Some("frame-child") =>
+                        {
+                            let mut st = hook_state.lock();
+                            let ctx_id = 9000 + i64::try_from(st.next_loader_seq).unwrap_or(0);
+                            st.child_ctx_id = Some(ctx_id);
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": sid,
+                                    "result": { "executionContextId": ctx_id }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "DOM.getDocument" => {
+                            let st = hook_state.lock();
+                            let url = sid
+                                .and_then(|s| st.session_url.get(s).cloned())
+                                .unwrap_or_else(|| "https://site.test/".to_owned());
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": sid,
+                                    "result": {
+                                        "root": {
+                                            "nodeId": 1,
+                                            "backendNodeId": 1,
+                                            "nodeType": 9,
+                                            "nodeName": "#document",
+                                            "localName": "",
+                                            "nodeValue": "",
+                                            "documentURL": url,
+                                            "baseURL": url,
+                                        }
+                                    }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "DOM.getOuterHTML" => {
+                            let mut st = hook_state.lock();
+                            let url = sid
+                                .and_then(|s| st.session_url.get(s).cloned())
+                                .unwrap_or_else(|| "https://site.test/".to_owned());
+                            let mut messages = Vec::new();
+                            if let Some((is_child, barrier_id)) = st.inject_late_cmp_on_html.take()
+                            {
+                                st.cookies = st.post_consent_cookies.clone();
+                                st.storage_items = st.post_consent_storage.clone();
+                                let ctx_id = if is_child {
+                                    st.child_ctx_id.expect("child iframe context started")
+                                } else {
+                                    st.consent_ctx_id.expect("main consent context started")
+                                };
+                                let outcome_url = if is_child {
+                                    "https://cmp-frame.test/".to_owned()
+                                } else {
+                                    url
+                                };
+                                messages.push(json!({
+                                    "method": "Runtime.bindingCalled",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "name": "__goodfetch_consent__",
+                                        "payload": json!({
+                                            "kind": "outcome",
+                                            "url": outcome_url,
+                                            "action": "refused",
+                                            "rule": if is_child { "late-iframe-cmp" } else { "late-after-goto" },
+                                        })
+                                        .to_string(),
+                                        "executionContextId": ctx_id,
+                                    }
+                                }));
+                                messages.push(json!({
+                                    "method": "Runtime.bindingCalled",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "name": "__goodfetch_consent__",
+                                        "payload": json!({ "kind": "settled" }).to_string(),
+                                        "executionContextId": ctx_id,
+                                    }
+                                }));
+                                messages.push(json!({
+                                    "method": "Runtime.bindingCalled",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "name": "__goodfetch_consent__",
+                                        "payload": json!({
+                                            "kind": "sheet",
+                                            "id": barrier_id,
+                                            "text": "",
+                                        })
+                                        .to_string(),
+                                        "executionContextId": ctx_id,
+                                    }
+                                }));
+                            }
+                            messages.push(json!({
+                                "id": id,
+                                "sessionId": sid,
+                                "result": { "outerHTML": "<html><body>ok</body></html>" }
+                            }));
                             CdpPipeAction::Respond {
                                 messages,
                                 close_transport: false,
@@ -11824,13 +11976,106 @@ mod r6_nav_persistence {
                                     .get("executionContextId")
                                     .and_then(Value::as_i64)
                                     .unwrap_or(1);
-                                st.consent_ctx_id = Some(ctx_id);
-                                return CdpPipeAction::Respond {
-                                    messages: vec![json!({
-                                        "id": id,
+                                let is_child = st.child_ctx_id == Some(ctx_id);
+                                if !is_child {
+                                    st.consent_ctx_id = Some(ctx_id);
+                                }
+                                let mut messages = vec![json!({
+                                    "id": id,
+                                    "sessionId": sid,
+                                    "result": { "result": { "type": "string", "value": "started" } }
+                                })];
+                                if !is_child
+                                    && matches!(st.mode, PageCheckBehavior::CleanSettledObserved)
+                                {
+                                    messages.push(json!({
+                                        "method": "Runtime.bindingCalled",
                                         "sessionId": sid,
-                                        "result": { "result": { "type": "string", "value": "started" } }
-                                    })],
+                                        "params": {
+                                            "name": "__goodfetch_consent__",
+                                            "payload": json!({ "kind": "settled" }).to_string(),
+                                            "executionContextId": ctx_id,
+                                        }
+                                    }));
+                                } else if is_child
+                                    && matches!(
+                                        st.mode,
+                                        PageCheckBehavior::ChildIframeCmpStalePreConsent
+                                    )
+                                {
+                                    st.cookies = st.post_consent_cookies.clone();
+                                    st.storage_items = st.post_consent_storage.clone();
+                                    messages.push(json!({
+                                        "method": "Runtime.bindingCalled",
+                                        "sessionId": sid,
+                                        "params": {
+                                            "name": "__goodfetch_consent__",
+                                            "payload": json!({
+                                                "kind": "outcome",
+                                                "url": "https://cmp-frame.test/",
+                                                "action": "refused",
+                                                "rule": "iframe-cmp",
+                                            })
+                                            .to_string(),
+                                            "executionContextId": ctx_id,
+                                        }
+                                    }));
+                                    messages.push(json!({
+                                        "method": "Runtime.bindingCalled",
+                                        "sessionId": sid,
+                                        "params": {
+                                            "name": "__goodfetch_consent__",
+                                            "payload": json!({
+                                                "kind": "sheet",
+                                                "id": 77,
+                                                "text": "",
+                                            })
+                                            .to_string(),
+                                            "executionContextId": ctx_id,
+                                        }
+                                    }));
+                                }
+                                return CdpPipeAction::Respond {
+                                    messages,
+                                    close_transport: false,
+                                };
+                            }
+                            if decl.contains("goodfetch.consent") && decl.contains(".answer(") {
+                                let answer_id = cmd
+                                    .params
+                                    .get("arguments")
+                                    .and_then(Value::as_array)
+                                    .and_then(|args| args.first())
+                                    .and_then(|a| a.get("value"))
+                                    .and_then(|v| v.get("id"))
+                                    .and_then(Value::as_u64);
+                                let mut messages = vec![json!({
+                                    "id": id,
+                                    "sessionId": sid,
+                                    "result": { "result": { "type": "boolean", "value": true } }
+                                })];
+                                if let Some(barrier_id) = answer_id {
+                                    st.answered_barriers.insert(barrier_id);
+                                    if barrier_id == 77
+                                        && matches!(
+                                            st.mode,
+                                            PageCheckBehavior::ChildIframeCmpStalePreConsent
+                                        )
+                                        && let Some(main_ctx) = st.consent_ctx_id
+                                    {
+                                        messages.push(json!({
+                                            "method": "Runtime.bindingCalled",
+                                            "sessionId": sid,
+                                            "params": {
+                                                "name": "__goodfetch_consent__",
+                                                "payload": json!({ "kind": "settled" }).to_string(),
+                                                "executionContextId": main_ctx,
+                                            }
+                                        }));
+                                    }
+                                }
+                                return CdpPipeAction::Respond {
+                                    messages,
                                     close_transport: false,
                                 };
                             }
@@ -11853,6 +12098,151 @@ mod r6_nav_persistence {
                                                             "pool_state": {
                                                                 "status": "observed",
                                                                 "origin": origin,
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            })],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::CleanSettledObserved => {
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![json!({
+                                                "id": id,
+                                                "sessionId": sid,
+                                                "result": {
+                                                    "result": {
+                                                        "type": "object",
+                                                        "value": {
+                                                            "markers": [],
+                                                            "found": [],
+                                                            "password": false,
+                                                            "robots": [],
+                                                            "consent": "settled",
+                                                            "pool_state": {
+                                                                "status": "observed",
+                                                                "origin": origin,
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            })],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::CleanSettledInFlight => {
+                                        let ctx_id = st.consent_ctx_id.unwrap_or(1);
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![
+                                                json!({
+                                                    "id": id,
+                                                    "sessionId": sid,
+                                                    "result": {
+                                                        "result": {
+                                                            "type": "object",
+                                                            "value": {
+                                                                "markers": [],
+                                                                "found": [],
+                                                                "password": false,
+                                                                "robots": [],
+                                                                "consent": "settled",
+                                                                "pool_state": {
+                                                                    "status": "observed",
+                                                                    "origin": origin,
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }),
+                                                json!({
+                                                    "method": "Runtime.bindingCalled",
+                                                    "sessionId": sid,
+                                                    "params": {
+                                                        "name": "__goodfetch_consent__",
+                                                        "payload": json!({ "kind": "settled" }).to_string(),
+                                                        "executionContextId": ctx_id,
+                                                    }
+                                                }),
+                                            ],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::LateMainSettledStalePreConsent => {
+                                        let ctx_id = st.consent_ctx_id.unwrap_or(1);
+                                        st.cookies = st.post_consent_cookies.clone();
+                                        st.storage_items = st.post_consent_storage.clone();
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![
+                                                json!({
+                                                    "id": id,
+                                                    "sessionId": sid,
+                                                    "result": {
+                                                        "result": {
+                                                            "type": "object",
+                                                            "value": {
+                                                                "markers": [],
+                                                                "found": [],
+                                                                "password": false,
+                                                                "robots": [],
+                                                                "consent": "settled",
+                                                                "pool_state": {
+                                                                    "status": "observed",
+                                                                    "origin": origin,
+                                                                    "cookie": "",
+                                                                    "items": [["stage", "stale_pre_consent"]],
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }),
+                                                json!({
+                                                    "method": "Runtime.bindingCalled",
+                                                    "sessionId": sid,
+                                                    "params": {
+                                                        "name": "__goodfetch_consent__",
+                                                        "payload": json!({
+                                                            "kind": "outcome",
+                                                            "url": url,
+                                                            "action": "refused",
+                                                            "rule": "late-main-cmp",
+                                                        })
+                                                        .to_string(),
+                                                        "executionContextId": ctx_id,
+                                                    }
+                                                }),
+                                                json!({
+                                                    "method": "Runtime.bindingCalled",
+                                                    "sessionId": sid,
+                                                    "params": {
+                                                        "name": "__goodfetch_consent__",
+                                                        "payload": json!({ "kind": "settled" }).to_string(),
+                                                        "executionContextId": ctx_id,
+                                                    }
+                                                }),
+                                            ],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::ChildIframeCmpStalePreConsent => {
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![json!({
+                                                "id": id,
+                                                "sessionId": sid,
+                                                "result": {
+                                                    "result": {
+                                                        "type": "object",
+                                                        "value": {
+                                                            "markers": [],
+                                                            "found": [],
+                                                            "password": false,
+                                                            "robots": [],
+                                                            "consent": "settled",
+                                                            "pool_state": {
+                                                                "status": "observed",
+                                                                "origin": origin,
+                                                                "cookie": "",
+                                                                "items": [["stage", "stale_pre_iframe"]],
                                                             }
                                                         }
                                                     }
@@ -12511,6 +12901,386 @@ mod r6_nav_persistence {
                 json!([["https://gone.test", [["g_k", "g_v"]]]]),
                 "B2b WorldGone: live capture must persist localStorage: {persisted_g}"
             );
+
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_id }))
+                .await;
+            client.close().await;
+        });
+    }
+
+    /// Regression for R7 Blocker 1 (#1615): real `consent/runner.js` emits
+    /// `settled` and returns `"consent": "settled"` on every clean page with
+    /// zero banner; clean pooled navigations must keep `PoolStateRead::Observed`
+    /// and emit 0 capture CDP commands and 0 SQLite writes (both when
+    /// `Message::Settled` arrived before `pageCheck` and while in flight).
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn pool_nav_clean_settled_consent_emits_zero_capture_cdp() {
+        let state = Arc::new(Mutex::new(FakeNavState::new(
+            PageCheckBehavior::CleanSettledObserved,
+        )));
+        let state_driver = Arc::clone(&state);
+
+        run_with_nav_engine(&state, 64, |mut client| async move {
+            let run_id = "r7-b1-clean-settled";
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            // 1. Clean page where `START` already emitted `settled` before `pageCheck`
+            //    returns `"consent": "settled"`.
+            let pool_a = "r7-clean-settled-a.session-1";
+            let opened_a = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_a }),
+                )
+                .await;
+            let page_a = opened_a["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_a = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_a, "url": "https://clean-settled.test/" }),
+                )
+                .await;
+            assert!(goto_a.get("error").is_none(), "{goto_a}");
+            {
+                let st = state_driver.lock();
+                assert_eq!(
+                    st.get_cookies_calls, 0,
+                    "R7 clean settled: must send 0 Storage.getCookies"
+                );
+                assert_eq!(
+                    st.read_storage_calls, 0,
+                    "R7 clean settled: must send 0 READ_PAGE_STORAGE"
+                );
+            }
+            let read_a = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_a, "read_pool": pool_a }),
+                )
+                .await;
+            assert!(
+                read_a["result"]["persisted"].is_null(),
+                "R7 clean settled: must write 0 pool_session_state rows: {}",
+                read_a["result"]
+            );
+
+            // 2. Clean page where `Message::Settled` is still in flight when
+            //    `pageCheck` returns `"consent": "settled"`.
+            state_driver.lock().mode = PageCheckBehavior::CleanSettledInFlight;
+            let pool_b = "r7-clean-settled-b.session-1";
+            let opened_b = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_b }),
+                )
+                .await;
+            let page_b = opened_b["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_b = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_b, "url": "https://clean-inflight.test/" }),
+                )
+                .await;
+            assert!(goto_b.get("error").is_none(), "{goto_b}");
+            {
+                let st = state_driver.lock();
+                assert_eq!(
+                    st.get_cookies_calls, 0,
+                    "R7 clean settled in-flight: must send 0 Storage.getCookies"
+                );
+                assert_eq!(
+                    st.read_storage_calls, 0,
+                    "R7 clean settled in-flight: must send 0 READ_PAGE_STORAGE"
+                );
+            }
+            let read_b = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_b, "read_pool": pool_b }),
+                )
+                .await;
+            assert!(
+                read_b["result"]["persisted"].is_null(),
+                "R7 clean settled in-flight: must write 0 pool_session_state rows: {}",
+                read_b["result"]
+            );
+
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_id }))
+                .await;
+            client.close().await;
+        });
+    }
+
+    /// Regression for R7 Blocker 2 (#1615): late main-frame CMP settlement and
+    /// child `<iframe>` CMP settlement (both during `page.goto` with stale
+    /// pre-consent `PoolStateRead::Observed` and after `page.goto` before
+    /// `opened()`) must persist post-consent cookies & `localStorage` without
+    /// stale pre-consent overwrite, and a subsequent clean `"settled"` page
+    /// must not pay an extra capture.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn pool_nav_late_main_and_child_iframe_cmp_persists_post_consent_state() {
+        let mut init = FakeNavState::new(PageCheckBehavior::LateMainSettledStalePreConsent);
+        init.post_consent_cookies.push(FakeNavState::make_cookie(
+            "cmp_late_main",
+            "yes",
+            "late-main.test",
+        ));
+        init.post_consent_storage = vec![("stage".to_owned(), "post_late_main".to_owned())];
+        let state = Arc::new(Mutex::new(init));
+        let state_driver = Arc::clone(&state);
+
+        run_with_nav_engine(&state, 65, |mut client| async move {
+            let run_id = "r7-b2-late-and-iframe-cmp";
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            // 1. Late main-frame CMP settling alongside `"consent": "settled"`
+            //    and stale pre-consent snapshot during `page.goto`.
+            let pool_main = "r7-late-main.session-1";
+            let opened_main = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_main }),
+                )
+                .await;
+            let page_main = opened_main["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let goto_main = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_main, "url": "https://late-main.test/page" }),
+                )
+                .await;
+            assert!(goto_main.get("error").is_none(), "{goto_main}");
+            let read_main = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_main, "read_pool": pool_main }),
+                )
+                .await;
+            let persisted_main = &read_main["result"]["persisted"];
+            assert!(
+                persisted_main["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!("cmp_late_main") && x["value"] == json!("yes"))),
+                "R7 late main CMP cookie must be persisted: {persisted_main}"
+            );
+            assert_eq!(
+                persisted_main["storage"],
+                json!([["https://late-main.test", [["stage", "post_late_main"]]]]),
+                "R7 late main CMP localStorage must be persisted: {persisted_main}"
+            );
+            assert_eq!(
+                read_main["result"]["saved_storage"]["https://late-main.test"],
+                json!([["stage", "post_late_main"]]),
+                "R7 late main CMP must not leave stale pre-consent storage: {}",
+                read_main["result"]["saved_storage"]
+            );
+
+            // 2. Child `<iframe>` CMP outcome during `page.goto` while main frame
+            //    reports `"consent": "settled"` and stale pre-consent snapshot.
+            {
+                let mut st = state_driver.lock();
+                st.mode = PageCheckBehavior::ChildIframeCmpStalePreConsent;
+                st.cookies.clear();
+                st.storage_items.clear();
+                st.post_consent_cookies = vec![FakeNavState::make_cookie(
+                    "cmp_iframe",
+                    "yes",
+                    "iframe-cmp.test",
+                )];
+                st.post_consent_storage = vec![("stage".to_owned(), "post_iframe_cmp".to_owned())];
+                st.child_ctx_id = None;
+            }
+            let pool_iframe = "r7-child-iframe.session-1";
+            let opened_iframe = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_iframe }),
+                )
+                .await;
+            let page_iframe = opened_iframe["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let goto_iframe = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_iframe, "url": "https://iframe-cmp.test/page" }),
+                )
+                .await;
+            assert!(goto_iframe.get("error").is_none(), "{goto_iframe}");
+            let read_iframe = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_iframe, "read_pool": pool_iframe }),
+                )
+                .await;
+            let persisted_iframe = &read_iframe["result"]["persisted"];
+            assert!(
+                persisted_iframe["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!("cmp_iframe") && x["value"] == json!("yes"))),
+                "R7 child-iframe CMP cookie must be persisted: {persisted_iframe}"
+            );
+            assert_eq!(
+                persisted_iframe["storage"],
+                json!([["https://iframe-cmp.test", [["stage", "post_iframe_cmp"]]]]),
+                "R7 child-iframe CMP localStorage must be persisted: {persisted_iframe}"
+            );
+            assert_eq!(
+                read_iframe["result"]["saved_storage"]["https://iframe-cmp.test"],
+                json!([["stage", "post_iframe_cmp"]]),
+                "R7 child-iframe CMP must not leave stale pre-consent storage: {}",
+                read_iframe["result"]["saved_storage"]
+            );
+
+            // 3. Late async CMP settling AFTER `page.goto` returned, BEFORE `opened()`
+            //    (tested for both main frame and child `<iframe>`), followed by a clean
+            //    `page.content` call asserting the latch was consumed cleanly.
+            for (is_child, pool_late, url, domain, cookie_name, stage_val, barrier_id) in [
+                (
+                    false,
+                    "r7-after-goto-main.session-1",
+                    "https://after-goto-main.test/",
+                    "after-goto-main.test",
+                    "cmp_after_goto_main",
+                    "post_after_goto_main",
+                    81_u64,
+                ),
+                (
+                    true,
+                    "r7-after-goto-iframe.session-1",
+                    "https://after-goto-iframe.test/",
+                    "after-goto-iframe.test",
+                    "cmp_after_goto_iframe",
+                    "post_after_goto_iframe",
+                    82_u64,
+                ),
+            ] {
+                {
+                    let mut st = state_driver.lock();
+                    st.mode = PageCheckBehavior::CleanSettledObserved;
+                    st.cookies.clear();
+                    st.storage_items.clear();
+                    st.post_consent_cookies =
+                        vec![FakeNavState::make_cookie(cookie_name, "yes", domain)];
+                    st.post_consent_storage = vec![("stage".to_owned(), stage_val.to_owned())];
+                    st.child_ctx_id = None;
+                    st.inject_late_cmp_on_html = Some((is_child, barrier_id));
+                }
+                let opened_late = client
+                    .call(
+                        "test.r6_open_pool_page",
+                        &json!({ "run_id": run_id, "pool_id": pool_late }),
+                    )
+                    .await;
+                let page_late = opened_late["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let goto_late = client
+                    .call("page.goto", &json!({ "page_id": page_late, "url": url }))
+                    .await;
+                assert!(goto_late.get("error").is_none(), "{goto_late}");
+                if is_child {
+                    // Wait deterministically for the child iframe's runner to start.
+                    for _ in 0..200 {
+                        if state_driver.lock().child_ctx_id.is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        state_driver.lock().child_ctx_id.is_some(),
+                        "child iframe context must start before late CMP injection"
+                    );
+                }
+                // `page.content` #1 runs `opened()` (before late CMP), then `DOM.getOuterHTML`
+                // injects the late CMP outcome + settled + sheet barrier.
+                let content_1 = client
+                    .call("page.content", &json!({ "page_id": page_late }))
+                    .await;
+                assert!(content_1.get("error").is_none(), "{content_1}");
+                for _ in 0..200 {
+                    if state_driver.lock().answered_barriers.contains(&barrier_id) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    state_driver.lock().answered_barriers.contains(&barrier_id),
+                    "consent listener must process late CMP outcome before opened()"
+                );
+                // `page.content` #2 enters `opened()` -> `consent_verdict(ConsentObserved::None)`
+                // and must persist the post-consent cookies & localStorage.
+                let content_2 = client
+                    .call("page.content", &json!({ "page_id": page_late }))
+                    .await;
+                assert!(content_2.get("error").is_none(), "{content_2}");
+                let read_late = client
+                    .call(
+                        "test.r6_open_pool_page",
+                        &json!({ "page_id": page_late, "read_pool": pool_late }),
+                    )
+                    .await;
+                let persisted_late = &read_late["result"]["persisted"];
+                assert!(
+                    persisted_late["cookies"].as_array().is_some_and(|c| c
+                        .iter()
+                        .any(|x| x["name"] == json!(cookie_name) && x["value"] == json!("yes"))),
+                    "R7 late CMP before opened() (is_child={is_child}) must persist cookie: {persisted_late}"
+                );
+                let expected_origin = url.trim_end_matches('/');
+                assert_eq!(
+                    persisted_late["storage"],
+                    json!([[expected_origin, [["stage", stage_val]]]]),
+                    "R7 late CMP before opened() (is_child={is_child}) must persist localStorage: {persisted_late}"
+                );
+                // Subsequent `page.content` #3 must NOT capture again (latch consumed).
+                let (before_c, before_s) = {
+                    let st = state_driver.lock();
+                    (st.get_cookies_calls, st.read_storage_calls)
+                };
+                let content_3 = client
+                    .call("page.content", &json!({ "page_id": page_late }))
+                    .await;
+                assert!(content_3.get("error").is_none(), "{content_3}");
+                let (after_c, after_s) = {
+                    let st = state_driver.lock();
+                    (st.get_cookies_calls, st.read_storage_calls)
+                };
+                assert_eq!(
+                    (after_c, after_s),
+                    (before_c, before_s),
+                    "R7 latch must be consumed so next clean opened() emits 0 capture CDP"
+                );
+            }
 
             let _ = client
                 .call("run.finish", &json!({ "run_id": run_id }))

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cdp::ConsentAcceptedItems;
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::needs_you::consent::ConsentDomains;
@@ -170,6 +170,11 @@ pub(crate) struct Walls(Arc<Shared>);
 #[derive(Default)]
 struct Shared {
     page: Mutex<Page>,
+    /// Sticky latch set whenever the Consent prompt runner actually intervenes
+    /// (`Click`, state-changing `Eval`, or `Outcome(Accepted | Refused |
+    /// Hidden)`) on any frame (main or child `<iframe>`), never on promptless
+    /// `Message::Settled` (#1615).
+    consent_intervened: AtomicBool,
     /// Woken whenever a first pass ends, `START` completes, a document goes,
     /// or the runner detaches.
     changed: Notify,
@@ -188,6 +193,7 @@ impl Walls {
     /// `lock_on_drop` so teardown or `Drop` guards unwinding past an
     /// interrupted lock never double-panic (ADR 0148).
     pub(crate) fn close(&self) {
+        self.0.consent_intervened.store(false, Ordering::Release);
         if let Some(mut page) = self.0.page.lock_on_drop() {
             page.runner_active = false;
             page.clear_document();
@@ -248,8 +254,22 @@ impl Walls {
         let mut page = self.lock();
         page.parked_spare = true;
         page.clear_document();
+        self.0.consent_intervened.store(false, Ordering::Release);
         drop(page);
         self.0.changed.notify_waiters();
+    }
+
+    /// Records that the Consent prompt runner actually intervened (`Click`,
+    /// state-changing `Eval`, or `Outcome(Accepted | Refused | Hidden)`) on
+    /// any frame (main or child `<iframe>`) of this page (#1615).
+    pub(crate) fn mark_consent_intervened(&self) {
+        self.0.consent_intervened.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the Consent prompt runner intervened since the last
+    /// check or reset, clearing the sticky latch (#1615).
+    pub(crate) fn take_consent_intervened(&self) -> bool {
+        self.0.consent_intervened.swap(false, Ordering::AcqRel)
     }
 
     /// Resumes a Spare page for its next request (ADR 0143), leaving prior

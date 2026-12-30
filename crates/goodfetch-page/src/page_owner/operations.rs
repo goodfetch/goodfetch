@@ -658,6 +658,14 @@ impl PageOwner {
         self.parts.browser.walls.pending()
     }
 
+    /// Returns whether the Consent prompt runner actually intervened (`Click`,
+    /// state-changing `Eval`, or `Outcome(Accepted | Refused | Hidden)`) on
+    /// any frame of this page since the last check or reset, clearing the
+    /// latch (#1615).
+    pub(crate) fn take_consent_intervened(&self) -> bool {
+        self.parts.browser.walls.take_consent_intervened()
+    }
+
     /// Waits up to `limit` on `clock` for `consent::begin` to finish `START`
     /// for `loader`.
     pub(crate) async fn wait_consent_started(

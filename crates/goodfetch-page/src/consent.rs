@@ -1096,6 +1096,12 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             if !frame_navigation_live(shared, &frame) {
                 return;
             }
+            if matches!(
+                outcome.action,
+                Action::Accepted | Action::Refused | Action::Hidden
+            ) {
+                shared.walls.mark_consent_intervened();
+            }
             let top_wall = if !main(shared, &frame)
                 && matches!(outcome.action, Action::Wall | Action::Accepted)
             {
@@ -1428,6 +1434,9 @@ async fn answer_click(shared: &Shared, frame: &Frame, handle: u64) -> Value {
     }
     match click(shared, frame, handle).await {
         ClickOutcome::Landed => {
+            if frame_navigation_live(shared, frame) {
+                shared.walls.mark_consent_intervened();
+            }
             shared.navigation_provenance.record_witness(
                 &frame.navigation,
                 RunnerInterventionWitness::DeliveredInput {
@@ -1449,7 +1458,14 @@ async fn answer_eval(shared: &Shared, frame: &Frame, snippet: String, code: Stri
     if shared.control_holder.borrow().is_some() {
         return json!("paused");
     }
-    let ran = main_world(shared, frame, &code).await.unwrap_or(false);
+    let eval_result = main_world(shared, frame, &code).await;
+    if eval_result.is_ok()
+        && is_vendor_state_changing_snippet(&snippet)
+        && frame_navigation_live(shared, frame)
+    {
+        shared.walls.mark_consent_intervened();
+    }
+    let ran = eval_result.unwrap_or(false);
     if ran {
         if is_vendor_state_changing_snippet(&snippet) {
             shared.navigation_provenance.record_witness(

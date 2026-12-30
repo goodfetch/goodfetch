@@ -767,8 +767,8 @@ impl Pages {
                 page, block, &response,
             )));
         }
-        if let super::ConsentObserved::Detected { loader } = consent_observed {
-            page.owner.note_consent_detected(loader.as_deref());
+        if consent_observed.is_observed() {
+            page.owner.note_consent_detected(consent_observed.loader());
         }
         match Box::pin(recovery::judge_with_read(&judging, &response, read)).await {
             Ok(()) => Ok(Navigated {

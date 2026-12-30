@@ -99,15 +99,15 @@ impl Pages {
             touched,
             ..
         } = &first;
-        let loader_id = match &first.consent_observed {
-            ConsentObserved::Detected {
-                loader: Some(loader),
-            } => loader.clone(),
-            _ => page.owner.current_document().map_or_else(
-                || PageEvents::loader_of(&response.request_id).to_owned(),
-                |(loader, _, _)| loader,
-            ),
-        };
+        let loader_id = first.consent_observed.loader().map_or_else(
+            || {
+                page.owner.current_document().map_or_else(
+                    || PageEvents::loader_of(&response.request_id).to_owned(),
+                    |(loader, _, _)| loader,
+                )
+            },
+            str::to_owned,
+        );
         let loaded = |domain| Loaded {
             page_id,
             loader_id: &loader_id,
@@ -261,7 +261,8 @@ impl Pages {
         consent_observed: ConsentObserved,
         consent_deadline: &ConsentDeadline,
     ) -> Result<(), CallError> {
-        let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
+        let detected_loader = if consent_observed.is_observed() {
+            let loader = consent_observed.into_loader();
             page.owner
                 .note_consent_detected_in_frame(page.driver.main_frame(), loader.as_deref());
             loader

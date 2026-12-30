@@ -9667,3 +9667,197 @@ fn click_and_eval_triggered_reload_still_latch_consent_intervened_when_loader_mo
         h.finish().await;
     });
 }
+
+/// Regression for R8 delta TOCTOU (#1615): when a Request 1 consent click or
+/// state-changing main-world eval completes after the page is released into
+/// the Spare pool (`clear_for_release`) and reused for Request 2
+/// (`activate_for_request` -> `replace_request(p2)` + `resume_from_spare()`),
+/// `consent_intervened` must NOT latch on Request 2.
+#[test]
+fn stale_request_click_and_eval_after_spare_release_and_reuse_do_not_latch_request_2_consent_intervened()
+ {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.played
+            .send(&[frame_navigated("loader-req-1", WALL_URL)])
+            .await;
+        let create_1 = h.next_command().await;
+        assert_eq!(create_1["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_1, 82).await;
+
+        // 1. In-flight click on Request 1 completes after Spare release + reuse for Request 2.
+        h.played
+            .send(&[binding_called(
+                82,
+                &json!({ "kind": "click", "id": 1, "handle": 7 }),
+            )])
+            .await;
+        let mut saw_click_answer = false;
+        let mut reused_for_req_2 = false;
+        let mut owner_req_2 = None;
+        while !saw_click_answer {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str() {
+                Some("Runtime.evaluate") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "result": { "type": "object", "objectId": "guard-handle-7" } }),
+                        )])
+                        .await;
+                }
+                Some("Input.dispatchMouseEvent") => {
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                Some("Runtime.callFunctionOn") => {
+                    let decl = cmd["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if decl.contains("this.check(") {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "value": { "state": "armed", "x": 120.0, "y": 240.0 } } }),
+                            )])
+                            .await;
+                    } else if decl.contains("this.disarm()") {
+                        assert!(!reused_for_req_2);
+                        reused_for_req_2 = true;
+                        h.owner.clear_for_release();
+                        owner_req_2 = Some(
+                            h.owner
+                                .activate_for_request(PageId("page-req-2".to_owned()), None),
+                        );
+                        h.played
+                            .send(&[json!({
+                                "id": cmd["id"],
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Execution context was destroyed.",
+                                },
+                            })])
+                            .await;
+                    } else if decl.contains("function answer(") {
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["id"], json!(1));
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["value"], json!(true));
+                        saw_click_answer = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    } else {
+                        panic!("unexpected callFunctionOn in stale click reuse test: {cmd}");
+                    }
+                }
+                other => panic!("unexpected CDP command in stale click reuse test: {other:?} ({cmd})"),
+            }
+        }
+        assert!(
+            !h.walls.take_consent_intervened(),
+            "stale Request 1 click completing after replace_request(p2) + resume_from_spare() must not latch Request 2"
+        );
+
+        // 2. Navigate on Request 2, then release + reuse for Request 3 while a
+        //    state-changing main-world eval from Request 2 is in flight.
+        let owner_req_2 = owner_req_2.expect("Request 2 owner must exist");
+        h.played
+            .send(&[frame_navigated("loader-req-2", WALL_URL)])
+            .await;
+        let create_2 = h.next_command().await;
+        assert_eq!(create_2["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_2, 83).await;
+
+        h.played
+            .send(&[binding_called(
+                83,
+                &json!({
+                    "kind": "eval",
+                    "id": 2,
+                    "snippet": "EVAL_COOKIEBOT_3",
+                    "code": "Cookiebot.decline()",
+                }),
+            )])
+            .await;
+        let mut saw_eval_answer = false;
+        let mut reused_for_req_3 = false;
+        let mut owner_req_3 = None;
+        while !saw_eval_answer {
+            let cmd = h.next_command().await;
+            match cmd["method"].as_str() {
+                Some("Runtime.evaluate") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "result": { "type": "object", "objectId": "isolated-doc-83" } }),
+                        )])
+                        .await;
+                }
+                Some("DOM.describeNode") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "node": { "nodeId": 1, "backendNodeId": 42, "nodeType": 9, "nodeName": "#document", "localName": "", "nodeValue": "" } }),
+                        )])
+                        .await;
+                }
+                Some("DOM.resolveNode") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "object": { "type": "object", "objectId": "main-doc-83" } }),
+                        )])
+                        .await;
+                }
+                Some("Runtime.releaseObject") => {
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                Some("Runtime.callFunctionOn") => {
+                    let decl = cmd["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if decl.contains("Cookiebot.decline()") {
+                        assert!(!reused_for_req_3);
+                        reused_for_req_3 = true;
+                        owner_req_2.clear_for_release();
+                        owner_req_3 = Some(
+                            owner_req_2
+                                .activate_for_request(PageId("page-req-3".to_owned()), None),
+                        );
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    } else if decl.contains("function answer(") {
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["id"], json!(2));
+                        assert_eq!(cmd["params"]["arguments"][0]["value"]["value"], json!(true));
+                        saw_eval_answer = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    } else {
+                        panic!("unexpected callFunctionOn in stale eval reuse test: {cmd}");
+                    }
+                }
+                other => panic!("unexpected CDP command in stale eval reuse test: {other:?} ({cmd})"),
+            }
+        }
+        assert!(
+            owner_req_3.is_some(),
+            "Request 3 reuse must have run while eval was in flight"
+        );
+        assert!(
+            !h.walls.take_consent_intervened(),
+            "stale Request 2 eval completing after replace_request(p3) + resume_from_spare() must not latch Request 3"
+        );
+
+        h.finish().await;
+    });
+}

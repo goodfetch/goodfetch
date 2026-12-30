@@ -1436,9 +1436,9 @@ async fn answer_click(shared: &Shared, frame: &Frame, handle: u64) -> Value {
     }
     match click(shared, frame, handle).await {
         ClickOutcome::Landed => {
-            if frame.navigation.page_id == *shared.page_id.borrow() {
-                shared.walls.mark_consent_intervened_if_active();
-            }
+            shared.walls.mark_consent_intervened_if_active(|| {
+                frame.navigation.page_id == *shared.page_id.borrow()
+            });
             shared.navigation_provenance.record_witness(
                 &frame.navigation,
                 RunnerInterventionWitness::DeliveredInput {
@@ -1466,9 +1466,10 @@ async fn answer_eval(shared: &Shared, frame: &Frame, snippet: String, code: Stri
             || eval_result
                 .as_ref()
                 .is_err_and(|err| shared.cdp.is_frame_gone(Some(&frame.session), err)))
-        && frame.navigation.page_id == *shared.page_id.borrow()
     {
-        shared.walls.mark_consent_intervened_if_active();
+        shared.walls.mark_consent_intervened_if_active(|| {
+            frame.navigation.page_id == *shared.page_id.borrow()
+        });
     }
     let ran = eval_result.unwrap_or(false);
     if ran {

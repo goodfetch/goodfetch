@@ -260,24 +260,27 @@ impl Walls {
     }
 
     /// Records that the Consent prompt runner intervened via a landed click or
-    /// state-changing main-world eval while the runner is active and the page
-    /// is not parked in the Spare pool, without rejecting a loader that moved
-    /// into `past_loaders` because the intervention itself triggered a reload
-    /// or navigation on the same request (#1615).
-    pub(crate) fn mark_consent_intervened_if_active(&self) {
+    /// state-changing main-world eval while the runner is active, the page is
+    /// not parked in the Spare pool, and `same_request` confirms the page
+    /// still serves the originating request, without rejecting a loader that
+    /// moved into `past_loaders` because the intervention itself triggered a
+    /// reload or navigation on the same request (#1615). Evaluating
+    /// `same_request` under `self.lock()` serializes it against Spare release
+    /// (`new_document`) and reuse (`replace_request` + `resume_from_spare`).
+    pub(crate) fn mark_consent_intervened_if_active(&self, same_request: impl FnOnce() -> bool) {
         let page = self.lock();
-        if page.runner_active && !page.parked_spare {
+        if page.runner_active && !page.parked_spare && same_request() {
             self.0.consent_intervened.store(true, Ordering::Release);
         }
     }
 
     /// Records that the Consent prompt runner reported an intervening outcome
     /// (`Accepted | Refused | Hidden`) for `loader`, rejecting stale outcomes
-    /// once `loader` was superseded (`past_loaders`), parked in the Spare
-    /// pool, or closed (#1615).
+    /// once `loader` is no longer the current document or was superseded
+    /// (`accepts_wall`), parked in the Spare pool, or closed (#1615).
     pub(crate) fn mark_consent_intervened_for(&self, loader: &str) {
         let page = self.lock();
-        if page.runner_active && !page.parked_spare && !page.is_past(loader) {
+        if page.runner_active && !page.parked_spare && page.accepts_wall(loader) {
             self.0.consent_intervened.store(true, Ordering::Release);
         }
     }

@@ -6,11 +6,16 @@
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::settings::SettingsLayer;
 use rstest::rstest;
 use serde_json::json;
+use tokio::sync::watch;
 
-use super::{Approval, ConsentAcceptedItems, ConsentAcceptedState, VerdictWait, Wall, Walls};
+use super::{
+    Approval, ConsentAcceptedItems, ConsentAcceptedState, PAST_LOADERS_LIMIT, VerdictWait, Wall,
+    Walls,
+};
 
 /// `consent.domains` covers a document by its registrable domain (ADR
 /// 0004), a subdomain included, and `*` covers every one; another domain,
@@ -727,7 +732,7 @@ fn verdict_for_until_returns_retired_immediately_for_superseded_loader_and_prese
 fn consent_intervened_latch_stays_clear_on_promptless_settle_and_resets_on_take_release_close() {
     let walls = Walls::default();
     walls.navigated("loader-1");
-    walls.mark_consent_intervened_if_active();
+    walls.mark_consent_intervened_if_active(|| true);
     walls.mark_consent_intervened_for("loader-1");
     assert!(
         !walls.take_consent_intervened(),
@@ -759,7 +764,7 @@ fn consent_intervened_latch_stays_clear_on_promptless_settle_and_resets_on_take_
         !walls.take_consent_intervened(),
         "superseded loader must not arm consent_intervened via mark_consent_intervened_for"
     );
-    walls.mark_consent_intervened_if_active();
+    walls.mark_consent_intervened_if_active(|| true);
     assert!(
         walls.take_consent_intervened(),
         "active page must arm consent_intervened via mark_consent_intervened_if_active after reload"
@@ -771,7 +776,7 @@ fn consent_intervened_latch_stays_clear_on_promptless_settle_and_resets_on_take_
         !walls.take_consent_intervened(),
         "spare release must clear consent_intervened"
     );
-    walls.mark_consent_intervened_if_active();
+    walls.mark_consent_intervened_if_active(|| true);
     walls.mark_consent_intervened_for("loader-2");
     assert!(
         !walls.take_consent_intervened(),
@@ -790,10 +795,96 @@ fn consent_intervened_latch_stays_clear_on_promptless_settle_and_resets_on_take_
         !walls.take_consent_intervened(),
         "close must clear consent_intervened"
     );
-    walls.mark_consent_intervened_if_active();
+    walls.mark_consent_intervened_if_active(|| true);
     walls.mark_consent_intervened_for("loader-3");
     assert!(
         !walls.take_consent_intervened(),
         "closed page must reject consent_intervened marking"
+    );
+}
+
+/// Regression for R8 delta TOCTOU (#1615): a stale Request 1
+/// `mark_consent_intervened_if_active` arriving after Spare release
+/// (`new_document`), request replacement (`replace_request(p2)`), and Spare
+/// resume (`resume_from_spare`) must evaluate its request-identity predicate
+/// inside `Walls::page`'s mutex and must NOT latch `consent_intervened` on
+/// Request 2.
+#[test]
+fn stale_request_mark_consent_intervened_if_active_after_replace_request_and_resume_does_not_latch_request_2()
+ {
+    let p1 = PageId("page-request-1".to_owned());
+    let p2 = PageId("page-request-2".to_owned());
+    let (page_id_tx, page_id_rx) = watch::channel(p1.clone());
+    let walls = Walls::default();
+    walls.attach_runner();
+    walls.navigated("loader-req-1");
+
+    // Request 1 releases the page into the Spare pool, Request 2 replaces the
+    // request identity (`p1` -> `p2`) and resumes the Spare page.
+    walls.new_document();
+    page_id_tx.send_replace(p2.clone());
+    walls.resume_from_spare();
+
+    // Request 1's stale intervention check evaluates inside `Walls::page`'s
+    // lock after `resume_from_spare()` and observes `p2 != p1`.
+    let mut predicate_ran_under_lock = false;
+    walls.mark_consent_intervened_if_active(|| {
+        predicate_ran_under_lock = walls.0.page.try_lock().is_none();
+        p1 == *page_id_rx.borrow()
+    });
+    assert!(
+        predicate_ran_under_lock,
+        "same_request predicate must run while Walls::page mutex is held"
+    );
+    assert!(
+        !walls.take_consent_intervened(),
+        "stale Request 1 mark_consent_intervened_if_active after replace_request(p2) + resume_from_spare() must not latch Request 2"
+    );
+
+    // Active Request 2 still latches when `same_request` matches `p2`.
+    walls.mark_consent_intervened_if_active(|| p2 == *page_id_rx.borrow());
+    assert!(
+        walls.take_consent_intervened(),
+        "active Request 2 mark_consent_intervened_if_active must latch"
+    );
+
+    // While parked in the Spare pool, `mark_consent_intervened_if_active`
+    // short-circuits before running `same_request`.
+    walls.new_document();
+    let mut called_while_parked = false;
+    walls.mark_consent_intervened_if_active(|| {
+        called_while_parked = true;
+        true
+    });
+    assert!(
+        !called_while_parked,
+        "parked spare must reject before evaluating same_request"
+    );
+    assert!(!walls.take_consent_intervened());
+}
+
+/// Regression for R8 delta (#1615): `mark_consent_intervened_for` must reject
+/// a superseded loader even after it has been evicted past
+/// `PAST_LOADERS_LIMIT` once `page.loader` has moved on.
+#[test]
+fn mark_consent_intervened_for_rejects_loader_evicted_past_past_loaders_limit() {
+    let walls = Walls::default();
+    walls.attach_runner();
+    walls.navigated("loader-evicted-0");
+    for i in 1..=(PAST_LOADERS_LIMIT + 2) {
+        walls.navigated(&format!("loader-evicted-{i}"));
+    }
+
+    walls.mark_consent_intervened_for("loader-evicted-0");
+    assert!(
+        !walls.take_consent_intervened(),
+        "loader evicted past PAST_LOADERS_LIMIT must not latch consent_intervened after page.loader moved on"
+    );
+
+    let current = format!("loader-evicted-{}", PAST_LOADERS_LIMIT + 2);
+    walls.mark_consent_intervened_for(&current);
+    assert!(
+        walls.take_consent_intervened(),
+        "current loader must still latch consent_intervened"
     );
 }

@@ -2056,6 +2056,124 @@ fn cookies_and_storage_never_appear_on_any_mcp_profile_or_code_mode() {
     }
 }
 
+/// Attended Session control operations (`session.take_control` and
+/// `session.hand_back`) are SDK-only (ADR 0151; issue 1963) and must never
+/// appear on any MCP profile or in Code mode, even if synthetically marked
+/// `Reach::AllSurfaces`; read-only `session.control` remains available.
+#[test]
+fn attended_control_operations_never_appear_on_any_mcp_profile_or_code_mode() {
+    use goodfetch_protocol::catalog::{Operation, OperationKind, Reach, Stability};
+    use goodfetch_protocol::mcp_projection::{
+        code_mode_declarations, code_mode_operations, is_mcp_eligible,
+    };
+    use goodfetch_protocol::page::attended::{
+        SESSION_CONTROL, SESSION_HAND_BACK, SESSION_TAKE_CONTROL,
+    };
+
+    const CONTROL_OPS: [&str; 2] = ["session.take_control", "session.hand_back"];
+
+    for op in [&SESSION_TAKE_CONTROL, &SESSION_HAND_BACK] {
+        assert_eq!(op.reach, Reach::SdkOnly, "`{}` must be SdkOnly", op.name);
+        assert!(
+            !is_mcp_eligible(op),
+            "`{}` must not be MCP-eligible",
+            op.name
+        );
+        let synthetic = Operation {
+            name: op.name,
+            description: op.description,
+            class: op.class,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: op.params,
+            result: op.result,
+            events: &[],
+            cancellable: false,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: op.arrived_in,
+        };
+        assert!(
+            !is_mcp_eligible(&synthetic),
+            "SDK_ONLY / KEPT_OFF_OPERATIONS guard must refuse `{}` even if marked AllSurfaces",
+            op.name
+        );
+    }
+    assert!(
+        is_mcp_eligible(&SESSION_CONTROL),
+        "read-only `session.control` remains MCP-eligible"
+    );
+
+    for product in [Product::Collie, Product::Foxhound] {
+        for profile_name in ProfileName::ALL {
+            let resolved = ResolvedProfile::for_product(product, profile_name);
+            let tool_ops: Vec<&str> = resolved
+                .list_tools()
+                .iter()
+                .map(|tool| {
+                    resolved
+                        .get(tool.name.as_ref())
+                        .expect("listed tool exists")
+                        .operation
+                })
+                .collect();
+            for forbidden in CONTROL_OPS {
+                assert!(
+                    !tool_ops.contains(&forbidden),
+                    "`{forbidden}` leaked into {:?} `{}` MCP profile",
+                    product,
+                    profile_name.as_str()
+                );
+            }
+            if matches!(
+                profile_name,
+                ProfileName::Browser | ProfileName::Agent | ProfileName::Full
+            ) {
+                assert!(
+                    tool_ops.contains(&SESSION_CONTROL.name),
+                    "expected read-only `session.control` on {:?} `{}` profile",
+                    product,
+                    profile_name.as_str()
+                );
+            }
+
+            let cm_ops: Vec<&str> = code_mode_operations(product, profile_name)
+                .into_iter()
+                .map(|op| op.name)
+                .collect();
+            for forbidden in CONTROL_OPS {
+                assert!(
+                    !cm_ops.contains(&forbidden),
+                    "`{forbidden}` leaked into {:?} `{}` Code mode operations",
+                    product,
+                    profile_name.as_str()
+                );
+            }
+            let decls = code_mode_declarations(product, profile_name);
+            for needle in [
+                "session.take_control",
+                "session.hand_back",
+                "takeControl",
+                "handBack",
+            ] {
+                assert!(
+                    !decls.contains(needle),
+                    "`{needle}` leaked into {:?} `{}` Code mode declarations",
+                    product,
+                    profile_name.as_str()
+                );
+            }
+        }
+        let code_decls = code_mode_declarations(product, ProfileName::Code);
+        assert!(
+            code_decls.contains("session.control"),
+            "expected read-only `session.control` in {product:?} Code mode declarations"
+        );
+    }
+}
+
 /// Covers: `story:11-225`, `story:11-230`, `story:11-235`
 #[test]
 fn no_kept_off_or_foxhound_operation_appears_and_classes_match_catalog() {

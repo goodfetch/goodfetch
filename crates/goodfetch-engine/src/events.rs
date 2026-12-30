@@ -99,6 +99,13 @@ impl HeldScopes {
         }
     }
 
+    fn withheld(&self, scope: &str) -> u64 {
+        self.scopes
+            .lock_on_drop()
+            .and_then(|scopes| scopes.get(scope).map(|(_, withheld)| *withheld))
+            .unwrap_or(0)
+    }
+
     fn release(&self, scope: &str) -> u64 {
         let Some(mut scopes) = self.scopes.lock_on_drop() else {
             return 0;
@@ -116,7 +123,8 @@ impl HeldScopes {
 }
 
 /// Keeps a scope's events withheld from Clients acting for a model while a
-/// Human pause holds that page (ADR 0092). Dropping it releases the hold.
+/// Human pause or person control holds that page or Session (ADRs 0092, 0151).
+/// Dropping it releases the hold.
 pub struct ModelScopeHold {
     held: Arc<HeldScopes>,
     scope: Arc<str>,
@@ -124,6 +132,17 @@ pub struct ModelScopeHold {
 }
 
 impl ModelScopeHold {
+    /// Returns how many events on this scope have been withheld from model
+    /// Clients so far while this hold is active (ADR 0151).
+    #[must_use]
+    pub fn withheld(&self) -> u64 {
+        if self.released {
+            0
+        } else {
+            self.held.withheld(&self.scope)
+        }
+    }
+
     /// Releases the hold and returns how many events on this scope were
     /// withheld from model Clients while it was active.
     pub fn finish(mut self) -> u64 {

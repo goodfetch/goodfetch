@@ -253,7 +253,7 @@ impl Pages {
         let form = context.form();
         let page_id = &params.locator.page_id;
         let (page, spent) = self
-            .open(
+            .open_read(
                 page_id,
                 |page| {
                     let deadline = page.owner.wait_deadline(params.timeout)?;

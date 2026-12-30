@@ -83,6 +83,9 @@ struct PageShared {
     /// Attended Session turn coordinator (ADR 0151); `None` when
     /// `session.attended.enabled` is off so unattended pages do zero turn work.
     turn: Option<SessionTurn>,
+    /// Current Session Live view control holder (`Some` while a person holds
+    /// control); holds `PageEvent::ModelRead` until release (ADR 0151).
+    control_held: watch::Receiver<Option<String>>,
 }
 
 /// The request a page serves now.
@@ -104,6 +107,7 @@ impl PageLife {
         lease: Option<Arc<dyn LeaseCheck>>,
         routed: watch::Receiver<usize>,
         turn: Option<SessionTurn>,
+        control_held: watch::Receiver<Option<String>>,
     ) -> Self {
         Self {
             shared: Arc::new(PageShared {
@@ -117,6 +121,7 @@ impl PageLife {
                 routed,
                 navigation: watch::Sender::new(0),
                 turn,
+                control_held,
             }),
         }
     }
@@ -389,12 +394,15 @@ impl PageLife {
     async fn admit(&self, event: PageEvent) -> Result<Admitted, CallError> {
         let mut state = self.shared.state.subscribe();
         let mut routed = self.shared.routed.clone();
+        let mut control_held = self.shared.control_held.clone();
         // A count no route table holds any more never changes again.
         let mut routes_live = true;
         let mut waited = false;
         loop {
             state.borrow_and_update();
             let yielded = *routed.borrow_and_update() > 0;
+            let held_for_model =
+                event == PageEvent::ModelRead && control_held.borrow_and_update().is_some();
             let mut asked = None;
             self.shared.state.send_if_modified(|now| {
                 let outcome = match lifecycle::page(*now, event) {
@@ -405,6 +413,7 @@ impl PageLife {
                     {
                         Ok((next, PageEffect::Serve))
                     }
+                    Ok((next, PageEffect::Serve)) if held_for_model => Ok((next, PageEffect::Wait)),
                     outcome => outcome,
                 };
                 let admitted = matches!(
@@ -448,6 +457,7 @@ impl PageLife {
                     tokio::select! {
                         _ = state.changed() => {}
                         changed = routed.changed(), if routes_live => routes_live = changed.is_ok(),
+                        _ = control_held.changed(), if held_for_model => {}
                     }
                 }
                 Ok((

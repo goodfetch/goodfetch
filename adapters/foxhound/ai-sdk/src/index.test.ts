@@ -111,6 +111,8 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
       expect(Object.keys(foxhoundTools(connection))).toEqual(
         Object.keys(foxhoundTools(connection, { profile: "crawl" })),
       );
+      expect(forbiddenToolNames.has("session_take_control")).toBe(true);
+      expect(forbiddenToolNames.has("session_hand_back")).toBe(true);
       expect(FOXHOUND_MCP_PROFILES.crawl).toContain("crawl_start");
       expect(FOXHOUND_MCP_PROFILES.browser).toContain("page_goto");
       expect(summary).toMatchSnapshot("foxhound-ai-sdk-converted-tools");

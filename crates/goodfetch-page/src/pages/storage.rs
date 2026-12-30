@@ -56,7 +56,7 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
             move |params: PageStorageParams, context: CallContext| {
                 let pages = local_pages.clone();
                 in_call((PAGE_LOCAL_STORAGE.name, context.form()), async move {
-                    page_web_storage(&pages, params, true, &context).await
+                    Box::pin(page_web_storage(&pages, params, true, &context)).await
                 })
             },
         ))
@@ -65,7 +65,7 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
             move |params: PageStorageParams, context: CallContext| {
                 let pages = session_pages.clone();
                 in_call((PAGE_SESSION_STORAGE.name, context.form()), async move {
-                    page_web_storage(&pages, params, false, &context).await
+                    Box::pin(page_web_storage(&pages, params, false, &context)).await
                 })
             },
         ))
@@ -191,23 +191,28 @@ async fn page_web_storage(
     context: &CallContext,
 ) -> Result<PageStorageResult, CallError> {
     let (page, _spent) = pages
-        .open(
+        .open_read(
             &params.page_id,
             |page| page.driver.navigation_deadline(None),
             Some(context),
         )
         .await?;
-    if let Some(bounds) = pages
-        .sessions
-        .source_domains_of(&page.session, context)
-        .await?
-    {
-        let href = crate::page_reads::document_url(&crate::cdp::CdpPage::of(&page.driver)).await?;
-        bounds
-            .check_url(&href)
-            .map_err(|domain| bounds.refused_error(&domain, Some(&href)))?;
-    }
-    let result = run_web_storage(&page.driver, is_local, &params.action).await?;
+    let read_event = crate::sessions::PageEvent::read(context.acts_for_model());
+    let result = Box::pin(page.life.call(read_event, async {
+        if let Some(bounds) = pages
+            .sessions
+            .source_domains_of(&page.session, context)
+            .await?
+        {
+            let href =
+                crate::page_reads::document_url(&crate::cdp::CdpPage::of(&page.driver)).await?;
+            bounds
+                .check_url(&href)
+                .map_err(|domain| bounds.refused_error(&domain, Some(&href)))?;
+        }
+        run_web_storage(&page.driver, is_local, &params.action).await
+    }))
+    .await?;
     if is_local
         && matches!(
             params.action,

@@ -114,6 +114,8 @@ describe("@goodfetch/collie-mastra", () => {
 
       expect(grantingParamsFound).toEqual([]);
       expect(forbiddenToolNames.has("page_lend")).toBe(true);
+      expect(forbiddenToolNames.has("session_take_control")).toBe(true);
+      expect(forbiddenToolNames.has("session_hand_back")).toBe(true);
       expect(COLLIE_MCP_PROFILES.browser.length).toBeGreaterThan(0);
     },
   );

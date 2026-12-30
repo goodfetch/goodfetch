@@ -73,6 +73,8 @@ describe("@goodfetch/foxhound-mastra converted tools", () => {
       expect(Object.keys(foxhoundTools(NOOP_CONNECTION))).toEqual(
         Object.keys(foxhoundTools(NOOP_CONNECTION, { profile: "crawl" })),
       );
+      expect(forbiddenToolNames.has("session_take_control")).toBe(true);
+      expect(forbiddenToolNames.has("session_hand_back")).toBe(true);
       expect(FOXHOUND_MCP_PROFILES.crawl).toContain("crawl_start");
       expect(FOXHOUND_MCP_PROFILES.browser).toContain("page_goto");
       expect(summary).toMatchSnapshot("foxhound-mastra-converted-tools");

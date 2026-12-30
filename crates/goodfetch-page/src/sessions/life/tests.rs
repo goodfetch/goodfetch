@@ -41,7 +41,13 @@ const KILLED: BrowserExit = BrowserExit {
 };
 
 fn page() -> PageLife {
-    PageLife::new(PageId("page-1".to_owned()), None, no_routes(), None)
+    PageLife::new(
+        PageId("page-1".to_owned()),
+        None,
+        no_routes(),
+        None,
+        no_control(),
+    )
 }
 
 /// How many of a page's requests wait on a route handler, for a page none
@@ -50,13 +56,24 @@ fn no_routes() -> watch::Receiver<usize> {
     watch::channel(0).1
 }
 
+/// Control-held watch when nobody holds control of the Session.
+fn no_control() -> watch::Receiver<Option<String>> {
+    watch::channel(None).1
+}
+
 /// What ran, in order, on a page with a navigation pending when a second
 /// call arrived, `routed` of its requests waiting on a route handler: the
 /// second call's work, the navigation's end, or both in the order they
 /// ran.
 fn behind_a_pending_navigation(second: PageEvent, routed: usize) -> Vec<&'static str> {
     let (held, routed_now) = watch::channel(routed);
-    let life = PageLife::new(PageId("page-1".to_owned()), None, routed_now, None);
+    let life = PageLife::new(
+        PageId("page-1".to_owned()),
+        None,
+        routed_now,
+        None,
+        no_control(),
+    );
     let ran = std::cell::RefCell::new(Vec::new());
     runtime().block_on(async {
         let (navigated, navigation) = tokio::sync::oneshot::channel::<()>();
@@ -319,6 +336,7 @@ fn a_call_its_lease_withheld_moves_its_page_to_closing() {
         Some(Arc::new(Ended)),
         no_routes(),
         None,
+        no_control(),
     );
 
     let (answered, later, closing) = runtime().block_on(async {
@@ -357,6 +375,7 @@ fn a_failed_call_under_a_lease_that_holds_leaves_its_page_open() {
         Some(Arc::new(Holds)),
         no_routes(),
         None,
+        no_control(),
     );
 
     let answered = runtime().block_on(life.call(PageEvent::Gesture, async {
@@ -379,6 +398,7 @@ fn a_replaced_request_s_ended_lease_leaves_its_page_open() {
         Some(Arc::new(Ended)),
         no_routes(),
         None,
+        no_control(),
     );
     life.renamed(PageId("page-2".to_owned()), Some(Arc::new(Holds)));
 
@@ -957,5 +977,65 @@ fn navigation_interrupted_returns_without_waiting_out_ending_wait() {
             before_crash.elapsed() >= super::ENDING_WAIT,
             "page_crashed waits out ENDING_WAIT when no ending arrives"
         );
+    });
+}
+
+/// While a person holds control of a Session (`control_held == Some(...)`),
+/// `PageEvent::ModelRead` waits without running its work until control is
+/// released, while `PageEvent::Read` runs immediately (positive control), and
+/// closing the page while a `ModelRead` waits ends it with `call_cancelled`
+/// (ADR 0151; #1963).
+#[test]
+fn model_read_waits_while_control_is_held_and_program_read_passes() {
+    let (holder_tx, holder_rx) = watch::channel(Some("alice".to_owned()));
+    let life = PageLife::new(
+        PageId("page-1".to_owned()),
+        None,
+        no_routes(),
+        None,
+        holder_rx,
+    );
+    let ran = std::cell::RefCell::new(Vec::new());
+
+    runtime().block_on(async {
+        let model = life.call(PageEvent::ModelRead, async {
+            ran.borrow_mut().push("model");
+            Ok(())
+        });
+        let drive = async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                ran.borrow().is_empty(),
+                "ModelRead must not run while control is held"
+            );
+            life.call(PageEvent::Read, async {
+                ran.borrow_mut().push("program");
+                Ok(())
+            })
+            .await
+            .expect("program Read runs while control is held");
+            assert_eq!(*ran.borrow(), vec!["program"]);
+            holder_tx.send_replace(None);
+        };
+        let (model_res, ()) = tokio::join!(model, drive);
+        model_res.expect("ModelRead completes once control is released");
+    });
+    assert_eq!(*ran.borrow(), vec!["program", "model"]);
+
+    // Closing the page while a ModelRead waits under held control ends it with `call_cancelled`.
+    holder_tx.send_replace(Some("alice".to_owned()));
+    runtime().block_on(async {
+        let model = life.call(PageEvent::ModelRead, async { Ok(()) });
+        let close = async {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            life.end(&Ending::Closed(ClosedValue::Page)).unwrap();
+        };
+        let (model_res, ()) = tokio::join!(model, close);
+        let err = model_res.expect_err("closing page ends held ModelRead");
+        assert_eq!(err.code(), CALL_CANCELLED.name);
     });
 }

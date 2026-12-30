@@ -442,6 +442,7 @@ impl Sessions {
             driver.value().lease().cloned(),
             routed,
             open.turn.clone(),
+            open.live_view_control.subscribe(),
         );
         let page_check = open.checking(driver.value().page_check())?;
         let human_input = match &open.human_input {

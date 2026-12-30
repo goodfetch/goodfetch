@@ -40,7 +40,8 @@ use goodfetch_protocol::home::RUN_TRACE_PAUSES;
 use goodfetch_protocol::live_view::CHANNEL_PATH;
 use goodfetch_test_client::{Attached, DaemonClient, Hello, HomeLayout, hello};
 use goodfetch_test_support::{
-    DaemonEndpoint, ProvingGround, RuntimeFile, TestEnv, browser_cache, cli,
+    Canaries, DaemonEndpoint, Output, ProvingGround, RuntimeFile, SecretKind, TestEnv,
+    browser_cache, cli,
 };
 use serde_json::{Value, json};
 use tungstenite::handshake::client::generate_key;
@@ -53,12 +54,129 @@ use crate::daemon_run::{ANY_PORT, Foreground, opened, token};
 const MESSAGE_DEADLINE: Duration = Duration::from_secs(30);
 const SEED: u64 = 1696;
 
-fn mcp_client(env: &TestEnv, endpoint: &DaemonEndpoint) -> DaemonClient {
+fn surface_client(env: &TestEnv, endpoint: &DaemonEndpoint, surface: Surface) -> DaemonClient {
     let tok = token(env);
-    let hello = Hello::needing(Product::Collie)
-        .surface(Surface::Mcp)
-        .token(&tok);
-    DaemonClient::opened(endpoint, &hello)
+    let hello = Hello::needing(Product::Collie).surface(surface).token(&tok);
+    let mut client = DaemonClient::connect_within(endpoint, MESSAGE_DEADLINE);
+    let answer = client.open(&hello);
+    assert!(answer.get("result").is_some(), "{answer}");
+    client
+}
+
+fn mcp_client(env: &TestEnv, endpoint: &DaemonEndpoint) -> DaemonClient {
+    surface_client(env, endpoint, Surface::Mcp)
+}
+
+struct RecordingClient {
+    inner: DaemonClient,
+    received: Vec<String>,
+    buffered: Vec<Value>,
+}
+
+impl RecordingClient {
+    fn new(inner: DaemonClient) -> Self {
+        Self {
+            inner,
+            received: Vec::new(),
+            buffered: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, msg: &Value) {
+        self.inner.send(msg);
+    }
+
+    fn next_msg(&mut self) -> Value {
+        let msg = self
+            .inner
+            .next()
+            .expect("recording daemon connection closed unexpectedly");
+        self.received.push(msg.to_string());
+        msg
+    }
+
+    fn wait_for_id(&mut self, id: i64) -> Value {
+        if let Some(pos) = self.buffered.iter().position(|m| m["id"] == json!(id)) {
+            return self.buffered.remove(pos);
+        }
+        let deadline = Instant::now() + MESSAGE_DEADLINE;
+        while Instant::now() < deadline {
+            let msg = self.next_msg();
+            if msg["id"] == json!(id) {
+                return msg;
+            }
+            self.buffered.push(msg);
+        }
+        panic!("timed out waiting for reply id {id}");
+    }
+
+    fn call(&mut self, id: i64, method: &str, params: &Value) -> Value {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        self.wait_for_id(id)
+    }
+
+    fn wait_for_page_event_containing(&mut self, sub_id: i64, needle: &str) -> Vec<Value> {
+        let mut seen = Vec::new();
+        let mut drained_count: usize = 0;
+        let drain_from =
+            |list: &mut Vec<Value>, seen: &mut Vec<Value>, drained_count: &mut usize| -> bool {
+                let mut found = false;
+                list.retain(|msg| {
+                    if msg["method"] == json!("$/events") && msg["params"]["id"] == json!(sub_id) {
+                        if let Some(events) = msg["params"]["events"].as_array() {
+                            *drained_count += events.len();
+                            for ev in events {
+                                if ev.to_string().contains(needle) {
+                                    found = true;
+                                }
+                                seen.push(ev.clone());
+                            }
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                found
+            };
+        if drain_from(&mut self.buffered, &mut seen, &mut drained_count) {
+            return seen;
+        }
+        if drained_count > 0 {
+            self.send(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/credit",
+                "params": { "id": sub_id, "credits": drained_count }
+            }));
+            drained_count = 0;
+        }
+        let deadline = Instant::now() + MESSAGE_DEADLINE;
+        while Instant::now() < deadline {
+            let msg = self.next_msg();
+            self.buffered.push(msg);
+            if drain_from(&mut self.buffered, &mut seen, &mut drained_count) {
+                return seen;
+            }
+            if drained_count > 0 {
+                self.send(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": sub_id, "credits": drained_count }
+                }));
+                drained_count = 0;
+            }
+        }
+        panic!("timed out waiting for page event containing `{needle}`; saw {seen:?}");
+    }
+
+    fn wire_text(&self) -> String {
+        self.received.join("\n")
+    }
 }
 
 fn open_channel(address: SocketAddr, tok: &str, session: &str) -> WebSocket<TcpStream> {
@@ -1193,4 +1311,539 @@ fn cli_session_control_and_attached_engine_attended_session() {
         );
         let _ = engine.finish();
     }
+}
+
+/// Model-surface isolation and `page.lend` refusal on Attended Sessions (#1963;
+/// ADR 0151 + 2026-12-30 amendment) against real Chromium and the Proving ground:
+/// - `mcp` and `worker` hand-sent `session.take_control` / `session.hand_back`
+///   are refused `permission_denied`; `session.control` omits holder/watchers
+///   and `session_control_held` omits holder.
+/// - `page.lend` on an Attended Session answers `setting_not_applicable` naming
+///   `session.attended.enabled`.
+/// - While a person holds control via Live view, model (`mcp` and `worker`)
+///   `page.read`, `page.formats`, `page.aria_snapshot`, and `page.evaluate`
+///   (including on a tab opened while held) wait and complete only after release
+///   with post-release content; model `page.on("request")` events during held
+///   control are withheld and never replayed after release.
+/// - The program's own reads and `page.on("request")` keep running while held
+///   (positive control).
+/// - A `Canaries` Secret typed by the person over Live view is absent from
+///   every wire byte received by `mcp` and `worker`, the Audit log, and the
+///   Run trace; `trace/pauses.jsonl` marks `model_observation_gap: true` with
+///   `since`, `ended_at`, and `events_withheld_from_models >= 1`.
+///
+/// Covers: `operation:session.take_control`, `operation:session.hand_back`, `operation:session.control`, `operation:page.lend`, `operation:page.read`, `operation:page.formats`, `operation:page.aria_snapshot`, `operation:page.evaluate`, `operation:page.on`, `error:permission_denied`, `error:session_control_held`, `error:setting_not_applicable`, `setting:session.attended.enabled`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Daemon + Proving ground lifecycle proving all #1963 model-isolation, Secret canary, trace gap, and page.lend invariants end-to-end"
+)]
+fn attended_model_takes_no_control_observes_nothing_while_held_and_refuses_lend() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 3).unwrap();
+    env.user_configuration(&format!(
+        "daemon.address = \"{ANY_PORT}\"\n{}",
+        proving_ground.description().reaching()
+    ));
+    let cache = browser_cache(&env).unwrap();
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("`daemon run` listens on TCP");
+    };
+    let daemon_tok = token(&env);
+
+    let mut canaries = Canaries::new(0x1963);
+    let typed_secret = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+
+    let mut program = RecordingClient::new(surface_client(&env, &endpoint, Surface::SdkTypescript));
+    let mut mcp = RecordingClient::new(surface_client(&env, &endpoint, Surface::Mcp));
+    let mut worker = RecordingClient::new(surface_client(&env, &endpoint, Surface::Worker));
+
+    let run_id = "attended-model-isolation-1963";
+    let started = program.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": run_id,
+            "settings": { "session": { "attended": { "enabled": true } } }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let session =
+        program.call(2, "run.new_session", &json!({ "run_id": run_id }))["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let p1 =
+        program.call(3, "session.new_page", &json!({ "session_id": session }))["result"]["page_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let keys_url = proving_ground.url("1.keys.test", "/type");
+    assert!(
+        program
+            .call(4, "page.goto", &json!({ "page_id": p1, "url": keys_url }))
+            .get("result")
+            .is_some()
+    );
+
+    // `page.lend()` on an Attended Session answers `setting_not_applicable` naming
+    // `session.attended.enabled` (ADR 0151 2026-12-30 amendment).
+    let lend_refused = program.call(5, "page.lend", &json!({ "page_id": p1 }));
+    assert_eq!(
+        lend_refused["error"]["data"]["code"],
+        json!("setting_not_applicable"),
+        "page.lend on Attended Session must fail setting_not_applicable: {lend_refused}"
+    );
+    assert_eq!(
+        lend_refused["error"]["data"]["key"],
+        json!("session.attended.enabled"),
+        "page.lend refusal must name `session.attended.enabled`: {lend_refused}"
+    );
+
+    // Prepare DOM echo & clickable button on `p1`, and arm `page.on("request")` on
+    // both `program` and `mcp` before the person takes control.
+    assert_eq!(
+        program.call(
+            6,
+            "page.evaluate",
+            &json!({
+                "page_id": p1,
+                "function": "() => { const p = document.createElement('p'); p.id = 'secret-echo'; p.textContent = 'before-control'; document.body.appendChild(p); const f = document.getElementById('field'); f.addEventListener('input', () => { p.textContent = f.value; }); f.focus(); return true; }"
+            })
+        )["result"]["value"],
+        json!(true)
+    );
+    program.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "page.on",
+        "params": { "page_id": p1, "event": "request" }
+    }));
+    program.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": 10, "credits": 256 }
+    }));
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "page.on",
+        "params": { "page_id": p1, "event": "request" }
+    }));
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": 11, "credits": 256 }
+    }));
+    // Barriers so both `page.on("request")` subscriptions are active before control is taken.
+    assert_eq!(
+        program.call(
+            12,
+            "page.evaluate",
+            &json!({ "page_id": p1, "function": "() => 1" })
+        )["result"]["value"],
+        json!(1)
+    );
+    assert_eq!(
+        mcp.call(
+            13,
+            "page.evaluate",
+            &json!({ "page_id": p1, "function": "() => 1" })
+        )["result"]["value"],
+        json!(1)
+    );
+
+    // Person opens Live view and takes control.
+    let mut lv = open_channel(address, &daemon_tok, &session);
+    assert_eq!(await_kind(&mut lv, "opened")["session"], json!(session));
+    send_json(&mut lv, &json!({ "kind": "control", "act": "take" }));
+    assert_eq!(
+        await_kind(&mut lv, "control_result")["outcome"]["status"],
+        json!("granted")
+    );
+
+    // Both `mcp` and `worker` are refused `permission_denied` on hand-sent
+    // `session.take_control` and `session.hand_back`, and see redacted control
+    // state and redacted `session_control_held`.
+    for (label, client) in [("mcp", &mut mcp), ("worker", &mut worker)] {
+        let take = client.call(
+            20,
+            "session.take_control",
+            &json!({ "session_id": session }),
+        );
+        assert_eq!(
+            take["error"]["data"]["code"],
+            json!("permission_denied"),
+            "{label} take_control must fail permission_denied: {take}"
+        );
+        let hand_back = client.call(21, "session.hand_back", &json!({ "session_id": session }));
+        assert_eq!(
+            hand_back["error"]["data"]["code"],
+            json!("permission_denied"),
+            "{label} hand_back must fail permission_denied: {hand_back}"
+        );
+        let ctrl = client.call(22, "session.control", &json!({ "session_id": session }));
+        assert_eq!(
+            ctrl["result"]["acting"],
+            json!("person"),
+            "{label} session.control acting: {ctrl}"
+        );
+        assert!(
+            ctrl["result"].get("holder").is_none()
+                && ctrl["result"].get("pending_request").is_none()
+                && ctrl["result"]
+                    .get("watchers")
+                    .is_none_or(|w| w.as_array().is_some_and(Vec::is_empty)),
+            "{label} session.control must redact holder/pending_request/watchers: {ctrl}"
+        );
+        let held_click = client.call(
+            23,
+            "locator.click",
+            &json!({ "locator": { "page_id": p1, "selector": "#field" } }),
+        );
+        assert_eq!(
+            held_click["error"]["data"]["code"],
+            json!("session_control_held"),
+            "{label} locator.click while held: {held_click}"
+        );
+        assert!(
+            held_click["error"]["data"].get("holder").is_none(),
+            "{label} session_control_held must redact holder: {held_click}"
+        );
+    }
+
+    // Real person types the planted Secret canary through Live view.
+    send_text_keys(&mut lv, &typed_secret);
+    // Wait until the browser DOM reflects all typed characters (program positive control).
+    let typed_seen = program.call(
+        30,
+        "page.wait_for_function",
+        &json!({
+            "page_id": p1,
+            "function": "(expected) => document.getElementById('secret-echo')?.textContent === expected",
+            "arg": typed_secret,
+            "timeout": 5000,
+        }),
+    );
+    assert!(
+        typed_seen.get("result").is_some(),
+        "person's Live view keystrokes must reach DOM: {typed_seen}"
+    );
+
+    // Open a second tab `p2` in the same Session while control is held and place
+    // the secret there too, proving Session-wide hold covers newly opened tabs.
+    let p2 = program.call(31, "session.new_page", &json!({ "session_id": session }))["result"]
+        ["page_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        program.call(
+            32,
+            "page.evaluate",
+            &json!({
+                "page_id": p2,
+                "function": "(secret) => { document.body.innerHTML = `<p id=\"p2-body\">${secret}</p>`; return true; }",
+                "arg": typed_secret,
+            })
+        )["result"]["value"],
+        json!(true)
+    );
+
+    // Positive control: the program's own read, snapshot, aria_snapshot, evaluate,
+    // and `page.on("request")` all succeed while control is held.
+    let prog_read = program.call(
+        33,
+        "page.read",
+        &json!({
+            "page_id": p1,
+            "fields": { "echo": { "locator": { "kind": "css", "selector": "#secret-echo" } } }
+        }),
+    );
+    assert_eq!(
+        prog_read["result"]["values"]["echo"],
+        json!(typed_secret),
+        "program page.read while held: {prog_read}"
+    );
+    let prog_formats = program.call(
+        34,
+        "page.formats",
+        &json!({ "page_id": p1, "formats": { "text": true } }),
+    );
+    assert!(
+        prog_formats["result"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&typed_secret),
+        "program page.formats while held: {prog_formats}"
+    );
+    let prog_aria = program.call(35, "page.aria_snapshot", &json!({ "page_id": p1 }));
+    let canary_prefix = typed_secret
+        .split('"')
+        .next()
+        .expect("TypedPassword canary has non-empty prefix");
+    assert!(
+        prog_aria["result"]["snapshot"]
+            .as_str()
+            .unwrap_or("")
+            .contains(canary_prefix),
+        "program page.aria_snapshot while held: {prog_aria}"
+    );
+
+    // Queue model reads, snapshots, and evaluate on both `mcp` (p1 + p2) and
+    // `worker` (p1) while control is held: all must wait until release.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 40,
+        "method": "page.read",
+        "params": {
+            "page_id": p1,
+            "fields": { "echo": { "locator": { "kind": "css", "selector": "#secret-echo" } } }
+        }
+    }));
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "page.formats",
+        "params": { "page_id": p1, "formats": { "text": true } }
+    }));
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "page.aria_snapshot",
+        "params": { "page_id": p1 }
+    }));
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "page.evaluate",
+        "params": { "page_id": p2, "function": "() => document.body.innerText" }
+    }));
+    worker.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 44,
+        "method": "page.read",
+        "params": {
+            "page_id": p1,
+            "fields": { "echo": { "locator": { "kind": "css", "selector": "#secret-echo" } } }
+        }
+    }));
+
+    // Fire a real browser request carrying the secret while control is held.
+    // Positive control: `program`'s `page.on("request")` receives it immediately.
+    assert!(
+        program
+            .call(
+                36,
+                "page.evaluate",
+                &json!({
+                    "page_id": p1,
+                    "function": "(secret) => fetch('/attended-held-secret', { method: 'POST', body: 'pw=' + secret }).then(() => true).catch(() => true)",
+                    "arg": typed_secret,
+                })
+            )
+            .get("result")
+            .is_some()
+    );
+    let prog_held_events = program.wait_for_page_event_containing(10, "/attended-held-secret");
+    assert!(
+        prog_held_events.iter().any(|ev| {
+            ev["data"]["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("/attended-held-secret"))
+        }),
+        "program page.on(request) must receive held-control request: {prog_held_events:?}"
+    );
+
+    // Barriers on `mcp` and `worker` while still held: neither any queued read/snapshot
+    // nor any held-control `page.on("request")` event may have been delivered.
+    let mcp_barrier = mcp.call(50, "session.control", &json!({ "session_id": session }));
+    assert_eq!(mcp_barrier["result"]["acting"], json!("person"));
+    let worker_barrier = worker.call(51, "session.control", &json!({ "session_id": session }));
+    assert_eq!(worker_barrier["result"]["acting"], json!("person"));
+    assert!(
+        mcp.buffered.is_empty(),
+        "mcp must receive zero held read replies or events while person holds control: {:?}",
+        mcp.buffered
+    );
+    assert!(
+        worker.buffered.is_empty(),
+        "worker must receive zero held read replies while person holds control: {:?}",
+        worker.buffered
+    );
+
+    // Person finishes login: page clears the login form and transitions to post-release
+    // dashboard content on both tabs, then hands back control over Live view.
+    assert_eq!(
+        program.call(
+            60,
+            "page.evaluate",
+            &json!({
+                "page_id": p1,
+                "function": "() => { document.body.innerHTML = '<main><p id=\"secret-echo\">Post-release dashboard</p></main>'; return true; }"
+            })
+        )["result"]["value"],
+        json!(true)
+    );
+    assert_eq!(
+        program.call(
+            61,
+            "page.evaluate",
+            &json!({
+                "page_id": p2,
+                "function": "() => { document.getElementById('p2-body').textContent = 'Post-release tab two'; return true; }"
+            })
+        )["result"]["value"],
+        json!(true)
+    );
+    send_json(&mut lv, &json!({ "kind": "control", "act": "hand_back" }));
+    let _ = await_control_not_you(&mut lv);
+    drop(lv);
+
+    // Now every queued model read, snapshot, aria_snapshot, and evaluate completes
+    // with ONLY post-release content.
+    let mcp_read = mcp.wait_for_id(40);
+    assert_eq!(
+        mcp_read["result"]["values"]["echo"],
+        json!("Post-release dashboard"),
+        "mcp page.read after release: {mcp_read}"
+    );
+    let mcp_formats = mcp.wait_for_id(41);
+    assert!(
+        mcp_formats["result"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Post-release dashboard"),
+        "mcp page.formats after release: {mcp_formats}"
+    );
+    let mcp_aria = mcp.wait_for_id(42);
+    assert!(
+        mcp_aria["result"]["snapshot"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Post-release dashboard"),
+        "mcp page.aria_snapshot after release: {mcp_aria}"
+    );
+    let mcp_eval_p2 = mcp.wait_for_id(43);
+    assert_eq!(
+        mcp_eval_p2["result"]["value"],
+        json!("Post-release tab two"),
+        "mcp page.evaluate on tab opened while held: {mcp_eval_p2}"
+    );
+    let worker_read = worker.wait_for_id(44);
+    assert_eq!(
+        worker_read["result"]["values"]["echo"],
+        json!("Post-release dashboard"),
+        "worker page.read after release: {worker_read}"
+    );
+
+    // Post-release real browser fetch IS delivered to `mcp`'s `page.on("request")`,
+    // and the withheld held-control request is NEVER replayed.
+    assert!(
+        program
+            .call(
+                62,
+                "page.evaluate",
+                &json!({
+                    "page_id": p1,
+                    "function": "() => fetch('/attended-post-release').then(() => true).catch(() => true)"
+                })
+            )
+            .get("result")
+            .is_some()
+    );
+    let mcp_post_events = mcp.wait_for_page_event_containing(11, "/attended-post-release");
+    assert!(
+        mcp_post_events.iter().any(|ev| {
+            ev["data"]["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("/attended-post-release"))
+        }),
+        "mcp page.on(request) must receive post-release request: {mcp_post_events:?}"
+    );
+    assert!(
+        !mcp_post_events.iter().any(|ev| {
+            ev["data"]["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("/attended-held-secret"))
+        }),
+        "withheld held-control request must never replay to mcp: {mcp_post_events:?}"
+    );
+
+    let mcp_wire = mcp.wire_text();
+    let worker_wire = worker.wire_text();
+    let _ = program.call(63, "run.finish", &json!({ "run_id": run_id }));
+    drop(mcp);
+    drop(worker);
+    drop(program);
+    assert!(daemon.terminate());
+
+    // Audit log & Run trace (`trace/pauses.jsonl`) inspection.
+    let audit_entries = export_audit(&env);
+    let audit_json = serde_json::to_string(&audit_entries).unwrap();
+    let pauses_path = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PAUSES);
+    let pauses_text = std::fs::read_to_string(&pauses_path)
+        .unwrap_or_else(|e| panic!("expected {} to exist: {e}", pauses_path.display()));
+    let pause_records: Vec<Value> = pauses_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let gap_record = pause_records
+        .iter()
+        .find(|rec| {
+            rec["kind"] == json!("live_view_control_handed_back")
+                && rec["model_observation_gap"] == json!(true)
+        })
+        .unwrap_or_else(|| {
+            panic!("expected model_observation_gap record in trace/pauses.jsonl: {pause_records:?}")
+        });
+    assert!(
+        gap_record["since"].is_string(),
+        "gap record must include `since`: {gap_record}"
+    );
+    assert!(
+        gap_record["ended_at"].is_string(),
+        "gap record must include `ended_at`: {gap_record}"
+    );
+    assert!(
+        gap_record["events_withheld_from_models"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "gap record must report withheld model events: {gap_record}"
+    );
+
+    // Secret canary check: the person's typed value is absent from everything
+    // `mcp` and `worker` received, the Audit log, and the Run trace.
+    let leaks = canaries
+        .leaks(&[
+            Output::Read {
+                name: "mcp-wire",
+                bytes: mcp_wire.as_bytes(),
+            },
+            Output::Read {
+                name: "worker-wire",
+                bytes: worker_wire.as_bytes(),
+            },
+            Output::Read {
+                name: "audit-log",
+                bytes: audit_json.as_bytes(),
+            },
+            Output::Read {
+                name: "run-trace-pauses",
+                bytes: pauses_text.as_bytes(),
+            },
+        ])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "person's typed Secret canary leaked: {leaks:?}"
+    );
 }

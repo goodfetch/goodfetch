@@ -115,3 +115,18 @@ Save this file as `live-view-sample.html` and serve it from your chosen origin:
   </body>
 </html>
 ```
+
+## Attended Sessions: model isolation and limits
+
+When a Session opens with `session.attended.enabled` set to `true`, a person can take control at any time through Live view or through the SDK operations `session.take_control` and `session.hand_back`.
+
+- **Control operations stay off model surfaces:** `session.take_control` and `session.hand_back` are SDK-only and are absent from the CLI, MCP tool profiles, skills, Code mode, and Framework adapters. Sending them directly from a Client acting for a model (`mcp`, `worker`, `http_listener`, or a Framework adapter tool call) is refused with `permission_denied`.
+- **No model observation while control is held:** While a person holds control of a Session, reads, snapshots, evaluations, and waits from any Client acting for a model wait until control is released (sending no CDP command while waiting), page and Session events during that interval are withheld from that Client, and the Run trace records the observation gap. `session.control` reports `acting` without naming the holder, and `session_control_held` omits the holder for Clients acting for a model.
+- **No lending on an Attended Session:** `page.lend()` is refused on an Attended Session with `setting_not_applicable` naming `session.attended.enabled`, so no outside automation library attached over CDP can race the person.
+
+### Known limits
+
+Two limits remain by design:
+
+1. **Physical input in a headful desktop window:** Keystrokes and pointer actions performed directly in a headful desktop browser window bypass Live view and cannot be observed by the engine.
+2. **A program's own `evaluate`:** `page.evaluate` (and `locator.evaluateAll`) called from the program's own Connection keeps the read class so the program's own reads and callbacks do not stall while a person holds control. A Client acting for a model's `evaluate` still waits until control is released.

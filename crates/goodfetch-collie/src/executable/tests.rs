@@ -289,6 +289,47 @@ fn every_option_a_skill_names_is_one_of_its_command() {
     );
 }
 
+/// Attended Session control operations are kept off every model surface,
+/// including embedded coding-agent skills (ADR 0151; issue 1963).
+#[test]
+fn no_embedded_skill_mentions_attended_control_operations() {
+    const FORBIDDEN: [&str; 9] = [
+        "take_control",
+        "take-control",
+        "takeControl",
+        "hand_back",
+        "hand-back",
+        "handBack",
+        "hand_over",
+        "force_control",
+        "answer_control_request",
+    ];
+
+    let files = Skills::COLLIE.files();
+    assert!(
+        files
+            .iter()
+            .any(|file| file.path == "goodfetch-collie-cli/SKILL.md"),
+        "expected Collie CLI skill in embedded skills"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file.path == "goodfetch-collie-mcp/SKILL.md"),
+        "expected Collie MCP skill in embedded skills"
+    );
+    for file in files {
+        let text = std::str::from_utf8(file.contents).expect("a skill's text is UTF-8");
+        for needle in FORBIDDEN {
+            assert!(
+                !text.contains(needle),
+                "attended control token `{needle}` leaked into embedded skill `{}`",
+                file.path
+            );
+        }
+    }
+}
+
 /// What a log writer was given, shared with the test.
 #[derive(Clone, Default)]
 struct Written(Arc<Mutex<Vec<u8>>>);

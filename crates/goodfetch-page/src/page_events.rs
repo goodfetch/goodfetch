@@ -676,6 +676,18 @@ pub(crate) struct HumanPauseEventHold {
 }
 
 impl HumanPauseEventHold {
+    /// Returns how many page events have been withheld from model Clients so
+    /// far while this hold is active (ADR 0151).
+    pub(crate) fn withheld(&self) -> u64 {
+        if self.released {
+            return 0;
+        }
+        self.shared
+            .state
+            .lock_on_drop()
+            .map_or(0, |state| state.withheld_from_models)
+    }
+
     /// Releases the hold and returns how many page events were withheld from
     /// model Clients during the pause.
     pub(crate) fn finish(mut self) -> u64 {

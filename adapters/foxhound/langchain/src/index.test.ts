@@ -74,6 +74,8 @@ describe("@goodfetch/foxhound-langchain converted tools", () => {
       expect(foxhoundTools(NOOP_CONNECTION).map((t) => t.name)).toEqual(
         foxhoundTools(NOOP_CONNECTION, { profile: "crawl" }).map((t) => t.name),
       );
+      expect(forbiddenToolNames.has("session_take_control")).toBe(true);
+      expect(forbiddenToolNames.has("session_hand_back")).toBe(true);
       expect(FOXHOUND_MCP_PROFILES.crawl).toContain("crawl_start");
       expect(FOXHOUND_MCP_PROFILES.browser).toContain("page_goto");
       expect(summary).toMatchSnapshot("foxhound-langchain-converted-tools");

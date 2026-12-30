@@ -383,7 +383,13 @@ async fn ended_past_cap(params: Value, context: CallContext) -> Result<Value, Ca
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
     let page_id = PageId("page-1".to_owned());
-    let life = PageLife::new(page_id.clone(), None, watch::channel(0).1, None);
+    let life = PageLife::new(
+        page_id.clone(),
+        None,
+        watch::channel(0).1,
+        None,
+        watch::channel(None).1,
+    );
     let limit = SettingLimit {
         key: BROWSER_PAGE_MEMORY_CAP.name.to_owned(),
         value: json!(32 << 20),
@@ -3367,7 +3373,13 @@ async fn teardown_flushes_late_failed(
     sessions.reach(&browser, &context).await?;
 
     let page_id = PageId("page-late-fail".to_owned());
-    let life = PageLife::new(page_id.clone(), None, watch::channel(0).1, None);
+    let life = PageLife::new(
+        page_id.clone(),
+        None,
+        watch::channel(0).1,
+        None,
+        watch::channel(None).1,
+    );
     let nav = crate::navigation_provenance::NavigationKey::new(page_id.clone(), "loader-late-fail");
 
     // 1. Ordinary already claimed after the first pass settled.

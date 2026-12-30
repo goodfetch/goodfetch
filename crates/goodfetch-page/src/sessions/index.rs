@@ -928,6 +928,12 @@ impl LiveViewControlObserver for SessionControlObserver {
         }
     }
 
+    fn events_withheld_from_models(&self) -> u64 {
+        self.0.upgrade().map_or(0, |session| {
+            session.live_view_control.events_withheld_from_models()
+        })
+    }
+
     fn lock_updated(&self, update: ControlLockUpdate) {
         let Some(session) = self.0.upgrade() else {
             return;

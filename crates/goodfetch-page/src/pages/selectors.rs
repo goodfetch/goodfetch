@@ -90,7 +90,7 @@ where
     }
 
     let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
-    let (page, _) = pages.open(page_id, deadline, Some(context)).await?;
+    let (page, _) = pages.open_read(page_id, deadline, Some(context)).await?;
     tracing::Span::current().record("run_id", page.run.identity.id().as_str());
     if context.is_cancelled() {
         return Err(cancelled(operation));

@@ -675,12 +675,8 @@ const MAX_REDIRECTS_PARAMETER: &str = "max_redirects";
 /// of `page.wait_for_request_finished`, armed when its call arrives, and
 /// of `response.body`.
 fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (listening, waiting, reading) = (
-        pages.sessions.clone(),
-        pages.sessions.clone(),
-        pages.sessions.clone(),
-    );
-    let (finishing, reading_pages) = (pages.clone(), pages.clone());
+    let (waiting, reading) = (pages.sessions.clone(), pages.sessions.clone());
+    let (listening_pages, finishing, reading_pages) = (pages.clone(), pages.clone(), pages.clone());
     contribution
         .with_handler(
             Handler::new(
@@ -692,14 +688,16 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                         goodfetch_protocol::page::events::PageEventName::Response
                             | goodfetch_protocol::page::events::PageEventName::RequestFinished
                     );
-                    let owner = listening.page_owner(&params.page_id);
+                    let owner = listening_pages.sessions.page_owner(&params.page_id);
                     let listened = owner
                         .as_ref()
                         .ok_or_else(|| sessions::page_closed(&params.page_id))
                         .map(|owner| owner.listen_event(params.event, for_model));
+                    let pages = listening_pages.clone();
                     async move {
                         let listened = listened?;
                         if needs_fetch && let Some(owner) = owner {
+                            pages.wait_model_read(&params.page_id, &context).await?;
                             owner.ensure_fetch().await?;
                         }
                         listened.serve(context.stream()).await?;
@@ -732,6 +730,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                     (PAGE_WAIT_FOR_REQUEST_FINISHED.name, context.form()),
                     async move {
                         let armed = armed?;
+                        pages.wait_model_read(&params.page_id, &context).await?;
                         if let Some(owner) = owner {
                             owner.ensure_fetch().await?;
                         }
@@ -3264,7 +3263,7 @@ impl Pages {
         context: &CallContext,
     ) -> Result<LocatorBool, CallError> {
         let (page, _) = self
-            .open(&locator.page_id, |_| Ok(None), Some(context))
+            .open_read(&locator.page_id, |_| Ok(None), Some(context))
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let value = page
@@ -3294,7 +3293,7 @@ impl Pages {
         context: &CallContext,
     ) -> Result<goodfetch_protocol::page::waits::Counted, CallError> {
         let (page, _) = self
-            .open(&locator.page_id, |_| Ok(None), Some(context))
+            .open_read(&locator.page_id, |_| Ok(None), Some(context))
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let count = page
@@ -3517,7 +3516,7 @@ impl Pages {
         let max_redirects = redirect_count(params.max_redirects)?;
         headers_sent(params.headers.as_ref())?;
         let (page, spent) = self
-            .open(
+            .open_read(
                 &params.page_id,
                 |page| page.driver.navigation_deadline(None),
                 Some(context),
@@ -3662,7 +3661,7 @@ impl Pages {
         }
         let form = context.form();
         let (page, _) = self
-            .open(
+            .open_read(
                 &locator.page_id,
                 |page| Ok(Some(page.driver.action_deadline().clone())),
                 Some(context),
@@ -3718,7 +3717,7 @@ impl Pages {
     ) -> Result<Evaluated, CallError> {
         let form = context.form();
         let (page, _) = self
-            .open(
+            .open_read(
                 page_id,
                 |page| Ok(Some(page.driver.action_deadline().clone())),
                 Some(context),
@@ -3764,6 +3763,7 @@ impl Pages {
         context: &CallContext,
     ) -> Result<InitScriptEnded, CallError> {
         let source = page_functions::init_script(&params.function, params.arg.as_ref())?;
+        self.wait_model_read(&params.page_id, context).await?;
         let page = self.opened(&params.page_id, Some(context)).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         page.sending(PAGE_ADD_INIT_SCRIPT.name).await?;
@@ -3810,26 +3810,94 @@ impl Pages {
         limit: impl FnOnce(&OpenPage) -> Result<Option<Deadline>, CallError>,
         context: Option<&CallContext>,
     ) -> Result<(OpenPage, Duration), CallError> {
+        self.open_inner(page_id, limit, context, false).await
+    }
+
+    /// Like [`Self::open`], waiting out any active Human pause or held person
+    /// control first when `context` acts for a model (bounded by `limit` on
+    /// the unpaused Run clock so Human pauses still freeze clocks per ADR 0092
+    /// while Attended Session control bounds model waits under the call's
+    /// timeout per ADR 0151) with zero CDP commands sent while waiting.
+    pub(super) async fn open_read(
+        &self,
+        page_id: &PageId,
+        limit: impl FnOnce(&OpenPage) -> Result<Option<Deadline>, CallError>,
+        context: Option<&CallContext>,
+    ) -> Result<(OpenPage, Duration), CallError> {
+        self.open_inner(page_id, limit, context, true).await
+    }
+
+    /// Waits for any Human pause or held person control on `page_id` to end
+    /// when `context` acts for a model, sending zero CDP commands while held.
+    pub(super) async fn wait_model_read(
+        &self,
+        page_id: &PageId,
+        context: &CallContext,
+    ) -> Result<(), CallError> {
+        if !context.acts_for_model() {
+            return Ok(());
+        }
+        let page = self.sessions.page(page_id).await?;
+        page.life.call(PageEvent::ModelRead, async { Ok(()) }).await
+    }
+
+    async fn open_inner(
+        &self,
+        page_id: &PageId,
+        limit: impl FnOnce(&OpenPage) -> Result<Option<Deadline>, CallError>,
+        context: Option<&CallContext>,
+        wait_for_model_hold: bool,
+    ) -> Result<(OpenPage, Duration), CallError> {
+        let (mut spent, limit_state) = if wait_for_model_hold
+            && context.is_some_and(CallContext::acts_for_model)
+        {
+            let page = self.sessions.page(page_id).await?;
+            let started = page.clock.now();
+            let hold_deadline = limit(&page)?;
+            match &hold_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        res = page.life.call(PageEvent::ModelRead, async { Ok(()) }) => res?,
+                        () = page.run.progress.sleep_unpaused(&page.clock, deadline.duration()) => {
+                            return Err(deadline.exceeded(WaitedFor::BROWSER_ANSWER, deadline.duration()));
+                        }
+                    }
+                }
+                None => {
+                    page.life
+                        .call(PageEvent::ModelRead, async { Ok(()) })
+                        .await?;
+                }
+            }
+            (page.clock.now() - started, Ok(hold_deadline))
+        } else {
+            (Duration::ZERO, Err(limit))
+        };
         if let Some(settling) = self.sessions.page_settling(page_id) {
             settling.await;
         }
-        let mut spent = Duration::ZERO;
         if let Some(arming) = self.sessions.page_arming(page_id) {
             let page = self.sessions.page(page_id).await?;
             let started = page.clock.now();
-            match limit(&page)? {
+            let resolved_limit = match limit_state {
+                Ok(cached) => cached,
+                Err(compute) => compute(&page)?,
+            };
+            match resolved_limit {
                 Some(limit) => {
+                    let remaining = limit.duration().saturating_sub(spent);
                     tokio::select! {
                         biased;
                         () = arming => {}
-                        () = page.run.progress.sleep_unpaused(&page.clock, limit.duration()) => {
+                        () = page.run.progress.sleep_unpaused(&page.clock, remaining) => {
                             return Err(limit.exceeded(WaitedFor::BROWSER_ANSWER, limit.duration()));
                         }
                     }
                 }
                 None => arming.await,
             }
-            spent = page.clock.now() - started;
+            spent += page.clock.now() - started;
         }
         Ok((self.opened(page_id, context).await?, spent))
     }
@@ -4339,7 +4407,7 @@ impl Pages {
             });
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
-        let (page, _) = self.open(&params.page_id, deadline, context).await?;
+        let (page, _) = self.open_read(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let cdp = CdpPage::of(&page.driver);
         let for_model = context.is_some_and(CallContext::acts_for_model);
@@ -4376,7 +4444,7 @@ impl Pages {
                 .await;
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
-        let (page, _) = self.open(&params.page_id, deadline, context).await?;
+        let (page, _) = self.open_read(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         validate_html_page_formats(&params.formats)?;
         let cdp = CdpPage::of(&page.driver);
@@ -4595,7 +4663,7 @@ impl Pages {
         context: &CallContext,
     ) -> Result<PageRead, CallError> {
         let (page, _) = self
-            .open(
+            .open_read(
                 &params.page_id,
                 |page| page.driver.navigation_deadline(None),
                 Some(context),

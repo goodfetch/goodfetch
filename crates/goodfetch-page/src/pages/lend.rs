@@ -426,6 +426,8 @@ impl Pages {
         context: &CallContext,
     ) -> Result<CdpEndpointOpened, CallError> {
         let page = self.sessions.page(&params.page_id).await?;
+        self.sessions
+            .check_not_attended(&page.session, PAGE_LEND.name)?;
         check_chromium_family(
             &page,
             PAGE_LEND.name,

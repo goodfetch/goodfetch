@@ -2128,3 +2128,442 @@ fn an_attended_session_matches_the_plain_cell_and_unattended_counts_zero_turn_re
         "planted extra turn read must register on C3.turn_reads_off"
     );
 }
+
+/// While a person holds control of an Attended Session (without any Human
+/// pause), model surfaces (`mcp` and `worker`) are refused `permission_denied`
+/// on `session.take_control` / `session.hand_back`, receive redacted
+/// `session.control` and `session_control_held`, and their page reads and
+/// snapshots wait without sending a single CDP command (`CdpSends`,
+/// `PageReadCommands`, `PageReadWorldCreations` delta == 0) until
+/// `session.hand_back` releases control — while the program's own reads keep
+/// running and `trace/pauses.jsonl` marks the observation gap (ADR 0151;
+/// #1963).
+///
+/// Covers: `setting:session.attended.enabled`
+#[test]
+fn a_held_model_read_sends_zero_cdp_commands_until_control_is_released() {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
+    use goodfetch_engine::ops::Ops;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_protocol::daemon::DaemonEndpoint;
+    use goodfetch_protocol::home::RUN_TRACE_PAUSES;
+    use goodfetch_test_support::{
+        CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, RecordedCdpCommand,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::sync::CancellationToken;
+
+    const TOK: &str = "held-read-zero-cdp-tok";
+
+    struct RawRpc {
+        lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+        writer: transport::ConnectionWriter,
+        next_id: u64,
+        ahead: BTreeMap<u64, Value>,
+    }
+
+    impl RawRpc {
+        async fn connect(dialer: &transport::InMemoryDialer, surface: &str) -> Self {
+            let (reader, writer) = dialer.connect().await.expect("dial").split();
+            let mut client = Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+                next_id: 0,
+                ahead: BTreeMap::new(),
+            };
+            let hello = client
+                .call(
+                    "hello",
+                    &json!({
+                        "protocol_version": "0.1",
+                        "surface": surface,
+                        "needs": "collie",
+                        "product_version": "0.0.0",
+                        "token": TOK,
+                    }),
+                )
+                .await;
+            assert!(hello.get("result").is_some(), "hello ({surface}): {hello}");
+            client
+        }
+
+        async fn start(&mut self, method: &str, params: &Value) -> u64 {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+            id
+        }
+
+        async fn answer(&mut self, id: u64) -> Value {
+            if let Some(found) = self.ahead.remove(&id) {
+                return found;
+            }
+            while let Some(line) = self.lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if let Some(got) = message.get("id").and_then(Value::as_u64) {
+                    if got == id {
+                        return message;
+                    }
+                    self.ahead.insert(got, message);
+                }
+            }
+            panic!("connection closed waiting for reply {id}");
+        }
+
+        async fn call(&mut self, method: &str, params: &Value) -> Value {
+            let id = self.start(method, params).await;
+            self.answer(id).await
+        }
+
+        async fn close(mut self) {
+            let _ = self.writer.shutdown().await;
+        }
+    }
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(
+            move |cmd: &RecordedCdpCommand, _cdp: &mut CertifiedFakeCdp| {
+                let Some(id) = cmd.id else {
+                    return CdpPipeAction::Forward;
+                };
+                match cmd.method.as_str() {
+                    "DOM.getDocument" => CdpPipeAction::Respond {
+                        messages: vec![json!({
+                            "id": id,
+                            "sessionId": cmd.session_id,
+                            "result": {
+                                "root": {
+                                    "nodeId": 1,
+                                    "backendNodeId": 1,
+                                    "nodeType": 9,
+                                    "nodeName": "#document",
+                                    "localName": "",
+                                    "nodeValue": "",
+                                    "documentURL": "https://example.test/attended",
+                                    "baseURL": "https://example.test/attended",
+                                }
+                            }
+                        })],
+                        close_transport: false,
+                    },
+                    "DOM.getOuterHTML" => CdpPipeAction::Respond {
+                        messages: vec![json!({
+                            "id": id,
+                            "sessionId": cmd.session_id,
+                            "result": {
+                                "outerHTML": "<!doctype html><html><body><p>ready</p></body></html>"
+                            }
+                        })],
+                        close_transport: false,
+                    },
+                    "Runtime.evaluate" => {
+                        let expr = cmd.params["expression"].as_str().unwrap_or_default();
+                        let value = if expr.contains("localStorage") {
+                            json!({ "type": "object", "subtype": "null", "value": null })
+                        } else {
+                            json!({ "type": "object", "value": { "value": 42 } })
+                        };
+                        let mut msg = json!({
+                            "id": id,
+                            "result": { "result": value }
+                        });
+                        if let Some(sid) = &cmd.session_id {
+                            msg["sessionId"] = json!(sid);
+                        }
+                        CdpPipeAction::Respond {
+                            messages: vec![msg],
+                            close_transport: false,
+                        }
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let mut msg = json!({
+                            "id": id,
+                            "result": { "result": { "type": "undefined" } }
+                        });
+                        if let Some(sid) = &cmd.session_id {
+                            msg["sessionId"] = json!(sid);
+                        }
+                        CdpPipeAction::Respond {
+                            messages: vec![msg],
+                            close_transport: false,
+                        }
+                    }
+                    "Network.getCookies" | "Storage.getCookies" => {
+                        let mut msg = json!({
+                            "id": id,
+                            "result": { "cookies": [] }
+                        });
+                        if let Some(sid) = &cmd.session_id {
+                            msg["sessionId"] = json!(sid);
+                        }
+                        CdpPipeAction::Respond {
+                            messages: vec![msg],
+                            close_transport: false,
+                        }
+                    }
+                    _ => CdpPipeAction::Forward,
+                }
+            },
+        ),
+    )
+    .expect("fake cdp starts");
+    let eng = session::engine(
+        metrics,
+        goodfetch_page::Launcher::cdp_endpoint(fake.url(), None),
+    );
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let socket = home.path().join("daemon.sock");
+        let (listener, _) = Network::InMemory(network).listen(&socket).expect("listen");
+        let shutdown = CancellationToken::new();
+        let shutdown_driver = shutdown.clone();
+        let work_check = work.clone();
+
+        let driver = async {
+            let mut program = RawRpc::connect(&dialer, "rust").await;
+            let mut mcp = RawRpc::connect(&dialer, "mcp").await;
+            let mut worker = RawRpc::connect(&dialer, "worker").await;
+
+            let started = program
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "browser": { "headless": false },
+                            "session": { "attended": { "enabled": true } },
+                        },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            let sid = program
+                .call("run.new_session", &json!({ "run_id": RUN }))
+                .await["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let pid = program
+                .call("session.new_page", &json!({ "session_id": sid }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Hand-sent control operations from `mcp` and `worker` are refused `permission_denied`.
+            for (name, client) in [("mcp", &mut mcp), ("worker", &mut worker)] {
+                for op in ["session.take_control", "session.hand_back"] {
+                    let reply = client.call(op, &json!({ "session_id": sid })).await;
+                    assert_eq!(
+                        reply["error"]["data"]["code"],
+                        json!("permission_denied"),
+                        "{name} hand-sent {op} must return permission_denied: {reply}"
+                    );
+                }
+            }
+
+            // Person takes control (no Human pause).
+            let taken = program
+                .call("session.take_control", &json!({ "session_id": sid }))
+                .await;
+            assert_eq!(taken["result"], json!({ "status": "granted" }), "{taken}");
+
+            // Both `mcp` and `worker` get redacted `session.control` and `session_control_held`.
+            for (name, client) in [("mcp", &mut mcp), ("worker", &mut worker)] {
+                let ctrl = client
+                    .call("session.control", &json!({ "session_id": sid }))
+                    .await;
+                assert_eq!(ctrl["result"]["acting"], json!("person"), "{name}: {ctrl}");
+                assert!(
+                    ctrl["result"].get("holder").is_none(),
+                    "{name} session.control must omit holder: {ctrl}"
+                );
+                let held_click = client
+                    .call(
+                        "locator.click",
+                        &json!({ "locator": { "page_id": pid, "selector": "#go" } }),
+                    )
+                    .await;
+                assert_eq!(
+                    held_click["error"]["data"]["code"],
+                    json!("session_control_held"),
+                    "{name} click while held: {held_click}"
+                );
+                assert!(
+                    held_click["error"]["data"].get("holder").is_none(),
+                    "{name} session_control_held must omit holder: {held_click}"
+                );
+            }
+
+            // Snapshot CDP counters BEFORE queueing model reads while control is held.
+            let cdp_before = work_check.read(Row::CdpSends);
+            let reads_before = work_check.read(Row::PageReadCommands);
+            let worlds_before = work_check.read(Row::PageReadWorldCreations);
+
+            let mcp_content_id = mcp.start("page.content", &json!({ "page_id": pid })).await;
+            let mcp_formats_id = mcp
+                .start(
+                    "page.formats",
+                    &json!({ "page_id": pid, "formats": { "text": true } }),
+                )
+                .await;
+            let worker_eval_id = worker
+                .start(
+                    "page.evaluate",
+                    &json!({ "page_id": pid, "function": "() => 42" }),
+                )
+                .await;
+
+            // Barrier RPCs on both model connections so the engine has processed the queued reads.
+            let _ = mcp
+                .call("session.control", &json!({ "session_id": sid }))
+                .await;
+            let _ = worker
+                .call("session.control", &json!({ "session_id": sid }))
+                .await;
+            tokio::task::yield_now().await;
+
+            assert!(
+                !mcp.ahead.contains_key(&mcp_content_id)
+                    && !mcp.ahead.contains_key(&mcp_formats_id)
+                    && !worker.ahead.contains_key(&worker_eval_id),
+                "model reads/snapshots must wait while control is held: mcp={:?} worker={:?}",
+                mcp.ahead,
+                worker.ahead
+            );
+            assert_eq!(
+                work_check.read(Row::CdpSends),
+                cdp_before,
+                "a held model read must send ZERO CDP commands while control is held"
+            );
+            assert_eq!(
+                work_check.read(Row::PageReadCommands),
+                reads_before,
+                "C2.commands must not move while a model read is held"
+            );
+            assert_eq!(
+                work_check.read(Row::PageReadWorldCreations),
+                worlds_before,
+                "C2.world_creations must not move while a model read is held"
+            );
+
+            // Positive control: the program's own read still completes while control is held.
+            let prog_content = program
+                .call("page.content", &json!({ "page_id": pid }))
+                .await;
+            assert!(
+                prog_content.get("result").is_some(),
+                "program read must keep running while held: {prog_content}"
+            );
+
+            // Release control -> queued model reads now complete.
+            let hb = program
+                .call("session.hand_back", &json!({ "session_id": sid }))
+                .await;
+            assert!(hb.get("result").is_some(), "{hb}");
+
+            let r1 = mcp.answer(mcp_content_id).await;
+            assert!(
+                r1.get("result").is_some(),
+                "mcp page.content after release: {r1}"
+            );
+            let r2 = mcp.answer(mcp_formats_id).await;
+            assert!(
+                r2.get("result").is_some(),
+                "mcp page.formats after release: {r2}"
+            );
+            let r3 = worker.answer(worker_eval_id).await;
+            assert!(
+                r3.get("result").is_some(),
+                "worker page.evaluate after release: {r3}"
+            );
+
+            let _ = program.call("run.finish", &json!({ "run_id": RUN })).await;
+            worker.close().await;
+            mcp.close().await;
+            program.close().await;
+            shutdown_driver.cancel();
+        };
+
+        let deps = goodfetch_engine::Dependencies {
+            clock: Clock::system(),
+            ..session::dependencies(home.path())
+        };
+        let options = DaemonOptions {
+            token: TOK.to_owned(),
+            endpoint: DaemonEndpoint::Unix(socket),
+            pid: 1,
+            idle_timeout: Duration::from_secs(60),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(NoHandover),
+            drain: Drain {
+                asked: Some(shutdown),
+                grace: Duration::from_secs(5),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: None,
+            accounts: None,
+            live_view: None,
+            http_listener: None,
+        };
+        let (ended, ()) = tokio::join!(eng.run_daemon(listener, deps, options), driver);
+        assert!(
+            matches!(ended, DaemonEnd::Drained | DaemonEnd::Idle),
+            "{ended:?}"
+        );
+    });
+    fake.shutdown();
+
+    // Run trace (`trace/pauses.jsonl`) must mark the model observation gap.
+    let pauses_path = HomeLayout::of(home.path()).run_trace(RUN, RUN_TRACE_PAUSES);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a Run trace file read once its engine ended"
+    )]
+    let pauses_text = std::fs::read_to_string(&pauses_path)
+        .unwrap_or_else(|e| panic!("expected {} to exist: {e}", pauses_path.display()));
+    let lines: Vec<Value> = pauses_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let release = lines
+        .iter()
+        .find(|entry| entry["kind"] == json!("live_view_control_handed_back"))
+        .unwrap_or_else(|| panic!("expected control release entry in {lines:?}"));
+    assert_eq!(
+        release["model_observation_gap"],
+        json!(true),
+        "Run trace control release must mark model_observation_gap: {release}"
+    );
+    assert!(release["since"].as_str().is_some(), "{release}");
+    assert!(release["ended_at"].as_str().is_some(), "{release}");
+    assert!(
+        release["events_withheld_from_models"].as_u64().is_some(),
+        "{release}"
+    );
+}

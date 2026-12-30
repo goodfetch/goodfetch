@@ -2338,3 +2338,152 @@ fn reconciled_get_targets_popup_auto_attaches_and_announces_once_without_duplica
     });
     fake.shutdown();
 }
+
+/// `page.lend()` on an Attended Session (whether `session.attended.enabled` is
+/// set at the Run layer or the Session layer) is refused with
+/// `setting_not_applicable` naming `session.attended.enabled` before touching
+/// `ActiveLends`, while an unattended Session on the same engine still lends
+/// cleanly (ADR 0151; #1963).
+///
+/// Covers: `setting:session.attended.enabled`
+#[test]
+fn page_lend_is_refused_on_attended_session_with_setting_not_applicable() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+
+            // 1) Attended via Run layer (`session.attended.enabled = true`).
+            let started_run_attended = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": "lend-attended-run",
+                        "settings": {
+                            "browser": { "headless": false },
+                            "session": { "attended": { "enabled": true } },
+                        },
+                    }),
+                )
+                .await;
+            assert!(
+                started_run_attended.get("result").is_some(),
+                "run.start: {started_run_attended}"
+            );
+            let run_page = rpc
+                .call("run.new_page", json!({ "run_id": "lend-attended-run" }))
+                .await;
+            let run_page_id = run_page["result"]["page_id"].as_str().unwrap().to_owned();
+            let refused_run = rpc
+                .call("page.lend", json!({ "page_id": run_page_id }))
+                .await;
+            assert_eq!(
+                refused_run["error"]["data"]["code"],
+                json!("setting_not_applicable"),
+                "page.lend on Run-layer Attended Session must return setting_not_applicable: {refused_run}"
+            );
+            assert_eq!(
+                refused_run["error"]["data"]["key"],
+                json!("session.attended.enabled"),
+                "page.lend refusal must name session.attended.enabled: {refused_run}"
+            );
+            assert_eq!(
+                refused_run["error"]["data"]["layer"],
+                json!("run"),
+                "Run-layer attended refusal must name run layer: {refused_run}"
+            );
+            let _ = rpc
+                .call("run.finish", json!({ "run_id": "lend-attended-run" }))
+                .await;
+
+            // 2) Attended via Session layer on an unattended Run + unattended positive control.
+            let started_plain = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(
+                started_plain.get("result").is_some(),
+                "run.start: {started_plain}"
+            );
+            let attended_session = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "settings": { "session": { "attended": { "enabled": true } } },
+                    }),
+                )
+                .await;
+            let attended_sid = attended_session["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let attended_page = rpc
+                .call("session.new_page", json!({ "session_id": attended_sid }))
+                .await;
+            let attended_page_id = attended_page["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let refused_session = rpc
+                .call("page.lend", json!({ "page_id": attended_page_id }))
+                .await;
+            assert_eq!(
+                refused_session["error"]["data"]["code"],
+                json!("setting_not_applicable"),
+                "page.lend on Session-layer Attended Session must return setting_not_applicable: {refused_session}"
+            );
+            assert_eq!(
+                refused_session["error"]["data"]["key"],
+                json!("session.attended.enabled"),
+                "page.lend refusal must name session.attended.enabled: {refused_session}"
+            );
+            assert_eq!(
+                refused_session["error"]["data"]["layer"],
+                json!("run"),
+                "Session-scoped attended refusal reports the Run settings layer: {refused_session}"
+            );
+
+            // Positive control: unattended Session in the same Run still lends cleanly.
+            let plain_page = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let plain_page_id = plain_page["result"]["page_id"].as_str().unwrap().to_owned();
+            let lent = rpc
+                .call("page.lend", json!({ "page_id": plain_page_id }))
+                .await;
+            assert!(
+                lent.get("result").is_some(),
+                "positive control: unattended Session must still lend: {lent}"
+            );
+            let endpoint_id = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let closed = rpc
+                .call(
+                    "cdp_endpoint.close",
+                    json!({ "cdp_endpoint_id": endpoint_id }),
+                )
+                .await;
+            assert!(
+                closed.get("result").is_some(),
+                "cdp_endpoint.close: {closed}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}

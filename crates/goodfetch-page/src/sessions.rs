@@ -67,6 +67,7 @@ use goodfetch_engine::browser_cache::{PinnedArtifact, Pins};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::CdpUrlOrigin;
+use goodfetch_engine::events::Events;
 use goodfetch_engine::governor::{PageHold, Permit};
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::ledger::ChargeError;
@@ -484,23 +485,62 @@ struct Session {
     turn: Option<turn::SessionTurn>,
 }
 
-/// Tracks Live view control ownership for one Session (ADRs 0040, 0048, 0122).
-struct SessionLiveViewControl {
-    holder: tokio::sync::watch::Sender<Option<String>>,
-    holds: crate::sync::Mutex<BTreeMap<PageId, crate::pool::Hold>>,
+/// Per-page holds active while a person holds Live view control of a Session:
+/// governor `PageHold::Person`, page-event model withholding, and engine
+/// stream model withholding (ADRs 0040, 0092, 0122, 0151).
+struct ControlledPageHolds {
+    _pool_hold: crate::pool::Hold,
+    page_events: crate::page_events::HumanPauseEventHold,
+    stream: goodfetch_engine::events::ModelScopeHold,
 }
 
-impl Default for SessionLiveViewControl {
-    fn default() -> Self {
-        let (holder, _) = tokio::sync::watch::channel(None);
+impl ControlledPageHolds {
+    fn new(page_id: &PageId, page: &OpenPage) -> Self {
+        let pool_hold = page.hold(PageHold::Person);
+        let (page_events, stream) = page.owner.hold_for_human_pause(page_id);
         Self {
-            holder,
-            holds: crate::sync::Mutex::new(BTreeMap::new()),
+            _pool_hold: pool_hold,
+            page_events,
+            stream,
         }
+    }
+
+    fn withheld(&self) -> u64 {
+        self.page_events.withheld() + self.stream.withheld()
+    }
+
+    fn finish(self) -> u64 {
+        self.page_events.finish() + self.stream.finish()
     }
 }
 
+#[derive(Default)]
+struct ControlHolds {
+    pages: BTreeMap<PageId, ControlledPageHolds>,
+    session_stream: Option<goodfetch_engine::events::ModelScopeHold>,
+    withheld_from_closed_pages: u64,
+}
+
+/// Tracks Live view control ownership for one Session (ADRs 0040, 0048, 0092,
+/// 0122, 0151).
+struct SessionLiveViewControl {
+    session_id: SessionId,
+    events: Events,
+    holder: tokio::sync::watch::Sender<Option<String>>,
+    holds: crate::sync::Mutex<ControlHolds>,
+}
+
 impl SessionLiveViewControl {
+    fn new(session_id: SessionId, events: Events) -> Self {
+        let (holder, _) = tokio::sync::watch::channel(None);
+        Self {
+            session_id,
+            events,
+            holder,
+            holds: crate::sync::Mutex::new(ControlHolds::default()),
+        }
+    }
+
     /// Subscribes to Live view control holder changes (`Some(person)` while a
     /// person holds control, `None` otherwise).
     fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<String>> {
@@ -508,34 +548,48 @@ impl SessionLiveViewControl {
     }
 
     /// Marks `holder` as holding control of the Session and acquires
-    /// `PageHold::Person` on every currently open page in `pages` that is not
-    /// already held.
+    /// `PageHold::Person` and model-observation event holds on every currently
+    /// open page in `pages` (and on the Session's own event scope).
     fn take(&self, holder: &str, pages: &HeldPages) {
         self.holder.send_replace(Some(holder.to_owned()));
         let open = pages.all();
         let mut new_holds = Vec::new();
         for (page_id, page) in open {
-            let already_held = self.holds.lock().contains_key(&page_id);
+            let already_held = self.holds.lock().pages.contains_key(&page_id);
             if !already_held {
-                new_holds.push((page_id, page.hold(PageHold::Person)));
+                let held = ControlledPageHolds::new(&page_id, &page);
+                new_holds.push((page_id, held));
             }
         }
+        let need_session_hold = self.holds.lock().session_stream.is_none();
+        let session_hold =
+            need_session_hold.then(|| self.events.hold_scope_from_models(&self.session_id.0));
         let mut inserted = Vec::new();
-        let mut dropped = Vec::new();
+        let mut dropped_pages = Vec::new();
+        let mut dropped_session = None;
         {
             let mut guard = self.holds.lock();
             if self.holder.borrow().is_some() {
                 for (page_id, hold) in new_holds {
                     inserted.push(page_id.clone());
-                    if let Some(prev) = guard.insert(page_id, hold) {
-                        dropped.push(prev);
+                    if let Some(prev) = guard.pages.insert(page_id, hold) {
+                        dropped_pages.push(prev);
+                    }
+                }
+                if let Some(hold) = session_hold {
+                    if guard.session_stream.is_none() {
+                        guard.session_stream = Some(hold);
+                    } else {
+                        dropped_session = Some(hold);
                     }
                 }
             } else {
-                dropped.extend(new_holds.into_iter().map(|(_, hold)| hold));
+                dropped_pages.extend(new_holds.into_iter().map(|(_, hold)| hold));
+                dropped_session = session_hold;
             }
         }
-        drop(dropped);
+        drop(dropped_pages);
+        drop(dropped_session);
         for page_id in inserted {
             if pages.get(&page_id).is_none() {
                 self.page_closed(&page_id);
@@ -543,17 +597,17 @@ impl SessionLiveViewControl {
         }
     }
 
-    /// Acquires `PageHold::Person` for a newly opened page when a person
-    /// already holds control of this Session.
+    /// Acquires `PageHold::Person` and model-observation event holds for a
+    /// newly opened page when a person already holds control of this Session.
     pub(super) fn hold_if_controlled(&self, page_id: &PageId, page: &OpenPage) {
         if self.holder.borrow().is_none() {
             return;
         }
-        let hold = page.hold(PageHold::Person);
+        let hold = ControlledPageHolds::new(page_id, page);
         let redundant = {
             let mut guard = self.holds.lock();
             if self.holder.borrow().is_some() {
-                guard.insert(page_id.clone(), hold)
+                guard.pages.insert(page_id.clone(), hold)
             } else {
                 Some(hold)
             }
@@ -561,18 +615,48 @@ impl SessionLiveViewControl {
         drop(redundant);
     }
 
-    /// Drops any `PageHold::Person` for a page that just closed.
+    /// Drops any holds for a page that just closed, folding its withheld
+    /// model-event count into the current control interval.
     pub(super) fn page_closed(&self, page_id: &PageId) {
-        let removed = self.holds.lock().remove(page_id);
-        drop(removed);
+        let removed = self.holds.lock().pages.remove(page_id);
+        if let Some(held) = removed {
+            let withheld = held.finish();
+            if withheld > 0 && self.holder.borrow().is_some() {
+                self.holds.lock().withheld_from_closed_pages += withheld;
+            }
+        }
     }
 
-    /// Clears control ownership and drops all `PageHold::Person` holds for
-    /// this Session outside the lock.
+    /// Returns how many page and Session events have been withheld from model
+    /// Clients during the current held-control interval (ADR 0151).
+    pub(super) fn events_withheld_from_models(&self) -> u64 {
+        let guard = self.holds.lock();
+        let open_pages: u64 = guard
+            .pages
+            .values()
+            .map(ControlledPageHolds::withheld)
+            .sum();
+        let session_events = guard
+            .session_stream
+            .as_ref()
+            .map_or(0, goodfetch_engine::events::ModelScopeHold::withheld);
+        guard.withheld_from_closed_pages + open_pages + session_events
+    }
+
+    /// Clears control ownership and drops all governor and model-event holds
+    /// for this Session outside the lock.
     pub(super) fn release(&self) {
         self.holder.send_replace(None);
-        let drained = std::mem::take(&mut *self.holds.lock());
-        drop(drained);
+        let (drained_pages, drained_session) = {
+            let mut guard = self.holds.lock();
+            guard.withheld_from_closed_pages = 0;
+            (
+                std::mem::take(&mut guard.pages),
+                guard.session_stream.take(),
+            )
+        };
+        drop(drained_pages);
+        drop(drained_session);
     }
 }
 
@@ -610,6 +694,10 @@ impl Session {
         let trace_capture = crate::cdp::TraceCaptureStage::for_run(&init.run.trace);
         let defer_state_writes = is_sync_off(&init.run);
         let session = session_id(init.run.identity.id(), init.position);
+        let live_view_control = Arc::new(SessionLiveViewControl::new(
+            session.clone(),
+            context.events().clone(),
+        ));
         let turn = build_session_turn(session, &init.settings, &init.run, &init.owner, context);
         let open = Arc::new(Self {
             pages: HeldPages::owned(init.owner.state_owner()),
@@ -667,7 +755,7 @@ impl Session {
             lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             defer_state_writes,
             unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-            live_view_control: Arc::default(),
+            live_view_control,
             turn,
         });
         if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
@@ -3300,6 +3388,10 @@ impl Sessions {
                     emulation: &SessionEmulation::borrowed(),
                 }));
                 let state_owner = owner.state_owner();
+                let live_view_control = Arc::new(SessionLiveViewControl::new(
+                    session.clone(),
+                    context.events().clone(),
+                ));
                 let turn = build_session_turn(session.clone(), &settings, &run, &owner, context);
                 Arc::new(Session {
                     owner,
@@ -3357,7 +3449,7 @@ impl Sessions {
                     lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
                     defer_state_writes: is_sync_off(&run),
                     unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-                    live_view_control: Arc::default(),
+                    live_view_control,
                     turn,
                 })
             },
@@ -5583,6 +5675,38 @@ impl Sessions {
         Err(self.index.crashed_or_closed(page_id))
     }
 
+    /// Refuses `operation` (such as `page.lend`) on an Attended Session with
+    /// `setting_not_applicable` naming `session.attended.enabled` (ADR 0151).
+    pub(crate) fn check_not_attended(
+        &self,
+        session_id: &SessionId,
+        operation: &str,
+    ) -> Result<(), CallError> {
+        let open = self
+            .index
+            .session(session_id)
+            .ok_or_else(|| session_closed(session_id))?;
+        if open.turn.is_some() {
+            let (_, layer) = session_attended_with_layer(&open.settings, &open.run);
+            return Err(CallError::new(
+                &SETTING_NOT_APPLICABLE,
+                format!(
+                    "`{operation}` is not available on an Attended Session (`{}` is enabled; ADR 0151)",
+                    SESSION_ATTENDED.name
+                ),
+                &SettingNotApplicableDetails {
+                    key: SESSION_ATTENDED.name.to_owned(),
+                    layer,
+                    fix: format!(
+                        "open a Session with `{}` set to `false` to lend a page",
+                        SESSION_ATTENDED.name
+                    ),
+                },
+            ));
+        }
+        Ok(())
+    }
+
     /// The driver of a Spare page can acquire a different lease. Check the
     /// original value and the Page ID it belonged to across every wait.
     pub(crate) fn check_lend(
@@ -7682,6 +7806,10 @@ async fn reopened_session(
         pages.mark_login_held();
     }
     warn_gpc(run, &session, gpc).await;
+    let live_view_control = Arc::new(SessionLiveViewControl::new(
+        session.clone(),
+        context.events().clone(),
+    ));
     let turn = build_session_turn(session.clone(), &settings, run, &owner, context);
     Ok(Session {
         pages,
@@ -7737,7 +7865,7 @@ async fn reopened_session(
         lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
         defer_state_writes: is_sync_off(run),
         unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(unconfirmed_recovery)),
-        live_view_control: Arc::default(),
+        live_view_control,
         turn,
     })
 }

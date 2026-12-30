@@ -162,6 +162,8 @@ def test_converted_tools_snapshot_per_profile(schema_client: Foxhound) -> None:
             )
         summary[profile] = entries
 
+    assert "session_take_control" in forbidden_tool_names
+    assert "session_hand_back" in forbidden_tool_names
     assert [item.name for item in foxhound_tools(schema_client)] == [
         spec.name for spec in foxhound_mcp_tools("crawl")
     ]

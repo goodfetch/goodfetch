@@ -82,6 +82,7 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                     });
                 in_call((PAGE_WAIT_FOR_RESPONSE.name, context.form()), async move {
                     let armed = armed?;
+                    pages.wait_model_read(&params.page_id, &context).await?;
                     if let Some(owner) = owner {
                         owner.ensure_fetch().await?;
                     }
@@ -303,6 +304,7 @@ impl Pages {
     ) -> Result<T, CallError> {
         // It only listens, and its limit runs in `armed`: it waits for no
         // `Runtime` a `page.on` is turning on.
+        self.wait_model_read(page_id, context).await?;
         if let Some(settling) = self.sessions.page_settling(page_id) {
             settling.await;
         }
@@ -336,7 +338,7 @@ impl Pages {
             None => FRAME,
         };
         let (page, spent) = self
-            .open(
+            .open_read(
                 wait.page_id,
                 |page| {
                     let deadline = page.owner.wait_deadline(wait.timeout)?;
@@ -399,7 +401,7 @@ impl Pages {
         context: &CallContext,
     ) -> Result<Waited, CallError> {
         let (page, spent) = self
-            .open(
+            .open_read(
                 &locator.page_id,
                 |_| Ok(deadline.deadline().cloned()),
                 Some(context),

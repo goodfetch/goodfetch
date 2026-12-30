@@ -80,7 +80,7 @@ impl Pages {
     ) -> Result<AriaSnapshot, CallError> {
         let AriaSnapshotMode::Default = params.mode.unwrap_or_default();
         let (page, _) = self
-            .open(
+            .open_read(
                 &params.page_id,
                 |page| page.driver.navigation_deadline(None),
                 Some(context),
@@ -134,7 +134,7 @@ impl Pages {
         let locator_ref = LocatorRef::of(&params.locator);
         locator::validate(locator_ref)?;
         let (page, spent) = self
-            .open(
+            .open_read(
                 &params.locator.page_id,
                 |page| Ok(Some(page.driver.action_deadline().clone())),
                 Some(context),

@@ -250,6 +250,19 @@ impl Feed {
             return (Some(permission_denied("current control holder")), None);
         }
 
+        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
+        let requester_changed = prev_requester.as_ref() != self.control_lock.requester();
+        // Activate control holds (governor `PageHold::Person`, model-read gate,
+        // and page/Session event withholding) before `apply_effect` replies
+        // `granted` so no keystroke or model observation can slip through a
+        // take-control race (ADR 0151).
+        if holder_changed
+            && let Some(new_holder) = self.control_lock.holder()
+            && let Some(observer) = &self.control_observer
+        {
+            observer.control_taken(&new_holder.principal);
+        }
+
         let effect_ctx = EffectContext {
             prev_holder: prev_holder.as_ref(),
             prev_surface,
@@ -274,15 +287,12 @@ impl Feed {
         }
 
         if matches!(self.control_lock, ControlLockState::Ended)
-            && self.input_started
             && let Some(prev) = &prev_holder
         {
-            self.record_input_ended(prev, "session_ended", prev_surface)
+            self.record_ended_hold(prev, prev_surface, recorded_release_for_prev)
                 .await;
         }
 
-        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
-        let requester_changed = prev_requester.as_ref() != self.control_lock.requester();
         if holder_changed {
             if let Some(new_holder) = self.control_lock.holder() {
                 self.holder_since = Some(self.kept.inner.clock.timestamp().into());
@@ -323,6 +333,36 @@ impl Feed {
         (None, take_reply)
     }
 
+    async fn record_ended_hold(
+        &mut self,
+        prev: &Holder,
+        prev_surface: Option<Surface>,
+        recorded_release_for_prev: bool,
+    ) {
+        if self.input_started {
+            self.record_input_ended(prev, "session_ended", prev_surface)
+                .await;
+        }
+        if !recorded_release_for_prev {
+            let events_withheld = self
+                .control_observer
+                .as_ref()
+                .map_or(0, |observer| observer.events_withheld_from_models());
+            let details = json!({
+                "session_id": self.kept.session.0,
+                "reason": "session_ended",
+            });
+            self.record_control_trace(
+                &goodfetch_protocol::live_view::LIVE_VIEW_CONTROL_HANDED_BACK,
+                &prev.principal,
+                prev_surface,
+                details,
+                Some((self.holder_since, events_withheld)),
+            )
+            .await;
+        }
+    }
+
     fn notify_lock_observer(
         &self,
         had_holder: bool,
@@ -347,8 +387,7 @@ impl Feed {
             return;
         }
         let kind = if holder_changed {
-            if let Some(holder) = self.control_lock.holder() {
-                observer.control_taken(&holder.principal);
+            if self.control_lock.holder().is_some() {
                 ControlLockUpdateKind::Taken
             } else {
                 observer.control_released();
@@ -547,6 +586,7 @@ impl Feed {
             &holder.principal,
             new_surface,
             details,
+            None,
         )
         .await;
     }

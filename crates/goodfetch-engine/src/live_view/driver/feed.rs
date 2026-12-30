@@ -433,11 +433,16 @@ impl Feed {
         )
         .await;
         if write_trace {
+            let events_withheld = self
+                .control_observer
+                .as_ref()
+                .map_or(0, |observer| observer.events_withheld_from_models());
             self.record_control_trace(
                 &LIVE_VIEW_CONTROL_HANDED_BACK,
                 &holder.principal,
                 surface,
                 details,
+                Some((self.holder_since, events_withheld)),
             )
             .await;
         }
@@ -551,6 +556,7 @@ impl Feed {
         person: &str,
         surface: Option<Surface>,
         details: Value,
+        model_gap: Option<(Option<SystemTime>, u64)>,
     ) {
         let Some(trace) = &self.run_trace else {
             return;
@@ -559,7 +565,7 @@ impl Feed {
             return;
         }
         let at = self.kept.inner.clock.timestamp().to_string();
-        let entry = json!({
+        let mut entry = json!({
             "kind": kind.name,
             "session_id": self.kept.session.0,
             "actor": person,
@@ -567,6 +573,20 @@ impl Feed {
             "details": details,
             "at": at,
         });
+        if let Some((since, events_withheld)) = model_gap
+            && let Some(object) = entry.as_object_mut()
+        {
+            let since_str = since
+                .and_then(|s| jiff::Timestamp::try_from(s).ok())
+                .map_or_else(|| at.clone(), |t| t.to_string());
+            object.insert("since".to_owned(), json!(since_str));
+            object.insert("ended_at".to_owned(), json!(at));
+            object.insert("model_observation_gap".to_owned(), json!(true));
+            object.insert(
+                "events_withheld_from_models".to_owned(),
+                json!(events_withheld),
+            );
+        }
         if let Err(error) = trace.pause(entry).await {
             tracing::warn!(%error, kind = kind.name, "could not record control transition in Run trace");
         }

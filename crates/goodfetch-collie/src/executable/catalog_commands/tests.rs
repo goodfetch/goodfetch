@@ -189,6 +189,63 @@ fn cookies_and_storage_never_appear_as_cli_commands() {
     }
 }
 
+/// Attended Session control operations (`session.take_control` and
+/// `session.hand_back`) are SDK-only (ADR 0151; issue 1963) and must never
+/// appear as CLI commands on Collie or Foxhound, even if synthetically marked
+/// `Reach::AllSurfaces`; read-only `session control` remains a CLI command.
+#[test]
+fn attended_control_operations_never_appear_as_cli_commands() {
+    use goodfetch_protocol::page::attended::{
+        SESSION_CONTROL, SESSION_HAND_BACK, SESSION_TAKE_CONTROL,
+    };
+
+    for op in [&SESSION_TAKE_CONTROL, &SESSION_HAND_BACK] {
+        assert_eq!(op.reach, Reach::SdkOnly, "`{}` must be SdkOnly", op.name);
+        assert!(
+            offer(op).is_none(),
+            "`{}` must never be offered on CLI",
+            op.name
+        );
+        let synthetic = operation(op.name, OperationKind::RoundTrip, Reach::AllSurfaces);
+        assert!(
+            offer(&synthetic).is_none(),
+            "SDK_ONLY guard must refuse `{}` even if marked AllSurfaces",
+            op.name
+        );
+    }
+    assert_eq!(offer(&SESSION_CONTROL), Some(Offer::Command));
+
+    for product in [Product::Collie, Product::Foxhound] {
+        for args in [
+            &["session", "take-control"][..],
+            &["session", "hand-back"][..],
+        ] {
+            assert!(
+                asked(product, args).is_err(),
+                "{args:?} leaked into {product:?} CLI commands"
+            );
+        }
+        let read_call = asked(product, &["session", "control", "sess_1"])
+            .unwrap_or_else(|e| panic!("`session control` must remain on {product:?} CLI: {e}"));
+        assert_eq!(read_call.operation.name, "session.control");
+
+        let (mut cli_cmd, _) = command_line(product);
+        let session_help = cli_cmd
+            .find_subcommand_mut("session")
+            .expect("`session` command group exists")
+            .render_help()
+            .to_string();
+        assert!(
+            session_help.contains("control"),
+            "expected `session control` in {product:?} help:\n{session_help}"
+        );
+        assert!(
+            !session_help.contains("take-control") && !session_help.contains("hand-back"),
+            "attended control commands leaked into {product:?} `session --help`:\n{session_help}"
+        );
+    }
+}
+
 /// The command line of `product`'s executable, with no hand-written
 /// command, and the generated commands it carries.
 fn command_line(product: Product) -> (Command, Generated) {

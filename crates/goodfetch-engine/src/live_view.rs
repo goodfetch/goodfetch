@@ -249,6 +249,13 @@ pub trait LiveViewControlObserver: Send + Sync {
     /// holder disconnect, pause resolved, or Session end).
     fn control_released(&self);
 
+    /// Returns how many page and Session events have been withheld from model
+    /// Clients during the current held-control interval, read before control
+    /// is released so the Run trace marks the observation gap (ADR 0151).
+    fn events_withheld_from_models(&self) -> u64 {
+        0
+    }
+
     /// Called synchronously on every Control lock transition, pending-request
     /// change, watcher change, or Session end so Attended Sessions update
     /// their turn state without polling (ADR 0151).

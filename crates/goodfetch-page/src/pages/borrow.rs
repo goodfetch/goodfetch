@@ -86,6 +86,14 @@ impl RelayedBrowserRegistration {
         self.sessions
             .release_relayed_browser(&self.session_id, &self.browser);
     }
+
+    /// Disarms the drop guard immediately before an atomic release+seal call
+    /// (`close_if_borrowed_stopped_bounded` or `quit_if_borrowed_stopped`) so
+    /// there is zero gap between releasing the browser and sealing the Seat
+    /// (#1329).
+    fn disarm(mut self) {
+        self.released = true;
+    }
 }
 
 impl Drop for RelayedBrowserRegistration {
@@ -97,30 +105,16 @@ impl Drop for RelayedBrowserRegistration {
     }
 }
 
-/// Output of `Pages::setup_borrow`, keeping the RAII browser claim and seat
-/// registration alive for the full lifetime of the `run.borrow` call.
+/// Owned post-session-open state for a `run.borrow` call, kept strictly
+/// outside cancellable `tokio::select!` blocks so RAII claims, seat
+/// registrations, and adopted borrowed pages always run cooperative teardown
+/// (#1329).
 struct SetupBorrow {
     session_id: goodfetch_protocol::page::SessionId,
     page_id: Option<goodfetch_protocol::page::PageId>,
     browser_context_id: String,
     browser_claim: RelayedBrowserClaim,
     browser_registration: RelayedBrowserRegistration,
-}
-
-/// Cleanup state returned out of `setup_borrow` when `attach_relayed_page`
-/// fails after `open_relayed_session` succeeded, so bounded Session teardown
-/// runs outside `borrow()`'s `tokio::select!` and cancellation can never drop
-/// an owning `close_if_borrowed_stopped` mid-`Closing` (#1329).
-struct SetupBorrowFailed {
-    error: CallError,
-    session_id: goodfetch_protocol::page::SessionId,
-    browser_claim: RelayedBrowserClaim,
-    browser_registration: RelayedBrowserRegistration,
-}
-
-enum SetupBorrowError {
-    Early(CallError),
-    AfterSessionOpen(Box<SetupBorrowFailed>),
 }
 
 /// Live Run, external-driver guard, and wired CDP relay ready for
@@ -269,48 +263,167 @@ impl Pages {
             PreparedBorrow::Ended(ended) => return Ok(ended),
         };
 
-        let setup_result = tokio::select! {
+        // Step (1): resolve browser context pre-claim inside `select!`.
+        let resolved = tokio::select! {
             biased;
             () = relay.run_ended.cancelled() => None,
             () = context.cancelled() => None,
             () = relay.relay_ended.cancelled() => None,
-            res = self.setup_borrow(&params, &relay.borrowed_browser, &context) => Some(res),
+            res = resolve_borrow_context(&params, &relay.borrowed_browser) => Some(res),
         };
-
-        let Some(setup_result) = setup_result else {
+        let Some(resolved) = resolved else {
             let reason = end_reason(&relay.run_ended, context.is_cancelled());
             relay.borrowed_browser.stop().await;
             return Ok(BorrowEnded {
                 reason: reason.to_owned(),
             });
         };
-
-        let setup = match setup_result {
-            Ok(ready) => ready,
-            Err(SetupBorrowError::Early(error)) => {
+        let (browser_context_id, default_browser_context_id, is_default_context) = match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => {
                 relay.borrowed_browser.stop().await;
                 return Err(error);
             }
-            Err(SetupBorrowError::AfterSessionOpen(failed)) => {
-                failed.browser_registration.release();
-                let browser_stopped = self
-                    .sessions
-                    .close_if_borrowed_stopped_bounded(
-                        &failed.session_id,
-                        &relay.borrowed_browser,
-                        &relay.relay_ended,
-                        relay.run.identity.clock(),
-                        borrowed_close_limit(&relay.run),
-                    )
-                    .await;
-                if !browser_stopped {
-                    relay.borrowed_browser.stop().await;
-                }
-                failed.browser_claim.release();
-                return Err(failed.error);
-            }
         };
 
+        // Step (2): claim browser OUTSIDE `select!`, open/join Session inside
+        // `select!`, then own `SetupBorrow` OUTSIDE `select!`.
+        let (key, token) = match self
+            .sessions
+            .claim_relayed_browser(&params.run_id, &default_browser_context_id)
+        {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                relay.borrowed_browser.stop().await;
+                return Err(error);
+            }
+        };
+        let browser_claim = RelayedBrowserClaim {
+            sessions: self.sessions.clone(),
+            run_id: params.run_id.clone(),
+            key,
+            token,
+            released: false,
+        };
+        let opened = tokio::select! {
+            biased;
+            () = relay.run_ended.cancelled() => None,
+            () = context.cancelled() => None,
+            () = relay.relay_ended.cancelled() => None,
+            res = self.sessions.open_relayed_session(
+                &params.run_id,
+                Arc::clone(&relay.borrowed_browser),
+                browser_context_id.clone(),
+                is_default_context,
+                &context,
+            ) => Some(res),
+        };
+        let Some(opened) = opened else {
+            let reason = end_reason(&relay.run_ended, context.is_cancelled());
+            relay.borrowed_browser.stop().await;
+            browser_claim.release();
+            return Ok(BorrowEnded {
+                reason: reason.to_owned(),
+            });
+        };
+        let session_id = match opened {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                relay.borrowed_browser.stop().await;
+                browser_claim.release();
+                return Err(error);
+            }
+        };
+        let mut setup = SetupBorrow {
+            browser_registration: RelayedBrowserRegistration {
+                sessions: self.sessions.clone(),
+                session_id: session_id.clone(),
+                browser: Arc::clone(&relay.borrowed_browser),
+                released: false,
+            },
+            session_id,
+            page_id: None,
+            browser_context_id,
+            browser_claim,
+        };
+
+        // Step (3): phase-split cancel-safe borrowed page attach (owning `setup`
+        // outside every `select!`).
+        if let Some(target_id) = &params.target_id {
+            setup = match self
+                .attach_borrowed_page_phased(&relay, setup, target_id, &context)
+                .await?
+            {
+                Ok(setup) => setup,
+                Err(ended) => return Ok(ended),
+            };
+        }
+
+        Ok(self.serve_borrowed_session(&relay, setup, &context).await)
+    }
+
+    async fn attach_borrowed_page_phased(
+        &self,
+        relay: &BorrowRelay,
+        mut setup: SetupBorrow,
+        target_id: &str,
+        context: &CallContext,
+    ) -> Result<Result<SetupBorrow, BorrowEnded>, CallError> {
+        let prepared = tokio::select! {
+            biased;
+            () = relay.run_ended.cancelled() => None,
+            () = context.cancelled() => None,
+            () = relay.relay_ended.cancelled() => None,
+            res = self.sessions.prepare_relayed_page(
+                &setup.session_id,
+                Arc::clone(&relay.borrowed_browser),
+                target_id.to_owned(),
+                context,
+            ) => Some(res),
+        };
+        let Some(prepared) = prepared else {
+            let reason = end_reason(&relay.run_ended, context.is_cancelled());
+            self.teardown_borrow(reason, relay, setup).await;
+            return Ok(Err(BorrowEnded {
+                reason: reason.to_owned(),
+            }));
+        };
+        let adopted = match prepared {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                let reason = if relay.run_ended.is_cancelled() {
+                    "run_ended"
+                } else {
+                    "cancelled"
+                };
+                self.teardown_borrow(reason, relay, setup).await;
+                return Err(error);
+            }
+        };
+        setup.page_id = Some(adopted.page_id().clone());
+        let finished = tokio::select! {
+            biased;
+            () = relay.run_ended.cancelled() => false,
+            () = context.cancelled() => false,
+            () = relay.relay_ended.cancelled() => false,
+            () = self.sessions.finish_relayed_page(adopted) => true,
+        };
+        if !finished {
+            let reason = end_reason(&relay.run_ended, context.is_cancelled());
+            self.teardown_borrow(reason, relay, setup).await;
+            return Ok(Err(BorrowEnded {
+                reason: reason.to_owned(),
+            }));
+        }
+        Ok(Ok(setup))
+    }
+
+    async fn serve_borrowed_session(
+        &self,
+        relay: &BorrowRelay,
+        setup: SetupBorrow,
+        context: &CallContext,
+    ) -> BorrowEnded {
         let ready_sent = if context.is_cancelled()
             || relay.relay_ended.is_cancelled()
             || relay.run_ended.is_cancelled()
@@ -318,7 +431,7 @@ impl Pages {
             false
         } else {
             record_borrow_attached(
-                &context,
+                context,
                 &relay.run,
                 &setup.session_id,
                 setup.page_id.as_ref(),
@@ -356,10 +469,10 @@ impl Pages {
             end_reason(&relay.run_ended, context.is_cancelled())
         };
 
-        self.teardown_borrow(reason, &relay, setup).await;
-        Ok(BorrowEnded {
+        self.teardown_borrow(reason, relay, setup).await;
+        BorrowEnded {
             reason: reason.to_owned(),
-        })
+        }
     }
 
     async fn teardown_borrow(&self, reason: &str, relay: &BorrowRelay, setup: SetupBorrow) {
@@ -368,13 +481,14 @@ impl Pages {
         {
             self.sessions.mark_borrowed_page_closed(pid).await;
         }
-        setup.browser_registration.release();
         let mut browser_stopped = false;
         if reason == "browser_closed" {
+            setup.browser_registration.disarm();
             self.sessions
-                .quit_if_borrowed_stopped(&setup.session_id)
+                .quit_if_borrowed_stopped(&setup.session_id, Some(&relay.borrowed_browser))
                 .await;
         } else if reason == "cancelled" {
+            setup.browser_registration.disarm();
             browser_stopped = self
                 .sessions
                 .close_if_borrowed_stopped_bounded(
@@ -385,6 +499,8 @@ impl Pages {
                     borrowed_close_limit(&relay.run),
                 )
                 .await;
+        } else {
+            setup.browser_registration.release();
         }
         if !browser_stopped {
             relay.borrowed_browser.stop().await;
@@ -417,100 +533,6 @@ impl Pages {
         Ok(())
     }
 
-    /// Resolves the borrowed browser context, claims the browser for this Run
-    /// (refusing a second Run on the same browser with `browser_borrowed`),
-    /// opens or joins its Session, and attaches `params.target_id` when
-    /// borrowing a specific page.
-    async fn setup_borrow(
-        &self,
-        params: &RunBorrowParams,
-        borrowed_browser: &Arc<BorrowedBrowser>,
-        context: &CallContext,
-    ) -> Result<SetupBorrow, SetupBorrowError> {
-        let (browser_context_id, default_browser_context_id, is_default_context) =
-            match &params.browser_context_id {
-                Some(ctx) if !ctx.is_empty() => {
-                    let resolved = borrowed_browser
-                        .resolve_context(None)
-                        .await
-                        .map_err(SetupBorrowError::Early)?;
-                    let is_default = ctx == &resolved.default_browser_context_id;
-                    (ctx.clone(), resolved.default_browser_context_id, is_default)
-                }
-                _ => {
-                    let resolved = borrowed_browser
-                        .resolve_context(params.target_id.as_deref())
-                        .await
-                        .map_err(SetupBorrowError::Early)?;
-                    (
-                        resolved.browser_context_id,
-                        resolved.default_browser_context_id,
-                        resolved.is_default_context,
-                    )
-                }
-            };
-        let (key, token) = self
-            .sessions
-            .claim_relayed_browser(&params.run_id, &default_browser_context_id)
-            .map_err(SetupBorrowError::Early)?;
-        let browser_claim = RelayedBrowserClaim {
-            sessions: self.sessions.clone(),
-            run_id: params.run_id.clone(),
-            key,
-            token,
-            released: false,
-        };
-        let session_id = self
-            .sessions
-            .open_relayed_session(
-                &params.run_id,
-                Arc::clone(borrowed_browser),
-                browser_context_id.clone(),
-                is_default_context,
-                context,
-            )
-            .await
-            .map_err(SetupBorrowError::Early)?;
-        let browser_registration = RelayedBrowserRegistration {
-            sessions: self.sessions.clone(),
-            session_id: session_id.clone(),
-            browser: Arc::clone(borrowed_browser),
-            released: false,
-        };
-        let page_id = match &params.target_id {
-            Some(target_id) => match self
-                .sessions
-                .attach_relayed_page(
-                    &session_id,
-                    Arc::clone(borrowed_browser),
-                    target_id.clone(),
-                    context,
-                )
-                .await
-            {
-                Ok(pid) => Some(pid),
-                Err(error) => {
-                    return Err(SetupBorrowError::AfterSessionOpen(Box::new(
-                        SetupBorrowFailed {
-                            error,
-                            session_id,
-                            browser_claim,
-                            browser_registration,
-                        },
-                    )));
-                }
-            },
-            None => None,
-        };
-        Ok(SetupBorrow {
-            session_id,
-            page_id,
-            browser_context_id,
-            browser_claim,
-            browser_registration,
-        })
-    }
-
     /// Watches a borrowed page's CDP events and marks the Collie Page closed
     /// when the crawler closes the tab or the relay ends; exits at once if the
     /// page's own owner is already stopping.
@@ -537,6 +559,31 @@ impl Pages {
                 watch_sessions.mark_borrowed_page_closed(&watch_pid).await;
             }
         });
+    }
+}
+
+/// Resolves the borrowed browser context and default browser context IDs
+/// before claiming the browser for the Run.
+async fn resolve_borrow_context(
+    params: &RunBorrowParams,
+    borrowed_browser: &BorrowedBrowser,
+) -> Result<(String, String, bool), CallError> {
+    match &params.browser_context_id {
+        Some(ctx) if !ctx.is_empty() => {
+            let resolved = borrowed_browser.resolve_context(None).await?;
+            let is_default = ctx == &resolved.default_browser_context_id;
+            Ok((ctx.clone(), resolved.default_browser_context_id, is_default))
+        }
+        _ => {
+            let resolved = borrowed_browser
+                .resolve_context(params.target_id.as_deref())
+                .await?;
+            Ok((
+                resolved.browser_context_id,
+                resolved.default_browser_context_id,
+                resolved.is_default_context,
+            ))
+        }
     }
 }
 

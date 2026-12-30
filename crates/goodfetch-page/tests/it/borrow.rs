@@ -3197,3 +3197,390 @@ fn session_close_mid_close_disconnect_retries_remaining_targets_on_live_sibling(
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
 }
+
+/// Regression for #1329 R8 invariant I3 (B3):
+/// - (3a) cancelling `run.borrow` while `Target.attachToTarget` is held after
+///   `open_relayed_session` closes Collie-opened tabs (`TARGET-4`), never
+///   closes the user's borrowed tab (`target_1`), returns `BorrowEnded("cancelled")`,
+///   and immediately releases the browser claim for `SECOND_RUN`;
+/// - (3b) cancelling after `take_in` commits (during `finish_relayed_page`)
+///   with a live sibling `borrow_2` closes the adopted borrowed page (never
+///   stranding it in `session.pages`), never sends `Target.closeTarget` on
+///   `target_1`, and keeps the sibling Session open.
+///
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:session.new_page`, `operation:session.cookies`, `operation:session.pages`
+#[test]
+fn borrow_cancel_during_attach_closes_collie_tabs_and_never_strands_or_closes_user_tab() {
+    const SECOND_RUN: &str = "run_borrow_after_attach_cancel_r8";
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started_1 = client.call("run.start", json!({ "run_id": RUN })).await;
+            assert!(started_1.get("result").is_some(), "{started_1}");
+            let started_2 = client
+                .call("run.start", json!({ "run_id": SECOND_RUN }))
+                .await;
+            assert!(started_2.get("result").is_some(), "{started_2}");
+
+            let browser = FakeCrawlerBrowser::new(2, 0);
+            let target_1 = browser.target(0).await;
+            let target_2 = browser.target(1).await;
+
+            // (3a) Hold `Target.attachToTarget(target_1)`, open a Collie tab on
+            // the freshly opened Session, send `$/cancel`, answer
+            // `Target.closeTarget(extra_target)`, and verify clean teardown and
+            // immediate browser-claim handoff to `SECOND_RUN`.
+            let session_1 = format!("{RUN}.session-1");
+            let borrow_1 = client
+                .send_request(
+                    "run.borrow",
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                )
+                .await;
+            client.grant_credits(borrow_1, 64).await;
+
+            let _held_attach = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let msg = client.pump_one().await;
+                    if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                        && msg["params"]["id"].as_u64() == Some(borrow_1)
+                    {
+                        let frame = msg["params"]["frame"].as_str().unwrap().to_owned();
+                        let parsed: Value = serde_json::from_str(&frame).unwrap();
+                        if parsed["method"].as_str() == Some("Target.attachToTarget") {
+                            break frame;
+                        }
+                        let reply = browser.handle_command(&frame).await;
+                        client.send_borrow_frame(borrow_1, &reply).await;
+                        client.grant_credits(borrow_1, 1).await;
+                    }
+                }
+            })
+            .await
+            .expect("3a: borrow_1 must reach Target.attachToTarget");
+
+            let new_page_req = client
+                .send_request("session.new_page", json!({ "session_id": session_1 }))
+                .await;
+            let new_page_reply = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let msg = client.pump_one().await;
+                    if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                        && msg["params"]["id"].as_u64() == Some(borrow_1)
+                    {
+                        let frame = msg["params"]["frame"].as_str().unwrap().to_owned();
+                        let reply = browser.handle_command(&frame).await;
+                        client.send_borrow_frame(borrow_1, &reply).await;
+                        client.grant_credits(borrow_1, 1).await;
+                    } else if msg.get("id").and_then(Value::as_u64) == Some(new_page_req) {
+                        break msg;
+                    }
+                }
+            })
+            .await
+            .expect("3a: session.new_page on open session must finish");
+            assert!(
+                new_page_reply.get("result").is_some(),
+                "3a: session.new_page failed: {new_page_reply}"
+            );
+            let extra_target = browser
+                .last_created_target()
+                .await
+                .expect("3a: Collie tab created");
+
+            client.cancel(borrow_1).await;
+            let close_cmd =
+                await_in_flight_close_target(&mut client, &browser, borrow_1, &extra_target).await;
+            let close_reply = browser.handle_command(&close_cmd).await;
+            client.send_borrow_frame(borrow_1, &close_reply).await;
+
+            let ended_1 =
+                tokio::time::timeout(Duration::from_secs(5), client.wait_reply(borrow_1))
+                    .await
+                    .expect("3a: borrow_1 must finish after Target.closeTarget");
+            assert_eq!(
+                ended_1["result"]["reason"],
+                json!("cancelled"),
+                "3a: expected BorrowEnded(cancelled), got: {ended_1}"
+            );
+
+            let closed_after_3a = browser.closed_targets().await;
+            assert!(
+                closed_after_3a.iter().any(|tid| tid == &extra_target),
+                "3a: Collie tab {extra_target} must be closed: {closed_after_3a:?}"
+            );
+            assert!(
+                !closed_after_3a.iter().any(|tid| tid == &target_1),
+                "3a: user borrowed tab {target_1} must never be closed: {closed_after_3a:?}"
+            );
+
+            let cookies_1 = client
+                .call("session.cookies", json!({ "session_id": session_1 }))
+                .await;
+            assert_eq!(
+                cookies_1["error"]["data"]["code"],
+                json!("closed"),
+                "3a: session_1 must be cleanly closed: {cookies_1}"
+            );
+
+            let (second_borrow, second_ready) = client
+                .start_borrow(
+                    json!({ "run_id": SECOND_RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            assert!(
+                second_ready["session_id"].is_string(),
+                "3a: SECOND_RUN must immediately claim browser: {second_ready}"
+            );
+            client.cancel(second_borrow).await;
+            let second_ended = client.wait_reply(second_borrow).await;
+            assert_eq!(second_ended["result"]["reason"], json!("cancelled"));
+
+            // (3b) Cancel after `take_in` commits (during `finish_relayed_page`)
+            // with live sibling `borrow_2`: borrowed page must be closed (never
+            // stranded in `session.pages`), `target_1` never closed, and sibling
+            // Session stays open.
+            let (borrow_2, ready_2) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_2 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_2 = ready_2["session_id"].as_str().unwrap().to_owned();
+            let page_2 = ready_2["page_id"].as_str().unwrap().to_owned();
+
+            let on_id = client
+                .send_request(
+                    "session.on",
+                    json!({ "session_id": session_2, "event": "page" }),
+                )
+                .await;
+            let sub_id = client.send_request("events.subscribe", json!({})).await;
+            client.grant_credits(sub_id, 64).await;
+            let initial_pages = client
+                .call("session.pages", json!({ "session_id": session_2 }))
+                .await;
+            assert_eq!(
+                initial_pages["result"]["pages"],
+                json!([page_2]),
+                "3b: initial session.pages: {initial_pages}"
+            );
+
+            // (3b-i) Cancel while `take_in` holds `TakenIn` (at page-session
+            // `Target.setAutoAttach`, before commit): `Unadopted::new_borrowed`
+            // / `TakenIn::drop` must never send `Target.closeTarget(target_1)`.
+            let borrow_mid_take_in = client
+                .send_request(
+                    "run.borrow",
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                )
+                .await;
+            client.grant_credits(borrow_mid_take_in, 64).await;
+            let _held_auto_attach = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let msg = client.pump_one().await;
+                    if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                        && msg["params"]["id"].as_u64() == Some(borrow_mid_take_in)
+                    {
+                        let frame = msg["params"]["frame"].as_str().unwrap().to_owned();
+                        let parsed: Value = serde_json::from_str(&frame).unwrap();
+                        if parsed["method"].as_str() == Some("Target.setAutoAttach")
+                            && parsed.get("sessionId").and_then(Value::as_str).is_some()
+                        {
+                            break frame;
+                        }
+                        let reply = browser.handle_command(&frame).await;
+                        client.send_borrow_frame(borrow_mid_take_in, &reply).await;
+                        client.grant_credits(borrow_mid_take_in, 1).await;
+                    } else if let Some(reply_id) = msg.get("id").and_then(Value::as_u64) {
+                        client.buffered_replies.insert(reply_id, msg);
+                    } else {
+                        client.buffered_notifications.push_back(msg);
+                    }
+                }
+            })
+            .await
+            .expect("3b-i: borrow must reach page-session Target.setAutoAttach");
+            client.cancel(borrow_mid_take_in).await;
+            let ended_mid = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.wait_reply(borrow_mid_take_in),
+            )
+            .await
+            .expect("3b-i: borrow cancelled inside take_in must settle");
+            assert_eq!(ended_mid["result"]["reason"], json!("cancelled"));
+            let pages_mid = client
+                .call("session.pages", json!({ "session_id": session_2 }))
+                .await;
+            assert_eq!(pages_mid["result"]["pages"], json!([page_2]));
+            let closed_mid = browser.closed_targets().await;
+            assert!(
+                !closed_mid
+                    .iter()
+                    .any(|tid| tid == &target_1 || tid == &target_2),
+                "3b-i: TakenIn::drop on borrowed page must never close user tab: {closed_mid:?}"
+            );
+
+            // (3b-ii) Cancel strictly AFTER `take_in` commits (during
+            // `finish_relayed_page`'s `stream.publish(SESSION_PAGE)`): queue a
+            // burst of `events.subscribe` commands ahead of `SESSION_PAGE` in
+            // the event-stream actor mailbox so `Stream::run` hits its coop
+            // yield boundary while `borrow_b` is parked inside
+            // `finish_relayed_page`, then deliver `$/cancel(borrow_b)`.
+            let mut hit_post_take_in_cancel = false;
+            let mut trace = Vec::new();
+            let mut burst_sub_ids = Vec::new();
+            for yields in 1..=8 {
+                client.buffered_notifications.clear();
+                let borrow_b = client
+                    .send_request(
+                        "run.borrow",
+                        json!({ "run_id": RUN, "target_id": target_1 }),
+                    )
+                    .await;
+                client.grant_credits(borrow_b, 64).await;
+
+                let last_take_in_cmd = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let msg = client.pump_one().await;
+                        if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                            && msg["params"]["id"].as_u64() == Some(borrow_b)
+                        {
+                            let frame = msg["params"]["frame"].as_str().unwrap().to_owned();
+                            let parsed: Value = serde_json::from_str(&frame).unwrap();
+                            if parsed["method"].as_str() == Some("Target.setAutoAttach")
+                                && parsed.get("sessionId").and_then(Value::as_str).is_some()
+                            {
+                                break frame;
+                            }
+                            let reply = browser.handle_command(&frame).await;
+                            client.send_borrow_frame(borrow_b, &reply).await;
+                            client.grant_credits(borrow_b, 1).await;
+                        } else if let Some(reply_id) = msg.get("id").and_then(Value::as_u64) {
+                            client.buffered_replies.insert(reply_id, msg);
+                        } else {
+                            client.buffered_notifications.push_back(msg);
+                        }
+                    }
+                })
+                .await
+                .expect("3b-ii: borrow_b must reach page-session Target.setAutoAttach");
+
+                let last_reply = browser.handle_command(&last_take_in_cmd).await;
+                client.send_borrow_frame(borrow_b, &last_reply).await;
+                client.grant_credits(borrow_b, 1).await;
+                // Queue 160 `events.subscribe` commands into the same transport
+                // write batch so the event stream actor yields on coop while
+                // `borrow_b` is parked inside `finish_relayed_page`.
+                for _ in 0..160 {
+                    let id = client.send_request("events.subscribe", json!({})).await;
+                    burst_sub_ids.push(id);
+                }
+                for _ in 0..yields {
+                    tokio::task::yield_now().await;
+                }
+                client.cancel(borrow_b).await;
+
+                let ended_b =
+                    tokio::time::timeout(Duration::from_secs(5), client.wait_reply(borrow_b))
+                        .await
+                        .expect("3b-ii: borrow_b must settle promptly after $/cancel");
+                assert_eq!(
+                    ended_b["result"]["reason"],
+                    json!("cancelled"),
+                    "3b-ii (yields={yields}): expected cancelled: {ended_b}"
+                );
+
+                // Cancel burst subscriptions from this attempt.
+                for id in burst_sub_ids.drain(..) {
+                    client.cancel(id).await;
+                }
+
+                // Verify `session.pages` (also flushes notifications published before it).
+                let pages_after = client
+                    .call("session.pages", json!({ "session_id": session_2 }))
+                    .await;
+                assert_eq!(
+                    pages_after["result"]["pages"],
+                    json!([page_2]),
+                    "3b-ii (yields={yields}): borrowed page must not be stranded in session.pages: {pages_after}"
+                );
+
+                let cookies_2 = client
+                    .call("session.cookies", json!({ "session_id": session_2 }))
+                    .await;
+                assert!(
+                    cookies_2.get("result").is_some(),
+                    "3b-ii (yields={yields}): sibling Session must stay open: {cookies_2}"
+                );
+
+                let closed_3b = browser.closed_targets().await;
+                assert!(
+                    !closed_3b
+                        .iter()
+                        .any(|tid| tid == &target_1 || tid == &target_2),
+                    "3b-ii (yields={yields}): user tabs must never be closed: {closed_3b:?}"
+                );
+
+                let mut saw_session_page = false;
+                let mut saw_borrow_ready = false;
+                for notif in &client.buffered_notifications {
+                    match notif.get("method").and_then(Value::as_str) {
+                        Some("$/borrow_ready")
+                            if notif["params"]["id"].as_u64() == Some(borrow_b) =>
+                        {
+                            saw_borrow_ready = true;
+                        }
+                        Some("$/events") if notif["params"]["id"].as_u64() == Some(sub_id) => {
+                            for ev in notif["params"]["events"].as_array().into_iter().flatten() {
+                                if ev["event"] == "session.page"
+                                    && ev["data"]["page_id"].as_str() != Some(page_2.as_str())
+                                {
+                                    saw_session_page = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                trace.push((
+                    yields,
+                    saw_session_page,
+                    saw_borrow_ready,
+                    client.buffered_notifications.len(),
+                ));
+                if saw_session_page && !saw_borrow_ready {
+                    hit_post_take_in_cancel = true;
+                    break;
+                }
+            }
+            assert!(
+                hit_post_take_in_cancel,
+                "3b: must hit post-take_in / pre-borrow_ready cancel window; trace={trace:?}"
+            );
+
+            client.cancel(on_id).await;
+            let _ = client.wait_reply(on_id).await;
+            client.cancel(sub_id).await;
+            let _ = client.wait_reply(sub_id).await;
+            client.cancel(borrow_2).await;
+            let _ = client.wait_reply(borrow_2).await;
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            let _ = client
+                .call("run.finish", json!({ "run_id": SECOND_RUN }))
+                .await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}

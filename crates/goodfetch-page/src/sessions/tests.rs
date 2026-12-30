@@ -213,6 +213,24 @@ const BORROWED_CLOSE_FALLBACK_AND_DRAIN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const BORROWED_CLOSE_DRAINS_ALL_ACTIVE_AND_FALLBACK: Operation = Operation {
+    name: "test.borrowed_close_drains_all_active_and_fallback",
+    description: "Verifies borrowed close drains all live active siblings before place.at and prefers caller fallback even when fallback equals place.at.",
+    ..STOPPED_OPEN
+};
+
+const BORROWED_CLOSE_BOUNDED_NO_REENTER_PLACE_AT: Operation = Operation {
+    name: "test.borrowed_close_bounded_no_reenter_place_at",
+    description: "Verifies close_if_borrowed_stopped_bounded stops target I/O on relay_ended and deadline without re-entering unresponsive place.at.",
+    ..STOPPED_OPEN
+};
+
+const STALE_BROWSER_QUIT_NEVER_STEALS_TEARDOWN: Operation = Operation {
+    name: "test.stale_browser_quit_never_steals_teardown",
+    description: "Verifies a stale browser_lost / quit_if_borrowed_stopped from a dropped relay never steals teardown from a live cancelling sibling relay.",
+    ..STOPPED_OPEN
+};
+
 const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
     name: "test.teardown_flushes_late_failed",
     description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
@@ -960,6 +978,18 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &BORROWED_CLOSE_FALLBACK_AND_DRAIN,
                     borrowed_close_fallback_and_drain,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_CLOSE_DRAINS_ALL_ACTIVE_AND_FALLBACK,
+                    borrowed_close_drains_all_active_and_fallback,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_CLOSE_BOUNDED_NO_REENTER_PLACE_AT,
+                    borrowed_close_bounded_no_reenter_place_at,
+                ))
+                .with_handler(Handler::new(
+                    &STALE_BROWSER_QUIT_NEVER_STEALS_TEARDOWN,
+                    stale_browser_quit_never_steals_teardown,
                 ))
                 .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
@@ -4609,6 +4639,572 @@ fn borrowed_close_prefers_active_sibling_and_retries_disconnect_not_timeout() {
         (1_900..=2_050).contains(&drain_total_ms),
         "drain after relay_ended at 1900ms must stay bounded by remaining deadline (~2000ms, not 3900ms): {reply}"
     );
+}
+
+async fn borrowed_close_drains_all_active_and_fallback(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use crate::sync::Ordering;
+
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+    let clock = browser_run.identity.clock();
+
+    // (1a): `b1` (place.at, HangNeverAnswer, released) + `b2` (DisconnectOnFirst,
+    // active) + `b3` (Answer, active) with 2 Collie tabs -> `sessions.close`:
+    // must drain active siblings `b2` -> `b3` without touching released `b1`.
+    let (drain_b1, drain_b2, drain_b3, drain_elapsed_ms) = {
+        let (place_browser, place_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::HangNeverAnswer)
+                .await?;
+        let (disc_browser, disc_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::DisconnectOnFirst)
+                .await?;
+        let (live_browser, live_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+        let ctx = "CTX-R8-B1-1A".to_owned();
+        let sid = sessions
+            .open_relayed_session(
+                &run_id,
+                Arc::clone(&place_browser),
+                ctx.clone(),
+                true,
+                &context,
+            )
+            .await?;
+        assert_eq!(
+            sessions
+                .open_relayed_session(
+                    &run_id,
+                    Arc::clone(&disc_browser),
+                    ctx.clone(),
+                    true,
+                    &context,
+                )
+                .await?,
+            sid
+        );
+        assert_eq!(
+            sessions
+                .open_relayed_session(&run_id, Arc::clone(&live_browser), ctx, true, &context)
+                .await?,
+            sid
+        );
+        for _ in 0..2 {
+            let _ = sessions
+                .new_page(
+                    &sid,
+                    &Map::new(),
+                    &HeldPlace::default(),
+                    crate::page_value::PageOpening::Program,
+                    &context,
+                )
+                .await?;
+        }
+        sessions.release_relayed_browser(&sid, &place_browser);
+
+        let started_at = clock.now();
+        sessions.close(&sid, &context).await?;
+        let elapsed_ms = u64::try_from(
+            clock
+                .now()
+                .saturating_duration_since(started_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let counts = (
+            place_closes.load(Ordering::SeqCst),
+            disc_closes.load(Ordering::SeqCst),
+            live_closes.load(Ordering::SeqCst),
+            elapsed_ms,
+        );
+        place_browser.stop().await;
+        disc_browser.stop().await;
+        live_browser.stop().await;
+        counts
+    };
+
+    // (1b): `b1` (place.at, Answer) + `b2` (HangNeverAnswer), both released
+    // (`last_released = b2`), `close_if_borrowed_stopped_bounded(..., &b1)`:
+    // must prefer caller's healthy fallback `b1` even though `b1 == place.at`.
+    let (fallback_b1, fallback_b2, fallback_elapsed_ms) = {
+        let (caller_browser, caller_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+        let (hung_browser, hung_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::HangNeverAnswer)
+                .await?;
+        let ctx = "CTX-R8-B1-1B".to_owned();
+        let sid = sessions
+            .open_relayed_session(
+                &run_id,
+                Arc::clone(&caller_browser),
+                ctx.clone(),
+                true,
+                &context,
+            )
+            .await?;
+        assert_eq!(
+            sessions
+                .open_relayed_session(&run_id, Arc::clone(&hung_browser), ctx, true, &context)
+                .await?,
+            sid
+        );
+        let _ = sessions
+            .new_page(
+                &sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                crate::page_value::PageOpening::Program,
+                &context,
+            )
+            .await?;
+        sessions.release_relayed_browser(&sid, &caller_browser);
+        sessions.release_relayed_browser(&sid, &hung_browser);
+
+        let relay_ended = tokio_util::sync::CancellationToken::new();
+        let started_at = clock.now();
+        let _ = sessions
+            .close_if_borrowed_stopped_bounded(
+                &sid,
+                &caller_browser,
+                &relay_ended,
+                clock,
+                Duration::from_secs(2),
+            )
+            .await;
+        let elapsed_ms = u64::try_from(
+            clock
+                .now()
+                .saturating_duration_since(started_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let counts = (
+            caller_closes.load(Ordering::SeqCst),
+            hung_closes.load(Ordering::SeqCst),
+            elapsed_ms,
+        );
+        caller_browser.stop().await;
+        hung_browser.stop().await;
+        counts
+    };
+
+    let_go(&run).await;
+    Ok(json!({
+        "b1_a": drain_b1,
+        "b2_a": drain_b2,
+        "b3_a": drain_b3,
+        "elapsed_1a_ms": drain_elapsed_ms,
+        "b1_b": fallback_b1,
+        "b2_b": fallback_b2,
+        "elapsed_1b_ms": fallback_elapsed_ms,
+    }))
+}
+
+/// Regression for #1329 R8 invariant I1 (B1):
+/// - (1a) `sessions.close` drains all live `relayed.active` siblings (`b2` ->
+///   `b3`) before ever touching released `place.at` (`b1`);
+/// - (1b) `close_if_borrowed_stopped_bounded` prefers caller's healthy fallback
+///   `b1` even when `fallback == place.at`, rather than falling back to
+///   `last_released` (`b2`).
+///
+/// Covers: `story:5-70`
+#[test]
+fn borrowed_close_drains_all_active_siblings_and_prefers_caller_fallback() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.borrowed_close_drains_all_active_and_fallback",
+        json!({ "run": "borrowed-close-r8-b1" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["b1_a"], json!(0), "{reply}");
+    assert_eq!(r["b2_a"], json!(1), "{reply}");
+    assert_eq!(r["b3_a"], json!(2), "{reply}");
+    assert!(
+        r["elapsed_1a_ms"].as_u64().unwrap_or(u64::MAX) < 500,
+        "1a must finish under 500ms without stalling on b1: {reply}"
+    );
+    assert_eq!(r["b1_b"], json!(1), "{reply}");
+    assert_eq!(r["b2_b"], json!(0), "{reply}");
+    assert!(
+        r["elapsed_1b_ms"].as_u64().unwrap_or(u64::MAX) < 500,
+        "1b must finish under 500ms via caller fallback b1: {reply}"
+    );
+}
+
+async fn borrowed_close_bounded_no_reenter_place_at(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use crate::sync::Ordering;
+
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+    let clock = browser_run.identity.clock();
+    let close_limit = Duration::from_secs(2);
+
+    // (2a): `b1` (place.at, HangNeverAnswer, released) + `b2` (HangNeverAnswer,
+    // owns close), 1 Collie tab, `b2_relay_ended` at 100ms.
+    let (relay_stopped, relay_b1, relay_elapsed_ms) = {
+        let (place_browser, place_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::HangNeverAnswer)
+                .await?;
+        let (owner_browser, _) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::HangNeverAnswer)
+                .await?;
+        let ctx = "CTX-R8-B2-2A".to_owned();
+        let sid = sessions
+            .open_relayed_session(
+                &run_id,
+                Arc::clone(&place_browser),
+                ctx.clone(),
+                true,
+                &context,
+            )
+            .await?;
+        assert_eq!(
+            sessions
+                .open_relayed_session(&run_id, Arc::clone(&owner_browser), ctx, true, &context)
+                .await?,
+            sid
+        );
+        let _ = sessions
+            .new_page(
+                &sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                crate::page_value::PageOpening::Program,
+                &context,
+            )
+            .await?;
+        sessions.release_relayed_browser(&sid, &place_browser);
+
+        let relay_ended = tokio_util::sync::CancellationToken::new();
+        let cancel_later = relay_ended.clone();
+        let sleep_clock = clock;
+        tokio::spawn(async move {
+            sleep_clock.sleep(Duration::from_millis(100)).await;
+            cancel_later.cancel();
+        });
+        let started_at = clock.now();
+        let stopped = sessions
+            .close_if_borrowed_stopped_bounded(
+                &sid,
+                &owner_browser,
+                &relay_ended,
+                clock,
+                close_limit,
+            )
+            .await;
+        let elapsed_ms = u64::try_from(
+            clock
+                .now()
+                .saturating_duration_since(started_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let place_count = place_closes.load(Ordering::SeqCst);
+        place_browser.stop().await;
+        owner_browser.stop().await;
+        (stopped, place_count, elapsed_ms)
+    };
+
+    // (2b): same setup, silent (relay_ended never fires) -> bounded by `close_limit`.
+    let (silent_stopped, silent_b1, silent_elapsed_ms) = {
+        let (place_browser, place_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::HangNeverAnswer)
+                .await?;
+        let (owner_browser, _) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::HangNeverAnswer)
+                .await?;
+        let ctx = "CTX-R8-B2-2B".to_owned();
+        let sid = sessions
+            .open_relayed_session(
+                &run_id,
+                Arc::clone(&place_browser),
+                ctx.clone(),
+                true,
+                &context,
+            )
+            .await?;
+        assert_eq!(
+            sessions
+                .open_relayed_session(&run_id, Arc::clone(&owner_browser), ctx, true, &context)
+                .await?,
+            sid
+        );
+        let _ = sessions
+            .new_page(
+                &sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                crate::page_value::PageOpening::Program,
+                &context,
+            )
+            .await?;
+        sessions.release_relayed_browser(&sid, &place_browser);
+
+        let relay_ended = tokio_util::sync::CancellationToken::new();
+        let started_at = clock.now();
+        let stopped = sessions
+            .close_if_borrowed_stopped_bounded(
+                &sid,
+                &owner_browser,
+                &relay_ended,
+                clock,
+                close_limit,
+            )
+            .await;
+        let elapsed_ms = u64::try_from(
+            clock
+                .now()
+                .saturating_duration_since(started_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let place_count = place_closes.load(Ordering::SeqCst);
+        place_browser.stop().await;
+        owner_browser.stop().await;
+        (stopped, place_count, elapsed_ms)
+    };
+
+    let_go(&run).await;
+    Ok(json!({
+        "stopped_2a": relay_stopped,
+        "b1_2a": relay_b1,
+        "elapsed_2a_ms": relay_elapsed_ms,
+        "stopped_2b": silent_stopped,
+        "b1_2b": silent_b1,
+        "elapsed_2b_ms": silent_elapsed_ms,
+    }))
+}
+
+/// Regression for #1329 R8 invariant I2 (B2):
+/// `close_if_borrowed_stopped_bounded` shares one `BorrowedCloseBudget` across
+/// target closes so `relay_ended` at 100ms and silent `close_limit` (2s) both
+/// exit immediately without ever re-entering unresponsive `place.at` (`b1`).
+///
+/// Covers: `story:5-70`
+#[test]
+fn borrowed_close_bounded_stops_on_relay_ended_and_deadline_without_reentering_place_at() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.borrowed_close_bounded_no_reenter_place_at",
+        json!({ "run": "borrowed-close-r8-b2" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["stopped_2a"], json!(true), "{reply}");
+    assert_eq!(r["b1_2a"], json!(0), "{reply}");
+    assert!(
+        r["elapsed_2a_ms"].as_u64().unwrap_or(u64::MAX) <= 250,
+        "2a must finish <= 250ms when relay_ended fires at 100ms: {reply}"
+    );
+    assert_eq!(r["stopped_2b"], json!(true), "{reply}");
+    assert_eq!(r["b1_2b"], json!(0), "{reply}");
+    assert!(
+        r["elapsed_2b_ms"].as_u64().unwrap_or(u64::MAX) <= 2_050,
+        "2b must finish <= 2050ms on silent 2s close_limit: {reply}"
+    );
+}
+
+async fn stale_browser_quit_never_steals_teardown(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use crate::pool::{BorrowedQuitDecision, BrowserLoss, LostAt};
+    use crate::sync::Ordering;
+
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+    let clock = browser_run.identity.clock();
+    let close_limit = Duration::from_secs(2);
+
+    // Phase 1: Deterministic check across both states (while `b2` is live in
+    // `Open`, and while `b2` owns `Closing` with a gated `Target.closeTarget`).
+    let (b1, _) = spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let (b2, b2_reached, b2_release) = spawn_gated_close_relayed_browser(&browser_run).await?;
+    let ctx_det = "CTX-R8-B4-DET".to_owned();
+    let s_det = sessions
+        .open_relayed_session(&run_id, Arc::clone(&b1), ctx_det.clone(), true, &context)
+        .await?;
+    assert_eq!(
+        sessions
+            .open_relayed_session(&run_id, Arc::clone(&b2), ctx_det, true, &context)
+            .await?,
+        s_det
+    );
+    let _ = sessions
+        .new_page(
+            &s_det,
+            &Map::new(),
+            &HeldPlace::default(),
+            crate::page_value::PageOpening::Program,
+            &context,
+        )
+        .await?;
+    let open_det = sessions.index.session(&s_det).expect("s_det indexed");
+    let seat_det = open_det.seat.number();
+
+    // Drop/stop `b1` so `b1.is_lost() == true`, while `b2` remains live.
+    b1.stop().await;
+    let b1_lost = b1.is_lost();
+
+    let loss_det = BrowserLoss {
+        at: LostAt::Borrowed { seat: seat_det },
+        lost: crate::cdp::driver::Lost::BrowserQuit,
+    };
+    let decision_while_b2_live = open_det.seat.release_and_try_seal_for_quit(None, || false);
+    sessions.browser_lost(&run_id, &loss_det).await;
+    sessions.quit_if_borrowed_stopped(&s_det, Some(&b1)).await;
+    let still_open_after_stale_quit = open_det.life.state() == super::SessionState::Open;
+
+    // Now start `b2`'s `close_if_borrowed_stopped_bounded` and race stale
+    // `browser_lost` + `quit_if_borrowed_stopped(Some(&b1))` right while `b2`
+    // holds `SessionState::Closing` with `Target.closeTarget` in flight.
+    let relay_ended_det = tokio_util::sync::CancellationToken::new();
+    let close_task = {
+        let sessions = sessions.clone();
+        let s_det = s_det.clone();
+        let b2 = Arc::clone(&b2);
+        let relay_ended = relay_ended_det.clone();
+        tokio::spawn(async move {
+            sessions
+                .close_if_borrowed_stopped_bounded(&s_det, &b2, &relay_ended, clock, close_limit)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), b2_reached)
+        .await
+        .expect("b2 must issue Target.closeTarget during Closing")
+        .expect("b2_reached open");
+
+    let decision_during_closing = open_det
+        .seat
+        .release_and_try_seal_for_quit(Some(&b1), || true);
+    sessions.browser_lost(&run_id, &loss_det).await;
+    sessions.quit_if_borrowed_stopped(&s_det, Some(&b1)).await;
+
+    let _ = b2_release.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), close_task)
+        .await
+        .expect("b2 close_if_borrowed_stopped_bounded completes")
+        .expect("close_task did not panic");
+    let det_closed = open_det.life.state() == super::SessionState::Closed
+        && sessions.index.session(&s_det).is_none();
+    b2.stop().await;
+
+    // Phase 2: Concurrent race between stale `browser_lost`, stale
+    // `quit_if_borrowed_stopped(Some(&b1))`, and `b2`'s
+    // `close_if_borrowed_stopped_bounded` across multiple rounds.
+    let rounds = 16usize;
+    let mut b2_closed_tabs_total = 0usize;
+    let mut all_rounds_closed = true;
+    for round in 0..rounds {
+        let (br1, _) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+        let (br2, br2_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+        let ctx_r = format!("CTX-R8-B4-RACE-{round}");
+        let sid = sessions
+            .open_relayed_session(&run_id, Arc::clone(&br1), ctx_r.clone(), true, &context)
+            .await?;
+        assert_eq!(
+            sessions
+                .open_relayed_session(&run_id, Arc::clone(&br2), ctx_r, true, &context)
+                .await?,
+            sid
+        );
+        let _ = sessions
+            .new_page(
+                &sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                crate::page_value::PageOpening::Program,
+                &context,
+            )
+            .await?;
+        let open_r = sessions.index.session(&sid).expect("sid indexed");
+        let seat_r = open_r.seat.number();
+
+        br1.stop().await;
+        assert!(br1.is_lost());
+        let loss_r = BrowserLoss {
+            at: LostAt::Borrowed { seat: seat_r },
+            lost: crate::cdp::driver::Lost::BrowserQuit,
+        };
+        let relay_ended_r = tokio_util::sync::CancellationToken::new();
+
+        let ((), (), _) = tokio::join!(
+            sessions.browser_lost(&run_id, &loss_r),
+            sessions.quit_if_borrowed_stopped(&sid, Some(&br1)),
+            sessions.close_if_borrowed_stopped_bounded(
+                &sid,
+                &br2,
+                &relay_ended_r,
+                clock,
+                close_limit,
+            ),
+        );
+        let closes = br2_closes.load(Ordering::SeqCst);
+        b2_closed_tabs_total += closes;
+        if closes != 1
+            || open_r.life.state() != super::SessionState::Closed
+            || sessions.index.session(&sid).is_some()
+        {
+            all_rounds_closed = false;
+        }
+        br2.stop().await;
+    }
+
+    let_go(&run).await;
+    Ok(json!({
+        "b1_lost": b1_lost,
+        "decision_while_b2_live_keep": decision_while_b2_live == BorrowedQuitDecision::KeepSession,
+        "still_open_after_stale_quit": still_open_after_stale_quit,
+        "decision_during_closing_keep": decision_during_closing == BorrowedQuitDecision::KeepSession,
+        "det_closed": det_closed,
+        "rounds": rounds,
+        "b2_closed_tabs_total": b2_closed_tabs_total,
+        "all_rounds_closed": all_rounds_closed,
+    }))
+}
+
+/// Regression for #1329 R8 invariant I4 (B4):
+/// A stale `browser_lost(LostAt::Borrowed, BrowserQuit)` or
+/// `quit_if_borrowed_stopped(Some(&b1))` from a dropped relay never steals
+/// teardown from a live cancelling sibling relay `b2`; `release_and_try_seal_for_quit`
+/// returns `KeepSession`, `b2` closes the Collie tab (`b2 == 1`), and the
+/// Session reaches `Closed` with zero tab leak.
+///
+/// Covers: `story:5-70`
+#[test]
+fn stale_browser_quit_never_steals_teardown_from_live_cancelling_relay() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.stale_browser_quit_never_steals_teardown",
+        json!({ "run": "stale-browser-quit-r8-b4" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["b1_lost"], json!(true), "{reply}");
+    assert_eq!(r["decision_while_b2_live_keep"], json!(true), "{reply}");
+    assert_eq!(r["still_open_after_stale_quit"], json!(true), "{reply}");
+    assert_eq!(r["decision_during_closing_keep"], json!(true), "{reply}");
+    assert_eq!(r["det_closed"], json!(true), "{reply}");
+    assert_eq!(r["b2_closed_tabs_total"], r["rounds"], "{reply}");
+    assert_eq!(r["all_rounds_closed"], json!(true), "{reply}");
 }
 
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:

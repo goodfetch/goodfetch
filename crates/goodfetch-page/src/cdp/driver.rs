@@ -252,6 +252,57 @@ const UNBOUNDED: Duration = Duration::MAX;
 /// browser never hangs `CancelMode::Settle` teardown.
 pub(crate) const BORROWED_CLOSE_TARGET_LIMIT: Duration = Duration::from_secs(2);
 
+/// Shared deadline and cancellation budget bounding every connect and
+/// `Target.closeTarget` call during a Borrowed browser Session's close
+/// (`run.borrow()` `$/cancel`, `session.close`, or `cdp_url`), so unresponsive
+/// peers never exceed `timeout.close` capped at [`BORROWED_CLOSE_TARGET_LIMIT`]
+/// (#1329).
+#[derive(Clone)]
+pub(crate) struct BorrowedCloseBudget {
+    pub(crate) deadline_at: tokio::time::Instant,
+    pub(crate) cancel: CancellationToken,
+}
+
+impl BorrowedCloseBudget {
+    pub(crate) fn new(deadline_at: tokio::time::Instant, cancel: CancellationToken) -> Self {
+        Self {
+            deadline_at,
+            cancel,
+        }
+    }
+
+    pub(crate) fn from_browser(browser: &Browser) -> Self {
+        let limit = browser
+            .deadlines
+            .close
+            .duration()
+            .min(BORROWED_CLOSE_TARGET_LIMIT);
+        Self {
+            deadline_at: browser.clock.now() + limit,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    pub(crate) fn from_run(identity: &RunIdentity) -> Self {
+        let settings = identity.settings().map(RunSettings::resolved);
+        let limit = Deadline::of_resolved(settings, &TIMEOUT_CLOSE)
+            .duration()
+            .min(BORROWED_CLOSE_TARGET_LIMIT);
+        Self {
+            deadline_at: identity.clock().now() + limit,
+            cancel: identity.owner().child_token(),
+        }
+    }
+
+    pub(crate) fn is_exhausted(&self, clock: &Clock) -> bool {
+        self.cancel.is_cancelled()
+            || self
+                .deadline_at
+                .saturating_duration_since(clock.now())
+                .is_zero()
+    }
+}
+
 /// Whether the browser shows a page the engine opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Visibility {
@@ -2580,8 +2631,14 @@ impl BorrowedBrowser {
         Self::new(run, BorrowedSource::Local(ws_url))
     }
 
-    fn is_borrowed(&self) -> bool {
+    pub(crate) fn is_borrowed(&self) -> bool {
         !matches!(self.source, BorrowedOrigin::Local(_))
+    }
+
+    /// The already-connected [`Browser`] handle, if this Borrowed browser has
+    /// completed its initial CDP connection.
+    pub(crate) fn connected_browser(&self) -> Option<&Browser> {
+        self.connected.get()
     }
 
     /// Resolves the browser context ID for `target_id` (via `Target.getTargetInfo`)
@@ -2728,19 +2785,38 @@ impl BorrowedBrowser {
     }
 
     /// Closes Collie-opened page targets tracked in `opened` over this Borrowed
-    /// browser within the bounded close deadline (`timeout.close` capped at
-    /// [`BORROWED_CLOSE_TARGET_LIMIT`]), leaving `opened` untouched if this
-    /// browser is already lost or fails to connect and restoring unclosed
-    /// targets if the connection disconnects mid-close.
-    pub(crate) async fn close_opened_targets(&self, opened: &OpenedBorrowedTargets) {
-        if opened.is_empty() || self.is_lost() {
+    /// browser within `budget` (bounding both `connect()` and every
+    /// `Target.closeTarget`), leaving `opened` untouched if this browser is
+    /// already lost, `budget` is exhausted, or connecting fails, and restoring
+    /// unclosed targets on `Failure::Disconnected` only while `budget` remains
+    /// unexhausted.
+    pub(crate) async fn close_opened_targets(
+        &self,
+        opened: &OpenedBorrowedTargets,
+        budget: &BorrowedCloseBudget,
+    ) {
+        let clock = self.run.identity.clock();
+        if opened.is_empty() || self.is_lost() || budget.is_exhausted(&clock) {
             return;
         }
-        let Ok(browser) = self.connect().await else {
-            return;
+        let browser = if let Some(browser) = self.connected.get() {
+            browser.clone()
+        } else {
+            tokio::select! {
+                biased;
+                () = budget.cancel.cancelled() => return,
+                () = clock.sleep_until(budget.deadline_at) => return,
+                res = self.connect() => match res {
+                    Ok(browser) => browser,
+                    Err(_) => return,
+                },
+            }
         };
+        if budget.is_exhausted(&clock) {
+            return;
+        }
         let targets = opened.take_all();
-        let unclosed = close_borrowed_targets_bounded(&browser, targets).await;
+        let unclosed = close_borrowed_targets_bounded(&browser, targets, budget).await;
         opened.restore(unclosed);
     }
 }
@@ -3496,45 +3572,59 @@ impl OpenedBorrowedTargets {
     }
 }
 
-/// Sends `Target.closeTarget` for Collie-opened borrowed targets within the
-/// bounded close deadline (`timeout.close` capped at
-/// [`BORROWED_CLOSE_TARGET_LIMIT`]). Returns any remaining unclosed targets
-/// when `Failure::Disconnected` occurs so another live relayed browser can
-/// retry them; returns empty on `Failure::TimedOut` or elapsed deadline.
+/// Sends `Target.closeTarget` for Collie-opened borrowed targets within
+/// `budget`. Returns any remaining unclosed targets when `Failure::Disconnected`
+/// occurs while `budget` is not exhausted so another live relayed browser can
+/// retry them; returns empty on cancellation, `Failure::TimedOut`, or elapsed
+/// deadline.
 async fn close_borrowed_targets_bounded(
     browser: &Browser,
     targets: Vec<target::TargetID>,
+    budget: &BorrowedCloseBudget,
 ) -> Vec<target::TargetID> {
     if targets.is_empty() {
         return Vec::new();
     }
-    let limit = browser
-        .deadlines
-        .close
-        .duration()
-        .min(BORROWED_CLOSE_TARGET_LIMIT);
-    let deadline = browser.clock.now() + limit;
     let mut iter = targets.into_iter();
     while let Some(target_id) = iter.next() {
-        let remaining = deadline.saturating_duration_since(browser.clock.now());
+        if budget.cancel.is_cancelled() {
+            tracing::debug!(
+                "borrowed browser close cancelled; skipping remaining Target.closeTarget calls"
+            );
+            return Vec::new();
+        }
+        let remaining = budget
+            .deadline_at
+            .saturating_duration_since(browser.clock.now());
         if remaining.is_zero() {
             tracing::debug!(
                 "borrowed browser close deadline elapsed; skipping remaining Target.closeTarget calls"
             );
-            break;
+            return Vec::new();
         }
-        match browser
-            .try_send_within(
-                None,
-                &target::CloseTargetParams {
-                    target_id: target_id.clone(),
-                },
-                remaining,
-            )
-            .await
-        {
+        let params = target::CloseTargetParams {
+            target_id: target_id.clone(),
+        };
+        let result = tokio::select! {
+            biased;
+            () = budget.cancel.cancelled() => {
+                tracing::debug!(
+                    "borrowed browser close cancelled mid-command; stopping Target.closeTarget"
+                );
+                return Vec::new();
+            }
+            res = browser.try_send_within(None, &params, remaining) => res,
+        };
+        match result {
             Ok(_) => {}
             Err(failure @ Failure::Disconnected) => {
+                if budget.is_exhausted(&browser.clock) {
+                    tracing::debug!(
+                        %failure,
+                        "borrowed browser disconnected after close budget exhausted; ending close"
+                    );
+                    return Vec::new();
+                }
                 tracing::debug!(
                     %failure,
                     "borrowed browser disconnected during Target.closeTarget; preserving remaining targets"
@@ -3549,7 +3639,7 @@ async fn close_borrowed_targets_bounded(
                     %failure,
                     "borrowed browser timed out on Target.closeTarget; ending close"
                 );
-                break;
+                return Vec::new();
             }
             Err(failure) => {
                 tracing::debug!(%failure, "a page of the Session was gone already");
@@ -3748,10 +3838,35 @@ impl SessionDriver<Behind> {
         }
     }
 
-    /// Whether this driver is backed by the exact same `BorrowedBrowser`
-    /// instance as `other`.
-    pub(crate) fn is_same_borrowed(&self, other: &Arc<BorrowedBrowser>) -> bool {
-        matches!(&self.browser, Behind::Borrowed(browser) if Arc::ptr_eq(browser, other))
+    /// The Borrowed browser behind this driver when it is a true Borrowed
+    /// browser (excluding engine-managed `BorrowedOrigin::Local` loopback
+    /// servers such as Lightpanda).
+    pub(crate) fn borrowed_browser(&self) -> Option<&Arc<BorrowedBrowser>> {
+        match &self.browser {
+            Behind::Borrowed(browser) if browser.is_borrowed() => Some(browser),
+            Behind::Launched(_) | Behind::Borrowed(_) => None,
+        }
+    }
+
+    /// Synchronously forgets this borrowed Session's local context tracking
+    /// (`popups`, `service_workers`, `emulations`) on its connected browser
+    /// with zero `.await` or CDP I/O (#1329).
+    pub(crate) fn forget_borrowed_context(&self) {
+        let Some(context) = self.context.get() else {
+            return;
+        };
+        let Some(browser) = self
+            .borrowed_browser()
+            .and_then(|borrowed| borrowed.connected_browser())
+        else {
+            return;
+        };
+        browser
+            .state
+            .popups
+            .forget_session(context, self.session_key);
+        browser.state.service_workers.forget(context);
+        browser.state.emulations.forget(context);
     }
 }
 
@@ -3950,7 +4065,8 @@ impl<B: Connect> SessionDriver<B> {
             browser.state.emulations.forget(context);
             let opened = self.opened.take_all();
             if self.browser.borrowed() {
-                let unclosed = close_borrowed_targets_bounded(&browser, opened).await;
+                let budget = BorrowedCloseBudget::from_browser(&browser);
+                let unclosed = close_borrowed_targets_bounded(&browser, opened, &budget).await;
                 self.opened.restore(unclosed);
             } else {
                 for target_id in opened {

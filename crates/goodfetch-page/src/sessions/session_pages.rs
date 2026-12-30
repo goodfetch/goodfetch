@@ -98,11 +98,19 @@ pub(super) struct Adopted {
     stream: Events,
 }
 
-/// Closes a newly opened target and releases its browser slot if dropped
-/// before [`TakenIn`] is constructed (for example before first poll).
+impl Adopted {
+    pub(super) fn page_id(&self) -> &PageId {
+        &self.page
+    }
+}
+
+/// Closes a newly opened target (when `close_target_on_drop` is true) and
+/// releases its browser slot if dropped before [`TakenIn`] is constructed
+/// (for example before first poll).
 pub(super) struct Unadopted {
     page: Option<(PageDriver, InBrowser)>,
     run: Arc<BrowserRun>,
+    close_target_on_drop: bool,
 }
 
 impl Unadopted {
@@ -110,25 +118,48 @@ impl Unadopted {
         Self {
             page: Some((driver, in_browser)),
             run,
+            close_target_on_drop: true,
+        }
+    }
+
+    /// Wraps an already-existing borrowed browser tab (`run.borrow(page)`)
+    /// whose target must never receive `Target.closeTarget` if adoption fails
+    /// or is cancelled (#1329).
+    pub(super) fn new_borrowed(
+        driver: PageDriver,
+        in_browser: InBrowser,
+        run: Arc<BrowserRun>,
+    ) -> Self {
+        Self {
+            page: Some((driver, in_browser)),
+            run,
+            close_target_on_drop: false,
         }
     }
 
     /// Consumes this guard, disarming its drop-close cleanup and returning the
-    /// opened `(PageDriver, InBrowser)` for immediate transfer into [`TakenIn`].
-    fn into_parts(mut self) -> (PageDriver, InBrowser) {
-        self.page
+    /// opened `(PageDriver, InBrowser, close_target_on_drop)` for immediate
+    /// transfer into [`TakenIn`].
+    fn into_parts(mut self) -> (PageDriver, InBrowser, bool) {
+        let (driver, in_browser) = self
+            .page
             .take()
-            .expect("invariant: unadopted page taken once")
+            .expect("invariant: unadopted page taken once");
+        (driver, in_browser, self.close_target_on_drop)
     }
 }
 
 impl Drop for Unadopted {
     fn drop(&mut self) {
         if let Some((driver, in_browser)) = self.page.take() {
-            self.run.identity.spawn(async move {
-                driver.close().await;
+            if self.close_target_on_drop {
+                self.run.identity.spawn(async move {
+                    driver.close().await;
+                    drop(in_browser);
+                });
+            } else {
                 drop(in_browser);
-            });
+            }
         }
     }
 }
@@ -165,6 +196,9 @@ struct TakenIn {
     hiding: Option<Hiding>,
     /// Shared Live view screencast frame slot reused by Timeline capture.
     latest_frame: crate::cdp::LatestFrame,
+    /// Whether dropping before [`Self::kept`] closes the underlying browser
+    /// target (`false` for user-owned tabs attached via `run.borrow(page)`).
+    close_target_on_drop: bool,
 }
 
 impl TakenIn {
@@ -229,11 +263,15 @@ impl Drop for TakenIn {
         if let Some(interception) = &self.interception {
             interception.close();
         }
-        let driver = self.driver.clone();
-        self.run.identity.spawn(async move {
-            driver.close().await;
+        if self.close_target_on_drop {
+            let driver = self.driver.clone();
+            self.run.identity.spawn(async move {
+                driver.close().await;
+                drop(in_browser);
+            });
+        } else {
             drop(in_browser);
-        });
+        }
     }
 }
 
@@ -295,6 +333,7 @@ impl Sessions {
         &self,
         page_ctx: TakingInPage<'_>,
         in_browser: InBrowser,
+        close_target_on_drop: bool,
         event_ctx: TakingInEvents<'_>,
     ) -> (TakenIn, Refusals, Vec<OnChild>) {
         let TakingInPage {
@@ -344,6 +383,7 @@ impl Sessions {
             walls: Walls::default(),
             hiding: None,
             latest_frame,
+            close_target_on_drop,
         };
         (taken_in, refusals, in_frames)
     }
@@ -384,7 +424,7 @@ impl Sessions {
         let session = super::session_id(run.identity.id(), open.position);
         let action_timeout = action_timeout(&run.identity);
         let page = self.next_page_id();
-        let (driver, in_browser) = unadopted.into_parts();
+        let (driver, in_browser, close_target_on_drop) = unadopted.into_parts();
         let browser = in_browser.browser();
         // The owner's tasks, which start before it does, its parts' among
         // them: their following ends with the page if the page is never
@@ -400,6 +440,7 @@ impl Sessions {
                 tasks: &starting,
             },
             in_browser,
+            close_target_on_drop,
             TakingInEvents {
                 stream: &stream,
                 observer,

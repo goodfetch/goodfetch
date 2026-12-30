@@ -214,6 +214,22 @@ const SESSION_STATE: SecretColumn = SecretColumn {
 /// position is digits alone, so the last one splits the ID.
 const SESSION_MARK: &str = ".session-";
 
+/// A borrowed page committed to its Session's tables and watcher by
+/// [`Sessions::prepare_relayed_page`] whose post-commit popup wiring,
+/// `SESSION_PAGE` publication, and egress marking finish in
+/// [`Sessions::finish_relayed_page`] (#1329).
+pub(crate) struct AdoptedRelayedPage {
+    adopted: session_pages::Adopted,
+    open: Arc<Session>,
+    session: SessionId,
+}
+
+impl AdoptedRelayedPage {
+    pub(crate) fn page_id(&self) -> &PageId {
+        self.adopted.page_id()
+    }
+}
+
 /// The engine's Sessions and their pages, which every call of every
 /// Connection shares. Clones share them.
 #[derive(Clone)]
@@ -3469,14 +3485,23 @@ impl Sessions {
         }
     }
 
-    /// Attaches an existing page target in a borrowed Session (`run.borrow(page)`).
-    pub(crate) async fn attach_relayed_page(
+    /// Attaches an existing page target in a borrowed Session (`run.borrow(page)`)
+    /// and commits it to its Session's tables and watcher via `take_in` with
+    /// [`session_pages::Unadopted::new_borrowed`].
+    ///
+    /// # Cancel safety
+    ///
+    /// 100% cancel-safe: dropping before commit closes local parts and drops
+    /// `InBrowser` without ever sending `Target.closeTarget` on the user's
+    /// borrowed tab; zero `.await` occurs after commit before returning
+    /// `Ok(AdoptedRelayedPage)` (#1329).
+    pub(crate) async fn prepare_relayed_page(
         &self,
         session: &SessionId,
         browser: Arc<crate::cdp::driver::BorrowedBrowser>,
         target_id: String,
         context: &CallContext,
-    ) -> Result<PageId, CallError> {
+    ) -> Result<AdoptedRelayedPage, CallError> {
         let open = self.session(session, context).await?;
         open.life.call().await?;
         let run = Arc::clone(&open.run);
@@ -3502,9 +3527,9 @@ impl Sessions {
                 PageOpening::Program,
             ));
         let open_session = Arc::clone(&open);
-        let page = counted_as_opening(
+        let adopted = counted_as_opening(
             run.identity.metrics().counted_work(),
-            self.adopt(session_pages::Adopting {
+            self.take_in(session_pages::Adopting {
                 observer: self.handler_pages.observer(
                     run.identity.id(),
                     session,
@@ -3512,15 +3537,31 @@ impl Sessions {
                 ),
                 settings,
                 open,
-                page: session_pages::Unadopted::new(driver, in_browser, Arc::clone(&run)),
+                page: session_pages::Unadopted::new_borrowed(driver, in_browser, Arc::clone(&run)),
                 admission,
                 events: context.events().clone(),
                 popup_of: None,
             }),
         )
         .await?;
-        mark_egress(&open_session, session).await;
-        Ok(page)
+        Ok(AdoptedRelayedPage {
+            adopted,
+            open: open_session,
+            session: session.clone(),
+        })
+    }
+
+    /// Completes popup registration, `SESSION_PAGE` announcement, and egress
+    /// marking for a borrowed page already committed by
+    /// [`Self::prepare_relayed_page`] (#1329).
+    pub(crate) async fn finish_relayed_page(&self, adopted: AdoptedRelayedPage) {
+        let AdoptedRelayedPage {
+            adopted,
+            open,
+            session,
+        } = adopted;
+        let _ = self.finish_adopt(adopted).await;
+        mark_egress(&open, &session).await;
     }
 
     /// Checks that `open` is savable (neither a Profile directory in place nor
@@ -4776,13 +4817,14 @@ impl Sessions {
         effect: SessionEffect,
         ending: &Ending,
     ) -> Result<Result<(), RunStateError>, CallError> {
-        self.end_session_with_borrowed(open, session, effect, ending, None)
+        self.end_session_with_borrowed(open, session, effect, ending, None, None)
             .await
     }
 
     /// Like [`Self::end_session_with`], optionally carrying a live cancelling
-    /// relayed `BorrowedBrowser` used to close Collie-opened borrowed targets
-    /// if `place.at`'s earlier driver was already lost (#1329).
+    /// relayed `BorrowedBrowser` and shared [`BorrowedCloseBudget`] used to
+    /// close Collie-opened borrowed targets without stalling on unresponsive
+    /// peers (#1329).
     async fn end_session_with_borrowed(
         &self,
         open: &Arc<Session>,
@@ -4790,6 +4832,7 @@ impl Sessions {
         effect: SessionEffect,
         ending: &Ending,
         borrowed_close_browser: Option<&Arc<crate::cdp::driver::BorrowedBrowser>>,
+        budget: Option<crate::cdp::driver::BorrowedCloseBudget>,
     ) -> Result<Result<(), RunStateError>, CallError> {
         open.seat.seal_relayed();
         if let Some(proxy) = &open.proxy {
@@ -4875,7 +4918,9 @@ impl Sessions {
             kept.driver.close().await;
             drop(kept);
         }
-        open.seat.close_with_borrowed(borrowed_close_browser).await;
+        open.seat
+            .close_with_borrowed(borrowed_close_browser, budget)
+            .await;
         for page in &closing {
             // The context's disposal destroyed each target: the close the
             // engine sent is confirmed (P29).

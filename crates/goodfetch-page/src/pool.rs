@@ -73,8 +73,8 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::CdpUrl;
 use crate::cdp::carried::Carried;
 use crate::cdp::driver::{
-    Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, Lost, OpenedBorrowedTargets,
-    Origins, PageDriver, SessionDriver, SessionEgress, Visibility,
+    Behind, BorrowedBrowser, BorrowedCloseBudget, BorrowedSource, CookieOp, LocalBrowser, Lost,
+    OpenedBorrowedTargets, Origins, PageDriver, SessionDriver, SessionEgress, Visibility,
 };
 use crate::cdp::launch::{LaunchMode, Launcher, LocalBrowserConfig, Window};
 use crate::egress_relay::application_settings::ApplicationSettings;
@@ -1351,8 +1351,36 @@ pub(crate) struct Seat {
     shared: Arc<SeatShared>,
 }
 
+/// Lifecycle seal state of a borrowed [`Seat`]'s relayed browsers (#1329).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayedSeal {
+    /// Accepting sibling `run.borrow()` relays; neither closing nor quitting.
+    Open,
+    /// Sealed for cooperative close, crash, panic, or Run end; a late
+    /// `BrowserQuit` must not steal teardown from this path.
+    Closing,
+    /// Sealed for `BrowserQuit`; subsequent quit notifications observe
+    /// `AlreadyQuitting` and close paths observe `None`.
+    Quit,
+}
+
+/// Outcome of atomically releasing an optional relayed browser and attempting
+/// to seal a borrowed [`Seat`] for `BrowserQuit` (#1329).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BorrowedQuitDecision {
+    /// Keep the Session alive (either a live active sibling remains, the seat
+    /// was already sealed for `Closing`, or `apply_quit` did not transition the
+    /// Session into `Quit`).
+    KeepSession,
+    /// The seat was already sealed as `Quit` by another path.
+    AlreadyQuitting,
+    /// This caller won the atomic `Open -> Quit` transition and must drive
+    /// `session_quit`.
+    WonQuit,
+}
+
 /// Active `run.borrow()` relayed browsers sharing a borrowed [`Seat`] and
-/// whether the seat has been sealed for close/quit.
+/// the seat's atomic close/quit seal state.
 struct RelayedBrowsers {
     active: Vec<Arc<BorrowedBrowser>>,
     /// Most recently released live relayed browser, kept weak so a racing
@@ -1360,7 +1388,7 @@ struct RelayedBrowsers {
     /// `borrowed_browser.stop()` can still close Collie-opened targets if
     /// `place.at`'s driver was already lost.
     last_released: Option<Weak<BorrowedBrowser>>,
-    sealed: bool,
+    seal: RelayedSeal,
 }
 
 struct SeatShared {
@@ -1762,7 +1790,7 @@ impl Seat {
             relayed_browsers: SyncMutex::new(RelayedBrowsers {
                 active: borrowed_browser.into_iter().collect(),
                 last_released: None,
-                sealed: false,
+                seal: RelayedSeal::Open,
             }),
             borrowed_opened_targets: OpenedBorrowedTargets::default(),
             borrowed_context,
@@ -1872,53 +1900,119 @@ impl Seat {
     pub(crate) fn is_borrowed_stopped(&self) -> bool {
         self.shared.borrowed.is_some() && {
             let relayed = lock(&self.shared.relayed_browsers);
-            relayed.sealed || relayed.active.iter().all(|browser| browser.is_lost())
+            relayed.seal != RelayedSeal::Open
+                || relayed.active.iter().all(|browser| browser.is_lost())
         }
     }
 
-    /// Unconditionally seals this Seat's relayed-browser list so no concurrent
-    /// `open_relayed_session` can join a closing, closed, crashed, or panicked
-    /// Session via [`Self::try_add_relayed_browser`].
+    /// Unconditionally seals this Seat's relayed-browser list as `Closing` (if
+    /// still `Open`) so no concurrent `open_relayed_session` can join a
+    /// closing, closed, crashed, or panicked Session via
+    /// [`Self::try_add_relayed_browser`].
     pub(crate) fn seal_relayed(&self) {
         if self.shared.borrowed.is_none() {
             return;
         }
-        lock(&self.shared.relayed_browsers).sealed = true;
+        let mut relayed = lock(&self.shared.relayed_browsers);
+        if relayed.seal == RelayedSeal::Open {
+            relayed.seal = RelayedSeal::Closing;
+        }
     }
 
-    /// Unconditionally seals this Seat's relayed-browser list from `Drop`
-    /// without panicking on an interrupted lock (ADR 0148).
+    /// Unconditionally seals this Seat's relayed-browser list as `Closing` (if
+    /// still `Open`) from `Drop` without panicking on an interrupted lock
+    /// (ADR 0148).
     pub(crate) fn seal_relayed_on_drop(&self) {
         if self.shared.borrowed.is_none() {
             return;
         }
-        if let Some(mut relayed) = self.shared.relayed_browsers.lock_on_drop() {
-            relayed.sealed = true;
+        if let Some(mut relayed) = self.shared.relayed_browsers.lock_on_drop()
+            && relayed.seal == RelayedSeal::Open
+        {
+            relayed.seal = RelayedSeal::Closing;
         }
     }
 
-    /// Atomically checks whether all active relayed browsers have stopped and,
-    /// if so, seals the seat so no concurrent `open_relayed_session` can join
-    /// it via [`Self::try_add_relayed_browser`] while close/quit proceeds.
-    pub(crate) fn seal_if_borrowed_stopped(&self) -> bool {
+    /// Atomically removes `browser` (recording `last_released` when removed
+    /// while still live), checks whether the Seat is sealed for `Closing` or
+    /// has no live active sibling remaining, seals `Open -> Closing`, and runs
+    /// `apply_close` under the `relayed_browsers` lock so a late `BrowserQuit`
+    /// can never steal teardown between release, seal, and `SessionLife::apply`
+    /// (#1329).
+    pub(crate) fn release_and_try_seal_for_close<T>(
+        &self,
+        browser: Option<&Arc<BorrowedBrowser>>,
+        apply_close: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.shared.borrowed.as_ref()?;
+        let mut relayed = lock(&self.shared.relayed_browsers);
+        if let Some(browser) = browser {
+            let before = relayed.active.len();
+            relayed.active.retain(|b| !Arc::ptr_eq(b, browser));
+            if relayed.active.len() < before && !browser.is_lost() {
+                relayed.last_released = Some(Arc::downgrade(browser));
+            }
+        }
+        match relayed.seal {
+            RelayedSeal::Quit => None,
+            RelayedSeal::Closing => Some(apply_close()),
+            RelayedSeal::Open => {
+                if relayed.active.iter().any(|existing| !existing.is_lost()) {
+                    None
+                } else {
+                    relayed.seal = RelayedSeal::Closing;
+                    Some(apply_close())
+                }
+            }
+        }
+    }
+
+    /// Atomically removes `browser`, checks whether the Seat is already
+    /// `Closing` (`KeepSession`), already `Quit` (`AlreadyQuitting`), or still
+    /// `Open` with a live active sibling (`KeepSession`); when `Open` and all
+    /// active relayed browsers are lost, executes `apply_quit` under the
+    /// `relayed_browsers` lock, sealing `Quit` + returning `WonQuit` iff it
+    /// returns `true`, otherwise sealing `Closing` + returning `KeepSession`
+    /// (#1329).
+    pub(crate) fn release_and_try_seal_for_quit(
+        &self,
+        browser: Option<&Arc<BorrowedBrowser>>,
+        apply_quit: impl FnOnce() -> bool,
+    ) -> BorrowedQuitDecision {
         if self.shared.borrowed.is_none() {
-            return false;
+            return BorrowedQuitDecision::KeepSession;
         }
         let mut relayed = lock(&self.shared.relayed_browsers);
-        if relayed.sealed || relayed.active.iter().all(|browser| browser.is_lost()) {
-            relayed.sealed = true;
-            true
-        } else {
-            false
+        if let Some(browser) = browser {
+            let before = relayed.active.len();
+            relayed.active.retain(|b| !Arc::ptr_eq(b, browser));
+            if relayed.active.len() < before && !browser.is_lost() {
+                relayed.last_released = Some(Arc::downgrade(browser));
+            }
+        }
+        match relayed.seal {
+            RelayedSeal::Closing => BorrowedQuitDecision::KeepSession,
+            RelayedSeal::Quit => BorrowedQuitDecision::AlreadyQuitting,
+            RelayedSeal::Open => {
+                if relayed.active.iter().any(|existing| !existing.is_lost()) {
+                    BorrowedQuitDecision::KeepSession
+                } else if apply_quit() {
+                    relayed.seal = RelayedSeal::Quit;
+                    BorrowedQuitDecision::WonQuit
+                } else {
+                    relayed.seal = RelayedSeal::Closing;
+                    BorrowedQuitDecision::KeepSession
+                }
+            }
         }
     }
 
     /// Atomically registers an additional `run.borrow()` relayed browser
     /// sharing this Session's context if the seat has not stopped or been
-    /// sealed for close, then re-checks `still_serving` (and the seal bit)
-    /// before registering pool loss-following so a racing Session close never
-    /// leaves `browser` joined to a closing Session or burns its `followed`
-    /// guard before retrying.
+    /// sealed for close/quit, then re-checks `still_serving` (and the seal
+    /// state) before registering pool loss-following so a racing Session close
+    /// never leaves `browser` joined to a closing Session or burns its
+    /// `followed` guard before retrying.
     pub(crate) fn try_add_relayed_browser(
         &self,
         browser: &Arc<BorrowedBrowser>,
@@ -1926,7 +2020,9 @@ impl Seat {
     ) -> bool {
         let added = {
             let mut relayed = lock(&self.shared.relayed_browsers);
-            if relayed.sealed || relayed.active.iter().all(|existing| existing.is_lost()) {
+            if relayed.seal != RelayedSeal::Open
+                || relayed.active.iter().all(|existing| existing.is_lost())
+            {
                 false
             } else {
                 relayed.active.push(Arc::clone(browser));
@@ -1936,7 +2032,8 @@ impl Seat {
         if !added {
             return false;
         }
-        let confirmed = still_serving() && !lock(&self.shared.relayed_browsers).sealed;
+        let confirmed =
+            still_serving() && lock(&self.shared.relayed_browsers).seal == RelayedSeal::Open;
         if !confirmed {
             lock(&self.shared.relayed_browsers)
                 .active
@@ -1955,8 +2052,9 @@ impl Seat {
     /// Unregisters a `run.borrow()` relayed browser when that borrow call ends.
     pub(crate) fn release_relayed_browser(&self, browser: &Arc<BorrowedBrowser>) {
         let mut relayed = lock(&self.shared.relayed_browsers);
+        let before = relayed.active.len();
         relayed.active.retain(|b| !Arc::ptr_eq(b, browser));
-        if !browser.is_lost() {
+        if relayed.active.len() < before && !browser.is_lost() {
             relayed.last_released = Some(Arc::downgrade(browser));
         }
     }
@@ -2127,16 +2225,25 @@ impl Seat {
     /// Closes the Session's browser contexts, and with them every page in
     /// them; its browsers stay, for the Run's other Sessions.
     pub(crate) async fn close(&self) {
-        self.close_with_borrowed(None).await;
+        self.close_with_borrowed(None, None).await;
     }
 
-    /// Closes the Session's browser contexts, using `fallback` (the live
-    /// cancelling relayed browser, or an active sibling relay) to close
-    /// Collie-opened borrowed targets whenever `place.at`'s driver is lost, no
-    /// longer active in `relayed_browsers.active`, or belongs to a different
-    /// relayed browser, and retrying any targets preserved after a mid-close
-    /// disconnect on another live relayed browser (#1329).
-    pub(crate) async fn close_with_borrowed(&self, fallback: Option<&Arc<BorrowedBrowser>>) {
+    /// Closes the Session's browser contexts. For true Borrowed seats
+    /// (excluding engine-managed `local_cdp` Lightpanda), drains Collie-opened
+    /// borrowed targets within one shared [`BorrowedCloseBudget`] over a
+    /// deduplicated candidate list in strict order:
+    /// 1. all live `relayed.active` siblings,
+    /// 2. caller's healthy `fallback` (never excluded even when `fallback == place_at`),
+    /// 3. `place_at`'s borrowed browser,
+    /// 4. upgraded `relayed.last_released`,
+    ///
+    /// then forgets local borrowed context tracking synchronously without ever
+    /// re-entering `driver.close().await` on an unresponsive `place.at` (#1329).
+    pub(crate) async fn close_with_borrowed(
+        &self,
+        fallback: Option<&Arc<BorrowedBrowser>>,
+        budget: Option<BorrowedCloseBudget>,
+    ) {
         let (answer, answered) = oneshot::channel();
         if self
             .shared
@@ -2152,85 +2259,79 @@ impl Seat {
         let Ok((at, left)) = answered.await else {
             return;
         };
-        if let Some((number, driver)) = at {
-            let mut tried = Vec::new();
-            if self.shared.borrowed.is_some() {
-                let driver_active = !driver.browser_lost() && self.is_active_relayed(&driver);
-                let use_fallback = fallback
-                    .is_some_and(|browser| !browser.is_lost() && !driver.is_same_borrowed(browser))
-                    || !driver_active;
-                if use_fallback
-                    && let Some(live) = self.live_borrowed_fallback(fallback, Some(&driver), &tried)
-                {
-                    live.close_opened_targets(&self.shared.borrowed_opened_targets)
-                        .await;
-                    tried.push(live);
-                }
-            }
-            driver.close().await;
-            if self.shared.borrowed.is_some() {
-                while !self.shared.borrowed_opened_targets.is_empty() {
-                    let Some(live) = self.live_borrowed_fallback(fallback, Some(&driver), &tried)
-                    else {
-                        break;
-                    };
-                    live.close_opened_targets(&self.shared.borrowed_opened_targets)
-                        .await;
-                    tried.push(live);
-                }
-            }
-            self.shared.pool.leave(number, self.shared.number);
-        } else if self.shared.borrowed.is_some() {
-            let mut tried = Vec::new();
-            while !self.shared.borrowed_opened_targets.is_empty() {
-                let Some(live) = self.live_borrowed_fallback(fallback, None, &tried) else {
+        if self
+            .shared
+            .borrowed
+            .as_ref()
+            .is_some_and(|browser| browser.is_borrowed())
+        {
+            let clock = self.shared.pool.run().identity.clock();
+            let budget = budget
+                .unwrap_or_else(|| BorrowedCloseBudget::from_run(&self.shared.pool.run().identity));
+            let place_at = at
+                .as_ref()
+                .and_then(|(_, driver)| driver.borrowed_browser().cloned());
+            let candidates = self.borrowed_close_candidates(fallback, place_at.as_ref());
+            for candidate in candidates {
+                if self.shared.borrowed_opened_targets.is_empty() || budget.is_exhausted(&clock) {
                     break;
-                };
-                live.close_opened_targets(&self.shared.borrowed_opened_targets)
+                }
+                if candidate.is_lost() {
+                    continue;
+                }
+                candidate
+                    .close_opened_targets(&self.shared.borrowed_opened_targets, &budget)
                     .await;
-                tried.push(live);
             }
+            if let Some((number, driver)) = at {
+                driver.forget_borrowed_context();
+                self.shared.pool.leave(number, self.shared.number);
+            }
+            for (_, driver) in left {
+                driver.forget_borrowed_context();
+            }
+            return;
+        }
+        if let Some((number, driver)) = at {
+            driver.close().await;
+            self.shared.pool.leave(number, self.shared.number);
         }
         for (_, driver) in left {
             driver.close().await;
         }
     }
 
-    fn is_active_relayed(&self, driver: &Driver) -> bool {
-        let relayed = lock(&self.shared.relayed_browsers);
-        relayed
-            .active
-            .iter()
-            .any(|browser| !browser.is_lost() && driver.is_same_borrowed(browser))
-    }
-
-    fn live_borrowed_fallback(
+    fn borrowed_close_candidates(
         &self,
         fallback: Option<&Arc<BorrowedBrowser>>,
-        exclude: Option<&Driver>,
-        tried: &[Arc<BorrowedBrowser>],
-    ) -> Option<Arc<BorrowedBrowser>> {
-        let eligible = |browser: &Arc<BorrowedBrowser>| {
-            !browser.is_lost()
-                && !exclude.is_some_and(|driver| driver.is_same_borrowed(browser))
-                && !tried.iter().any(|seen| Arc::ptr_eq(seen, browser))
+        place_at: Option<&Arc<BorrowedBrowser>>,
+    ) -> Vec<Arc<BorrowedBrowser>> {
+        let mut candidates: Vec<Arc<BorrowedBrowser>> = Vec::new();
+        let mut push_unique = |browser: &Arc<BorrowedBrowser>| {
+            if !browser.is_lost() && !candidates.iter().any(|seen| Arc::ptr_eq(seen, browser)) {
+                candidates.push(Arc::clone(browser));
+            }
         };
-        if let Some(browser) = fallback.filter(|browser| eligible(browser)) {
-            return Some(Arc::clone(browser));
+        let (active, last_released) = {
+            let relayed = lock(&self.shared.relayed_browsers);
+            (
+                relayed.active.clone(),
+                relayed.last_released.as_ref().and_then(Weak::upgrade),
+            )
+        };
+        for browser in &active {
+            push_unique(browser);
         }
-        let relayed = lock(&self.shared.relayed_browsers);
-        relayed
-            .active
-            .iter()
-            .find(|browser| eligible(browser))
-            .cloned()
-            .or_else(|| {
-                relayed
-                    .last_released
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .filter(eligible)
-            })
+        if let Some(browser) = fallback {
+            push_unique(browser);
+        }
+        if let Some(browser) = place_at {
+            push_unique(browser);
+        }
+        if let Some(browser) = &last_released {
+            push_unique(browser);
+        }
+        candidates
     }
 }
 
@@ -2239,6 +2340,11 @@ impl Seat {
     /// The pool's browser `number`, while the pool holds it.
     pub(crate) fn browser(&self, number: u64) -> Option<Arc<LocalBrowser>> {
         self.shared.pool.browser(number)
+    }
+
+    /// This Seat's unique seat number (`LostAt::Borrowed { seat }`).
+    pub(crate) fn number(&self) -> u64 {
+        self.shared.number
     }
 }
 

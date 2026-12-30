@@ -82,7 +82,7 @@ pub(super) async fn watch_attached_session(
     let deadline = settings.waits().await.forward_hello_deadline;
     let tasks: &TaskStarter = live_view.owner();
     let cancel = tasks.child_token();
-    let Ok((mut lines, mut writer)) = open_private_endpoint(
+    let (mut lines, mut writer) = match open_private_endpoint(
         &private,
         context.identity(),
         clock,
@@ -91,8 +91,17 @@ pub(super) async fn watch_attached_session(
         &cancel,
     )
     .await
-    else {
-        return Ok(None);
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::warn!(
+                session = %session.0,
+                run_id = %run_id,
+                %error,
+                "failed to open Attached engine private endpoint to watch Live view session"
+            );
+            return Ok(None);
+        }
     };
     let params = PrivateWatchSessionParams {
         session_id: session.clone(),
@@ -101,11 +110,25 @@ pub(super) async fn watch_attached_session(
         .await
         .is_err()
     {
+        tracing::warn!(
+            session = %session.0,
+            run_id = %run_id,
+            "failed to send watch_session request to Attached engine private endpoint"
+        );
         return Ok(None);
     }
     let answer = read_reply_within(&mut lines, FIRST_CALL_ID, clock, deadline, &cancel).await;
-    let Ok(Ok(result)) = answer else {
-        return Ok(None);
+    let result = match answer {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => return Ok(None),
+        Err(()) => {
+            tracing::warn!(
+                session = %session.0,
+                run_id = %run_id,
+                "Attached engine private endpoint did not answer watch_session"
+            );
+            return Ok(None);
+        }
     };
     let resolved_run_id = result
         .get("run_id")
@@ -196,13 +219,24 @@ impl AttachedLiveViewRouter for AttachedLiveView {
             };
             let deadline = settings.waits().await.forward_hello_deadline;
             let cancel = tasks.child_token();
-            let Ok((mut lines, mut writer)) =
-                open_private_endpoint(&private, &identity, clock, deadline, &tasks, &cancel).await
-            else {
-                return Ok(None);
+            let (mut lines, mut writer) = match open_private_endpoint(
+                &private, &identity, clock, deadline, &tasks, &cancel,
+            )
+            .await
+            {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::warn!(
+                        session = %session.0,
+                        run_id = %run_id,
+                        %error,
+                        "failed to open Attached engine private endpoint to relay Live view channel"
+                    );
+                    return Ok(None);
+                }
             };
             let params = PrivateRelayParams {
-                session_id: session,
+                session_id: session.clone(),
                 screen,
                 person,
                 role,
@@ -211,15 +245,28 @@ impl AttachedLiveViewRouter for AttachedLiveView {
                 .await
                 .is_err()
             {
+                tracing::warn!(
+                    session = %session.0,
+                    run_id = %run_id,
+                    "failed to send relay open request to Attached engine private endpoint"
+                );
                 return Ok(None);
             }
             match read_reply_within(&mut lines, FIRST_CALL_ID, clock, deadline, &cancel).await {
                 Ok(Ok(_)) => {}
-                Ok(Err(_)) | Err(()) => return Ok(None),
+                Ok(Err(_)) => return Ok(None),
+                Err(()) => {
+                    tracing::warn!(
+                        session = %session.0,
+                        run_id = %run_id,
+                        "Attached engine private endpoint did not answer relay open"
+                    );
+                    return Ok(None);
+                }
             }
             let (to_owner, from_viewer) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
             let (to_viewer, from_owner) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
-            tasks.spawn(pump_relay(lines, writer, from_viewer, to_viewer, cancel));
+            spawn_relay_pumps(&tasks, lines, writer, from_viewer, to_viewer, cancel);
             Ok(Some(LiveViewRelay {
                 to_owner,
                 from_owner,
@@ -228,40 +275,78 @@ impl AttachedLiveViewRouter for AttachedLiveView {
     }
 }
 
-async fn pump_relay(
+/// Spawns independent tracked read and write relay tasks over the already-split
+/// private-endpoint halves so backpressure in one direction never deadlocks
+/// the other.
+fn spawn_relay_pumps(
+    tasks: &TaskStarter,
+    lines: Lines<BufReader<ConnectionReader>>,
+    writer: ConnectionWriter,
+    from_viewer: mpsc::Receiver<String>,
+    to_viewer: mpsc::Sender<String>,
+    cancel: CancellationToken,
+) {
+    tasks.spawn(pump_relay_from_owner(lines, to_viewer, cancel.clone()));
+    tasks.spawn(pump_relay_to_owner(writer, from_viewer, cancel));
+}
+
+async fn pump_relay_from_owner(
     mut lines: Lines<BufReader<ConnectionReader>>,
-    mut writer: ConnectionWriter,
-    mut from_viewer: mpsc::Receiver<String>,
     to_viewer: mpsc::Sender<String>,
     cancel: CancellationToken,
 ) {
     loop {
-        tokio::select! {
+        let line = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            line = lines.next_line() => match line {
-                Ok(Some(text)) => {
-                    if to_viewer.send(text).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) | Err(_) => break,
-            },
-            incoming = from_viewer.recv() => match incoming {
-                Some(text) => {
-                    let mut single_line = sanitize_json_line(text);
-                    single_line.push('\n');
-                    if writer.write_all(single_line.as_bytes()).await.is_err()
-                        || writer.flush().await.is_err()
-                    {
-                        break;
-                    }
-                }
-                None => break,
-            },
+            () = to_viewer.closed() => break,
+            line = lines.next_line() => line,
+        };
+        let Ok(Some(text)) = line else {
+            break;
+        };
+        let sent = tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            res = to_viewer.send(text) => res.is_ok(),
+        };
+        if !sent {
+            break;
+        }
+    }
+    cancel.cancel();
+}
+
+async fn pump_relay_to_owner(
+    mut writer: ConnectionWriter,
+    mut from_viewer: mpsc::Receiver<String>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            incoming = from_viewer.recv() => incoming,
+        };
+        let Some(text) = incoming else {
+            break;
+        };
+        let mut single_line = sanitize_json_line(text);
+        single_line.push('\n');
+        let wrote = tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            res = async {
+                writer.write_all(single_line.as_bytes()).await?;
+                writer.flush().await
+            } => res.is_ok(),
+        };
+        if !wrote {
+            break;
         }
     }
     let _ = writer.shutdown().await;
+    cancel.cancel();
 }
 
 /// Ensures a viewer JSON message occupies a single line on the newline-framed

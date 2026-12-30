@@ -29,7 +29,9 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-use super::grants::{GrantAuditTask, GrantOpenAttempt, GrantTable, OpenedGrant, grant_principal};
+use super::grants::{
+    GrantAuditTask, GrantOpenAttempt, GrantTable, IdleHoldFactory, OpenedGrant, grant_principal,
+};
 use super::{
     ControlTimings, Frame, LiveView, NotWatched, Tiers, VideoOutput, ViewerRole, Viewing,
     WatchFailure, Watching,
@@ -37,7 +39,7 @@ use super::{
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::endpoint::same_token;
-use crate::engine_context::{AttachedLiveViewRouter, GroupRouter, LiveViewRelay, LiveViewRoute};
+use crate::engine_context::{AttachedLiveViewRouter, GroupRouter, LiveViewRoute};
 use crate::mask::{Masks, Scope};
 use crate::settings::{Resolved, get_or_default};
 
@@ -125,6 +127,9 @@ pub(crate) struct Channel {
     /// Whether the handshake's `Origin` matched the Daemon's own authorities
     /// (required for the Daemon token and redirect tokens).
     pub(crate) origin_matches_daemon: bool,
+    /// Acquires a Daemon idle-stop hold once a non-grant viewer authenticates
+    /// (`opened_grant.is_none()`), dropped when the channel ends.
+    pub(crate) idle_hold: Option<IdleHoldFactory>,
 }
 
 /// How a viewer's first message opens its channel.
@@ -201,6 +206,10 @@ where
         }
         Opening::Gone => return Ok(()),
     };
+    let _idle_hold = opened_grant
+        .is_none()
+        .then(|| channel.idle_hold.as_ref().map(|make| make()))
+        .flatten();
     let (person, role, grant_id, grant_close_rx) = principal_of(opened_grant, &channel);
     let admission = &channel.admission;
     let watched = channel.live_view.watch(
@@ -773,7 +782,7 @@ async fn serve_unknown_session<S>(
             .await
         {
             Ok(Some(relay)) => {
-                relay_websocket(relay, sink, stream, &channel.masks, closing, grant_close_rx).await;
+                relay_websocket(channel, relay, sink, stream, closing, grant_close_rx).await;
                 if let Some(id) = grant_id {
                     channel.live_view.grants().close(id).await;
                 }
@@ -835,7 +844,7 @@ async fn serve_remote_group_session<S>(
                 .await
             {
                 Ok(relay) => {
-                    relay_websocket(relay, sink, stream, &channel.masks, closing, None).await;
+                    relay_websocket(channel, relay, sink, stream, closing, None).await;
                     return;
                 }
                 Err(error) if error.code() == RUN_MOVED.name => {
@@ -891,68 +900,8 @@ async fn serve_remote_group_session<S>(
     .await;
 }
 
-/// Bridges a viewer WebSocket with a relayed [`LiveViewRelay`] (Group member
-/// peer link or local Attached engine private endpoint, ADRs 0031 and 0055).
-async fn relay_websocket<S>(
-    mut relay: LiveViewRelay,
-    sink: &mut SplitSink<S, Message>,
-    stream: &mut futures_util::stream::SplitStream<S>,
-    masks: &Masks,
-    closing: impl Future<Output = ()>,
-    grant_close_rx: Option<oneshot::Receiver<LiveViewEnd>>,
-) where
-    S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin,
-{
-    tokio::pin!(closing);
-    let grant_closed = wait_grant_close(grant_close_rx);
-    tokio::pin!(grant_closed);
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut closing => {
-                let last = LiveViewEngineMessage::Ended {
-                    reason: LiveViewEnd::DaemonStopping,
-                };
-                let _ = send(sink, masks, &last).await;
-                let _ = sink.close().await;
-                return;
-            }
-            reason = &mut grant_closed => {
-                let last = LiveViewEngineMessage::Ended { reason };
-                let _ = send(sink, masks, &last).await;
-                let _ = sink.close().await;
-                return;
-            }
-            from_owner = relay.from_owner.recv() => if let Some(text) = from_owner {
-                if sink.send(Message::text(text)).await.is_err() {
-                    return;
-                }
-            } else {
-                let _ = sink.close().await;
-                return;
-            },
-            from_viewer = stream.next() => match from_viewer {
-                Some(Ok(Message::Text(text))) => {
-                    if relay.to_owner.send(text.to_string()).await.is_err() {
-                        return;
-                    }
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    let Ok(text) = String::from_utf8(bytes.to_vec()) else {
-                        return;
-                    };
-                    if relay.to_owner.send(text).await.is_err() {
-                        return;
-                    }
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-            }
-        }
-    }
-}
-
 mod relayed;
+use relayed::relay_websocket;
 pub(crate) use relayed::{RelayedChannel, serve_relayed};
 
 /// The fuzz target's body (ADR 0067): reads `data` as a viewer's first

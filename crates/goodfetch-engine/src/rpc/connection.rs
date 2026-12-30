@@ -597,6 +597,7 @@ async fn watch(
             .await;
         return;
     }
+    let daemon_for_hold = Arc::clone(&daemon);
     let channel = live_view::Channel {
         live_view: daemon.live_view(),
         token: Arc::from(token),
@@ -612,6 +613,7 @@ async fn watch(
         attached_router: engine.attached_live_view_router(),
         origin,
         origin_matches_daemon,
+        idle_hold: Some(Arc::new(move || daemon_for_hold.hold_live_view())),
     };
     let closing = daemon.closing().clone();
     let served = live_view::serve(channel, socket, async move { closing.closed().await }).await;
@@ -2312,41 +2314,70 @@ impl<'owner> Session<'owner> {
             to_peer_tx,
             from_peer_rx,
         ));
-        let owner_token = self.owner.token().clone();
+        let relay_cancel = self.owner.token().child_token();
+        let writer_cancel = relay_cancel.clone();
+        let outgoing = self.outgoing.clone();
+        self.owner.spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    () = writer_cancel.cancelled() => break,
+                    message = to_peer_rx.recv() => message,
+                };
+                let Some(text) = message else {
+                    break;
+                };
+                let mut bytes = text.into_bytes();
+                bytes.push(b'\n');
+                let sent = tokio::select! {
+                    biased;
+                    () = writer_cancel.cancelled() => false,
+                    res = outgoing.send(Line::pre_masked(bytes)) => res.is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+            }
+            writer_cancel.cancel();
+        });
         let mut frames = Vec::new();
-        loop {
-            tokio::select! {
+        let mut peer_gone = false;
+        'read: loop {
+            let more = tokio::select! {
                 biased;
-                () = owner_token.cancelled() => break,
-                message = to_peer_rx.recv() => match message {
-                    Some(text) => {
-                        let mut bytes = text.into_bytes();
-                        bytes.push(b'\n');
-                        if self.outgoing.send(Line::pre_masked(bytes)).await.is_err() {
-                            break;
+                () = relay_cancel.cancelled() => break,
+                more = reading.read(&mut frames) => more,
+            };
+            for frame in frames.drain(..) {
+                match frame {
+                    Frame::Line(bytes) => {
+                        let Ok(text) = String::from_utf8(bytes) else {
+                            peer_gone = true;
+                            break 'read;
+                        };
+                        let sent = tokio::select! {
+                            biased;
+                            () = relay_cancel.cancelled() => break 'read,
+                            res = from_peer_tx.send(text) => res.is_ok(),
+                        };
+                        if !sent {
+                            break 'read;
                         }
                     }
-                    None => break,
-                },
-                more = reading.read(&mut frames) => {
-                    for frame in frames.drain(..) {
-                        match frame {
-                            Frame::Line(bytes) => {
-                                let Ok(text) = String::from_utf8(bytes) else {
-                                    return;
-                                };
-                                if from_peer_tx.send(text).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Frame::TooLarge => return,
-                        }
-                    }
-                    if !more {
-                        break;
+                    Frame::TooLarge => {
+                        peer_gone = true;
+                        break 'read;
                     }
                 }
             }
+            if !more {
+                peer_gone = true;
+                break;
+            }
+        }
+        drop(from_peer_tx);
+        if peer_gone {
+            relay_cancel.cancel();
         }
     }
 

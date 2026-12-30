@@ -831,6 +831,7 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
         attached_router: None,
         origin: None,
         origin_matches_daemon: true,
+        idle_hold: None,
     }
 }
 
@@ -1097,6 +1098,7 @@ fn pause_channel(live_view: &LiveView, clock: Clock, person: &str) -> Channel {
         attached_router: None,
         origin: None,
         origin_matches_daemon: true,
+        idle_hold: None,
     }
 }
 
@@ -1265,6 +1267,7 @@ fn viewer_channel(live_view: &LiveView, clock: Clock, person: &str, role: Viewer
         attached_router: None,
         origin: None,
         origin_matches_daemon: true,
+        idle_hold: None,
     }
 }
 
@@ -1840,6 +1843,7 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
             attached_router: None,
             origin: origin.map(ToOwned::to_owned),
             origin_matches_daemon: false,
+            idle_hold: None,
         };
 
         // Wrong origin -> live_view_grant_invalid(origin), grant stays Issued.
@@ -2553,6 +2557,206 @@ fn fuzz_viewer_message_exercises_production_open_and_grant_paths() {
     super::fuzz_viewer_message(&valid_grant);
     super::fuzz_viewer_message(&malformed_grant);
     super::fuzz_viewer_message(b"not json at all");
+}
+
+#[test]
+fn relayed_viewer_role_round_trips_all_four_variants_and_preserves_member_restrictions() {
+    use crate::engine_context::RelayedViewerRole;
+
+    let all_roles = [
+        ViewerRole::Operator,
+        ViewerRole::Member,
+        ViewerRole::ControlGrant,
+        ViewerRole::Viewer,
+    ];
+    for role in all_roles {
+        let relayed = RelayedViewerRole::from(role);
+        let wire = serde_json::to_string(&relayed).unwrap();
+        let decoded: RelayedViewerRole = serde_json::from_str(&wire).unwrap();
+        let back = ViewerRole::from(decoded);
+        assert_eq!(
+            back, role,
+            "ViewerRole::{role:?} must round-trip losslessly through RelayedViewerRole ({wire})"
+        );
+    }
+    assert_ne!(
+        RelayedViewerRole::from(ViewerRole::Member),
+        RelayedViewerRole::Operator,
+        "Member must never escalate to Operator across relay"
+    );
+
+    goodfetch_test_support::runtime().block_on(async {
+        let watched = Watched::new(&[Start::Answers]);
+        let (to_peer_tx, mut to_peer_rx) = mpsc::channel(16);
+        let (from_peer_tx, from_peer_rx) = mpsc::channel(16);
+        let relayed_role = RelayedViewerRole::from(ViewerRole::Member);
+        let serving = super::serve_relayed(
+            super::RelayedChannel {
+                live_view: watched.live_view.clone(),
+                session: session(),
+                screen: screen(800, 600, 1.0),
+                admission: Admission::of(None),
+                masks: Masks::new(),
+                person: Arc::from("member-user"),
+                role: ViewerRole::from(relayed_role),
+            },
+            to_peer_tx,
+            from_peer_rx,
+        );
+        let drive = async {
+            let opened: Value = serde_json::from_str(&to_peer_rx.recv().await.unwrap()).unwrap();
+            assert_eq!(opened["kind"], "opened");
+            from_peer_tx
+                .send(json!({"kind": "control", "act": "force"}).to_string())
+                .await
+                .unwrap();
+            let reply = loop {
+                let msg: Value = serde_json::from_str(&to_peer_rx.recv().await.unwrap()).unwrap();
+                if msg["kind"] == "error" || msg["kind"] == "control" {
+                    break msg;
+                }
+            };
+            assert_eq!(
+                reply["kind"], "error",
+                "relayed Member must be denied force: {reply}"
+            );
+            assert_eq!(
+                reply["error"]["data"]["code"], "permission_denied",
+                "relayed Member force must fail with permission_denied: {reply}"
+            );
+            drop(from_peer_tx);
+        };
+        tokio::join!(serving, drive);
+        watched.live_view.stop().await;
+    });
+}
+
+#[test]
+fn relay_websocket_preempts_blocked_to_owner_send_on_grant_revoke() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+
+    use crate::call_error::CallError;
+    use crate::engine_context::{AttachedLiveViewRouter, LiveViewRelay, RelayedViewerRole};
+
+    struct StalledRelayRouter {
+        held_rx: Mutex<Vec<mpsc::Receiver<String>>>,
+        held_tx: Mutex<Vec<mpsc::Sender<String>>>,
+    }
+
+    impl AttachedLiveViewRouter for StalledRelayRouter {
+        fn open_relay(
+            &self,
+            _session: SessionId,
+            _screen: LiveViewScreen,
+            _person: String,
+            _role: RelayedViewerRole,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<LiveViewRelay>, CallError>> + Send>>
+        {
+            // Capacity 1, never drained: the second viewer message blocks `to_owner.send`.
+            let (to_owner, from_viewer) = mpsc::channel(1);
+            let (to_viewer, from_owner) = mpsc::channel(1);
+            self.held_rx.lock().unwrap().push(from_viewer);
+            self.held_tx.lock().unwrap().push(to_viewer);
+            Box::pin(async move {
+                Ok(Some(LiveViewRelay {
+                    to_owner,
+                    from_owner,
+                }))
+            })
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (_tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([]), &owner, clock, None);
+        let router = Arc::new(StalledRelayRouter {
+            held_rx: Mutex::new(Vec::new()),
+            held_tx: Mutex::new(Vec::new()),
+        });
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+        let grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+
+        let (sock, mut viewer) = socket();
+        let ch = Channel {
+            live_view: live_view.clone(),
+            token: Arc::from(TOKEN),
+            person: Arc::from("tester"),
+            role: ViewerRole::Operator,
+            masks: Masks::new(),
+            clock,
+            admission: Admission::of(None),
+            linger: crate::waits::Waits::catalog_defaults().connection_linger,
+            deadline: Some(clock.now() + Duration::from_secs(5)),
+            max_open_size: 4096,
+            group_router: None,
+            attached_router: Some(router),
+            origin: None,
+            origin_matches_daemon: false,
+            idle_hold: None,
+        };
+        let serving = async {
+            tokio::select! {
+                served = super::serve(ch, sock, std::future::pending()) => Some(served),
+                () = clock.sleep(Duration::from_secs(2)) => None,
+            }
+        };
+        let driving = async {
+            viewer.say(&open(grant.token.expose()));
+            // Send 3 frames into the 1-slot stalled `to_owner` channel so `relay_websocket`
+            // is blocked waiting to forward to the owner.
+            for _ in 0..3 {
+                viewer.say(&json!({}));
+            }
+            clock.sleep(Duration::from_millis(50)).await;
+            assert!(
+                live_view
+                    .grants()
+                    .revoke(&session(), &grant.id, actor)
+                    .await,
+                "grant must revoke"
+            );
+            let ended = tokio::select! {
+                msg = viewer.hear() => Some(msg),
+                () = clock.sleep(Duration::from_secs(1)) => None,
+            };
+            drop(viewer);
+            ended
+        };
+        let (served, ended) = tokio::join!(serving, driving);
+        assert_eq!(
+            served,
+            Some(Ok(())),
+            "relay_websocket must exit promptly on grant revoke instead of deadlocking"
+        );
+        let ended = ended.expect("grant revocation must preempt a blocked relay.to_owner.send");
+        assert_eq!(ended["kind"], "ended");
+        assert_eq!(ended["reason"], "grant_revoked");
+        live_view.stop().await;
+    });
 }
 
 mod live_view_viewer_message {

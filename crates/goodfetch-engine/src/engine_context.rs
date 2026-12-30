@@ -596,6 +596,9 @@ pub(crate) struct LiveViewRelay {
 pub(crate) enum RelayedViewerRole {
     /// Full local person control (Daemon token).
     Operator,
+    /// Member control: may watch, take/hand back control, send input, and
+    /// answer Human pauses, but cannot force control.
+    Member,
     /// Control grant holder: may watch, take/hand back control, and send
     /// input, but cannot resolve Human pauses by "Done"/"Decline".
     ControlGrant,

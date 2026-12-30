@@ -51,8 +51,11 @@ impl DaemonReach for DaemonOfTheMajor {
     }
 
     fn is_running(&self) -> bool {
-        goodfetch_engine::daemon::files::DaemonFiles::of(&self.home, &self.identity.product_version)
-            .running()
+        let files = goodfetch_engine::daemon::files::DaemonFiles::of(
+            &self.home,
+            &self.identity.product_version,
+        );
+        super::read_with_transient_retry(|| files.running())
             .ok()
             .flatten()
             .is_some()

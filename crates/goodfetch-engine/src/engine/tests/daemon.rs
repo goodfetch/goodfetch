@@ -32,6 +32,7 @@ use crate::tasks::BlockingPolicy;
 use crate::transport::{self, InMemoryDialer, Network};
 
 mod listener;
+mod live_view_regressions;
 
 pub(super) const TOKEN: &str = "the-launch-token";
 
@@ -177,7 +178,7 @@ where
 /// blocking work under `blocking`, a listener on the in-memory network and
 /// its dialer, on the tests' paused runtime, with the test `tracing`
 /// subscriber.
-fn on_daemon_runtime<F, Fut, T>(env: &TestEnv, blocking: BlockingPolicy, daemon: F) -> T
+pub(super) fn on_daemon_runtime<F, Fut, T>(env: &TestEnv, blocking: BlockingPolicy, daemon: F) -> T
 where
     F: FnOnce(Dependencies, transport::DaemonListener, InMemoryDialer) -> Fut,
     Fut: Future<Output = T>,
@@ -253,7 +254,7 @@ pub(super) async fn opened(dialer: &InMemoryDialer, hello: Value) -> Client {
 }
 
 /// Whether the Daemon still answers a new Client.
-async fn answers(dialer: &InMemoryDialer) -> bool {
+pub(super) async fn answers(dialer: &InMemoryDialer) -> bool {
     let Ok(connection) = dialer.connect().await else {
         return false;
     };

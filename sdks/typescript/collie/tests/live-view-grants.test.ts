@@ -71,26 +71,22 @@ function stopAutoStartedDaemon(env: Readonly<Record<string, string>>): void {
 }
 
 describe("Live view grant surface exclusion", { tags: ["hermetic"] }, () => {
-  test(
-    "excludes session.grant_live_view and session.revoke_live_view from generated MCP and adapter tool registries",
-    { tags: [...COVERS_TAGS] },
-    () => {
-      expect(LiveViewGrantInvalidError).toBeTypeOf("function");
-      for (const op of LIVE_VIEW_GRANT_OPS) {
-        expect(KEPT_OFF_OPERATIONS).toContain(op);
+  test("excludes session.grant_live_view and session.revoke_live_view from generated MCP and adapter tool registries", () => {
+    expect(LiveViewGrantInvalidError).toBeTypeOf("function");
+    for (const op of LIVE_VIEW_GRANT_OPS) {
+      expect(KEPT_OFF_OPERATIONS).toContain(op);
+    }
+    const projectedOps = Object.values(COLLIE_MCP_TOOLS).map((tool) => tool.operation);
+    for (const op of LIVE_VIEW_GRANT_OPS) {
+      expect(projectedOps).not.toContain(op);
+    }
+    for (const toolNames of Object.values(COLLIE_MCP_PROFILES)) {
+      for (const toolName of toolNames) {
+        const spec = COLLIE_MCP_TOOLS[toolName];
+        expect(LIVE_VIEW_GRANT_OPS).not.toContain(spec?.operation);
       }
-      const projectedOps = Object.values(COLLIE_MCP_TOOLS).map((tool) => tool.operation);
-      for (const op of LIVE_VIEW_GRANT_OPS) {
-        expect(projectedOps).not.toContain(op);
-      }
-      for (const toolNames of Object.values(COLLIE_MCP_PROFILES)) {
-        for (const toolName of toolNames) {
-          const spec = COLLIE_MCP_TOOLS[toolName];
-          expect(LIVE_VIEW_GRANT_OPS).not.toContain(spec?.operation);
-        }
-      }
-    },
-  );
+    }
+  });
 });
 
 describe("Live view grants on an Attached engine", { tags: ["browser"] }, () => {

@@ -1,13 +1,18 @@
-//! Peer-link relayed Live view channel (`group.live_view.relay`, ADR 0055).
+//! Peer-link and private-endpoint relayed Live view channels (ADRs 0031 and 0055).
 
+use std::future::Future;
 use std::sync::Arc;
 
-use goodfetch_protocol::live_view::{LiveViewEngineMessage, LiveViewScreen};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
+use goodfetch_protocol::live_view::{LiveViewEnd, LiveViewEngineMessage, LiveViewScreen};
 use goodfetch_protocol::page::SessionId;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 use super::super::{Frame, LiveView, VideoOutput, ViewerRole, WatchFailure, Watching};
-use super::{Admission, error_message, received, refusal};
+use super::{Admission, Channel, end_channel, error_message, received, refusal, wait_grant_close};
+use crate::engine_context::LiveViewRelay;
 use crate::mask::{Masks, Scope};
 
 /// Inputs for serving one relayed Live view channel on the owning Group member.
@@ -117,5 +122,100 @@ impl VideoOutput for RelayedOutput<'_> {
                 .await
                 .map_err(|_| WatchFailure::ViewerGone)
         })
+    }
+}
+
+/// Bridges a viewer WebSocket with a relayed [`LiveViewRelay`] (Group member
+/// peer link or local Attached engine private endpoint, ADRs 0031 and 0055).
+///
+/// Races the bidirectional pump against `closing` and `grant_close_rx` so
+/// Daemon shutdown, grant revocation, and TTL expiry preempt immediately even
+/// when `relay.to_owner` is full or the viewer is stalled.
+pub(super) async fn relay_websocket<S>(
+    channel: &Channel,
+    mut relay: LiveViewRelay,
+    sink: &mut SplitSink<S, Message>,
+    stream: &mut SplitStream<S>,
+    closing: impl Future<Output = ()>,
+    grant_close_rx: Option<oneshot::Receiver<LiveViewEnd>>,
+) where
+    S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin,
+{
+    let ending = {
+        let bridged = bridge_relay(&mut relay, sink, stream);
+        tokio::select! {
+            biased;
+            () = closing => Some(LiveViewEnd::DaemonStopping),
+            reason = wait_grant_close(grant_close_rx) => Some(reason),
+            () = bridged => None,
+        }
+    };
+    drop(relay);
+    match ending {
+        Some(reason) => {
+            let last = LiveViewEngineMessage::Ended { reason };
+            end_channel(channel, sink, stream, Some(last)).await;
+        }
+        None => {
+            let _ = sink.close().await;
+        }
+    }
+}
+
+/// Pumps messages between `relay` and the viewer WebSocket without starving
+/// `relay.from_owner` when `relay.to_owner` is full (cancel-safe `reserve`).
+async fn bridge_relay<S>(
+    relay: &mut LiveViewRelay,
+    sink: &mut SplitSink<S, Message>,
+    stream: &mut SplitStream<S>,
+) where
+    S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin,
+{
+    let mut pending_to_owner: Option<String> = None;
+    loop {
+        tokio::select! {
+            biased;
+            from_owner = relay.from_owner.recv() => match from_owner {
+                Some(text) => {
+                    if sink.send(Message::text(text)).await.is_err() {
+                        return;
+                    }
+                }
+                None => return,
+            },
+            permit = relay.to_owner.reserve(), if pending_to_owner.is_some() => {
+                let Ok(permit) = permit else {
+                    return;
+                };
+                if let Some(text) = pending_to_owner.take() {
+                    permit.send(text);
+                }
+            }
+            from_viewer = stream.next(), if pending_to_owner.is_none() => match from_viewer {
+                Some(Ok(Message::Text(text))) => {
+                    match relay.to_owner.try_send(text.to_string()) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(text)) => {
+                            pending_to_owner = Some(text);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    }
+                }
+                Some(Ok(Message::Binary(bytes))) => {
+                    let Ok(text) = String::from_utf8(bytes.to_vec()) else {
+                        return;
+                    };
+                    match relay.to_owner.try_send(text) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(text)) => {
+                            pending_to_owner = Some(text);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+            }
+        }
     }
 }

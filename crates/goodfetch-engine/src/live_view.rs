@@ -109,10 +109,6 @@ pub(crate) enum ViewerRole {
     Operator,
     /// May watch, take/hand back control, send input, and answer Human pauses
     /// (cannot force).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "assigned to non-operator accounts in #1096")
-    )]
     Member,
     /// Control grant holder: may watch, take/hand back control, and send input,
     /// but cannot force control or resolve a Human pause by "Done"/"Decline"
@@ -125,7 +121,8 @@ pub(crate) enum ViewerRole {
 impl From<ViewerRole> for RelayedViewerRole {
     fn from(role: ViewerRole) -> Self {
         match role {
-            ViewerRole::Operator | ViewerRole::Member => Self::Operator,
+            ViewerRole::Operator => Self::Operator,
+            ViewerRole::Member => Self::Member,
             ViewerRole::ControlGrant => Self::ControlGrant,
             ViewerRole::Viewer => Self::Viewer,
         }
@@ -136,6 +133,7 @@ impl From<RelayedViewerRole> for ViewerRole {
     fn from(role: RelayedViewerRole) -> Self {
         match role {
             RelayedViewerRole::Operator => Self::Operator,
+            RelayedViewerRole::Member => Self::Member,
             RelayedViewerRole::ControlGrant => Self::ControlGrant,
             RelayedViewerRole::Viewer => Self::Viewer,
         }

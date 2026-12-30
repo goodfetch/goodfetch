@@ -108,7 +108,6 @@ def _assert_secret_free_grant(
     assert "#" not in grant.url
 
 
-@COVERS_ALL
 def test_generated_mcp_and_adapter_registries_exclude_live_view_grants() -> None:
     """Generated MCP/adapter registries exclude both Live view grant operations."""
     for name, value in EXPORTED_GRANT_MODELS:

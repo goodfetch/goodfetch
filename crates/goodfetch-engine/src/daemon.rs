@@ -1023,6 +1023,10 @@ impl DaemonSide for ConnectionSide {
         self.live_view.clone()
     }
 
+    fn hold_live_view(&self) -> Box<dyn Send + Sync> {
+        Box::new(self.shared.hold_outliving_run())
+    }
+
     fn live_view_url(&self) -> Option<String> {
         self.shared.live_view_url()
     }
@@ -1649,7 +1653,6 @@ fn serve_connection(
     let token = connections.token().child_token();
     let closing = Closing::default();
     let opening = matches!(door, Door::Listener).then(|| shared.begin_opening());
-    let live_view_hold = matches!(door, Door::LiveView(_)).then(|| shared.hold_outliving_run());
     let side = shared.connection_side(
         id,
         closing.clone(),
@@ -1681,7 +1684,6 @@ fn serve_connection(
             _ = served => {}
         }
         drop(opening);
-        drop(live_view_hold);
         its_owner.stop().await;
         let outliving = runs.stop_connection(id).await;
         // A Run that outlives the CLI command that started it holds the

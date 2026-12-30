@@ -1195,3 +1195,319 @@ fn control_grant_resolves_page_check_pause_on_hand_back_and_keeps_bare_pause_wai
     drop(client);
     assert!(daemon.terminate());
 }
+
+fn call_attached(
+    attached: &mut goodfetch_test_client::Attached,
+    id: i64,
+    method: &str,
+    params: &Value,
+) -> Value {
+    attached.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }));
+    loop {
+        let msg = attached.next().expect("Attached engine answered");
+        if msg.get("id") == Some(&json!(id)) {
+            return msg;
+        }
+    }
+}
+
+/// Covers: story:11-95, operation:session.grant_live_view, operation:session.revoke_live_view
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Attached engine lifecycle covering Daemon auto-start, secret-free URL, relayed pause until-only resolution, and revocation"
+)]
+fn attached_engine_grant_auto_starts_daemon_relays_pause_until_and_revokes() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!(
+        "daemon.idle_timeout = 60000\ndaemon.address = \"{ANY_PORT}\"\n"
+    ));
+    let cache = browser_cache(&env).unwrap();
+    let server = GrantConsentServer::start();
+    let secret_canary = "gf-secret-canary-live-view-url-987654";
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+
+    let mut attached =
+        goodfetch_test_client::Attached::start_with(&env, COLLIE, MESSAGE_DEADLINE, |command| {
+            command
+                .env("GOODFETCH_BROWSERS_PATH", &cache)
+                .env("LIVE_VIEW_TEST_SECRET", secret_canary);
+        });
+    attached.send(&goodfetch_test_client::hello(
+        goodfetch_protocol::catalog::Product::Collie,
+    ));
+    let hello_reply = attached.next().unwrap();
+    let private_endpoint = hello_reply["result"]["private_endpoint"].clone();
+    let private_addr: DaemonEndpoint =
+        serde_json::from_value(private_endpoint["address"].clone()).unwrap();
+    let private_token =
+        std::fs::read_to_string(private_endpoint["token_file"].as_str().unwrap()).unwrap();
+
+    let run_id = "attached-live-view-grant";
+    let started = call_attached(
+        &mut attached,
+        1,
+        "run.start",
+        &json!({
+            "run_id": run_id,
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.0/8"] },
+                "secrets": {
+                    "placeholders": {
+                        "demo": {
+                            "reference": "env:LIVE_VIEW_TEST_SECRET",
+                            "domains": ["example.com"]
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let created = call_attached(
+        &mut attached,
+        2,
+        "run.new_page",
+        &json!({ "run_id": run_id }),
+    );
+    let session = created["result"]["session_id"].as_str().unwrap().to_owned();
+    let page = created["result"]["page_id"].as_str().unwrap().to_owned();
+    let goto = call_attached(
+        &mut attached,
+        3,
+        "page.goto",
+        &json!({ "page_id": page, "url": format!("{}/step", server.base_url) }),
+    );
+    assert!(goto.get("result").is_some(), "{goto}");
+
+    // Before any valid grant, no Daemon is running; invalid params must not start one.
+    assert!(
+        !crate::daemon::runtime_file(&env).exists(),
+        "no Daemon must be running before grantLiveView"
+    );
+    let invalid_grant = call_attached(
+        &mut attached,
+        4,
+        "session.grant_live_view",
+        &json!({
+            "session_id": "nonexistent.session-99",
+            "mode": "control",
+            "ttl": 60_000,
+            "origins": ["http://127.0.0.1:4321"],
+        }),
+    );
+    assert!(invalid_grant.get("error").is_some(), "{invalid_grant}");
+    assert!(
+        !crate::daemon::runtime_file(&env).exists(),
+        "invalid grant must not auto-start the Daemon"
+    );
+    let revoke_before_daemon = call_attached(
+        &mut attached,
+        40,
+        "session.revoke_live_view",
+        &json!({ "session_id": session, "grant_id": "lvg_nonexistent" }),
+    );
+    assert_eq!(
+        revoke_before_daemon["result"]["revoked"],
+        json!(false),
+        "revoke before any Daemon must be idempotent false: {revoke_before_daemon}"
+    );
+    assert!(
+        !crate::daemon::runtime_file(&env).exists(),
+        "revoke with no running Daemon must not auto-start one"
+    );
+
+    // Valid grant on the Attached engine auto-starts the Daemon its link needs.
+    let issued = call_attached(
+        &mut attached,
+        5,
+        "session.grant_live_view",
+        &json!({
+            "session_id": session,
+            "mode": "control",
+            "ttl": 60_000,
+            "origins": ["http://127.0.0.1:4321"],
+        }),
+    );
+    assert!(issued.get("result").is_some(), "{issued}");
+    assert!(
+        crate::daemon::runtime_file(&env).exists(),
+        "grant on Attached engine must auto-start the Daemon"
+    );
+    let found_daemon =
+        goodfetch_test_support::RuntimeFile::read(&crate::daemon::runtime_file(&env)).unwrap();
+
+    let grant_id = issued["result"]["id"].as_str().unwrap().to_owned();
+    let grant_token = issued["result"]["token"].as_str().unwrap().to_owned();
+    let grant_url = issued["result"]["url"].as_str().unwrap().to_owned();
+    let expires_at = issued["result"]["expires_at"].as_str().unwrap();
+    assert!(
+        expires_at.ends_with('Z') && expires_at.contains('T'),
+        "expires_at must be an RFC 3339 point in time: {expires_at}"
+    );
+    assert!(
+        grant_url.starts_with("ws://") && grant_url.ends_with(CHANNEL_PATH),
+        "unexpected grant url: {grant_url}"
+    );
+    assert!(
+        !grant_url.contains(&grant_token),
+        "grant url leaked grant token"
+    );
+    assert!(
+        !grant_url.contains(&found_daemon.token),
+        "grant url leaked Daemon token"
+    );
+    assert!(
+        !grant_url.contains(&private_token),
+        "grant url leaked private token"
+    );
+    assert!(
+        !grant_url.contains(secret_canary),
+        "grant url leaked Secret"
+    );
+    assert!(
+        !grant_url.contains('?') && !grant_url.contains('#'),
+        "grant url carried query/fragment: {grant_url}"
+    );
+
+    let lv_addr: SocketAddr = grant_url
+        .strip_prefix("ws://")
+        .unwrap()
+        .strip_suffix(CHANNEL_PATH)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Start `page.pause` with `until` on the Attached engine via its private endpoint.
+    let pause_addr = private_addr.clone();
+    let pause_token = private_token.clone();
+    let pause_page = page.clone();
+    let pause_thread = std::thread::spawn(move || {
+        let mut c = goodfetch_test_client::DaemonClient::opened(
+            &pause_addr,
+            &crate::daemon_hello(&pause_token),
+        );
+        c.call(
+            1,
+            "page.pause",
+            &json!({
+                "page_id": pause_page,
+                "reason": "complete attached step",
+                "until": { "kind": "visible", "locator": { "selector": "#done-marker" } },
+            }),
+        )
+    });
+
+    // Open the Live view grant link on the auto-started Daemon!
+    let mut ws = open_grant_channel(
+        lv_addr,
+        Some("http://127.0.0.1:4321"),
+        &grant_token,
+        &session,
+    );
+    assert_eq!(await_kind(&mut ws, "opened")["session"], json!(session));
+    assert!(await_kind(&mut ws, "pause")["pause"].is_string());
+
+    // Take control; Done is refused (`permission_denied`) and hand_back does NOT resolve early.
+    take_control_grant(&mut ws);
+    send_json(
+        &mut ws,
+        &json!({ "kind": "pause", "answer": { "answer": "done" } }),
+    );
+    let done_refused = await_kind(&mut ws, "error");
+    assert_eq!(
+        done_refused["error"]["data"]["code"],
+        json!("permission_denied")
+    );
+    assert!(!pause_thread.is_finished());
+
+    send_json(&mut ws, &json!({ "kind": "control", "act": "hand_back" }));
+    assert_eq!(await_kind(&mut ws, "control")["holder"], json!("waiting"));
+    assert!(!pause_thread.is_finished());
+
+    // Re-take control, dismiss consent dialog, wait for it to close, then click "Complete login".
+    take_control_grant(&mut ws);
+    click_at(&mut ws, 100.0, 164.0);
+    let mut poll_id: i64 = 100;
+    let banner_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        poll_id += 1;
+        let check = call_attached(
+            &mut attached,
+            poll_id,
+            "page.evaluate",
+            &json!({ "page_id": page, "function": "() => document.getElementById('banner') === null" }),
+        );
+        if check["result"]["value"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < banner_deadline,
+            "banner did not close: {check}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    click_at(&mut ws, 100.0, 44.0);
+
+    let pause_result = pause_thread.join().unwrap();
+    assert_eq!(
+        pause_result["result"]["resolved_by"],
+        json!("condition"),
+        "pause on Attached engine must resolve only through `until`: {pause_result}"
+    );
+    let _ = ws.close(None);
+
+    // Revoking a second active grant from the Attached engine closes its open channel.
+    let second = call_attached(
+        &mut attached,
+        6,
+        "session.grant_live_view",
+        &json!({
+            "session_id": session,
+            "mode": "view",
+            "ttl": 60_000,
+            "origins": ["http://127.0.0.1:4321"],
+        }),
+    );
+    assert!(second.get("result").is_some(), "{second}");
+    let second_id = second["result"]["id"].as_str().unwrap().to_owned();
+    let second_token = second["result"]["token"].as_str().unwrap().to_owned();
+    let mut second_ws = open_grant_channel(
+        lv_addr,
+        Some("http://127.0.0.1:4321"),
+        &second_token,
+        &session,
+    );
+    assert_eq!(
+        await_kind(&mut second_ws, "opened")["session"],
+        json!(session)
+    );
+
+    let revoked = call_attached(
+        &mut attached,
+        7,
+        "session.revoke_live_view",
+        &json!({ "session_id": session, "grant_id": second_id }),
+    );
+    assert_eq!(revoked["result"]["id"], json!(second_id));
+    assert_eq!(revoked["result"]["revoked"], json!(true));
+    let ended = await_kind(&mut second_ws, "ended");
+    assert_eq!(ended["reason"], json!("grant_revoked"));
+
+    let revoked_again = call_attached(
+        &mut attached,
+        8,
+        "session.revoke_live_view",
+        &json!({ "session_id": session, "grant_id": second_id }),
+    );
+    assert_eq!(revoked_again["result"]["revoked"], json!(false));
+
+    let _ = call_attached(&mut attached, 9, "run.finish", &json!({ "run_id": run_id }));
+    let _ = attached.finish();
+    assert_ne!(grant_id, "");
+}

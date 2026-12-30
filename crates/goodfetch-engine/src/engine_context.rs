@@ -491,6 +491,10 @@ pub(crate) trait ToTheDaemon: Send + Sync {
         params: Value,
         client: (Surface, Form),
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
+
+    /// Whether a Daemon for this major is currently running, without starting
+    /// one (used by idempotent operations such as `session.revoke_live_view`).
+    fn is_running(&self, owner: Arc<TaskOwner>) -> Pin<Box<dyn Future<Output = bool> + Send>>;
 }
 
 /// Broadcasts an erasure (a discarded Run or deleted Saved identity) and
@@ -583,6 +587,34 @@ pub(crate) struct LiveViewRelay {
     pub(crate) to_owner: mpsc::Sender<String>,
     /// Receives engine JSON messages and frames from the owning Group member.
     pub(crate) from_owner: mpsc::Receiver<String>,
+}
+
+/// Control role carried across a private-endpoint Live view relay from a
+/// Daemon to an Attached engine (ADRs 0031, 0092 and 0149).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RelayedViewerRole {
+    /// Full local person control (Daemon token).
+    Operator,
+    /// Control grant holder: may watch, take/hand back control, and send
+    /// input, but cannot resolve Human pauses by "Done"/"Decline".
+    ControlGrant,
+    /// View-only: cannot take control, send input, or answer pauses.
+    Viewer,
+}
+
+/// Routes a Daemon's Live view channel to an Attached engine that owns the
+/// Session over the Attached engine's private endpoint (ADR 0031).
+pub(crate) trait AttachedLiveViewRouter: Send + Sync {
+    /// Opens a relayed Live view channel to the Attached engine owning
+    /// `session`, or `Ok(None)` when no live Attached engine owns it.
+    fn open_relay(
+        &self,
+        session: SessionId,
+        screen: LiveViewScreen,
+        person: String,
+        role: RelayedViewerRole,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<LiveViewRelay>, CallError>> + Send>>;
 }
 
 /// Shared type-erased slot holding the Daemon's `LiveView` driver once
@@ -967,6 +999,8 @@ struct Held {
     daemon_exposed: AtomicBool,
     runs_handle: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     live_view_handle: Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>,
+    attached_live_view_handle: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    attached_live_view_router: Mutex<Option<Arc<dyn AttachedLiveViewRouter>>>,
     websub: Arc<WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
@@ -1081,7 +1115,9 @@ impl EngineContext {
                 daemon_serves_accounts: AtomicBool::new(false),
                 daemon_exposed: AtomicBool::new(false),
                 runs_handle: Mutex::owned(None, engine_owner.clone()),
-                live_view_handle: Arc::new(Mutex::owned(None, engine_owner)),
+                live_view_handle: Arc::new(Mutex::owned(None, engine_owner.clone())),
+                attached_live_view_handle: Mutex::owned(None, engine_owner.clone()),
+                attached_live_view_router: Mutex::owned(None, engine_owner),
                 websub,
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
@@ -1800,6 +1836,41 @@ impl EngineContext {
         Arc::clone(&self.held.live_view_handle)
     }
 
+    /// Stores an Attached engine's own `LiveView` driver handle for private-
+    /// endpoint Live view relays (kept apart from [`Self::live_view_handle`]
+    /// so [`Self::has_live_view`] stays `false` on Attached engines).
+    pub(crate) fn set_attached_live_view_handle<T: Send + Sync + 'static>(
+        &self,
+        handle: Option<Arc<T>>,
+    ) {
+        *self.held.attached_live_view_handle.lock() =
+            handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
+    }
+
+    /// Retrieves an Attached engine's own `LiveView` driver handle as `T`.
+    pub(crate) fn attached_live_view_handle<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.held
+            .attached_live_view_handle
+            .lock()
+            .as_ref()
+            .and_then(|held| Arc::clone(held).downcast::<T>().ok())
+    }
+
+    /// Stores the Daemon's router for relaying Live view channels to local
+    /// Attached engines over their private endpoints (ADR 0031).
+    pub(crate) fn set_attached_live_view_router(
+        &self,
+        router: Option<Arc<dyn AttachedLiveViewRouter>>,
+    ) {
+        *self.held.attached_live_view_router.lock() = router;
+    }
+
+    /// Returns the Daemon's router for Attached-engine Live view relays, if
+    /// installed.
+    pub(crate) fn attached_live_view_router(&self) -> Option<Arc<dyn AttachedLiveViewRouter>> {
+        self.held.attached_live_view_router.lock().clone()
+    }
+
     /// Eagerly binds engine runtime handles onto every registered
     /// [`GroupMembershipHook`] immediately after startup wiring completes
     /// (ADRs 0054, 0055 and 0087).
@@ -1828,6 +1899,8 @@ impl EngineContext {
         *self.held.daemon_dispatch.lock() = None;
         *self.held.runs_handle.lock() = None;
         *self.held.live_view_handle.lock() = None;
+        *self.held.attached_live_view_handle.lock() = None;
+        *self.held.attached_live_view_router.lock() = None;
         *self.held.erasure.lock() = None;
         *self.held.peer_link.lock() = None;
         self.ledger().set_authority(None);

@@ -35,6 +35,8 @@ fn catalog() -> Value {
         operation("run.start", "collie", "all_surfaces"),
         operation("usage.raise", "collie", "person_only"),
         operation("session.cookies", "collie", "sdk_only"),
+        operation("session.grant_live_view", "collie", "sdk_only"),
+        operation("session.revoke_live_view", "collie", "sdk_only"),
         operation("crawl.start", "foxhound", "all_surfaces"),
     ]})
 }
@@ -155,6 +157,18 @@ fn a_skill_renders_for_each_product_that_carries_it_with_its_names() {
     "{{executable}}",
     "Drives a browser.",
     "Read them with `session.cookies`.",
+    ("skill-operation", 5)
+)]
+#[case::live_view_grant_is_for_the_sdks_only(
+    "{{executable}}",
+    "Drives a browser.",
+    "Grant it with `session.grant_live_view`.",
+    ("skill-operation", 5)
+)]
+#[case::live_view_revoke_is_for_the_sdks_only(
+    "{{executable}}",
+    "Drives a browser.",
+    "Revoke it with `session.revoke_live_view`.",
     ("skill-operation", 5)
 )]
 #[case::operation_of_another_product(

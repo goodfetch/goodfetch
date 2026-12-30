@@ -44,6 +44,7 @@ from goodfetch_collie_client.generated.models import (
     Lifecycle,
     Product,
     RunFinishParams,
+    RunInstance,
     RunParams,
     RunStarted,
     RunStopParams,
@@ -837,7 +838,7 @@ class AsyncCrawlRun(AsyncRun):
         self,
         *,
         timeout: timedelta | NotGiven | None = not_given,
-        expected_instance: str | NotGiven | None = not_given,
+        expected_instance: str | RunInstance | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the crawl's Run with a Checkpoint and answers its report, a crawl's.
 
@@ -1413,7 +1414,7 @@ class CrawlRun(Run):
         self,
         *,
         timeout: timedelta | NotGiven | None = not_given,
-        expected_instance: str | NotGiven | None = not_given,
+        expected_instance: str | RunInstance | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the crawl's Run and answers its report, as the async Run's.
 
@@ -2012,15 +2013,15 @@ def _stop_params(
     run_id: RunId,
     timeout: timedelta | NotGiven | None,
     *,
-    expected_instance: str | NotGiven | None = not_given,
+    expected_instance: str | RunInstance | NotGiven | None = not_given,
 ) -> RunStopParams:
     """`run.stop`'s params, its `timeout` off the wire when not given."""
     params = RunStopParams(run_id=run_id)
     if not isinstance(timeout, NotGiven):
         params.timeout = timeout_of(timeout, "timeout.close")
-    if isinstance(expected_instance, str):
-        from goodfetch_collie_client.generated.models import RunInstance
-
+    if isinstance(expected_instance, RunInstance):
+        params.expected_instance = expected_instance
+    elif isinstance(expected_instance, str):
         params.expected_instance = RunInstance(expected_instance)
     return params
 

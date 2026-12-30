@@ -230,6 +230,9 @@ struct Wrapped {
     model: String,
     /// Whether the parameter also admits null, which is passed unwrapped.
     nullable: bool,
+    /// Whether callers may also pass an existing `RootModel` instance directly
+    /// (for primitive newtypes like `LiveViewGrantId`, not closed choices).
+    accepts_model: bool,
 }
 
 /// The Python type of a JSON Schema primitive `type`, or `None` for
@@ -285,7 +288,7 @@ fn wrapped(
                 .as_array()
                 .map(|values| values.iter().map(Value::as_str).collect())
         });
-    let annotation = match choices {
+    let (annotation, accepts_model) = match choices {
         Some(Some(choices)) if !choices.is_empty() => {
             imports.typing.insert("Literal");
             let choices: Vec<String> = choices
@@ -293,15 +296,22 @@ fn wrapped(
                 .filter(|choice| takes(choice))
                 .map(|choice| format!("{choice:?}"))
                 .collect();
-            format!("Literal[{}]", choices.join(", "))
+            (format!("Literal[{}]", choices.join(", ")), false)
         }
         Some(_) => return None,
-        None => primitive(definition["type"].as_str()?)?.to_owned(),
+        None => (primitive(definition["type"].as_str()?)?.to_owned(), true),
+    };
+    let model = imports.model(model);
+    let annotation = if accepts_model {
+        format!("{annotation} | {model}")
+    } else {
+        annotation
     };
     Some(Wrapped {
         annotation,
-        model: imports.model(model),
+        model,
         nullable,
+        accepts_model,
     })
 }
 
@@ -471,18 +481,26 @@ fn spell_parameter(
         annotation,
         model,
         nullable,
+        accepts_model,
     }) = wrapped(property, layer, imports, |value| {
         overload.takes(name, value)
     }) {
         // A deprecated value's overload takes that value alone.
         let nullable = nullable && !overload.chosen_value_of(name);
-        return Ok(if nullable {
-            (
-                format!("{annotation} | None"),
-                format!("None if {name} is None else {model}({name})"),
-            )
+        let wrapped_value = if accepts_model {
+            format!("{name} if isinstance({name}, {model}) else {model}({name})")
         } else {
-            (annotation, format!("{model}({name})"))
+            format!("{model}({name})")
+        };
+        return Ok(if nullable {
+            let expr = if accepts_model {
+                format!("None if {name} is None else ({wrapped_value})")
+            } else {
+                format!("None if {name} is None else {wrapped_value}")
+            };
+            (format!("{annotation} | None"), expr)
+        } else {
+            (annotation, wrapped_value)
         });
     }
     if let Some(value) = setting_value(property, layer, imports)? {
@@ -1372,5 +1390,58 @@ mod tests {
         );
         assert!(imports.generated.contains("open_values"));
         assert!(!imports.generated.contains("models"));
+    }
+
+    /// A primitive newtype `RootModel` parameter (such as `LiveViewGrantId` in
+    /// `session.revoke_live_view`) accepts both the primitive wire value and an
+    /// already-constructed model instance (e.g. `grant.id`), while closed string
+    /// choices keep their `Literal[...]` spelling (ADR 0099).
+    #[test]
+    fn spell_parameter_accepts_primitive_or_root_model_for_newtypes() {
+        use super::super::super::emit::emit;
+        use super::super::super::handles::Overload;
+        use super::super::super::layer::Layer;
+        use super::super::super::projection::project;
+        use super::spell_parameter;
+        use goodfetch_protocol::catalog::Product;
+
+        let emitted = emit();
+        let collie = project(&emitted.catalog, &emitted.bundle, Product::Collie).expect("collie");
+        let layer = Layer::new(
+            &emitted.bundle,
+            &collie,
+            &serde_json::Value::Null,
+            Product::Collie,
+            "",
+        )
+        .expect("layer");
+
+        let mut imports = Imports::default();
+        let (grant_type, grant_expr) = spell_parameter(
+            &layer,
+            "session.revoke_live_view",
+            &layer.definitions["SessionRevokeLiveViewParams"],
+            Overload::Every,
+            "grant_id",
+            &mut imports,
+        )
+        .expect("grant_id");
+        assert_eq!(grant_type, "str | models.LiveViewGrantId");
+        assert_eq!(
+            grant_expr,
+            "grant_id if isinstance(grant_id, models.LiveViewGrantId) else models.LiveViewGrantId(grant_id)"
+        );
+
+        let (mode_type, mode_expr) = spell_parameter(
+            &layer,
+            "session.grant_live_view",
+            &layer.definitions["SessionGrantLiveViewParams"],
+            Overload::Every,
+            "mode",
+            &mut imports,
+        )
+        .expect("mode");
+        assert_eq!(mode_type, "Literal[\"view\", \"control\"]");
+        assert_eq!(mode_expr, "models.LiveViewGrantMode(mode)");
     }
 }

@@ -100,7 +100,9 @@ async fn send_relayed(
     message: &LiveViewEngineMessage,
 ) -> Result<(), ()> {
     let line = serde_json::to_vec(message).expect("invariant: an engine message encodes");
-    let line = masks.apply_json_line(line, Scope::Returned);
+    let Some(line) = masks.apply_json_line_if_live(line, Scope::Returned) else {
+        return Err(());
+    };
     let text = String::from_utf8(line).expect("invariant: a masked message is JSON");
     to_peer.send(text).await.map_err(|_| ())
 }

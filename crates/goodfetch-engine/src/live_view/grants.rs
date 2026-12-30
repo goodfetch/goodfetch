@@ -271,6 +271,10 @@ impl GrantTable {
     }
 }
 
+/// Factory producing a Daemon idle-stop hold guard kept for the lifetime of an
+/// active Live view grant (`Issued` or `Open`, ADR 0031).
+pub(crate) type IdleHoldFactory = Arc<dyn Fn() -> Box<dyn Send + Sync> + Send + Sync>;
+
 /// Grants store owned by [`super::LiveView`].
 #[derive(Clone)]
 pub(crate) struct Grants {
@@ -278,6 +282,7 @@ pub(crate) struct Grants {
     owner: TaskStarter,
     clock: Clock,
     audit: Arc<OnceLock<AuditLog>>,
+    idle_hold: Arc<OnceLock<IdleHoldFactory>>,
 }
 
 impl Grants {
@@ -293,7 +298,15 @@ impl Grants {
             owner,
             clock,
             audit,
+            idle_hold: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Registers a factory that holds the Daemon alive while any grant is
+    /// active (`Issued` or `Open`), so an auto-started Daemon never idle-stops
+    /// before a grant is opened or while its channel runs (ADR 0031).
+    pub(crate) fn set_idle_hold(&self, factory: IdleHoldFactory) {
+        let _ = self.idle_hold.set(factory);
     }
 
     /// Whether any grant known to this Daemon admits `origin` on the Live view
@@ -371,7 +384,9 @@ impl Grants {
         let grants = self.clone();
         let watch_id = id.clone();
         let stopping = self.owner.child_token();
+        let idle_hold = self.idle_hold.get().map(|make| make());
         self.owner.spawn(async move {
+            let _idle_hold = idle_hold;
             let clock = grants.clock;
             tokio::select! {
                 biased;

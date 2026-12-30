@@ -222,14 +222,20 @@ def _stop_params(
     run_id: RunId,
     timeout: timedelta | NotGiven | None,
     *,
-    expected_instance: str | NotGiven | None = not_given,
+    expected_instance: str | RunInstance | NotGiven | None = not_given,
 ) -> RunStopParams:
     params = RunStopParams(run_id=run_id)
     if not isinstance(timeout, NotGiven):
         params.timeout = timeout_of(timeout, "timeout.close")
     if not isinstance(expected_instance, NotGiven):
         params.expected_instance = (
-            None if expected_instance is None else RunInstance(expected_instance)
+            None
+            if expected_instance is None
+            else (
+                expected_instance
+                if isinstance(expected_instance, RunInstance)
+                else RunInstance(expected_instance)
+            )
         )
     return params
 
@@ -466,7 +472,7 @@ class AsyncBatchRun(AsyncRun):
     async def stop(
         self,
         *,
-        expected_instance: str | NotGiven | None = not_given,
+        expected_instance: str | RunInstance | NotGiven | None = not_given,
         timeout: timedelta | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the batch Run with a Checkpoint and answers its report (`run.stop`).
@@ -688,7 +694,7 @@ class BatchRun(Run):
     def stop(
         self,
         *,
-        expected_instance: str | NotGiven | None = not_given,
+        expected_instance: str | RunInstance | NotGiven | None = not_given,
         timeout: timedelta | NotGiven | None = not_given,
     ) -> CrawlRunReport:
         """Stops the batch Run with a Checkpoint and answers its report (`run.stop`).

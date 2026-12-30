@@ -95,7 +95,12 @@ pub use goodfetch_protocol::convert::{
     DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus, LayoutBlock,
     LayoutBlockKind,
 };
+pub use goodfetch_protocol::daemon::DaemonToken;
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
+pub use goodfetch_protocol::live_view::{
+    LiveViewGrant, LiveViewGrantId, LiveViewGrantInvalidDetails, LiveViewGrantMode,
+    LiveViewGrantRefusalReason, LiveViewGrantRevoked,
+};
 pub use goodfetch_protocol::page::pause::{
     HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
 };

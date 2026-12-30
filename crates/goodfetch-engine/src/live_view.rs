@@ -36,6 +36,7 @@ use goodfetch_protocol::run::{PauseOrigin, RunId};
 use tokio::sync::watch;
 
 use crate::call_error::CallError;
+use crate::engine_context::RelayedViewerRole;
 use crate::settings::{Settings, get_or_default};
 
 pub use channel::fuzz_viewer_message;
@@ -44,6 +45,39 @@ pub(crate) use driver::LiveView;
 use driver::{Frame, NotWatched, Tiers, Viewing};
 pub(crate) use grant::validate_origin;
 pub(crate) use grants::Grants;
+
+/// Private-endpoint internal method: checks whether an Attached engine owns an
+/// open Session and returns its Run ID (ADR 0031).
+pub(crate) const PRIVATE_WATCH_SESSION: &str = "$/live_view.watch_session";
+
+/// Private-endpoint internal method: waits until an Attached engine's Session
+/// closes (ADR 0031).
+pub(crate) const PRIVATE_WAIT_SESSION_CLOSED: &str = "$/live_view.wait_session_closed";
+
+/// Private-endpoint internal method: upgrades a private-endpoint connection
+/// into a bidirectional Live view relay stream for an Attached engine's
+/// Session (ADR 0031).
+pub(crate) const PRIVATE_RELAY: &str = "$/live_view.relay";
+
+/// Params for [`PRIVATE_WATCH_SESSION`] and [`PRIVATE_WAIT_SESSION_CLOSED`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PrivateWatchSessionParams {
+    /// The Session owned by the Attached engine.
+    pub(crate) session_id: SessionId,
+}
+
+/// Params for [`PRIVATE_RELAY`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PrivateRelayParams {
+    /// The Session owned by the Attached engine.
+    pub(crate) session_id: SessionId,
+    /// The viewer's initial screen size.
+    pub(crate) screen: LiveViewScreen,
+    /// Principal string (`<os-user>` or `grant:<grant_id>`).
+    pub(crate) person: String,
+    /// Control role enforced by the Attached engine's Live view driver.
+    pub(crate) role: RelayedViewerRole,
+}
 
 /// Timings of a Session's Live view control lock (ADR 0031): idle warning,
 /// idle release, and request timeout.
@@ -86,6 +120,26 @@ pub(crate) enum ViewerRole {
     ControlGrant,
     /// View-only: cannot take control, force, answer pauses, or send input.
     Viewer,
+}
+
+impl From<ViewerRole> for RelayedViewerRole {
+    fn from(role: ViewerRole) -> Self {
+        match role {
+            ViewerRole::Operator | ViewerRole::Member => Self::Operator,
+            ViewerRole::ControlGrant => Self::ControlGrant,
+            ViewerRole::Viewer => Self::Viewer,
+        }
+    }
+}
+
+impl From<RelayedViewerRole> for ViewerRole {
+    fn from(role: RelayedViewerRole) -> Self {
+        match role {
+            RelayedViewerRole::Operator => Self::Operator,
+            RelayedViewerRole::ControlGrant => Self::ControlGrant,
+            RelayedViewerRole::Viewer => Self::Viewer,
+        }
+    }
 }
 
 /// A boxed future of a frame source's or a video output's answer.

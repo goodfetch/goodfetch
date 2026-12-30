@@ -2142,6 +2142,9 @@ pub struct Runs {
     /// Becomes `true` once the registry finishes its startup writes
     /// (`write_managed`) and dead-run Slice reclaim.
     startup_done: watch::Receiver<bool>,
+    /// Whether this engine publishes a `RunOwner::Attached` private endpoint
+    /// so a Daemon can relay Live view channels back to it (ADR 0031).
+    has_attached_owner: bool,
 }
 
 /// The composition's Clean-up rules, and the engine's Product version, the
@@ -2645,6 +2648,7 @@ impl Runs {
             collie_recipes: Arc::clone(&collie_recipes),
             politeness: Arc::clone(&politeness),
             startup_done,
+            has_attached_owner: matches!(setup.reached_at, Some(RunOwner::Attached(_))),
         };
         let for_one_run = owner.child_for(OwnerKind::Run);
         let registry = Registry {
@@ -4285,6 +4289,38 @@ impl Runs {
                     }
                 }
             },
+        }
+    }
+
+    /// Whether this engine publishes a `RunOwner::Attached` private endpoint
+    /// so a Daemon can relay Live view channels back to it (ADR 0031).
+    pub(crate) fn has_attached_owner(&self) -> bool {
+        self.has_attached_owner
+    }
+
+    /// Returns the live Attached engine's [`PrivateEndpoint`] owning `run_id`
+    /// if another engine holds its writer lock and the Run index names an
+    /// Attached owner (ADR 0031).
+    pub(crate) async fn attached_owner(
+        &self,
+        run_id: &RunId,
+    ) -> Option<goodfetch_protocol::connection::PrivateEndpoint> {
+        let (answer, answered) = oneshot::channel();
+        self.commands
+            .send(Command::Locate(run_id.clone(), answer))
+            .await
+            .ok()?;
+        let located = answered.await.ok()?.ok()??;
+        let Located {
+            folder,
+            index,
+            reached_at,
+            tasks,
+            ..
+        } = located;
+        match remote_writer(folder, run_id, &index, reached_at.as_ref(), &tasks).await {
+            RemoteWriter::Owned(RunOwner::Attached(private)) => Some(private),
+            RemoteWriter::Owned(_) | RemoteWriter::HeldUnowned | RemoteWriter::Free => None,
         }
     }
 

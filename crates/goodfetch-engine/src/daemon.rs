@@ -37,6 +37,7 @@
 //! Size: one concern, the Daemon's loop and each end it comes to, which
 //! share its state; the machine's side is in [`files`] and [`service`].
 
+mod attached_live_view;
 pub mod files;
 mod program_tokens;
 pub mod service;
@@ -1187,6 +1188,7 @@ pub(crate) async fn serve(
         seen,
         SharedListeners::new(live_view, live_view_at, http_listener_at),
     ));
+    wire_live_view_bridges(&serving, &shared, clock);
     serving
         .engine
         .set_daemon_dispatch(Some(shared.daemon_dispatch()));
@@ -1265,6 +1267,23 @@ pub(crate) async fn serve(
     let stop_grace = serving.engine.waits().await.daemon_stop_grace;
     let end = closed_for(end, &open, &mut endings_of_connections, clock, stop_grace).await;
     finish(end, &connections_owner, &shared).await
+}
+
+fn wire_live_view_bridges(serving: &Serving, shared: &Shared, clock: Clock) {
+    let runs_held = shared.runs_held.clone();
+    shared
+        .live_view
+        .grants()
+        .set_idle_hold(Arc::new(move || Box::new(runs_held.hold())));
+    serving.engine.set_attached_live_view_router(Some(Arc::new(
+        attached_live_view::AttachedLiveView::new(
+            serving.runs.clone(),
+            Arc::clone(&serving.dispatch.identity),
+            clock,
+            serving.engine.settings().clone(),
+            crate::tasks::TaskStarter::clone(shared.live_view.owner()),
+        ),
+    )));
 }
 
 /// Once `asked` asks the Daemon to drain; never without it.
@@ -1630,6 +1649,7 @@ fn serve_connection(
     let token = connections.token().child_token();
     let closing = Closing::default();
     let opening = matches!(door, Door::Listener).then(|| shared.begin_opening());
+    let live_view_hold = matches!(door, Door::LiveView(_)).then(|| shared.hold_outliving_run());
     let side = shared.connection_side(
         id,
         closing.clone(),
@@ -1661,6 +1681,7 @@ fn serve_connection(
             _ = served => {}
         }
         drop(opening);
+        drop(live_view_hold);
         its_owner.stop().await;
         let outliving = runs.stop_connection(id).await;
         // A Run that outlives the CLI command that started it holds the
@@ -1952,21 +1973,23 @@ fn validate_grant_ttl(
     Ok(())
 }
 
-async fn grant_live_view(
-    params: goodfetch_protocol::live_view::SessionGrantLiveViewParams,
-    context: CallContext,
-) -> Result<goodfetch_protocol::live_view::LiveViewGrant, CallError> {
-    use goodfetch_protocol::audit::Actor;
-    use goodfetch_protocol::jsonrpc::ProtocolFailure;
-    use goodfetch_protocol::live_view::{ENABLED, SESSION_GRANT_LIVE_VIEW};
+async fn resolve_live_view_enabled_settings(
+    context: &CallContext,
+) -> Result<
+    (
+        Arc<crate::settings::MachineSettings>,
+        goodfetch_protocol::settings::SettingsLayer,
+    ),
+    CallError,
+> {
+    use goodfetch_protocol::live_view::ENABLED;
     use goodfetch_protocol::settings::{
-        CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
+        CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID,
+        SettingInvalidDetails, SettingsLayer,
     };
 
-    let daemon = daemon_of(&context, SESSION_GRANT_LIVE_VIEW.name)?;
     let machine = context.engine().settings().snapshot().await;
     let resolved = machine.resolved().map_err(|error| {
-        use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
         CallError::new(
             &SETTING_INVALID,
             format!("Live view settings cannot be resolved: {error}"),
@@ -1982,7 +2005,6 @@ async fn grant_live_view(
             },
         )
     })?;
-
     let live_view_enabled: bool = crate::settings::get_or_default(Some(resolved), &ENABLED);
     let enabled_layer = resolved
         .effective(&ENABLED)
@@ -1999,7 +2021,86 @@ async fn grant_live_view(
             },
         ));
     }
+    Ok((machine, enabled_layer))
+}
 
+async fn forward_attached_grant(
+    to_daemon: Arc<dyn crate::engine_context::ToTheDaemon>,
+    params: &goodfetch_protocol::live_view::SessionGrantLiveViewParams,
+    context: &CallContext,
+) -> Result<goodfetch_protocol::live_view::LiveViewGrant, CallError> {
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+    use goodfetch_protocol::live_view::{LiveViewGrant, SESSION_GRANT_LIVE_VIEW};
+
+    let owns_session = context
+        .engine()
+        .attached_live_view_handle::<LiveView>()
+        .is_some_and(|lv| lv.session_tabs_and_run(&params.session_id).is_some());
+    if !owns_session {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "no open Session of this engine is `{}`",
+                params.session_id.0
+            ),
+        ));
+    }
+    let raw_params = serde_json::to_value(params)
+        .expect("invariant: `SessionGrantLiveViewParams` encodes as JSON");
+    let answer = to_daemon
+        .forward(
+            Arc::clone(context.engine().owner()),
+            &SESSION_GRANT_LIVE_VIEW,
+            raw_params,
+            (context.surface(), context.form()),
+        )
+        .await?;
+    serde_json::from_value::<LiveViewGrant>(answer).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("the Daemon returned an unreadable Live view grant: {error}"),
+        )
+    })
+}
+
+async fn grant_live_view(
+    params: goodfetch_protocol::live_view::SessionGrantLiveViewParams,
+    context: CallContext,
+) -> Result<goodfetch_protocol::live_view::LiveViewGrant, CallError> {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+    use goodfetch_protocol::live_view::{ENABLED, SESSION_GRANT_LIVE_VIEW};
+    use goodfetch_protocol::settings::{CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails};
+
+    let attached_daemon = if context.daemon().is_none() {
+        let Some(to_daemon) = context
+            .engine()
+            .daemon()
+            .filter(|_| context.runs().has_attached_owner())
+            .cloned()
+        else {
+            return Err(not_a_daemon(SESSION_GRANT_LIVE_VIEW.name));
+        };
+        Some(to_daemon)
+    } else {
+        None
+    };
+
+    let (machine, enabled_layer) = resolve_live_view_enabled_settings(&context).await?;
+    validate_grant_ttl(params.ttl, machine.resolved().ok())?;
+
+    let mut origins = Vec::with_capacity(params.origins.len());
+    for raw in &params.origins {
+        let normalized = crate::live_view::validate_origin(raw)
+            .map_err(|reason| CallError::protocol(ProtocolFailure::InvalidParams, reason))?;
+        origins.push(normalized);
+    }
+
+    if let Some(to_daemon) = attached_daemon {
+        return forward_attached_grant(to_daemon, &params, &context).await;
+    }
+
+    let daemon = daemon_of(&context, SESSION_GRANT_LIVE_VIEW.name)?;
     let Some(url) = daemon.live_view_url() else {
         return Err(CallError::new(
             &CAPABILITY_UNAVAILABLE,
@@ -2013,17 +2114,15 @@ async fn grant_live_view(
         ));
     };
 
-    validate_grant_ttl(params.ttl, Some(resolved))?;
-
-    let mut origins = Vec::with_capacity(params.origins.len());
-    for raw in &params.origins {
-        let normalized = crate::live_view::validate_origin(raw)
-            .map_err(|reason| CallError::protocol(ProtocolFailure::InvalidParams, reason))?;
-        origins.push(normalized);
-    }
-
     let live_view = daemon.live_view();
-    let Some((tabs, run_id)) = live_view.session_tabs_and_run(&params.session_id) else {
+    let watched = match live_view.session_tabs_and_run(&params.session_id) {
+        Some(local) => Some(local),
+        None => {
+            attached_live_view::watch_attached_session(&params.session_id, &context, &live_view)
+                .await?
+        }
+    };
+    let Some((tabs, run_id)) = watched else {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
             format!(
@@ -2062,9 +2161,43 @@ async fn revoke_live_view(
     context: CallContext,
 ) -> Result<goodfetch_protocol::live_view::LiveViewGrantRevoked, CallError> {
     use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
     use goodfetch_protocol::live_view::{LiveViewGrantRevoked, SESSION_REVOKE_LIVE_VIEW};
 
-    let daemon = daemon_of(&context, SESSION_REVOKE_LIVE_VIEW.name)?;
+    let Some(daemon) = context.daemon() else {
+        let Some(to_daemon) = context
+            .engine()
+            .daemon()
+            .filter(|_| context.runs().has_attached_owner())
+            .cloned()
+        else {
+            return Err(not_a_daemon(SESSION_REVOKE_LIVE_VIEW.name));
+        };
+        let tasks = Arc::clone(context.engine().owner());
+        if !to_daemon.is_running(Arc::clone(&tasks)).await {
+            return Ok(LiveViewGrantRevoked {
+                id: params.grant_id,
+                revoked: false,
+            });
+        }
+        let raw_params = serde_json::to_value(&params)
+            .expect("invariant: `SessionRevokeLiveViewParams` encodes as JSON");
+        let answer = to_daemon
+            .forward(
+                tasks,
+                &SESSION_REVOKE_LIVE_VIEW,
+                raw_params,
+                (context.surface(), context.form()),
+            )
+            .await?;
+        return serde_json::from_value::<LiveViewGrantRevoked>(answer).map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("the Daemon returned an unreadable grant revocation answer: {error}"),
+            )
+        });
+    };
+
     let actor = crate::audit::Origin {
         actor: Actor::ClientSurface {
             surface: context.surface(),
@@ -2084,19 +2217,21 @@ async fn revoke_live_view(
     })
 }
 
+fn not_a_daemon(operation: &str) -> CallError {
+    CallError::new(
+        &NOT_A_DAEMON,
+        format!("`{operation}` asks a Daemon, and this engine is an Attached engine."),
+        &NotADaemonDetails {
+            operation: operation.to_owned(),
+        },
+    )
+}
+
 fn daemon_of<'a>(
     context: &'a CallContext,
     operation: &str,
 ) -> Result<&'a Arc<dyn DaemonSide>, CallError> {
-    context.daemon().ok_or_else(|| {
-        CallError::new(
-            &NOT_A_DAEMON,
-            format!("`{operation}` asks a Daemon, and this engine is an Attached engine."),
-            &NotADaemonDetails {
-                operation: operation.to_owned(),
-            },
-        )
-    })
+    context.daemon().ok_or_else(|| not_a_daemon(operation))
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ use super::{
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::endpoint::same_token;
-use crate::engine_context::{GroupRouter, LiveViewRelay, LiveViewRoute};
+use crate::engine_context::{AttachedLiveViewRouter, GroupRouter, LiveViewRelay, LiveViewRoute};
 use crate::mask::{Masks, Scope};
 use crate::settings::{Resolved, get_or_default};
 
@@ -116,6 +116,9 @@ pub(crate) struct Channel {
     /// Daemon group router for redirecting or relaying remote Sessions and
     /// verifying single-use redirect tokens (ADRs 0055 and 0149).
     pub(crate) group_router: Option<Arc<dyn GroupRouter>>,
+    /// Router for relaying Live view channels to local Attached engines over
+    /// their private endpoints (ADR 0031).
+    pub(crate) attached_router: Option<Arc<dyn AttachedLiveViewRouter>>,
     /// The `Origin` header sent on the channel's WebSocket handshake, if any
     /// (ADR 0149).
     pub(crate) origin: Option<String>,
@@ -210,9 +213,20 @@ where
     );
     let mut viewing = match watched {
         Ok(viewing) => viewing,
-        Err(NotWatched::UnknownSession) if grant_id.is_none() && channel.group_router.is_some() => {
-            serve_remote_group_session(&channel, &session, screen, &mut sink, &mut stream, closing)
-                .await;
+        Err(NotWatched::UnknownSession) => {
+            serve_unknown_session(
+                &channel,
+                &session,
+                screen,
+                person,
+                role,
+                grant_id.as_ref(),
+                grant_close_rx,
+                &mut sink,
+                &mut stream,
+                closing,
+            )
+            .await;
             return Ok(());
         }
         Err(not_watched) => {
@@ -732,6 +746,60 @@ async fn sleep_until(clock: Clock, deadline: Option<Instant>) {
     }
 }
 
+/// Handles a Live view `open` whose Session is not hosted locally on this
+/// Daemon: tries local Attached-engine relay, then remote Group routing, then
+/// sends `UnknownSession` refusal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards the split channel and grant context from `serve` without heap allocation"
+)]
+async fn serve_unknown_session<S>(
+    channel: &Channel,
+    session: &SessionId,
+    screen: LiveViewScreen,
+    person: String,
+    role: ViewerRole,
+    grant_id: Option<&goodfetch_protocol::live_view::LiveViewGrantId>,
+    grant_close_rx: Option<oneshot::Receiver<LiveViewEnd>>,
+    sink: &mut SplitSink<S, Message>,
+    stream: &mut futures_util::stream::SplitStream<S>,
+    closing: impl Future<Output = ()>,
+) where
+    S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Send + Unpin,
+{
+    if let Some(router) = &channel.attached_router {
+        match router
+            .open_relay(session.clone(), screen, person, role.into())
+            .await
+        {
+            Ok(Some(relay)) => {
+                relay_websocket(relay, sink, stream, &channel.masks, closing, grant_close_rx).await;
+                if let Some(id) = grant_id {
+                    channel.live_view.grants().close(id).await;
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(id) = grant_id {
+                    channel.live_view.grants().close(id).await;
+                }
+                end_channel(channel, sink, stream, Some(error_message(&error))).await;
+                return;
+            }
+        }
+    }
+    if grant_id.is_none() && channel.group_router.is_some() {
+        serve_remote_group_session(channel, session, screen, sink, stream, closing).await;
+        return;
+    }
+    if let Some(id) = grant_id {
+        channel.live_view.grants().close(id).await;
+    }
+    let last = refusal(NotWatched::UnknownSession, session, &channel.admission);
+    end_channel(channel, sink, stream, Some(last)).await;
+}
+
 /// Routes a Live view channel for a Session owned by another Group member:
 /// sends `Redirect` with a single-use token when the owner advertises a URL,
 /// or relays frames over the peer link otherwise (ADRs 0055 and 0149).
@@ -767,7 +835,7 @@ async fn serve_remote_group_session<S>(
                 .await
             {
                 Ok(relay) => {
-                    relay_websocket(relay, sink, stream, &channel.masks, closing).await;
+                    relay_websocket(relay, sink, stream, &channel.masks, closing, None).await;
                     return;
                 }
                 Err(error) if error.code() == RUN_MOVED.name => {
@@ -823,18 +891,21 @@ async fn serve_remote_group_session<S>(
     .await;
 }
 
-/// Bridges a viewer WebSocket with a peer-link [`LiveViewRelay`] when the
-/// owning Group member has no `daemon.advertise_url` (ADR 0055).
+/// Bridges a viewer WebSocket with a relayed [`LiveViewRelay`] (Group member
+/// peer link or local Attached engine private endpoint, ADRs 0031 and 0055).
 async fn relay_websocket<S>(
     mut relay: LiveViewRelay,
     sink: &mut SplitSink<S, Message>,
     stream: &mut futures_util::stream::SplitStream<S>,
     masks: &Masks,
     closing: impl Future<Output = ()>,
+    grant_close_rx: Option<oneshot::Receiver<LiveViewEnd>>,
 ) where
     S: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin,
 {
     tokio::pin!(closing);
+    let grant_closed = wait_grant_close(grant_close_rx);
+    tokio::pin!(grant_closed);
     loop {
         tokio::select! {
             biased;
@@ -842,6 +913,12 @@ async fn relay_websocket<S>(
                 let last = LiveViewEngineMessage::Ended {
                     reason: LiveViewEnd::DaemonStopping,
                 };
+                let _ = send(sink, masks, &last).await;
+                let _ = sink.close().await;
+                return;
+            }
+            reason = &mut grant_closed => {
+                let last = LiveViewEngineMessage::Ended { reason };
                 let _ = send(sink, masks, &last).await;
                 let _ = sink.close().await;
                 return;

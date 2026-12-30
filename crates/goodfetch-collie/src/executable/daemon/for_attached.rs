@@ -49,4 +49,12 @@ impl DaemonReach for DaemonOfTheMajor {
             .map(|(endpoint, token)| (endpoint, token.expose().to_owned()))
             .map_err(super::Failure::into_error)
     }
+
+    fn is_running(&self) -> bool {
+        goodfetch_engine::daemon::files::DaemonFiles::of(&self.home, &self.identity.product_version)
+            .running()
+            .ok()
+            .flatten()
+            .is_some()
+    }
 }

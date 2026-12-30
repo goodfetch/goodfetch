@@ -828,6 +828,7 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
         deadline: Some(watched.clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,
+        attached_router: None,
         origin: None,
         origin_matches_daemon: true,
     }
@@ -1093,6 +1094,7 @@ fn pause_channel(live_view: &LiveView, clock: Clock, person: &str) -> Channel {
         deadline: Some(clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,
+        attached_router: None,
         origin: None,
         origin_matches_daemon: true,
     }
@@ -1260,6 +1262,7 @@ fn viewer_channel(live_view: &LiveView, clock: Clock, person: &str, role: Viewer
         deadline: Some(clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,
+        attached_router: None,
         origin: None,
         origin_matches_daemon: true,
     }
@@ -1834,6 +1837,7 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
             deadline: Some(clock.now() + Duration::from_secs(5)),
             max_open_size: 4096,
             group_router: None,
+            attached_router: None,
             origin: origin.map(ToOwned::to_owned),
             origin_matches_daemon: false,
         };

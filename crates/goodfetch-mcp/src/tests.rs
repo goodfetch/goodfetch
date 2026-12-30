@@ -4641,7 +4641,15 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
     assert!(!code_decls.contains("page.lend"));
     assert!(!code_decls.contains("session.grant_live_view"));
     assert!(!code_decls.contains("session.revoke_live_view"));
+    assert!(!code_decls.contains("grantLiveView"));
+    assert!(!code_decls.contains("revokeLiveView"));
     assert!(!code_decls.contains("plugin.add"));
+
+    let collie_code_decls = code_mode_declarations(Product::Collie, ProfileName::Code);
+    assert!(!collie_code_decls.contains("session.grant_live_view"));
+    assert!(!collie_code_decls.contains("session.revoke_live_view"));
+    assert!(!collie_code_decls.contains("grantLiveView"));
+    assert!(!collie_code_decls.contains("revokeLiveView"));
 }
 
 async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {

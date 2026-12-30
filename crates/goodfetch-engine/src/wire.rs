@@ -12,6 +12,19 @@ use goodfetch_protocol::jsonrpc::{ErrorObject, ErrorResponse, RequestId, Version
 use serde::de::{self, DeserializeOwned, DeserializeSeed, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// How a [`Line`] was produced and whether the Connection's writer should count
+/// it as an encode and pass it through `Masks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineKind {
+    /// Encoded for this message; count encode and apply `Masks`.
+    Encoded,
+    /// Copies bytes encoded earlier (e.g. `$/events`); apply `Masks`, no encode count.
+    Copying,
+    /// Already masked or binary frame payload (relayed Live view channel);
+    /// write as-is without double-scanning JPEG frames.
+    PreMasked,
+}
+
 /// One line a Connection sends, and whether its bytes are its message's
 /// one encode, which its writer counts (ADR 0140's E1): a `$/events` batch
 /// only copies the events it carries, each encoded once as it was
@@ -19,7 +32,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 #[derive(Debug)]
 pub(crate) struct Line {
     pub(crate) bytes: Vec<u8>,
-    encoded: bool,
+    kind: LineKind,
 }
 
 impl Line {
@@ -27,13 +40,27 @@ impl Line {
     pub(crate) fn copying(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
-            encoded: false,
+            kind: LineKind::Copying,
+        }
+    }
+
+    /// A line already masked at its producer (such as a relayed Live view
+    /// channel's message or JPEG frame).
+    pub(crate) fn pre_masked(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            kind: LineKind::PreMasked,
         }
     }
 
     /// Whether its bytes are its message's encode.
     pub(crate) fn encoded(&self) -> bool {
-        self.encoded
+        self.kind == LineKind::Encoded
+    }
+
+    /// Whether the Connection's writer should pass its bytes through `Masks`.
+    pub(crate) fn needs_masking(&self) -> bool {
+        self.kind != LineKind::PreMasked
     }
 }
 
@@ -42,7 +69,7 @@ impl From<Vec<u8>> for Line {
     fn from(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
-            encoded: true,
+            kind: LineKind::Encoded,
         }
     }
 }

@@ -114,6 +114,8 @@ describe("@goodfetch/collie-ai-sdk", () => {
       expect(forbiddenToolNames.has("page_lend")).toBe(true);
       expect(forbiddenToolNames.has("plugin_add")).toBe(true);
       expect(forbiddenToolNames.has("model_set_price")).toBe(true);
+      expect(forbiddenToolNames.has("session_grant_live_view")).toBe(true);
+      expect(forbiddenToolNames.has("session_revoke_live_view")).toBe(true);
       expect(COLLIE_MCP_PROFILES.browser.length).toBeGreaterThan(0);
     },
   );

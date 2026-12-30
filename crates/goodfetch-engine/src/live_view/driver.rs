@@ -306,6 +306,12 @@ impl LiveView {
         &self.0.grants
     }
 
+    /// The task owner governing this Live view's feeds, grant watchers, and
+    /// attached-session relays.
+    pub(crate) fn owner(&self) -> &TaskOwner {
+        &self.0.owner
+    }
+
     /// Returns a Session's tab watch receiver and Run ID if open on this
     /// Daemon, so a grant can observe Session closure without polling.
     pub(crate) fn session_tabs_and_run(

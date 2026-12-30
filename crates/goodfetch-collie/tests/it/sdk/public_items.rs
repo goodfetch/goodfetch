@@ -125,3 +125,21 @@ fn the_sdk_re_exports_human_pause_and_ending_types() {
     assert_exported::<UrlMatcher>();
     assert_exported::<WaitedFor>();
 }
+
+#[test]
+fn the_sdk_re_exports_live_view_grant_types() {
+    use goodfetch_collie::{
+        DaemonToken, LiveViewGrant, LiveViewGrantId, LiveViewGrantInvalidDetails,
+        LiveViewGrantMode, LiveViewGrantRefusalReason, LiveViewGrantRevoked,
+    };
+
+    fn assert_exported<T>() {}
+
+    assert_exported::<DaemonToken>();
+    assert_exported::<LiveViewGrant>();
+    assert_exported::<LiveViewGrantId>();
+    assert_exported::<LiveViewGrantInvalidDetails>();
+    assert_exported::<LiveViewGrantMode>();
+    assert_exported::<LiveViewGrantRefusalReason>();
+    assert_exported::<LiveViewGrantRevoked>();
+}

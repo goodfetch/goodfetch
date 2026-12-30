@@ -67,6 +67,8 @@ describe("@goodfetch/collie-integrations-core", () => {
       }
       expect(keptOff.has("notification.subscribe")).toBe(true);
       expect(keptOff.has("notification.unsubscribe")).toBe(true);
+      expect(keptOff.has("session.grant_live_view")).toBe(true);
+      expect(keptOff.has("session.revoke_live_view")).toBe(true);
 
       const pkg = readJson(join(REPO_ROOT, "integrations", "collie", "core", "package.json"));
       const deps = pkg["dependencies"];

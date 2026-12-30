@@ -1279,6 +1279,23 @@ impl Engine {
         Box::pin(self.attached(network, dependencies, Some(ops))).await
     }
 
+    fn attached_live_view(
+        &self,
+        owner: &TaskOwner,
+        clock: Clock,
+        context: &EngineContext,
+    ) -> crate::live_view::LiveView {
+        let live_view = crate::live_view::LiveView::with_settings(
+            Arc::clone(&self.dispatch.watched_sessions),
+            &owner.part("Live view"),
+            clock,
+            Some(context.settings().clone()),
+        )
+        .with_audit(context.audit().clone());
+        context.set_attached_live_view_handle(Some(Arc::new(live_view.clone())));
+        live_view
+    }
+
     async fn attached(
         &self,
         mut network: Network,
@@ -1305,6 +1322,7 @@ impl Engine {
                 None,
             )
             .await;
+        let live_view = self.attached_live_view(&owner, clock, &context);
         let connection_owner = owner.child_for(OwnerKind::Connection);
         let reported = private.as_ref().map(|(_, endpoint, _)| endpoint.clone());
         let accepting = owner.part("private endpoint");
@@ -1364,6 +1382,7 @@ impl Engine {
                 if !registry {
                     stop_runs_on_panic(&runs, clock.sleep(self.drain_grace)).await;
                 }
+                drop(live_view);
                 drop(runs);
                 connection_owner.cancel();
                 owner.cancel();
@@ -1371,24 +1390,37 @@ impl Engine {
                 Err(AttachedFailure::Panicked)
             }
             _ => {
-                runs.stop_all().await;
-                drop(runs);
-                connection_owner.stop().await;
-                owner.stop().await;
-                drop(private_files);
-                if owner.has_panicked() {
-                    // One panicked after the wait above stopped waiting, as
-                    // the engine stopped: it fails all the same (ADR 0148).
-                    tracing::error!(
-                        part = owner.panicked_part(),
-                        "a part every Run shares panicked as the Attached engine stopped"
-                    );
-                    self.metrics.panicked(PanicEnded::Engine);
-                    return Err(AttachedFailure::Panicked);
-                }
-                Ok(())
+                self.stop_attached_clean(owner, connection_owner, live_view, runs, private_files)
+                    .await
             }
         }
+    }
+
+    async fn stop_attached_clean(
+        &self,
+        owner: TaskOwner,
+        connection_owner: TaskOwner,
+        live_view: crate::live_view::LiveView,
+        runs: Runs,
+        private_files: Option<PrivateFiles>,
+    ) -> Result<(), AttachedFailure> {
+        live_view.stop().await;
+        runs.stop_all().await;
+        drop(runs);
+        connection_owner.stop().await;
+        owner.stop().await;
+        drop(private_files);
+        if owner.has_panicked() {
+            // One panicked after the wait above stopped waiting, as
+            // the engine stopped: it fails all the same (ADR 0148).
+            tracing::error!(
+                part = owner.panicked_part(),
+                "a part every Run shares panicked as the Attached engine stopped"
+            );
+            self.metrics.panicked(PanicEnded::Engine);
+            return Err(AttachedFailure::Panicked);
+        }
+        Ok(())
     }
 }
 

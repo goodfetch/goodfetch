@@ -33,6 +33,13 @@ pub trait DaemonReach: Send + Sync {
     ///
     /// The failure the call answers: no Daemon could be started or reached.
     fn running_or_started(&self) -> Result<(DaemonEndpoint, String), ErrorObject>;
+
+    /// Whether a Daemon of this major is already running, without starting
+    /// one. Defaults to `true` for test doubles that always answer
+    /// [`Self::running_or_started`].
+    fn is_running(&self) -> bool {
+        true
+    }
 }
 
 /// What forwards an Attached engine's calls to its major's Daemon: the
@@ -89,6 +96,11 @@ impl ToTheDaemon for ThroughTheReach {
                 Err(reason) => Err(unanswered(operation, &reason)),
             }
         })
+    }
+
+    fn is_running(&self, tasks: Arc<TaskOwner>) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let reach = Arc::clone(&self.reach);
+        Box::pin(async move { tasks.blocking(move || reach.is_running()).await })
     }
 }
 

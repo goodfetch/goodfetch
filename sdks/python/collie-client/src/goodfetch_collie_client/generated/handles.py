@@ -156,15 +156,15 @@ class AsyncRun(AsyncHandle):
         warn_experimental("run.report")
         return result_of(models.RunReport, await self._host.call("run.report", models.RunParams(run_id=self._host.id)))
 
-    async def set_progress_message(self, message: str) -> models.RunProgress:
+    async def set_progress_message(self, message: str | models.ProgressMessage) -> models.RunProgress:
         """Sets the program's own status line about a live Run, at most 512 characters, which replaces the one before: kept in the Run's state, so a resume keeps it, shown in its Run index row and carried on its progress, `run.progress`. Answers the Run's progress. A Run this engine does not run fails with `run_not_found`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.set_progress_message")
-        return result_of(models.RunProgress, await self._host.call("run.set_progress_message", models.RunSetProgressMessageParams(run_id=self._host.id, message=models.ProgressMessage(message))))
+        return result_of(models.RunProgress, await self._host.call("run.set_progress_message", models.RunSetProgressMessageParams(run_id=self._host.id, message=message if isinstance(message, models.ProgressMessage) else models.ProgressMessage(message))))
 
-    async def stop(self, *, expected_instance: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
+    async def stop(self, *, expected_instance: str | models.RunInstance | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
         """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
 
         Left out, `timeout` takes the Run's `timeout.close`, by default `timedelta(seconds=30)`.
@@ -174,7 +174,7 @@ class AsyncRun(AsyncHandle):
         warn_experimental("run.stop")
         params = models.RunStopParams(run_id=self._host.id)
         if not isinstance(expected_instance, NotGiven):
-            params.expected_instance = None if expected_instance is None else models.RunInstance(expected_instance)
+            params.expected_instance = None if expected_instance is None else (expected_instance if isinstance(expected_instance, models.RunInstance) else models.RunInstance(expected_instance))
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, await self._host.call("run.stop", params, timeout_setting="timeout.close"))
@@ -311,13 +311,13 @@ class AsyncSession(AsyncHandle):
         warn_experimental("session.pages")
         return result_of(models.SessionPages, await self._host.call("session.pages", models.SessionParams(session_id=self._host.id))).pages
 
-    async def revoke_live_view(self, grant_id: str) -> models.LiveViewGrantRevoked:
+    async def revoke_live_view(self, grant_id: str | models.LiveViewGrantId) -> models.LiveViewGrantRevoked:
         """Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("session.revoke_live_view")
-        return result_of(models.LiveViewGrantRevoked, await self._host.call("session.revoke_live_view", models.SessionRevokeLiveViewParams(session_id=self._host.id, grant_id=models.LiveViewGrantId(grant_id))))
+        return result_of(models.LiveViewGrantRevoked, await self._host.call("session.revoke_live_view", models.SessionRevokeLiveViewParams(session_id=self._host.id, grant_id=grant_id if isinstance(grant_id, models.LiveViewGrantId) else models.LiveViewGrantId(grant_id))))
 
     async def save_identity(self, name: str) -> str:
         """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
@@ -1592,15 +1592,15 @@ class Run(Handle):
         warn_experimental("run.report")
         return result_of(models.RunReport, self._host.call("run.report", models.RunParams(run_id=self._host.id)))
 
-    def set_progress_message(self, message: str) -> models.RunProgress:
+    def set_progress_message(self, message: str | models.ProgressMessage) -> models.RunProgress:
         """Sets the program's own status line about a live Run, at most 512 characters, which replaces the one before: kept in the Run's state, so a resume keeps it, shown in its Run index row and carried on its progress, `run.progress`. Answers the Run's progress. A Run this engine does not run fails with `run_not_found`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.set_progress_message")
-        return result_of(models.RunProgress, self._host.call("run.set_progress_message", models.RunSetProgressMessageParams(run_id=self._host.id, message=models.ProgressMessage(message))))
+        return result_of(models.RunProgress, self._host.call("run.set_progress_message", models.RunSetProgressMessageParams(run_id=self._host.id, message=message if isinstance(message, models.ProgressMessage) else models.ProgressMessage(message))))
 
-    def stop(self, *, expected_instance: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
+    def stop(self, *, expected_instance: str | models.RunInstance | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
         """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
 
         Left out, `timeout` takes the Run's `timeout.close`, by default `timedelta(seconds=30)`.
@@ -1610,7 +1610,7 @@ class Run(Handle):
         warn_experimental("run.stop")
         params = models.RunStopParams(run_id=self._host.id)
         if not isinstance(expected_instance, NotGiven):
-            params.expected_instance = None if expected_instance is None else models.RunInstance(expected_instance)
+            params.expected_instance = None if expected_instance is None else (expected_instance if isinstance(expected_instance, models.RunInstance) else models.RunInstance(expected_instance))
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, self._host.call("run.stop", params, timeout_setting="timeout.close"))
@@ -1747,13 +1747,13 @@ class Session(Handle):
         warn_experimental("session.pages")
         return result_of(models.SessionPages, self._host.call("session.pages", models.SessionParams(session_id=self._host.id))).pages
 
-    def revoke_live_view(self, grant_id: str) -> models.LiveViewGrantRevoked:
+    def revoke_live_view(self, grant_id: str | models.LiveViewGrantId) -> models.LiveViewGrantRevoked:
         """Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("session.revoke_live_view")
-        return result_of(models.LiveViewGrantRevoked, self._host.call("session.revoke_live_view", models.SessionRevokeLiveViewParams(session_id=self._host.id, grant_id=models.LiveViewGrantId(grant_id))))
+        return result_of(models.LiveViewGrantRevoked, self._host.call("session.revoke_live_view", models.SessionRevokeLiveViewParams(session_id=self._host.id, grant_id=grant_id if isinstance(grant_id, models.LiveViewGrantId) else models.LiveViewGrantId(grant_id))))
 
     def save_identity(self, name: str) -> str:
         """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.

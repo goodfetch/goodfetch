@@ -180,6 +180,8 @@ def test_kept_off_operations_and_granting_params_absent(schema_client: Collie) -
 
     assert granting_found == []
     assert "page_lend" in forbidden
+    assert "session_grant_live_view" in forbidden
+    assert "session_revoke_live_view" in forbidden
     assert len(COLLIE_MCP_PROFILES["browser"]) > 0
 
 

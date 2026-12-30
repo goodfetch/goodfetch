@@ -609,6 +609,7 @@ async fn watch(
         deadline: opening.deadline,
         max_open_size: opening.max_size,
         group_router: engine.group_router(),
+        attached_router: engine.attached_live_view_router(),
         origin,
         origin_matches_daemon,
     };
@@ -1076,10 +1077,15 @@ pub(super) async fn write_lines(
         if line.encoded() {
             work.count(Row::MessageEncodes);
         }
-        let Some(line) = masks.apply_json_line_if_live(line.bytes, Scope::Returned) else {
-            // Masks were interrupted by an earlier panic (ADR 0148): never
-            // send an unmasked message on the wire or panic the writer task.
-            return;
+        let line = if line.needs_masking() {
+            let Some(masked) = masks.apply_json_line_if_live(line.bytes, Scope::Returned) else {
+                // Masks were interrupted by an earlier panic (ADR 0148): never
+                // send an unmasked message on the wire or panic the writer task.
+                return;
+            };
+            masked
+        } else {
+            line.bytes
         };
         let sent = match &mut writing {
             Writing::Lines(writer) => writer.write_all(&line).await.is_ok(),
@@ -1170,10 +1176,18 @@ pub(super) enum Told {
     OwnTaskPanicked,
 }
 
+/// State carried when a private-endpoint connection upgrades into a Live view
+/// relay stream for an Attached engine's Session (ADR 0031).
+pub(super) struct PrivateLiveViewRelay {
+    live_view: live_view::LiveView,
+    params: live_view::PrivateRelayParams,
+}
+
 /// Whether the Connection goes on after a message.
 pub(super) enum Flow {
     Continue,
     Close,
+    LiveViewRelay(Box<PrivateLiveViewRelay>),
 }
 
 pub(super) struct Session<'owner> {
@@ -1264,8 +1278,13 @@ impl<'owner> Session<'owner> {
         tokio::pin!(closed);
         loop {
             for frame in std::mem::take(&mut pending) {
-                if let Flow::Close = self.handle(frame).await {
-                    return ended;
+                match self.handle(frame).await {
+                    Flow::Continue => {}
+                    Flow::Close => return ended,
+                    Flow::LiveViewRelay(relay) => {
+                        self.run_private_live_view_relay(reading, *relay).await;
+                        return true;
+                    }
                 }
             }
             ended |= self.own_task_panicked;
@@ -2059,24 +2078,14 @@ impl<'owner> Session<'owner> {
                     }
                 }
             }
-        } else if !self.dispatch.identity.product.contains(Product::Foxhound)
-            && foxhound_names::OPERATIONS.contains(&method)
+        } else if matches!(self.access, Access::PrivateEndpoint(_))
+            && let Some(flow) = self
+                .private_live_view_request(&id, method, call.params())
+                .await
         {
-            Some(not_in_product(
-                &self.dispatch.identity,
-                Requested::Name(method),
-                Product::Foxhound,
-                self.connection
-                    .behind_gateway
-                    .get()
-                    .copied()
-                    .unwrap_or(false),
-            ))
+            return flow;
         } else {
-            Some(CallError::protocol(
-                ProtocolFailure::MethodNotFound,
-                format!("no Product carries the operation `{method}`"),
-            ))
+            Some(self.unknown_method_refusal(method))
         };
         let Some(error) = refusal else {
             return Flow::Continue;
@@ -2096,6 +2105,248 @@ impl<'owner> Session<'owner> {
             Flow::Continue
         } else {
             Flow::Close
+        }
+    }
+
+    fn unknown_method_refusal(&self, method: &str) -> CallError {
+        if !self.dispatch.identity.product.contains(Product::Foxhound)
+            && foxhound_names::OPERATIONS.contains(&method)
+        {
+            not_in_product(
+                &self.dispatch.identity,
+                Requested::Name(method),
+                Product::Foxhound,
+                self.connection
+                    .behind_gateway
+                    .get()
+                    .copied()
+                    .unwrap_or(false),
+            )
+        } else {
+            CallError::protocol(
+                ProtocolFailure::MethodNotFound,
+                format!("no Product carries the operation `{method}`"),
+            )
+        }
+    }
+
+    /// Serves internal Live view relay requests arriving on an Attached
+    /// engine's authenticated private endpoint (ADR 0031).
+    async fn private_live_view_request(
+        &mut self,
+        id: &RequestId,
+        method: &str,
+        params: Option<&str>,
+    ) -> Option<Flow> {
+        match method {
+            live_view::PRIVATE_WATCH_SESSION => Some(self.private_watch_session(id, params).await),
+            live_view::PRIVATE_WAIT_SESSION_CLOSED => {
+                Some(self.private_wait_session_closed(id, params).await)
+            }
+            live_view::PRIVATE_RELAY => Some(self.private_open_relay(id, params).await),
+            _ => None,
+        }
+    }
+
+    async fn send_private_error(&self, id: &RequestId, message: String) -> Flow {
+        let error = CallError::protocol(ProtocolFailure::InvalidParams, message);
+        if self
+            .send(failure_line(Some(id.clone()), &error, self.form()))
+            .await
+        {
+            Flow::Continue
+        } else {
+            Flow::Close
+        }
+    }
+
+    async fn private_watch_session(&self, id: &RequestId, params: Option<&str>) -> Flow {
+        let req = match serde_json::from_str::<live_view::PrivateWatchSessionParams>(
+            params.unwrap_or("null"),
+        ) {
+            Ok(req) => req,
+            Err(error) => return self.send_private_error(id, error.to_string()).await,
+        };
+        let watched = self
+            .connection
+            .engine
+            .attached_live_view_handle::<live_view::LiveView>()
+            .and_then(|lv| lv.session_tabs_and_run(&req.session_id));
+        let Some((_, run_id)) = watched else {
+            return self
+                .send_private_error(
+                    id,
+                    format!(
+                        "no open Session of this Attached engine is `{}`",
+                        req.session_id.0
+                    ),
+                )
+                .await;
+        };
+        let line = success_line(id, &serde_json::json!({ "open": true, "run_id": run_id }))
+            .expect("invariant: private watch reply encodes as JSON");
+        if self.send(line).await {
+            Flow::Continue
+        } else {
+            Flow::Close
+        }
+    }
+
+    async fn private_wait_session_closed(&mut self, id: &RequestId, params: Option<&str>) -> Flow {
+        let req = match serde_json::from_str::<live_view::PrivateWatchSessionParams>(
+            params.unwrap_or("null"),
+        ) {
+            Ok(req) => req,
+            Err(error) => return self.send_private_error(id, error.to_string()).await,
+        };
+        let watched = self
+            .connection
+            .engine
+            .attached_live_view_handle::<live_view::LiveView>()
+            .and_then(|lv| lv.session_tabs_and_run(&req.session_id));
+        let Some((mut tabs, _)) = watched else {
+            let line = success_line(id, &serde_json::json!({ "closed": true }))
+                .expect("invariant: private wait-closed reply encodes as JSON");
+            return if self.send(line).await {
+                Flow::Continue
+            } else {
+                Flow::Close
+            };
+        };
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            let error = too_many_calls();
+            return if self
+                .send(failure_line(Some(id.clone()), &error, self.form()))
+                .await
+            {
+                Flow::Continue
+            } else {
+                Flow::Close
+            };
+        }
+        let token = self.owner.token().child_token();
+        self.in_flight.insert(
+            id.clone(),
+            InFlight {
+                token: token.clone(),
+                cancellable: true,
+                credits: None,
+                input: None,
+            },
+        );
+        let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
+        let reply_id = id.clone();
+        self.owner.spawn(async move {
+            let closed = tokio::select! {
+                () = token.cancelled() => false,
+                () = async {
+                    while tabs.changed().await.is_ok() {}
+                } => true,
+            };
+            let _ = completed.send(Told::CallEnded(reply_id.clone())).await;
+            if closed
+                && let Ok(line) = success_line(&reply_id, &serde_json::json!({ "closed": true }))
+            {
+                let _ = outgoing.send(line.into()).await;
+            }
+        });
+        Flow::Continue
+    }
+
+    async fn private_open_relay(&self, id: &RequestId, params: Option<&str>) -> Flow {
+        let req =
+            match serde_json::from_str::<live_view::PrivateRelayParams>(params.unwrap_or("null")) {
+                Ok(req) => req,
+                Err(error) => return self.send_private_error(id, error.to_string()).await,
+            };
+        let Some(live_view) = self
+            .connection
+            .engine
+            .attached_live_view_handle::<live_view::LiveView>()
+        else {
+            return self
+                .send_private_error(id, "this engine has no Live view driver".to_owned())
+                .await;
+        };
+        if live_view.session_tabs_and_run(&req.session_id).is_none() {
+            return self
+                .send_private_error(
+                    id,
+                    format!(
+                        "no open Session of this Attached engine is `{}`",
+                        req.session_id.0
+                    ),
+                )
+                .await;
+        }
+        let line = success_line(id, &serde_json::json!({ "opened": true }))
+            .expect("invariant: private relay open reply encodes as JSON");
+        if !self.send(line).await {
+            return Flow::Close;
+        }
+        Flow::LiveViewRelay(Box::new(PrivateLiveViewRelay {
+            live_view: (*live_view).clone(),
+            params: req,
+        }))
+    }
+
+    async fn run_private_live_view_relay(
+        &mut self,
+        reading: &mut Reading,
+        relay: PrivateLiveViewRelay,
+    ) {
+        let machine = self.connection.engine.settings().snapshot().await;
+        let admission = live_view::Admission::of(machine.resolved().ok());
+        let (to_peer_tx, mut to_peer_rx) = mpsc::channel::<String>(OUTGOING_LINES);
+        let (from_peer_tx, from_peer_rx) = mpsc::channel::<String>(OUTGOING_LINES);
+        self.owner.spawn(live_view::serve_relayed(
+            live_view::RelayedChannel {
+                live_view: relay.live_view,
+                session: relay.params.session_id,
+                screen: relay.params.screen,
+                admission,
+                masks: self.dispatch.masks.clone(),
+                person: Arc::from(relay.params.person),
+                role: relay.params.role.into(),
+            },
+            to_peer_tx,
+            from_peer_rx,
+        ));
+        let owner_token = self.owner.token().clone();
+        let mut frames = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                () = owner_token.cancelled() => break,
+                message = to_peer_rx.recv() => match message {
+                    Some(text) => {
+                        let mut bytes = text.into_bytes();
+                        bytes.push(b'\n');
+                        if self.outgoing.send(Line::pre_masked(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                more = reading.read(&mut frames) => {
+                    for frame in frames.drain(..) {
+                        match frame {
+                            Frame::Line(bytes) => {
+                                let Ok(text) = String::from_utf8(bytes) else {
+                                    return;
+                                };
+                                if from_peer_tx.send(text).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Frame::TooLarge => return,
+                        }
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+            }
         }
     }
 

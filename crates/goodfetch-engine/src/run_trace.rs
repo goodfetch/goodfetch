@@ -79,13 +79,15 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Event;
 use goodfetch_protocol::home::{
     RUN_TRACE_CALLS, RUN_TRACE_CDP_COMMANDS, RUN_TRACE_NOTIFICATIONS, RUN_TRACE_PAUSES,
-    RUN_TRACE_PLUGIN_CALLS, RUN_TRACE_PLUGIN_STREAMS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS,
-    RUN_TRACE_SEGMENT_PREFIX, RUN_TRACE_SETTINGS, RUN_TRACE_STOPPED,
+    RUN_TRACE_PLAN, RUN_TRACE_PLUGIN_CALLS, RUN_TRACE_PLUGIN_STREAMS, RUN_TRACE_PROVENANCE,
+    RUN_TRACE_REQUESTS, RUN_TRACE_SEGMENT_PREFIX, RUN_TRACE_SETTINGS, RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_protocol::page::{RequestFailed, SERVICE_WORKER_REQUEST, ServiceWorkerRequest};
 use goodfetch_protocol::run::RunId;
-use goodfetch_protocol::run_trace::{NoTraceMark, TraceKeep};
+use goodfetch_protocol::run_trace::{
+    DEFAULT_TRACE_MAX_SIZE, NoTraceMark, TimelineKind, TraceGap, TraceGapReason, TraceKeep,
+};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::error::TrySendError;
@@ -175,13 +177,17 @@ impl TraceMirror {
     }
 }
 
+pub mod cap;
 pub mod har;
 pub mod index;
 pub mod segments;
 pub mod timeline;
 mod warc;
 
-pub use index::TABLES;
+pub use cap::{
+    CapOutcome, prune_trace_copies_to_cap, prune_unretained_trace, total_diagnostic_trace_bytes,
+};
+pub use index::{TABLES, TraceMetaRecord};
 pub use segments::{
     NetworkTraceDetail, SEGMENT_MAX_BYTES, SegmentMeta, StoredArtifact, TimelineRecord,
     parse_segment_id, segment_filename,
@@ -307,19 +313,42 @@ impl OnTraceStopped {
     }
 }
 
-/// Callback invoked when a 16 MiB Timeline segment rolls over and closes so
-/// run state indexes it in `trace_segments` without per-action transactions
-/// (ADR 0031, ADR 0140).
+/// Final segment and gap state produced at Run end after closing the active
+/// segment and enforcing `trace.max_size`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndTraceSnapshot {
+    /// Surviving closed Timeline segments on disk.
+    pub segments: Vec<SegmentMeta>,
+    /// All recorded eviction, oversized-entry, low/critical storage, and
+    /// write-failure gaps.
+    pub gaps: Vec<TraceGap>,
+    /// Whether cap eviction rewrote or deleted any segment during this epoch.
+    pub cap_mutated: bool,
+}
+
+/// Segment-rollover update forwarded to run state so `trace_segments` and
+/// `trace_gaps` stay current without per-entry SQLite writes (ADR 0031,
+/// ADR 0140).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SegmentUpdate {
+    pub(crate) upserted: Vec<SegmentMeta>,
+    pub(crate) removed_ids: Vec<u64>,
+    pub(crate) gaps: Vec<TraceGap>,
+}
+
+/// Callback invoked when a Timeline segment rolls over and closes (and after
+/// any segment-boundary cap eviction runs) so run state indexes segments and
+/// gaps without per-action transactions (ADR 0031, ADR 0140).
 #[derive(Clone)]
-pub(crate) struct OnSegmentClosed(Arc<dyn Fn(SegmentMeta) + Send + Sync>);
+pub(crate) struct OnSegmentClosed(Arc<dyn Fn(SegmentUpdate) + Send + Sync>);
 
 impl OnSegmentClosed {
-    pub(crate) fn new(f: impl Fn(SegmentMeta) + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(f: impl Fn(SegmentUpdate) + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
 
-    fn call(&self, meta: SegmentMeta) {
-        (self.0)(meta);
+    fn call(&self, update: SegmentUpdate) {
+        (self.0)(update);
     }
 }
 
@@ -331,12 +360,66 @@ pub(crate) struct RunTraceParts<'a> {
     pub(crate) work: CountedWork,
     pub(crate) logs_provenance: bool,
     pub(crate) trace_keep: TraceKeep,
+    pub(crate) max_size: u64,
     pub(crate) frame_interval: Duration,
     pub(crate) initial_seq: u64,
     pub(crate) mirror: Option<TraceMirror>,
     pub(crate) clock: Clock,
     pub(crate) on_stopped: Option<OnTraceStopped>,
     pub(crate) on_segment_closed: Option<OnSegmentClosed>,
+}
+
+/// Shared gap ledger updated by oversized-entry bounding, low-storage frame
+/// suppression, segment-boundary cap eviction, and trace stops.
+#[derive(Default)]
+struct GapState {
+    gaps: Vec<TraceGap>,
+    open_low_storage: Option<TraceGap>,
+}
+
+impl GapState {
+    fn push(&mut self, gap: TraceGap) {
+        self.gaps.push(gap);
+    }
+
+    fn extend(&mut self, gaps: impl IntoIterator<Item = TraceGap>) {
+        self.gaps.extend(gaps);
+    }
+
+    fn note_low_storage_skipped(&mut self, at_seq: u64, recorded_at: String) {
+        let seq = at_seq.max(1);
+        match &mut self.open_low_storage {
+            Some(gap) => {
+                gap.from_seq = gap.from_seq.min(seq);
+                gap.to_seq = gap.to_seq.max(seq);
+                gap.dropped_entries = Some(gap.dropped_entries.unwrap_or(0).saturating_add(1));
+            }
+            None => {
+                self.open_low_storage = Some(TraceGap {
+                    from_seq: seq,
+                    to_seq: seq,
+                    reason: TraceGapReason::LowStorage,
+                    dropped_entries: Some(1),
+                    evicted_bytes: None,
+                    recorded_at: (!recorded_at.is_empty()).then_some(recorded_at),
+                });
+            }
+        }
+    }
+
+    fn close_low_storage(&mut self) {
+        if let Some(gap) = self.open_low_storage.take() {
+            self.gaps.push(gap);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<TraceGap> {
+        let mut out = self.gaps.clone();
+        if let Some(open) = &self.open_low_storage {
+            out.push(open.clone());
+        }
+        out
+    }
 }
 
 /// What every handle of a Run's Run trace shares.
@@ -353,6 +436,10 @@ struct Trace {
     logs_provenance: bool,
     /// Retention policy (`trace.keep`).
     keep: TraceKeep,
+    /// Diagnostic size cap (`trace.max_size`).
+    max_size: u64,
+    /// Effective per-entry byte bound derived from `max_size`.
+    entry_max_bytes: u64,
     /// Periodic visual frame interval (`trace.frame_interval`, zero disables).
     frame_interval: Duration,
     /// Monotonic 1-based sequence number for Timeline segment records.
@@ -368,11 +455,20 @@ struct Trace {
     clock: Clock,
     /// Optional hook fired once when diagnostic tracing stops on write failure.
     on_stopped: Option<OnTraceStopped>,
-    /// Optional hook fired when a 16 MiB Timeline segment rolls over.
+    /// Optional hook fired when a Timeline segment rolls over.
     on_segment_closed: Option<OnSegmentClosed>,
     /// Whether diagnostic tracing has stopped (critical storage, write failure,
     /// or `trace.keep: never`; ADRs 0031 and 0122).
     stopped: SyncArc<AtomicBool>,
+    /// Whether visual frames are paused because trace storage is at `low`
+    /// while DOM snapshots and network logs keep recording (ADRs 0031, 0122).
+    frames_stopped_low_storage: AtomicBool,
+    /// Whether a Live view takeover occurred on this Run.
+    had_takeover: AtomicBool,
+    /// Whether a declared Effect occurred on this Run.
+    had_effect: AtomicBool,
+    /// Shared gap ledger between `RunTrace` callers and the `Files` actor.
+    gap_state: Arc<crate::sync::Mutex<GapState>>,
     /// Details of why and where diagnostic tracing stopped, once stopped.
     stop_info: Arc<OnceLock<TraceStopped>>,
 }
@@ -400,11 +496,18 @@ enum Entry {
     TimelineAppend {
         seq: u64,
         line: Vec<u8>,
+        has_frames: bool,
         written: Option<oneshot::Sender<io::Result<()>>>,
     },
     /// Flush the active Timeline segment and snapshot all segment metadata.
     FlushSegments {
         done: oneshot::Sender<io::Result<Vec<SegmentMeta>>>,
+    },
+    /// Flush and close the active Timeline segment at Run end, enforce
+    /// `trace.max_size` across closed diagnostic segments, and return the
+    /// final segments and gaps.
+    FinalizeForEnd {
+        done: oneshot::Sender<io::Result<EndTraceSnapshot>>,
     },
     /// Stop tracing at `critical` storage, write the stop mark into every open
     /// log file and `trace/stopped.json`, and close all handles (ADR 0122).
@@ -537,6 +640,7 @@ impl RunTrace {
             work,
             logs_provenance,
             trace_keep: TraceKeep::WhenNeeded,
+            max_size: DEFAULT_TRACE_MAX_SIZE,
             frame_interval: Duration::from_secs(1),
             initial_seq: 1,
             mirror: None,
@@ -547,8 +651,9 @@ impl RunTrace {
     }
 
     /// As [`Self::new`], wiring Browser-host mirroring, `trace.keep` /
-    /// `trace.frame_interval`, the engine's `clock`, `on_stopped`, and
-    /// `on_segment_closed` (#1026, #4902; ADRs 0031 and 0122).
+    /// `trace.max_size` / `trace.frame_interval`, the engine's `clock`,
+    /// `on_stopped`, and `on_segment_closed` (#1026, #1038, #4902; ADRs 0031
+    /// and 0122).
     pub(crate) fn new_for_run(parts: RunTraceParts<'_>) -> Self {
         let never = parts.trace_keep == TraceKeep::Never;
         let stop_info = Arc::new(OnceLock::new());
@@ -562,6 +667,8 @@ impl RunTrace {
             work: parts.work,
             logs_provenance: parts.logs_provenance,
             keep: parts.trace_keep,
+            max_size: parts.max_size,
+            entry_max_bytes: cap::effective_entry_max_bytes(parts.max_size),
             frame_interval: parts.frame_interval,
             next_seq: AtomicU64::new(parts.initial_seq.max(1)),
             writer: OnceCell::new(),
@@ -571,6 +678,10 @@ impl RunTrace {
             on_stopped: parts.on_stopped,
             on_segment_closed: parts.on_segment_closed,
             stopped: SyncArc::new(AtomicBool::new(never)),
+            frames_stopped_low_storage: AtomicBool::new(false),
+            had_takeover: AtomicBool::new(false),
+            had_effect: AtomicBool::new(false),
+            gap_state: Arc::new(crate::sync::Mutex::new(GapState::default())),
             stop_info,
         }))
     }
@@ -579,6 +690,12 @@ impl RunTrace {
     #[must_use]
     pub fn keep(&self) -> TraceKeep {
         self.0.keep
+    }
+
+    /// Diagnostic size cap (`trace.max_size`) configured for this Run.
+    #[must_use]
+    pub fn max_size(&self) -> u64 {
+        self.0.max_size
     }
 
     /// Periodic frame capture interval (`trace.frame_interval`, 0 disables).
@@ -594,6 +711,105 @@ impl RunTrace {
     #[must_use]
     pub fn is_timeline_active(&self) -> bool {
         self.0.keep != TraceKeep::Never && !self.is_stopped()
+    }
+
+    /// Whether visual frame capture is currently active (`is_timeline_active()`
+    /// and trace storage is not at `low`). At `low` storage, frames stop while
+    /// DOM snapshots and network logs keep recording (ADRs 0031 and 0122).
+    #[must_use]
+    pub fn is_frames_active(&self) -> bool {
+        self.is_timeline_active() && !self.0.frames_stopped_low_storage.load(Ordering::Acquire)
+    }
+
+    /// Updates whether visual frames are paused due to `low` trace storage
+    /// (ADRs 0031 and 0122). Purely in-memory atomic toggle; closes any open
+    /// [`TraceGapReason::LowStorage`] span when storage recovers.
+    pub fn set_frames_stopped_for_low_storage(&self, stopped: bool) {
+        let was = self
+            .0
+            .frames_stopped_low_storage
+            .swap(stopped, Ordering::AcqRel);
+        if was && !stopped {
+            self.0.gap_state.lock().close_low_storage();
+        }
+    }
+
+    /// Records that a visual frame was skipped because trace storage is at
+    /// `low`, coalescing consecutive skips into one [`TraceGapReason::LowStorage`]
+    /// gap span.
+    pub fn note_low_storage_frame_skipped(&self, seq_hint: Option<u64>) {
+        if !self.is_timeline_active() || !self.0.frames_stopped_low_storage.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let at_seq = seq_hint.unwrap_or_else(|| self.0.next_seq.load(Ordering::Relaxed));
+        let recorded_at = self.timestamp_now();
+        self.0
+            .gap_state
+            .lock()
+            .note_low_storage_skipped(at_seq, recorded_at);
+    }
+
+    /// Marks that a person took over a Live view page during this Run, which
+    /// causes `trace.keep: when_needed` to retain the Run's trace (ADR 0031).
+    pub fn mark_takeover(&self) {
+        self.0.had_takeover.store(true, Ordering::Release);
+    }
+
+    /// Whether a Live view takeover was observed on this Run.
+    #[must_use]
+    pub fn had_takeover(&self) -> bool {
+        self.0.had_takeover.load(Ordering::Acquire)
+    }
+
+    /// Marks that a declared Effect occurred during this Run, which causes
+    /// `trace.keep: when_needed` to retain the Run's trace (ADR 0031).
+    pub fn mark_effect(&self) {
+        self.0.had_effect.store(true, Ordering::Release);
+    }
+
+    /// Whether a declared Effect was observed on this Run.
+    #[must_use]
+    pub fn had_effect(&self) -> bool {
+        self.0.had_effect.load(Ordering::Acquire)
+    }
+
+    /// Returns a snapshot of all gaps currently recorded on this Run.
+    #[must_use]
+    pub fn gaps_snapshot(&self) -> Vec<TraceGap> {
+        self.0.gap_state.lock().snapshot()
+    }
+
+    /// Writes required Plan-only evidence (`trace/plan.json`, masked under
+    /// `Scope::KeptOutput`) independently of `trace.keep: never` and
+    /// `trace.max_size` (ADR 0031).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if serializing or atomically writing `trace/plan.json`
+    /// fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; an atomic write already dispatched
+    /// finishes cleanly.
+    pub async fn record_plan(&self, plan: &serde_json::Value) -> io::Result<()> {
+        let mut masked = plan.clone();
+        self.0
+            .mask
+            .masks()
+            .apply_value(&mut masked, Scope::KeptOutput);
+        let bytes = serde_json::to_vec_pretty(&masked).map_err(io::Error::other)?;
+        let path = self.0.folder.join(RUN_TRACE_PLAN);
+        self.0
+            .owner
+            .blocking(move || {
+                if let Some(parent) = path.parent() {
+                    durable::create_folder(parent)?;
+                }
+                durable::replace(&path, &bytes)
+            })
+            .await
     }
 
     /// The wire [`NoTraceMark`] if this Run kept no trace or stopped tracing.
@@ -633,9 +849,13 @@ impl RunTrace {
             if !self.is_timeline_active() {
                 return Ok(());
             }
+            if let Ok(mut record) = serde_json::from_slice::<TimelineRecord>(&line) {
+                record.seq = 0;
+                return self.timeline_append(record).await;
+            }
             let seq = self.next_timeline_seq();
             let line = rewrite_mirrored_seq(line, seq);
-            return self.write_timeline_line(seq, line, true).await;
+            return self.write_timeline_line(seq, line, false, true).await;
         }
         let Some(log) = Log::from_file(file) else {
             return Ok(());
@@ -666,19 +886,14 @@ impl RunTrace {
     ///
     /// Dropping the future stops waiting; a line already sent to the writer
     /// still finishes writing.
-    pub async fn timeline_append(&self, mut record: TimelineRecord) -> io::Result<()> {
+    pub async fn timeline_append(&self, record: TimelineRecord) -> io::Result<()> {
         if !self.is_timeline_active() {
             return Ok(());
         }
-        if record.seq == 0 {
-            record.seq = self.next_timeline_seq();
-        }
-        if record.timestamp.is_empty() {
-            record.timestamp = self.timestamp_now();
-        }
-        let seq = record.seq;
-        let line = self.encode_timeline_record(record)?;
-        self.write_timeline_line(seq, line, true).await
+        let Some((seq, line, has_frames)) = self.prepare_timeline_record(record)? else {
+            return Ok(());
+        };
+        self.write_timeline_line(seq, line, has_frames, true).await
     }
 
     /// Encodes and masks `record` and sends it to the Timeline segment writer
@@ -689,25 +904,19 @@ impl RunTrace {
     /// # Cancel safety
     ///
     /// Dropping the future before the channel accepts the entry drops it.
-    pub async fn timeline_enqueue(&self, mut record: TimelineRecord) {
+    pub async fn timeline_enqueue(&self, record: TimelineRecord) {
         if !self.is_timeline_active() {
             return;
         }
-        if record.seq == 0 {
-            record.seq = self.next_timeline_seq();
-        }
-        if record.timestamp.is_empty() {
-            record.timestamp = self.timestamp_now();
-        }
-        let seq = record.seq;
-        let line = match self.encode_timeline_record(record) {
-            Ok(line) => line,
+        let (seq, line, has_frames) = match self.prepare_timeline_record(record) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return,
             Err(error) => {
                 tracing::warn!(%error, "a Timeline record of the Run trace cannot be encoded");
                 return;
             }
         };
-        if let Err(error) = self.write_timeline_line(seq, line, false).await {
+        if let Err(error) = self.write_timeline_line(seq, line, has_frames, false).await {
             tracing::warn!(%error, "the Run trace did not take a Timeline record");
         }
     }
@@ -735,14 +944,95 @@ impl RunTrace {
         rx.await.unwrap_or_else(|_| Ok(Vec::new()))
     }
 
-    fn encode_timeline_record(&self, mut record: TimelineRecord) -> io::Result<Vec<u8>> {
-        mask_timeline_record(&mut record, self.0.mask.masks());
-        let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        line.push(b'\n');
-        Ok(line)
+    /// Closes the active Timeline segment at Run end, enforces `trace.max_size`
+    /// across closed segments, and returns final segments and gaps. Does not
+    /// start the writer actor if no entry was ever written (`E5.run_spawns`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if flushing or cap enforcement fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; the finalization still completes on
+    /// the actor.
+    pub async fn finalize_for_end(&self) -> io::Result<EndTraceSnapshot> {
+        self.0.gap_state.lock().close_low_storage();
+        let Some(writer) = self.0.writer.get() else {
+            return Ok(EndTraceSnapshot {
+                segments: Vec::new(),
+                gaps: self.gaps_snapshot(),
+                cap_mutated: false,
+            });
+        };
+        let (done, rx) = oneshot::channel();
+        if writer.send(Entry::FinalizeForEnd { done }).await.is_err() {
+            return Ok(EndTraceSnapshot {
+                segments: Vec::new(),
+                gaps: self.gaps_snapshot(),
+                cap_mutated: false,
+            });
+        }
+        rx.await.unwrap_or_else(|_| {
+            Ok(EndTraceSnapshot {
+                segments: Vec::new(),
+                gaps: self.gaps_snapshot(),
+                cap_mutated: false,
+            })
+        })
     }
 
-    async fn write_timeline_line(&self, seq: u64, line: Vec<u8>, wait: bool) -> io::Result<()> {
+    fn prepare_timeline_record(
+        &self,
+        mut record: TimelineRecord,
+    ) -> io::Result<Option<(u64, Vec<u8>, bool)>> {
+        if !self.is_frames_active() {
+            if record.kind == TimelineKind::Frame {
+                let hint = (record.seq > 0).then_some(record.seq);
+                self.note_low_storage_frame_skipped(hint);
+                return Ok(None);
+            }
+            if record.frame.take().is_some() {
+                if record.seq == 0 {
+                    record.seq = self.next_timeline_seq();
+                }
+                self.note_low_storage_frame_skipped(Some(record.seq));
+            }
+        }
+        if record.seq == 0 {
+            record.seq = self.next_timeline_seq();
+        }
+        if record.timestamp.is_empty() {
+            record.timestamp = self.timestamp_now();
+        }
+        mask_timeline_record(&mut record, self.0.mask.masks());
+        let recorded_at = record.timestamp.clone();
+        match cap::bound_timeline_record(&mut record, self.0.entry_max_bytes, &recorded_at)? {
+            cap::BoundedRecord::Fit { line, has_frames } => {
+                Ok(Some((record.seq, line, has_frames)))
+            }
+            cap::BoundedRecord::Trimmed {
+                line,
+                has_frames,
+                gap,
+            } => {
+                self.0.gap_state.lock().push(gap);
+                Ok(Some((record.seq, line, has_frames)))
+            }
+            cap::BoundedRecord::Dropped { gap } => {
+                self.0.gap_state.lock().push(gap);
+                Ok(None)
+            }
+        }
+    }
+
+    async fn write_timeline_line(
+        &self,
+        seq: u64,
+        line: Vec<u8>,
+        has_frames: bool,
+        wait: bool,
+    ) -> io::Result<()> {
         if !self.is_timeline_active() {
             return Ok(());
         }
@@ -760,6 +1050,7 @@ impl RunTrace {
                 .send(Entry::TimelineAppend {
                     seq,
                     line,
+                    has_frames,
                     written: Some(written),
                 })
                 .await
@@ -770,6 +1061,7 @@ impl RunTrace {
                 .send(Entry::TimelineAppend {
                     seq,
                     line,
+                    has_frames,
                     written: None,
                 })
                 .await
@@ -887,6 +1179,8 @@ impl RunTrace {
                     work: self.0.work.clone(),
                     stopped: SyncArc::clone(&self.0.stopped),
                     stop_info: Arc::clone(&self.0.stop_info),
+                    gap_state: Arc::clone(&self.0.gap_state),
+                    max_size: self.0.max_size,
                     clock: self.0.clock,
                     on_stopped: self.0.on_stopped.clone(),
                     on_segment_closed: self.0.on_segment_closed.clone(),
@@ -1734,6 +2028,13 @@ fn mask_timeline_record(record: &mut TimelineRecord, masks: &Masks) {
     }
 }
 
+/// Diagnostic lifecycle state local to the Run trace writer actor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActorTraceState {
+    Active,
+    Stopped,
+}
+
 /// The writer's state, on its actor: each file's buffered handle, opened at
 /// its first entry.
 struct Files {
@@ -1753,17 +2054,25 @@ struct Files {
     stopped: SyncArc<AtomicBool>,
     /// Shared stop details populated when diagnostic tracing stops.
     stop_info: Arc<OnceLock<TraceStopped>>,
+    /// Shared gap ledger updated on cap eviction and trace stop.
+    gap_state: Arc<crate::sync::Mutex<GapState>>,
+    /// Configured diagnostic size cap (`trace.max_size`).
+    max_size: u64,
+    /// Approximate bytes appended to ancillary diagnostic logs on this actor.
+    ancillary_bytes: u64,
+    /// Whether cap eviction mutated or deleted any segment during this epoch.
+    cap_mutated: bool,
     /// Clock used to timestamp write-failure stops.
     clock: Clock,
     /// Optional hook invoked once when diagnostic tracing stops on write failure.
     on_stopped: Option<OnTraceStopped>,
-    /// Optional hook invoked when a 16 MiB Timeline segment rolls over.
+    /// Optional hook invoked when a Timeline segment rolls over.
     on_segment_closed: Option<OnSegmentClosed>,
     /// Tokio runtime entered before invoking `on_stopped` or `on_segment_closed`
     /// on a dedicated actor thread (`BlockingPolicy::Threads`).
     runtime: Option<tokio::runtime::Handle>,
     /// Whether this actor has already closed diagnostic logs and written markers.
-    stopped_local: bool,
+    actor_state: ActorTraceState,
     /// Append-only 16 MiB Timeline segment writer (ADR 0031, ADR 0140).
     segments: segments::SegmentWriter,
     /// WARC 1.1 output writer when `warc.enabled` is true for this Run
@@ -1806,6 +2115,8 @@ struct FilesParts<'a> {
     work: CountedWork,
     stopped: SyncArc<AtomicBool>,
     stop_info: Arc<OnceLock<TraceStopped>>,
+    gap_state: Arc<crate::sync::Mutex<GapState>>,
+    max_size: u64,
     clock: Clock,
     on_stopped: Option<OnTraceStopped>,
     on_segment_closed: Option<OnSegmentClosed>,
@@ -1819,6 +2130,8 @@ impl Files {
             work,
             stopped: SyncArc::new(AtomicBool::new(false)),
             stop_info: Arc::new(OnceLock::new()),
+            gap_state: Arc::new(crate::sync::Mutex::new(GapState::default())),
+            max_size: DEFAULT_TRACE_MAX_SIZE,
             clock: Clock::system(),
             on_stopped: None,
             on_segment_closed: None,
@@ -1827,6 +2140,7 @@ impl Files {
     }
 
     fn new_shared(parts: FilesParts<'_>) -> Self {
+        let segment_max_bytes = cap::effective_segment_max_bytes(parts.max_size);
         Self {
             folder: parts.run_folder.to_owned(),
             work: parts.work,
@@ -1837,12 +2151,16 @@ impl Files {
             lines: [0; Log::COUNT],
             stopped: parts.stopped,
             stop_info: parts.stop_info,
+            gap_state: parts.gap_state,
+            max_size: parts.max_size,
+            ancillary_bytes: 0,
+            cap_mutated: false,
             clock: parts.clock,
             on_stopped: parts.on_stopped,
             on_segment_closed: parts.on_segment_closed,
             runtime: parts.runtime,
-            stopped_local: false,
-            segments: segments::SegmentWriter::new(),
+            actor_state: ActorTraceState::Active,
+            segments: segments::SegmentWriter::new(segment_max_bytes),
             warc: None,
         }
     }
@@ -1860,12 +2178,21 @@ impl Files {
                 Entry::Append { log, line, written } => {
                     self.append_entry(&mut batch, log, &line, written);
                 }
-                Entry::TimelineAppend { seq, line, written } => {
-                    self.append_timeline_entry(&mut batch, seq, &line, written);
+                Entry::TimelineAppend {
+                    seq,
+                    line,
+                    has_frames,
+                    written,
+                } => {
+                    self.append_timeline_entry(&mut batch, seq, &line, has_frames, written);
                 }
                 Entry::FlushSegments { done } => {
                     let result = self.segments.snapshot_metas();
                     batch.segments_touched = false;
+                    let _ = done.send(result);
+                }
+                Entry::FinalizeForEnd { done } => {
+                    let result = self.finalize_for_end_entry(&mut batch);
                     let _ = done.send(result);
                 }
                 Entry::Stop {
@@ -1903,7 +2230,7 @@ impl Files {
         if batch.segments_failed.is_some() {
             self.segments.discard_current();
         }
-        if batch.any_failed() && !self.stopped_local {
+        if batch.any_failed() && self.actor_state == ActorTraceState::Active {
             let stopped_at = Timestamp::try_from(self.clock.point_in_time())
                 .map_or_else(|_| "1970-01-01T00:00:00Z".to_owned(), |ts| ts.to_string());
             let _ = self.stop_on_write_failure(stopped_at);
@@ -1928,9 +2255,10 @@ impl Files {
         batch: &mut WriteBatch,
         seq: u64,
         line: &[u8],
+        has_frames: bool,
         written: Option<oneshot::Sender<io::Result<()>>>,
     ) {
-        if self.stopped_local || self.stopped.load(Ordering::Acquire) {
+        if self.actor_state == ActorTraceState::Stopped || self.stopped.load(Ordering::Acquire) {
             if let Some(written) = written {
                 let _ = written.send(Ok(()));
             }
@@ -1956,9 +2284,11 @@ impl Files {
             &mut self.folder_tried,
             seq,
             line,
+            has_frames,
         ) {
             Ok(Some(closed_meta)) => {
-                self.notify_segment_closed(closed_meta);
+                let update = self.enforce_cap_after_rollover(closed_meta);
+                self.notify_segment_closed(update);
             }
             Ok(None) => {}
             Err(error) => {
@@ -1971,10 +2301,91 @@ impl Files {
         }
     }
 
-    fn notify_segment_closed(&self, meta: SegmentMeta) {
+    fn enforce_cap_after_rollover(&mut self, closed_meta: SegmentMeta) -> SegmentUpdate {
+        let recorded_at = self.clock.timestamp().to_string();
+        let active_bytes = self.segments.active_bytes();
+        let outcome = match cap::enforce_cap_on_closed_segments(
+            &self.folder,
+            self.segments.completed_mut(),
+            active_bytes,
+            self.ancillary_bytes,
+            self.max_size,
+            &recorded_at,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(%error, "Run trace cap eviction failed at segment boundary");
+                cap::CapOutcome::default()
+            }
+        };
+        if !outcome.updated_segments.is_empty() || !outcome.removed_segment_ids.is_empty() {
+            self.cap_mutated = true;
+        }
+        if !outcome.gaps.is_empty() {
+            self.gap_state.lock().extend(outcome.gaps.iter().cloned());
+        }
+        let mut upserted = Vec::new();
+        let closed_removed = outcome
+            .removed_segment_ids
+            .contains(&closed_meta.segment_id);
+        let closed_updated = outcome
+            .updated_segments
+            .iter()
+            .any(|seg| seg.segment_id == closed_meta.segment_id);
+        if !closed_removed && !closed_updated {
+            upserted.push(closed_meta);
+        }
+        upserted.extend(outcome.updated_segments);
+        SegmentUpdate {
+            upserted,
+            removed_ids: outcome.removed_segment_ids,
+            gaps: outcome.gaps,
+        }
+    }
+
+    fn finalize_for_end_entry(&mut self, batch: &mut WriteBatch) -> io::Result<EndTraceSnapshot> {
+        self.segments.close_active_for_end()?;
+        batch.segments_touched = false;
+        if !self.segments.completed().is_empty() {
+            let recorded_at = self.clock.timestamp().to_string();
+            match cap::enforce_cap_on_closed_segments(
+                &self.folder,
+                self.segments.completed_mut(),
+                0,
+                self.ancillary_bytes,
+                self.max_size,
+                &recorded_at,
+            ) {
+                Ok(outcome) => {
+                    if !outcome.updated_segments.is_empty()
+                        || !outcome.removed_segment_ids.is_empty()
+                    {
+                        self.cap_mutated = true;
+                    }
+                    if !outcome.gaps.is_empty() {
+                        self.gap_state.lock().extend(outcome.gaps);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Run trace cap eviction failed at Run end");
+                }
+            }
+        }
+        let mut gap_state = self.gap_state.lock();
+        gap_state.close_low_storage();
+        let gaps = gap_state.snapshot();
+        drop(gap_state);
+        Ok(EndTraceSnapshot {
+            segments: self.segments.completed().to_vec(),
+            gaps,
+            cap_mutated: self.cap_mutated,
+        })
+    }
+
+    fn notify_segment_closed(&self, update: SegmentUpdate) {
         if let Some(on_closed) = &self.on_segment_closed {
             let _entered = self.runtime.as_ref().map(tokio::runtime::Handle::enter);
-            on_closed.call(meta);
+            on_closed.call(update);
         }
     }
 
@@ -1985,7 +2396,7 @@ impl Files {
         line: &[u8],
         written: Option<oneshot::Sender<io::Result<()>>>,
     ) {
-        if self.stopped_local || self.stopped.load(Ordering::Acquire) {
+        if self.actor_state == ActorTraceState::Stopped || self.stopped.load(Ordering::Acquire) {
             if let Some(written) = written {
                 let _ = written.send(Ok(()));
             }
@@ -2008,6 +2419,9 @@ impl Files {
         match self.append(log, line) {
             Ok(()) => {
                 batch.pending_lines[at] = batch.pending_lines[at].saturating_add(1);
+                self.ancillary_bytes = self
+                    .ancillary_bytes
+                    .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
             }
             Err(error) => {
                 tracing::warn!(%error, file = log.file(), "the Run trace cannot be written");
@@ -2039,7 +2453,7 @@ impl Files {
         if batch.segments_failed.is_some() {
             self.segments.discard_current();
         }
-        if self.stopped_local {
+        if self.actor_state == ActorTraceState::Stopped {
             self.stop_info
                 .get()
                 .cloned()
@@ -2114,7 +2528,7 @@ impl Files {
     /// diagnostic file handles so no later diagnostic entry is written
     /// (ADRs 0031 and 0122). Essential WARC output is unaffected.
     fn stop_now(&mut self, folder: &Path, reason: &str, stopped_at: String) -> TraceStopped {
-        self.stopped_local = true;
+        self.actor_state = ActorTraceState::Stopped;
         let mut files = BTreeMap::new();
         for log in Log::ALL {
             let at = log.at();
@@ -2124,6 +2538,24 @@ impl Files {
         }
         if let Some((name, count)) = self.segments.stop_and_close() {
             files.insert(name, count);
+        }
+        let stop_gap_reason = match reason {
+            "storage_critical" => Some(TraceGapReason::CriticalStorage),
+            "write_failed" => Some(TraceGapReason::WriteFailed),
+            _ => None,
+        };
+        if let Some(gap_reason) = stop_gap_reason {
+            let at = self.segments.last_seq().saturating_add(1);
+            let mut gap_state = self.gap_state.lock();
+            gap_state.close_low_storage();
+            gap_state.push(TraceGap {
+                from_seq: at,
+                to_seq: at,
+                reason: gap_reason,
+                dropped_entries: None,
+                evicted_bytes: None,
+                recorded_at: (!stopped_at.is_empty()).then(|| stopped_at.clone()),
+            });
         }
         let info = TraceStopped {
             mark: "no_trace".to_owned(),

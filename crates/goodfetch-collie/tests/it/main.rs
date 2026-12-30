@@ -192,6 +192,7 @@ mod storage;
 #[cfg(target_os = "linux")]
 mod threads;
 mod tls;
+mod trace_retention;
 #[cfg(unix)]
 mod turns;
 mod upgrade_files;

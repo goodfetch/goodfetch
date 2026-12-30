@@ -10,12 +10,13 @@
 
 use std::sync::Arc;
 
-use goodfetch_protocol::audit::PRIVATE_ADDRESSES_ALLOWED;
+use goodfetch_protocol::audit::{FEATURE_SWITCHED_OFF, PRIVATE_ADDRESSES_ALLOWED};
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
 use goodfetch_protocol::egress::EGRESS_PRIVATE_RANGES;
 use goodfetch_protocol::engine::{ENGINE_INFO, EngineInfo, EngineInfoParams};
 use goodfetch_protocol::plugin::setup::{PLUGIN_SETUP, PluginSetupParams, PluginSetupResult};
 use goodfetch_protocol::politeness::{POLITENESS_SHARING, POLITENESS_WEAKENED};
+use goodfetch_protocol::run_trace::TRACE_KEEP;
 use goodfetch_protocol::security::SECURITY_CONTROLS;
 
 use crate::call_error::CallError;
@@ -105,7 +106,8 @@ pub(crate) fn contribution_sharing(effects: &Effects) -> Contribution {
             &POLITENESS_SHARING,
             &POLITENESS_WEAKENED,
             POLITENESS_SHARING.default,
-        );
+        )
+        .with_recorded_weakening(&TRACE_KEEP, &FEATURE_SWITCHED_OFF, TRACE_KEEP.default);
     crate::control_state::ENGINE_CONTROL_STORES
         .iter()
         .fold(contribution, |contribution, &(store, mode)| {

@@ -59,6 +59,9 @@ pub struct SegmentMeta {
     pub bytes: u64,
     /// Whether this segment has been closed/rolled over.
     pub closed: bool,
+    /// Whether this segment contains any visual frame records or artifacts
+    /// (used by video-first `trace.max_size` eviction).
+    pub has_frames: bool,
 }
 
 /// Binary or JSON artifact stored inline inside a Timeline segment entry so
@@ -261,6 +264,7 @@ struct OpenSegment {
 /// Single buffered segment writer owned by the Run trace actor (`Files`).
 pub(super) struct SegmentWriter {
     next_segment_id: u64,
+    segment_max_bytes: u64,
     initialized: bool,
     first_open_tried: bool,
     current: Option<OpenSegment>,
@@ -269,15 +273,34 @@ pub(super) struct SegmentWriter {
 }
 
 impl SegmentWriter {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(segment_max_bytes: u64) -> Self {
         Self {
             next_segment_id: 1,
+            segment_max_bytes,
             initialized: false,
             first_open_tried: false,
             current: None,
             completed: Vec::new(),
             total_lines: 0,
         }
+    }
+
+    pub(super) fn completed(&self) -> &[SegmentMeta] {
+        &self.completed
+    }
+
+    pub(super) fn completed_mut(&mut self) -> &mut Vec<SegmentMeta> {
+        &mut self.completed
+    }
+
+    pub(super) fn active_bytes(&self) -> u64 {
+        self.current.as_ref().map_or(0, |open| open.meta.bytes)
+    }
+
+    pub(super) fn last_seq(&self) -> u64 {
+        let active = self.current.as_ref().map_or(0, |open| open.meta.last_seq);
+        let closed = self.completed.last().map_or(0, |seg| seg.last_seq);
+        active.max(closed)
     }
 
     /// Scans `<run_folder>/trace/` once on first write so a resumed Run opens
@@ -298,23 +321,33 @@ impl SegmentWriter {
         }
         let trace_dir = run_folder.join("trace");
         if let Ok(entries) = std::fs::read_dir(&trace_dir) {
-            let mut max_id = 0_u64;
+            let mut prior: Vec<(u64, String, std::path::PathBuf, u64)> = Vec::new();
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str()
                     && let Some(id) = parse_segment_id(name)
                 {
-                    max_id = max_id.max(id);
+                    let bytes = entry.metadata().map_or(0, |m| m.len());
+                    prior.push((id, segment_filename(id), entry.path(), bytes));
                 }
             }
-            if max_id > 0 {
+            prior.sort_by_key(|(id, _, _, _)| *id);
+            if let Some(&(max_id, _, _, _)) = prior.last() {
                 self.next_segment_id = max_id.saturating_add(1);
+                for (segment_id, filename, path, bytes) in prior {
+                    let meta = scan_closed_segment_meta(segment_id, filename, &path, bytes);
+                    self.completed.push(meta);
+                }
             }
         }
     }
 
     /// Appends one masked JSONL `line` for `seq`, rolling over to a new
-    /// segment when the active segment would exceed [`SEGMENT_MAX_BYTES`].
+    /// segment when the active segment would exceed `self.segment_max_bytes`.
     /// Returns `Some(closed_meta)` if a segment rolled over and closed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal writer helper avoiding temporary state structs on hot append path"
+    )]
     pub(super) fn append(
         &mut self,
         run_folder: &Path,
@@ -323,12 +356,13 @@ impl SegmentWriter {
         dir_tried: &mut bool,
         seq: u64,
         line: &[u8],
+        has_frames: bool,
     ) -> io::Result<Option<SegmentMeta>> {
         let mut rolled = None;
         let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
         if let Some(open) = &self.current
             && open.meta.entry_count > 0
-            && open.meta.bytes.saturating_add(line_len) > SEGMENT_MAX_BYTES
+            && open.meta.bytes.saturating_add(line_len) > self.segment_max_bytes
         {
             let mut old = self.current.take().expect("invariant: checked Some above");
             old.writer.flush()?;
@@ -365,6 +399,7 @@ impl SegmentWriter {
                     entry_count: 0,
                     bytes: 0,
                     closed: false,
+                    has_frames: false,
                 },
                 writer: BufWriter::with_capacity(BUFFER, file),
             });
@@ -381,8 +416,22 @@ impl SegmentWriter {
         open.meta.last_seq = seq;
         open.meta.entry_count = open.meta.entry_count.saturating_add(1);
         open.meta.bytes = open.meta.bytes.saturating_add(line_len);
+        open.meta.has_frames |= has_frames;
         self.total_lines = self.total_lines.saturating_add(1);
         Ok(rolled)
+    }
+
+    /// Flushes and closes the active segment into `completed` at Run end so
+    /// cap eviction evaluates every segment written during the Run.
+    pub(super) fn close_active_for_end(&mut self) -> io::Result<()> {
+        if let Some(mut open) = self.current.take() {
+            open.writer.flush()?;
+            if open.meta.entry_count > 0 {
+                open.meta.closed = true;
+                self.completed.push(open.meta);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn flush(&mut self) -> io::Result<()> {
@@ -418,5 +467,50 @@ impl SegmentWriter {
             out.push(open.meta.clone());
         }
         Ok(out)
+    }
+}
+
+/// Scans an existing closed segment file discovered on Run resume so cap
+/// eviction can strip frames or evict older epochs accurately.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the RunTrace blocking actor thread only on resumed Runs with prior segments"
+)]
+fn scan_closed_segment_meta(
+    segment_id: u64,
+    filename: String,
+    path: &Path,
+    bytes: u64,
+) -> SegmentMeta {
+    use std::io::{BufRead as _, BufReader};
+
+    let mut first_seq = 0_u64;
+    let mut last_seq = 0_u64;
+    let mut entry_count = 0_u64;
+    let mut has_frames = false;
+    if let Ok(file) = File::open(path) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(record) = serde_json::from_str::<TimelineRecord>(&line) {
+                if entry_count == 0 {
+                    first_seq = record.seq;
+                }
+                last_seq = last_seq.max(record.seq);
+                entry_count = entry_count.saturating_add(1);
+                has_frames |= record.kind == TimelineKind::Frame || record.frame.is_some();
+            }
+        }
+    }
+    SegmentMeta {
+        segment_id,
+        filename,
+        first_seq,
+        last_seq,
+        entry_count,
+        bytes,
+        closed: true,
+        has_frames,
     }
 }

@@ -369,8 +369,12 @@ path = "crates/goodfetch-engine/src/run_trace.rs"
 how = "masked: the Run trace's one writer: the request log's lines and the Provenance log's pass through the Run's `Mask`, `Scope::KeptOutput`; the CDP command log's hold each command's method alone"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/run_trace/cap.rs"
+how = "masked: `write_lines_atomically` rewrites only already-masked `trace/segment-NNNNNN.jsonl` lines (stripping frames or trimming oldest entries under `trace.max_size`) via `tempfile::Builder::tempfile_in` and `durable::persist`, never introducing a resolved Secret value"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/run_trace/index.rs"
-how = "holds no value: `trace_segments` holds only segment numbers, fixed `trace/segment-NNNNNN.jsonl` filenames, sequence bounds, counts, byte lengths and closed flags; `trace_meta` holds only `trace.keep` policy and optional `no_trace` mark, bounded reason (`never`, `storage_critical`, `write_failed`), folder path and UTC timestamp, never a resolved Secret value"
+how = "holds no value: `trace_segments` holds only segment numbers, fixed `trace/segment-NNNNNN.jsonl` filenames, sequence bounds, counts, byte lengths, frame flags and closed flags; `trace_gaps` holds only sequence bounds, bounded gap reasons, counts, byte counts and UTC timestamps; `trace_meta` holds only `trace.keep` policy, retention/takeover/effect flags and optional `no_trace` mark, bounded reason, folder path and UTC timestamp, never a resolved Secret value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace/segments.rs"

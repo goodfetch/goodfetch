@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use goodfetch_protocol::home::{RUN_TRACE_REQUESTS, RUN_TRACE_STOPPED};
 use goodfetch_protocol::run_trace::{
     NoTraceMark, RunTimelineResult, TIMELINE_PAGE_DEFAULT, TIMELINE_PAGE_MAX, TimelineKind,
-    TimelineStep,
+    TimelineStep, TraceGap, TraceGapReason,
 };
 use serde_json::Value;
 
@@ -245,6 +245,8 @@ pub struct TimelineRead<'a> {
     pub run_folder: &'a Path,
     /// Segments already indexed in `trace_segments`.
     pub indexed_segments: &'a [SegmentMeta],
+    /// Gaps already indexed in `trace_gaps` or observed on the live Run.
+    pub indexed_gaps: &'a [TraceGap],
     /// Optional `no_trace` mark from `trace_meta` or live `RunTrace`.
     pub no_trace: Option<NoTraceMark>,
     /// Whether the Run has ended (or has no live writer).
@@ -257,6 +259,46 @@ pub struct TimelineRead<'a> {
     pub kinds: Option<&'a [TimelineKind]>,
 }
 
+fn merge_gaps(
+    indexed: &[TraceGap],
+    no_trace: Option<&NoTraceMark>,
+    last_step_id: u64,
+) -> Vec<TraceGap> {
+    let mut gaps: Vec<TraceGap> = indexed.to_vec();
+    if let Some(mark) = no_trace {
+        let stop_reason = match mark.reason.as_str() {
+            "storage_critical" => Some(TraceGapReason::CriticalStorage),
+            "write_failed" => Some(TraceGapReason::WriteFailed),
+            _ => None,
+        };
+        if let Some(reason) = stop_reason
+            && !gaps.iter().any(|g| g.reason == reason)
+        {
+            let at = last_step_id.saturating_add(1);
+            gaps.push(TraceGap {
+                from_seq: at,
+                to_seq: at,
+                reason,
+                dropped_entries: None,
+                evicted_bytes: None,
+                recorded_at: mark.stopped_at.clone(),
+            });
+        }
+    }
+    gaps.sort_by(|left, right| {
+        left.from_seq
+            .cmp(&right.from_seq)
+            .then_with(|| left.to_seq.cmp(&right.to_seq))
+            .then_with(|| left.reason.cmp(&right.reason))
+    });
+    gaps.dedup_by(|left, right| {
+        left.from_seq == right.from_seq
+            && left.to_seq == right.to_seq
+            && left.reason == right.reason
+    });
+    gaps
+}
+
 /// Reads one paged slice of the Run's Timeline from segments + `requests.jsonl`.
 ///
 /// # Errors
@@ -265,11 +307,12 @@ pub struct TimelineRead<'a> {
 pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
     let no_trace = args.no_trace.or_else(|| read_stopped_mark(args.run_folder));
     if let Some(mark) = &no_trace
-        && mark.reason == "never"
+        && matches!(mark.reason.as_str(), "never" | "not_needed")
     {
         return Ok(RunTimelineResult {
             no_trace: Some(mark.clone()),
             steps: Vec::new(),
+            gaps: Vec::new(),
             next_after: None,
             ended: true,
         });
@@ -346,10 +389,12 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
         None
     };
     let ended = !has_more && args.run_ended;
+    let gaps = merge_gaps(args.indexed_gaps, no_trace.as_ref(), last_step_id);
 
     Ok(RunTimelineResult {
         no_trace,
         steps: matched,
+        gaps,
         next_after,
         ended,
     })

@@ -909,6 +909,7 @@ impl Effects {
             }
         };
         if let Ok(ref opened) = answer {
+            run.trace.mark_effect();
             let outcome = match opened {
                 EffectOpened::Perform { .. } => "perform",
                 EffectOpened::Journal { .. } => "journal",

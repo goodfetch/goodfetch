@@ -86,7 +86,13 @@ fn is_root(dir: &Path) -> bool {
 async fn checkpoint_and_trace(client: &mut super::super::Client, run_id: &str) -> (String, String) {
     client.send(&[hello("collie", "0.1")]).await;
     client.next().await;
-    call(client, 1, "run.start", json!({ "run_id": run_id })).await;
+    call(
+        client,
+        1,
+        "run.start",
+        json!({ "run_id": run_id, "settings": { "trace": { "keep": "always" } } }),
+    )
+    .await;
     call(client, 2, "test.record_trace", json!({ "run_id": run_id })).await;
     let checkpoint = call(client, 3, "run.checkpoint", json!({ "run_id": run_id })).await;
     assert!(checkpoint.get("result").is_some(), "{checkpoint}");

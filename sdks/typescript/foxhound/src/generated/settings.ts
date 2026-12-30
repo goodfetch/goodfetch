@@ -691,6 +691,7 @@ const SPELLING: Spelling = {
   trace: ["trace", {
     frameInterval: "frame_interval",
     keep: "keep",
+    maxSize: "max_size",
   }],
   usage: ["usage", {
     ledgerReadInterval: "ledger_read_interval",

@@ -77,21 +77,22 @@ impl LatestFrame {
 
     /// Whether Live view should copy its current screencast frame into this
     /// slot for Timeline reuse. Returns `false` with zero lock or allocation
-    /// when `trace.keep: never` or tracing has stopped.
+    /// when `trace.keep: never`, tracing has stopped, or trace storage is at
+    /// `low`.
     #[must_use]
     pub(crate) fn is_active(&self) -> bool {
         self.inner
             .as_ref()
-            .is_some_and(|inner| inner.trace.is_timeline_active())
+            .is_some_and(|inner| inner.trace.is_frames_active())
     }
 
     /// Records the latest Base64 JPEG frame produced by Live view's
-    /// screencast for this tab. No-op when disabled or tracing stopped.
+    /// screencast for this tab. No-op when disabled, stopped, or low storage.
     pub(crate) fn record(&self, jpeg_base64: Arc<str>) {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
-        if !inner.trace.is_timeline_active() {
+        if !inner.trace.is_frames_active() {
             return;
         }
         *inner.slot.lock() = Some((inner.clock.now(), jpeg_base64));
@@ -116,7 +117,7 @@ impl LatestFrame {
         not_before: Option<Instant>,
     ) -> Option<Arc<str>> {
         let inner = self.inner.as_ref()?;
-        if !inner.trace.is_timeline_active() {
+        if !inner.trace.is_frames_active() {
             return None;
         }
         let guard = inner.slot.lock();
@@ -218,6 +219,8 @@ impl TraceCaptureStage {
     /// screencast frame captured at or after `not_before`, never a stale
     /// pre-action frame) and a `DOMSnapshot.captureSnapshot` on `driver`,
     /// returning empty artifacts immediately if tracing stopped meanwhile.
+    /// At `low` storage, skips frame capture while still capturing the DOM
+    /// snapshot (ADRs 0031 and 0122).
     pub(crate) async fn capture_step(
         &self,
         driver: &PageDriver,
@@ -228,10 +231,15 @@ impl TraceCaptureStage {
             return CapturedStep::default();
         }
         let cdp = CdpPage::of(driver);
-        let (frame_b64, dom_bytes) = tokio::join!(
-            cdp.capture_trace_frame(Some(latest), ACTION_FRAME_REUSE_AGE, Some(not_before)),
-            cdp.capture_dom_snapshot(),
-        );
+        let (frame_b64, dom_bytes) = if self.trace.is_frames_active() {
+            tokio::join!(
+                cdp.capture_trace_frame(Some(latest), ACTION_FRAME_REUSE_AGE, Some(not_before)),
+                cdp.capture_dom_snapshot(),
+            )
+        } else {
+            self.trace.note_low_storage_frame_skipped(None);
+            (None, cdp.capture_dom_snapshot().await)
+        };
         let frame =
             frame_b64.and_then(|b64| StoredArtifact::from_base64("image/jpeg", b64.to_string()));
         let dom_snapshot = dom_bytes
@@ -299,6 +307,10 @@ impl TraceCaptureStage {
         if !self.trace.is_timeline_active() {
             return;
         }
+        if !self.trace.is_frames_active() {
+            self.trace.note_low_storage_frame_skipped(None);
+            return;
+        }
         let reuse_age = self.trace.frame_interval().max(ACTION_FRAME_REUSE_AGE);
         let Some(frame_b64) = CdpPage::of(driver)
             .capture_trace_frame(Some(latest), reuse_age, None)
@@ -322,19 +334,28 @@ impl TraceCaptureStage {
 
     /// Captures frame + DOM snapshot for the engine's `TracePageCapturer`
     /// hook on declared Effects (`effect.open` / `effect.close`), rejecting
-    /// screencast frames older than `not_before`.
+    /// screencast frames older than `not_before`. Skips frame capture at `low`
+    /// storage while preserving DOM snapshot capture (ADRs 0031 and 0122).
     pub(crate) async fn capture_for_effect(
         driver: &PageDriver,
         latest: &LatestFrame,
         not_before: Instant,
         page_id: &PageId,
         url: Option<String>,
+        capture_frame: bool,
     ) -> CapturedTracePage {
         let cdp = CdpPage::of(driver);
-        let (frame_jpeg_base64, dom_snapshot_json) = tokio::join!(
-            cdp.capture_trace_frame(Some(latest), ACTION_FRAME_REUSE_AGE, Some(not_before)),
-            cdp.capture_dom_snapshot(),
-        );
+        let (frame_jpeg_base64, dom_snapshot_json) = if capture_frame {
+            tokio::join!(
+                cdp.capture_trace_frame(Some(latest), ACTION_FRAME_REUSE_AGE, Some(not_before)),
+                cdp.capture_dom_snapshot(),
+            )
+        } else {
+            if let Some(inner) = latest.inner.as_ref() {
+                inner.trace.note_low_storage_frame_skipped(None);
+            }
+            (None, cdp.capture_dom_snapshot().await)
+        };
         CapturedTracePage {
             page_id: Some(page_id.0.clone()),
             url,

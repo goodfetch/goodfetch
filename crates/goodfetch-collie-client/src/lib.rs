@@ -117,8 +117,8 @@ pub use goodfetch_protocol::page::tables::{
 pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex, ResponseRedirect};
 pub use goodfetch_protocol::run::{HumanPause, RecordingSaved};
 pub use goodfetch_protocol::run_trace::{
-    NoTraceMark, RunTimelineParams, RunTimelineResult, TimelineArtifact, TimelineKind,
-    TimelineStep, TraceKeep, TraceSaved, TraceStepArtifact,
+    DEFAULT_TRACE_MAX_SIZE, NoTraceMark, RunTimelineParams, RunTimelineResult, TimelineArtifact,
+    TimelineKind, TimelineStep, TraceGap, TraceGapReason, TraceKeep, TraceSaved, TraceStepArtifact,
 };
 pub use handler::{HandlerCall, HandlerRequests};
 pub use handlerless::HandlerlessStart;

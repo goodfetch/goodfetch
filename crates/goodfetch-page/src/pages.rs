@@ -321,6 +321,7 @@ impl goodfetch_engine::TracePageCapturer for PageTraceCapturer {
             let (page_id, page) = sessions.active_page_for_run(&run_id)?;
             let url = page.owner.current_url();
             let not_before = page.clock.now();
+            let capture_frame = page.latest_frame.is_active();
             Some(
                 crate::cdp::TraceCaptureStage::capture_for_effect(
                     &page.driver,
@@ -328,6 +329,7 @@ impl goodfetch_engine::TracePageCapturer for PageTraceCapturer {
                     not_before,
                     &page_id,
                     url,
+                    capture_frame,
                 )
                 .await,
             )

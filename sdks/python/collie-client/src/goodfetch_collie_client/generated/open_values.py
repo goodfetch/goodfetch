@@ -236,6 +236,21 @@ A value this package does not know, which a newer engine may send, is kept as re
 Experimental: outside semver until it is promoted (ADR 0030).
 """
 
+TraceGapReason: TypeAlias = Literal["frames_evicted", "segments_evicted", "oversized_entry", "low_storage", "critical_storage", "write_failed"] | str
+"""Why a Timeline range is missing or degraded (ADRs 0031 and 0122).
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `frames_evicted`: Oldest frames were evicted under `trace.max_size` while non-frame steps stayed.
+- `segments_evicted`: Oldest diagnostic segments were evicted because non-video data alone exceeded `trace.max_size`.
+- `oversized_entry`: One diagnostic entry or artifact exceeded the cap and was truncated or omitted.
+- `low_storage`: Visual frames stopped at the `low` storage level while snapshots and network continued.
+- `critical_storage`: Diagnostic tracing stopped at the `critical` storage level.
+- `write_failed`: Diagnostic tracing stopped after a storage write failure.
+
+Experimental: outside semver until it is promoted (ADR 0030).
+"""
+
 TriggerInvalidReason: TypeAlias = Literal["unknown_field", "out_of_range", "bad_step", "bad_macro", "field_count", "other"] | str
 """Why a trigger does not parse.
 

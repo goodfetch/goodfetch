@@ -34195,6 +34195,14 @@
           "description": "True when no steps remain.",
           "type": "boolean"
         },
+        "gaps": {
+          "arrived_in": "0.1",
+          "description": "Missing or degraded ranges (cap eviction, oversized entry, storage pressure, write failure).",
+          "items": {
+            "$ref": "#/$defs/TraceGap"
+          },
+          "type": "array"
+        },
         "next_after": {
           "arrived_in": "0.1",
           "description": "Cursor for the next page.",
@@ -42763,6 +42771,100 @@
         "y"
       ],
       "type": "object"
+    },
+    "TraceGap": {
+      "description": "Missing or degraded Timeline range recorded at segment eviction, oversized\nentry bounding, storage pressure, or diagnostic write failure (ADRs 0031 and 0122).",
+      "properties": {
+        "dropped_entries": {
+          "arrived_in": "0.1",
+          "description": "Optional count of dropped frames or entries in this gap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "evicted_bytes": {
+          "arrived_in": "0.1",
+          "description": "Optional count of diagnostic bytes reclaimed or omitted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "from_seq": {
+          "arrived_in": "0.1",
+          "description": "Inclusive first missing or affected Timeline sequence position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/TraceGapReason",
+          "arrived_in": "0.1",
+          "description": "Why this range is missing or degraded."
+        },
+        "recorded_at": {
+          "arrived_in": "0.1",
+          "description": "Optional RFC 3339 UTC timestamp when this gap was recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to_seq": {
+          "arrived_in": "0.1",
+          "description": "Inclusive last missing or affected Timeline sequence position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "from_seq",
+        "to_seq",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "TraceGapReason": {
+      "description": "Why a Timeline range is missing or degraded (ADRs 0031 and 0122).",
+      "oneOf": [
+        {
+          "const": "frames_evicted",
+          "description": "Oldest frames were evicted under `trace.max_size` while non-frame steps stayed.",
+          "type": "string"
+        },
+        {
+          "const": "segments_evicted",
+          "description": "Oldest diagnostic segments were evicted because non-video data alone exceeded `trace.max_size`.",
+          "type": "string"
+        },
+        {
+          "const": "oversized_entry",
+          "description": "One diagnostic entry or artifact exceeded the cap and was truncated or omitted.",
+          "type": "string"
+        },
+        {
+          "const": "low_storage",
+          "description": "Visual frames stopped at the `low` storage level while snapshots and network continued.",
+          "type": "string"
+        },
+        {
+          "const": "critical_storage",
+          "description": "Diagnostic tracing stopped at the `critical` storage level.",
+          "type": "string"
+        },
+        {
+          "const": "write_failed",
+          "description": "Diagnostic tracing stopped after a storage write failure.",
+          "type": "string"
+        }
+      ],
+      "open": true
     },
     "TraceSaveAsParams": {
       "additionalProperties": false,
@@ -69499,6 +69601,31 @@
         ]
       },
       "weakens": true
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 1073741824,
+      "deprecated": null,
+      "description": "Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.",
+      "fixed_for_run": false,
+      "name": "trace.max_size",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
     },
     {
       "arrived_in": "0.1",

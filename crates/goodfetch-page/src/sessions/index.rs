@@ -855,6 +855,7 @@ impl LiveViewControlObserver for SessionControlObserver {
     fn control_taken(&self, holder: &str) {
         if let Some(session) = self.0.upgrade() {
             session.live_view_control.take(holder, &session.pages);
+            session.record_live_view_takeover(holder);
         }
     }
 

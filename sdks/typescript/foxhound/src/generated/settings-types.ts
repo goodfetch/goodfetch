@@ -2065,6 +2065,12 @@ export interface FoxhoundSettings {
      * `trace.keep`.
      */
     readonly keep?: "when_needed" | "always" | "never";
+    /**
+     * Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.
+     *
+     * `trace.max_size`.
+     */
+    readonly maxSize?: number;
   };
   readonly wall?: {
     /**
@@ -4153,6 +4159,12 @@ export interface CrawlSettings {
      * `trace.keep`.
      */
     readonly keep?: "when_needed" | "always" | "never";
+    /**
+     * Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.
+     *
+     * `trace.max_size`.
+     */
+    readonly maxSize?: number;
   };
   readonly wall?: {
     /**

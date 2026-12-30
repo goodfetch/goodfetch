@@ -24,6 +24,7 @@ use goodfetch_protocol::run::{
     RunStarted, Tags,
 };
 use goodfetch_protocol::settings::WeakenedSetting;
+use goodfetch_protocol::storage::StorageLevel;
 use serde_json::json;
 
 use super::folder::{self, ChangedSetting, FixedSettings, Found, Recorded, RunRow, read_found};
@@ -88,6 +89,7 @@ pub(super) struct StartedActivation {
     pub(super) detached: bool,
     pub(super) timeout: Option<Duration>,
     pub(super) checkpoint_interval: Option<Duration>,
+    pub(super) initial_trace_storage: Option<StorageLevel>,
 }
 
 /// Disk-opened state of a resumed Run ready to go live in the registry.
@@ -112,6 +114,7 @@ pub(super) struct ResumedActivation {
     pub(super) detached: bool,
     pub(super) timeout: Option<Duration>,
     pub(super) checkpoint_interval: Option<Duration>,
+    pub(super) initial_trace_storage: Option<StorageLevel>,
 }
 
 /// Inputs that build a [`Disk`].
@@ -393,15 +396,26 @@ impl Disk {
     }
 
     /// The first of `folders` whose filesystem is at `critical` now, read
-    /// afresh rather than from the last sample (ADR 0122), with it.
-    async fn critical_among(
+    /// afresh rather than from the last sample (ADR 0122), alongside the
+    /// initial storage level of this Run's trace folder (`<folder>/trace`,
+    /// falling back to `<folder>`) in the same blocking call.
+    async fn check_storage(
         &self,
         governor: &Governor,
         folders: Vec<PathBuf>,
-    ) -> Option<(PathBuf, Filesystem)> {
+    ) -> (Option<(PathBuf, Filesystem)>, Option<StorageLevel>) {
         let governor = governor.clone();
+        let folder = self.folder.clone();
+        let trace_folder = folder.join("trace");
         self.owner
-            .blocking(move || critical_among(&governor, folders))
+            .blocking(move || {
+                let critical = critical_among(&governor, folders);
+                let trace_level = governor
+                    .storage_at(&trace_folder)
+                    .or_else(|| governor.storage_at(&folder))
+                    .map(|fs| fs.level);
+                (critical, trace_level)
+            })
             .await
     }
 
@@ -809,9 +823,9 @@ impl Opening {
             self.disk.listed_present().await?;
         }
         let essential = std::mem::take(&mut self.essential);
-        if let Some((folder, filesystem)) =
-            self.disk.critical_among(&self.governor, essential).await
-        {
+        let (critical, initial_trace_storage) =
+            self.disk.check_storage(&self.governor, essential).await;
+        if let Some((folder, filesystem)) = critical {
             return Err(StartError::ResourcesExhausted(Box::new(StorageExhausted {
                 run_id,
                 folder,
@@ -819,8 +833,15 @@ impl Opening {
             })));
         }
         let keys = Unlocked { secrets, key: None }.keys(&start.weakened);
-        self.begin(start, extra_limit_scopes, keys, row, syncing)
-            .await
+        self.begin(
+            start,
+            extra_limit_scopes,
+            keys,
+            row,
+            syncing,
+            initial_trace_storage,
+        )
+        .await
     }
 
     /// Refuses the start of the interrupted Run that a Limit stopped while
@@ -853,6 +874,7 @@ impl Opening {
         keys: Keys,
         mut row: RunRow,
         syncing: Syncing,
+        initial_trace_storage: Option<StorageLevel>,
     ) -> Result<Started, StartError> {
         let run_id = self.run_id.clone();
         self.disk.check_index().await?;
@@ -923,6 +945,7 @@ impl Opening {
                 detached,
                 timeout,
                 checkpoint_interval,
+                initial_trace_storage,
             })
             .await?;
         Ok(Started::New(run))
@@ -938,7 +961,7 @@ impl Opening {
         fixed: FixedSettings,
         durability: Durability,
         event: RunEvent,
-    ) -> Result<(Option<Lifecycle>, checkpoint::Held), RunError> {
+    ) -> Result<(Option<Lifecycle>, checkpoint::Held, Option<StorageLevel>), RunError> {
         let run_id = self.run_id.clone();
         if self
             .disk
@@ -955,8 +978,10 @@ impl Opening {
             _ => None,
         };
         let essential = std::mem::take(&mut self.essential);
-        let critical = self.disk.critical_among(&self.governor, essential).await;
-        self.host
+        let (critical, initial_trace_storage) =
+            self.disk.check_storage(&self.governor, essential).await;
+        let (decided, held) = self
+            .host
             .may_resume(MayResumeRequest {
                 run_id,
                 held,
@@ -965,7 +990,8 @@ impl Opening {
                 fixed,
                 event,
             })
-            .await
+            .await?;
+        Ok((decided, held, initial_trace_storage))
     }
 
     /// Takes the writer role of the Run, `held` as its state, or the
@@ -1126,7 +1152,7 @@ impl Opening {
             accept_plugin_change,
             accepted_by,
         } = resume;
-        let (decided, held) = self
+        let (decided, held, initial_trace_storage) = self
             .may_resume(
                 checkpoint.as_ref(),
                 expected,
@@ -1187,6 +1213,7 @@ impl Opening {
                 detached,
                 timeout,
                 checkpoint_interval,
+                initial_trace_storage,
             })
             .await?;
         Ok(Resumed::New {

@@ -296,6 +296,7 @@ sas_token = "env:EXAMPLE"
 
 [settings.trace]
 keep = "when_needed"
+max_size = 4
 frame_interval = 30000
 
 [settings.effect.output]

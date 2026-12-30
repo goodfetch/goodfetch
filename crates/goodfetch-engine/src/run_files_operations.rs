@@ -555,28 +555,30 @@ async fn run_timeline(
 ) -> Result<RunTimelineResult, CallError> {
     context.check_authority()?;
     let failed = |error: RunError| run_error(error, &context);
-    let (live_segments, live_no_trace, live_ended, live_folder) =
+    let (live_segments, live_gaps, live_no_trace, live_ended, live_folder) =
         if let Ok(live) = context.runs().live(params.run_id.clone()).await {
             let segments = live
                 .trace
                 .flush_segments_snapshot()
                 .await
                 .unwrap_or_default();
+            let gaps = live.trace.gaps_snapshot();
             (
                 segments,
+                gaps,
                 live.trace.no_trace_mark(),
                 false,
                 Some(live.identity.folder().to_owned()),
             )
         } else {
-            (Vec::new(), None, true, None)
+            (Vec::new(), Vec::new(), None, true, None)
         };
     let mut reader = context
         .runs()
         .reader(params.run_id.clone())
         .await
         .map_err(failed)?;
-    let (exists, lifecycle_ended, mut indexed, meta) = reader
+    let (exists, lifecycle_ended, mut indexed, mut indexed_gaps, meta) = reader
         .read(|connection| {
             let lifecycle: Option<String> = connection
                 .prepare_cached("SELECT lifecycle FROM run")?
@@ -587,8 +589,9 @@ async fn run_timeline(
                 .as_deref()
                 .is_some_and(|l| l != goodfetch_protocol::run::Lifecycle::Running.as_str());
             let segments = crate::run_trace::index::read_segments(connection)?;
-            let meta = crate::run_trace::index::read_meta(connection)?;
-            Ok((exists, lifecycle_ended, segments, meta))
+            let gaps = crate::run_trace::index::read_gaps(connection)?;
+            let meta = crate::run_trace::index::read_meta_full(connection)?;
+            Ok((exists, lifecycle_ended, segments, gaps, meta))
         })
         .await
         .map_err(failed)?;
@@ -604,7 +607,19 @@ async fn run_timeline(
             .map_err(failed)?,
     };
     indexed.extend(live_segments);
-    let no_trace = live_no_trace.or_else(|| meta.and_then(|(_, mark)| mark));
+    indexed_gaps.extend(live_gaps);
+    let no_trace = live_no_trace
+        .or_else(|| meta.as_ref().and_then(|record| record.no_trace.clone()))
+        .or_else(|| {
+            meta.as_ref()
+                .is_some_and(|record| !record.retained)
+                .then(|| goodfetch_protocol::run_trace::NoTraceMark {
+                    mark: "no_trace".to_owned(),
+                    reason: "not_needed".to_owned(),
+                    folder: None,
+                    stopped_at: None,
+                })
+        });
     let run_ended = live_ended && lifecycle_ended;
     let after = params.after;
     let limit = params.limit;
@@ -617,6 +632,7 @@ async fn run_timeline(
             crate::run_trace::timeline::read_timeline(crate::run_trace::TimelineRead {
                 run_folder: &read_folder,
                 indexed_segments: &indexed,
+                indexed_gaps: &indexed_gaps,
                 no_trace,
                 run_ended,
                 after,

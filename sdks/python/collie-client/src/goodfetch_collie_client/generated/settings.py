@@ -1820,6 +1820,12 @@ class ConnectionTraceSettings(TypedDict):
     `trace.keep`.
     """
 
+    max_size: NotRequired[int]
+    """Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.
+
+    `trace.max_size`.
+    """
+
 
 class ConnectionWallSettings(TypedDict):
     """The `wall` settings of `Settings`."""
@@ -3144,6 +3150,12 @@ class RunTraceSettings(TypedDict):
     """Controls Run trace retention (`when_needed`, `always`, `never`).
 
     `trace.keep`.
+    """
+
+    max_size: NotRequired[int]
+    """Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.
+
+    `trace.max_size`.
     """
 
 

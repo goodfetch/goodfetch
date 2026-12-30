@@ -1473,6 +1473,17 @@ async fn leave_unclean(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     folder: Some("runs/unclean/trace".to_owned()),
                     stopped_at: Some("2026-01-01T00:00:00Z".to_owned()),
                 }),
+            )?;
+            goodfetch_engine::run_trace::index::insert_gap(
+                connection,
+                &goodfetch_protocol::run_trace::TraceGap {
+                    from_seq: 1,
+                    to_seq: 2,
+                    reason: goodfetch_protocol::run_trace::TraceGapReason::FramesEvicted,
+                    dropped_entries: Some(2),
+                    evicted_bytes: Some(4096),
+                    recorded_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                },
             )
         })
         .await?;

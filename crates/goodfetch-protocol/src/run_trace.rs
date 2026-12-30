@@ -1,6 +1,6 @@
-//! A Run's trace copy and Timeline (ADRs 0031, 0102 and 0116): `run.trace`,
+//! A Run's trace copy and Timeline (ADRs 0031, 0102, 0116 and 0122): `run.trace`,
 //! `trace.save_as`, `trace.stream`, `run.timeline`, `trace.step_artifact`,
-//! and the trace settings `trace.keep` and `trace.frame_interval`.
+//! and the trace settings `trace.keep`, `trace.max_size`, and `trace.frame_interval`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -69,6 +69,28 @@ pub const TRACE_KEEP: Setting = Setting {
     clearable: false,
     authority: Authority::Every,
     weakens: Some(is_never),
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Default maximum total diagnostic Run trace bytes per Run (`trace.max_size`, 1 GiB).
+pub const DEFAULT_TRACE_MAX_SIZE: u64 = 1_073_741_824;
+
+fn one_gib() -> serde_json::Value {
+    serde_json::json!(DEFAULT_TRACE_MAX_SIZE)
+}
+
+/// `trace.max_size` (ADR 0031, ADR 0140).
+pub const TRACE_MAX_SIZE: Setting = Setting {
+    name: "trace.max_size",
+    description: "Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.",
+    kind: ValueKind::Count,
+    default: one_gib,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
     fixed_for_run: false,
     unbuilt: None,
     deprecated: None,
@@ -157,6 +179,100 @@ fn known_timeline_kinds<'de, D: Deserializer<'de>>(
         )),
         None => Ok(kinds),
     }
+}
+
+/// Why a Timeline range is missing or degraded (ADRs 0031 and 0122).
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("open" = true), transform = crate::open_value::known_members)]
+#[non_exhaustive]
+pub enum TraceGapReason {
+    /// Oldest frames were evicted under `trace.max_size` while non-frame steps stayed.
+    FramesEvicted,
+    /// Oldest diagnostic segments were evicted because non-video data alone exceeded `trace.max_size`.
+    SegmentsEvicted,
+    /// One diagnostic entry or artifact exceeded the cap and was truncated or omitted.
+    OversizedEntry,
+    /// Visual frames stopped at the `low` storage level while snapshots and network continued.
+    LowStorage,
+    /// Diagnostic tracing stopped at the `critical` storage level.
+    CriticalStorage,
+    /// Diagnostic tracing stopped after a storage write failure.
+    WriteFailed,
+    /// Unknown gap reason from a newer engine.
+    #[serde(untagged)]
+    #[schemars(skip)]
+    Unknown(UnknownValue),
+}
+
+impl TraceGapReason {
+    /// Known reasons in declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::FramesEvicted,
+        Self::SegmentsEvicted,
+        Self::OversizedEntry,
+        Self::LowStorage,
+        Self::CriticalStorage,
+        Self::WriteFailed,
+    ];
+
+    /// Its wire name.
+    #[must_use]
+    pub const fn as_str(&self) -> &str {
+        match self {
+            Self::FramesEvicted => "frames_evicted",
+            Self::SegmentsEvicted => "segments_evicted",
+            Self::OversizedEntry => "oversized_entry",
+            Self::LowStorage => "low_storage",
+            Self::CriticalStorage => "critical_storage",
+            Self::WriteFailed => "write_failed",
+            Self::Unknown(reason) => reason.as_str(),
+        }
+    }
+
+    /// Parses a wire name into a [`TraceGapReason`], preserving unknown values.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "frames_evicted" => Self::FramesEvicted,
+            "segments_evicted" => Self::SegmentsEvicted,
+            "oversized_entry" => Self::OversizedEntry,
+            "low_storage" => Self::LowStorage,
+            "critical_storage" => Self::CriticalStorage,
+            "write_failed" => Self::WriteFailed,
+            other => serde_json::from_value(serde_json::Value::String(other.to_owned()))
+                .unwrap_or(Self::SegmentsEvicted),
+        }
+    }
+}
+
+/// Missing or degraded Timeline range recorded at segment eviction, oversized
+/// entry bounding, storage pressure, or diagnostic write failure (ADRs 0031 and 0122).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceGap {
+    /// Inclusive first missing or affected Timeline sequence position.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub from_seq: u64,
+    /// Inclusive last missing or affected Timeline sequence position.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub to_seq: u64,
+    /// Why this range is missing or degraded.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: TraceGapReason,
+    /// Optional count of dropped frames or entries in this gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dropped_entries: Option<u64>,
+    /// Optional count of diagnostic bytes reclaimed or omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub evicted_bytes: Option<u64>,
+    /// Optional RFC 3339 UTC timestamp when this gap was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recorded_at: Option<String>,
 }
 
 /// Mark indicating a Run kept no trace.
@@ -291,6 +407,10 @@ pub struct RunTimelineResult {
     /// Ordered Timeline steps.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub steps: Vec<TimelineStep>,
+    /// Missing or degraded ranges (cap eviction, oversized entry, storage pressure, write failure).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub gaps: Vec<TraceGap>,
     /// Cursor for the next page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -517,7 +637,7 @@ pub const ENTRIES: Entries = Entries {
     error_codes: &[],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[TRACE_KEEP, TRACE_FRAME_INTERVAL],
+    settings: &[TRACE_KEEP, TRACE_MAX_SIZE, TRACE_FRAME_INTERVAL],
     hook_stages: &[],
     shared_type_values: &[],
 };

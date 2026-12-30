@@ -303,6 +303,7 @@ ids = []
 
 # Which of `run_trace`'s own modules may import which.
 [submodules.run_trace]
+cap = ["segments"]
 har = ["segments", "timeline"]
 index = ["segments"]
 segments = []

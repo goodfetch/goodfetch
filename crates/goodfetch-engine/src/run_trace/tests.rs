@@ -551,6 +551,7 @@ fn write_failure_on_threads_actor_spawns_on_stopped_safely_and_never_retries_or_
         work: work.clone(),
         logs_provenance: true,
         trace_keep: goodfetch_protocol::run_trace::TraceKeep::WhenNeeded,
+        max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
         frame_interval: std::time::Duration::from_secs(1),
         initial_seq: 1,
         mirror: None,
@@ -1196,6 +1197,7 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
     let page1 = super::read_timeline(super::TimelineRead {
         run_folder: env.folder(),
         indexed_segments: &indexed,
+        indexed_gaps: &[],
         no_trace: None,
         run_ended: true,
         after: None,
@@ -1219,6 +1221,7 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
     let page2 = super::read_timeline(super::TimelineRead {
         run_folder: env.folder(),
         indexed_segments: &indexed,
+        indexed_gaps: &[],
         no_trace: None,
         run_ended: true,
         after: page1.next_after,
@@ -1286,6 +1289,7 @@ fn trace_keep_never_writes_zero_files_and_marks_no_trace() {
         work: work.clone(),
         logs_provenance: true,
         trace_keep: TraceKeep::Never,
+        max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
         frame_interval: std::time::Duration::from_secs(1),
         initial_seq: 1,
         mirror: None,
@@ -1320,6 +1324,7 @@ fn trace_keep_never_writes_zero_files_and_marks_no_trace() {
     let timeline = super::read_timeline(super::TimelineRead {
         run_folder: env.folder(),
         indexed_segments: &[],
+        indexed_gaps: &[],
         no_trace: trace.no_trace_mark(),
         run_ended: true,
         after: None,
@@ -1379,6 +1384,7 @@ fn dom_snapshot_secret_masking_preserves_valid_base64_and_digest() {
     let timeline = super::read_timeline(super::TimelineRead {
         run_folder: env.folder(),
         indexed_segments: &[],
+        indexed_gaps: &[],
         no_trace: None,
         run_ended: true,
         after: None,
@@ -1428,6 +1434,7 @@ fn live_timeline_pagination_stays_stable_with_interleaved_request_log() {
         let first = super::read_timeline(super::TimelineRead {
             run_folder: env.folder(),
             indexed_segments: &[],
+            indexed_gaps: &[],
             no_trace: None,
             run_ended: false,
             after: None,
@@ -1456,6 +1463,7 @@ fn live_timeline_pagination_stays_stable_with_interleaved_request_log() {
         let second = super::read_timeline(super::TimelineRead {
             run_folder: env.folder(),
             indexed_segments: &[],
+            indexed_gaps: &[],
             no_trace: None,
             run_ended: false,
             after: Some(first.steps[1].step_id),
@@ -1517,6 +1525,7 @@ fn append_mirrored_rewrites_seq_preventing_artifact_handle_collisions() {
     let timeline = super::read_timeline(super::TimelineRead {
         run_folder: env.folder(),
         indexed_segments: &[],
+        indexed_gaps: &[],
         no_trace: None,
         run_ended: true,
         after: None,
@@ -1540,4 +1549,439 @@ fn append_mirrored_rewrites_seq_preventing_artifact_handle_collisions() {
         .expect("mirrored artifact must resolve");
     assert_eq!(got1, local_bytes);
     assert_eq!(got2, mirrored_bytes);
+}
+
+#[test]
+fn size_cap_evicts_oldest_frames_first_preserving_snapshots_and_network_with_gap_marks() {
+    use goodfetch_protocol::home::RUN_TRACE_PLAN;
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceGapReason, TraceKeep};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let work = CountedWork::default();
+    let max_size = 16 * 1024;
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: work.clone(),
+        logs_provenance: true,
+        trace_keep: TraceKeep::Always,
+        max_size,
+        frame_interval: std::time::Duration::from_secs(1),
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+
+    let big_frame = super::StoredArtifact::from_bytes("image/jpeg", &vec![0xaa_u8; 3_000]);
+    let small_dom = super::StoredArtifact::from_bytes(
+        "application/json",
+        br#"{"documents":[{"strings":["snapshot-kept"]}]}"#,
+    );
+
+    let end_snapshot = goodfetch_test_support::runtime().block_on(async {
+        // Required Plan-only evidence stays outside the diagnostic cap.
+        trace
+            .record_plan(
+                &json!({ "version": 1, "steps": ["checkout"], "secret": "pa ss\"w/rd>?9~" }),
+            )
+            .await
+            .unwrap();
+
+        for i in 0..8_u32 {
+            trace
+                .timeline_append(super::TimelineRecord {
+                    page_id: Some("p1".to_owned()),
+                    name: Some("frame".to_owned()),
+                    frame: Some(big_frame.clone()),
+                    ..super::TimelineRecord::new(TimelineKind::Frame)
+                })
+                .await
+                .unwrap();
+            trace
+                .timeline_append(super::TimelineRecord {
+                    page_id: Some("p1".to_owned()),
+                    name: Some(format!("click-{i}")),
+                    dom_snapshot: Some(small_dom.clone()),
+                    frame: Some(big_frame.clone()),
+                    ..super::TimelineRecord::new(TimelineKind::Action)
+                })
+                .await
+                .unwrap();
+            trace
+                .timeline_append(super::TimelineRecord {
+                    page_id: Some("p1".to_owned()),
+                    name: Some("network".to_owned()),
+                    url: Some(format!("https://example.test/item/{i}")),
+                    status: Some(200),
+                    method: Some("GET".to_owned()),
+                    ..super::TimelineRecord::new(TimelineKind::Network)
+                })
+                .await
+                .unwrap();
+        }
+        let end = trace.finalize_for_end().await.unwrap();
+        owner.stop().await;
+        end
+    });
+
+    // Plan-only evidence survived intact and masked.
+    let plan_raw = std::fs::read_to_string(env.folder().join(RUN_TRACE_PLAN)).unwrap();
+    assert!(plan_raw.contains("checkout"), "{plan_raw}");
+    assert!(plan_raw.contains("%proxy.password%"), "{plan_raw}");
+    assert!(!plan_raw.contains("pa ss\"w/rd>?9~"), "{plan_raw}");
+
+    // Total diagnostic segment bytes must stay under `max_size`.
+    let total_segment_bytes: u64 = end_snapshot.segments.iter().map(|s| s.bytes).sum();
+    assert!(
+        total_segment_bytes <= max_size,
+        "expected total diagnostic bytes ({total_segment_bytes}) <= {max_size}"
+    );
+    assert!(
+        end_snapshot
+            .gaps
+            .iter()
+            .any(|g| g.reason == TraceGapReason::FramesEvicted),
+        "expected FramesEvicted gap: {:?}",
+        end_snapshot.gaps
+    );
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &end_snapshot.segments,
+        indexed_gaps: &end_snapshot.gaps,
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(500),
+        kinds: None,
+    })
+    .unwrap();
+    // Snapshots and network steps survived while oldest frames were evicted first.
+    let action_steps: Vec<_> = timeline
+        .steps
+        .iter()
+        .filter(|s| s.kind == TimelineKind::Action)
+        .collect();
+    let network_steps: Vec<_> = timeline
+        .steps
+        .iter()
+        .filter(|s| s.kind == TimelineKind::Network)
+        .collect();
+    assert_eq!(action_steps.len(), 8, "all 8 action steps must survive");
+    assert!(
+        action_steps.iter().all(|s| s.dom_snapshot.is_some()),
+        "every action DOM snapshot must survive video-first eviction"
+    );
+    assert_eq!(network_steps.len(), 8, "all 8 network steps must survive");
+    assert!(
+        action_steps.first().unwrap().frame.is_none(),
+        "oldest action frame must be evicted first"
+    );
+    assert!(
+        timeline
+            .gaps
+            .iter()
+            .any(|g| g.reason == TraceGapReason::FramesEvicted),
+        "timeline must surface FramesEvicted gap: {:?}",
+        timeline.gaps
+    );
+}
+
+#[test]
+fn non_video_overflow_keeps_most_recent_segments_and_marks_every_gap() {
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceGapReason, TraceKeep};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let max_size = 12 * 1024;
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: CountedWork::default(),
+        logs_provenance: true,
+        trace_keep: TraceKeep::Always,
+        max_size,
+        frame_interval: std::time::Duration::ZERO,
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+
+    // Zero video/frames — only DOM snapshots and network records that exceed max_size alone.
+    let dom_payload = vec![b'x'; 1_200];
+    let dom = super::StoredArtifact::from_bytes("application/json", &dom_payload);
+
+    let end_snapshot = goodfetch_test_support::runtime().block_on(async {
+        for i in 1..=20_u32 {
+            trace
+                .timeline_append(super::TimelineRecord {
+                    page_id: Some("p1".to_owned()),
+                    name: Some(format!("step-{i}")),
+                    url: Some(format!("https://example.test/p/{i}")),
+                    dom_snapshot: Some(dom.clone()),
+                    ..super::TimelineRecord::new(TimelineKind::Action)
+                })
+                .await
+                .unwrap();
+        }
+        let end = trace.finalize_for_end().await.unwrap();
+        owner.stop().await;
+        end
+    });
+
+    let total_bytes: u64 = end_snapshot.segments.iter().map(|s| s.bytes).sum();
+    assert!(
+        total_bytes <= max_size,
+        "non-video overflow must stay <= {max_size}, got {total_bytes}"
+    );
+    assert!(
+        end_snapshot
+            .gaps
+            .iter()
+            .any(|g| g.reason == TraceGapReason::SegmentsEvicted),
+        "expected SegmentsEvicted gap: {:?}",
+        end_snapshot.gaps
+    );
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &end_snapshot.segments,
+        indexed_gaps: &end_snapshot.gaps,
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(500),
+        kinds: None,
+    })
+    .unwrap();
+    assert!(!timeline.steps.is_empty(), "most recent steps must survive");
+    assert_eq!(
+        timeline.steps.last().and_then(|s| s.name.as_deref()),
+        Some("step-20"),
+        "most recent step must survive eviction"
+    );
+    assert!(
+        timeline.steps.first().and_then(|s| s.name.as_deref()) != Some("step-1"),
+        "oldest segment must have been evicted"
+    );
+}
+
+#[test]
+fn single_oversized_entry_is_bounded_and_marked_with_oversized_gap() {
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceGapReason, TraceKeep};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let max_size = 4 * 1024;
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: CountedWork::default(),
+        logs_provenance: true,
+        trace_keep: TraceKeep::Always,
+        max_size,
+        frame_interval: std::time::Duration::ZERO,
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+
+    let huge_dom = super::StoredArtifact::from_bytes("application/json", &vec![b'a'; 10_000]);
+
+    let end_snapshot = goodfetch_test_support::runtime().block_on(async {
+        trace
+            .timeline_append(super::TimelineRecord {
+                page_id: Some("p1".to_owned()),
+                name: Some("huge-action".to_owned()),
+                dom_snapshot: Some(huge_dom),
+                ..super::TimelineRecord::new(TimelineKind::Action)
+            })
+            .await
+            .unwrap();
+        let end = trace.finalize_for_end().await.unwrap();
+        owner.stop().await;
+        end
+    });
+
+    let total_bytes: u64 = end_snapshot.segments.iter().map(|s| s.bytes).sum();
+    assert!(total_bytes <= max_size, "{total_bytes} > {max_size}");
+    assert!(
+        end_snapshot
+            .gaps
+            .iter()
+            .any(|g| g.reason == TraceGapReason::OversizedEntry
+                && g.from_seq == 1
+                && g.to_seq == 1),
+        "expected OversizedEntry gap for seq 1: {:?}",
+        end_snapshot.gaps
+    );
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &end_snapshot.segments,
+        indexed_gaps: &end_snapshot.gaps,
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(timeline.steps.len(), 1);
+    assert_eq!(timeline.steps[0].name.as_deref(), Some("huge-action"));
+    assert!(timeline.steps[0].dom_snapshot.is_none());
+}
+
+#[test]
+fn low_storage_stops_frames_while_keeping_dom_snapshots_and_network_and_records_gap() {
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceGapReason, TraceKeep};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: CountedWork::default(),
+        logs_provenance: true,
+        trace_keep: TraceKeep::Always,
+        max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+        frame_interval: std::time::Duration::from_secs(1),
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+
+    let frame = super::StoredArtifact::from_bytes("image/jpeg", b"\xff\xd8frame");
+    let dom = super::StoredArtifact::from_bytes("application/json", br#"{"ok":true}"#);
+
+    let end_snapshot = goodfetch_test_support::runtime().block_on(async {
+        assert!(trace.is_frames_active());
+        trace
+            .timeline_append(super::TimelineRecord {
+                name: Some("frame-before".to_owned()),
+                frame: Some(frame.clone()),
+                ..super::TimelineRecord::new(TimelineKind::Frame)
+            })
+            .await
+            .unwrap();
+
+        // Transition to low storage: frames stop, snapshots & network keep going.
+        trace.set_frames_stopped_for_low_storage(true);
+        assert!(!trace.is_frames_active());
+        assert!(trace.is_timeline_active());
+
+        trace
+            .timeline_append(super::TimelineRecord {
+                name: Some("frame-during-low".to_owned()),
+                frame: Some(frame.clone()),
+                ..super::TimelineRecord::new(TimelineKind::Frame)
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_append(super::TimelineRecord {
+                name: Some("action-during-low".to_owned()),
+                frame: Some(frame.clone()),
+                dom_snapshot: Some(dom.clone()),
+                ..super::TimelineRecord::new(TimelineKind::Action)
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_append(super::TimelineRecord {
+                name: Some("network-during-low".to_owned()),
+                url: Some("https://example.test/low".to_owned()),
+                status: Some(200),
+                ..super::TimelineRecord::new(TimelineKind::Network)
+            })
+            .await
+            .unwrap();
+
+        let end = trace.finalize_for_end().await.unwrap();
+        owner.stop().await;
+        end
+    });
+
+    assert!(
+        end_snapshot
+            .gaps
+            .iter()
+            .any(|g| g.reason == TraceGapReason::LowStorage),
+        "expected LowStorage gap: {:?}",
+        end_snapshot.gaps
+    );
+
+    let timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &end_snapshot.segments,
+        indexed_gaps: &end_snapshot.gaps,
+        no_trace: None,
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(timeline.steps.len(), 3, "{:?}", timeline.steps);
+    assert_eq!(timeline.steps[0].name.as_deref(), Some("frame-before"));
+    assert_eq!(timeline.steps[1].name.as_deref(), Some("action-during-low"));
+    assert!(timeline.steps[1].frame.is_none());
+    assert!(timeline.steps[1].dom_snapshot.is_some());
+    assert_eq!(
+        timeline.steps[2].name.as_deref(),
+        Some("network-during-low")
+    );
+}
+
+#[test]
+fn trace_keep_never_preserves_plan_only_evidence_without_diagnostic_files() {
+    use goodfetch_protocol::home::RUN_TRACE_PLAN;
+    use goodfetch_protocol::run_trace::TraceKeep;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let work = CountedWork::default();
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: work.clone(),
+        logs_provenance: true,
+        trace_keep: TraceKeep::Never,
+        max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+        frame_interval: std::time::Duration::from_secs(1),
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+    });
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .record_plan(&json!({ "plan": "trace-only", "steps": ["login", "submit"] }))
+            .await
+            .unwrap();
+        owner.stop().await;
+    });
+
+    assert!(env.folder().join(RUN_TRACE_PLAN).exists());
+    assert!(!env.folder().join("trace/segment-000001.jsonl").exists());
+    assert_eq!(trace.no_trace_mark().unwrap().reason, "never");
+    // Unretained pruning must also preserve `trace/plan.json`.
+    super::cap::prune_unretained_trace(env.folder()).unwrap();
+    assert!(env.folder().join(RUN_TRACE_PLAN).exists());
 }

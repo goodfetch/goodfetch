@@ -1527,6 +1527,11 @@
                 "description": "Interval between periodic trace frames in milliseconds (0 disables).",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "max_size": {
+                "description": "Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "type": "object"
@@ -10784,6 +10789,11 @@
                   "always",
                   "never"
                 ]
+              },
+              "max_size": {
+                "description": "Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "type": "object"
@@ -19132,6 +19142,11 @@
                   "always",
                   "never"
                 ]
+              },
+              "max_size": {
+                "description": "Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "type": "object"

@@ -2758,6 +2758,17 @@ pub mod trace {
         ],
     );
 
+    /// Maximum total bytes of diagnostic Run trace data retained per Run across segments, logs, and trace copies (default 1 GiB). Evicts oldest frames first, then oldest diagnostic segments, marking every gap at segment boundaries.
+    ///
+    /// `trace.max_size`.
+    pub const MAX_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(
+        "trace.max_size",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
     /// A word a setting of this module takes, as the catalog spells it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Keep {

@@ -26,6 +26,7 @@ from goodfetch_collie_client.generated.open_values import (
     ScheduleCapKind,
     ScheduleState,
     TimelineKind,
+    TraceGapReason,
     TriggerInvalidReason,
     Verdict,
 )
@@ -11311,6 +11312,32 @@ class TouchscreenTapParams(BaseModel):
     """The point's distance from the viewport's top edge."""
 
 
+class TraceGap(BaseModel):
+    """
+    Missing or degraded Timeline range recorded at segment eviction, oversized
+    entry bounding, storage pressure, or diagnostic write failure (ADRs 0031 and 0122).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    dropped_entries: Annotated[int | None, Field(ge=0)] = None
+    """Optional count of dropped frames or entries in this gap."""
+    evicted_bytes: Annotated[int | None, Field(ge=0)] = None
+    """Optional count of diagnostic bytes reclaimed or omitted."""
+    from_seq: Annotated[int, Field(ge=0)]
+    """Inclusive first missing or affected Timeline sequence position."""
+    reason: TraceGapReason
+    """Why this range is missing or degraded."""
+    recorded_at: str | None = None
+    """Optional RFC 3339 UTC timestamp when this gap was recorded."""
+    to_seq: Annotated[int, Field(ge=0)]
+    """Inclusive last missing or affected Timeline sequence position."""
+
+
 class TraceSaveAsParams(BaseModel):
     """
     What `trace.save_as` takes.
@@ -17259,6 +17286,8 @@ class RunTimelineResult(BaseModel):
     )
     ended: bool
     """True when no steps remain."""
+    gaps: list[TraceGap] | None = None
+    """Missing or degraded ranges (cap eviction, oversized entry, storage pressure, write failure)."""
     next_after: Annotated[int | None, Field(ge=0)] = None
     """Cursor for the next page."""
     no_trace: NoTraceMark | None = None

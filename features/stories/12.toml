@@ -421,6 +421,30 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 70
+title = "As a user, I want traces kept by default for runs that are `failed`, `rejected` or `needs-review` or that had a takeover or an Effect, a takeover always recorded, so that what needs review can be replayed (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 71
+title = "As a user, I want each run's trace capped at 1 GB by default, the oldest frames going first while snapshots and the network log stay, and traces erased with their run, so that traces never fill my disk (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 72
+title = "As a user, I want a trace to stop recording frames at the `low` storage level and to stop at `critical` or when a write fails, with the \"no trace\" mark, so that a full disk never takes the run with it (ADR 0122)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 91
 title = "As a user, I want a Session source refused where its kind is not allowed, `domains` required and `*` taken only when typed, so that a login never leaves by accident (ADR 0056)."
 milestone = "M3 Browser automation"

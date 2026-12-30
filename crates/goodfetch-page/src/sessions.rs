@@ -568,6 +568,29 @@ impl SessionLiveViewControl {
 }
 
 impl Session {
+    /// Marks that a person took Live view control of this Session (retaining
+    /// the Run's trace under `trace.keep: when_needed`) and appends a takeover
+    /// step to the Timeline when active (ADR 0031).
+    pub(super) fn record_live_view_takeover(&self, holder: &str) {
+        self.run.trace.mark_takeover();
+        if self.run.trace.is_timeline_active() {
+            let trace = self.run.trace.clone();
+            let holder = holder.to_owned();
+            self.owner.spawn(async move {
+                trace
+                    .timeline_enqueue(goodfetch_engine::run_trace::TimelineRecord {
+                        name: Some("live_view.control_taken".to_owned()),
+                        outcome: Some("taken".to_owned()),
+                        message: Some(holder),
+                        ..goodfetch_engine::run_trace::TimelineRecord::new(
+                            goodfetch_protocol::run_trace::TimelineKind::Action,
+                        )
+                    })
+                    .await;
+            });
+        }
+    }
+
     /// Refuses reuse of this Session when shared post-lend restoration is
     /// uncertain (#4786).
     pub(super) fn check_usable(&self, session: &SessionId) -> Result<(), CallError> {

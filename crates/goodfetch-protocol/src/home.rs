@@ -168,6 +168,10 @@ pub const RUN_TRACE_NOTIFICATIONS: &str = "trace/notifications.jsonl";
 /// (`trace/segment-000001.jsonl`), directly under `trace/` (ADR 0031, ADR 0140).
 pub const RUN_TRACE_SEGMENT_PREFIX: &str = "trace/segment-";
 
+/// Required Plan-only evidence kept in a Run's trace folder independently of
+/// the diagnostic size cap and `trace.keep` (`when_needed` / `never`, ADR 0031).
+pub const RUN_TRACE_PLAN: &str = "trace/plan.json";
+
 /// The per-major folder of the Product version `version` in the home at
 /// `home`.
 pub fn per_major(home: &Path, version: &ProductVersion) -> PathBuf {

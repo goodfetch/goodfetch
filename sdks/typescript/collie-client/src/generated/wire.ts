@@ -425,6 +425,7 @@ export type CollieWireType =
   | "TimelineArtifact"
   | "TimelineStep"
   | "TouchscreenTapParams"
+  | "TraceGap"
   | "TraceSaveAsParams"
   | "TraceStepArtifact"
   | "TraceStepArtifactParams"
@@ -792,7 +793,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunStopping": f(["cause", t("StopReason")], "run_id"),
     "RunStorage": f("free_bytes"),
     "RunTimelineParams": f("run_id"),
-    "RunTimelineResult": f("next_after", ["no_trace", t("NoTraceMark")], ["steps", i(t("TimelineStep"))]),
+    "RunTimelineResult": f(["gaps", i(t("TraceGap"))], "next_after", ["no_trace", t("NoTraceMark")], ["steps", i(t("TimelineStep"))]),
     "RunTrace": f("run_id"),
     "RunTraceResult": f(["trace", t("RunTrace")]),
     "RunUploadFileParams": f("mime_type", "run_id"),
@@ -871,6 +872,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "TimelineArtifact": f("content_type", "handle_id"),
     "TimelineStep": f(["dom_snapshot", t("TimelineArtifact")], "duration_ms", ["frame", t("TimelineArtifact")], "page_id", "step_id"),
     "TouchscreenTapParams": f("page_id"),
+    "TraceGap": f("dropped_entries", "evicted_bytes", "from_seq", "recorded_at", "to_seq"),
     "TraceSaveAsParams": f("run_id"),
     "TraceStepArtifact": f("content_type"),
     "TraceStepArtifactParams": f("handle_id", "run_id"),

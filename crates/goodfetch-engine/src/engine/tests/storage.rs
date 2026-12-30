@@ -1152,7 +1152,7 @@ fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_wr
                 &mut client,
                 1,
                 "run.start",
-                json!({ "run_id": "trace-copy" }),
+                json!({ "run_id": "trace-copy", "settings": { "trace": { "keep": "always" } } }),
             )
             .await;
             call(

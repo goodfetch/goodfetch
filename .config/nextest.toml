@@ -315,7 +315,7 @@ test-group = "podman-containers"
 [[profile.default.overrides]]
 filter = """
 (binary_id(goodfetch-bench::it) & test(/^core::/))
-| (binary_id(goodfetch-collie::it) & test(/^(browser_pool|daemon|mcp_matrix|page_ends|request_kinds|sdk::fork|sdk::refused_by_the_daemon|shedding|storage)::/))
+| (binary_id(goodfetch-collie::it) & test(/^(browser_pool|daemon|mcp_matrix|page_ends|request_kinds|sdk::fork|sdk::refused_by_the_daemon|shedding|storage|trace_retention)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
 | (binary_id(goodfetch-engine) & test(/^(engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
 | (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing)::/))
@@ -395,7 +395,7 @@ path = "junit.xml"
 [profile.browser]
 default-filter = """
 (binary_id(goodfetch-bench::it) & test(/^(ablation|browser_cdp)::/))
-| (binary_id(goodfetch-collie::it) & test(/^(advisories|background_traffic|block_classification|borrowed_browser|browser|browser_pool|canaries|clean_up_rules|cookies_and_storage|domain_bounds_and_approvals|domain_narrowing|egress_relay|extra_loopback|group_erasure|group_limits|hooks|huge_pages|human_input|identified|init|installed_browser_import|journeys|launch|launch_switches|lending|live_view|live_view_grants|live_view_input|locator|log|navigation_egress|ops|page|page_ends|page_events|plugin_extractor|plugin_shim|plugin_test|private_ranges|profile_and_imports|proxy|proxy_limits|recovery_ladder|relay_fingerprint|renderer_sandbox|request_kinds|request_secrets|run_timeline|running_browser|saved_identities|sdk|sdk_handlers|secrets|session_emulation|session_permissions|sessions|settings_flags|shedding|signing_key|site_preferences|skill_examples|stealth_methods|storage|turns|virtual_display)::/))
+| (binary_id(goodfetch-collie::it) & test(/^(advisories|background_traffic|block_classification|borrowed_browser|browser|browser_pool|canaries|clean_up_rules|cookies_and_storage|domain_bounds_and_approvals|domain_narrowing|egress_relay|extra_loopback|group_erasure|group_limits|hooks|huge_pages|human_input|identified|init|installed_browser_import|journeys|launch|launch_switches|lending|live_view|live_view_grants|live_view_input|locator|log|navigation_egress|ops|page|page_ends|page_events|plugin_extractor|plugin_shim|plugin_test|private_ranges|profile_and_imports|proxy|proxy_limits|recovery_ladder|relay_fingerprint|renderer_sandbox|request_kinds|request_secrets|run_timeline|running_browser|saved_identities|sdk|sdk_handlers|secrets|session_emulation|session_permissions|sessions|settings_flags|shedding|signing_key|site_preferences|skill_examples|stealth_methods|storage|trace_retention|turns|virtual_display)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^(browser_setup|complete_error_details|product_and_provisioning)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(browser_host|cdp_conformance_browser|journey_run|page|protocol|smart_app_control)::/))
 | (binary_id(goodfetch-fetch-tier::it) & test(/^(fingerprint|light_browser)::/))

@@ -566,15 +566,27 @@ CREATE TABLE tier_choices (
             unit TEXT NOT NULL,
             PRIMARY KEY (label, domain_key)
         ) STRICT;
+CREATE TABLE trace_gaps (
+            gap_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_seq INTEGER NOT NULL,
+            to_seq INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            dropped_entries INTEGER,
+            evicted_bytes INTEGER,
+            recorded_at TEXT
+        ) STRICT;
 CREATE TABLE trace_meta (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             trace_keep TEXT NOT NULL,
             no_trace_mark TEXT,
             no_trace_reason TEXT,
             no_trace_folder TEXT,
-            no_trace_stopped_at TEXT
+            no_trace_stopped_at TEXT,
+            had_takeover INTEGER NOT NULL DEFAULT 0,
+            had_effect INTEGER NOT NULL DEFAULT 0,
+            retained INTEGER NOT NULL DEFAULT 1
         ) STRICT;
-INSERT INTO "trace_meta" VALUES(1,'when_needed',NULL,NULL,NULL,NULL);
+INSERT INTO "trace_meta" VALUES(1,'when_needed','no_trace','not_needed',NULL,NULL,0,0,0);
 CREATE TABLE trace_segments (
             segment_id INTEGER NOT NULL PRIMARY KEY,
             filename TEXT NOT NULL,
@@ -582,7 +594,8 @@ CREATE TABLE trace_segments (
             last_seq INTEGER NOT NULL,
             entry_count INTEGER NOT NULL,
             bytes INTEGER NOT NULL,
-            closed INTEGER NOT NULL
+            closed INTEGER NOT NULL,
+            has_frames INTEGER NOT NULL DEFAULT 0
         ) STRICT;
 CREATE TABLE trap_link_suspected (
             work_item TEXT NOT NULL PRIMARY KEY,

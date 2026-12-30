@@ -70,6 +70,7 @@ mod starts;
 mod storage;
 mod takeover;
 mod trace;
+mod trace_retention;
 mod usage;
 mod versions;
 mod views;

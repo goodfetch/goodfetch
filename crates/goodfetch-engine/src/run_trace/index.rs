@@ -156,9 +156,36 @@ pub fn apply_segment_update(
     }
     if has_table(connection, "trace_gaps")? {
         if replace_gaps {
-            connection
-                .prepare_cached("DELETE FROM trace_gaps")?
-                .execute([])?;
+            let has_critical = gaps
+                .iter()
+                .any(|g| g.reason == TraceGapReason::CriticalStorage);
+            let has_write_failed = gaps.iter().any(|g| g.reason == TraceGapReason::WriteFailed);
+            match (has_critical, has_write_failed) {
+                (true, true) => {
+                    connection
+                        .prepare_cached("DELETE FROM trace_gaps")?
+                        .execute([])?;
+                }
+                (true, false) => {
+                    connection
+                        .prepare_cached("DELETE FROM trace_gaps WHERE reason != 'write_failed'")?
+                        .execute([])?;
+                }
+                (false, true) => {
+                    connection
+                        .prepare_cached(
+                            "DELETE FROM trace_gaps WHERE reason != 'critical_storage'",
+                        )?
+                        .execute([])?;
+                }
+                (false, false) => {
+                    connection
+                        .prepare_cached(
+                            "DELETE FROM trace_gaps WHERE reason NOT IN ('critical_storage', 'write_failed')",
+                        )?
+                        .execute([])?;
+                }
+            }
         }
         for gap in gaps {
             insert_gap(connection, gap)?;
@@ -264,8 +291,10 @@ pub fn record_takeover(
 }
 
 /// Durably records a permanent mid-Run `no_trace` stop (`storage_critical` or
-/// `write_failed`) in `trace_meta`, preserving `had_takeover` and `had_effect`
-/// across crash + resume (ADRs 0031 and 0122).
+/// `write_failed`) in `trace_meta` and atomically inserts its deduplicated
+/// stop [`TraceGap`] in `trace_gaps` in the same SQLite transaction,
+/// preserving `had_takeover` and `had_effect` across crash + resume
+/// (ADRs 0031 and 0122).
 ///
 /// # Errors
 ///
@@ -274,30 +303,40 @@ pub fn record_no_trace(
     connection: &Connection,
     keep: TraceKeep,
     mark: &NoTraceMark,
+    stop_gap: Option<&TraceGap>,
 ) -> rusqlite::Result<()> {
-    if !has_table(connection, "trace_meta")? {
-        return Ok(());
+    if has_table(connection, "trace_meta")? {
+        let retained = keep != TraceKeep::Never;
+        let mut statement = connection.prepare_cached(
+            "INSERT INTO trace_meta (
+                 id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
+                 no_trace_stopped_at, had_takeover, had_effect, retained
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 no_trace_mark = excluded.no_trace_mark,
+                 no_trace_reason = excluded.no_trace_reason,
+                 no_trace_folder = excluded.no_trace_folder,
+                 no_trace_stopped_at = excluded.no_trace_stopped_at",
+        )?;
+        statement.execute(params![
+            keep.as_str(),
+            mark.mark.as_str(),
+            mark.reason.as_str(),
+            mark.folder.as_deref(),
+            mark.stopped_at.as_deref(),
+            i64::from(retained),
+        ])?;
     }
-    let retained = keep != TraceKeep::Never;
-    let mut statement = connection.prepare_cached(
-        "INSERT INTO trace_meta (
-             id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
-             no_trace_stopped_at, had_takeover, had_effect, retained
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
-         ON CONFLICT(id) DO UPDATE SET
-             no_trace_mark = excluded.no_trace_mark,
-             no_trace_reason = excluded.no_trace_reason,
-             no_trace_folder = excluded.no_trace_folder,
-             no_trace_stopped_at = excluded.no_trace_stopped_at",
-    )?;
-    statement.execute(params![
-        keep.as_str(),
-        mark.mark.as_str(),
-        mark.reason.as_str(),
-        mark.folder.as_deref(),
-        mark.stopped_at.as_deref(),
-        i64::from(retained),
-    ])?;
+    if let Some(gap) = stop_gap
+        && has_table(connection, "trace_gaps")?
+    {
+        let exists: i64 = connection
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM trace_gaps WHERE reason = ?1)")?
+            .query_row([gap.reason.as_str()], |row| row.get(0))?;
+        if exists == 0 {
+            insert_gap(connection, gap)?;
+        }
+    }
     Ok(())
 }
 
@@ -386,6 +425,22 @@ pub fn has_effect_journal_rows(connection: &Connection) -> rusqlite::Result<bool
     Ok(exists != 0)
 }
 
+/// Returns the highest `last_seq` indexed in `trace_segments` only
+/// (excluding `trace_gaps`), or `0` when none are indexed.
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying fails.
+pub fn max_segment_last_seq(connection: &Connection) -> rusqlite::Result<u64> {
+    if !has_table(connection, "trace_segments")? {
+        return Ok(0);
+    }
+    let max_seq: Option<i64> = connection
+        .prepare_cached("SELECT MAX(last_seq) FROM trace_segments")?
+        .query_row([], |row| row.get(0))?;
+    Ok(max_seq.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+}
+
 /// Returns the highest sequence position indexed in `trace_segments` or
 /// `trace_gaps`, or `0` when none have been indexed yet (used on Run resume so
 /// segment sequence ranges stay strictly monotonic even after eviction).
@@ -394,13 +449,7 @@ pub fn has_effect_journal_rows(connection: &Connection) -> rusqlite::Result<bool
 ///
 /// Returns a SQLite error if querying fails.
 pub fn max_last_seq(connection: &Connection) -> rusqlite::Result<u64> {
-    let mut best = 0_u64;
-    if has_table(connection, "trace_segments")? {
-        let max_seq: Option<i64> = connection
-            .prepare_cached("SELECT MAX(last_seq) FROM trace_segments")?
-            .query_row([], |row| row.get(0))?;
-        best = best.max(max_seq.and_then(|v| u64::try_from(v).ok()).unwrap_or(0));
-    }
+    let mut best = max_segment_last_seq(connection)?;
     if has_table(connection, "trace_gaps")? {
         let max_gap: Option<i64> = connection
             .prepare_cached("SELECT MAX(to_seq) FROM trace_gaps")?

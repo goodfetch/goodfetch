@@ -194,7 +194,15 @@ pub trait LiveViewPauseResponder: Send + Sync {
 /// or resume the Consent prompt runner (ADR 0048) without polling.
 pub trait LiveViewControlObserver: Send + Sync {
     /// Called when a person takes control (or control passes to a new holder).
-    fn control_taken(&self, holder: &str);
+    /// Awaited before granting control to the viewer so durable takeover
+    /// evidence (`trace_meta.had_takeover = 1`, ADR 0031) is committed before
+    /// control is acknowledged.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for durable persistence; any
+    /// in-flight run-state write still completes on the Run's writer.
+    fn control_taken<'a>(&'a self, holder: &'a str) -> Watching<'a, ()>;
 
     /// Called when control leaves every person (hand back, idle release,
     /// holder disconnect, pause resolved, or Session end).

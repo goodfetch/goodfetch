@@ -262,7 +262,7 @@ pub struct TimelineRead<'a> {
 /// Maximum number of gap entries retained in `GapState` so long Continuous
 /// crawls or repeated evictions keep gap memory and SQLite rows bounded
 /// (`STYLE.md`).
-pub const MAX_TRACE_GAPS: usize = 256;
+pub(super) const MAX_TRACE_GAPS: usize = 256;
 
 const fn is_coalescible_gap_reason(reason: &TraceGapReason) -> bool {
     matches!(
@@ -270,6 +270,7 @@ const fn is_coalescible_gap_reason(reason: &TraceGapReason) -> bool {
         TraceGapReason::FramesEvicted
             | TraceGapReason::SegmentsEvicted
             | TraceGapReason::OversizedEntry
+            | TraceGapReason::LowStorage
     )
 }
 
@@ -297,13 +298,13 @@ fn merge_spanning_gap(left: &mut TraceGap, right: TraceGap) {
     }
 }
 
-/// Sorts, deduplicates, and coalesces contiguous same-reason gaps
-/// (`FramesEvicted`, `SegmentsEvicted`, `OversizedEntry`) into canonical
-/// sequence order. Contained sub-ranges of the same coalescible reason are
-/// folded without double-counting when merging SQLite rows with live
-/// `GapState` snapshots.
+/// Sorts, deduplicates, coalesces contiguous/overlapping same-reason gaps
+/// (`FramesEvicted`, `SegmentsEvicted`, `OversizedEntry`, `LowStorage`), and
+/// enforces [`MAX_TRACE_GAPS`] in canonical sequence order. Contained
+/// sub-ranges of the same coalescible reason are folded without
+/// double-counting when merging SQLite rows with live `GapState` snapshots.
 #[must_use]
-pub fn normalize_gaps(mut gaps: Vec<TraceGap>) -> Vec<TraceGap> {
+pub(crate) fn normalize_gaps(mut gaps: Vec<TraceGap>) -> Vec<TraceGap> {
     if gaps.len() <= 1 {
         return gaps;
     }
@@ -328,6 +329,11 @@ pub fn normalize_gaps(mut gaps: Vec<TraceGap>) -> Vec<TraceGap> {
             }
             if is_coalescible_gap_reason(&gap.reason) {
                 if gap.to_seq <= prev.to_seq {
+                    prev.dropped_entries = max_opt(prev.dropped_entries, gap.dropped_entries);
+                    prev.evicted_bytes = max_opt(prev.evicted_bytes, gap.evicted_bytes);
+                    if gap.recorded_at.is_some() {
+                        prev.recorded_at = gap.recorded_at;
+                    }
                     continue;
                 }
                 if gap.from_seq == prev.to_seq.saturating_add(1) {
@@ -347,18 +353,38 @@ pub fn normalize_gaps(mut gaps: Vec<TraceGap>) -> Vec<TraceGap> {
         }
         merged.push(gap);
     }
-    merged.sort_by(|left, right| {
+    sort_gaps_canonical(&mut merged);
+    bound_gaps(&mut merged);
+    merged
+}
+
+fn sort_gaps_canonical(gaps: &mut [TraceGap]) {
+    gaps.sort_by(|left, right| {
         left.from_seq
             .cmp(&right.from_seq)
             .then_with(|| left.to_seq.cmp(&right.to_seq))
             .then_with(|| left.reason.cmp(&right.reason))
     });
-    merged
+}
+
+fn bound_gaps(gaps: &mut Vec<TraceGap>) {
+    if gaps.len() <= MAX_TRACE_GAPS {
+        return;
+    }
+    while gaps.len() > MAX_TRACE_GAPS {
+        let Some((first_idx, second_idx)) = find_oldest_coalescible_pair(gaps) else {
+            break;
+        };
+        let second = gaps.remove(second_idx);
+        merge_spanning_gap(&mut gaps[first_idx], second);
+    }
+    sort_gaps_canonical(gaps);
 }
 
 /// Inserts `incoming` into `gaps`, coalescing contiguous/overlapping
-/// same-reason eviction/bounding gaps and enforcing [`MAX_TRACE_GAPS`] by
-/// folding the two oldest gaps of a coalescible reason when exceeded.
+/// same-reason eviction/bounding/low-storage gaps and enforcing
+/// [`MAX_TRACE_GAPS`] by folding the two oldest gaps of a coalescible reason
+/// when exceeded.
 pub(super) fn coalesce_gap_into_list(gaps: &mut Vec<TraceGap>, incoming: TraceGap) {
     if is_coalescible_gap_reason(&incoming.reason) {
         if let Some(last) = gaps.last_mut()
@@ -370,16 +396,10 @@ pub(super) fn coalesce_gap_into_list(gaps: &mut Vec<TraceGap>, incoming: TraceGa
         }
         gaps.push(incoming);
         *gaps = normalize_gaps(std::mem::take(gaps));
-    } else {
-        gaps.push(incoming);
+        return;
     }
-    while gaps.len() > MAX_TRACE_GAPS {
-        let Some((first_idx, second_idx)) = find_oldest_coalescible_pair(gaps) else {
-            break;
-        };
-        let second = gaps.remove(second_idx);
-        merge_spanning_gap(&mut gaps[first_idx], second);
-    }
+    gaps.push(incoming);
+    bound_gaps(gaps);
 }
 
 fn find_oldest_coalescible_pair(gaps: &[TraceGap]) -> Option<(usize, usize)> {
@@ -403,27 +423,94 @@ fn merge_gaps(
     last_step_id: u64,
 ) -> Vec<TraceGap> {
     let mut gaps: Vec<TraceGap> = indexed.to_vec();
-    if let Some(mark) = no_trace {
-        let stop_reason = match mark.reason.as_str() {
-            "storage_critical" => Some(TraceGapReason::CriticalStorage),
-            "write_failed" => Some(TraceGapReason::WriteFailed),
-            _ => None,
-        };
-        if let Some(reason) = stop_reason
-            && !gaps.iter().any(|g| g.reason == reason)
-        {
-            let at = last_step_id.saturating_add(1);
-            gaps.push(TraceGap {
-                from_seq: at,
-                to_seq: at,
-                reason,
-                dropped_entries: None,
-                evicted_bytes: None,
-                recorded_at: mark.stopped_at.clone(),
-            });
-        }
+    if let Some(mark) = no_trace
+        && let Some(reason) = super::stop_gap_reason(&mark.reason)
+        && !gaps.iter().any(|g| g.reason == reason)
+    {
+        let non_stop_gap_max = gaps
+            .iter()
+            .filter(|g| {
+                !matches!(
+                    g.reason,
+                    TraceGapReason::CriticalStorage | TraceGapReason::WriteFailed
+                )
+            })
+            .map(|g| g.to_seq)
+            .max()
+            .unwrap_or(0);
+        let at = last_step_id.max(non_stop_gap_max).saturating_add(1);
+        gaps.push(TraceGap {
+            from_seq: at,
+            to_seq: at,
+            reason,
+            dropped_entries: None,
+            evicted_bytes: None,
+            recorded_at: mark.stopped_at.clone(),
+        });
     }
     normalize_gaps(gaps)
+}
+
+struct TimelineMerge {
+    seg_reader: SegmentReader,
+    req_reader: RequestLogReader,
+    next_seg: Option<(u64, TimelineRecord)>,
+    next_req: Option<ParsedRequestLogEntry>,
+    last_step_id: u64,
+}
+
+impl TimelineMerge {
+    fn open(run_folder: &Path, indexed_segments: &[SegmentMeta]) -> io::Result<Self> {
+        let segment_files = collect_segment_files(run_folder, indexed_segments)?;
+        let mut seg_reader = SegmentReader::new(segment_files);
+        let mut req_reader = RequestLogReader::open(run_folder);
+        let next_seg = seg_reader.next_record()?;
+        let next_req = req_reader.next_entry()?;
+        Ok(Self {
+            seg_reader,
+            req_reader,
+            next_seg,
+            next_req,
+            last_step_id: 0,
+        })
+    }
+
+    fn next_step(&mut self) -> io::Result<Option<TimelineStep>> {
+        let take_seg = match (&self.next_seg, &self.next_req) {
+            (None, None) => return Ok(None),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some((_, seg_rec)), Some(req_entry)) => match req_entry.seq {
+                Some(req_seq) => seg_rec.seq <= req_seq,
+                None => true,
+            },
+        };
+        if take_seg {
+            let (segment_id, record) = self.next_seg.take().expect("invariant: checked Some above");
+            self.next_seg = self.seg_reader.next_record()?;
+            let step_id = if record.seq > self.last_step_id {
+                record.seq
+            } else {
+                self.last_step_id.saturating_add(1)
+            };
+            self.last_step_id = step_id;
+            Ok(Some(record.to_step(segment_id, step_id)))
+        } else {
+            let entry = self.next_req.take().expect("invariant: checked Some above");
+            self.next_req = self.req_reader.next_entry()?;
+            let step_id = match entry.seq {
+                Some(seq) if seq > self.last_step_id => seq,
+                _ => self.last_step_id.saturating_add(1),
+            };
+            self.last_step_id = step_id;
+            Ok(Some(entry.into_step(step_id)))
+        }
+    }
+
+    fn drain_max_step_id(&mut self) -> io::Result<u64> {
+        while self.next_step()?.is_some() {}
+        Ok(self.last_step_id)
+    }
 }
 
 /// Reads one paged slice of the Run's Timeline from segments + `requests.jsonl`.
@@ -453,49 +540,13 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
     .unwrap_or(100);
     let after = args.after.unwrap_or(0);
 
-    let segment_files = collect_segment_files(args.run_folder, args.indexed_segments)?;
-    let mut seg_reader = SegmentReader::new(segment_files);
-    let mut req_reader = RequestLogReader::open(args.run_folder);
-
-    let mut next_seg = seg_reader.next_record()?;
-    let mut next_req = req_reader.next_entry()?;
-    // Track highest assigned `step_id` so legacy unstamped `requests.jsonl`
-    // lines (or synthetic `seq == 0` fixtures) still get strictly increasing
-    // positions without ever shifting stamped entries.
-    let mut last_step_id = 0_u64;
+    let mut merge = TimelineMerge::open(args.run_folder, args.indexed_segments)?;
     let mut matched: Vec<TimelineStep> = Vec::with_capacity(limit.saturating_add(1));
 
     while matched.len() <= limit {
-        let take_seg = match (&next_seg, &next_req) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some((_, seg_rec)), Some(req_entry)) => match req_entry.seq {
-                Some(req_seq) => seg_rec.seq <= req_seq,
-                None => true,
-            },
+        let Some(step) = merge.next_step()? else {
+            break;
         };
-        let step = if take_seg {
-            let (segment_id, record) = next_seg.take().expect("invariant: checked Some above");
-            next_seg = seg_reader.next_record()?;
-            let step_id = if record.seq > last_step_id {
-                record.seq
-            } else {
-                last_step_id.saturating_add(1)
-            };
-            last_step_id = step_id;
-            record.to_step(segment_id, step_id)
-        } else {
-            let entry = next_req.take().expect("invariant: checked Some above");
-            next_req = req_reader.next_entry()?;
-            let step_id = match entry.seq {
-                Some(seq) if seq > last_step_id => seq,
-                _ => last_step_id.saturating_add(1),
-            };
-            last_step_id = step_id;
-            entry.into_step(step_id)
-        };
-
         if step.step_id <= after {
             continue;
         }
@@ -516,7 +567,24 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
         None
     };
     let ended = !has_more && args.run_ended;
-    let gaps = merge_gaps(args.indexed_gaps, no_trace.as_ref(), last_step_id);
+    let missing_stop_gap = no_trace
+        .as_ref()
+        .and_then(|mark| super::stop_gap_reason(&mark.reason))
+        .is_some_and(|reason| !args.indexed_gaps.iter().any(|g| g.reason == reason));
+    let mut stop_fallback_seq = merge.last_step_id;
+    if missing_stop_gap {
+        if has_more {
+            stop_fallback_seq = merge.drain_max_step_id()?;
+        }
+        let seg_max = args
+            .indexed_segments
+            .iter()
+            .map(|s| s.last_seq)
+            .max()
+            .unwrap_or(0);
+        stop_fallback_seq = stop_fallback_seq.max(seg_max);
+    }
+    let gaps = merge_gaps(args.indexed_gaps, no_trace.as_ref(), stop_fallback_seq);
 
     Ok(RunTimelineResult {
         no_trace,

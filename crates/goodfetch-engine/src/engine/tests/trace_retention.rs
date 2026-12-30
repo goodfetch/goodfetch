@@ -151,7 +151,7 @@ async fn trace_act(params: Value, context: CallContext) -> Result<Value, CallErr
                 .unwrap();
         }
         "takeover" => {
-            run.trace.mark_takeover_durable().await;
+            run.trace.mark_takeover().await;
         }
         "fail" => {
             run.end
@@ -1696,5 +1696,395 @@ fn live_keep_trace_copy_after_resume_includes_prior_epoch_and_post_flush_gaps() 
         gaps.iter()
             .any(|g| g["from_seq"] == json!(3) && g["reason"] == json!("oversized_entry")),
         "live gaps.json must include epoch-2 live gap (seq 3): {gaps:?}"
+    );
+}
+
+/// R2-B2 (`T2b`): Resuming after an unclean crash that left a 0-byte trailing
+/// `trace/segment-000002.jsonl` must preserve monotonic `step_id == [1..=6]`
+/// and index zero `entry_count == 0` rows in SQLite `trace_segments`.
+#[test]
+fn resume_after_crash_leaving_zero_byte_trailing_segment_preserves_monotonic_seq() {
+    let env = TestEnv::new();
+    let id = "t2b-zero-byte-tail";
+
+    killed_retention_after(
+        &env,
+        &[
+            (
+                "run.start",
+                json!({ "run_id": id, "settings": { "trace": { "keep": "always" } } }),
+            ),
+            (
+                "test.trace_act",
+                json!({ "run_id": id, "op": "step", "name": "e1-a" }),
+            ),
+            (
+                "test.trace_act",
+                json!({ "run_id": id, "op": "step", "name": "e1-b" }),
+            ),
+        ],
+    );
+
+    let folder = run_folder(&env, id);
+    std::fs::write(folder.join("trace/segment-000002.jsonl"), b"").unwrap();
+
+    let timeline = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.resume",
+            json!({ "run_id": id, "settings": { "trace": { "keep": "always" } } }),
+        )
+        .await;
+        call(
+            &mut client,
+            2,
+            "test.trace_act",
+            json!({ "run_id": id, "op": "step", "name": "e2-a" }),
+        )
+        .await;
+        call(&mut client, 3, "run.finish", json!({ "run_id": id })).await;
+        call(
+            &mut client,
+            4,
+            "run.timeline",
+            json!({ "run_id": id, "limit": 50 }),
+        )
+        .await
+    });
+
+    let step_ids: Vec<u64> = timeline["result"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(step_ids, vec![1, 2, 3, 4, 5, 6], "{timeline}");
+
+    let db = Connection::open(folder.join(RUN_FILE)).unwrap();
+    let empty_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM trace_segments WHERE entry_count = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(empty_rows, 0, "trace_segments must never index empty rows");
+}
+
+/// Starts a Run on `env` with `view`'s governor, writes 4 steps (seqs 1..=4),
+/// drops `trace_disk` into `critical`, waits until `trace_meta.no_trace_reason`
+/// commits to SQLite, and immediately kills the engine before `run.finish`.
+fn crash_after_critical_storage(env: &TestEnv, id: &str) {
+    let fast_cfg = "version = \"0.1\"\n\n[settings]\ngovernor.sample_interval = 100\nstorage.low_free = 2000000\nstorage.critical_free = 1000000\n";
+    std::fs::create_dir_all(env.home().join("1")).unwrap();
+    std::fs::write(env.home().join("1/configuration.toml"), fast_cfg).unwrap();
+
+    let view = DiskView::default();
+    view.mount(env.home(), 100 * MB, 50 * MB);
+    let trace_disk = view.mount(&run_folder(env, id).join("trace"), 100 * MB, 50 * MB);
+    let ctl = view.clone();
+    let run_file = run_folder(env, id).join(RUN_FILE);
+    let id_owned = id.to_owned();
+
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let engine = retention_engine().with_governor(view.system());
+        let serving = engine.run_attached(Network::InMemory(network), dependencies(env));
+        let talk = async {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Client {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            open_client(&mut client).await;
+            let started = call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": id_owned,
+                    "settings": { "trace": { "keep": "always" } },
+                }),
+            )
+            .await;
+            assert!(started.get("result").is_some(), "{started}");
+            call(
+                &mut client,
+                2,
+                "test.trace_act",
+                json!({ "run_id": id_owned, "op": "step", "name": "s1" }),
+            )
+            .await;
+            call(
+                &mut client,
+                3,
+                "test.trace_act",
+                json!({ "run_id": id_owned, "op": "step", "name": "s2" }),
+            )
+            .await;
+            ctl.set_free(trace_disk, MB / 2);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(conn) = Connection::open(&run_file)
+                    && let Ok(Some(reason)) = conn.query_row(
+                        "SELECT no_trace_reason FROM trace_meta WHERE id = 1",
+                        [],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    && reason == "storage_critical"
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for storage_critical to persist in trace_meta"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        tokio::select! {
+            served = serving => panic!("engine ended unexpectedly: {served:?}"),
+            () = talk => {}
+        }
+    });
+}
+
+/// R2-B3 (`T3a`): Unclean crash right after `storage_critical` must persist
+/// the `CriticalStorage(5..=5)` stop gap atomically in SQLite `trace_gaps`,
+/// preserve it across resume + finish, include it in `run.trace` ZIP
+/// `gaps.json`, and report `5..=5` (NOT `3..=3`) on paged `run.timeline(limit: 1)`.
+#[test]
+fn unclean_crash_after_critical_storage_preserves_stop_gap_across_resume_zip_and_paged_timeline() {
+    let env = TestEnv::new();
+    let id = "t3a-crit-crash";
+    crash_after_critical_storage(&env, id);
+
+    // Pre-resume check: SQLite `trace_gaps` must ALREADY hold CriticalStorage(5..=5).
+    let folder = run_folder(&env, id);
+    let db = Connection::open(folder.join(RUN_FILE)).unwrap();
+    let pre_gaps = crate::run_trace::index::read_gaps(&db).unwrap();
+    drop(db);
+    let pre_crit: Vec<_> = pre_gaps
+        .iter()
+        .filter(|g| g.reason == TraceGapReason::CriticalStorage)
+        .collect();
+    assert_eq!(
+        pre_crit.len(),
+        1,
+        "record_no_trace must persist CriticalStorage atomically before crash: {pre_gaps:?}"
+    );
+    assert_eq!((pre_crit[0].from_seq, pre_crit[0].to_seq), (5, 5));
+
+    // Resume on healthy disk and finish.
+    let (paged_tl, trace_reply) = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.resume",
+            json!({ "run_id": id, "settings": { "trace": { "keep": "always" } } }),
+        )
+        .await;
+        call(&mut client, 2, "run.finish", json!({ "run_id": id })).await;
+        let paged_tl = call(
+            &mut client,
+            3,
+            "run.timeline",
+            json!({ "run_id": id, "limit": 1 }),
+        )
+        .await;
+        let trace_reply = call(&mut client, 4, "run.trace", json!({ "run_id": id })).await;
+        (paged_tl, trace_reply)
+    });
+
+    let db = Connection::open(folder.join(RUN_FILE)).unwrap();
+    let post_gaps = crate::run_trace::index::read_gaps(&db).unwrap();
+    drop(db);
+    assert_eq!(post_gaps.len(), 1, "{post_gaps:?}");
+    assert_eq!(post_gaps[0].reason, TraceGapReason::CriticalStorage);
+    assert_eq!((post_gaps[0].from_seq, post_gaps[0].to_seq), (5, 5));
+
+    let tl_gaps = paged_tl["result"]["gaps"].as_array().unwrap();
+    assert_eq!(tl_gaps.len(), 1, "{paged_tl}");
+    assert_eq!(tl_gaps[0]["reason"], json!("critical_storage"));
+    assert_eq!(
+        (&tl_gaps[0]["from_seq"], &tl_gaps[0]["to_seq"]),
+        (&json!(5), &json!(5)),
+        "paged run.timeline(limit: 1) must report 5..=5, not page_end+1: {paged_tl}"
+    );
+
+    let loc = trace_reply["result"]["trace"]["location"].as_str().unwrap();
+    let gaps_raw = read_zip_member(loc, "gaps.json").expect("gaps.json must exist in ZIP");
+    let zip_gaps: Vec<Value> = serde_json::from_slice(&gaps_raw).unwrap();
+    assert_eq!(zip_gaps.len(), 1, "{zip_gaps:?}");
+    assert_eq!(zip_gaps[0]["reason"], json!("critical_storage"));
+    assert_eq!(
+        (&zip_gaps[0]["from_seq"], &zip_gaps[0]["to_seq"]),
+        (&json!(5), &json!(5))
+    );
+}
+
+/// R2-B3 (`T3b`): Simulating a crash window where `trace/stopped.json`
+/// (`write_failed`) exists on disk while SQLite `trace_gaps` has 0 stop rows:
+/// paged `run.timeline(limit: 1)` before resume must still report `5..=5`, and
+/// resume + finish must recover `WriteFailed(5..=5)` into SQLite and `gaps.json`.
+#[test]
+fn unclean_crash_before_sqlite_stop_gap_still_recovers_stop_gap_on_resume() {
+    let env = TestEnv::new();
+    let id = "t3b-crash-window";
+
+    killed_retention_after(
+        &env,
+        &[
+            (
+                "run.start",
+                json!({ "run_id": id, "settings": { "trace": { "keep": "always" } } }),
+            ),
+            (
+                "test.trace_act",
+                json!({ "run_id": id, "op": "step", "name": "s1" }),
+            ),
+            (
+                "test.trace_act",
+                json!({ "run_id": id, "op": "step", "name": "s2" }),
+            ),
+        ],
+    );
+
+    // Plant `trace/stopped.json` (`write_failed`) while leaving SQLite `trace_gaps` empty.
+    let folder = run_folder(&env, id);
+    let stopped = crate::run_trace::TraceStopped {
+        mark: "no_trace".to_owned(),
+        reason: "write_failed".to_owned(),
+        folder: folder.join("trace").display().to_string(),
+        stopped_at: "2026-01-01T00:00:00Z".to_owned(),
+        files: std::collections::BTreeMap::new(),
+    };
+    std::fs::write(
+        folder.join("trace/stopped.json"),
+        serde_json::to_vec_pretty(&stopped).unwrap(),
+    )
+    .unwrap();
+
+    let (pre_paged_tl, post_paged_tl, trace_reply) =
+        attached_on(&retention_engine(), &env, |mut client| async move {
+            open_client(&mut client).await;
+            let pre_paged_tl = call(
+                &mut client,
+                1,
+                "run.timeline",
+                json!({ "run_id": id, "limit": 1 }),
+            )
+            .await;
+            call(
+                &mut client,
+                2,
+                "run.resume",
+                json!({ "run_id": id, "settings": { "trace": { "keep": "always" } } }),
+            )
+            .await;
+            call(&mut client, 3, "run.finish", json!({ "run_id": id })).await;
+            let post_paged_tl = call(
+                &mut client,
+                4,
+                "run.timeline",
+                json!({ "run_id": id, "limit": 1 }),
+            )
+            .await;
+            let trace_reply = call(&mut client, 5, "run.trace", json!({ "run_id": id })).await;
+            (pre_paged_tl, post_paged_tl, trace_reply)
+        });
+
+    let pre_gaps = pre_paged_tl["result"]["gaps"].as_array().unwrap();
+    assert_eq!(pre_gaps.len(), 1, "{pre_paged_tl}");
+    assert_eq!(pre_gaps[0]["reason"], json!("write_failed"));
+    assert_eq!(
+        (&pre_gaps[0]["from_seq"], &pre_gaps[0]["to_seq"]),
+        (&json!(5), &json!(5)),
+        "pre-resume paged run.timeline(limit: 1) must scan full max_seq (5..=5): {pre_paged_tl}"
+    );
+
+    let db = Connection::open(folder.join(RUN_FILE)).unwrap();
+    let db_gaps = crate::run_trace::index::read_gaps(&db).unwrap();
+    drop(db);
+    assert_eq!(db_gaps.len(), 1, "{db_gaps:?}");
+    assert_eq!(db_gaps[0].reason, TraceGapReason::WriteFailed);
+    assert_eq!((db_gaps[0].from_seq, db_gaps[0].to_seq), (5, 5));
+
+    let post_gaps = post_paged_tl["result"]["gaps"].as_array().unwrap();
+    assert_eq!(post_gaps.len(), 1, "{post_paged_tl}");
+    assert_eq!(
+        (&post_gaps[0]["from_seq"], &post_gaps[0]["to_seq"]),
+        (&json!(5), &json!(5))
+    );
+
+    let loc = trace_reply["result"]["trace"]["location"].as_str().unwrap();
+    let gaps_raw = read_zip_member(loc, "gaps.json").expect("gaps.json must exist in ZIP");
+    let zip_gaps: Vec<Value> = serde_json::from_slice(&gaps_raw).unwrap();
+    assert_eq!(zip_gaps.len(), 1, "{zip_gaps:?}");
+    assert_eq!(zip_gaps[0]["reason"], json!("write_failed"));
+    assert_eq!(
+        (&zip_gaps[0]["from_seq"], &zip_gaps[0]["to_seq"]),
+        (&json!(5), &json!(5))
+    );
+}
+
+/// R2-B4 (`T4`): Dead-owner `run.abort` after `storage_critical` already
+/// persisted `CriticalStorage(5..=5)` in SQLite `trace_gaps` must keep
+/// **exactly 1** `CriticalStorage(5..=5)` row (never duplicating `6..=6`).
+#[test]
+fn dead_owner_abort_after_persisted_stop_gap_does_not_duplicate_gap() {
+    let env = TestEnv::new();
+    let id = "t4-dead-abort-dedup";
+    crash_after_critical_storage(&env, id);
+
+    // Precondition: `record_no_trace` persisted `CriticalStorage(5..=5)` in SQLite before crash.
+    let folder = run_folder(&env, id);
+    let db = Connection::open(folder.join(RUN_FILE)).unwrap();
+    let existing = crate::run_trace::index::read_gaps(&db).unwrap();
+    drop(db);
+    assert_eq!(
+        existing.len(),
+        1,
+        "precondition: record_no_trace must have persisted 1 CriticalStorage row: {existing:?}"
+    );
+    assert_eq!(existing[0].reason, TraceGapReason::CriticalStorage);
+    assert_eq!((existing[0].from_seq, existing[0].to_seq), (5, 5));
+
+    let (aborted, timeline) = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        let aborted = call(&mut client, 1, "run.abort", json!({ "run_id": id })).await;
+        let timeline = call(
+            &mut client,
+            2,
+            "run.timeline",
+            json!({ "run_id": id, "limit": 50 }),
+        )
+        .await;
+        (aborted, timeline)
+    });
+
+    assert_eq!(aborted["result"]["lifecycle"], json!("stopped"));
+    let db = Connection::open(folder.join(RUN_FILE)).unwrap();
+    let db_gaps = crate::run_trace::index::read_gaps(&db).unwrap();
+    drop(db);
+    assert_eq!(
+        db_gaps.len(),
+        1,
+        "dead-owner abort must not duplicate CriticalStorage gap: {db_gaps:?}"
+    );
+    assert_eq!(db_gaps[0].reason, TraceGapReason::CriticalStorage);
+    assert_eq!((db_gaps[0].from_seq, db_gaps[0].to_seq), (5, 5));
+
+    let tl_gaps = timeline["result"]["gaps"].as_array().unwrap();
+    assert_eq!(tl_gaps.len(), 1, "{timeline}");
+    assert_eq!(tl_gaps[0]["reason"], json!("critical_storage"));
+    assert_eq!(
+        (&tl_gaps[0]["from_seq"], &tl_gaps[0]["to_seq"]),
+        (&json!(5), &json!(5))
     );
 }

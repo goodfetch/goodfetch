@@ -363,6 +363,14 @@ impl Feed {
             return Some(permission_denied("current control holder"));
         }
 
+        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
+        if holder_changed
+            && let Some(holder) = self.control_lock.holder()
+            && let Some(observer) = &self.control_observer
+        {
+            observer.control_taken(&holder.principal).await;
+        }
+
         let mut recorded_release_for_prev = false;
         for effect in outcome.effects {
             self.apply_effect(
@@ -383,12 +391,11 @@ impl Feed {
                 .await;
         }
 
-        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
-        if holder_changed && let Some(observer) = &self.control_observer {
-            match self.control_lock.holder() {
-                Some(holder) => observer.control_taken(&holder.principal),
-                None => observer.control_released(),
-            }
+        if holder_changed
+            && self.control_lock.holder().is_none()
+            && let Some(observer) = &self.control_observer
+        {
+            observer.control_released();
         }
         self.update_lock_timers(holder_changed, was_contested);
         if holder_changed || was_waiting != self.waiting_after_release {

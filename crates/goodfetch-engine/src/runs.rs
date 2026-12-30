@@ -1032,7 +1032,7 @@ fn apply_trace_storage_level(
             let state = run.state.clone();
             let run_id = run.identity.id().clone();
             run.identity.spawn(async move {
-                let info = trace
+                let (info, stop_gap) = trace
                     .finish_stop_for_storage(trace_folder, stopped_at_iso)
                     .await;
                 let warning = report::no_trace_warning(&info);
@@ -1043,7 +1043,7 @@ fn apply_trace_storage_level(
                 let mark = info.to_no_trace_mark();
                 if let Err(error) = state
                     .write(move |connection| {
-                        run_trace::index::record_no_trace(connection, keep, &mark)
+                        run_trace::index::record_no_trace(connection, keep, &mark, stop_gap.as_ref())
                     })
                     .await
                 {
@@ -6614,7 +6614,7 @@ impl Registry {
             no_trace: live.and_then(|live| {
                 live.run
                     .as_ref()
-                    .and_then(|run| run.shared.trace.stopped_info().cloned())
+                    .and_then(|run| run.shared.trace.stopped_info_snapshot())
             }),
             masks: self.setup.masks.clone(),
             clock: self.setup.engine.clock(),
@@ -7302,7 +7302,7 @@ impl Registry {
         let warn_sink = args.warnings.clone();
         let warn_state = args.state.clone();
         let warn_run_id = args.run_id.clone();
-        let on_stopped = run_trace::OnTraceStopped::new(move |info| {
+        let on_stopped = run_trace::OnTraceStopped::new(move |info, stop_gap| {
             let warnings = warn_sink.clone();
             let state = warn_state.clone();
             let run_id = warn_run_id.clone();
@@ -7314,7 +7314,12 @@ impl Registry {
                 let mark = info.to_no_trace_mark();
                 if let Err(error) = state
                     .write(move |connection| {
-                        run_trace::index::record_no_trace(connection, trace_keep, &mark)
+                        run_trace::index::record_no_trace(
+                            connection,
+                            trace_keep,
+                            &mark,
+                            stop_gap.as_ref(),
+                        )
                     })
                     .await
                 {
@@ -7345,15 +7350,14 @@ impl Registry {
                 }
             });
         });
-        let takeover_owner = Arc::clone(args.run_owner);
         let takeover_state = args.state.clone();
         let takeover_run_id = args.run_id.clone();
         let takeover_folder = args.folder.join("trace");
-        let on_takeover = run_trace::OnTakeover::new(move |persisted| {
+        let on_takeover = run_trace::OnTakeover::new(move || {
             let state = takeover_state.clone();
             let run_id = takeover_run_id.clone();
             let folder = takeover_folder.clone();
-            takeover_owner.spawn(async move {
+            async move {
                 if let Err(error) = state
                     .write(move |connection| {
                         run_trace::index::record_takeover(connection, trace_keep, &folder)
@@ -7362,8 +7366,7 @@ impl Registry {
                 {
                     tracing::warn!(%error, %run_id, "the Run's takeover trace flag was not persisted");
                 }
-                let _ = persisted.send(true);
-            });
+            }
         });
         let trace = run_trace::RunTrace::new_for_run(run_trace::RunTraceParts {
             owner: Arc::clone(&trace_owner),
@@ -9947,11 +9950,7 @@ impl Closing {
         if let Some(error) = finalize_error {
             tracing::warn!(%error, %run_id, "the Run trace failed during end finalization and stopped with write_failed");
         }
-        let no_trace = trace.stopped_info().cloned().or_else(|| {
-            trace
-                .is_stopped()
-                .then(|| run_trace::TraceStopped::storage_critical_fallback(&folder.join("trace")))
-        });
+        let no_trace = trace.stopped_info_snapshot();
         let trace_end = TraceEndIndex {
             segments: end_snapshot.segments,
             gaps: end_snapshot.gaps,

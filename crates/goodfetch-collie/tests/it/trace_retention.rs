@@ -1046,3 +1046,128 @@ fn size_capped_tmpfs_stops_frames_at_low_trace_at_critical_and_handles_write_fai
         "expected write_failed gap on Timeline: {wf_tl}"
     );
 }
+
+/// R2-B7 (`T7b`): Real Live view `control { act: "take" }` commits
+/// `trace_meta.had_takeover = 1` durably BEFORE returning
+/// `control_result: granted`, so killing the Daemon immediately after grant
+/// (before `hand_back` or `run.finish`), restarting, resuming, and finishing
+/// cleanly as `verified` still retains the trace under `trace.keep: when_needed`.
+#[test]
+fn live_view_takeover_crash_before_finish_retains_when_needed_trace() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let url = proving_ground.url("catalog.test", "/catalog/1");
+    let run_id = "t7b-takeover-crash";
+
+    // Epoch 1: start Run with default `trace.keep: when_needed`, navigate,
+    // take Live view control, verify immediate SQLite durability, then SIGKILL.
+    let mut daemon1 = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint1 = daemon1.serving();
+    let DaemonEndpoint::Tcp(address1) = endpoint1 else {
+        panic!("foreground Daemon listens on TCP");
+    };
+    let tok1 = token(&env);
+    let mut client1 = open_daemon(&env, &endpoint1);
+    assert!(
+        client1
+            .call(
+                1,
+                "run.start",
+                &json!({
+                    "run_id": run_id,
+                    "settings": proving_ground_settings(&proving_ground, Map::new()),
+                }),
+            )
+            .get("result")
+            .is_some()
+    );
+    let created = client1.call(2, "run.new_page", &json!({ "run_id": run_id }));
+    let session = created["result"]["session_id"].as_str().unwrap().to_owned();
+    let page_id = created["result"]["page_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        client1.call(3, "page.goto", &json!({ "page_id": page_id, "url": url }))["result"]["response"]
+            ["status"],
+        json!(200)
+    );
+
+    let mut socket = open_live_view(address1, &tok1, &session);
+    assert_eq!(
+        await_lv_kind(&mut socket, "opened")["session"],
+        json!(session)
+    );
+    socket
+        .send(Message::text(
+            json!({ "kind": "control", "act": "take" }).to_string(),
+        ))
+        .unwrap();
+    let granted = await_lv_kind(&mut socket, "control_result");
+    assert_eq!(granted["outcome"]["status"], json!("granted"), "{granted}");
+
+    // IMMEDIATELY after receiving `granted` (before `hand_back` or `run.finish`),
+    // SQLite `trace_meta.had_takeover` MUST already be durably `1`.
+    let db_before_crash = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
+    let had_takeover_immediate: i64 = db_before_crash
+        .query_row(
+            "SELECT had_takeover FROM trace_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        had_takeover_immediate, 1,
+        "trace_meta.had_takeover must be durably 1 before control_result:granted returns"
+    );
+    drop(db_before_crash);
+
+    // Crash the Daemon uncleanly (`SIGKILL`) before `run.finish`.
+    drop(socket);
+    drop(client1);
+    daemon1.process.child().kill().unwrap();
+    let _ = daemon1.process.child().wait();
+
+    // Epoch 2: restart Daemon, resume, finish cleanly (`verified`), verify retention.
+    let mut daemon2 = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint2 = daemon2.serving();
+    let mut client2 = open_daemon(&env, &endpoint2);
+    let resumed = client2.call(1, "run.resume", &json!({ "run_id": run_id }));
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    let finished = client2.call(2, "run.finish", &json!({ "run_id": run_id }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(
+        finished["result"]["verdict"],
+        json!("verified"),
+        "{finished}"
+    );
+
+    let timeline = client2.call(3, "run.timeline", &json!({ "run_id": run_id }));
+    let trace_reply = client2.call(4, "run.trace", &json!({ "run_id": run_id }));
+    drop(client2);
+    assert!(daemon2.terminate());
+
+    assert!(
+        timeline["result"]["no_trace"].is_null(),
+        "takeover before crash must retain trace under when_needed: {timeline}"
+    );
+    assert!(
+        !timeline["result"]["steps"].as_array().unwrap().is_empty(),
+        "retained trace must contain steps: {timeline}"
+    );
+    assert!(
+        trace_reply["result"]["trace"].is_object(),
+        "retained trace must return archive: {trace_reply}"
+    );
+}

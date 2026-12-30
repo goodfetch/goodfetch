@@ -13,10 +13,10 @@
 //! all locks.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::live_view::{ControlTimings, LiveViewControlObserver};
+use goodfetch_engine::live_view::ControlTimings;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, value_as};
 use goodfetch_protocol::live_view::{
@@ -238,8 +238,7 @@ impl Index {
                 settings.scoped(&CONTROL_REQUEST_TIMEOUT).0,
             ),
         };
-        let observer: Arc<dyn LiveViewControlObserver> =
-            Arc::new(SessionControlObserver(Arc::downgrade(open)));
+        let observer = open.live_view_control_observer();
         self.watched
             .session_opened_with(session, Some(run_id), Some(timings), Some(observer));
     }
@@ -844,25 +843,6 @@ impl Index {
         }
         drop(holder);
         removed
-    }
-}
-
-/// Forwards Live view control ownership changes to a Session's
-/// [`SessionLiveViewControl`] without extending the Session's lifetime.
-struct SessionControlObserver(Weak<Session>);
-
-impl LiveViewControlObserver for SessionControlObserver {
-    fn control_taken(&self, holder: &str) {
-        if let Some(session) = self.0.upgrade() {
-            session.live_view_control.take(holder, &session.pages);
-            session.record_live_view_takeover(holder);
-        }
-    }
-
-    fn control_released(&self) {
-        if let Some(session) = self.0.upgrade() {
-            session.live_view_control.release();
-        }
     }
 }
 

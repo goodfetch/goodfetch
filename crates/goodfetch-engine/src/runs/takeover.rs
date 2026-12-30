@@ -439,25 +439,36 @@ fn commit_takeover_abort_end(
     facts.no_trace.clone_from(&no_trace);
     let report = report::assemble(connection, &facts, parts)?;
     write_end(connection, &report)?;
+    let existing_gaps = run_trace::index::read_gaps(connection)?;
     let mut gaps = Vec::new();
-    if let Some(ref stopped) = no_trace {
-        let stop_reason = match stopped.reason.as_str() {
-            "storage_critical" => Some(TraceGapReason::CriticalStorage),
-            "write_failed" => Some(TraceGapReason::WriteFailed),
-            _ => None,
-        };
-        if let Some(reason) = stop_reason {
-            let max_seq = run_trace::index::max_last_seq(connection)?.max(disk_trace.max_seq);
-            let at = max_seq.saturating_add(1);
-            gaps.push(TraceGap {
-                from_seq: at,
-                to_seq: at,
-                reason,
-                dropped_entries: None,
-                evicted_bytes: None,
-                recorded_at: (!stopped.stopped_at.is_empty()).then(|| stopped.stopped_at.clone()),
-            });
-        }
+    if let Some(ref stopped) = no_trace
+        && let Some(reason) = run_trace::stop_gap_reason(&stopped.reason)
+        && !existing_gaps.iter().any(|g| g.reason == reason)
+    {
+        let non_stop_gap_max = existing_gaps
+            .iter()
+            .filter(|g| {
+                !matches!(
+                    g.reason,
+                    TraceGapReason::CriticalStorage | TraceGapReason::WriteFailed
+                )
+            })
+            .map(|g| g.to_seq)
+            .max()
+            .unwrap_or(0);
+        let seg_max = run_trace::index::max_segment_last_seq(connection)?;
+        let at = seg_max
+            .max(disk_trace.max_seq)
+            .max(non_stop_gap_max)
+            .saturating_add(1);
+        gaps.push(TraceGap {
+            from_seq: at,
+            to_seq: at,
+            reason,
+            dropped_entries: None,
+            evicted_bytes: None,
+            recorded_at: (!stopped.stopped_at.is_empty()).then(|| stopped.stopped_at.clone()),
+        });
     }
     let trace_end = TraceEndIndex {
         segments: if keep == TraceKeep::Never {

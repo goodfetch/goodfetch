@@ -1468,8 +1468,9 @@ fn control_lock_channel_lifecycle_roles_timers_input_and_audit() {
 struct RecordingObserver(Arc<Mutex<Vec<String>>>);
 
 impl super::LiveViewControlObserver for RecordingObserver {
-    fn control_taken(&self, holder: &str) {
+    fn control_taken<'a>(&'a self, holder: &'a str) -> Watching<'a, ()> {
         self.0.lock().unwrap().push(format!("taken:{holder}"));
+        Box::pin(async {})
     }
 
     fn control_released(&self) {
@@ -2519,6 +2520,119 @@ fn operator_self_force_is_clean_noop_without_lockout_or_spurious_audit() {
             ],
             "self-force must not emit spurious release/take audit entries: {kinds:?}"
         );
+    });
+}
+
+/// R2-B7 (`T7a`): `LiveViewControlObserver::control_taken` is awaited BEFORE
+/// `ControlEffect::TakeReply { outcome: Granted }` and `broadcast_control` are
+/// delivered to the viewer, guaranteeing durable takeover persistence commits
+/// before control is acknowledged (ADR 0031).
+#[test]
+fn control_taken_observer_completes_before_granted_reply_is_sent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
+
+    struct AsyncBarrierObserver {
+        entered: Mutex<Option<oneshot::Sender<String>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+        committed: Arc<AtomicBool>,
+    }
+
+    impl super::LiveViewControlObserver for AsyncBarrierObserver {
+        fn control_taken<'a>(&'a self, holder: &'a str) -> Watching<'a, ()> {
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            let committed = Arc::clone(&self.committed);
+            let holder = holder.to_owned();
+            Box::pin(async move {
+                if let Some(tx) = entered {
+                    let _ = tx.send(holder);
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                committed.store(true, Ordering::Release);
+            })
+        }
+
+        fn control_released(&self) {}
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (tabs, _) = watch::channel(vec![page("p1")]);
+        let (pause_tx, _) = watch::channel(None);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let committed = Arc::new(AtomicBool::new(false));
+
+        let responder: Arc<dyn super::LiveViewPauseResponder> = Arc::new(HandBackResponder {
+            allow_resume: Arc::new(Mutex::new(true)),
+            pause: pause_tx.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let observer: Arc<dyn super::LiveViewControlObserver> = Arc::new(AsyncBarrierObserver {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+            committed: Arc::clone(&committed),
+        });
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ObservedSessions {
+            tabs,
+            pause: pause_tx,
+            responder,
+            observer,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
+
+        let (socket, mut viewer) = socket();
+        let serve = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Operator),
+            socket,
+            std::future::pending(),
+        );
+
+        let committed_check = Arc::clone(&committed);
+        let drive = async move {
+            viewer.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut viewer, "opened").await["kind"], "opened");
+
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            let holder = entered_rx.await.expect("control_taken must be entered");
+            assert_eq!(holder, "alice");
+            assert!(
+                !committed_check.load(Ordering::Acquire),
+                "observer must still be blocked on barrier"
+            );
+
+            // While `control_taken` is still awaiting its barrier, neither
+            // `control_result` nor `control` grant may be sent to the viewer.
+            let premature = tokio::time::timeout(
+                Duration::from_millis(50),
+                hear_kind(&mut viewer, "control_result"),
+            )
+            .await;
+            assert!(
+                premature.is_err(),
+                "control_result must NOT be sent before control_taken completes: {premature:?}"
+            );
+
+            // Release the barrier: durable side effect commits BEFORE `granted` arrives.
+            release_tx.send(()).unwrap();
+            let granted = hear_kind(&mut viewer, "control_result").await;
+            assert_eq!(granted["outcome"]["status"], "granted");
+            assert!(
+                committed_check.load(Ordering::Acquire),
+                "durable takeover side effect must be committed before control_result arrives"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+            drop(viewer);
+        };
+
+        let (served, ()) = tokio::join!(serve, drive);
+        assert_eq!(served, Ok(()));
+        live_view.stop().await;
     });
 }
 

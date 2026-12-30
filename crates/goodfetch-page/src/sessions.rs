@@ -69,6 +69,7 @@ use goodfetch_engine::egress::CdpUrlOrigin;
 use goodfetch_engine::governor::{PageHold, Permit};
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::ledger::ChargeError;
+use goodfetch_engine::live_view::{LiveViewControlObserver, Watching};
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
@@ -567,12 +568,44 @@ impl SessionLiveViewControl {
     }
 }
 
+/// Forwards Live view control ownership changes to a Session's
+/// [`SessionLiveViewControl`] without extending the Session's lifetime.
+struct SessionControlObserver(Weak<Session>);
+
+impl LiveViewControlObserver for SessionControlObserver {
+    fn control_taken<'a>(&'a self, holder: &'a str) -> Watching<'a, ()> {
+        let session = self.0.upgrade();
+        if let Some(session) = &session {
+            session.live_view_control.take(holder, &session.pages);
+        }
+        let holder = holder.to_owned();
+        Box::pin(async move {
+            if let Some(session) = session {
+                session.record_live_view_takeover(&holder).await;
+            }
+        })
+    }
+
+    fn control_released(&self) {
+        if let Some(session) = self.0.upgrade() {
+            session.live_view_control.release();
+        }
+    }
+}
+
 impl Session {
-    /// Marks that a person took Live view control of this Session (retaining
-    /// the Run's trace under `trace.keep: when_needed`) and appends a takeover
-    /// step to the Timeline when active (ADR 0031).
-    pub(super) fn record_live_view_takeover(&self, holder: &str) {
-        self.run.trace.mark_takeover();
+    /// Builds the [`LiveViewControlObserver`] that updates this Session's
+    /// `PageHold::Person` holds and persists durable takeover evidence before
+    /// control is acknowledged (ADR 0031, ADR 0040, ADR 0122).
+    pub(super) fn live_view_control_observer(self: &Arc<Self>) -> Arc<dyn LiveViewControlObserver> {
+        Arc::new(SessionControlObserver(Arc::downgrade(self)))
+    }
+
+    /// Marks that a person took Live view control of this Session (durably
+    /// persisting `trace_meta.had_takeover = 1` for `trace.keep: when_needed`)
+    /// and appends a takeover step to the Timeline when active (ADR 0031).
+    pub(super) async fn record_live_view_takeover(&self, holder: &str) {
+        self.run.trace.mark_takeover().await;
         if self.run.trace.is_timeline_active() {
             let trace = self.run.trace.clone();
             let holder = holder.to_owned();

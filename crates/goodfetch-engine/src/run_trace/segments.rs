@@ -315,14 +315,17 @@ impl SegmentWriter {
                 total_lines: 0,
             },
             SegmentResumeMode::Preloaded {
-                completed,
+                mut completed,
                 min_next_segment_id,
                 last_written_seq,
             } => {
+                completed.retain(|seg| seg.entry_count > 0);
                 let disk_next = completed
-                    .last()
-                    .map_or(1, |seg| seg.segment_id.saturating_add(1));
-                let disk_last_seq = completed.last().map_or(0, |seg| seg.last_seq);
+                    .iter()
+                    .map(|seg| seg.segment_id)
+                    .max()
+                    .map_or(1, |id| id.saturating_add(1));
+                let disk_last_seq = completed.iter().map(|seg| seg.last_seq).max().unwrap_or(0);
                 Self {
                     next_segment_id: min_next_segment_id.max(disk_next).max(1),
                     segment_max_bytes,
@@ -357,7 +360,12 @@ impl SegmentWriter {
 
     pub(super) fn last_seq(&self) -> u64 {
         let active = self.current.as_ref().map_or(0, |open| open.meta.last_seq);
-        let closed = self.completed.last().map_or(0, |seg| seg.last_seq);
+        let closed = self
+            .completed
+            .iter()
+            .map(|seg| seg.last_seq)
+            .max()
+            .unwrap_or(0);
         self.last_written_seq.max(active).max(closed)
     }
 
@@ -371,12 +379,14 @@ impl SegmentWriter {
             return;
         }
         self.initialized = true;
-        let prior = scan_disk_segments(run_folder);
-        if let Some(last) = prior.last() {
-            self.next_segment_id = self.next_segment_id.max(last.segment_id.saturating_add(1));
-            self.last_written_seq = self.last_written_seq.max(last.last_seq);
-            self.completed = prior;
+        let scan = scan_disk_segments(run_folder);
+        if scan.max_segment_id > 0 {
+            self.next_segment_id = self
+                .next_segment_id
+                .max(scan.max_segment_id.saturating_add(1));
         }
+        self.last_written_seq = self.last_written_seq.max(scan.max_seq);
+        self.completed = scan.segments;
     }
 
     /// Appends one masked JSONL `line` for `seq`, rolling over to a new
@@ -551,34 +561,87 @@ impl SegmentWriter {
     }
 }
 
+/// Typed result of scanning `<run_folder>/trace/segment-*.jsonl` on disk.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DiskSegmentScan {
+    /// Surviving non-empty closed segments (`entry_count > 0`) in ascending
+    /// `segment_id` order.
+    pub(crate) segments: Vec<SegmentMeta>,
+    /// Highest `segment_id` across ALL `trace/segment-*.jsonl` files on disk,
+    /// including 0-byte or truncated trailing files with `entry_count == 0`.
+    pub(crate) max_segment_id: u64,
+    /// Highest Timeline `seq` across all scanned non-empty segments (`0` if none).
+    pub(crate) max_seq: u64,
+}
+
 /// Scans `<run_folder>/trace/` for all surviving `segment-*.jsonl` files in
 /// ascending `segment_id` order (even when `segment-000001.jsonl` was already
-/// evicted by `trace.max_size`).
+/// evicted by `trace.max_size`), ignoring 0-byte or truncated files in
+/// `segments` while preserving `max_segment_id` and `max_seq`.
 #[expect(
     clippy::disallowed_methods,
     reason = "runs under the Run blocking policy or trace actor only on resumed Runs or dead-owner abort"
 )]
-pub(crate) fn scan_disk_segments(run_folder: &Path) -> Vec<SegmentMeta> {
+pub(crate) fn scan_disk_segments(run_folder: &Path) -> DiskSegmentScan {
     let trace_dir = run_folder.join("trace");
     let Ok(entries) = std::fs::read_dir(&trace_dir) else {
-        return Vec::new();
+        return DiskSegmentScan::default();
     };
     let mut prior: Vec<(u64, String, std::path::PathBuf, u64)> = Vec::new();
+    let mut max_segment_id = 0_u64;
     for entry in entries.flatten() {
         if let Some(name) = entry.file_name().to_str()
             && let Some(id) = parse_segment_id(name)
         {
+            max_segment_id = max_segment_id.max(id);
             let bytes = entry.metadata().map_or(0, |m| m.len());
             prior.push((id, segment_filename(id), entry.path(), bytes));
         }
     }
     prior.sort_by_key(|(id, _, _, _)| *id);
-    prior
-        .into_iter()
-        .map(|(segment_id, filename, path, bytes)| {
-            scan_closed_segment_meta(segment_id, filename, &path, bytes)
-        })
-        .collect()
+    let mut segments = Vec::with_capacity(prior.len());
+    let mut max_seq = 0_u64;
+    for (segment_id, filename, path, bytes) in prior {
+        let meta = scan_closed_segment_meta(segment_id, filename, &path, bytes);
+        if meta.entry_count > 0 {
+            max_seq = max_seq.max(meta.last_seq);
+            segments.push(meta);
+        }
+    }
+    DiskSegmentScan {
+        segments,
+        max_segment_id,
+        max_seq,
+    }
+}
+
+/// Preserves SQLite-indexed non-empty closed segments whose path still exists
+/// on disk (for example a corrupt/unreadable file or injected directory fault)
+/// when [`scan_disk_segments`] could not decode records from them, so cap
+/// enforcement fails closed with `write_failed` instead of silently hiding the
+/// I/O error. Unindexed 0-byte or truncated trailing files are never added.
+pub(crate) fn merge_unreadable_indexed_segments(
+    run_folder: &Path,
+    disk_segments: &mut Vec<SegmentMeta>,
+    sqlite_segments: Vec<SegmentMeta>,
+) {
+    let mut added = false;
+    for seg in sqlite_segments {
+        if seg.entry_count == 0
+            || disk_segments
+                .iter()
+                .any(|existing| existing.segment_id == seg.segment_id)
+        {
+            continue;
+        }
+        if std::fs::symlink_metadata(run_folder.join(&seg.filename)).is_ok() {
+            disk_segments.push(seg);
+            added = true;
+        }
+    }
+    if added {
+        disk_segments.sort_by_key(|seg| seg.segment_id);
+    }
 }
 
 /// Scans an existing closed segment file discovered on Run resume so cap
@@ -607,6 +670,8 @@ fn scan_closed_segment_meta(
             if let Ok(record) = serde_json::from_str::<TimelineRecord>(&line) {
                 if entry_count == 0 {
                     first_seq = record.seq;
+                } else {
+                    first_seq = first_seq.min(record.seq);
                 }
                 last_seq = last_seq.max(record.seq);
                 entry_count = entry_count.saturating_add(1);

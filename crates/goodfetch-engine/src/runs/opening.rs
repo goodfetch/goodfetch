@@ -1303,26 +1303,37 @@ impl Opening {
         state: &RunState,
         folder: &Path,
     ) -> (u64, crate::run_trace::TraceResumeInit) {
-        let (sqlite_max_seq, sqlite_max_segment_id, prior_meta, prior_gaps) = state
-            .read(|connection| {
-                let last_seq = crate::run_trace::index::max_last_seq(connection)?;
-                let highest_segment_id = crate::run_trace::index::max_segment_id(connection)?;
-                let meta = crate::run_trace::index::read_meta(connection)?;
-                let gaps = crate::run_trace::index::read_gaps(connection)?;
-                Ok((last_seq, highest_segment_id, meta, gaps))
-            })
-            .await
-            .unwrap_or_else(|_| (0, 0, None, Vec::new()));
+        let (sqlite_max_seq, sqlite_max_segment_id, sqlite_segments, prior_meta, prior_gaps) =
+            state
+                .read(|connection| {
+                    let last_seq = crate::run_trace::index::max_last_seq(connection)?;
+                    let highest_segment_id = crate::run_trace::index::max_segment_id(connection)?;
+                    let segments = crate::run_trace::index::read_segments(connection)?;
+                    let meta = crate::run_trace::index::read_meta(connection)?;
+                    let gaps = crate::run_trace::index::read_gaps(connection)?;
+                    Ok((last_seq, highest_segment_id, segments, meta, gaps))
+                })
+                .await
+                .unwrap_or_else(|_| (0, 0, Vec::new(), None, Vec::new()));
         let scan_folder = folder.to_owned();
         let disk = self
             .disk
             .owner
-            .blocking(move || crate::run_trace::scan_disk_resume_state(&scan_folder))
+            .blocking(move || {
+                let mut disk = crate::run_trace::scan_disk_resume_state(&scan_folder);
+                crate::run_trace::segments::merge_unreadable_indexed_segments(
+                    &scan_folder,
+                    &mut disk.segments,
+                    sqlite_segments,
+                );
+                disk
+            })
             .await;
         let max_seq = sqlite_max_seq.max(disk.max_seq);
         let initial_seq = max_seq.saturating_add(1);
-        let disk_max_seg = disk.segments.last().map_or(0, |seg| seg.segment_id);
-        let min_next_segment_id = sqlite_max_segment_id.max(disk_max_seg).saturating_add(1);
+        let min_next_segment_id = sqlite_max_segment_id
+            .max(disk.max_segment_id)
+            .saturating_add(1);
         let trace_folder = folder.join("trace");
         let prior_stopped = disk
             .stopped

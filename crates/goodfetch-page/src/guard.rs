@@ -1246,6 +1246,7 @@ async fn attempt(
         .await;
     }
     let mut human_scrolled = false;
+    let mut scroll_doc_gen: Option<u64> = None;
     let mut answered_any = false;
     let click_offsets = if !request.force
         && matches!(
@@ -1326,6 +1327,7 @@ async fn attempt(
                 .then_some(verified_identity.as_ref())
                 .flatten(),
             fast_miss: false,
+            preserve_stash: human_scrolled,
         };
         let argument = check::argument(
             target,
@@ -1467,10 +1469,12 @@ async fn attempt(
                 ));
             }
             Seen::Done { state_changed } => {
+                let scroll_navigated =
+                    scroll_doc_gen.is_some_and(|g| request.owner.document_generation() != g);
                 return Ok((
                     Acted {
                         pool_state: PoolStateEffect::from_inline(
-                            state_changed,
+                            state_changed || scroll_navigated,
                             true,
                             turn.is_child_frame(),
                             None,
@@ -1551,6 +1555,7 @@ async fn attempt(
                 }
                 let step_end = clock.now() + remaining_after;
                 let viewport = Viewport { width, height };
+                scroll_doc_gen.get_or_insert_with(|| request.owner.document_generation());
                 human_scrolled = true;
                 if let Some(input) = &request.human_input {
                     if let Err(error) = request.sent.mark(request.operation).await {
@@ -1627,6 +1632,8 @@ async fn attempt(
                         state_changed,
                         checked_state,
                     } => {
+                        let scroll_navigated = scroll_doc_gen
+                            .is_some_and(|g| request.owner.document_generation() != g);
                         drop(turn);
                         let settle = if request.handle.is_none() {
                             settle
@@ -1636,7 +1643,7 @@ async fn attempt(
                         return Ok((
                             Acted {
                                 pool_state: PoolStateEffect::from_inline(
-                                    state_changed,
+                                    state_changed || scroll_navigated,
                                     checked_state,
                                     child_frame,
                                     guard_target,

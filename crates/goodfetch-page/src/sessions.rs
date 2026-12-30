@@ -681,9 +681,15 @@ impl Session {
         let opened = &resolved.opened;
         let borrowed = opened.borrowed();
         let carried = opened.carried();
+        let pool_identity = init
+            .pool_id
+            .as_ref()
+            .and_then(|_| PersistedPoolIdentity::from_opened(opened));
         let saved_state = carried.map_or_else(Arc::default, |carried| {
             let initial = if init.initial_state_durable {
                 SavedState::seeded(carried.clone())
+            } else if carried.is_empty() && pool_identity.is_none() {
+                SavedState::default()
             } else {
                 SavedState::unpersisted(carried.clone())
             };
@@ -692,10 +698,6 @@ impl Session {
         let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
         let trace_capture = crate::cdp::TraceCaptureStage::for_run(&init.run.trace);
         let defer_state_writes = is_sync_off(&init.run);
-        let pool_identity = init
-            .pool_id
-            .as_ref()
-            .and_then(|_| PersistedPoolIdentity::from_opened(opened));
         let has_initial_pool_state = init.pool_id.is_some()
             && (init.initial_state_durable
                 || carried.is_some_and(|carried| !carried.is_empty())
@@ -1274,18 +1276,28 @@ impl SavedState {
     }
 
     /// Seeds observed state from `initial` before SQLite confirms its first
-    /// durable write, keeping `last_durable` empty until `write_session_state`
-    /// succeeds (ADR 0092; #4785, #1615).
+    /// durable write, leaving `last_durable` as `None` until
+    /// `write_session_state` succeeds so failed initial seals retry on the
+    /// next navigation (ADR 0092; #4785, #1615).
     fn unpersisted(initial: Carried) -> Self {
         Self {
             storage: initial.storage_map(),
             pending_departed: BTreeSet::new(),
-            last_durable: Some(Carried::default()),
+            last_durable: None,
             last_confirmed_durable_summary: SessionStateSummary::default(),
             latest_observation: initial,
             last_visible_cookies: BTreeMap::new(),
             has_persisted_row: false,
         }
+    }
+
+    /// Whether a pooled Session's on-disk `pool_session_state` row matches the
+    /// known durable snapshot, so an unchanged clean navigation may emit zero
+    /// extra CDP commands and zero SQLite writes (#1615).
+    fn durable_known_for_pool(&self, has_pool_identity: bool) -> bool {
+        self.last_durable
+            .as_ref()
+            .is_some_and(|d| self.has_persisted_row || (d.is_empty() && !has_pool_identity))
     }
 
     /// Invalidates `last_durable` before awaiting a SQLite write so a
@@ -4798,13 +4810,15 @@ async fn drop_unapproved_saved_identity_cache(open: &Session, name: &str) {
     }
 }
 
-/// Inline pool-state observation carried out of navigation detection into
+/// Inline pool-state observation carried out of navigation settlement into
 /// [`Sessions::persist_pool_navigation_state`] (#1615).
-pub(crate) struct PoolNavigationObservation {
-    pub(crate) observed: Option<crate::recovery::ObservedPoolState>,
-    pub(crate) saw_set_cookie: bool,
-    pub(crate) read_ran: bool,
-    pub(crate) program_navigation: bool,
+pub(crate) enum PoolNavigationObservation {
+    Observed {
+        state: crate::recovery::ObservedPoolState,
+        saw_set_cookie: bool,
+    },
+    UnknownNeedsCapture,
+    AlreadyPersisted,
 }
 
 fn storage_items_equal(left: &[(String, String)], right: &[(String, String)]) -> bool {
@@ -4864,23 +4878,19 @@ async fn finish_pool_state_write(
 /// cookie mutations or `Set-Cookie` responses use a single `Storage.getCookies`
 /// (#1615). Leaves `saved.storage`, `saved.last_visible_cookies`,
 /// `saved.pending_departed`, and `saved.latest_observation` untouched until
-/// `write_session_state` confirms `Ok(())`. Returns `true` when `observed`
-/// carried an origin and was handled.
+/// `write_session_state` confirms `Ok(())`.
 async fn persist_observed_pool_navigation(
     page: &OpenPage,
     open: &Session,
     saved: &mut SavedState,
     observed: crate::recovery::ObservedPoolState,
     saw_set_cookie: bool,
-) -> bool {
+) {
     let crate::recovery::ObservedPoolState {
-        origin: Some(origin),
+        origin,
         cookie,
         items,
-    } = observed
-    else {
-        return false;
-    };
+    } = observed;
     let prior_items = saved.storage.get(&origin).map_or(&[][..], Vec::as_slice);
     let storage_changed = !storage_items_equal(prior_items, &items);
     let cookie_changed = match saved.last_visible_cookies.get(&origin) {
@@ -4896,7 +4906,7 @@ async fn persist_observed_pool_navigation(
         .pending_departed
         .iter()
         .any(|departed| departed != &origin);
-    let durable_known = saved.last_durable.is_some();
+    let durable_known = saved.durable_known_for_pool(open.pool_identity.is_some());
     if !saw_set_cookie
         && !cookie_changed
         && !storage_changed
@@ -4905,7 +4915,7 @@ async fn persist_observed_pool_navigation(
     {
         saved.pending_departed.remove(&origin);
         saved.last_visible_cookies.insert(origin, cookie);
-        return true;
+        return;
     }
     let mut candidate_storage = saved.storage.clone();
     if items.is_empty() {
@@ -4918,7 +4928,7 @@ async fn persist_observed_pool_navigation(
         saw_set_cookie || cookie_changed || other_pending_departed || !durable_known;
     let observed_carried = if captured_cookies {
         let Ok(carried) = page.driver.capture_cookies_only(&candidate_storage).await else {
-            return true;
+            return;
         };
         let pending: Vec<String> = saved
             .pending_departed
@@ -4935,7 +4945,7 @@ async fn persist_observed_pool_navigation(
         )
         .await
         else {
-            return true;
+            return;
         };
         drained.inherit_extra_storage_from(&saved.latest_observation);
         drained
@@ -4966,7 +4976,6 @@ async fn persist_observed_pool_navigation(
         saved.last_visible_cookies.insert(origin, cookie);
         saved.latest_observation = observed_carried;
     }
-    true
 }
 
 /// Staged capture for crawl pool Session persistence; committed to [`SavedState`]
@@ -5873,21 +5882,6 @@ impl Sessions {
             .is_some_and(|open| open.life.pooled() && should_persist_session(&open))
     }
 
-    /// Lock-free query for `page_check.js`: returns `Some(has_saved_state)`
-    /// when `session` is a serving pooled Session that should observe
-    /// `document.cookie` and `localStorage` inline, or `None` otherwise (#1615).
-    pub(crate) fn pool_state_observation(&self, session: &SessionId) -> Option<bool> {
-        let open = self.index.session(session)?;
-        if open.life.pooled() && should_persist_session(&open) {
-            Some(
-                open.pool_has_saved_state
-                    .load(crate::sync::Ordering::Relaxed),
-            )
-        } else {
-            None
-        }
-    }
-
     fn persistable_pool_page(
         &self,
         page_id: &PageId,
@@ -5914,69 +5908,54 @@ impl Sessions {
     pub(crate) fn persist_pool_navigation_state<'a>(
         &'a self,
         page_id: &'a PageId,
-        page_url: Option<&'a str>,
+        program_navigation: bool,
         observation: PoolNavigationObservation,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            if matches!(observation, PoolNavigationObservation::AlreadyPersisted) {
+                return;
+            }
             let Some((page, open)) = self.persistable_pool_page(page_id, false) else {
                 return;
             };
-            let PoolNavigationObservation {
-                observed,
-                saw_set_cookie,
-                read_ran,
-                program_navigation,
-            } = observation;
-            let current_origin = observed
-                .as_ref()
-                .and_then(|obs| obs.origin.clone())
-                .or_else(|| {
-                    page_url
-                        .and_then(|url| url::Url::parse(url).ok())
-                        .map(|parsed| parsed.origin().ascii_serialization())
-                        .filter(|origin| origin != "null")
-                });
             let mut saved = open.saved_state.lock().await;
             if !open.life.serves() {
                 return;
             }
-            let previous_origin = {
-                let mut slot = page.last_origin.lock();
-                let prev = slot.clone();
-                if current_origin.is_some() {
-                    (*slot).clone_from(&current_origin);
-                }
-                prev
-            };
-            if let Some(departed) = previous_origin
-                && current_origin.as_deref() != Some(departed.as_str())
-                && (program_navigation
-                    || open
-                        .pool_has_saved_state
-                        .load(crate::sync::Ordering::Relaxed))
-            {
-                saved.pending_departed.insert(departed);
-            }
-            if let Some(observed) = observed
-                && persist_observed_pool_navigation(
-                    &page,
-                    &open,
-                    &mut saved,
-                    observed,
+            match observation {
+                PoolNavigationObservation::AlreadyPersisted => {}
+                PoolNavigationObservation::Observed {
+                    state,
                     saw_set_cookie,
-                )
-                .await
-            {
-                return;
+                } => {
+                    let previous_origin = {
+                        let mut slot = page.last_origin.lock();
+                        let prev = slot.clone();
+                        *slot = Some(state.origin.clone());
+                        prev
+                    };
+                    if let Some(departed) = previous_origin
+                        && state.origin != departed
+                        && (program_navigation
+                            || open
+                                .pool_has_saved_state
+                                .load(crate::sync::Ordering::Relaxed))
+                    {
+                        saved.pending_departed.insert(departed);
+                    }
+                    persist_observed_pool_navigation(
+                        &page,
+                        &open,
+                        &mut saved,
+                        state,
+                        saw_set_cookie,
+                    )
+                    .await;
+                }
+                PoolNavigationObservation::UnknownNeedsCapture => {
+                    persist_staged_pool_page(&open, &page, &mut saved, "navigation").await;
+                }
             }
-            if !saw_set_cookie
-                && saved.pending_departed.is_empty()
-                && saved.last_durable.is_some()
-                && (read_ran || !program_navigation)
-            {
-                return;
-            }
-            persist_staged_pool_page(&open, &page, &mut saved, "navigation").await;
         })
     }
 

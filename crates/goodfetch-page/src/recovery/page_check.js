@@ -156,24 +156,23 @@ function pageCheck(argument) {
   const pool_state = (() => {
     if (!argument.observe_pool_state) return null;
     try {
-      const origin = location.origin && location.origin !== "null" ? location.origin : null;
+      const origin = location.origin;
+      if (!origin || origin === "null") return { status: "unreadable" };
       const cookie = typeof document.cookie === "string" ? document.cookie : "";
       const items = [];
-      if (origin !== null) {
-        const len = localStorage.length;
-        for (let i = 0; i < len; i += 1) {
-          const key = localStorage.key(i);
-          if (key !== null) {
-            items.push([key, localStorage.getItem(key) ?? ""]);
-          }
+      const len = localStorage.length;
+      for (let i = 0; i < len; i += 1) {
+        const key = localStorage.key(i);
+        if (key !== null) {
+          items.push([key, localStorage.getItem(key) ?? ""]);
         }
       }
-      if (cookie.length === 0 && items.length === 0 && !argument.has_saved_pool_state) {
-        return null;
+      if (cookie.length === 0 && items.length === 0) {
+        return { status: "observed", origin };
       }
-      return { origin, cookie, items };
+      return { status: "observed", origin, cookie, items };
     } catch {
-      return null;
+      return { status: "unreadable" };
     }
   })();
 

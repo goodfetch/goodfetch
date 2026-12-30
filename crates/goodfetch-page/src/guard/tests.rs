@@ -6023,3 +6023,357 @@ fn child_frame_actions_never_return_false_unchanged() {
         tokio::join!(engine, connection);
     });
 }
+
+/// Regression for R6 Minor 1 (#1615): `drag_to` with `force: true` whose
+/// Phase 1 `pointer_down` triggers a navigation must return
+/// `PoolStateEffect::Changed` even when Phase 2 runs cleanly on the new
+/// document and reports no further state diff.
+///
+/// Covers: `story:6-255`
+#[test]
+fn drag_to_force_true_phase1_navigation_returns_pool_state_changed() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let target = Locator::new(page_id.clone(), "#drop-zone");
+        let mut request =
+            click_request(Duration::from_millis(600), &live, &owner, &page_id, &session_id);
+        request.operation = "locator.drag_to";
+        request.action = Action::DragTo(target);
+        request.force = true;
+
+        let mut phase1_down_seen = false;
+        let acted = {
+            let fut = act(&driver, request, &clock);
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({
+                                                "result": {
+                                                    "type": "object",
+                                                    "value": {
+                                                        "state": "armed",
+                                                        "x": 25.0,
+                                                        "y": 25.0,
+                                                        "width": 100.0,
+                                                        "height": 100.0,
+                                                        "forced": true
+                                                    }
+                                                }
+                                            }),
+                                        )])
+                                        .await;
+                                } else {
+                                    // `this.settled()` reports no state change on the new document.
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            "Input.dispatchMouseEvent"
+                                if command["params"]["type"] == json!("mousePressed")
+                                    && !phase1_down_seen =>
+                            {
+                                phase1_down_seen = true;
+                                // Phase 1 `pointer_down` triggers a navigation signal on the main frame.
+                                played
+                                    .send(&[
+                                        json!({
+                                            "method": "Page.frameRequestedNavigation",
+                                            "sessionId": replay::SESSION,
+                                            "params": {
+                                                "frameId": replay::FRAME,
+                                                "reason": "scriptInitiated",
+                                                "url": "https://app.test/navigated",
+                                                "disposition": "currentTab",
+                                            }
+                                        }),
+                                        replay::answer(&command, json!({})),
+                                    ])
+                                    .await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .expect("forced drag_to succeeds");
+        assert!(phase1_down_seen, "expected Phase 1 mousePressed");
+        assert_eq!(
+            acted.pool_state,
+            super::PoolStateEffect::Changed,
+            "Minor 1: force:true drag_to with Phase 1 navigation must return PoolStateEffect::Changed"
+        );
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for R6 Minor 2 (#1615): `scroll_into_view_if_needed` under
+/// `human_scroll: true` whose `onscroll` mutates `document.cookie` or
+/// `localStorage` must return `PoolStateEffect::Changed` for both the `inView`
+/// completion path and the fallback `scrollAlign` path.
+///
+/// Covers: `story:6-255`
+#[test]
+fn scroll_into_view_if_needed_human_scroll_onscroll_mutation_returns_pool_state_changed() {
+    use std::io::Write as _;
+
+    // 1. Prove `check.js` + `STATE_JS` preserves the pre-scroll stash across
+    //    `state: "scroll"` -> `onscroll` mutation -> re-check with `preserve_stash: true`,
+    //    for both `inView` (cookie mutation) and fallback `scrollAlign` (localStorage mutation).
+    const CHECK_HARNESS: &str = r##"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const script = fs.readFileSync(0, "utf8");
+
+async function runScrollCase(kind) {
+  let cookie = "";
+  const store = {};
+  const localStorage = new Proxy(store, {
+    ownKeys: (t) => Reflect.ownKeys(t),
+    getOwnPropertyDescriptor: (t, k) => ({ enumerable: true, configurable: true, value: t[k] }),
+    get: (t, k) => (k === "length" ? Object.keys(t).length : t[k]),
+  });
+  let rect = { left: 10, top: 1200, width: 100, height: 40, right: 110, bottom: 1240 };
+  const el = {
+    localName: "div",
+    attributes: [],
+    textContent: "target",
+    getClientRects: () => [rect],
+    getBoundingClientRect: () => rect,
+    matches: () => false,
+    closest: () => null,
+    getAttribute: () => null,
+    scrollIntoView: () => {
+      rect = { left: 10, top: 100, width: 100, height: 40, right: 110, bottom: 140 };
+    },
+  };
+  let nowMs = 0;
+  const sandbox = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    location: { origin: "https://scroll.test", href: "https://scroll.test/" },
+    document: {
+      get cookie() { return cookie; },
+      set cookie(v) { cookie = v; },
+    },
+    localStorage,
+    performance: { now: () => nowMs },
+    requestAnimationFrame: (cb) => setTimeout(() => { nowMs += 20; cb(); }, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    getComputedStyle: () => ({ visibility: "visible" }),
+    setTimeout,
+    clearTimeout,
+    Symbol,
+    JSON,
+    Object,
+    Array,
+    Math,
+    String,
+    Boolean,
+    Number,
+  };
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(script, ctx);
+  const resolveLocator = (_doc, _sel, _steps, _shown, by) => {
+    if (by && by.kind === "identity") return { tag: "div", role: null, type: "", name: "target" };
+    return [el];
+  };
+  ctx.__resolve = resolveLocator;
+
+  // Step 1: initial check with `human_scroll: true` returns `state: "scroll"`.
+  const first = await vm.runInContext(
+    `check({ selector: "#t", action: "scroll_into_view_if_needed", events: [], slice: 200, human_scroll: true, force: false }, __resolve)`,
+    ctx,
+  );
+  if (first.state !== "scroll") {
+    throw new Error(kind + ": expected first check to return scroll, got " + JSON.stringify(first));
+  }
+
+  // Simulated wheel scroll fires `onscroll`, mutating cookie/localStorage.
+  if (kind === "in_view") {
+    cookie = "scrolled=1";
+    rect = { left: 10, top: 100, width: 100, height: 40, right: 110, bottom: 140 };
+  } else {
+    store.scrolled_key = "mutated_before_fallback";
+    // Still offscreen -> forces fallback `scrollAlign` branch.
+    rect = { left: 10, top: 1000, width: 100, height: 40, right: 110, bottom: 1040 };
+  }
+
+  // Step 2: re-check with `human_scroll: false, preserve_stash: true` must report `state_changed: true`.
+  const second = await vm.runInContext(
+    `check({ selector: "#t", action: "scroll_into_view_if_needed", events: [], slice: 200, human_scroll: false, preserve_stash: true, force: false }, __resolve)`,
+    ctx,
+  );
+  if (second.state !== "done" || second.state_changed !== true) {
+    throw new Error(kind + ": expected done with state_changed=true, got " + JSON.stringify(second));
+  }
+}
+
+(async () => {
+  await runScrollCase("in_view");
+  await runScrollCase("fallback_align");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+
+    let combined = format!("{}\n{}", super::check::STATE_JS, CHECK);
+    let mut child = std::process::Command::new("node")
+        .args(["-e", CHECK_HARNESS])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node spawns for check.js scroll test");
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(combined.as_bytes())
+        .expect("write STATE_JS + check.js to node stdin");
+    let output = child.wait_with_output().expect("node finishes");
+    assert!(
+        output.status.success(),
+        "Minor 2 check.js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    // 2. Prove `guard::act` passes `preserve_stash: true` on the post-scroll check
+    //    and omits it on the initial check, propagating `state_changed: true` -> `Changed`.
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let mut request =
+            click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+        request.operation = "locator.scroll_into_view_if_needed";
+        request.action = Action::ScrollIntoViewIfNeeded;
+        request.human_input = Some(test_human_input(11));
+
+        let mut check_args: Vec<Value> = Vec::new();
+        let acted = {
+            let fut = act(&driver, request, &clock);
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let arg = command["params"]["arguments"][0]["value"].clone();
+                                check_args.push(arg);
+                                let reply_val = if check_args.len() == 1 {
+                                    json!({
+                                        "state": "scroll",
+                                        "dx": 0.0,
+                                        "dy": 400.0,
+                                        "width": 1280.0,
+                                        "height": 720.0
+                                    })
+                                } else {
+                                    json!({ "state": "done", "state_changed": true })
+                                };
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "value": reply_val } }),
+                                    )])
+                                    .await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .expect("human scroll_into_view_if_needed succeeds");
+        assert_eq!(check_args.len(), 2, "expected pre-scroll and post-scroll checks");
+        assert!(
+            check_args[0].get("preserve_stash").is_none(),
+            "Minor 2: initial check must omit preserve_stash (0 bytes when false): {}",
+            check_args[0]
+        );
+        assert_eq!(
+            check_args[1].get("preserve_stash"),
+            Some(&json!(true)),
+            "Minor 2: post-human-scroll check must pass preserve_stash: true: {}",
+            check_args[1]
+        );
+        assert_eq!(acted.pool_state, super::PoolStateEffect::Changed);
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}

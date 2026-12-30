@@ -189,11 +189,19 @@ pub(crate) struct CheckExtras<'a> {
     /// Return immediately when `step === "attached"` (no element matched in
     /// this isolated root/frame) while still waiting for stability if matched.
     pub(crate) fast_miss: bool,
+    /// Preserve an existing pre-scroll state stash (`world[_SK]`) across the
+    /// follow-up check after `human::scroll` so `onscroll` mutations stay
+    /// visible to the final inline state diff (#1615).
+    pub(crate) preserve_stash: bool,
 }
 
 /// Borrowed wire payload for `check.js` action checks, serialized directly into
 /// CDP JSON without allocating an intermediate `serde_json::Value` tree.
 #[derive(Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CDP wire payload mirrors check.js boolean option flags omitted when false"
+)]
 pub(crate) struct CheckArgument<'a> {
     action: &'a str,
     events: &'static [&'static str],
@@ -212,6 +220,8 @@ pub(crate) struct CheckArgument<'a> {
     expected_identity: Option<&'a TargetIdentity>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     fast_miss: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preserve_stash: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     test_id_attribute: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,6 +372,7 @@ pub(crate) fn argument<'a>(
         file_count: extras.file_count,
         expected_identity: extras.expected_identity,
         fast_miss: extras.fast_miss,
+        preserve_stash: extras.preserve_stash,
         test_id_attribute: (test_id_attribute
             != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
             .then_some(test_id_attribute),

@@ -35,8 +35,8 @@ mod pool_state;
 use std::sync::Arc;
 use std::time::Duration;
 
-use self::pool_state::PoolStateDetect;
-pub(crate) use self::pool_state::{ObservedPoolState, PoolStateWatch};
+pub(crate) use self::pool_state::{ObservedPoolState, PoolStateRead, PoolStateWatch};
+use self::pool_state::{PoolStateDetect, RawPoolState};
 
 use crate::sync::{Ordering, StaticAtomicU8 as AtomicU8};
 
@@ -332,7 +332,7 @@ struct Read {
     encoding: Option<String>,
     /// Inline pool Session cookie/storage observation when requested (#1615).
     #[serde(default)]
-    pool_state: Option<ObservedPoolState>,
+    pool_state: Option<RawPoolState>,
 }
 
 /// How a navigation's composed detection read checks the Consent prompt runner
@@ -372,6 +372,7 @@ pub(crate) struct NavigationRead {
     /// consumer. When `false` (`ConsentCheck::Off`), `by_built_in` must never
     /// defer `pending_ordinary` because no verdict consumer will flush it.
     check_consent: bool,
+    pool_state: PoolStateRead,
 }
 
 impl NavigationRead {
@@ -401,15 +402,18 @@ impl NavigationRead {
         self.read.encoding.take()
     }
 
-    /// Whether `page_check.js` executed for this navigation.
-    pub(crate) fn ran(&self) -> bool {
-        self.ran
+    /// Takes the inline pool Session observation outcome read inside
+    /// `page_check.js` (#1615).
+    pub(crate) fn take_pool_state(&mut self) -> PoolStateRead {
+        std::mem::take(&mut self.pool_state)
     }
 
-    /// Takes the inline pool Session cookie/storage observation read inside
-    /// `page_check.js`, if any (#1615).
-    pub(crate) fn take_pool_state(&mut self) -> Option<ObservedPoolState> {
-        self.read.pool_state.take()
+    /// Invalidates any inline [`PoolStateRead::Observed`] snapshot when the
+    /// judged document was replaced after `page_check.js` ran (#1615).
+    pub(crate) fn invalidate_pool_state(&mut self) {
+        if matches!(self.pool_state, PoolStateRead::Observed(_)) {
+            self.pool_state = PoolStateRead::UnknownNeedsCapture;
+        }
     }
 }
 
@@ -478,12 +482,14 @@ pub(crate) async fn detect(
             ConsentCheck::Off => None,
         })
         .map_or_else(|| response.request_id.clone(), str::to_owned);
-    if !needs_detection && !plan.read_encoding {
+    let observe_pool = matches!(plan.pool_state, PoolStateWatch::Observe);
+    if !needs_detection && !plan.read_encoding && !observe_pool {
         return Ok(NavigationRead {
             read: Read::default(),
             ran: false,
             loader,
             check_consent,
+            pool_state: PoolStateRead::NotObserved,
         });
     }
     if let ConsentCheck::On {
@@ -529,17 +535,44 @@ pub(crate) async fn detect(
     let read = Reads::of(CdpPage::of(judging.driver))
         .in_page_if_readable::<_, Read>(READ, &argument, judging.operation.unwrap_or(NEXT_CALL))
         .await;
-    let read = match (read, judging.operation) {
-        (Ok(read), _) => read.unwrap_or_default(),
-        (Err(failure), Some(_)) => return Err(failure),
-        (Err(_), None) => Read::default(),
-    };
+    let (read, pool_state) = resolve_detect_read(read, judging.operation.is_some(), observe_pool)?;
     Ok(NavigationRead {
         read,
         ran: true,
         loader,
         check_consent,
+        pool_state,
     })
+}
+
+/// Maps `in_page_if_readable`'s outcome into `(Read, PoolStateRead)`,
+/// preserving [`PoolStateRead::UnknownNeedsCapture`] on unreadable or
+/// `WorldGone` pooled documents while propagating explicit-call errors (#1615).
+fn resolve_detect_read(
+    read: Result<Option<Read>, CallError>,
+    has_operation: bool,
+    observe_pool: bool,
+) -> Result<(Read, PoolStateRead), CallError> {
+    let fallback_pool = if observe_pool {
+        PoolStateRead::UnknownNeedsCapture
+    } else {
+        PoolStateRead::NotObserved
+    };
+    match (read, has_operation) {
+        (Ok(Some(mut read)), _) => {
+            let pool_state = if observe_pool {
+                match read.pool_state.take() {
+                    Some(RawPoolState::Observed(observed)) => PoolStateRead::Observed(observed),
+                    Some(RawPoolState::Unreadable) | None => PoolStateRead::UnknownNeedsCapture,
+                }
+            } else {
+                PoolStateRead::NotObserved
+            };
+            Ok((read, pool_state))
+        }
+        (Ok(None), _) | (Err(_), false) => Ok((Read::default(), fallback_pool)),
+        (Err(failure), true) => Err(failure),
+    }
 }
 
 /// Judges the document `response` answered for `judging`'s navigation using
@@ -1035,5 +1068,341 @@ mod tests {
         state.note_password_filled();
         state.note_document("https://example.test/login");
         assert!(state.holds_login());
+    }
+
+    /// Regression for R6 B2b (#1615): `page_check.js` distinguishes clean
+    /// readable `{ status: "observed", origin }` from `{ status: "unreadable" }`
+    /// (throwing `localStorage` or opaque origin `location.origin === "null"`),
+    /// and returns `null` when `!observe_pool_state`; `recovery::detect` maps
+    /// `Ok(None)` (`WorldGone`) and `{ status: "unreadable" }` to
+    /// `PoolStateRead::UnknownNeedsCapture` without bumping
+    /// `Row::NavigationDetectionReads` when only `observe_pool` triggers the read.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test executes page_check.js under Node and drives in-process CDP"
+    )]
+    fn page_check_and_detect_map_unreadable_and_world_gone_to_unknown_needs_capture() {
+        use std::io::Write as _;
+        use std::sync::Arc;
+
+        use goodfetch_counted_work::Row;
+        use goodfetch_engine::metrics::Metrics;
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_protocol::connection::CLOSED;
+        use goodfetch_protocol::page::{PageId, PageResponse, SessionId};
+        use goodfetch_test_support::{TestEnv, runtime};
+        use serde_json::{Value, json};
+        use tokio::sync::watch;
+
+        use super::{
+            Checking, ConsentCheck, DetectionPlan, Judging, PoolStateRead, PoolStateWatch, READ,
+            detect,
+        };
+        use crate::blocks::NoBlocks;
+        use crate::cdp::driver::replay;
+        use crate::dialogs::Dialogs;
+        use crate::gesture_order::GestureOrder;
+        use crate::interception::tests::{hold_serving, session_side};
+        use crate::live_run::{LiveRun, Served, played_page};
+        use crate::page_events::tests::started;
+        use crate::page_owner::{PageOwner, tests as page_owner_tests};
+
+        // 1. Execute `page_check.js` directly in Node across all pool_state branches.
+        const HARNESS: &str = r#"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const src = fs.readFileSync(0, "utf8");
+
+function runCase(sandbox, arg) {
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(src, ctx);
+  ctx.__arg = arg;
+  return vm.runInContext("pageCheck(__arg)", ctx);
+}
+
+const baseDoc = () => ({
+  documentElement: { outerHTML: "<html><body></body></html>" },
+  body: { innerText: "" },
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  characterSet: "UTF-8",
+  cookie: "",
+});
+
+// (a) Non-pooled (`!observe_pool_state`) -> `null`.
+const nonPool = runCase(
+  { location: { origin: "https://clean.test" }, document: baseDoc(), localStorage: { length: 0 } },
+  { markers: [], matches: [], check_password: false, check_consent: false, read_encoding: false },
+);
+if (nonPool.pool_state !== null) {
+  throw new Error("non-pooled must return null pool_state: " + JSON.stringify(nonPool));
+}
+
+// (b) Clean pooled readable origin -> `{ status: "observed", origin }` (no cookie/items keys).
+const cleanPool = runCase(
+  { location: { origin: "https://clean.test" }, document: baseDoc(), localStorage: { length: 0 } },
+  { markers: [], matches: [], check_password: false, check_consent: false, read_encoding: false, observe_pool_state: true },
+);
+if (
+  cleanPool.pool_state?.status !== "observed" ||
+  cleanPool.pool_state?.origin !== "https://clean.test" ||
+  "cookie" in cleanPool.pool_state ||
+  "items" in cleanPool.pool_state
+) {
+  throw new Error("clean pooled must return compact observed: " + JSON.stringify(cleanPool.pool_state));
+}
+
+// (c) Throwing localStorage getter -> `{ status: "unreadable" }`.
+const throwingBox = { location: { origin: "https://blocked.test" }, document: baseDoc() };
+Object.defineProperty(throwingBox, "localStorage", {
+  get() { throw new Error("SecurityError"); },
+});
+const throwingRes = runCase(
+  throwingBox,
+  { markers: [], matches: [], check_password: false, check_consent: false, read_encoding: false, observe_pool_state: true },
+);
+if (throwingRes.pool_state?.status !== "unreadable") {
+  throw new Error("throwing localStorage must return unreadable: " + JSON.stringify(throwingRes.pool_state));
+}
+
+// (d) Opaque origin (`location.origin === "null"`) -> `{ status: "unreadable" }`.
+const opaqueRes = runCase(
+  { location: { origin: "null" }, document: baseDoc(), localStorage: { length: 0 } },
+  { markers: [], matches: [], check_password: false, check_consent: false, read_encoding: false, observe_pool_state: true },
+);
+if (opaqueRes.pool_state?.status !== "unreadable") {
+  throw new Error("opaque origin must return unreadable: " + JSON.stringify(opaqueRes.pool_state));
+}
+"#;
+
+        let mut child = std::process::Command::new("node")
+            .args(["-e", HARNESS])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node spawns for page_check.js test");
+        child
+            .stdin
+            .take()
+            .expect("stdin piped")
+            .write_all(READ.as_bytes())
+            .expect("write page_check.js");
+        let output = child.wait_with_output().expect("node finishes");
+        assert!(
+            output.status.success(),
+            "page_check.js test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        // 2. Drive `recovery::detect` over fake CDP for:
+        //    (a) `Ok(None)` (`WorldGone`) -> `UnknownNeedsCapture`
+        //    (b) `{ status: "unreadable" }` -> `UnknownNeedsCapture`
+        //    (c) `{ status: "observed", origin }` -> `Observed` + `invalidate_pool_state` -> `UnknownNeedsCapture`
+        //    and verify 0 `Row::NavigationDetectionReads` when only `observe_pool` runs the read.
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+            let (driver, mut played, connection) = played_page();
+            let metrics = Metrics::default();
+            let page_id = PageId("page-b2b".to_owned());
+            let session_id = SessionId("session-b2b".to_owned());
+            let cell = Arc::new(watch::Sender::new(page_id.clone()));
+            let parts = page_owner_tests::parts(
+                (&cell, &driver, &live),
+                &Dialogs::default(),
+                (
+                    started(cell.subscribe(), &driver, &live),
+                    hold_serving(&cell.subscribe(), &session_side()),
+                ),
+            );
+            let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session_tasks, session_tasks.child()),
+                &tracing::Span::none(),
+                (parts, GestureOrder::new().0),
+                goodfetch_engine::CallError::new(
+                    &CLOSED,
+                    "closed",
+                    &json!({ "page_id": page_id }),
+                ),
+                &metrics,
+            );
+            let checking = Checking {
+                declared: None,
+                login: Arc::new(LoginState::default()),
+            };
+            let blocks = NoBlocks;
+            let judging = Judging {
+                run: &live.run,
+                session: &session_id,
+                page_id: &page_id,
+                driver: &driver,
+                owner: &owner,
+                checking: &checking,
+                requested: Some("https://site.test/"),
+                operation: Some("page.goto"),
+                blocks: &blocks,
+                refetch_eligibility: crate::wall_state::RefetchEligibility {
+                    logged_in: false,
+                    identified: false,
+                    exit_kept: false,
+                },
+            };
+            let response = PageResponse {
+                url: "https://site.test/".to_owned(),
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: std::collections::BTreeMap::new(),
+                request_id: "req-1".to_owned(),
+                encoding: None,
+                from_service_worker: false,
+                redirect_chain: Vec::new(),
+            };
+            let plan = DetectionPlan {
+                markers: &[],
+                consent: ConsentCheck::Off,
+                read_encoding: false,
+                loader: Some("req-1"),
+                pool_state: PoolStateWatch::Observe,
+            };
+
+            let run_detect = async |reply_mode: &str,
+                                    played: &mut replay::Played,
+                                    engine: &mut Served,
+                                    connection: &mut std::pin::Pin<
+                                        Box<dyn std::future::Future<Output = ()>>,
+                                    >| {
+                let fut = detect(&judging, &response, plan);
+                tokio::pin!(fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut fut => break res,
+                        () = &mut *engine => panic!("engine ended"),
+                        () = &mut *connection => panic!("connection ended"),
+                        command = played.command() => {
+                            let method = command["method"].as_str().unwrap_or_default();
+                            let msg: Value = match method {
+                                "Page.createIsolatedWorld" => {
+                                    replay::answer(&command, json!({ "executionContextId": 1 }))
+                                }
+                                "Runtime.evaluate" => {
+                                    replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "obj-1" } }),
+                                    )
+                                }
+                                "Runtime.callFunctionOn" => match reply_mode {
+                                    "world_gone" => json!({
+                                        "id": command["id"],
+                                        "sessionId": replay::SESSION,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": "Cannot find context with specified id"
+                                        }
+                                    }),
+                                    "unreadable" => replay::answer(
+                                        &command,
+                                        json!({
+                                            "result": {
+                                                "type": "object",
+                                                "value": {
+                                                    "markers": [],
+                                                    "found": [],
+                                                    "password": false,
+                                                    "robots": [],
+                                                    "consent": "none",
+                                                    "pool_state": { "status": "unreadable" }
+                                                }
+                                            }
+                                        }),
+                                    ),
+                                    "observed" => replay::answer(
+                                        &command,
+                                        json!({
+                                            "result": {
+                                                "type": "object",
+                                                "value": {
+                                                    "markers": [],
+                                                    "found": [],
+                                                    "password": false,
+                                                    "robots": [],
+                                                    "consent": "none",
+                                                    "pool_state": {
+                                                        "status": "observed",
+                                                        "origin": "https://site.test"
+                                                    }
+                                                }
+                                            }
+                                        }),
+                                    ),
+                                    other => panic!("unexpected mode {other}"),
+                                },
+                                _ => replay::answer(&command, json!({})),
+                            };
+                            played.send(&[msg]).await;
+                        }
+                    }
+                }
+            };
+
+            let mut pinned_conn: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> =
+                Box::pin(connection);
+            let reads_before = live
+                .run
+                .identity
+                .metrics()
+                .counted_work()
+                .read(Row::NavigationDetectionReads);
+
+            let mut r_gone = run_detect("world_gone", &mut played, &mut engine, &mut pinned_conn)
+                .await
+                .expect("world_gone detect ok");
+            assert!(
+                matches!(r_gone.take_pool_state(), PoolStateRead::UnknownNeedsCapture),
+                "B2b: Ok(None) / WorldGone must map to PoolStateRead::UnknownNeedsCapture"
+            );
+
+            let mut r_unreadable =
+                run_detect("unreadable", &mut played, &mut engine, &mut pinned_conn)
+                    .await
+                    .expect("unreadable detect ok");
+            assert!(
+                matches!(
+                    r_unreadable.take_pool_state(),
+                    PoolStateRead::UnknownNeedsCapture
+                ),
+                "B2b: unreadable status must map to PoolStateRead::UnknownNeedsCapture"
+            );
+
+            let mut r_obs = run_detect("observed", &mut played, &mut engine, &mut pinned_conn)
+                .await
+                .expect("observed detect ok");
+            r_obs.invalidate_pool_state();
+            assert!(
+                matches!(r_obs.take_pool_state(), PoolStateRead::UnknownNeedsCapture),
+                "B2b: invalidate_pool_state must transition Observed -> UnknownNeedsCapture"
+            );
+
+            assert_eq!(
+                live.run
+                    .identity
+                    .metrics()
+                    .counted_work()
+                    .read(Row::NavigationDetectionReads),
+                reads_before,
+                "B2b: observe_pool alone must NOT bump Row::NavigationDetectionReads"
+            );
+
+            session_tasks.cancel();
+            session_tasks.stop().await;
+            drop((owner, live, driver, played));
+            tokio::join!(engine, pinned_conn);
+        });
     }
 }

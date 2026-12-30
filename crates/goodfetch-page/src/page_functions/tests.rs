@@ -191,3 +191,97 @@ fn isolated_prepared_calls_omit_walker_and_helpers_which_installer_bundles() {
     assert!(collect_body.contains("this.collect"));
     assert!(collect_body.contains("this.resolveLocator"));
 }
+
+/// Regression for R6 B4b (#1615): `walk.js` must fail closed
+/// (`state_changed: true`) when `localStorage` throws both before and after
+/// evaluation, and when `location.origin === "null"` (opaque origin), while
+/// still reporting unchanged on readable origins with no mutation.
+///
+/// Covers: `story:6-255`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous unit test executes walk.js directly under Node"
+)]
+fn walk_js_state_tracking_fails_closed_on_throwing_storage_and_opaque_origin() {
+    use std::io::Write as _;
+
+    const HARNESS: &str = r#"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const walkSrc = fs.readFileSync(0, "utf8");
+
+async function runCase(name, sandbox) {
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(walkSrc, ctx);
+  const out = await vm.runInContext("walk(() => 42, undefined, false, undefined, undefined, true)", ctx);
+  return out;
+}
+
+(async () => {
+  // 1. Throwing localStorage getter before AND after -> must fail closed (`state_changed: true`).
+  const throwingSandbox = {
+    location: { origin: "https://sandbox.test" },
+    document: { cookie: "" },
+  };
+  Object.defineProperty(throwingSandbox, "localStorage", {
+    get() { throw new Error("SecurityError: blocked"); },
+  });
+  const throwingOut = await runCase("throwing", throwingSandbox);
+  if (throwingOut.state_changed !== true) {
+    throw new Error("throwing localStorage did not fail closed: " + JSON.stringify(throwingOut));
+  }
+
+  // 2. Opaque origin (`location.origin === "null"`) -> must fail closed (`state_changed: true`).
+  const opaqueSandbox = {
+    location: { origin: "null" },
+    document: { cookie: "" },
+    localStorage: { length: 0, key: () => null, getItem: () => null },
+  };
+  const opaqueOut = await runCase("opaque", opaqueSandbox);
+  if (opaqueOut.state_changed !== true) {
+    throw new Error("opaque origin did not fail closed: " + JSON.stringify(opaqueOut));
+  }
+
+  // 3. Clean readable origin without mutation -> state_changed must stay absent/false.
+  const store = new Map([["k", "v"]]);
+  const cleanSandbox = {
+    location: { origin: "https://clean.test" },
+    document: { cookie: "a=1" },
+    localStorage: {
+      get length() { return store.size; },
+      key(i) { return [...store.keys()][i] ?? null; },
+      getItem(k) { return store.has(k) ? store.get(k) : null; },
+    },
+  };
+  const cleanOut = await runCase("clean", cleanSandbox);
+  if (cleanOut.state_changed) {
+    throw new Error("clean unchanged read must not report state_changed: " + JSON.stringify(cleanOut));
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let mut child = std::process::Command::new("node")
+        .args(["-e", HARNESS])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node spawns for walk.js test");
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(WALK.as_bytes())
+        .expect("write walk.js to node stdin");
+    let output = child.wait_with_output().expect("node finishes");
+    assert!(
+        output.status.success(),
+        "walk.js fail-closed test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

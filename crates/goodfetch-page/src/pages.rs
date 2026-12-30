@@ -385,7 +385,7 @@ pub fn contribution_with(
     build_contribution_and_pages((pins, launcher), handler_pages, blocks).0
 }
 
-fn build_contribution_and_pages(
+pub(crate) fn build_contribution_and_pages(
     (pins, launcher): (Vec<PinnedArtifact>, Launcher),
     handler_pages: impl HandlerPages + 'static,
     blocks: Arc<dyn BlockClassifier>,
@@ -1553,9 +1553,34 @@ struct SettledNav {
     consent_observed: ConsentObserved,
     consent_deadline: ConsentDeadline,
     wait_until: WaitUntil,
-    pool_state: Option<recovery::ObservedPoolState>,
-    read_ran: bool,
+    pool_state: recovery::PoolStateRead,
     program_navigation: bool,
+}
+
+/// Outcome of [`Pages::consent_verdict`] used to transition a navigation's
+/// [`crate::sessions::PoolNavigationObservation`] (#1615).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsentVerdictOutcome {
+    Unchanged,
+    RunnerSettled,
+    PausePersisted,
+}
+
+/// Outcome of [`Pages::wall_ask_verdict`] used to transition a navigation's
+/// [`crate::sessions::PoolNavigationObservation`] (#1615).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallAskOutcome {
+    NoPause,
+    PausePersisted,
+    PauseDeclinedOrTimedOut,
+}
+
+/// Whether a `consent.on_wall: ask` Human pause ended with a person's approval
+/// or ended unapproved (declined, timed out, or errored) (#1615).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsentPauseEnd {
+    Approved,
+    Unapproved,
 }
 
 /// Adds the handlers of the page's reads, `page.content`, `page.formats`,
@@ -2656,8 +2681,8 @@ impl Drop for InFlightGestureGuard {
 
 /// The engine's pages, which every call of every Connection shares.
 #[derive(Clone)]
-struct Pages {
-    sessions: Sessions,
+pub(crate) struct Pages {
+    pub(crate) sessions: Sessions,
     interception: Interception,
     /// The open dialogs' slots, which the answers to them reach.
     dialogs: Dialogs,
@@ -2985,7 +3010,6 @@ impl Pages {
         consent_observed: ConsentObserved,
     ) -> blocking_off::FirstLoad<'a> {
         let pool_state = read.take_pool_state();
-        let read_ran = read.ran();
         let judged = recovery::judge_with_read(judging, &response, read).await;
         blocking_off::FirstLoad {
             destination: target.destination,
@@ -2997,7 +3021,6 @@ impl Pages {
             touched,
             consent_observed,
             pool_state,
-            read_ran,
         }
     }
 
@@ -3050,8 +3073,7 @@ impl Pages {
                 consent_observed,
                 consent_deadline: ConsentDeadline::start_action(page),
                 wait_until,
-                pool_state: None,
-                read_ran: false,
+                pool_state: recovery::PoolStateRead::UnknownNeedsCapture,
                 program_navigation: true,
             },
             provenance,
@@ -3078,6 +3100,7 @@ impl Pages {
             let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
             record_navigation_observation(page, Some(&replacement_loader));
             read.set_loader(replacement_loader.clone());
+            read.invalidate_pool_state();
             if let ConsentObserved::Detected { loader } = consent_observed {
                 *loader = Some(replacement_loader);
             }
@@ -3148,7 +3171,6 @@ impl Pages {
             consent_deadline,
             wait_until,
             pool_state,
-            read_ran,
             program_navigation,
         } = settled;
         let NavProvenance {
@@ -3157,7 +3179,7 @@ impl Pages {
         } = provenance;
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
-        let consent_paused = match self
+        let consent = match self
             .consent_verdict(
                 page_id,
                 page,
@@ -3167,13 +3189,13 @@ impl Pages {
             )
             .await
         {
-            Ok(paused) => paused,
+            Ok(outcome) => outcome,
             Err(error) => {
                 page.owner.discard_cached_navigation();
                 return Err(error);
             }
         };
-        let wall_paused = self.wall_ask_verdict(page_id, page, Some(context)).await?;
+        let wall = self.wall_ask_verdict(page_id, page, Some(context)).await?;
         if wait_until == WaitUntil::Commit {
             // `WaitUntil::Commit` returns before the document body finishes
             // transferring; discard any held cache entry so an unfinished or
@@ -3190,34 +3212,49 @@ impl Pages {
             applied_scriptlets,
         )
         .await;
-        let saw_set_cookie = navigated
+        let header_sc = navigated
             .response
             .as_ref()
-            .is_some_and(|response| has_set_cookie_header(&response.headers))
-            || page.owner.take_set_cookie_observed();
-        let page_url = navigated
-            .response
-            .as_ref()
-            .map(|response| response.url.as_str());
-        // Drop pre-pause inline `pool_state` when a consent/wall Human pause
-        // ran so `persist_pool_navigation_state` never rewinds post-pause
-        // storage back to the pre-pause snapshot (#1615).
-        let observed = if consent_paused || wall_paused {
-            None
-        } else {
-            pool_state
+            .is_some_and(|response| has_set_cookie_header(&response.headers));
+        let post_sc = page.owner.take_set_cookie_observed();
+        let mut observation = match pool_state {
+            recovery::PoolStateRead::Observed(state) => {
+                crate::sessions::PoolNavigationObservation::Observed {
+                    state,
+                    saw_set_cookie: header_sc || post_sc,
+                }
+            }
+            recovery::PoolStateRead::NotObserved | recovery::PoolStateRead::UnknownNeedsCapture => {
+                crate::sessions::PoolNavigationObservation::UnknownNeedsCapture
+            }
         };
+        match consent {
+            ConsentVerdictOutcome::Unchanged => {}
+            ConsentVerdictOutcome::RunnerSettled => {
+                observation = crate::sessions::PoolNavigationObservation::UnknownNeedsCapture;
+            }
+            ConsentVerdictOutcome::PausePersisted => {
+                observation = crate::sessions::PoolNavigationObservation::AlreadyPersisted;
+            }
+        }
+        match wall {
+            WallAskOutcome::NoPause => {}
+            WallAskOutcome::PauseDeclinedOrTimedOut => {
+                observation = crate::sessions::PoolNavigationObservation::UnknownNeedsCapture;
+            }
+            WallAskOutcome::PausePersisted => {
+                observation = crate::sessions::PoolNavigationObservation::AlreadyPersisted;
+            }
+        }
+        if matches!(
+            observation,
+            crate::sessions::PoolNavigationObservation::AlreadyPersisted
+        ) && post_sc
+        {
+            observation = crate::sessions::PoolNavigationObservation::UnknownNeedsCapture;
+        }
         self.sessions
-            .persist_pool_navigation_state(
-                page_id,
-                page_url,
-                crate::sessions::PoolNavigationObservation {
-                    observed,
-                    saw_set_cookie,
-                    read_ran,
-                    program_navigation,
-                },
-            )
+            .persist_pool_navigation_state(page_id, program_navigation, observation)
             .await;
         self.sessions
             .persist_page_state(
@@ -3306,7 +3343,7 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let (navigated, consent_observed, consent_deadline, pool_state, read_ran, force_capture) =
+        let (navigated, consent_observed, consent_deadline, pool_state, force_capture) =
             match Box::pin(self.unless_blocking_broke_it(
                 page_id,
                 page,
@@ -3316,12 +3353,11 @@ impl Pages {
             ))
             .await
             {
-                Ok((navigated, consent_observed, pool_state, read_ran)) => (
+                Ok((navigated, consent_observed, pool_state)) => (
                     navigated,
                     consent_observed,
                     consent_deadline,
                     pool_state,
-                    read_ran,
                     program_navigation,
                 ),
                 Err(error) => {
@@ -3341,8 +3377,7 @@ impl Pages {
                         recovered,
                         ConsentObserved::None,
                         ConsentDeadline::start_action(page),
-                        None,
-                        false,
+                        recovery::PoolStateRead::UnknownNeedsCapture,
                         true,
                     )
                 }
@@ -3357,7 +3392,6 @@ impl Pages {
                 consent_deadline,
                 wait_until,
                 pool_state,
-                read_ran,
                 program_navigation: force_capture,
             },
             provenance,
@@ -3885,9 +3919,8 @@ impl Pages {
                 )),
             )
             .await?;
-        if self.sessions.should_persist_pool_session(&page.session)
-            && (page_functions::state_changed(&returns) || page.owner.take_set_cookie_observed())
-        {
+        if self.sessions.should_persist_pool_session(&page.session) {
+            let _ = page.owner.take_set_cookie_observed();
             self.sessions
                 .persist_pool_page_state(&locator.page_id)
                 .await;
@@ -4071,7 +4104,7 @@ impl Pages {
                 })
                 .await?;
         }
-        let _ = self
+        let consent = self
             .consent_verdict(
                 page_id,
                 &page,
@@ -4081,22 +4114,28 @@ impl Pages {
             )
             .await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
-        let _ = self.wall_ask_verdict(page_id, &page, context).await?;
+        let wall = self.wall_ask_verdict(page_id, &page, context).await?;
+        if (consent == ConsentVerdictOutcome::RunnerSettled
+            || wall == WallAskOutcome::PauseDeclinedOrTimedOut)
+            && self.sessions.should_persist_pool_session(&page.session)
+        {
+            let _ = page.owner.take_set_cookie_observed();
+            self.sessions.persist_pool_page_state(page_id).await;
+        }
         page.owner.ensure_fetch_if_wanted().await?;
         Ok(page)
     }
 
     /// Raises a Human pause when `wall.on_wall: ask` detected a Wall on a
-    /// domain outside `wall.domains` (ADR 0052; ticket #757). Returns `true`
-    /// when a Human pause ran.
+    /// domain outside `wall.domains` (ADR 0052; ticket #757).
     async fn wall_ask_verdict(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         context: Option<&CallContext>,
-    ) -> Result<bool, CallError> {
+    ) -> Result<WallAskOutcome, CallError> {
         let Some(ask) = page.owner.take_wall_ask() else {
-            return Ok(false);
+            return Ok(WallAskOutcome::NoPause);
         };
         let form = context.map_or(Form::Catalog, CallContext::form);
         match Box::pin(self.pause_with_origin(
@@ -4116,7 +4155,7 @@ impl Pages {
         ))
         .await
         {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(WallAskOutcome::PausePersisted),
             Err(error)
                 if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
                     || error.code()
@@ -4136,7 +4175,7 @@ impl Pages {
                     })
                 })
                 .await;
-                Ok(true)
+                Ok(WallAskOutcome::PauseDeclinedOrTimedOut)
             }
             Err(error) => Err(error),
         }
@@ -4186,9 +4225,10 @@ impl Pages {
                 wait_limit,
             }
         };
-        let pool_state = match self.sessions.pool_state_observation(&page.session) {
-            Some(has_saved_state) => recovery::PoolStateWatch::Observe { has_saved_state },
-            None => recovery::PoolStateWatch::Off,
+        let pool_state = if self.sessions.should_persist_pool_session(&page.session) {
+            recovery::PoolStateWatch::Observe
+        } else {
+            recovery::PoolStateWatch::Off
         };
         let mut read = recovery::detect(
             judging,
@@ -4249,8 +4289,10 @@ impl Pages {
         consent_observed: ConsentObserved,
         deadline: ConsentDeadline,
         context: Option<&CallContext>,
-    ) -> Result<bool, CallError> {
+    ) -> Result<ConsentVerdictOutcome, CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
+        let had_pending = matches!(consent_observed, ConsentObserved::Detected { .. })
+            || page.owner.has_pending_consent();
         let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
             page.owner
                 .note_consent_detected_in_frame(page.driver.main_frame(), loader.as_deref());
@@ -4279,76 +4321,136 @@ impl Pages {
                 page.life.call(PageEvent::Read, async { Ok(()) }).await?;
                 recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref())
                     .await;
-                return Ok(false);
+                return Ok(if had_pending {
+                    ConsentVerdictOutcome::RunnerSettled
+                } else {
+                    ConsentVerdictOutcome::Unchanged
+                });
             }
             VerdictWait::Settled => {}
         }
         recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref()).await;
-        if let Some((domain, wall)) = page.owner.take_consent_ask() {
-            let before = crate::consent::snapshot_consent_state(&page.driver).await;
-            let paused = match Box::pin(self.pause_consent_wall(
-                goodfetch_protocol::page::pause::PagePauseParams {
-                    page_id: page_id.clone(),
-                    reason: Some(format!(
-                        "consent wall on {domain}: approve accepting consent or decline"
-                    )),
-                    until: None,
-                    timeout: None,
-                },
-                form,
-                domain.clone(),
-            ))
-            .await
-            {
-                Ok(paused) => paused,
-                Err(error) => {
-                    if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
-                        || error.code()
-                            == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name
-                    {
-                        if let Some(wall) = wall {
-                            page.owner.put_consent_wall(wall);
-                        }
-                        self.consent_wall(page_id)?;
-                    }
-                    return Err(error);
-                }
-            };
-            let loader_id = page.owner.current_document().map(|(loader, _, _)| loader);
-            let target = ConsentPauseTarget {
-                page_id,
-                session_id: &page.session,
-                run: &page.run,
-                driver: &page.driver,
-                accepted_consent: &page.accepted_consent,
-                domain: &domain,
-                loader_id: loader_id.as_deref(),
-                person: paused.person.as_deref(),
-                surface: context.map(CallContext::surface),
-            };
-            let state_changed = record_consent_pause_outcome(&target, before.as_ref()).await;
-            if state_changed {
-                self.sessions
-                    .persist_recorded_source(
-                        &page.session,
-                        crate::sessions::PersistContext::after_input(
-                            context.map_or("consent.on_wall", |c| c.operation().name),
-                        ),
-                    )
-                    .await?;
-            }
-            // Persist crawl pool Session state ONLY after
-            // `record_consent_pause_outcome` has recorded any accepted consent
-            // items or marked unconfirmed scope so `finish_pool_state_write`
-            // strips unapproved domains and withholds unconfirmed saves (#1615).
-            if self.sessions.should_persist_pool_session(&page.session) {
-                let _ = page.owner.take_set_cookie_observed();
-                self.sessions.persist_pool_page_state(page_id).await;
-            }
-            return Ok(true);
+        if let Some(outcome) =
+            Box::pin(self.resolve_consent_ask(page_id, page, form, context)).await?
+        {
+            return Ok(outcome);
         }
         self.consent_wall(page_id)?;
-        Ok(false)
+        Ok(if had_pending {
+            ConsentVerdictOutcome::RunnerSettled
+        } else {
+            ConsentVerdictOutcome::Unchanged
+        })
+    }
+
+    /// Runs a `consent.on_wall: ask` Human pause when one is pending on `page`,
+    /// always recording observed consent acceptance/unconfirmed scope before
+    /// `judge_after_pause` (on approval) or before restoring the wall/returning
+    /// the error (on decline, timeout, or error) (#1615).
+    async fn resolve_consent_ask(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        form: Form,
+        context: Option<&CallContext>,
+    ) -> Result<Option<ConsentVerdictOutcome>, CallError> {
+        let Some((domain, wall)) = page.owner.take_consent_ask() else {
+            return Ok(None);
+        };
+        let before = crate::consent::snapshot_consent_state(&page.driver).await;
+        let paused = match Box::pin(self.pause_consent_wall(
+            goodfetch_protocol::page::pause::PagePauseParams {
+                page_id: page_id.clone(),
+                reason: Some(format!(
+                    "consent wall on {domain}: approve accepting consent or decline"
+                )),
+                until: None,
+                timeout: None,
+            },
+            form,
+            domain.clone(),
+        ))
+        .await
+        {
+            Ok(paused) => paused,
+            Err(error) => {
+                let loader_id = page.owner.current_document().map(|(loader, _, _)| loader);
+                let target = ConsentPauseTarget {
+                    page_id,
+                    session_id: &page.session,
+                    run: &page.run,
+                    driver: &page.driver,
+                    accepted_consent: &page.accepted_consent,
+                    domain: &domain,
+                    loader_id: loader_id.as_deref(),
+                    person: None,
+                    surface: context.map(CallContext::surface),
+                };
+                let state_changed = record_consent_pause_outcome(
+                    &target,
+                    before.as_ref(),
+                    ConsentPauseEnd::Unapproved,
+                )
+                .await;
+                if state_changed {
+                    let _ = self
+                        .sessions
+                        .persist_recorded_source(
+                            &page.session,
+                            crate::sessions::PersistContext::after_input(
+                                context.map_or("consent.on_wall", |c| c.operation().name),
+                            ),
+                        )
+                        .await;
+                }
+                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
+                    || error.code() == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name
+                {
+                    if let Some(wall) = wall {
+                        page.owner.put_consent_wall(wall);
+                    }
+                    self.consent_wall(page_id)?;
+                }
+                return Err(error);
+            }
+        };
+        let loader_id = page.owner.current_document().map(|(loader, _, _)| loader);
+        let target = ConsentPauseTarget {
+            page_id,
+            session_id: &page.session,
+            run: &page.run,
+            driver: &page.driver,
+            accepted_consent: &page.accepted_consent,
+            domain: &domain,
+            loader_id: loader_id.as_deref(),
+            person: paused.person.as_deref(),
+            surface: context.map(CallContext::surface),
+        };
+        let state_changed =
+            record_consent_pause_outcome(&target, before.as_ref(), ConsentPauseEnd::Approved).await;
+        if state_changed {
+            self.sessions
+                .persist_recorded_source(
+                    &page.session,
+                    crate::sessions::PersistContext::after_input(
+                        context.map_or("consent.on_wall", |c| c.operation().name),
+                    ),
+                )
+                .await?;
+        }
+        // Judge after recording `accepted_consent` so both `judge_unjudged_once`'s
+        // non-pool `persist_page_state` and subsequent pool persistence see the
+        // recorded consent scope (#1615).
+        self.judge_after_pause(page, page_id).await?;
+        // Persist crawl pool Session state ONLY after
+        // `record_consent_pause_outcome` has recorded any accepted consent
+        // items or marked unconfirmed scope so `finish_pool_state_write`
+        // strips unapproved domains and withholds unconfirmed saves (#1615).
+        if self.sessions.should_persist_pool_session(&page.session) {
+            let _ = page.owner.take_set_cookie_observed();
+            self.sessions.persist_pool_page_state(page_id).await;
+        }
+        Ok(Some(ConsentVerdictOutcome::PausePersisted))
     }
 
     /// Raises the consent wall the Consent prompt runner left in the
@@ -4475,25 +4577,8 @@ impl Pages {
                         form,
                     ))
                     .await?;
-                    if let Err(error) = self
-                        .consent_verdict(
-                            page_id,
-                            page,
-                            consent_observed,
-                            ConsentDeadline::start_action(page),
-                            context,
-                        )
+                    self.finish_unjudged_recovery(page_id, page, consent_observed, context)
                         .await
-                    {
-                        page.owner.discard_cached_navigation();
-                        return Err(error);
-                    }
-                    page.owner.commit_cached_navigation().await;
-                    if self.sessions.should_persist_pool_session(&page.session) {
-                        let _ = page.owner.take_set_cookie_observed();
-                        self.sessions.persist_pool_page_state(page_id).await;
-                    }
-                    Ok(())
                 }
                 Err(UnjudgedOutcome::Recoverable { error, requested }) => {
                     let events = context.map(CallContext::events);
@@ -4509,29 +4594,49 @@ impl Pages {
                         context,
                     ))
                     .await?;
-                    if let Err(error) = self
-                        .consent_verdict(
-                            page_id,
-                            page,
-                            ConsentObserved::None,
-                            ConsentDeadline::start_action(page),
-                            context,
-                        )
+                    self.finish_unjudged_recovery(page_id, page, ConsentObserved::None, context)
                         .await
-                    {
-                        page.owner.discard_cached_navigation();
-                        return Err(error);
-                    }
-                    page.owner.commit_cached_navigation().await;
-                    if self.sessions.should_persist_pool_session(&page.session) {
-                        let _ = page.owner.take_set_cookie_observed();
-                        self.sessions.persist_pool_page_state(page_id).await;
-                    }
-                    Ok(())
                 }
                 Err(UnjudgedOutcome::Error(error)) => Err(error),
             }
         })
+    }
+
+    /// Runs `consent_verdict`, commits any held response cache entry, and
+    /// persists pool Session state after `judge_unjudged`'s Challenge or
+    /// Recoverable ladder succeeds (#1615).
+    async fn finish_unjudged_recovery(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        consent_observed: ConsentObserved,
+        context: Option<&CallContext>,
+    ) -> Result<(), CallError> {
+        let consent = match self
+            .consent_verdict(
+                page_id,
+                page,
+                consent_observed,
+                ConsentDeadline::start_action(page),
+                context,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                page.owner.discard_cached_navigation();
+                return Err(error);
+            }
+        };
+        page.owner.commit_cached_navigation().await;
+        if self.sessions.should_persist_pool_session(&page.session)
+            && (consent != ConsentVerdictOutcome::PausePersisted
+                || page.owner.take_set_cookie_observed())
+        {
+            let _ = page.owner.take_set_cookie_observed();
+            self.sessions.persist_pool_page_state(page_id).await;
+        }
+        Ok(())
     }
 
     /// Judges, for a wait such as `page.wait_for_url` that waited for the
@@ -5136,16 +5241,17 @@ struct ConsentPauseTarget<'a> {
 async fn record_consent_pause_outcome(
     target: &ConsentPauseTarget<'_>,
     before: Option<&crate::cdp::carried::Carried>,
+    end: ConsentPauseEnd,
 ) -> bool {
     let after = match before {
-        Some(_) => tokio::time::timeout(
+        Some(_) if !target.driver.is_lost() => tokio::time::timeout(
             crate::consent::SNAPSHOT_TIMEOUT,
             crate::consent::snapshot_consent_state(target.driver),
         )
         .await
         .ok()
         .flatten(),
-        None => None,
+        _ => None,
     };
     let outcome = ConsentPauseOutcome::classify(before, after.as_ref());
     let answer = outcome.answer();
@@ -5170,6 +5276,9 @@ async fn record_consent_pause_outcome(
             (false, true)
         }
     };
+    if end == ConsentPauseEnd::Unapproved {
+        return state_changed;
+    }
     let url = CdpPage::of(target.driver)
         .document_url(&crate::errors::Call::Document)
         .await
@@ -5635,6 +5744,420 @@ mod force_tests {
             assert_eq!(fb_details["limit"]["key"], json!("timeout.action"));
         });
     }
+
+    /// Regression for R6 B4a (#1615): child-frame `locator.evaluate_all` must
+    /// always persist pooled Session state even when the child frame's
+    /// `walk.js` returns no `state_changed: true` flag (e.g. when the child
+    /// frame mutates main-origin/shared cookies or cannot diff the top frame).
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in-process Engine test reads run state on test thread"
+    )]
+    fn child_frame_evaluate_locator_always_persists_pool_state() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::metrics::Metrics;
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_key::Sealed;
+        use goodfetch_engine::run_state::{RunStateOptions, SecretColumn};
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{
+            CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine,
+            Handler, Identity,
+        };
+        use goodfetch_protocol::catalog::{
+            Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+        };
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_protocol::page::{FrameLocator, SessionId};
+        use goodfetch_protocol::run::RunId;
+        use goodfetch_test_support::{
+            CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, RecordedCdpCommand,
+        };
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        const POOL_COL: SecretColumn = SecretColumn {
+            table: "pool_session_state",
+            column: "state",
+        };
+        const TEST_B4A_OP: Operation = Operation {
+            name: "test.b4a_child_eval",
+            description: "Drives child-frame locator.evaluate_all on a pooled page.",
+            class: OperationClass::Effect,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: schema_of::<Value>,
+            result: schema_of::<Value>,
+            events: &[],
+            cancellable: false,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let fake = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    let sid = cmd.session_id.as_deref();
+                    match cmd.method.as_str() {
+                        "Page.createIsolatedWorld" => {
+                            let ctx = if cmd.params.get("frameId").and_then(Value::as_str)
+                                == Some("child-1")
+                            {
+                                2
+                            } else {
+                                1
+                            };
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": sid,
+                                    "result": { "executionContextId": ctx }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "Storage.getCookies" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "result": {
+                                    "cookies": [{
+                                        "name": "child_mutated",
+                                        "value": "yes",
+                                        "domain": "app.test",
+                                        "path": "/",
+                                        "expires": -1.0,
+                                        "size": 16,
+                                        "httpOnly": false,
+                                        "secure": true,
+                                        "session": true,
+                                        "priority": "Medium",
+                                        "sourceScheme": "Secure",
+                                        "sourcePort": 443,
+                                    }]
+                                }
+                            })],
+                            close_transport: false,
+                        },
+                        "DOM.describeNode" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": sid,
+                                "result": {
+                                    "node": {
+                                        "nodeId": 2,
+                                        "backendNodeId": 20,
+                                        "nodeType": 1,
+                                        "nodeName": "IFRAME",
+                                        "localName": "iframe",
+                                        "nodeValue": "",
+                                        "frameId": "child-1",
+                                        "contentDocument": {
+                                            "nodeId": 3,
+                                            "backendNodeId": 21,
+                                            "nodeType": 9,
+                                            "nodeName": "#document",
+                                            "localName": "",
+                                            "nodeValue": "",
+                                            "frameId": "child-1",
+                                        }
+                                    }
+                                }
+                            })],
+                            close_transport: false,
+                        },
+                        "Runtime.callFunctionOn" => {
+                            let decl = cmd
+                                .params
+                                .get("functionDeclaration")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if decl.contains("this.resolve(") {
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": sid,
+                                        "result": { "result": { "type": "object", "objectId": "iframe-el" } }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            if cmd.params.get("returnByValue") == Some(&json!(false)) {
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": sid,
+                                        "result": { "result": { "type": "object", "objectId": "walker-1" } }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            if decl.contains("Object.entries(localStorage)") {
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": sid,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "origin": "https://app.test", "items": [] }
+                                            }
+                                        }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            // Child-frame `walk.js` returns `{ value: "ok" }` with NO `state_changed` flag.
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": sid,
+                                    "result": {
+                                        "result": {
+                                            "type": "object",
+                                            "value": { "value": "child-ok" }
+                                        }
+                                    }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = cmd
+                                .params
+                                .get("expression")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if expr.contains("walk") || expr.contains("resolveLocator") {
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": sid,
+                                        "result": {
+                                            "result": { "type": "object", "objectId": "handle-1" }
+                                        }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            CdpPipeAction::Forward
+                        }
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            ),
+        )
+        .expect("fake CDP starts");
+
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let clock = Clock::system();
+            let launcher = crate::cdp::launch::Launcher::cdp_endpoint(fake.url(), None);
+            let (page_contrib, pages) = super::build_contribution_and_pages(
+                (Vec::new(), launcher),
+                crate::page_value::ProgramPages,
+                Arc::new(crate::blocks::NoBlocks),
+            );
+            let pages_for_handler = pages.clone();
+            let test_contrib = Contribution::new("test-b4a").with_handler(Handler::new(
+                &TEST_B4A_OP,
+                move |params: Value, context: CallContext| {
+                    let pages = pages_for_handler.clone();
+                    async move {
+                        let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                        let pool_id = SessionId("b4a-child-eval.session-1".to_owned());
+                        let opened = pages
+                            .sessions
+                            .new_pool_page(
+                                &run_id,
+                                &crate::page_value::PooledSession {
+                                    id: pool_id.clone(),
+                                    source: Some(None),
+                                    source_origin: None,
+                                    address_ordinal: None,
+                                    proxy_kind: None,
+                                    place: crate::page_value::HeldPlace::default(),
+                                    local_cdp: None,
+                                },
+                                false,
+                                crate::page_value::PageOpening::own(None),
+                                &context,
+                            )
+                            .await?;
+                        let locator = FrameLocator::new(opened.page_id.clone(), Some("#slot"))
+                            .locator("#btn");
+                        let prepared = crate::page_functions::prepare_on_locator(
+                            "() => 'child-ok'",
+                            None,
+                            (
+                                crate::locator::LocatorRef::of(&locator),
+                                crate::page_functions::Matches::All,
+                            ),
+                            goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                            goodfetch_protocol::page::functions::World::Isolated,
+                        )?;
+                        let _ = pages
+                            .evaluate_locator(
+                                &locator,
+                                "() => 'child-ok'",
+                                None,
+                                &prepared,
+                                &context,
+                            )
+                            .await?;
+                        let page = pages.sessions.page(&opened.page_id).await?;
+                        page.run.state.write(|_| Ok(())).await.unwrap();
+                        let key = pool_id.0.clone();
+                        let sealed: Option<Sealed> = page
+                            .run
+                            .state
+                            .read(move |conn| {
+                                use rusqlite::OptionalExtension as _;
+                                conn.prepare_cached(
+                                    "SELECT state FROM pool_session_state WHERE pool_id = ?1",
+                                )?
+                                .query_row(rusqlite::params![key], |row| row.get(0))
+                                .optional()
+                            })
+                            .await
+                            .unwrap();
+                        let persisted = match sealed {
+                            Some(blob) => {
+                                let bytes = page
+                                    .run
+                                    .keys
+                                    .open(&POOL_COL, &pool_id.0, &blob)
+                                    .await
+                                    .unwrap();
+                                serde_json::from_slice::<Value>(&bytes).unwrap()
+                            }
+                            None => Value::Null,
+                        };
+                        Ok::<Value, CallError>(json!({ "persisted": persisted }))
+                    }
+                },
+            ));
+            let identity = Identity {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.0.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let composition = Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(page_contrib)
+                .with(test_contrib);
+            let engine = Engine::new(identity, &composition)
+                .unwrap()
+                .with_metrics(Metrics::none());
+            let (network, dialer) = transport::in_memory();
+
+            let driver = async {
+                let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut send_call = async |id: u64, method: &str, params: Value| -> Value {
+                    let msg = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": method,
+                        "params": params,
+                    });
+                    writer
+                        .write_all(format!("{msg}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    writer.flush().await.unwrap();
+                    loop {
+                        let line = lines.next_line().await.unwrap().expect("reply");
+                        let val: Value = serde_json::from_str(&line).unwrap();
+                        if val.get("id") == Some(&json!(id)) {
+                            return val;
+                        }
+                    }
+                };
+                let _ = send_call(
+                    1,
+                    "hello",
+                    json!({
+                        "protocol_version": "0.1",
+                        "surface": "cli",
+                        "needs": "collie",
+                        "product_version": "0.0.0",
+                        "token": "b4a-token",
+                    }),
+                )
+                .await;
+                let started = send_call(
+                    2,
+                    "run.start",
+                    json!({
+                        "run_id": "r6-b4a-child-eval",
+                        "settings": { "browser": { "headless": false } },
+                    }),
+                )
+                .await;
+                assert!(started.get("result").is_some(), "{started}");
+                let res = send_call(
+                    3,
+                    "test.b4a_child_eval",
+                    json!({ "run_id": "r6-b4a-child-eval" }),
+                )
+                .await;
+                assert!(res.get("error").is_none(), "{res}");
+                let cookies = res["result"]["persisted"]["cookies"]
+                    .as_array()
+                    .expect("B4a: child-frame locator.evaluate_all must always persist pool state");
+                assert!(
+                    cookies.iter().any(|c| c["name"] == json!("child_mutated")),
+                    "B4a: expected child_mutated cookie in persisted pool state: {cookies:?}"
+                );
+                let _ = send_call(4, "run.finish", json!({ "run_id": "r6-b4a-child-eval" })).await;
+                drop(writer);
+                drop(lines);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+
+            let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+            env.insert(OsString::from("USER"), OsString::from("tester"));
+            let dependencies = Dependencies {
+                environment: env,
+                keychain: Keychain::absent(),
+                home: Home::new(home.path().to_path_buf()),
+                clock,
+                entropy: Entropy::seeded(45),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: PolitenessOptions::default(),
+            };
+            let (ended, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver,
+            );
+            ended.expect("engine ended cleanly");
+        });
+        fake.shutdown();
+    }
 }
 
 #[cfg(test)]
@@ -5646,7 +6169,7 @@ mod consent_pause_tests {
     use goodfetch_test_support::{TestEnv, runtime};
     use serde_json::{Value, json};
 
-    use super::{ConsentPauseTarget, record_consent_pause_outcome};
+    use super::{ConsentPauseEnd, ConsentPauseTarget, record_consent_pause_outcome};
     use crate::cdp::carried::Carried;
     use crate::cdp::driver::replay::{self, FRAME, Played};
     use crate::consent::snapshot_consent_state;
@@ -5832,6 +6355,22 @@ mod consent_pause_tests {
         snap
     }
 
+    fn accepted_consent_snapshots() -> (SnapshotBehavior, SnapshotBehavior) {
+        (
+            SnapshotBehavior::State {
+                cookies: vec![cookie("session_login", "keep_login", WALL_DOMAIN)],
+                storage: vec![("auth_token", "keep_token")],
+            },
+            SnapshotBehavior::State {
+                cookies: vec![
+                    cookie("session_login", "keep_login", WALL_DOMAIN),
+                    cookie("consent_choice", "accepted_all", WALL_DOMAIN),
+                ],
+                storage: vec![("auth_token", "keep_token"), ("consent_pref", "all")],
+            },
+        )
+    }
+
     #[test]
     fn consent_pause_confirmed_accepted_records_diff_person_provenance_and_single_audit() {
         let env = TestEnv::new();
@@ -5842,18 +6381,7 @@ mod consent_pause_tests {
             let accepted_consent = AsyncMutex::new(ConsentAcceptedState::default());
             let page_id = PageId("page-confirm".to_owned());
             let session_id = SessionId("session-confirm".to_owned());
-
-            let before_state = SnapshotBehavior::State {
-                cookies: vec![cookie("session_login", "keep_login", WALL_DOMAIN)],
-                storage: vec![("auth_token", "keep_token")],
-            };
-            let after_state = SnapshotBehavior::State {
-                cookies: vec![
-                    cookie("session_login", "keep_login", WALL_DOMAIN),
-                    cookie("consent_choice", "accepted_all", WALL_DOMAIN),
-                ],
-                storage: vec![("auth_token", "keep_token"), ("consent_pref", "all")],
-            };
+            let (before_state, after_state) = accepted_consent_snapshots();
 
             let before = capture_snapshot(
                 &driver,
@@ -5883,7 +6411,7 @@ mod consent_pause_tests {
                 &mut connection,
                 &after_state,
                 "loader-confirmed",
-                record_consent_pause_outcome(&target, before.as_ref()),
+                record_consent_pause_outcome(&target, before.as_ref(), ConsentPauseEnd::Approved),
             )
             .await;
             assert!(state_changed);
@@ -5970,7 +6498,11 @@ mod consent_pause_tests {
                 &mut connection,
                 &after_state,
                 "loader-confirmed-anon",
-                record_consent_pause_outcome(&anon_target, before.as_ref()),
+                record_consent_pause_outcome(
+                    &anon_target,
+                    before.as_ref(),
+                    ConsentPauseEnd::Approved,
+                ),
             )
             .await;
             let audits_after = consent_audit_entries(&live);
@@ -6043,7 +6575,7 @@ mod consent_pause_tests {
                 &mut connection,
                 &unchanged_state,
                 "loader-no-change",
-                record_consent_pause_outcome(&target, before.as_ref()),
+                record_consent_pause_outcome(&target, before.as_ref(), ConsentPauseEnd::Approved),
             )
             .await;
             assert!(
@@ -6154,7 +6686,7 @@ mod consent_pause_tests {
                 &mut connection,
                 post_behavior,
                 &loader,
-                record_consent_pause_outcome(&target, before.as_ref()),
+                record_consent_pause_outcome(&target, before.as_ref(), ConsentPauseEnd::Approved),
             )
             .await;
             assert!(
@@ -6344,7 +6876,7 @@ mod consent_pause_tests {
                 &mut connection,
                 &unchanged,
                 "loader-person-no-change",
-                record_consent_pause_outcome(&target, before.as_ref()),
+                record_consent_pause_outcome(&target, before.as_ref(), ConsentPauseEnd::Approved),
             )
             .await;
 
@@ -6376,6 +6908,102 @@ mod consent_pause_tests {
             drop(live);
             drop((driver, played));
             tokio::join!(engine, connection);
+        });
+    }
+
+    /// Regression for R6 B3 (#1615): `ConsentPauseEnd::Unapproved` (decline,
+    /// timeout, or error) still diffs and updates `accepted_consent` (both
+    /// `ConfirmedAccepted` and `EndedUnknown`), while suppressing Provenance
+    /// and `CONSENT_WALL_ACCEPTED` Audit entries so decline/timeout traces
+    /// remain exact.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn consent_pause_unapproved_records_accepted_consent_without_provenance_or_audit() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, mut engine) = LiveRun::start(&env).await;
+            let run_id = live.run.identity.id().clone();
+            let (driver, mut played, mut connection) = played_page();
+            let accepted_consent = AsyncMutex::new(ConsentAcceptedState::default());
+            let page_id = PageId("page-unapproved".to_owned());
+            let session_id = SessionId("session-unapproved".to_owned());
+
+            let (before_state, after_state) = accepted_consent_snapshots();
+            let before = capture_snapshot(
+                &driver,
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &before_state,
+                "loader-unapproved",
+            )
+            .await;
+            assert!(before.is_some());
+
+            let target = ConsentPauseTarget {
+                page_id: &page_id,
+                session_id: &session_id,
+                run: &live.run,
+                driver: &driver,
+                accepted_consent: &accepted_consent,
+                domain: WALL_DOMAIN,
+                loader_id: Some("loader-unapproved"),
+                person: None,
+                surface: Some(Surface::Cli),
+            };
+            let (state_changed, _) = drive_cdp(
+                &mut played,
+                &mut engine,
+                &mut connection,
+                &after_state,
+                "loader-unapproved",
+                record_consent_pause_outcome(&target, before.as_ref(), ConsentPauseEnd::Unapproved),
+            )
+            .await;
+            assert!(state_changed);
+
+            let state = accepted_consent.lock().await;
+            assert!(state.is_verified(WALL_DOMAIN));
+            assert!(!state.has_unconfirmed_scope());
+            let (_, recorded) = state.iter().next().expect("recorded consent items");
+            assert!(recorded.cookies.contains(&(
+                WALL_DOMAIN.to_owned(),
+                "/".to_owned(),
+                "consent_choice".to_owned(),
+            )));
+            drop(state);
+
+            // Zero NavigationProvenance non-runner events, zero Audit entries, zero consent Provenance.
+            let nav_snap = live.run.navigation_provenance.snapshot();
+            assert!(
+                !nav_snap.contains_key(&NavigationKey::new(page_id.clone(), "loader-unapproved")),
+                "Unapproved consent end must not emit non-runner NavigationProvenance"
+            );
+            assert!(
+                consent_audit_entries(&live).is_empty(),
+                "Unapproved consent end must emit zero CONSENT_WALL_ACCEPTED audit entries"
+            );
+
+            drop(live);
+            drop((driver, played));
+            tokio::join!(engine, connection);
+
+            let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+                .expect("invariant: package version parses");
+            let prov_path = goodfetch_engine::home::Home::new(env.home().to_owned())
+                .runs(&version)
+                .join(run_id.as_str())
+                .join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+            if prov_path.exists() {
+                let prov = read_provenance(&env, &run_id);
+                assert!(
+                    !prov
+                        .iter()
+                        .any(|e| e.get("action") == Some(&json!("consent"))),
+                    "Unapproved consent end must emit zero consent Provenance entries: {prov:?}"
+                );
+            }
         });
     }
 }

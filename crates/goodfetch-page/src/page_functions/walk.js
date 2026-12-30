@@ -20,18 +20,17 @@
 async function walk(thunk, argument, given, targets, wrap, trackState) {
   const snapState = () => {
     try {
-      const origin = location.origin && location.origin !== "null" ? location.origin : null;
+      const origin = location.origin;
+      if (!origin || origin === "null") return null;
       const cookie = typeof document.cookie === "string" ? document.cookie : "";
       const map = { __proto__: null };
       let count = 0;
-      if (origin !== null) {
-        const len = localStorage.length;
-        for (let i = 0; i < len; i += 1) {
-          const k = localStorage.key(i);
-          if (k !== null) {
-            map[k] = localStorage.getItem(k);
-            count += 1;
-          }
+      const len = localStorage.length;
+      for (let i = 0; i < len; i += 1) {
+        const k = localStorage.key(i);
+        if (k !== null) {
+          map[k] = localStorage.getItem(k);
+          count += 1;
         }
       }
       return { origin, cookie, count, map };
@@ -40,8 +39,9 @@ async function walk(thunk, argument, given, targets, wrap, trackState) {
     }
   };
   const stateChanged = (before) => {
+    if (before === null || before === undefined) return true;
     const after = snapState();
-    if (before === null || after === null) return before !== after;
+    if (after === null) return true;
     if (
       before.origin !== after.origin ||
       before.cookie !== after.cookie ||

@@ -2008,6 +2008,16 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
             } else {
                 "UTF-8"
             });
+        let pool_state = (argument["observe_pool_state"] == json!(true)).then(|| {
+            url::Url::parse(document)
+                .ok()
+                .map(|parsed| parsed.origin().ascii_serialization())
+                .filter(|origin| origin != "null")
+                .map_or_else(
+                    || json!({ "status": "unreadable" }),
+                    |origin| json!({ "status": "observed", "origin": origin }),
+                )
+        });
         return (
             value(json!({
                 "markers": markers,
@@ -2016,6 +2026,7 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
                 "robots": [],
                 "consent": stands,
                 "encoding": encoding,
+                "pool_state": pool_state,
             })),
             Vec::new(),
         );

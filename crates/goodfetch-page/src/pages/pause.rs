@@ -396,7 +396,9 @@ impl Pages {
 
     /// Waits for a person on a `consent.on_wall: ask` Human pause for `domain`,
     /// exposing `this_run` and `always` in `human_pause.answer` and
-    /// `needs-you answer` (ADR 0048).
+    /// `needs-you answer` (ADR 0048). Leaves `judge_after_pause` to
+    /// `consent_verdict` so `record_consent_pause_outcome` always records
+    /// accepted consent before any post-pause judging or persistence (#1615).
     pub(super) async fn pause_consent_wall(
         &self,
         params: PagePauseParams,
@@ -410,7 +412,7 @@ impl Pages {
                 step: EngineStep::Approval,
             },
             Some(domain),
-            PauseJudge::AfterPause,
+            PauseJudge::CallerJudges,
         ))
         .await
     }
@@ -824,7 +826,11 @@ impl Pages {
     /// (ADR 0092), deferring pool Session persistence to the pause caller so
     /// consent-wall pauses never persist before `record_consent_pause_outcome`
     /// and ordinary pauses persist once (#1615).
-    async fn judge_after_pause(&self, page: &OpenPage, page_id: &PageId) -> Result<(), CallError> {
+    pub(super) async fn judge_after_pause(
+        &self,
+        page: &OpenPage,
+        page_id: &PageId,
+    ) -> Result<(), CallError> {
         self.judge_unjudged_once(
             page,
             page_id,

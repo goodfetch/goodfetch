@@ -364,6 +364,10 @@ mod pool_r4_b2 {
         table: "pool_session_state",
         column: "state",
     };
+    const SESSION_STATE_COL: SecretColumn = SecretColumn {
+        table: "page_sessions",
+        column: "state",
+    };
 
     const TEST_B2_OP: Operation = Operation {
         name: "test.b2_pool_op",
@@ -781,6 +785,24 @@ mod pool_r4_b2 {
                             // object (`{ markers: [], ... }`); check before `"localStorage"`
                             // because `page_check.js` also mentions `localStorage`.
                             if decl.contains("markers") || decl.contains("check_consent") {
+                                let observe_pool = cmd
+                                    .params
+                                    .get("arguments")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| a.first())
+                                    .and_then(|a| a.get("value"))
+                                    .and_then(|v| v.get("observe_pool_state"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let pool_state = if observe_pool {
+                                    if origin == "null" {
+                                        json!({ "status": "unreadable" })
+                                    } else {
+                                        json!({ "status": "observed", "origin": origin })
+                                    }
+                                } else {
+                                    Value::Null
+                                };
                                 return CdpPipeAction::Respond {
                                     messages: vec![json!({
                                         "id": id,
@@ -793,7 +815,8 @@ mod pool_r4_b2 {
                                                     "found": [],
                                                     "password": false,
                                                     "robots": [],
-                                                    "consent": "none"
+                                                    "consent": "none",
+                                                    "pool_state": pool_state
                                                 }
                                             }
                                         }
@@ -1536,6 +1559,497 @@ mod pool_r4_b2 {
                 home: Home::new(home.path().to_path_buf()),
                 clock,
                 entropy: Entropy::seeded(44),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: PolitenessOptions::default(),
+            };
+            let (ended, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver,
+            );
+            ended.expect("engine ended cleanly");
+        });
+        fake.shutdown();
+    }
+
+    async fn read_session_cookies(page: &OpenPage, position: u32) -> Option<Vec<(String, String)>> {
+        page.run.state.write(|_| Ok(())).await.unwrap();
+        let sealed: Option<Sealed> = page
+            .run
+            .state
+            .read(move |connection| {
+                use rusqlite::OptionalExtension as _;
+                connection
+                    .prepare_cached("SELECT state FROM page_sessions WHERE position = ?1")?
+                    .query_row(rusqlite::params![position], |row| row.get(0))
+                    .optional()
+                    .map(|opt: Option<Option<Sealed>>| opt.flatten())
+            })
+            .await
+            .unwrap();
+        let blob = sealed?;
+        let bytes = page
+            .run
+            .keys
+            .open(&SESSION_STATE_COL, &position.to_string(), &blob)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        let cookies = payload["cookies"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|c| {
+                        (
+                            c["name"].as_str().unwrap_or_default().to_owned(),
+                            c["value"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(cookies)
+    }
+
+    /// Regression for R6 B3 (#1615): `consent.on_wall: ask` on an unapproved
+    /// domain where a person accepts in Live View must record `accepted_consent`
+    /// BEFORE `judge_after_pause` and on unapproved ends (decline/timeout),
+    /// stripping unapproved consent cookies from both `pool_session_state` and
+    /// `page_sessions.state`:
+    /// (a) `judge_after_pause` fails (`logged_out`);
+    /// (b) person declines (and times out) after accepting in Live View;
+    /// (c) non-pool `judge_unjudged_once` persists after nav during pause.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn consent_pause_ordering_records_accepted_consent_before_judge_and_on_unapproved_end() {
+        let home = tempfile::tempdir().unwrap();
+        let per_major = home.path().join("0.0");
+        std::fs::create_dir_all(&per_major).unwrap();
+        std::fs::write(
+            per_major.join(goodfetch_protocol::home::USER_CONFIGURATION_FILE),
+            "version = \"0.1\"\n\n[settings]\nconsent.domains = [\"approved.test\"]\n",
+        )
+        .unwrap();
+        let fake_state = Arc::new(Mutex::new(FakeB2State {
+            emit_consent_wall_on_start: true,
+            ..FakeB2State::default()
+        }));
+        let fake = start_fake_b2_cdp(&fake_state);
+        live_runtime().block_on(async {
+            let clock = Clock::system();
+            let launcher = Launcher::cdp_endpoint(fake.url(), None);
+            let (page_contrib, pages) = build_contribution_and_pages(
+                (Vec::new(), launcher),
+                ProgramPages,
+                Arc::new(NoBlocks),
+            );
+            let pages_for_handler = pages.clone();
+            let state_for_handler = Arc::clone(&fake_state);
+            let active_page: Arc<Mutex<Option<goodfetch_protocol::page::PageId>>> =
+                Arc::new(Mutex::new(None));
+            let active_page_for_handler = Arc::clone(&active_page);
+            let test_contrib = Contribution::new("test-b3").with_handler(Handler::new(
+                &TEST_B2_OP,
+                move |params: Value, context: CallContext| {
+                    let pages = pages_for_handler.clone();
+                    let state = Arc::clone(&state_for_handler);
+                    let active_page = Arc::clone(&active_page_for_handler);
+                    async move {
+                        if let Some(nav_url) = params.get("nav_url").and_then(Value::as_str) {
+                            let page_id = active_page.lock().clone().expect("active page set");
+                            let page = pages.sessions.page(&page_id).await?;
+                            let _ = page
+                                .driver
+                                .command_for(
+                                    &goodfetch_cdp::generated::page::NavigateParams {
+                                        url: nav_url.to_owned(),
+                                        referrer: None,
+                                        transition_type: None,
+                                        frame_id: None,
+                                        referrer_policy: None,
+                                    },
+                                    &crate::errors::Call::Document,
+                                )
+                                .await?;
+                            for _ in 0..200 {
+                                if page
+                                    .owner
+                                    .current_document()
+                                    .is_some_and(|(_, r, _)| r.url == nav_url)
+                                {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            return Ok::<Value, CallError>(json!({ "navigated": true }));
+                        }
+                        let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                        let kind = params["case"].as_str().unwrap();
+                        let domain = "unapproved.test";
+                        let start_url = "https://unapproved.test/start";
+                        {
+                            let mut st = state.lock();
+                            st.cookies.clear();
+                            st.fail_next_get_cookies = 0;
+                            st.emit_consent_wall_on_start = true;
+                            st.push_cookie("auth", "keep", domain);
+                        }
+                        let is_non_pool = kind.starts_with("non_pool");
+                        let pool_id = format!("b3-{kind}.session-1");
+                        let (page_id, session_pos) = if is_non_pool {
+                            let opened_session = pages
+                                .sessions
+                                .new_session(
+                                    goodfetch_protocol::page::session::NewSessionParams {
+                                        run_id: run_id.clone(),
+                                        source: None,
+                                        settings: serde_json::Map::new(),
+                                    },
+                                    &context,
+                                )
+                                .await?;
+                            let pos: u32 = opened_session
+                                .session_id
+                                .0
+                                .rsplit('-')
+                                .next()
+                                .unwrap()
+                                .parse()
+                                .unwrap();
+                            let opened_page = pages
+                                .sessions
+                                .new_page(
+                                    &opened_session.session_id,
+                                    &serde_json::Map::new(),
+                                    &HeldPlace::default(),
+                                    PageOpening::own(None),
+                                    &context,
+                                )
+                                .await?;
+                            (opened_page.page_id, Some(pos))
+                        } else {
+                            let opened = pages
+                                .sessions
+                                .new_pool_page(
+                                    &run_id,
+                                    &pooled_session(&pool_id, None),
+                                    false,
+                                    PageOpening::own(None),
+                                    &context,
+                                )
+                                .await?;
+                            (opened.page_id, None)
+                        };
+                        *active_page.lock() = Some(page_id.clone());
+                        let page = pages.sessions.page(&page_id).await?;
+                        let _ = page
+                            .driver
+                            .command_for(
+                                &goodfetch_cdp::generated::page::NavigateParams {
+                                    url: start_url.to_owned(),
+                                    referrer: None,
+                                    transition_type: None,
+                                    frame_id: None,
+                                    referrer_policy: None,
+                                },
+                                &crate::errors::Call::Document,
+                            )
+                            .await?;
+                        for _ in 0..200 {
+                            if page.owner.current_document().is_some() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let loader = page.owner.current_document().map(|(l, _, _)| l);
+                        let verdict_res = pages
+                            .consent_verdict(
+                                &page_id,
+                                &page,
+                                ConsentObserved::Detected { loader },
+                                ConsentDeadline::start_action(&page),
+                                Some(&context),
+                            )
+                            .await;
+                        let err_code = verdict_res.as_ref().err().map(|e| e.code().to_owned());
+                        let verified = page.accepted_consent.lock().await.is_verified(domain);
+                        // For cases where verdict failed (judge failure / decline / timeout),
+                        // trigger subsequent persistence to verify `accepted_consent` strips
+                        // the unapproved cookie on later writes too.
+                        if err_code.is_some() {
+                            if is_non_pool {
+                                let _ = pages
+                                    .sessions
+                                    .persist_page_state(
+                                        &page,
+                                        crate::sessions::PersistContext::after_input("page.goto"),
+                                    )
+                                    .await;
+                            } else {
+                                pages.sessions.persist_pool_page_state(&page_id).await;
+                            }
+                        }
+                        let cookies = if let Some(pos) = session_pos {
+                            read_session_cookies(&page, pos).await
+                        } else {
+                            read_pool_cookies(&page, &SessionId(pool_id)).await
+                        };
+                        Ok::<Value, CallError>(json!({
+                            "err_code": err_code,
+                            "verified": verified,
+                            "cookies": cookies,
+                        }))
+                    }
+                },
+            ));
+            let identity = Identity {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.0.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let composition = Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(page_contrib)
+                .with(test_contrib);
+            let engine = Engine::new(identity, &composition)
+                .unwrap()
+                .with_metrics(Metrics::none());
+            let (network, dialer) = transport::in_memory();
+
+            let driver = async {
+                let mut client = Client::connect(&dialer, "cli").await;
+                let run_id = "r6-b3-consent-ordering";
+                let started = client
+                    .call(
+                        "run.start",
+                        &json!({
+                            "run_id": run_id,
+                            "settings": {
+                                "browser": { "headless": false },
+                                "consent": { "on_wall": "ask" },
+                                "session": {
+                                    "page_check": {
+                                        "login_page": { "kind": "glob", "pattern": "**/login" },
+                                    },
+                                },
+                            },
+                        }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "{started}");
+
+                let run_b3_case = async |client: &mut Client,
+                                         case_name: &str,
+                                         nav_url: Option<&str>,
+                                         answer: Value,
+                                         expect_logged_out: bool| {
+                    let op_id = client
+                        .start(
+                            "test.b2_pool_op",
+                            &json!({ "run_id": run_id, "case": case_name }),
+                        )
+                        .await;
+                    let pause_id = wait_for_pause_id_while(client, op_id).await;
+                    {
+                        let mut st = fake_state.lock();
+                        st.emit_consent_wall_on_start = false;
+                        st.push_cookie("cmp_unapproved", "leak", "unapproved.test");
+                    }
+                    if let Some(url) = nav_url {
+                        let nav = client
+                            .call("test.b2_pool_op", &json!({ "nav_url": url }))
+                            .await;
+                        assert!(nav.get("error").is_none(), "{nav}");
+                    }
+                    let mut answer_params = answer;
+                    answer_params["pause"] = json!(pause_id);
+                    let ack = client.call("human_pause.answer", &answer_params).await;
+                    assert_eq!(ack["result"]["accepted"], json!(true), "{ack}");
+                    let res = client.wait_for(op_id).await;
+                    assert!(res.get("error").is_none(), "{res}");
+                    if expect_logged_out {
+                        assert_eq!(
+                            res["result"]["err_code"],
+                            json!("logged_out"),
+                            "B3(a) {case_name}: expected judge_after_pause logged_out: {res}"
+                        );
+                    } else {
+                        assert!(
+                            res["result"]["err_code"].is_string(),
+                            "B3(b) {case_name}: expected error on declined consent pause: {res}"
+                        );
+                    }
+                    assert_eq!(
+                        res["result"]["verified"],
+                        json!(true),
+                        "B3 {case_name}: accepted_consent must be recorded"
+                    );
+                    let cookies = res["result"]["cookies"]
+                        .as_array()
+                        .expect("B3: non-consent auth cookie persists");
+                    assert!(cookies.contains(&json!(["auth", "keep"])), "{cookies:?}");
+                    assert!(
+                        !cookies
+                            .iter()
+                            .any(|c| c[0].as_str() == Some("cmp_unapproved")),
+                        "B3 {case_name}: unapproved consent cookie must be stripped: {cookies:?}"
+                    );
+                };
+
+                // (a) judge_after_pause fails (`logged_out`) on pooled & non-pool:
+                //     accepted_consent MUST already be recorded before judge_after_pause errors,
+                //     so unapproved consent cookie is stripped from both stores.
+                run_b3_case(
+                    &mut client,
+                    "pool_judge_fail",
+                    Some("https://unapproved.test/login"),
+                    json!({ "answer": "done" }),
+                    true,
+                )
+                .await;
+                run_b3_case(
+                    &mut client,
+                    "non_pool_judge_fail",
+                    Some("https://unapproved.test/login"),
+                    json!({ "answer": "done" }),
+                    true,
+                )
+                .await;
+
+                // (b) Person accepts in Live View then DECLINES (pooled & non-pool):
+                //     accepted_consent MUST be recorded on Unapproved end and strip unapproved cookie.
+                run_b3_case(
+                    &mut client,
+                    "pool_declined",
+                    None,
+                    json!({ "answer": "decline", "note": "nope" }),
+                    false,
+                )
+                .await;
+                run_b3_case(
+                    &mut client,
+                    "non_pool_declined",
+                    None,
+                    json!({ "answer": "decline", "note": "nope" }),
+                    false,
+                )
+                .await;
+
+                // (c) Non-pool `judge_unjudged_once` persists after nav during approved pause:
+                //     unapproved consent cookie must be stripped from `page_sessions.state`.
+                let op_id = client
+                    .start(
+                        "test.b2_pool_op",
+                        &json!({ "run_id": run_id, "case": "non_pool_nav_persist" }),
+                    )
+                    .await;
+                let pause_id = wait_for_pause_id_while(&mut client, op_id).await;
+                {
+                    let mut st = fake_state.lock();
+                    st.emit_consent_wall_on_start = false;
+                    st.push_cookie("cmp_unapproved", "leak", "unapproved.test");
+                }
+                let nav = client
+                    .call(
+                        "test.b2_pool_op",
+                        &json!({ "nav_url": "https://unapproved.test/after" }),
+                    )
+                    .await;
+                assert!(nav.get("error").is_none(), "{nav}");
+                let ack = client
+                    .call(
+                        "human_pause.answer",
+                        &json!({ "pause": pause_id, "answer": "done" }),
+                    )
+                    .await;
+                assert_eq!(ack["result"]["accepted"], json!(true), "{ack}");
+                let res = client.wait_for(op_id).await;
+                assert!(res.get("error").is_none(), "{res}");
+                assert!(res["result"]["err_code"].is_null(), "B3(c): {res}");
+                let cookies = res["result"]["cookies"]
+                    .as_array()
+                    .expect("B3(c): non-pool judge_unjudged_once must persist auth cookie");
+                assert!(cookies.contains(&json!(["auth", "keep"])), "{cookies:?}");
+                assert!(
+                    !cookies
+                        .iter()
+                        .any(|c| c[0].as_str() == Some("cmp_unapproved")),
+                    "B3(c): non-pool page_sessions.state must strip unapproved consent cookie: {cookies:?}"
+                );
+
+                // Finish `run_id` first so `CertifiedFakeCdpWs` (`serve_ws_single`)
+                // releases its browser WebSocket before `timeout_run` connects.
+                let _ = client
+                    .call("run.finish", &json!({ "run_id": run_id }))
+                    .await;
+
+                // (b-timeout) Consent pause timeout after person accepted in Live View:
+                //     also records accepted_consent and strips unapproved cookie.
+                let timeout_run = "r6-b3-consent-timeout";
+                let started_to = client
+                    .call(
+                        "run.start",
+                        &json!({
+                            "run_id": timeout_run,
+                            "settings": {
+                                "browser": { "headless": false },
+                                "consent": { "on_wall": "ask" },
+                                "timeout": { "human_pause": 150 },
+                            },
+                        }),
+                    )
+                    .await;
+                assert!(started_to.get("result").is_some(), "{started_to}");
+                let op_id = client
+                    .start(
+                        "test.b2_pool_op",
+                        &json!({ "run_id": timeout_run, "case": "pool_timeout" }),
+                    )
+                    .await;
+                let _pause_id = wait_for_pause_id_while(&mut client, op_id).await;
+                {
+                    let mut st = fake_state.lock();
+                    st.emit_consent_wall_on_start = false;
+                    st.push_cookie("cmp_unapproved", "leak", "unapproved.test");
+                }
+                let res_to = client.wait_for(op_id).await;
+                assert!(res_to.get("error").is_none(), "{res_to}");
+                assert!(
+                    res_to["result"]["err_code"].is_string(),
+                    "B3(b-timeout): expected timeout/wall error: {res_to}"
+                );
+                assert_eq!(
+                    res_to["result"]["verified"],
+                    json!(true),
+                    "B3(b-timeout): accepted_consent must be recorded on timeout"
+                );
+                let cookies_to = res_to["result"]["cookies"]
+                    .as_array()
+                    .expect("B3(b-timeout): non-consent auth cookie persists");
+                assert!(cookies_to.contains(&json!(["auth", "keep"])), "{cookies_to:?}");
+                assert!(
+                    !cookies_to
+                        .iter()
+                        .any(|c| c[0].as_str() == Some("cmp_unapproved")),
+                    "B3(b-timeout): unapproved consent cookie must be stripped on timeout: {cookies_to:?}"
+                );
+
+                let _ = client
+                    .call("run.finish", &json!({ "run_id": timeout_run }))
+                    .await;
+                client.close().await;
+            };
+
+            let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+            env.insert(OsString::from("USER"), OsString::from("tester"));
+            let dependencies = Dependencies {
+                environment: env,
+                keychain: Keychain::absent(),
+                home: Home::new(home.path().to_path_buf()),
+                clock,
+                entropy: Entropy::seeded(46),
                 blocking: BlockingPolicy::Inline,
                 run_state_location: RunStateLocation::PerMajor,
                 run_state: RunStateOptions::default(),

@@ -37,6 +37,7 @@ async function check(
     file_count,
     expected_identity,
     fast_miss,
+    preserve_stash: ps,
   },
   resolveLocator,
 ) {
@@ -231,6 +232,20 @@ async function check(
     world[_SK] = _ss();
   };
   const fin = (b, r = { state: "done" }) => (_sd(b) ? { ...r, state_changed: true } : r);
+  const finDone = () => (ps && _sd() ? { state: "done", state_changed: true } : { state: "done" });
+  const armStash = () => {
+    if ((!ps && action !== "drag_target") || world[_SK] === undefined) stash();
+  };
+  const scrollReq = (x, y) => {
+    stash();
+    return {
+      state: "scroll",
+      dx: x - innerWidth / 2,
+      dy: y - innerHeight / 2,
+      width: innerWidth,
+      height: innerHeight,
+    };
+  };
   const observe = () => {
     let found;
     try {
@@ -326,19 +341,14 @@ async function check(
       if (!inView) {
         if (human_scroll && !force) {
           const { x, y } = centreOf(box);
-          return {
-            state: "scroll",
-            dx: x - innerWidth / 2,
-            dy: y - innerHeight / 2,
-            width: innerWidth,
-            height: innerHeight,
-          };
+          return scrollReq(x, y);
         }
-        const b = _ss();
+        const b = ps ? world[_SK] : _ss();
+        delete world[_SK];
         scrollAlign(element, "center");
         return fin(b);
       }
-      return { state: "done" };
+      return finDone();
     }
     if (action === "select_text") {
       if (!force && !shown(control)) return notVis(control);
@@ -451,21 +461,13 @@ async function check(
       (action === "check" || action === "uncheck") &&
       isChecked(control, checkKind) === (action === "check")
     ) {
-      return { state: "done" };
+      return finDone();
     }
     let box = firstBox(element);
     let { x, y } = centreOf(box);
     let centered = false;
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
-      if (human_scroll && !force) {
-        return {
-          state: "scroll",
-          dx: x - innerWidth / 2,
-          dy: y - innerHeight / 2,
-          width: innerWidth,
-          height: innerHeight,
-        };
-      }
+      if (human_scroll && !force) return scrollReq(x, y);
       scrollAlign(element, "center");
       centered = true;
       box = firstBox(element);
@@ -476,7 +478,7 @@ async function check(
       }
     }
     if (force) {
-      if (action !== "drag_target" || world[_SK] === undefined) stash();
+      armStash();
       return { state: "armed", x, y, width: innerWidth, height: innerHeight, forced: true };
     }
     const identity = semanticIdentity(element, control);
@@ -636,7 +638,7 @@ async function check(
     // The gesture follows at once; an arm whose call was dropped expires.
     const expiry = setTimeout(() => arm.disarm(), 10000);
     world[ARM] = arm;
-    stash();
+    armStash();
     return {
       state: "armed",
       x,

@@ -334,6 +334,12 @@ const POOL_SESSION_R4_REGRESSIONS: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const POOL_SESSION_R6_B5_INITIAL_SEAL: Operation = Operation {
+    name: "test.pool_session_r6_b5_initial_seal",
+    description: "Verifies R6 B5: failed initial keys.seal leaves last_durable None and retries on next clean nav for HttpOnly cookies, matching localStorage, and InstalledBrowser metadata-only rows.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -1060,6 +1066,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &POOL_SESSION_R4_REGRESSIONS,
                     pool_session_r4_regressions,
+                ))
+                .with_handler(Handler::new(
+                    &POOL_SESSION_R6_B5_INITIAL_SEAL,
+                    pool_session_r6_b5_initial_seal,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -5242,7 +5252,7 @@ fn start_fake_storage_cdp(default_origin: &'static str) -> CertifiedFakeCdpWs {
                                     "path": path,
                                     "expires": -1.0,
                                     "size": 1,
-                                    "httpOnly": false,
+                                    "httpOnly": item.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
                                     "secure": true,
                                     "session": true,
                                     "priority": "Medium",
@@ -10348,19 +10358,18 @@ async fn pool_session_cancel_revert_and_consent_scope(
             .mark_scope_unconfirmed("app.example");
         {
             let mut saved = anon_open.saved_state.lock().await;
-            let handled = super::persist_observed_pool_navigation(
+            super::persist_observed_pool_navigation(
                 &open_page,
                 &anon_open,
                 &mut saved,
                 crate::recovery::ObservedPoolState {
-                    origin: Some("https://app.example".to_owned()),
+                    origin: "https://app.example".to_owned(),
                     cookie: String::new(),
                     items: vec![("stuck_key".to_owned(), "stuck_val".to_owned())],
                 },
                 false,
             )
             .await;
-            assert!(handled);
             assert!(
                 !saved.storage.contains_key("https://app.example"),
                 "unconfirmed consent scope must not mutate saved.storage"
@@ -10380,19 +10389,18 @@ async fn pool_session_cancel_revert_and_consent_scope(
             crate::consent_walls::ConsentAcceptedState::default();
         {
             let mut saved = anon_open.saved_state.lock().await;
-            let handled = super::persist_observed_pool_navigation(
+            super::persist_observed_pool_navigation(
                 &open_page,
                 &anon_open,
                 &mut saved,
                 crate::recovery::ObservedPoolState {
-                    origin: Some("https://app.example".to_owned()),
+                    origin: "https://app.example".to_owned(),
                     cookie: String::new(),
                     items: vec![("stuck_key".to_owned(), "stuck_val".to_owned())],
                 },
                 false,
             )
             .await;
-            assert!(handled);
         }
         let after_confirmed = read_persisted(&anon_pool)
             .await
@@ -10684,13 +10692,8 @@ async fn pool_session_r4_regressions(
         sessions
             .persist_pool_navigation_state(
                 &b3a_page_opened.page_id,
-                Some("https://app.example/"),
-                super::PoolNavigationObservation {
-                    observed: None,
-                    saw_set_cookie: true,
-                    read_ran: false,
-                    program_navigation: true,
-                },
+                true,
+                super::PoolNavigationObservation::UnknownNeedsCapture,
             )
             .await;
         assert_b3a_unmodified("persist_pool_navigation_state fallback", &b3a_open);
@@ -10768,19 +10771,18 @@ async fn pool_session_r4_regressions(
             saved
                 .last_visible_cookies
                 .insert("https://a.example".to_owned(), "a=1".to_owned());
-            let handled = super::persist_observed_pool_navigation(
+            super::persist_observed_pool_navigation(
                 &b3a_page,
                 &b3a_open,
                 &mut saved,
                 crate::recovery::ObservedPoolState {
-                    origin: Some("https://b.example".to_owned()),
+                    origin: "https://b.example".to_owned(),
                     cookie: "b=1".to_owned(),
                     items: vec![("k".to_owned(), "v1".to_owned())],
                 },
                 true,
             )
             .await;
-            assert!(handled);
             assert!(
                 !saved.last_visible_cookies.contains_key("https://a.example"),
                 "B3b: cookie capture in persist_observed_pool_navigation must clear stale other-origin entries: {:?}",
@@ -10801,19 +10803,18 @@ async fn pool_session_r4_regressions(
             saved
                 .last_visible_cookies
                 .insert("https://keep.example".to_owned(), "k=1".to_owned());
-            let handled_ls_only = super::persist_observed_pool_navigation(
+            super::persist_observed_pool_navigation(
                 &b3a_page,
                 &b3a_open,
                 &mut saved,
                 crate::recovery::ObservedPoolState {
-                    origin: Some("https://b.example".to_owned()),
+                    origin: "https://b.example".to_owned(),
                     cookie: "b=1".to_owned(),
                     items: vec![("k".to_owned(), "v2".to_owned())],
                 },
                 false,
             )
             .await;
-            assert!(handled_ls_only);
             assert_eq!(
                 saved
                     .last_visible_cookies
@@ -10854,13 +10855,8 @@ async fn pool_session_r4_regressions(
         sessions
             .persist_pool_navigation_state(
                 &b3a_page_opened.page_id,
-                Some("https://app.example/"),
-                super::PoolNavigationObservation {
-                    observed: None,
-                    saw_set_cookie: false,
-                    read_ran: true,
-                    program_navigation: false,
-                },
+                false,
+                super::PoolNavigationObservation::UnknownNeedsCapture,
             )
             .await;
         {
@@ -11040,4 +11036,1486 @@ fn pool_session_r4_staging_cookies_durable_and_non_pool_recovery() {
     );
     assert!(reply.get("error").is_none(), "{reply}");
     assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");
+}
+
+async fn pool_session_r6_b5_initial_seal(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+    let current_machine = context.runs().machine().await.unwrap();
+
+    let read_pool_persisted = |pool_id: &SessionId| {
+        let state = run.state.clone();
+        let keys = browser.keys.clone();
+        let key = pool_id.0.clone();
+        let key_open = pool_id.0.clone();
+        async move {
+            state.write(|_| Ok(())).await.unwrap();
+            let sealed: Option<super::Sealed> = state
+                .read(move |connection| {
+                    use rusqlite::OptionalExtension as _;
+                    connection
+                        .prepare_cached("SELECT state FROM pool_session_state WHERE pool_id = ?1")?
+                        .query_row(rusqlite::params![key], |row| row.get(0))
+                        .optional()
+                })
+                .await
+                .unwrap();
+            match sealed {
+                None => None,
+                Some(blob) => {
+                    let bytes = keys
+                        .open(&super::POOL_SESSION_STATE, &key_open, &blob)
+                        .await
+                        .unwrap();
+                    let payload: super::PersistedPoolSessionState =
+                        serde_json::from_slice(&bytes).unwrap();
+                    Some(payload)
+                }
+            }
+        }
+    };
+
+    // Fail `keys.seal` on initial pool opens by rejecting `run_key` creation.
+    run.state
+        .write(|connection| {
+            connection
+                .prepare_cached(
+                    "CREATE TEMP TRIGGER fail_run_key_insert \
+                     BEFORE INSERT ON run_key \
+                     BEGIN SELECT RAISE(ABORT, 'simulated initial seal failure'); END",
+                )?
+                .execute([])
+                .map(drop)
+        })
+        .await
+        .unwrap();
+
+    let fake_http_only = start_fake_storage_cdp("https://app.example");
+    let fake_ls = start_fake_storage_cdp("https://app.example");
+    let fake_meta = start_fake_storage_cdp("https://app.example");
+
+    let make_sessions = |url: &str| {
+        Sessions::new(
+            (Vec::new(), Launcher::cdp_endpoint(url, None)),
+            Interception::default(),
+            Dialogs::default(),
+            Approvals::default(),
+            Arc::new(ProgramPages),
+        )
+    };
+
+    let outcome: Result<Value, CallError> = async {
+        let (identity, emulation) =
+            super::session_plans(&super::Values::default(), &browser.identity, None, &context)?;
+
+        // Case 1: HttpOnly-only cookie carried at open.
+        let sessions_ho = make_sessions(fake_http_only.url());
+        sessions_ho.reach(&browser, &context).await?;
+        let pool_ho = SessionId("r6-b5-httponly.session-1".to_owned());
+        let resolved_ho = ResolvedSource {
+            opened: super::OpenedSource::Carried(crate::cdp::carried::Carried::from_imported(
+                crate::state_import::ImportedState {
+                    cookies: vec![crate::state_import::ImportedCookie {
+                        name: "sid_ho".to_owned(),
+                        value: "secret_v1".to_owned(),
+                        domain: "app.example".to_owned(),
+                        path: "/".to_owned(),
+                        expires: None,
+                        http_only: true,
+                        secure: true,
+                        same_site: None,
+                    }],
+                    origins: Vec::new(),
+                    virtual_authenticators: None,
+                },
+            )),
+            source_domains: None,
+            login_audit: None,
+            presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+            reimport_source: None,
+            source_layer: Some(SettingsLayer::Run),
+        };
+        let pos_ho = sessions_ho
+            .open_held_with_settings(
+                &browser,
+                &resolved_ho,
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Pool {
+                    id: pool_ho.clone(),
+                    address_ordinal: None,
+                    proxy_kind: None,
+                    local_cdp: None,
+                },
+                &context,
+            )
+            .await?;
+        let sid_ho = super::session_id(&run_id, pos_ho);
+        let open_ho = sessions_ho.index.session(&sid_ho).expect("ho open");
+        let page_ho = sessions_ho
+            .new_page(
+                &sid_ho,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+
+        // Case 2: matching localStorage carried at open.
+        let sessions_ls = make_sessions(fake_ls.url());
+        sessions_ls.reach(&browser, &context).await?;
+        let pool_ls = SessionId("r6-b5-localstorage.session-1".to_owned());
+        let resolved_ls = ResolvedSource {
+            opened: super::OpenedSource::Carried(crate::cdp::carried::Carried::from_imported(
+                crate::state_import::ImportedState {
+                    cookies: Vec::new(),
+                    origins: vec![crate::state_import::ImportedOrigin {
+                        origin: "https://app.example".to_owned(),
+                        local_storage: vec![("theme".to_owned(), "dark".to_owned())],
+                        indexed_db: None,
+                        opfs: None,
+                    }],
+                    virtual_authenticators: None,
+                },
+            )),
+            source_domains: None,
+            login_audit: None,
+            presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+            reimport_source: None,
+            source_layer: Some(SettingsLayer::Run),
+        };
+        let pos_ls = sessions_ls
+            .open_held_with_settings(
+                &browser,
+                &resolved_ls,
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Pool {
+                    id: pool_ls.clone(),
+                    address_ordinal: None,
+                    proxy_kind: None,
+                    local_cdp: None,
+                },
+                &context,
+            )
+            .await?;
+        let sid_ls = super::session_id(&run_id, pos_ls);
+        let open_ls = sessions_ls.index.session(&sid_ls).expect("ls open");
+        let page_ls = sessions_ls
+            .new_page(
+                &sid_ls,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+
+        // Case 3: InstalledBrowser metadata-only (empty Carried, pool_identity = Some).
+        let sessions_meta = make_sessions(fake_meta.url());
+        sessions_meta.reach(&browser, &context).await?;
+        let pool_meta = SessionId("r6-b5-installed-meta.session-1".to_owned());
+        let resolved_meta = ResolvedSource {
+            opened: super::OpenedSource::Imported(Box::new(super::ImportedSession {
+                carried: crate::cdp::carried::Carried::default(),
+                locale: Some("fr-FR".to_owned()),
+                timezone_id: Some("Europe/Paris".to_owned()),
+                machine_binding: current_machine.clone(),
+                warnings: Vec::new(),
+            })),
+            source_domains: None,
+            login_audit: None,
+            presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+            reimport_source: None,
+            source_layer: Some(SettingsLayer::Run),
+        };
+        let pos_meta = sessions_meta
+            .open_held_with_settings(
+                &browser,
+                &resolved_meta,
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Pool {
+                    id: pool_meta.clone(),
+                    address_ordinal: None,
+                    proxy_kind: None,
+                    local_cdp: None,
+                },
+                &context,
+            )
+            .await?;
+        let sid_meta = super::session_id(&run_id, pos_meta);
+        let open_meta = sessions_meta.index.session(&sid_meta).expect("meta open");
+        let page_meta = sessions_meta
+            .new_page(
+                &sid_meta,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+
+        // All 3 failed initial `keys.seal`: `last_durable` must be `None` and zero rows on disk.
+        assert!(
+            open_ho.saved_state.lock().await.last_durable.is_none(),
+            "B5 case 1 (HttpOnly): last_durable must stay None after failed initial seal"
+        );
+        assert!(
+            open_ls.saved_state.lock().await.last_durable.is_none(),
+            "B5 case 2 (localStorage): last_durable must stay None after failed initial seal"
+        );
+        assert!(
+            open_meta.saved_state.lock().await.last_durable.is_none(),
+            "B5 case 3 (InstalledBrowser metadata-only): last_durable must stay None after failed initial seal"
+        );
+        assert!(read_pool_persisted(&pool_ho).await.is_none());
+        assert!(read_pool_persisted(&pool_ls).await.is_none());
+        assert!(read_pool_persisted(&pool_meta).await.is_none());
+
+        // Recover `keys.seal`.
+        run.state
+            .write(|connection| {
+                connection
+                    .prepare_cached("DROP TRIGGER fail_run_key_insert")?
+                    .execute([])
+                    .map(drop)
+            })
+            .await
+            .unwrap();
+
+        // Next clean navigation observes unchanged JS-visible state -> must retry & persist all 3.
+        sessions_ho
+            .persist_pool_navigation_state(
+                &page_ho.page_id,
+                false,
+                super::PoolNavigationObservation::Observed {
+                    state: crate::recovery::ObservedPoolState {
+                        origin: "https://app.example".to_owned(),
+                        cookie: String::new(),
+                        items: Vec::new(),
+                    },
+                    saw_set_cookie: false,
+                },
+            )
+            .await;
+        sessions_ls
+            .persist_pool_navigation_state(
+                &page_ls.page_id,
+                false,
+                super::PoolNavigationObservation::Observed {
+                    state: crate::recovery::ObservedPoolState {
+                        origin: "https://app.example".to_owned(),
+                        cookie: String::new(),
+                        items: vec![("theme".to_owned(), "dark".to_owned())],
+                    },
+                    saw_set_cookie: false,
+                },
+            )
+            .await;
+        sessions_meta
+            .persist_pool_navigation_state(
+                &page_meta.page_id,
+                false,
+                super::PoolNavigationObservation::Observed {
+                    state: crate::recovery::ObservedPoolState {
+                        origin: "https://app.example".to_owned(),
+                        cookie: String::new(),
+                        items: Vec::new(),
+                    },
+                    saw_set_cookie: false,
+                },
+            )
+            .await;
+
+        let persisted_ho = read_pool_persisted(&pool_ho)
+            .await
+            .expect("B5 case 1: next clean nav must persist HttpOnly cookie after seal recovers");
+        let ho_json = serde_json::to_value(&persisted_ho.carried).unwrap();
+        assert!(
+            ho_json["cookies"].as_array().is_some_and(|cookies| {
+                cookies.iter().any(|c| {
+                    c["name"] == json!("sid_ho")
+                        && c["value"] == json!("secret_v1")
+                        && c["httpOnly"] == json!(true)
+                })
+            }),
+            "B5 case 1: persisted HttpOnly cookie mismatch: {ho_json}"
+        );
+
+        let persisted_ls = read_pool_persisted(&pool_ls)
+            .await
+            .expect("B5 case 2: next clean nav must persist matching localStorage after seal recovers");
+        assert_eq!(
+            persisted_ls.carried.storage_map().get("https://app.example"),
+            Some(&vec![("theme".to_owned(), "dark".to_owned())]),
+            "B5 case 2: persisted localStorage mismatch"
+        );
+
+        let persisted_meta = read_pool_persisted(&pool_meta)
+            .await
+            .expect("B5 case 3: next clean nav must persist InstalledBrowser metadata-only row after seal recovers");
+        assert!(
+            persisted_meta.identity.is_some(),
+            "B5 case 3: persisted InstalledBrowser metadata missing"
+        );
+
+        Ok(json!({ "ok": true }))
+    }
+    .await;
+
+    let_go(&run).await;
+    fake_http_only.shutdown();
+    fake_ls.shutdown();
+    fake_meta.shutdown();
+    outcome
+}
+
+/// Regression for R6 B5 (#1615): pooled open with failing initial `keys.seal`
+/// leaves `last_durable` as `None` and retries on the next clean navigation
+/// once `keys.seal` recovers for (1) `HttpOnly`-only cookies, (2) matching
+/// `localStorage`, and (3) `InstalledBrowser` metadata-only rows.
+///
+/// Covers: `story:6-255`
+#[test]
+fn pool_session_initial_seal_failure_retries_on_next_clean_nav() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.pool_session_r6_b5_initial_seal",
+        json!({ "run_id": "pool-r6-b5-initial-seal" }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");
+}
+
+/// End-to-end regressions for R6 B1, B2a, and B2b (#1615) driving real
+/// `page.goto` -> `complete_settled_navigation` -> `persist_pool_navigation_state`
+/// over an in-process `Engine` + fake CDP server.
+mod r6_nav_persistence {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::politeness::PolitenessOptions;
+    use goodfetch_engine::run_key::Sealed;
+    use goodfetch_engine::run_state::{RunStateOptions, SecretColumn};
+    use goodfetch_engine::secrets::Keychain;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter, Network};
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+        Identity,
+    };
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::page::{PageId, SessionId};
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_support::{
+        CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, RecordedCdpCommand,
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use crate::blocks::NoBlocks;
+    use crate::cdp::launch::Launcher;
+    use crate::page_value::{HeldPlace, PageOpening, PooledSession, ProgramPages};
+    use crate::pages::build_contribution_and_pages;
+    use crate::sync::Mutex;
+
+    const POOL_COL: SecretColumn = SecretColumn {
+        table: "pool_session_state",
+        column: "state",
+    };
+
+    const R6_OPEN_POOL_PAGE: Operation = Operation {
+        name: "test.r6_open_pool_page",
+        description: "Opens a pooled page and inspects persisted pool_session_state / saved.storage.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    #[derive(Clone, Copy)]
+    enum PageCheckBehavior {
+        CleanObserved,
+        WallWithPageLoadState,
+        ConsentDetectingStalePreConsent,
+        Unreadable,
+        WorldGone,
+    }
+
+    struct FakeNavState {
+        mode: PageCheckBehavior,
+        cookies: Vec<Value>,
+        storage_items: Vec<(String, String)>,
+        post_consent_cookies: Vec<Value>,
+        post_consent_storage: Vec<(String, String)>,
+        consent_ctx_id: Option<i64>,
+        get_cookies_calls: usize,
+        read_storage_calls: usize,
+        next_loader_seq: u64,
+        session_url: BTreeMap<String, String>,
+    }
+
+    impl FakeNavState {
+        fn new(mode: PageCheckBehavior) -> Self {
+            Self {
+                mode,
+                cookies: Vec::new(),
+                storage_items: Vec::new(),
+                post_consent_cookies: Vec::new(),
+                post_consent_storage: Vec::new(),
+                consent_ctx_id: None,
+                get_cookies_calls: 0,
+                read_storage_calls: 0,
+                next_loader_seq: 0,
+                session_url: BTreeMap::new(),
+            }
+        }
+
+        fn make_cookie(name: &str, value: &str, domain: &str) -> Value {
+            json!({
+                "name": name,
+                "value": value,
+                "domain": domain,
+                "path": "/",
+                "expires": -1.0,
+                "size": name.len() + value.len(),
+                "httpOnly": false,
+                "secure": true,
+                "session": true,
+                "priority": "Medium",
+                "sourceScheme": "Secure",
+                "sourcePort": 443,
+            })
+        }
+    }
+
+    struct TestClient {
+        lines: tokio::io::Lines<BufReader<ConnectionReader>>,
+        writer: ConnectionWriter,
+        next_id: u64,
+        ahead: BTreeMap<u64, Value>,
+    }
+
+    impl TestClient {
+        async fn connect(dialer: &transport::InMemoryDialer) -> Self {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+                next_id: 0,
+                ahead: BTreeMap::new(),
+            };
+            let _ = client
+                .call(
+                    "hello",
+                    &json!({
+                        "protocol_version": "0.1",
+                        "surface": "cli",
+                        "needs": "collie",
+                        "product_version": "0.0.0",
+                        "token": "r6-nav-token",
+                    }),
+                )
+                .await;
+            client
+        }
+
+        async fn start(&mut self, method: &str, params: &Value) -> u64 {
+            self.next_id += 1;
+            let id = self.next_id;
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            self.writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            self.writer.flush().await.unwrap();
+            id
+        }
+
+        async fn wait_for(&mut self, id: u64) -> Value {
+            if let Some(reply) = self.ahead.remove(&id) {
+                return reply;
+            }
+            loop {
+                let line = self.lines.next_line().await.unwrap().expect("reply");
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if let Some(got) = msg.get("id").and_then(Value::as_u64) {
+                    if got == id {
+                        return msg;
+                    }
+                    self.ahead.insert(got, msg);
+                }
+            }
+        }
+
+        async fn call(&mut self, method: &str, params: &Value) -> Value {
+            let id = self.start(method, params).await;
+            self.wait_for(id).await
+        }
+
+        async fn close(mut self) {
+            let _ = self.writer.shutdown().await;
+            drop(self.lines);
+        }
+    }
+
+    async fn wait_for_pause_id(client: &mut TestClient, pending_id: u64) -> String {
+        for _ in 0..200 {
+            if let Some(early) = client.ahead.get(&pending_id) {
+                panic!("operation {pending_id} finished before pause appeared: {early}");
+            }
+            let list = client
+                .call("needs_you.list", &json!({ "kinds": ["human_pause"] }))
+                .await;
+            if let Some(id) = list["result"]["items"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|p| p["id"].as_str())
+            {
+                return id.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for active Human pause");
+    }
+
+    fn start_fake_nav_cdp(state: &Arc<Mutex<FakeNavState>>) -> CertifiedFakeCdpWs {
+        let hook_state = Arc::clone(state);
+        CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(
+                move |cmd: &RecordedCdpCommand, fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    let sid = cmd.session_id.as_deref();
+                    let frame_id = sid
+                        .and_then(|s| fake.frame_id_for_session(s))
+                        .unwrap_or("frame-main")
+                        .to_owned();
+                    match cmd.method.as_str() {
+                        "Page.navigate" => {
+                            let url = cmd
+                                .params
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("https://site.test/")
+                                .to_owned();
+                            let mut st = hook_state.lock();
+                            st.next_loader_seq += 1;
+                            let loader = format!("loader-{}", st.next_loader_seq);
+                            if let Some(s) = sid {
+                                st.session_url.insert(s.to_owned(), url.clone());
+                            }
+                            let origin = url::Url::parse(&url).ok().map_or_else(
+                                || "null".to_owned(),
+                                |p| p.origin().ascii_serialization(),
+                            );
+                            let host = url::Url::parse(&url)
+                                .ok()
+                                .and_then(|p| p.host_str().map(str::to_owned))
+                                .unwrap_or_default();
+                            let messages = vec![
+                                json!({
+                                    "method": "Network.requestWillBeSent",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "requestId": loader,
+                                        "loaderId": loader,
+                                        "documentURL": url,
+                                        "request": {
+                                            "url": url,
+                                            "method": "GET",
+                                            "headers": {},
+                                            "initialPriority": "VeryHigh",
+                                            "referrerPolicy": "strict-origin-when-cross-origin",
+                                        },
+                                        "timestamp": 1.0,
+                                        "wallTime": 1.0,
+                                        "initiator": { "type": "other" },
+                                        "redirectHasExtraInfo": false,
+                                        "type": "Document",
+                                        "frameId": frame_id,
+                                    }
+                                }),
+                                json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "requestId": loader,
+                                        "loaderId": loader,
+                                        "timestamp": 1.1,
+                                        "type": "Document",
+                                        "response": {
+                                            "url": url,
+                                            "status": 200,
+                                            "statusText": "OK",
+                                            "headers": {},
+                                            "mimeType": "text/html",
+                                            "charset": "utf-8",
+                                            "connectionReused": false,
+                                            "connectionId": 1.0,
+                                            "encodedDataLength": 32.0,
+                                            "securityState": "secure",
+                                        },
+                                        "hasExtraInfo": false,
+                                        "frameId": frame_id,
+                                    }
+                                }),
+                                json!({
+                                    "method": "Network.loadingFinished",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "requestId": loader,
+                                        "timestamp": 1.15,
+                                        "encodedDataLength": 32.0,
+                                    }
+                                }),
+                                json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "frame": {
+                                            "id": frame_id,
+                                            "loaderId": loader,
+                                            "url": url,
+                                            "domainAndRegistry": host,
+                                            "securityOrigin": origin,
+                                            "mimeType": "text/html",
+                                            "secureContextType": "Secure",
+                                            "crossOriginIsolatedContextType": "NotIsolated",
+                                            "gatedAPIFeatures": [],
+                                        },
+                                        "type": "Navigation",
+                                    }
+                                }),
+                                json!({
+                                    "method": "Page.domContentEventFired",
+                                    "sessionId": sid,
+                                    "params": { "timestamp": 1.2 }
+                                }),
+                                json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "frameId": frame_id,
+                                        "loaderId": loader,
+                                        "name": "DOMContentLoaded",
+                                        "timestamp": 1.2,
+                                    }
+                                }),
+                                json!({
+                                    "method": "Page.loadEventFired",
+                                    "sessionId": sid,
+                                    "params": { "timestamp": 1.25 }
+                                }),
+                                json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "frameId": frame_id,
+                                        "loaderId": loader,
+                                        "name": "load",
+                                        "timestamp": 1.25,
+                                    }
+                                }),
+                                json!({
+                                    "id": id,
+                                    "sessionId": sid,
+                                    "result": { "frameId": frame_id, "loaderId": loader }
+                                }),
+                            ];
+                            CdpPipeAction::Respond {
+                                messages,
+                                close_transport: false,
+                            }
+                        }
+                        "Storage.getCookies" => {
+                            let mut st = hook_state.lock();
+                            st.get_cookies_calls += 1;
+                            let cookies = st.cookies.clone();
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "result": { "cookies": cookies }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let decl = cmd
+                                .params
+                                .get("functionDeclaration")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let mut st = hook_state.lock();
+                            let url = sid
+                                .and_then(|s| st.session_url.get(s).cloned())
+                                .unwrap_or_else(|| "https://site.test/".to_owned());
+                            let origin = url::Url::parse(&url).ok().map_or_else(
+                                || "null".to_owned(),
+                                |p| p.origin().ascii_serialization(),
+                            );
+                            if decl.contains("goodfetch.consent") && decl.contains(".start(") {
+                                let ctx_id = cmd
+                                    .params
+                                    .get("executionContextId")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(1);
+                                st.consent_ctx_id = Some(ctx_id);
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": sid,
+                                        "result": { "result": { "type": "string", "value": "started" } }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            if decl.contains("function pageCheck(") {
+                                match st.mode {
+                                    PageCheckBehavior::CleanObserved => {
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![json!({
+                                                "id": id,
+                                                "sessionId": sid,
+                                                "result": {
+                                                    "result": {
+                                                        "type": "object",
+                                                        "value": {
+                                                            "markers": [],
+                                                            "found": [],
+                                                            "password": false,
+                                                            "robots": [],
+                                                            "consent": "none",
+                                                            "pool_state": {
+                                                                "status": "observed",
+                                                                "origin": origin,
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            })],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::WallWithPageLoadState => {
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![json!({
+                                                "id": id,
+                                                "sessionId": sid,
+                                                "result": {
+                                                    "result": {
+                                                        "type": "object",
+                                                        "value": {
+                                                            "markers": [],
+                                                            "found": [],
+                                                            "password": false,
+                                                            "robots": [],
+                                                            "wall": {
+                                                                "kind": "paywall",
+                                                                "overlay_selector": ".paywall",
+                                                                "paid_section_empty": true,
+                                                                "main_words": 12
+                                                            },
+                                                            "consent": "none",
+                                                            "pool_state": {
+                                                                "status": "observed",
+                                                                "origin": origin,
+                                                                "cookie": "js_tok=v1",
+                                                                "items": [["page_ls", "loaded"]],
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            })],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::ConsentDetectingStalePreConsent => {
+                                        let ctx_id = st.consent_ctx_id.unwrap_or(1);
+                                        // Automated Consent runner mutates cookies & localStorage
+                                        // and emits `settled` right after `pageCheck` ran.
+                                        st.cookies = st.post_consent_cookies.clone();
+                                        st.storage_items = st.post_consent_storage.clone();
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![
+                                                json!({
+                                                    "id": id,
+                                                    "sessionId": sid,
+                                                    "result": {
+                                                        "result": {
+                                                            "type": "object",
+                                                            "value": {
+                                                                "markers": [],
+                                                                "found": [],
+                                                                "password": false,
+                                                                "robots": [],
+                                                                "consent": "detecting",
+                                                                "pool_state": {
+                                                                    "status": "observed",
+                                                                    "origin": origin,
+                                                                    "cookie": "",
+                                                                    "items": [["stage", "stale_pre_consent"]],
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }),
+                                                json!({
+                                                    "method": "Runtime.bindingCalled",
+                                                    "sessionId": sid,
+                                                    "params": {
+                                                        "name": "__goodfetch_consent__",
+                                                        "payload": json!({ "kind": "settled" }).to_string(),
+                                                        "executionContextId": ctx_id,
+                                                    }
+                                                }),
+                                            ],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::Unreadable => {
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![json!({
+                                                "id": id,
+                                                "sessionId": sid,
+                                                "result": {
+                                                    "result": {
+                                                        "type": "object",
+                                                        "value": {
+                                                            "markers": [],
+                                                            "found": [],
+                                                            "password": false,
+                                                            "robots": [],
+                                                            "consent": "none",
+                                                            "pool_state": { "status": "unreadable" }
+                                                        }
+                                                    }
+                                                }
+                                            })],
+                                            close_transport: false,
+                                        };
+                                    }
+                                    PageCheckBehavior::WorldGone => {
+                                        return CdpPipeAction::Respond {
+                                            messages: vec![json!({
+                                                "id": id,
+                                                "sessionId": sid,
+                                                "error": {
+                                                    "code": -32000,
+                                                    "message": "Cannot find context with specified id"
+                                                }
+                                            })],
+                                            close_transport: false,
+                                        };
+                                    }
+                                }
+                            }
+                            if decl.contains("Object.entries(localStorage)") {
+                                st.read_storage_calls += 1;
+                                let items: Vec<Value> = st
+                                    .storage_items
+                                    .iter()
+                                    .map(|(k, v)| json!([k, v]))
+                                    .collect();
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": sid,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "origin": origin, "items": items }
+                                            }
+                                        }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            CdpPipeAction::Forward
+                        }
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            ),
+        )
+        .expect("fake nav CDP starts")
+    }
+
+    fn run_with_nav_engine<F, Fut>(state: &Arc<Mutex<FakeNavState>>, seed: u64, driver: F)
+    where
+        F: FnOnce(TestClient) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let home = tempfile::tempdir().unwrap();
+        let fake = start_fake_nav_cdp(state);
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let clock = Clock::system();
+            let launcher = Launcher::cdp_endpoint(fake.url(), None);
+            let (page_contrib, pages) = build_contribution_and_pages(
+                (Vec::new(), launcher),
+                ProgramPages,
+                Arc::new(NoBlocks),
+            );
+            let pages_for_handler = pages.clone();
+            let test_contrib = Contribution::new("test-r6-nav").with_handler(Handler::new(
+                &R6_OPEN_POOL_PAGE,
+                move |params: Value, context: CallContext| {
+                    let pages = pages_for_handler.clone();
+                    async move {
+                        if let Some(read_pool) = params.get("read_pool").and_then(Value::as_str) {
+                            let page_id = PageId(params["page_id"].as_str().unwrap().to_owned());
+                            let page = pages.sessions.page(&page_id).await?;
+                            page.run.state.write(|_| Ok(())).await.unwrap();
+                            let key = read_pool.to_owned();
+                            let sealed: Option<Sealed> = page
+                                .run
+                                .state
+                                .read(move |conn| {
+                                    use rusqlite::OptionalExtension as _;
+                                    conn.prepare_cached(
+                                        "SELECT state FROM pool_session_state WHERE pool_id = ?1",
+                                    )?
+                                    .query_row(rusqlite::params![key], |row| row.get(0))
+                                    .optional()
+                                })
+                                .await
+                                .unwrap();
+                            let persisted = match sealed {
+                                Some(blob) => {
+                                    let bytes = page
+                                        .run
+                                        .keys
+                                        .open(&POOL_COL, read_pool, &blob)
+                                        .await
+                                        .unwrap();
+                                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                                }
+                                None => Value::Null,
+                            };
+                            let saved_storage = {
+                                let open = pages
+                                    .sessions
+                                    .index
+                                    .session(&page.session)
+                                    .expect("session open");
+                                let saved = open.saved_state.lock().await;
+                                serde_json::to_value(&saved.storage).unwrap()
+                            };
+                            return Ok::<Value, CallError>(json!({
+                                "persisted": persisted,
+                                "saved_storage": saved_storage,
+                            }));
+                        }
+                        let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                        let pool_id = SessionId(params["pool_id"].as_str().unwrap().to_owned());
+                        let opened = pages
+                            .sessions
+                            .new_pool_page(
+                                &run_id,
+                                &PooledSession {
+                                    id: pool_id,
+                                    source: Some(None),
+                                    source_origin: None,
+                                    address_ordinal: None,
+                                    proxy_kind: None,
+                                    place: HeldPlace::default(),
+                                    local_cdp: None,
+                                },
+                                false,
+                                PageOpening::own(None),
+                                &context,
+                            )
+                            .await?;
+                        Ok::<Value, CallError>(json!({ "page_id": opened.page_id.0 }))
+                    }
+                },
+            ));
+            let identity = Identity {
+                product: Product::Collie,
+                product_version: ProductVersion::parse("0.0.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let composition = Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(page_contrib)
+                .with(test_contrib);
+            let engine = Engine::new(identity, &composition)
+                .unwrap()
+                .with_metrics(Metrics::none());
+            let (network, dialer) = transport::in_memory();
+
+            let client_task = async {
+                let client = TestClient::connect(&dialer).await;
+                driver(client).await;
+            };
+
+            let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+            env.insert(OsString::from("USER"), OsString::from("tester"));
+            let dependencies = Dependencies {
+                environment: env,
+                keychain: Keychain::absent(),
+                home: Home::new(home.path().to_path_buf()),
+                clock,
+                entropy: Entropy::seeded(seed),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: PolitenessOptions::default(),
+            };
+            let (ended, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                client_task,
+            );
+            ended.expect("engine ended cleanly");
+        });
+        fake.shutdown();
+    }
+
+    /// Regression for R6 B1 (#1615): pooled navigation with `wall.on_wall: ask`
+    /// that is declined OR timed out after page-load `localStorage` + JS
+    /// `document.cookie` (with zero `Set-Cookie` header) must still persist the
+    /// row with both cookie and `localStorage`.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn pool_nav_wall_ask_declined_and_timed_out_persists_page_load_state() {
+        let mut init = FakeNavState::new(PageCheckBehavior::WallWithPageLoadState);
+        init.cookies
+            .push(FakeNavState::make_cookie("js_tok", "v1", "wall.test"));
+        init.storage_items = vec![("page_ls".to_owned(), "loaded".to_owned())];
+        let state = Arc::new(Mutex::new(init));
+
+        run_with_nav_engine(&state, 61, |mut client| async move {
+            // 1. Declined `wall.on_wall: ask`.
+            let run_decline = "r6-b1-decline";
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_decline,
+                        "settings": {
+                            "browser": { "headless": false },
+                            "wall": { "on_wall": "ask" },
+                        },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            let pool_decline = "b1-decline.session-1";
+            let opened = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_decline, "pool_id": pool_decline }),
+                )
+                .await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_id = client
+                .start(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": "https://wall.test/article" }),
+                )
+                .await;
+            let pause_id = wait_for_pause_id(&mut client, goto_id).await;
+            let ack = client
+                .call(
+                    "human_pause.answer",
+                    &json!({ "pause": pause_id, "answer": "decline", "note": "no" }),
+                )
+                .await;
+            assert_eq!(ack["result"]["accepted"], json!(true), "{ack}");
+            let goto_res = client.wait_for(goto_id).await;
+            assert!(
+                goto_res.get("error").is_none(),
+                "B1 decline goto: {goto_res}"
+            );
+            let read = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_id, "read_pool": pool_decline }),
+                )
+                .await;
+            let persisted = &read["result"]["persisted"];
+            assert!(
+                persisted["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!("js_tok") && x["value"] == json!("v1"))),
+                "B1 decline: JS document.cookie must be persisted: {persisted}"
+            );
+            assert_eq!(
+                persisted["storage"],
+                json!([["https://wall.test", [["page_ls", "loaded"]]]]),
+                "B1 decline: page-load localStorage must be persisted: {persisted}"
+            );
+
+            // Finish `run_decline` before starting `run_timeout` so `CertifiedFakeCdpWs`
+            // (`serve_ws_single`) releases the browser WebSocket cleanly.
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_decline }))
+                .await;
+
+            // 2. Timed-out `wall.on_wall: ask`.
+            let run_timeout = "r6-b1-timeout";
+            let started_to = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_timeout,
+                        "settings": {
+                            "browser": { "headless": false },
+                            "wall": { "on_wall": "ask" },
+                            "timeout": { "human_pause": 150 },
+                        },
+                    }),
+                )
+                .await;
+            assert!(started_to.get("result").is_some(), "{started_to}");
+            let pool_timeout = "b1-timeout.session-1";
+            let opened_to = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_timeout, "pool_id": pool_timeout }),
+                )
+                .await;
+            let page_id_to = opened_to["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_to = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_id_to, "url": "https://wall.test/article" }),
+                )
+                .await;
+            assert!(goto_to.get("error").is_none(), "B1 timeout goto: {goto_to}");
+            let read_to = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_id_to, "read_pool": pool_timeout }),
+                )
+                .await;
+            let persisted_to = &read_to["result"]["persisted"];
+            assert!(
+                persisted_to["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!("js_tok") && x["value"] == json!("v1"))),
+                "B1 timeout: JS document.cookie must be persisted: {persisted_to}"
+            );
+            assert_eq!(
+                persisted_to["storage"],
+                json!([["https://wall.test", [["page_ls", "loaded"]]]]),
+                "B1 timeout: page-load localStorage must be persisted: {persisted_to}"
+            );
+
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_timeout }))
+                .await;
+            client.close().await;
+        });
+    }
+
+    /// Regression for R6 B2a (#1615): pooled navigation where
+    /// `consent_observed: Detected` and the automated Consent runner sets
+    /// cookies + `localStorage` without a Human pause must persist the
+    /// post-consent state and never overwrite `saved.storage` with the stale
+    /// pre-consent inline snapshot.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn pool_nav_consent_runner_settled_persists_post_consent_state_without_stale_overwrite() {
+        let mut init = FakeNavState::new(PageCheckBehavior::ConsentDetectingStalePreConsent);
+        init.post_consent_cookies.push(FakeNavState::make_cookie(
+            "cmp_auto",
+            "yes",
+            "consent.test",
+        ));
+        init.post_consent_storage = vec![
+            ("stage".to_owned(), "post_consent".to_owned()),
+            ("prefs".to_owned(), "all".to_owned()),
+        ];
+        let state = Arc::new(Mutex::new(init));
+
+        run_with_nav_engine(&state, 62, |mut client| async move {
+            let run_id = "r6-b2a-consent-runner";
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            let pool_id = "b2a-runner.session-1";
+            let opened = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_id }),
+                )
+                .await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_res = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": "https://consent.test/page" }),
+                )
+                .await;
+            assert!(goto_res.get("error").is_none(), "B2a goto: {goto_res}");
+
+            let read = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_id, "read_pool": pool_id }),
+                )
+                .await;
+            let persisted = &read["result"]["persisted"];
+            assert!(
+                persisted["cookies"].as_array().is_some_and(|c| c
+                    .iter()
+                    .any(|x| x["name"] == json!("cmp_auto") && x["value"] == json!("yes"))),
+                "B2a: automated consent runner cookie must be persisted: {persisted}"
+            );
+            assert_eq!(
+                persisted["storage"],
+                json!([[
+                    "https://consent.test",
+                    [["stage", "post_consent"], ["prefs", "all"]]
+                ]]),
+                "B2a: post-consent localStorage must be persisted: {persisted}"
+            );
+            assert_eq!(
+                read["result"]["saved_storage"]["https://consent.test"],
+                json!([["stage", "post_consent"], ["prefs", "all"]]),
+                "B2a: stale pre-consent snapshot must never overwrite saved.storage: {}",
+                read["result"]["saved_storage"]
+            );
+
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_id }))
+                .await;
+            client.close().await;
+        });
+    }
+
+    /// Regression for R6 B2b (#1615): clean pooled `{ status: "observed", origin }`
+    /// emits 0 capture CDP commands and 0 SQLite writes, while `{ status: "unreadable" }`
+    /// and `in_page_if_readable` `Ok(None)` (`WorldGone`) fall back to live
+    /// capture and persist cookies + `localStorage`.
+    ///
+    /// Covers: `story:6-255`
+    #[test]
+    fn pool_nav_unreadable_and_world_gone_capture_while_clean_observed_emits_zero_work() {
+        let state = Arc::new(Mutex::new(FakeNavState::new(
+            PageCheckBehavior::CleanObserved,
+        )));
+        let state_driver = Arc::clone(&state);
+
+        run_with_nav_engine(&state, 63, |mut client| async move {
+            let run_id = "r6-b2b-nav";
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": run_id,
+                        "settings": { "browser": { "headless": false } },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            // 1. Clean pooled `{ status: "observed", origin }` -> 0 capture CDP & 0 SQLite writes.
+            let pool_clean = "b2b-clean.session-1";
+            let opened_clean = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_clean }),
+                )
+                .await;
+            let page_clean = opened_clean["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let goto_clean = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_clean, "url": "https://clean.test/" }),
+                )
+                .await;
+            assert!(goto_clean.get("error").is_none(), "{goto_clean}");
+            {
+                let st = state_driver.lock();
+                assert_eq!(
+                    st.get_cookies_calls, 0,
+                    "B2b clean observed: must send 0 Storage.getCookies"
+                );
+                assert_eq!(
+                    st.read_storage_calls, 0,
+                    "B2b clean observed: must send 0 READ_PAGE_STORAGE"
+                );
+            }
+            let read_clean = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_clean, "read_pool": pool_clean }),
+                )
+                .await;
+            assert!(
+                read_clean["result"]["persisted"].is_null(),
+                "B2b clean observed: must write 0 pool_session_state rows: {}",
+                read_clean["result"]
+            );
+
+            // 2. `{ status: "unreadable" }` -> live capture persists cookie + localStorage.
+            {
+                let mut st = state_driver.lock();
+                st.mode = PageCheckBehavior::Unreadable;
+                st.cookies = vec![FakeNavState::make_cookie("u_tok", "1", "unreadable.test")];
+                st.storage_items = vec![("u_k".to_owned(), "u_v".to_owned())];
+            }
+            let pool_unreadable = "b2b-unreadable.session-1";
+            let opened_u = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_unreadable }),
+                )
+                .await;
+            let page_u = opened_u["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_u = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_u, "url": "https://unreadable.test/" }),
+                )
+                .await;
+            assert!(goto_u.get("error").is_none(), "{goto_u}");
+            let read_u = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_u, "read_pool": pool_unreadable }),
+                )
+                .await;
+            let persisted_u = &read_u["result"]["persisted"];
+            assert!(
+                persisted_u["cookies"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|x| x["name"] == json!("u_tok"))),
+                "B2b unreadable: live capture must persist cookie: {persisted_u}"
+            );
+            assert_eq!(
+                persisted_u["storage"],
+                json!([["https://unreadable.test", [["u_k", "u_v"]]]]),
+                "B2b unreadable: live capture must persist localStorage: {persisted_u}"
+            );
+
+            // 3. `WorldGone` (`Ok(None)`) -> live capture persists cookie + localStorage.
+            {
+                let mut st = state_driver.lock();
+                st.mode = PageCheckBehavior::WorldGone;
+                st.cookies = vec![FakeNavState::make_cookie("g_tok", "2", "gone.test")];
+                st.storage_items = vec![("g_k".to_owned(), "g_v".to_owned())];
+            }
+            let pool_gone = "b2b-world-gone.session-1";
+            let opened_g = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "run_id": run_id, "pool_id": pool_gone }),
+                )
+                .await;
+            let page_g = opened_g["result"]["page_id"].as_str().unwrap().to_owned();
+            let goto_g = client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": page_g, "url": "https://gone.test/" }),
+                )
+                .await;
+            assert!(goto_g.get("error").is_none(), "{goto_g}");
+            let read_g = client
+                .call(
+                    "test.r6_open_pool_page",
+                    &json!({ "page_id": page_g, "read_pool": pool_gone }),
+                )
+                .await;
+            let persisted_g = &read_g["result"]["persisted"];
+            assert!(
+                persisted_g["cookies"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|x| x["name"] == json!("g_tok"))),
+                "B2b WorldGone: live capture must persist cookie: {persisted_g}"
+            );
+            assert_eq!(
+                persisted_g["storage"],
+                json!([["https://gone.test", [["g_k", "g_v"]]]]),
+                "B2b WorldGone: live capture must persist localStorage: {persisted_g}"
+            );
+
+            let _ = client
+                .call("run.finish", &json!({ "run_id": run_id }))
+                .await;
+            client.close().await;
+        });
+    }
 }

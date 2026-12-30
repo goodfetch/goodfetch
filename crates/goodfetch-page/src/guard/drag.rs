@@ -50,6 +50,7 @@ pub(super) async fn run(
     let cdp = CdpPage::of(page);
 
     // Phase 1: wait for source to be ready and press left button down on it.
+    let start_doc_gen = request.owner.document_generation();
     let mut routed = request.owner.routed_requests();
     let mut should_yield = false;
     let mut last_source = Seen::waiting(Step::Attached, "the drag source was not checked yet");
@@ -211,7 +212,7 @@ pub(super) async fn run(
                                     x,
                                     y,
                                     held,
-                                    state_changed || source_missing,
+                                    state_changed || source_missing || watch.has_navigated(),
                                     turn.is_child_frame(),
                                 );
                             }
@@ -288,6 +289,7 @@ pub(super) async fn run(
         let mut last_target = Seen::waiting(Step::Attached, "the drag target was not checked yet");
         let mut answered_target = false;
         let mut isolated_probed_target = false;
+        let mut phase2_world_gone = false;
         let (tx, ty) = loop {
             let remaining = budget.remaining();
             if remaining.is_zero() {
@@ -349,7 +351,10 @@ pub(super) async fn run(
             };
             let seen = match outcome {
                 CheckOutcome::Seen(seen) => seen,
-                CheckOutcome::WorldGone => continue,
+                CheckOutcome::WorldGone => {
+                    phase2_world_gone = true;
+                    continue;
+                }
                 CheckOutcome::TimedOut => {
                     return Err(target_deadline(request, target_ref, last_target, budget));
                 }
@@ -403,6 +408,7 @@ pub(super) async fn run(
             watch,
             drop_state_changed,
             drop_checked,
+            phase2_world_gone,
             drop_in_child_frame,
             drop_target,
         ))
@@ -410,12 +416,22 @@ pub(super) async fn run(
     .await;
 
     match target_result {
-        Ok((watch, drop_state_changed, drop_checked, drop_in_child_frame, drop_target)) => {
+        Ok((
+            watch,
+            drop_state_changed,
+            drop_checked,
+            phase2_world_gone,
+            drop_in_child_frame,
+            drop_target,
+        )) => {
             drop(turn);
             Ok((
                 Acted {
                     pool_state: super::PoolStateEffect::from_inline(
-                        source_state_changed || drop_state_changed,
+                        source_state_changed
+                            || drop_state_changed
+                            || phase2_world_gone
+                            || request.owner.document_generation() != start_doc_gen,
                         drop_checked,
                         source_in_child_frame || drop_in_child_frame,
                         drop_target,

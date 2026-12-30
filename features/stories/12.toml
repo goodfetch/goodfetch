@@ -357,6 +357,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 58
+title = "As a user, I want live-view seconds counted as Usage, with browser time and proxy bytes spent while a pause waits, and a Limit reached during a pause stopping the run, so that a day-long pause is never uncapped (ADRs 0031, 0041, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 59
 title = "As a developer, I want `session.grant_live_view` to return a short-lived, single-use token scoped to one Session and tied to its origins, so that my end users finish a login without an account (ADRs 0031, 0149)."
 milestone = "M3 Browser automation"

@@ -28,6 +28,8 @@ interface Counts {
   readonly modelCalls?: number | undefined;
   /** Browser time, in milliseconds. */
   readonly browserTime?: number | undefined;
+  /** Live view time, in seconds while a viewer is connected. */
+  readonly liveView?: number | undefined;
   /** Bytes through a proxy. */
   readonly proxyBytes?: number | undefined;
   /** Paid challenge solves. */
@@ -53,6 +55,7 @@ const USAGE_KINDS: Readonly<Record<string, string>> = {
   modelTokens: "model_tokens",
   modelCalls: "model_calls",
   browserTime: "browser_time",
+  liveView: "live_view",
   proxyBytes: "proxy_bytes",
   paidSolves: "paid_solves",
   requests: "requests",

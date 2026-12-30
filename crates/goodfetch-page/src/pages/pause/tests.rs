@@ -78,7 +78,7 @@ impl Client {
         client
     }
 
-    async fn call(&mut self, method: &str, params: &Value) -> Value {
+    async fn send_call(&mut self, method: &str, params: &Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         let mut line = json!({
@@ -91,9 +91,18 @@ impl Client {
         line.push('\n');
         self.writer.write_all(line.as_bytes()).await.unwrap();
         self.writer.flush().await.unwrap();
+        id
+    }
+
+    async fn read_message(&mut self) -> Value {
+        let raw = self.lines.next_line().await.unwrap().unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    async fn call(&mut self, method: &str, params: &Value) -> Value {
+        let id = self.send_call(method, params).await;
         loop {
-            let raw = self.lines.next_line().await.unwrap().unwrap();
-            let msg: Value = serde_json::from_str(&raw).unwrap();
+            let msg = self.read_message().await;
             if msg.get("id") == Some(&json!(id)) {
                 return msg;
             }
@@ -270,6 +279,240 @@ fn agent_human_pause_answered_declined_and_timed_out_return_as_outcomes() {
             home: Home::new(home.path().to_path_buf()),
             clock,
             entropy: Entropy::seeded(42),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver,
+        );
+        ended.expect("engine ended cleanly");
+    });
+    fake.shutdown();
+}
+
+/// Browser time spent while a Human pause waits counts under `browser_time`
+/// Limits; reaching the Limit stops the Run, fails `page.pause` with
+/// `limit_reached`, replaces `human_pause` in "Needs you" with
+/// `run_stopped_by_limit`, and raising the Limit clears it (ADRs 0031, 0041,
+/// 0092; issue #1009).
+///
+/// Covers: `story:12-58`
+#[test]
+fn browser_time_during_waiting_pause_counts_and_limit_replaces_pause_with_run_stopped_by_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    live_runtime().block_on(async {
+        let clock = Clock::system();
+        let launcher = Launcher::cdp_endpoint(fake.url(), None);
+        let (page_contrib, _pages) =
+            build_contribution_and_pages((Vec::new(), launcher), ProgramPages, Arc::new(NoBlocks));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(page_contrib);
+        let engine = Engine::new(identity, &composition)
+            .unwrap()
+            .with_metrics(Metrics::none());
+        let (network, dialer) = transport::in_memory();
+
+        let driver = async {
+            let mut client = Client::connect(&dialer, "cli").await;
+
+            let set_limit = client
+                .call(
+                    "usage.set",
+                    &json!({
+                        "scope": "person",
+                        "usage_kind": "browser_time",
+                        "amount": 1_500,
+                    }),
+                )
+                .await;
+            assert!(set_limit.get("result").is_some(), "{set_limit}");
+            assert_eq!(set_limit["result"]["limit"]["must_understand"], json!(true));
+
+            let started = client
+                .call(
+                    "run.start",
+                    &json!({ "run_id": "pause-bt", "settings": { "browser": { "headless": false } } }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            let opened = client
+                .call("run.new_page", &json!({ "run_id": "pause-bt" }))
+                .await;
+            assert!(opened.get("result").is_some(), "{opened}");
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            // Send `page.pause` in flight on the single attached connection,
+            // then poll `needs_you.list` on the same connection while it waits.
+            let pause_id_req = client
+                .send_call(
+                    "page.pause",
+                    &json!({
+                        "page_id": page_id,
+                        "reason": "wait until browser_time limit",
+                        "timeout": 8_000,
+                    }),
+                )
+                .await;
+
+            let mut seen_human_pause = false;
+            let mut pause_reply = None;
+            for _ in 0..100 {
+                let list_id = client
+                    .send_call("needs_you.list", &json!({ "kinds": ["human_pause"] }))
+                    .await;
+                loop {
+                    let msg = client.read_message().await;
+                    if msg.get("id") == Some(&json!(pause_id_req)) {
+                        pause_reply = Some(msg);
+                    } else if msg.get("id") == Some(&json!(list_id)) {
+                        if msg["result"]["items"]
+                            .as_array()
+                            .is_some_and(|arr| !arr.is_empty())
+                        {
+                            seen_human_pause = true;
+                        }
+                        break;
+                    }
+                }
+                if seen_human_pause || pause_reply.is_some() {
+                    break;
+                }
+                clock.sleep(Duration::from_millis(20)).await;
+            }
+            assert!(seen_human_pause, "expected active human_pause item");
+
+            // Now wait for `page.pause` to end from the `browser_time` Limit.
+            let pause_reply = match pause_reply {
+                Some(reply) => reply,
+                None => loop {
+                    let msg = client.read_message().await;
+                    if msg.get("id") == Some(&json!(pause_id_req)) {
+                        break msg;
+                    }
+                },
+            };
+            assert_eq!(
+                pause_reply["error"]["data"]["code"],
+                json!("limit_reached"),
+                "expected waiting pause to stop with limit_reached, got {pause_reply}"
+            );
+            assert_eq!(
+                pause_reply["error"]["data"]["usage_kind"],
+                json!("browser_time"),
+                "{pause_reply}"
+            );
+
+            // Wait until "Needs you" replaces `human_pause` with `run_stopped_by_limit`.
+            let mut stopped_item = None;
+            let mut last_listed = Value::Null;
+            for _ in 0..100 {
+                let listed = client
+                    .call(
+                        "needs_you.list",
+                        &json!({ "kinds": ["human_pause", "run_stopped_by_limit"] }),
+                    )
+                    .await;
+                let items = listed["result"]["items"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let has_pause = items.iter().any(|i| i["kind"] == json!("human_pause"));
+                let stopped = items
+                    .iter()
+                    .find(|i| {
+                        i["kind"] == json!("run_stopped_by_limit") && i["run"] == json!("pause-bt")
+                    })
+                    .cloned();
+                last_listed = listed;
+                if !has_pause && let Some(item) = stopped {
+                    stopped_item = Some(item);
+                    break;
+                }
+                clock.sleep(Duration::from_millis(50)).await;
+            }
+            let Some(stopped_item) = stopped_item else {
+                let all_needs_you = client.call("needs_you.list", &json!({})).await;
+                let runs = client.call("run.list", &json!({})).await;
+                let limits = client.call("usage.list", &json!({})).await;
+                panic!(
+                    "expected human_pause to be replaced by run_stopped_by_limit in needs_you.list; last={last_listed}; all={all_needs_you}; runs={runs}; limits={limits}"
+                );
+            };
+            assert_eq!(
+                stopped_item["details"]["limit"]["usage_kind"],
+                json!("browser_time"),
+                "{stopped_item}"
+            );
+
+            // Browser time spent during the waiting pause was counted on the Run.
+            let usage = client
+                .call("run.usage", &json!({ "run_id": "pause-bt" }))
+                .await;
+            let browser_time = usage["result"]["browser_time"].as_u64().unwrap_or(0);
+            assert!(
+                browser_time >= 1_000,
+                "expected >= 1_000 ms browser_time counted during pause, got {usage}"
+            );
+
+            // Raising the Limit clears `run_stopped_by_limit` from "Needs you".
+            let raised = client
+                .call(
+                    "usage.raise",
+                    &json!({
+                        "scope": "person",
+                        "usage_kind": "browser_time",
+                        "amount": 60_000,
+                    }),
+                )
+                .await;
+            assert!(raised.get("result").is_some(), "{raised}");
+
+            let mut cleared = false;
+            for _ in 0..100 {
+                let listed = client
+                    .call(
+                        "needs_you.list",
+                        &json!({ "kinds": ["run_stopped_by_limit"] }),
+                    )
+                    .await;
+                let still = listed["result"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|i| i["run"] == json!("pause-bt"));
+                if !still {
+                    cleared = true;
+                    break;
+                }
+                clock.sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                cleared,
+                "expected run_stopped_by_limit to leave needs_you.list after usage.raise"
+            );
+
+            client.close().await;
+        };
+
+        let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+        env.insert(OsString::from("USER"), OsString::from("tester"));
+        let dependencies = Dependencies {
+            environment: env,
+            keychain: Keychain::absent(),
+            home: Home::new(home.path().to_path_buf()),
+            clock,
+            entropy: Entropy::seeded(1009),
             blocking: BlockingPolicy::Inline,
             run_state_location: RunStateLocation::PerMajor,
             run_state: RunStateOptions::default(),

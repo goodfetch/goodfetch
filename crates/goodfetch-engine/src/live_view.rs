@@ -36,6 +36,7 @@ use goodfetch_protocol::run::{PauseOrigin, RunId};
 use tokio::sync::watch;
 
 use crate::call_error::CallError;
+use crate::ledger::RunCharging;
 use crate::settings::{Settings, get_or_default};
 
 pub use channel::fuzz_viewer_message;
@@ -242,6 +243,9 @@ pub struct WatchedSession {
     pub control_timings: Option<ControlTimings>,
     /// The Run owning this Session, attached to control-lock Audit entries.
     pub run_id: Option<RunId>,
+    /// The Run's charging, which `live_view` viewer seconds are charged to
+    /// through `ledger::charging` (ADRs 0031, 0041 and 0140).
+    pub charging: Option<RunCharging>,
 }
 
 /// One tier's capture of one Session.

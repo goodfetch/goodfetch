@@ -70,6 +70,11 @@ pub const MODEL_TOKENS: &str = "model_tokens";
 /// 0101; area 5 charges it).
 pub const BROWSER_TIME: &str = "browser_time";
 
+/// The Usage kind of Live view time, counted in seconds while a viewer is
+/// connected, charged to the run and every Limit scope over it; its Limits
+/// carry the *must understand* flag (ADRs 0031 and 0041).
+pub const LIVE_VIEW: &str = "live_view";
+
 /// The Usage kind of a run's crashes: one per renderer that crashed and
 /// one per browser process that crashed, however many pages it held (ADR
 /// 0040; area 5 charges it).
@@ -529,6 +534,12 @@ pub const ENTRIES: Entries = Entries {
             shared_type: SharedType::UsageKind,
             name: BROWSER_TIME,
             description: "The time a run held a browser, in milliseconds (ADR 0101).",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::UsageKind,
+            name: LIVE_VIEW,
+            description: "Time a viewer watches a Session in the Live view, in seconds (ADRs 0031 and 0041); its Limits carry must understand.",
             arrived_in: ARRIVED_IN,
         },
         SharedTypeValue {

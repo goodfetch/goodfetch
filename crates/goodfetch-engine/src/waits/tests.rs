@@ -15,8 +15,10 @@ use super::{
 /// `goodfetch-engine` modules. None is an arbitrary wait timeout;
 /// `endpoint.rs::REFUSALS_MINUTE` is the fixed 1-minute accounting unit of
 /// `audit.refusals_per_minute` (passed to `sleep_until` only to roll that
-/// per-minute window), and `retry_after.rs::MAX_WAIT` is the ~200-year
-/// overflow-clamp ceiling for `Retry-After` clock arithmetic.
+/// per-minute window), `live_view/driver/feed.rs::LIVE_VIEW_TICK` is the fixed
+/// 1-second accounting unit of `live_view` Usage (ADRs 0031 and 0041), and
+/// `retry_after.rs::MAX_WAIT` is the ~200-year overflow-clamp ceiling for
+/// `Retry-After` clock arithmetic.
 const ALLOWED_NON_WAITED_CONSTS: &[(&str, &str)] = &[
     ("daemon/setup.rs", "SETUP_EXPIRY"),
     ("endpoint.rs", "REFUSALS_MINUTE"),
@@ -26,6 +28,7 @@ const ALLOWED_NON_WAITED_CONSTS: &[(&str, &str)] = &[
     ("group/join_tokens.rs", "JOIN_TOKEN_LIFETIME"),
     ("group/peering/limits.rs", "TOKEN_CHECK_CACHE_MAX_TTL"),
     ("group/peering/routing.rs", "LIVE_VIEW_TOKEN_TTL"),
+    ("live_view/driver/feed.rs", "LIVE_VIEW_TICK"),
     ("ops.rs", "WRITABILITY_CACHE_TTL"),
     ("plugin_host/lifecycle.rs", "QUARANTINE_WINDOW"),
     ("politeness/store_backend.rs", "STATE_TTL"),

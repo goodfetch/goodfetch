@@ -224,24 +224,21 @@ impl Index {
             &open.settings,
             open.run.identity.settings().map(RunSettings::resolved),
         );
+        let timing = |key| value_as(key, settings.scoped(key).0);
         let timings = ControlTimings {
-            idle_warning: value_as(
-                &CONTROL_IDLE_WARNING,
-                settings.scoped(&CONTROL_IDLE_WARNING).0,
-            ),
-            idle_release: value_as(
-                &CONTROL_IDLE_RELEASE,
-                settings.scoped(&CONTROL_IDLE_RELEASE).0,
-            ),
-            request_timeout: value_as(
-                &CONTROL_REQUEST_TIMEOUT,
-                settings.scoped(&CONTROL_REQUEST_TIMEOUT).0,
-            ),
+            idle_warning: timing(&CONTROL_IDLE_WARNING),
+            idle_release: timing(&CONTROL_IDLE_RELEASE),
+            request_timeout: timing(&CONTROL_REQUEST_TIMEOUT),
         };
         let observer: Arc<dyn LiveViewControlObserver> =
             Arc::new(SessionControlObserver(Arc::downgrade(open)));
-        self.watched
-            .session_opened_with(session, Some(run_id), Some(timings), Some(observer));
+        self.watched.session_opened_with(
+            session,
+            Some(run_id),
+            Some(timings),
+            Some(observer),
+            Some(open.run.charging.clone()),
+        );
     }
 
     /// Whether `run_id` has already been reached in this membership table.

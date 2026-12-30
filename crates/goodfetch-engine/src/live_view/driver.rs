@@ -398,6 +398,14 @@ impl LiveView {
         };
         let viewing = Viewing::new(viewer, person, &watch, mailbox_rx);
         let mailboxes = BTreeMap::from([(viewer, (holder, mailbox_tx))]);
+        let viewer_ticks = if found.charging.is_some() {
+            BTreeMap::from([(
+                viewer,
+                crate::waits::saturating_deadline(self.0.clock.now(), feed::LIVE_VIEW_TICK),
+            )])
+        } else {
+            BTreeMap::new()
+        };
         let feed = Feed {
             kept: Kept {
                 inner: Arc::clone(&self.0),
@@ -405,6 +413,9 @@ impl LiveView {
                 feed: watch.feed,
             },
             run_id: found.run_id,
+            charging: found.charging,
+            viewer_ticks,
+            charging_stopped: false,
             tabs,
             pause: Some(pause),
             gone: BTreeSet::new(),

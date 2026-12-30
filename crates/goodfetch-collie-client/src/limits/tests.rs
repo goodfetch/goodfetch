@@ -57,6 +57,7 @@ fn limits_list_each_count_and_price_in_the_order_given() {
         .count(UsageKind::MODEL_CALLS, 100)
         .price(UsageKind::PAID_SOLVES, Money::new("2.5", "USD").unwrap())
         .count(UsageKind::BROWSER_TIME, 60_000)
+        .count(UsageKind::LIVE_VIEW, 300)
         .price(
             UsageKind::PROXY_BYTES,
             Money::new("0.000001", "EUR").unwrap(),
@@ -68,6 +69,7 @@ fn limits_list_each_count_and_price_in_the_order_given() {
             limit("model_calls", None, 100),
             limit("paid_solves", Some("USD"), 2_500_000),
             limit("browser_time", None, 60_000),
+            limit("live_view", None, 300),
             limit("proxy_bytes", Some("EUR"), 1),
         ]
     );

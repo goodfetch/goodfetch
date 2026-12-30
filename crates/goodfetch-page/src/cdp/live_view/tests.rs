@@ -182,7 +182,7 @@ fn played() -> (WatchedTabs, WatchedSession, Piped, Played) {
         None,
     );
     let tabs = WatchedTabs::default();
-    tabs.session_opened_with(&session(), None, None, None);
+    tabs.session_opened_with(&session(), None, None, None, None);
     let tab = Tab {
         connection,
         target: TargetSession(TARGET.to_owned()),
@@ -492,7 +492,7 @@ fn live_view_inputs_dispatch_one_cdp_command_each_for_layouts_composition_and_to
         let work = CountedWork::default();
         let (connection, driver) = Connection::new(reader, writer, work.clone(), None);
         let tabs = WatchedTabs::default();
-        tabs.session_opened_with(&session(), None, None, None);
+        tabs.session_opened_with(&session(), None, None, None, None);
         tabs.page_opened(
             &session(),
             &page("p1"),

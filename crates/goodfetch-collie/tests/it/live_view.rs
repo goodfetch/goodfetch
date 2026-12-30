@@ -32,6 +32,8 @@ use crate::daemon::{StopsTheDaemon, json_of, runtime_file};
 use crate::daemon_run::{ANY_PORT, Foreground, opened, token, took_a_free_port};
 use crate::endpoint::audit_verifier;
 
+mod limits;
+
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
 /// The Run each test watches a page of.

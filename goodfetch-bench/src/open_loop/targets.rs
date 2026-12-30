@@ -646,6 +646,7 @@ impl WatchedSessions for BenchWatchedSessions {
             input_dispatcher: None,
             control_timings: None,
             run_id: None,
+            charging: None,
         })
     }
 }

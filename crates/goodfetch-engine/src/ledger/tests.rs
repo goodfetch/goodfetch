@@ -853,3 +853,48 @@ fn active_authority_wires_redirect_timeout_from_settings() {
         "expected LeadUnreachable timeout, got {result:?}"
     );
 }
+
+/// A `live_view` Limit row is held by Collie (and Foxhound), carries the
+/// `must_understand` flag, and is refused with `NotUnderstood` by an engine
+/// whose catalog does not understand `live_view` (ADR 0041; issue #1009).
+///
+/// Covers: `story:12-58`
+#[test]
+fn a_live_view_limit_is_collie_held_and_refused_by_an_engine_that_does_not_understand_it() {
+    use goodfetch_protocol::catalog::SharedType;
+    use goodfetch_protocol::entries::product_of_value;
+    use goodfetch_protocol::usage::LIVE_VIEW;
+
+    let env = TestEnv::new();
+    let ledger = ledger(&env);
+    let row = limit(install(), LIVE_VIEW, 60);
+    assert!(row.must_understand);
+    ledger.add_limit(&row, now()).unwrap();
+
+    // Current Collie and Foxhound engines understand and hold `live_view`.
+    let collie_usage = ledger.usage(Product::Collie, now()).unwrap();
+    let foxhound_usage = ledger.usage(Product::Foxhound, now()).unwrap();
+    assert_eq!(collie_usage.len(), 1);
+    assert_eq!(collie_usage[0].standing, LimitStanding::Held);
+    assert!(collie_usage[0].limit.must_understand);
+    assert_eq!(foxhound_usage[0].standing, LimitStanding::Held);
+
+    // An older engine whose catalog does not know `live_view` classifies the
+    // stored row as `NotUnderstood` and refuses any run covered by it.
+    let stored = ledger.limits().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].must_understand);
+    let older_engine_knows = |shared_type: SharedType, name: &str| {
+        if shared_type == SharedType::UsageKind && name == LIVE_VIEW {
+            None
+        } else {
+            product_of_value(shared_type, name)
+        }
+    };
+    assert_eq!(
+        super::standing::standing_with(&stored[0], Product::Collie, older_engine_knows),
+        LimitStanding::NotUnderstood
+    );
+    let refused = placement(Product::Collie).holding_with(&stored, older_engine_knows);
+    assert_eq!(refused.map_err(super::StoredLimit::limit), Err(row));
+}

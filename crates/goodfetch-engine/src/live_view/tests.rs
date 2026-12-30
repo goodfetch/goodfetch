@@ -176,6 +176,7 @@ impl Watched {
                 input_dispatcher: None,
                 control_timings: None,
                 run_id: None,
+                charging: None,
             }]),
         );
         let owner = TaskOwner::root(BlockingPolicy::Inline);
@@ -1037,6 +1038,7 @@ impl WatchedSessions for PauseSessions {
             input_dispatcher: None,
             control_timings: None,
             run_id: None,
+            charging: None,
         })
     }
 }
@@ -1243,6 +1245,7 @@ impl WatchedSessions for ControlSessions {
             ),
             control_timings: Some(self.timings),
             run_id: Some(serde_json::from_value(json!("run-control")).unwrap()),
+            charging: None,
         })
     }
 }
@@ -1536,6 +1539,7 @@ impl WatchedSessions for ObservedSessions {
             input_dispatcher: None,
             control_timings: None,
             run_id: None,
+            charging: None,
         })
     }
 
@@ -1749,6 +1753,7 @@ fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
                 input_dispatcher: Some(Arc::clone(&self.input_dispatcher)),
                 control_timings: None,
                 run_id: None,
+                charging: None,
             })
         }
     }
@@ -2199,6 +2204,7 @@ impl WatchedSessions for SingleSessionProvider {
             input_dispatcher: None,
             control_timings: None,
             run_id: None,
+            charging: None,
         })
     }
 }
@@ -2556,4 +2562,387 @@ mod live_view_viewer_message {
         super::super::fuzz_viewer_message,
         "fuzz/live_view_viewer_message"
     );
+}
+
+mod live_view_usage_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::live_view::{LiveViewEnd, LiveViewEngineMessage};
+    use goodfetch_protocol::run::{LimitScope, LimitSetter, RunId, StopReason};
+    use goodfetch_protocol::usage::{INSTALL, LIVE_VIEW, Limit, PERSON, RUN};
+    use goodfetch_test_support::TestEnv;
+    use tokio::sync::{mpsc, watch};
+
+    use super::{
+        ControlTimings, LiveView, Log, Source, Start, Tiers, WatchedSession, WatchedSessions, page,
+        screen, session,
+    };
+    use crate::clock::Clock;
+    use crate::ledger::{
+        Charged, Charging, ChargingParts, Holder, Ledger, Placement, RunCharging, SliceSizing,
+    };
+    use crate::metrics::Metrics;
+    use crate::run_identity::{Parts as IdentityParts, RunIdentity};
+    use crate::run_state::{RunState, RunStateOptions, RunStateTables};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    const USAGE_TABLES: &[&str] = &[
+        "CREATE TABLE IF NOT EXISTS run (uncapped INTEGER NOT NULL) STRICT",
+        "INSERT OR IGNORE INTO run (rowid, uncapped) VALUES (1, 0)",
+        "CREATE TABLE IF NOT EXISTS usage_slices (
+            run_epoch INTEGER NOT NULL,
+            slice_id INTEGER NOT NULL,
+            used INTEGER NOT NULL,
+            PRIMARY KEY (run_epoch, slice_id)
+        ) STRICT",
+        "CREATE TABLE IF NOT EXISTS usage_totals (
+            usage_kind TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            PRIMARY KEY (usage_kind, currency)
+        ) STRICT",
+    ];
+
+    fn test_journal(
+        connection: &rusqlite::Connection,
+        epoch: u64,
+        journaled: &Charged,
+        _uncapped: bool,
+    ) -> rusqlite::Result<()> {
+        for &(slice_id, used) in &journaled.used {
+            connection
+                .prepare_cached(
+                    "INSERT INTO usage_slices (run_epoch, slice_id, used) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (run_epoch, slice_id) DO UPDATE SET used = excluded.used",
+                )?
+                .execute((
+                    i64::try_from(epoch).unwrap_or(0),
+                    slice_id,
+                    i64::try_from(used).unwrap_or(0),
+                ))?;
+        }
+        for counted in &journaled.counted {
+            let currency = counted.currency.as_deref().unwrap_or("");
+            connection
+                .prepare_cached(
+                    "INSERT INTO usage_totals (usage_kind, currency, amount) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (usage_kind, currency) DO UPDATE SET amount = amount + excluded.amount",
+                )?
+                .execute((&counted.usage_kind, currency, counted.delta))?;
+        }
+        Ok(())
+    }
+
+    struct ChargedSessions {
+        tabs: watch::Sender<Vec<goodfetch_protocol::page::PageId>>,
+        pause: watch::Sender<Option<super::super::WatchedPause>>,
+        charging: RunCharging,
+        run_id: RunId,
+        frame_senders:
+            Mutex<Vec<mpsc::UnboundedSender<Result<super::SourceFrame, super::WatchFailure>>>>,
+    }
+
+    impl WatchedSessions for ChargedSessions {
+        fn watch(&self, id: &goodfetch_protocol::page::SessionId) -> Option<WatchedSession> {
+            if *id != session() {
+                return None;
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.frame_senders.lock().unwrap().push(tx);
+            Some(WatchedSession {
+                tabs: self.tabs.subscribe(),
+                sources: vec![Box::new(Source {
+                    name: "s",
+                    log: Arc::new(Mutex::new(Log::default())),
+                    start: Start::Answers,
+                    frames: rx,
+                })],
+                pause: self.pause.subscribe(),
+                pause_responder: None,
+                input_dispatcher: None,
+                control_timings: None,
+                run_id: Some(self.run_id.clone()),
+                charging: Some(self.charging.clone()),
+            })
+        }
+    }
+
+    async fn make_run_charging(
+        env: &TestEnv,
+        run_id: &str,
+        clock: Clock,
+        owner: &Arc<TaskOwner>,
+        limits: &[Limit],
+    ) -> (Ledger, RunState, RunIdentity, RunCharging, TaskOwner) {
+        let ledger = Ledger::at(env.home().join("usage-ledger.sqlite"), None);
+        let now = clock.timestamp();
+        for lim in limits {
+            ledger.add_limit(lim, now).unwrap();
+        }
+        let run_dir = env.home().join("runs").join(run_id);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let writer = owner.child();
+        let state = RunState::open(
+            run_dir.join("run.sqlite"),
+            &RunStateOptions::default(),
+            vec![RunStateTables {
+                name: "live_view_usage_tests",
+                statements: USAGE_TABLES,
+            }],
+            1,
+            &writer,
+        )
+        .await
+        .unwrap();
+        let id = RunId::parse(run_id).unwrap();
+        let (identity, stop) = RunIdentity::new(IdentityParts {
+            id: id.clone(),
+            folder: run_dir.clone(),
+            clock,
+            settings: None,
+            recipe_run: false,
+            recipe: None,
+            strict_replay: false,
+            metrics: Metrics::none(),
+            span: tracing::info_span!("live_view_usage_test"),
+            owner: Arc::clone(owner),
+        });
+        let scopes = vec![
+            LimitScope {
+                kind: INSTALL.to_owned(),
+                id: String::new(),
+            },
+            LimitScope {
+                kind: PERSON.to_owned(),
+                id: "tester".to_owned(),
+            },
+            LimitScope {
+                kind: RUN.to_owned(),
+                id: run_id.to_owned(),
+            },
+        ];
+        let mut charging = Charging::new(
+            ledger.clone(),
+            Holder {
+                run_id: run_id.to_owned(),
+                epoch: 1,
+                folder: run_dir,
+            },
+            Placement {
+                product: Product::Collie,
+                scopes,
+            },
+            SliceSizing::default(),
+        );
+        charging.may_start(now).unwrap();
+        let run_charging = RunCharging::new(ChargingParts {
+            charging,
+            identity: identity.clone(),
+            state: state.clone(),
+            stop,
+            journal: test_journal,
+            storage_failed: Box::new(|_| Box::pin(async {})),
+            on_crossings: Arc::new(|_| Box::pin(async {})),
+        });
+        (ledger, state, identity, run_charging, writer)
+    }
+
+    fn live_view_limit(scope_kind: &str, scope_id: &str, amount: u64) -> Limit {
+        Limit {
+            scope: LimitScope {
+                kind: scope_kind.to_owned(),
+                id: scope_id.to_owned(),
+            },
+            usage_kind: LIVE_VIEW.to_owned(),
+            currency: None,
+            period: None,
+            amount,
+            must_understand: true,
+            set_by: LimitSetter::Person,
+        }
+    }
+
+    async fn tick_seconds(clock: Clock, seconds: u64) {
+        for _ in 0..seconds {
+            clock.sleep(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// Viewer seconds appear as `live_view` Usage under the run and every
+    /// Limit scope over it, counted on `Clock::paused`, with zero charges once
+    /// all viewers disconnect (ADRs 0031, 0041; issue #1009).
+    ///
+    /// Covers: `story:12-58`
+    #[test]
+    fn viewer_seconds_count_as_live_view_usage_under_run_and_scopes_on_paused_clock() {
+        goodfetch_test_support::runtime().block_on(async {
+            let env = TestEnv::new();
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let limits = [
+                live_view_limit(INSTALL, "", 100),
+                live_view_limit(PERSON, "tester", 50),
+                live_view_limit(RUN, "lv-run", 30),
+            ];
+            let (ledger, state, _identity, run_charging, writer) =
+                make_run_charging(&env, "lv-run", clock, &owner, &limits).await;
+
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let (pause_tx, _) = watch::channel(None);
+            let provider: Arc<dyn WatchedSessions> = Arc::new(ChargedSessions {
+                tabs: tabs_tx,
+                pause: pause_tx,
+                charging: run_charging.clone(),
+                run_id: RunId::parse("lv-run").unwrap(),
+                frame_senders: Mutex::new(Vec::new()),
+            });
+            let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+
+            // Viewer 1 watches for 2 seconds -> 2 viewer-seconds.
+            let v1 = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            tick_seconds(clock, 2).await;
+
+            // Viewer 2 joins for 3 seconds alongside Viewer 1 -> +6 viewer-seconds (8 total).
+            let v2 = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "other".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            tick_seconds(clock, 3).await;
+
+            // Both viewers leave; 5 more seconds pass with zero viewers -> still 8.
+            drop(v1);
+            drop(v2);
+            tick_seconds(clock, 5).await;
+
+            live_view.stop().await;
+            let applied = run_charging.give_back(&writer).await;
+            let run_live_view: u64 = state
+                .read(|conn| {
+                    conn.prepare_cached(
+                        "SELECT amount FROM usage_totals WHERE usage_kind = ?1 AND currency = ''",
+                    )?
+                    .query_row([LIVE_VIEW], |row| row.get::<_, i64>(0))
+                    .map(|v| u64::try_from(v).unwrap_or(0))
+                })
+                .await
+                .unwrap();
+            let scoped = ledger.usage(Product::Collie, clock.timestamp()).unwrap();
+            writer.stop().await;
+            owner.stop().await;
+
+            assert_eq!(run_live_view, 8);
+            assert_eq!(applied.len(), 3);
+            let by_scope: Vec<(&str, u64, u64, bool)> = scoped
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.limit.scope.kind.as_str(),
+                        entry.charged,
+                        entry.left,
+                        entry.limit.must_understand,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                by_scope,
+                vec![
+                    (INSTALL, 8, 92, true),
+                    (PERSON, 8, 42, true),
+                    (RUN, 8, 22, true),
+                ]
+            );
+        });
+    }
+
+    /// Reaching a `live_view` Limit while a viewer watches stops the Run with
+    /// `StopReason::Limit` naming `live_view` and ends the viewer's feed
+    /// (ADRs 0031, 0041; issue #1009).
+    ///
+    /// Covers: `story:12-58`
+    #[test]
+    fn reaching_live_view_limit_stops_the_run_and_ends_the_feed() {
+        goodfetch_test_support::runtime().block_on(async {
+            let env = TestEnv::new();
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let limits = [live_view_limit(PERSON, "tester", 3)];
+            let (_ledger, _state, identity, run_charging, writer) =
+                make_run_charging(&env, "lv-cap", clock, &owner, &limits).await;
+
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let (pause_tx, _) = watch::channel(None);
+            let provider: Arc<dyn WatchedSessions> = Arc::new(ChargedSessions {
+                tabs: tabs_tx,
+                pause: pause_tx,
+                charging: run_charging.clone(),
+                run_id: RunId::parse("lv-cap").unwrap(),
+                frame_senders: Mutex::new(Vec::new()),
+            });
+            let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+
+            let mut viewer = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            let _ = viewer.news();
+
+            // 3 seconds fit within the Limit of 3.
+            tick_seconds(clock, 3).await;
+            assert_eq!(identity.stop_reason(), None);
+
+            // The 4th second exceeds the Limit and stops the Run.
+            tick_seconds(clock, 1).await;
+            let stop = identity.stopping().await;
+            let ended_news = viewer.news();
+
+            drop(viewer);
+            live_view.stop().await;
+            let _ = run_charging.give_back(&writer).await;
+            writer.stop().await;
+            owner.stop().await;
+
+            match stop {
+                StopReason::Limit(reached) => {
+                    assert_eq!(reached.scope.kind, PERSON);
+                    assert_eq!(reached.usage_kind, LIVE_VIEW);
+                }
+                other => panic!("expected StopReason::Limit, got {other:?}"),
+            }
+            assert!(
+                ended_news.iter().any(|msg| matches!(
+                    msg,
+                    LiveViewEngineMessage::Ended {
+                        reason: LiveViewEnd::SessionClosed
+                    }
+                )),
+                "expected SessionClosed end after live_view Limit reached: {ended_news:?}"
+            );
+        });
+    }
 }

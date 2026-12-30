@@ -1097,6 +1097,7 @@ async fn wait_for_resolution(
             since,
             deadline: deadline_at,
             consent_domain,
+            run_stopping: page.run.identity.owner().child_token(),
         },
         watched,
     );

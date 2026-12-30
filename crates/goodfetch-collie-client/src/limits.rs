@@ -30,6 +30,8 @@ impl UsageKind {
     pub const MODEL_CALLS: Self = Self(usage::MODEL_CALLS);
     /// Browser time, counted in milliseconds.
     pub const BROWSER_TIME: Self = Self(usage::BROWSER_TIME);
+    /// Live view time, counted in seconds while a viewer is connected.
+    pub const LIVE_VIEW: Self = Self(usage::LIVE_VIEW);
     /// Bytes through a proxy.
     pub const PROXY_BYTES: Self = Self(usage::PROXY_BYTES);
     /// Paid challenge solves.

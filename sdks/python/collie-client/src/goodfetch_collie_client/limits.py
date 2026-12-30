@@ -58,6 +58,8 @@ class Prices:
     """Model calls."""
     browser_time: Money | None = None
     """Browser time."""
+    live_view: Money | None = None
+    """Live view time."""
     proxy_bytes: Money | None = None
     """Bytes through a proxy."""
     paid_solves: Money | None = None
@@ -83,6 +85,8 @@ class Limits:
     """Model calls."""
     browser_time: int | None = None
     """Browser time, in milliseconds."""
+    live_view: int | None = None
+    """Live view time, in seconds while a viewer is connected."""
     proxy_bytes: int | None = None
     """Bytes through a proxy."""
     paid_solves: int | None = None

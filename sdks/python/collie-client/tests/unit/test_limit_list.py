@@ -38,6 +38,7 @@ def test_lists_each_count_then_each_price_in_millionths_by_usage_kind() -> None:
         page_crashes=0,
         model_calls=100,
         browser_time=60_000,
+        live_view=300,
         price=Prices(
             paid_solves=Money(Decimal("2.5"), "USD"),
             proxy_bytes=Money(Decimal("0.000001"), "EUR"),
@@ -47,6 +48,7 @@ def test_lists_each_count_then_each_price_in_millionths_by_usage_kind() -> None:
     assert wire(limits) == [
         {"usage_kind": "model_calls", "amount": 100},
         {"usage_kind": "browser_time", "amount": 60_000},
+        {"usage_kind": "live_view", "amount": 300},
         {"usage_kind": "page_crashes", "amount": 0},
         {"usage_kind": "proxy_bytes", "currency": "EUR", "amount": 1},
         {"usage_kind": "paid_solves", "currency": "USD", "amount": 2_500_000},

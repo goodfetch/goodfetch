@@ -26,6 +26,7 @@ use goodfetch_cdp::generated::page::{
 use goodfetch_cdp::{Failure, Refusal, Subscription, SubscriptionEnd};
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
+use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::live_view::{
     ControlTimings, Diagnosis, FrameSize, FrameSource, HandBackOutcome, LiveViewControlObserver,
     LiveViewInputDispatcher, LiveViewPauseResponder, SourceFrame, WatchFailure, WatchedPause,
@@ -497,6 +498,8 @@ struct Tabs {
     control_timings: Option<ControlTimings>,
     /// Observes Live view control ownership changes for this Session.
     control_observer: Option<Arc<dyn LiveViewControlObserver>>,
+    /// The Run's charging, for `live_view` viewer-second accounting.
+    charging: Option<RunCharging>,
 }
 
 impl WatchedTabs {
@@ -507,13 +510,14 @@ impl WatchedTabs {
     }
 
     /// The Session `session` opened, with its Run ID, resolved control-lock
-    /// timings, and control-ownership observer.
+    /// timings, control-ownership observer, and Run charging.
     pub(crate) fn session_opened_with(
         &self,
         session: &SessionId,
         run_id: Option<RunId>,
         control_timings: Option<ControlTimings>,
         control_observer: Option<Arc<dyn LiveViewControlObserver>>,
+        charging: Option<RunCharging>,
     ) {
         lock(&self.sessions)
             .entry(session.clone())
@@ -524,6 +528,7 @@ impl WatchedTabs {
                 run_id,
                 control_timings,
                 control_observer,
+                charging,
             });
     }
 
@@ -594,7 +599,7 @@ impl WatchedTabs {
 
 impl WatchedSessions for WatchedTabs {
     fn watch(&self, session: &SessionId) -> Option<WatchedSession> {
-        let (tabs, pause, run_id, control_timings) = {
+        let (tabs, pause, run_id, control_timings, charging) = {
             let sessions = lock(&self.sessions);
             let entry = sessions.get(session)?;
             (
@@ -602,6 +607,7 @@ impl WatchedSessions for WatchedTabs {
                 entry.pause.subscribe(),
                 entry.run_id.clone(),
                 entry.control_timings,
+                entry.charging.clone(),
             )
         };
         let pause_responder = lock(&self.pause_answering).clone().map(|answering| {
@@ -626,6 +632,7 @@ impl WatchedSessions for WatchedTabs {
             input_dispatcher: Some(input_dispatcher),
             control_timings,
             run_id,
+            charging,
         })
     }
 

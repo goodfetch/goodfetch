@@ -506,3 +506,49 @@ fn a_change_is_no_step_in_memory_once_the_limits_changed() {
         (Some(vec![(1, 2)]), None, Some(vec![(1, 3)]))
     );
 }
+
+/// Covered `live_view` second charges and `browser_time` millisecond charges
+/// run entirely in memory out of held Slices with zero SQL statements and zero
+/// store opens (ADR 0140's E3; issue #1009).
+///
+/// Covers: `story:12-58`
+#[test]
+fn live_view_and_browser_time_charges_covered_by_held_slices_run_no_sql_and_no_opens() {
+    use goodfetch_protocol::usage::{BROWSER_TIME, LIVE_VIEW};
+
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("ledger-live-view-e3"), env.seed()).unwrap();
+    let work = CountedWork::default();
+    let ledger = ledger_on(&env, &vfs);
+    ledger
+        .add_limit(&limit(install(), LIVE_VIEW, 10_000), now())
+        .unwrap();
+    ledger
+        .add_limit(&limit(install(), BROWSER_TIME, 10_000_000), now())
+        .unwrap();
+    let mut run = run_on(&env, &ledger.clone().counting(work.clone()));
+    // Prime one Slice for each kind (1% of 10_000 = 100 s; 1% of 10_000_000 = 100_000 ms).
+    run.charge(LIVE_VIEW, 1, now()).unwrap();
+    run.charge(BROWSER_TIME, 1_000, now()).unwrap();
+    let before = (
+        work.read(CountedRow::ChargeStatements),
+        work.read(CountedRow::ChargeOpens),
+        vfs.operations(),
+    );
+
+    for _ in 0..50 {
+        run.charge_held(LIVE_VIEW, 1, now())
+            .expect("covered live_view second must be a step in memory");
+        run.charge_held(BROWSER_TIME, 1_000, now())
+            .expect("covered browser_time tick must be a step in memory");
+    }
+
+    assert_eq!(
+        (
+            work.read(CountedRow::ChargeStatements) - before.0,
+            work.read(CountedRow::ChargeOpens) - before.1,
+            vfs.operations() - before.2,
+        ),
+        (0, 0, 0)
+    );
+}

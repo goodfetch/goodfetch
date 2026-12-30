@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::SharedTypeValue;
@@ -12,9 +13,11 @@ use goodfetch_protocol::live_view::{
 };
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::usage::LIVE_VIEW;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::super::control_lock::{
     self, ControlAudit, ControlDecision, ControlEffect, ControlLockEvent, ControlLockState,
@@ -31,13 +34,30 @@ use super::{
 };
 use crate::audit::Origin;
 use crate::call_error::CallError;
+use crate::ledger::{ChargeError, Refusal, RunCharging};
 use crate::waits::saturating_deadline;
+
+/// One viewer-second billing cadence for `live_view` Usage (ADRs 0031, 0041).
+pub(super) const LIVE_VIEW_TICK: Duration = Duration::from_secs(1);
+
+/// Outcome of syncing capture to the currently shown tab and frame size.
+enum CaptureSync {
+    Ready,
+    Retry,
+    Ended(LiveViewEnd),
+}
 
 /// What feeds one watched Session, owning its capture loop and its control
 /// lock (ADR 0128).
 pub(super) struct Feed {
     pub(super) kept: Kept,
     pub(super) run_id: Option<RunId>,
+    pub(super) charging: Option<RunCharging>,
+    /// Next 1-second billing deadline for each connected viewer.
+    pub(super) viewer_ticks: BTreeMap<u64, Instant>,
+    /// Set once a `live_view` Usage charge failed or hit a Limit so the feed
+    /// makes no further charges.
+    pub(super) charging_stopped: bool,
     pub(super) tabs: watch::Receiver<Vec<PageId>>,
     pub(super) pause: Option<watch::Receiver<Option<WatchedPause>>>,
     /// The tabs whose page its browser said is gone, until the Session
@@ -102,6 +122,9 @@ impl Feed {
         let clock = self.kept.inner.clock;
         loop {
             self.sync_joined_viewers();
+            if self.charge_due_viewer_seconds().await {
+                return Some(LiveViewEnd::SessionClosed);
+            }
             while let Ok(command) = self.commands.try_recv() {
                 self.sync_joined_viewers();
                 self.handle_command(command).await;
@@ -116,34 +139,27 @@ impl Feed {
                 }
                 continue;
             };
-            let shown = self.read_tabs();
-            let wanted = shown.map(|page| (page, size));
-            if wanted != self.capturing {
-                self.stop_capture().await;
-                if let Some((page, size)) = wanted {
-                    let started = tokio::select! {
-                        biased;
-                        () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
-                        started = self.start(&page, size) => started,
-                    };
-                    if let Err(failure) = started {
-                        if let Some(ended) = self.failed(page, failure).await {
-                            return Some(ended);
-                        }
-                        continue;
-                    }
-                    self.capturing = Some((page, size));
-                }
+            match self.ensure_capture(&stopping, size).await {
+                CaptureSync::Ready => {}
+                CaptureSync::Retry => continue,
+                CaptureSync::Ended(ended) => return Some(ended),
             }
             let idle_warning_at = self.idle_warning_at;
             let idle_release_at = self.idle_release_at;
             let request_timeout_at = self.request_timeout_at;
+            let next_charge_at = self.next_charge_at();
             let next = tokio::select! {
                 biased;
                 () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
                 Some(command) = self.commands.recv() => {
                     self.sync_joined_viewers();
                     self.handle_command(command).await;
+                    continue;
+                }
+                () = sleep_until_opt(clock, next_charge_at), if next_charge_at.is_some() => {
+                    if self.charge_due_viewer_seconds().await {
+                        return Some(LiveViewEnd::SessionClosed);
+                    }
                     continue;
                 }
                 () = sleep_until_opt(clock, idle_warning_at), if idle_warning_at.is_some() => {
@@ -191,6 +207,33 @@ impl Feed {
         }
     }
 
+    async fn ensure_capture(
+        &mut self,
+        stopping: &CancellationToken,
+        size: FrameSize,
+    ) -> CaptureSync {
+        let shown = self.read_tabs();
+        let wanted = shown.map(|page| (page, size));
+        if wanted != self.capturing {
+            self.stop_capture().await;
+            if let Some((page, size)) = wanted {
+                let started = tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => return CaptureSync::Ended(LiveViewEnd::DaemonStopping),
+                    started = self.start(&page, size) => started,
+                };
+                if let Err(failure) = started {
+                    return match self.failed(page, failure).await {
+                        Some(ended) => CaptureSync::Ended(ended),
+                        None => CaptureSync::Retry,
+                    };
+                }
+                self.capturing = Some((page, size));
+            }
+        }
+        CaptureSync::Ready
+    }
+
     async fn handle_pause_change(&mut self, ok: bool) {
         if !ok {
             self.pause = None;
@@ -231,11 +274,16 @@ impl Feed {
                 .map(|(&id, viewer)| (id, viewer.holder.clone(), viewer.mailbox.clone()))
                 .collect()
         };
+        let joined_tick = (self.charging.is_some() && !self.charging_stopped)
+            .then(|| saturating_deadline(self.kept.inner.clock.now(), LIVE_VIEW_TICK));
         for (viewer, holder, mailbox) in joined {
             if self.control_lock.holder().is_some() || self.waiting_after_release {
                 Self::deliver_notice(viewer, &mailbox, self.control_message_for(viewer));
             }
             self.mailboxes.insert(viewer, (holder, mailbox));
+            if let Some(next_at) = joined_tick {
+                self.viewer_ticks.insert(viewer, next_at);
+            }
         }
     }
 
@@ -249,10 +297,57 @@ impl Feed {
                 .collect()
         };
         for viewer in left {
+            self.viewer_ticks.remove(&viewer);
             if let Some((holder, _)) = self.mailboxes.remove(&viewer) {
                 let _ = self
                     .apply_lock_event(ControlLockEvent::ViewerLeft(holder), None)
                     .await;
+            }
+        }
+    }
+
+    fn next_charge_at(&self) -> Option<Instant> {
+        if self.charging.is_none() || self.charging_stopped {
+            return None;
+        }
+        self.viewer_ticks.values().min().copied()
+    }
+
+    /// Charges every elapsed whole viewer-second across connected viewers
+    /// through the Run's [`RunCharging`] (`ledger::charging`, ADR 0140's E3).
+    /// Returns `true` when a Limit refused the charge (stopping the Run) so
+    /// the feed ends immediately instead of streaming past the Limit.
+    async fn charge_due_viewer_seconds(&mut self) -> bool {
+        let Some(charging) = self.charging.clone() else {
+            return false;
+        };
+        if self.charging_stopped || self.viewer_ticks.is_empty() {
+            return false;
+        }
+        let now = self.kept.inner.clock.now();
+        let mut due: u64 = 0;
+        for next_at in self.viewer_ticks.values_mut() {
+            if now >= *next_at {
+                let ahead = now.saturating_duration_since(*next_at);
+                let ticks = 1_u64.saturating_add(ahead.as_secs());
+                due = due.saturating_add(ticks);
+                *next_at = saturating_deadline(*next_at, Duration::from_secs(ticks));
+            }
+        }
+        if due == 0 {
+            return false;
+        }
+        match charging.charge(LIVE_VIEW, due).await {
+            Ok(()) => false,
+            Err(error @ ChargeError::Refused(Refusal::Reached(_) | Refusal::NotUnderstood(_))) => {
+                tracing::debug!(%error, seconds = due, "Live view Usage Limit reached; ending feed");
+                self.charging_stopped = true;
+                true
+            }
+            Err(error) => {
+                tracing::debug!(%error, seconds = due, "Live view Usage charge failed");
+                self.charging_stopped = true;
+                false
             }
         }
     }

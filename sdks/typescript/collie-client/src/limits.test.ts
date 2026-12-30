@@ -27,6 +27,7 @@ describe("limitList", () => {
       const limits: Limits = {
         modelCalls: 100,
         browserTime: 60_000,
+        liveView: 300,
         pageCrashes: 0,
         price: {
           paidSolves: { amount: "2.5", currency: "USD" },
@@ -37,6 +38,7 @@ describe("limitList", () => {
       expect(limitList(limits)).toEqual([
         { usageKind: "model_calls", amount: 100 },
         { usageKind: "browser_time", amount: 60_000 },
+        { usageKind: "live_view", amount: 300 },
         { usageKind: "page_crashes", amount: 0 },
         { usageKind: "proxy_bytes", currency: "EUR", amount: 1 },
         { usageKind: "paid_solves", currency: "USD", amount: 2_500_000 },

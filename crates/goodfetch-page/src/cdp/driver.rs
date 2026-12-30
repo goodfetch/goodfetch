@@ -80,6 +80,7 @@ use goodfetch_protocol::page::BrowserExit;
 use goodfetch_protocol::settings::{
     TIMEOUT_ACTION, TIMEOUT_CLOSE, TIMEOUT_LAUNCH, TIMEOUT_NAVIGATION,
 };
+use goodfetch_protocol::usage::BROWSER_TIME;
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -2780,6 +2781,12 @@ impl BorrowedBrowser {
         if let Some(held) = permit {
             *self.provider_permit.lock() = Some(held);
         }
+        spawn_browser_time_billing(
+            &self.run,
+            &tasks,
+            self.close_browser.child_token(),
+            browser.clone(),
+        );
         Ok(browser)
     }
 
@@ -3249,6 +3256,60 @@ impl LocalBrowser {
     }
 }
 
+/// Charges `browser_time` (milliseconds) once per second while a browser stays
+/// held by `run` — including while a Human pause waits — through `run.charging`
+/// (`ledger::charging`, ADRs 0041, 0092, 0101 and 0140), flushing any remaining
+/// elapsed milliseconds when `close` cancels or the CDP connection ends.
+fn spawn_browser_time_billing(
+    run: &Arc<BrowserRun>,
+    tasks: &RunIdentity,
+    close: CancellationToken,
+    browser: Browser,
+) {
+    const TICK: Duration = Duration::from_secs(1);
+
+    let run = Arc::clone(run);
+    let clock = run.identity.clock();
+    tasks.spawn(async move {
+        let mut last_charged = clock.now();
+        let mut next_tick = last_charged.checked_add(TICK).unwrap_or(last_charged);
+        let mut stopped_for_limit = false;
+        loop {
+            tokio::select! {
+                biased;
+                () = close.cancelled() => break,
+                () = browser.connection.closed() => break,
+                () = clock.sleep_until(next_tick) => {
+                    let now = clock.now();
+                    let elapsed_ms = duration_millis(now.saturating_duration_since(last_charged));
+                    if elapsed_ms > 0 {
+                        last_charged = now;
+                        if let Err(error) = run.charging.charge(BROWSER_TIME, elapsed_ms).await {
+                            tracing::debug!(%error, elapsed_ms, "browser_time Usage charge refused");
+                            stopped_for_limit = true;
+                            break;
+                        }
+                    }
+                    next_tick = last_charged.checked_add(TICK).unwrap_or(last_charged);
+                }
+            }
+        }
+        if !stopped_for_limit {
+            let remaining_ms =
+                duration_millis(clock.now().saturating_duration_since(last_charged));
+            if remaining_ms > 0
+                && let Err(error) = run.charging.charge(BROWSER_TIME, remaining_ms).await
+            {
+                tracing::debug!(%error, remaining_ms, "final browser_time Usage charge refused");
+            }
+        }
+    });
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// A browser launched and not yet up: closed, then killed, unless it comes
 /// up, whether its bring-up fails or its call gives up on it.
 struct Attempt(Option<tokio_util::sync::DropGuard>);
@@ -3336,6 +3397,12 @@ impl Connect for LocalBrowser {
                 browser.set_product(Arc::from(version.product));
                 browser.start_target_watchers(&tasks).await?;
                 coming_up.up();
+                spawn_browser_time_billing(
+                    &self.config.run,
+                    &tasks,
+                    self.close_browser.child_token(),
+                    browser.clone(),
+                );
                 Ok(browser)
             })
             .await

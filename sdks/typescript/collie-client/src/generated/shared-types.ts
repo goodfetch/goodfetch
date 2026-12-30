@@ -212,6 +212,7 @@ export type SampledFolder = "home" | "run_state" | "temp" | "trace" | (string & 
  *
  * - `browser_time`: The time a run held a browser, in milliseconds (ADR 0101).
  * - `cache_hits`: Requests answered from the Response cache, counted apart from requests (ADR 0046).
+ * - `live_view`: Time a viewer watches a Session in the Live view, in seconds (ADRs 0031 and 0041); its Limits carry must understand.
  * - `model_calls`: Model calls a run made, retries and Repairs included (ADR 0101).
  * - `model_tokens`: Model tokens a run used, input and output (ADR 0101).
  * - `page_crashes`: Crashes of a run: one per renderer that crashed, and one per browser process that crashed, however many pages it held (ADR 0040). A crash racing the page's close does not count.
@@ -225,4 +226,4 @@ export type SampledFolder = "home" | "run_state" | "temp" | "trace" | (string & 
  * - `requests`: Requests a run sent: a crawl's Crawl requests, and a page's navigations.
  * - `sample_echoes`: Texts the sample operation repeated.
  */
-export type UsageKind = "browser_time" | "cache_hits" | "model_calls" | "model_tokens" | "page_crashes" | "paid_solves" | "plugin_calls" | "plugin_stream_bytes" | "plugin_stream_time" | "plugin_time" | "plugin_units" | "proxy_bytes" | "requests" | "sample_echoes" | (string & {});
+export type UsageKind = "browser_time" | "cache_hits" | "live_view" | "model_calls" | "model_tokens" | "page_crashes" | "paid_solves" | "plugin_calls" | "plugin_stream_bytes" | "plugin_stream_time" | "plugin_time" | "plugin_units" | "proxy_bytes" | "requests" | "sample_echoes" | (string & {});

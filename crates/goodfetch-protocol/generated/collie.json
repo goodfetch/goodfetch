@@ -49676,6 +49676,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Time a viewer watches a Session in the Live view, in seconds (ADRs 0031 and 0041); its Limits carry must understand.",
+      "name": "live_view",
+      "product": "collie",
+      "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A person handed back or lost control of a Session in the Live view (ADR 0031).",
       "name": "live_view_control_handed_back",
       "product": "collie",

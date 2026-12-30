@@ -278,3 +278,53 @@ fn runs_stopped_changes_wakes_immediately_on_limit_raise_without_storage_sample(
         owner.stop().await;
     });
 }
+
+#[test]
+fn runs_stopped_changes_wakes_on_run_index_write_when_governor_is_unsampled() {
+    use futures_util::StreamExt as _;
+
+    let folder = tempfile::tempdir().unwrap();
+    let index = folder.path().join("run-index.sqlite");
+    let version = ProductVersion::parse("1.0.0").unwrap();
+    let ledger = Ledger::at(folder.path().join("usage.sqlite"), None);
+    used_up(&ledger, &daily("install", 1, LimitSetter::Client));
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let stopped_at: Timestamp = STOPPED_AT.parse().unwrap();
+        // Matches `Governor::unsampled()`: the storage watch sender is dropped immediately.
+        let storage_rx = watch::channel(Arc::new(StorageSample::default())).1;
+        let run_index = RunIndex::of(index, &version, None, Arc::new(owner.child()));
+        let context = SourceContext {
+            clock: Clock::paused(SystemTime::from(stopped_at) + Duration::from_mins(10)),
+            storage: storage_rx,
+            run_index: run_index.clone(),
+            settings: Settings::new(
+                SettingsFiles::of(&Home::new(folder.path().to_owned()), &version),
+                Product::Collie,
+                owner.child(),
+            ),
+            ledger: ledger.clone(),
+            known_certificates: KnownCertificates::of(
+                &Home::new(folder.path().to_owned()),
+                None,
+                Arc::new(owner.child()),
+            ),
+            owner: Arc::new(owner.child()),
+        };
+
+        let source = runs_stopped();
+        assert_eq!(source.0.items(&context).await.unwrap(), Vec::new());
+        let mut changes = source.0.changes(&context).0;
+
+        run_index.write(stopped()).await.unwrap();
+        let woke = tokio::time::timeout(Duration::from_secs(1), changes.next())
+            .await
+            .expect(
+                "RunsStopped::changes wakes on run_index.write even without a governor sampler",
+            );
+        assert!(woke.is_some());
+        assert_eq!(source.0.items(&context).await.unwrap().len(), 1);
+        owner.stop().await;
+    });
+}

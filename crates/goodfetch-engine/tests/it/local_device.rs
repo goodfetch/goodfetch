@@ -1,7 +1,7 @@
 //! Linux network-namespace proof of interface device binding (`SO_BINDTODEVICE`,
 //! ADR 0044, ticket 1616): when `egress.local_addresses` names an interface,
 //! both `LocalBinding::connect` (used by the egress relay) and
-//! `http_client::connect` bind each outbound socket to that device; omitting
+//! `http_client::race_addresses` bind each outbound socket to that device; omitting
 //! the interface leaves the socket unbound to a device, and naming a missing
 //! device fails the connection even when the local IP is valid.
 
@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::dns::{Dns, HostMapping, ResolverConfiguration};
 use goodfetch_engine::happy_eyeballs::Delays;
-use goodfetch_engine::http_client::{self, Connecting, Egress, LocalBinding};
+use goodfetch_engine::http_client::{self, DialOptions, LocalBinding};
 use goodfetch_engine::local_addresses::{BlockSizes, LocalAddresses, Rotation, System};
 use goodfetch_test_support::{DnsNamespace, ProvingGround, TestEnv};
 use serde_json::json;
@@ -103,28 +103,34 @@ fn in_the_namespace_interface_binding_sets_so_bindtodevice() {
                 .await
                 .is_err();
 
-            let connecting = Connecting {
-                dns: dns.clone(),
-                clock,
-                delays: Delays::default(),
-            };
-            let egress = |local_device| Egress {
-                local_ipv4: addresses.ipv4,
-                local_ipv6: addresses.ipv6,
-                local_device,
-                proxy: None,
+            let options = |device| DialOptions {
+                local: Some(addresses),
+                device,
+                ..DialOptions::default()
             };
             let bound_client = bound_device(
-                &http_client::connect("127.0.0.1", target.port(), &egress(device), &connecting)
-                    .await
-                    .unwrap()
-                    .stream,
+                &http_client::race_addresses(
+                    "127.0.0.1",
+                    &[target],
+                    clock,
+                    Delays::default(),
+                    &options(device),
+                )
+                .await
+                .unwrap()
+                .connection,
             );
             let unbound_client = bound_device(
-                &http_client::connect("127.0.0.1", target.port(), &egress(none), &connecting)
-                    .await
-                    .unwrap()
-                    .stream,
+                &http_client::race_addresses(
+                    "127.0.0.1",
+                    &[target],
+                    clock,
+                    Delays::default(),
+                    &options(none),
+                )
+                .await
+                .unwrap()
+                .connection,
             );
 
             let _ = accept.await;

@@ -65,13 +65,14 @@ use crate::accounts::{AccountsStore, NamedTokenGrant, NamedTokenLookup};
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::composition::{
-    Answering, CallContext, Closing, DaemonDispatch, DaemonSide, Handler, Holding, TokenAcceptance,
+    Answering, CallContext, Closing, DaemonDispatch, DaemonDispatchSlot, DaemonSide, Handler,
+    Holding, TokenAcceptance,
 };
 use crate::endpoint::{Authorities, Exposure, same_token};
 use crate::engine_context::EngineContext;
 use crate::events::Events;
 use crate::http_listener::{self, HttpListenerOptions};
-use crate::live_view::LiveView;
+use crate::live_view::{LiveView, WatchedSessions};
 use crate::mask::Redaction;
 use crate::metrics::Metrics;
 use crate::ops::{self, Health, Ops};
@@ -291,6 +292,62 @@ pub(crate) struct Serving {
     pub(crate) metrics: Metrics,
     /// One-time setup configuration for an Exposed Daemon, if any (ADR 0049).
     pub(crate) setup: Option<SetupConfig>,
+}
+
+/// Pre-started Live view driver and optional dedicated loopback listener built
+/// during Daemon startup before `group::resume` runs.
+pub(crate) struct StartedLiveView {
+    driver: LiveView,
+    address: Option<SocketAddr>,
+    accepts: LiveViewAccepts,
+}
+
+impl StartedLiveView {
+    /// Clones the concrete Live view driver handle.
+    pub(crate) fn driver(&self) -> LiveView {
+        self.driver.clone()
+    }
+}
+
+/// Starts the Daemon's Live view driver and optional loopback listener before
+/// `group::resume` runs so peer links receive a concrete `LiveView` handle.
+pub(crate) fn start_live_view(
+    watched_sessions: Arc<[Arc<dyn WatchedSessions>]>,
+    engine: &EngineContext,
+    owner: &TaskOwner,
+    at: Option<LiveViewAt>,
+) -> StartedLiveView {
+    let clock = engine.clock();
+    let driver = LiveView::with_settings(
+        watched_sessions,
+        &owner.part("Live view"),
+        clock,
+        Some(engine.settings().clone()),
+    )
+    .with_audit(engine.audit().clone());
+    engine.set_has_live_view(true);
+    let address = at.as_ref().map(LiveViewAt::address);
+    let accepts = match at {
+        Some(LiveViewAt::Address(listener, address)) => Some((
+            Accepts::new(listener, clock).with_settings(engine.settings().clone()),
+            Arc::new(Authorities::loopback(address)),
+        )),
+        Some(LiveViewAt::Listener(_)) | None => None,
+    };
+    StartedLiveView {
+        driver,
+        address,
+        accepts,
+    }
+}
+
+/// RAII guard clearing [`DaemonDispatchSlot`] whenever `daemon::serve` exits.
+struct ClearDaemonDispatch(DaemonDispatchSlot);
+
+impl Drop for ClearDaemonDispatch {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// The Clients connected now.
@@ -1163,6 +1220,8 @@ fn enter_idle_stop(
 /// those of children of `owner`.
 pub(crate) async fn serve(
     serving: Serving,
+    live_view: StartedLiveView,
+    daemon_dispatch: DaemonDispatchSlot,
     listener: DaemonListener,
     mut options: DaemonOptions,
     owner: &TaskOwner,
@@ -1177,8 +1236,11 @@ pub(crate) async fn serve(
     // one of its steps, so at most one begins.
     let (state, seen) = watch::channel(EngineState::Serving);
     let clock = serving.engine.clock();
-    let (live_view, live_view_at, mut live_view_accepts) =
-        live_view_of(&serving, owner, clock, options.live_view.take());
+    let StartedLiveView {
+        driver: live_view,
+        address: live_view_at,
+        accepts: mut live_view_accepts,
+    } = live_view;
     let shared = Arc::new(Shared::new(
         &serving,
         options,
@@ -1187,9 +1249,8 @@ pub(crate) async fn serve(
         seen,
         SharedListeners::new(live_view, live_view_at, http_listener_at),
     ));
-    serving
-        .engine
-        .set_daemon_dispatch(Some(shared.daemon_dispatch()));
+    daemon_dispatch.set(Some(shared.daemon_dispatch()));
+    let _clear_daemon_dispatch = ClearDaemonDispatch(daemon_dispatch);
     let next = Arc::new(AtomicU64::new(0));
     let (ended, mut endings_of_connections) = mpsc::channel::<ConnectionId>(ENDED_CONNECTIONS);
     let mut http_opened_rx =
@@ -1547,35 +1608,6 @@ fn wait_after(failed: u32, first: Duration, longest: Duration) -> Duration {
 /// The accepts of `daemon.address` when a machine's Daemon opens it for
 /// Live view channels alone, and the names their handshakes are held to.
 type LiveViewAccepts = Option<(Accepts, Arc<Authorities>)>;
-
-/// The Daemon's Live view, the address its channels open at, if they do,
-/// and the accepts of the listener it opens for them, if it has its own.
-fn live_view_of(
-    serving: &Serving,
-    owner: &TaskOwner,
-    clock: Clock,
-    at: Option<LiveViewAt>,
-) -> (LiveView, Option<SocketAddr>, LiveViewAccepts) {
-    let live_view = LiveView::with_settings(
-        Arc::clone(&serving.dispatch.watched_sessions),
-        &owner.part("Live view"),
-        clock,
-        Some(serving.engine.settings().clone()),
-    )
-    .with_audit(serving.engine.audit().clone());
-    serving
-        .engine
-        .set_live_view_handle(Some(Arc::new(live_view.clone())));
-    let address = at.as_ref().map(LiveViewAt::address);
-    let accepts = match at {
-        Some(LiveViewAt::Address(listener, address)) => Some((
-            Accepts::new(listener, clock).with_settings(serving.engine.settings().clone()),
-            Arc::new(Authorities::loopback(address)),
-        )),
-        Some(LiveViewAt::Listener(_)) | None => None,
-    };
-    (live_view, address, accepts)
-}
 
 /// The next Connection of `daemon.address` opened for Live view channels,
 /// and the door it came by; never once that listener gives none any more,

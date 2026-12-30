@@ -13,6 +13,7 @@ import re
 from typing import Any, Literal, NoReturn, cast
 
 from goodfetch_collie_client.generated.errors import PatternUnsupportedError
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 
 __all__ = ["link_pattern_on_wire", "translate_regex_pattern"]
 
@@ -51,11 +52,13 @@ def _unsupported(
         "back-references, possessive quantifiers, or `re.LOCALE`), or filter "
         "links in code."
     )
-    raise PatternUnsupportedError(
-        f"the URL pattern {pattern!r} uses {description}, "
-        "which the engine cannot match",
-        fix=fix,
-        details={"pattern": pattern, "construct": construct, "fix": fix},
+    raise mark_local_validation(
+        PatternUnsupportedError(
+            f"the URL pattern {pattern!r} uses {description}, "
+            "which the engine cannot match",
+            fix=fix,
+            details={"pattern": pattern, "construct": construct, "fix": fix},
+        )
     )
 
 

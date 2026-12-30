@@ -30,6 +30,7 @@ import {
   type PageResponse,
   type RecordingSaved,
   type RunProgress,
+  type RunReport,
   type RunStarted,
   type SessionId,
   type SettingsExplanation,
@@ -38,6 +39,7 @@ import { FOLLOWED_VALUE, followed } from "./followed.ts";
 import { Page, Session } from "./generated/handles.ts";
 import { Response } from "./response.ts";
 import {
+  isEngineReplyError,
   isGoodfetchError,
   runtimeMessage,
   spelledOperation,
@@ -99,7 +101,7 @@ interface RunScope {
   readonly operationNames: OperationNames;
   state: "running" | "ended" | "closed";
   readonly failures: ListenerFailure[];
-  /** Optional Daemon/remote recording save hook invoked when `run.finish`/`stop`/`abort` ends the Run. */
+  /** Optional Daemon/remote recording save hook invoked when confirmed Run Lifecycle termination ends the Run. */
   saveRecordingOnEnd?: ((signal: AbortSignal | undefined) => Promise<void>) | undefined;
 }
 
@@ -231,12 +233,119 @@ const released = new FinalizationRegistry<{
   );
 });
 
+/** Run-level operations whose confirmed termination triggers automatic Daemon recording publication (ADR 0102). */
+const ENDING_OPERATIONS: ReadonlySet<string> = new Set([
+  "run.finish",
+  "run.stop",
+  "run.abort",
+  "run.report",
+  "crawl.serve",
+]);
+
+/**
+ * Closed set of engine-replied error codes on an ending call that do NOT
+ * confirm the Run's Lifecycle ended (ADR 0102, 2026-12-28 amendment): wait-only
+ * timeouts, cancellations, transport/overload failures, and non-terminal
+ * refusals or contention keep automatic Daemon recording publication armed.
+ */
+const NON_TERMINAL_ENDING_ERROR_CODES: ReadonlySet<string> = new Set([
+  "deadline_exceeded",
+  "call_cancelled",
+  "connection_lost",
+  "closed",
+  "engine_exited",
+  "connection_overloaded",
+  "too_many_calls",
+  "run_in_use",
+  "run_busy",
+  "run_conflict",
+  "run_not_found",
+  "run_interrupted",
+  "run_state_unavailable",
+  "run_moved",
+  "token_not_authorized",
+  "invalid_params",
+  "setting_invalid",
+  "setting_not_applicable",
+]);
+
+/**
+ * Whether an error from an ending operation (`run.finish`, `run.stop`,
+ * `run.abort`, `run.report`, `crawl.serve`) confirms the Run's Lifecycle ended
+ * (ADR 0102, 2026-12-28 amendment). Local/client errors and the closed
+ * non-terminal refusal/timeout/transport set return `false`; `run_ended` and
+ * terminal engine-answered `ending(report)` failures return `true`.
+ */
+function confirmsRunTerminationOnError(error: unknown): boolean {
+  return (
+    isGoodfetchError(error) &&
+    isEngineReplyError(error) &&
+    (error.code === "run_ended" || !NON_TERMINAL_ENDING_ERROR_CODES.has(error.code))
+  );
+}
+
+/** Atomically disarms and returns `run`'s automatic Daemon recording publication hook, if armed. */
+function takeRecordingSave(
+  run: RunScope,
+): ((signal: AbortSignal | undefined) => Promise<void>) | undefined {
+  const saveOnEnd = run.saveRecordingOnEnd;
+  if (saveOnEnd !== undefined) {
+    run.saveRecordingOnEnd = undefined;
+  }
+  return saveOnEnd;
+}
+
+/** Logs `message` at warning level; a logger that throws loses it, since the SDK has nowhere else to say so. */
+function logWarn(
+  logger: Logger | undefined,
+  message: string,
+  fields: Record<string, unknown>,
+): void {
+  try {
+    logger?.warn(message, fields);
+  } catch {
+    // Nowhere else to say it.
+  }
+}
+
+/**
+ * Disarms and runs any armed automatic recording publication after a confirmed
+ * terminal Run failure, logging any write failure at warning level so the
+ * Run's own error keeps precedence (ADRs 0102, 0105 and 0116).
+ */
+async function publishRecordingAfterRunError(
+  run: RunScope,
+  logger: Logger | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const saveOnEnd = takeRecordingSave(run);
+  if (saveOnEnd === undefined) {
+    return;
+  }
+  try {
+    await saveOnEnd(signal);
+  } catch (writeError) {
+    logWarn(
+      logger,
+      "automatic Daemon Response recording publication failed after a terminal Run failure",
+      {
+        runId: run.id,
+        error: writeError,
+        ...(isGoodfetchError(writeError)
+          ? { code: writeError.code, details: writeError.details }
+          : {}),
+      },
+    );
+  }
+}
+
 /** Whether `result` is an answer that says its Run is no longer running. */
 function saysEnded(result: unknown): boolean {
   return (
     typeof result === "object" &&
     result !== null &&
     "lifecycle" in result &&
+    typeof result.lifecycle === "string" &&
     result.lifecycle !== "running"
   );
 }
@@ -354,40 +463,24 @@ function hostIn<Id>(
     signal?: AbortSignal,
   ): Promise<Result> => {
     ensureCallable(operation);
-    const isEnd =
-      value === undefined &&
-      (operation === "run.finish" || operation === "run.stop" || operation === "run.abort");
-    const saveOnEnd = isEnd ? run.saveRecordingOnEnd : undefined;
-    if (saveOnEnd !== undefined) {
-      run.saveRecordingOnEnd = undefined;
-    }
+    const isEnding = value === undefined && ENDING_OPERATIONS.has(operation);
     let result: Result;
     try {
       result = await send();
     } catch (runError) {
-      if (saveOnEnd !== undefined) {
-        try {
-          await saveOnEnd(signal);
-        } catch {
-          // The Run's own error takes precedence (ADR 0105).
-        }
+      if (isEnding && confirmsRunTerminationOnError(runError)) {
+        await publishRecordingAfterRunError(run, reach.logger, signal);
       }
       throw runError;
     }
     if (value === undefined && run.state === "running" && saysEnded(result)) {
       run.state = "ended";
     }
-    if (saveOnEnd !== undefined) {
-      await saveOnEnd(signal);
-    } else if (
-      value === undefined &&
-      operation === "run.report" &&
-      saysEnded(result) &&
-      run.saveRecordingOnEnd !== undefined
-    ) {
-      const saveOnReport = run.saveRecordingOnEnd;
-      run.saveRecordingOnEnd = undefined;
-      await saveOnReport(signal);
+    if (isEnding && saysEnded(result)) {
+      const saveOnEnd = takeRecordingSave(run);
+      if (saveOnEnd !== undefined) {
+        await saveOnEnd(signal);
+      }
     }
     return result;
   };
@@ -461,6 +554,7 @@ function hostIn<Id>(
           param in data &&
           Reflect.get(data, param) === id,
         listeningTo(operation, event, listener),
+        run.id,
       );
     },
   };
@@ -836,7 +930,11 @@ export class Run extends RunMembers implements AsyncDisposable {
             read: async (after, signal) => {
               ensureOpen(scope, "run.progress");
               const params = { runId: scope.id, ...(after === undefined ? {} : { after }) };
-              return calls.call("run.progress", params, { signal });
+              const value = await calls.call("run.progress", params, { signal });
+              if (scope.state === "running" && saysEnded(value)) {
+                scope.state = "ended";
+              }
+              return value;
             },
             position: (value) => value.position,
             last: (value) => value.last,
@@ -921,28 +1019,34 @@ export class Run extends RunMembers implements AsyncDisposable {
   }
 
   async #close(): Promise<void> {
-    const stops = this.#scope.state === "running" && !this.#detached;
+    const priorState = this.#scope.state;
     this.#scope.state = "closed";
-    const saveOnEnd = stops ? this.#scope.saveRecordingOnEnd : undefined;
-    if (saveOnEnd !== undefined) {
-      this.#scope.saveRecordingOnEnd = undefined;
-    }
     try {
-      if (stops && this.#host.reachable()) {
+      if (this.#detached || !this.#host.reachable()) {
+        return;
+      }
+      if (priorState === "ended") {
+        const saveOnEnd = takeRecordingSave(this.#scope);
+        if (saveOnEnd !== undefined) {
+          await saveOnEnd(undefined);
+        }
+        return;
+      }
+      if (priorState === "running") {
+        let result: RunReport;
         try {
-          await this.#host.calls.call("run.abort", { runId: this.#scope.id }, {});
+          result = await this.#host.calls.call("run.abort", { runId: this.#scope.id }, {});
         } catch (runError) {
-          if (saveOnEnd !== undefined) {
-            try {
-              await saveOnEnd(undefined);
-            } catch {
-              // The Run's own error takes precedence (ADR 0105).
-            }
+          if (confirmsRunTerminationOnError(runError)) {
+            await publishRecordingAfterRunError(this.#scope, this.#host.logger, undefined);
           }
           throw runError;
         }
-        if (saveOnEnd !== undefined) {
-          await saveOnEnd(undefined);
+        if (saysEnded(result)) {
+          const saveOnEnd = takeRecordingSave(this.#scope);
+          if (saveOnEnd !== undefined) {
+            await saveOnEnd(undefined);
+          }
         }
       }
     } finally {

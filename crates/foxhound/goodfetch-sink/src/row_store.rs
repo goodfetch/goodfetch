@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
+use sha2::{Digest as _, Sha256};
 
 use crate::contract::{
     Batch, Delivered, Failure, Primitives, Probe, ProbeOutcome, RunCopy, SwappedRecords, Written,
@@ -41,6 +42,43 @@ pub(crate) const fn conflict_key_columns(mode: WriteMode) -> &'static [&'static 
             &["_goodfetch_dataset", "_goodfetch_key"]
         }
     }
+}
+
+/// Domain tag prefixed to every [`conflict_key_digest`] hash input so digests
+/// never collide with unframed or differently versioned SHA-256 values
+/// (ADR 0026).
+const CONFLICT_KEY_DIGEST_DOMAIN: &[u8] = b"gf-key-v1";
+
+/// Computes the canonical 32-byte SHA-256 complete-key identity digest for a
+/// keyed Record under `mode` (ADR 0026):
+/// - `WriteMode::Replace` (staging): 3-segment length-prefixed framing over
+///   `(run_id, dataset, key)` so concurrent Runs stay isolated in staging.
+/// - `WriteMode::Upsert`, `WriteMode::InsertOnly`, `WriteMode::History` (and
+///   `WriteMode::Append`): 2-segment length-prefixed framing over
+///   `(dataset, key)` independent of `run_id`.
+///
+/// Every digest feeds domain tag `"gf-key-v1"`, the segment count as `u64`
+/// little-endian bytes, and each segment as its UTF-8 byte length (`u64`
+/// little-endian) followed by its raw bytes, eliminating concatenation
+/// collisions such as `("a", "bc")` vs `("ab", "c")`.
+#[must_use]
+pub fn conflict_key_digest(mode: WriteMode, run_id: &str, dataset: &str, key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CONFLICT_KEY_DIGEST_DOMAIN);
+    let segments: &[&str] = match mode {
+        WriteMode::Replace => &[run_id, dataset, key],
+        WriteMode::Append | WriteMode::Upsert | WriteMode::InsertOnly | WriteMode::History => {
+            &[dataset, key]
+        }
+    };
+    let segment_count = u64::try_from(segments.len()).unwrap_or(u64::MAX);
+    hasher.update(segment_count.to_le_bytes());
+    for segment in segments {
+        let len = u64::try_from(segment.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_le_bytes());
+        hasher.update(segment.as_bytes());
+    }
+    hasher.finalize().into()
 }
 
 /// Immutable target and mode context passed to [`RowStoreDialect`] primitives.
@@ -416,16 +454,7 @@ impl<D: RowStoreDialect> RowStoreSink<D> {
             ReplaceOutcome::Superseded { run_epoch } => Ok(Written::Superseded { run_epoch }),
         }
     }
-}
-
-impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
-    type Error = D::Error;
-
-    fn published_records(&self) -> Option<u64> {
-        self.swaps.published(self.mode)
-    }
-
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe_inner(&mut self, run: &RunCopy) -> Result<Probe, D::Error> {
         let config = RowStoreConfig {
             target: &self.target,
             mode: self.mode,
@@ -444,7 +473,7 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
         Ok(probe)
     }
 
-    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Self::Error> {
+    fn reprobe_inner(&mut self, run: &RunCopy) -> Result<ProbeOutcome, D::Error> {
         let config = RowStoreConfig {
             target: &self.target,
             mode: self.mode,
@@ -461,7 +490,7 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
             .map(|probe| probe.outcome())
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write_inner(&mut self, batch: &Batch) -> Result<Written, D::Error> {
         if batch.records.is_empty() {
             return Ok(Written::Delivered);
         }
@@ -510,13 +539,31 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
             }
         }
     }
+}
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
-        self.finish_replacement(run)
+impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
+    fn published_records(&self) -> Option<u64> {
+        self.swaps.published(self.mode)
     }
 
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        self.dialect.map_failure(error)
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
+        self.probe_inner(run)
+            .map_err(|error| self.dialect.map_failure(error))
+    }
+
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Failure> {
+        self.reprobe_inner(run)
+            .map_err(|error| self.dialect.map_failure(error))
+    }
+
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
+        self.write_inner(batch)
+            .map_err(|error| self.dialect.map_failure(error))
+    }
+
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
+        self.finish_replacement(run)
+            .map_err(|error| self.dialect.map_failure(error))
     }
 }
 

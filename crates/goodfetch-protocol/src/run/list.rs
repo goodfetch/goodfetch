@@ -6,8 +6,10 @@
 //! reads its Recipe, Schedule, occurrence, trigger and role; a Watch run,
 //! role `watch`, is left out unless the filter asks for Watch runs.
 
-use crate::point_in_time::PointInTime;
+use std::collections::BTreeMap;
 use std::time::SystemTime;
+
+use crate::point_in_time::PointInTime;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -15,10 +17,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::catalog::{
     Operation, OperationClass, OperationKind, Product, ProtocolVersion, Reach, Stability, schema_of,
 };
+use crate::jsonrpc::ErrorObject;
 
-use super::{Completeness, Lifecycle, RunId, RunIndexRow, Tag, Tags, Verdict};
+use super::{Completeness, Lifecycle, RunId, RunIndexRow, RunReport, Tag, Tags, Verdict};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
+
+/// The maximum number of `run_ids` accepted in one `run.list` call with
+/// `include_report: true` (ADR 0102).
+pub const RUN_LIST_REPORT_LIMIT: usize = 256;
 
 /// What begins each tag only Goodfetch's own starters set, the scheduler
 /// and a Recipe's (ADR 0036; spec #589): `goodfetch.<key>:<value>`.
@@ -248,6 +255,11 @@ pub struct RunListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub order: Option<SortOrder>,
+    /// Include each ended Run's stored report in `reports` (ADR 0102);
+    /// requires 1..=256 `run_ids`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub include_report: bool,
 }
 
 /// Reads a Verdict filter, refusing a Verdict this reader does not know: a
@@ -262,6 +274,24 @@ fn known_verdict<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Ve
     }
 }
 
+/// One ended Run's report outcome inside [`RunList::reports`] (ADR 0102).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RunListReport {
+    /// The ended Run's stored report was read cleanly.
+    Available {
+        /// The ended Run's stored report.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        report: Box<RunReport>,
+    },
+    /// Reading the ended Run's stored report failed; isolated to this Run.
+    Unavailable {
+        /// The engine error describing why the report could not be read.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        error: ErrorObject,
+    },
+}
+
 /// What `run.list` answers: the rows of its filter, in its order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunList {
@@ -269,6 +299,10 @@ pub struct RunList {
     /// `missing`, one discarded on purpose `erased` (ADR 0031).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub runs: Vec<RunIndexRow>,
+    /// Stored reports for ended Runs when `include_report` is true (ADR 0102).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(with = "BTreeMap<String, RunListReport>", extend("arrived_in" = "0.1"))]
+    pub reports: BTreeMap<RunId, RunListReport>,
 }
 
 /// `run.list`.

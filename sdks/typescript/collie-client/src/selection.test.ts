@@ -4,14 +4,23 @@ import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import { ClientConnection } from "./client-connection.ts";
 import { BaseConnection } from "./connection.ts";
+import { refuseHandlersOnEdge } from "./edge-runtime.ts";
+import { errorOfReply } from "./errors.ts";
 import { isRecord } from "./framing.ts";
 import {
+  SchemaValidatorFailedError,
+  SettingInvalidError,
+  ValueInvalidError,
   collieErrorClasses,
   collieOperationClasses,
   collieOperationNames,
 } from "./generated/index.ts";
+import { inCall, isLocalValidationError, markLocalValidation, withFix } from "./goodfetch-error.ts";
+import { KeyValueStore, type KeyValueStoreHost } from "./key-value-store.ts";
+import { parse, type TypedSchema } from "./schema.ts";
 import {
   RunSelection,
+  classifyStartError,
   inspectRuns,
   newPlannedRunId,
   sortNeedsYouItems,
@@ -78,6 +87,30 @@ async function openPlayed(
     await connection.close().catch(() => undefined);
   });
   return { connection, engine };
+}
+
+function wireRow(id: string) {
+  return {
+    run_id: id,
+    location: `runs/${id}`,
+    kind: "collie",
+    needs: "collie",
+    tags: [],
+    lifecycle: id === "r-running" ? "running" : "finished",
+    verdict: id === "r-running" ? null : "verified",
+    completeness: id === "r-running" ? null : "complete",
+    started_at: "2026-12-01T09:00:00Z",
+    ended_at: id === "r-running" ? null : "2026-12-01T09:05:00Z",
+    presence: id === "r-missing" ? "missing" : "present",
+    replayed: false,
+  };
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError("expected string array");
+  }
+  return value.map((item) => String(item));
 }
 
 function wireReport(runId: string, lifecycle: "finished" | "stopped") {
@@ -225,6 +258,282 @@ describe("inspectRuns and stopRuns (#4833)", () => {
     const denied = await deniedInspect;
     expect(denied).toHaveLength(1);
     expect(denied[0]?.kind).toBe("denied");
+  });
+
+  test("inspectRuns batches >256 deduplicated IDs with include_report, zero run.report, decodes unavailable errors, and cancels between batches", async () => {
+    const { connection, engine } = await openPlayed();
+
+    const input: string[] = ["r-corrupt", "r-denied-report", "r-running", "r-missing", "r-absent"];
+    for (let i = 0; i < 255; i += 1) {
+      input.push(`r-${String(i).padStart(3, "0")}`);
+    }
+    // Total unique = 260 -> 2 batches (256 + 4). Append duplicates at tail.
+    input.push("r-000", "r-corrupt", "r-254");
+    expect(input).toHaveLength(263);
+
+    const inspecting = inspectRuns(connection, input, { includeReport: true });
+
+    const req1 = await engine.next();
+    expect(req1["method"]).toBe("run.list");
+    const params1 = paramsOf(req1);
+    expect(params1["include_report"]).toBe(true);
+    const ids1 = stringList(params1["run_ids"]);
+    expect(ids1).toHaveLength(256);
+    const reports1: Record<string, unknown> = {};
+    const runs1 = ids1
+      .filter((id) => id !== "r-absent")
+      .map((id) => {
+        if (id === "r-corrupt") {
+          reports1[id] = {
+            status: "unavailable",
+            error: {
+              code: -32007,
+              message: "corrupt run report",
+              data: { code: "run_state_corrupt", retryable: false },
+            },
+          };
+        } else if (id === "r-denied-report") {
+          reports1[id] = {
+            status: "unavailable",
+            error: {
+              code: -32002,
+              message: "report denied",
+              data: { code: "token_not_authorized", retryable: false },
+            },
+          };
+        } else if (id !== "r-running" && id !== "r-missing") {
+          reports1[id] = { status: "available", report: wireReport(id, "finished") };
+        }
+        return wireRow(id);
+      });
+    engine.send({ id: req1["id"], result: { runs: runs1, reports: reports1 } });
+
+    const req2 = await engine.next();
+    expect(req2["method"]).toBe("run.list");
+    const params2 = paramsOf(req2);
+    expect(params2["include_report"]).toBe(true);
+    const ids2 = stringList(params2["run_ids"]);
+    expect(ids2).toHaveLength(4);
+    const reports2: Record<string, unknown> = {};
+    const runs2 = ids2.map((id) => {
+      reports2[id] = { status: "available", report: wireReport(id, "finished") };
+      return wireRow(id);
+    });
+    engine.send({ id: req2["id"], result: { runs: runs2, reports: reports2 } });
+
+    const outcomes = await inspecting;
+    expect(outcomes).toHaveLength(263);
+    expect(outcomes[0]).toMatchObject({
+      kind: "inspected",
+      runId: "r-corrupt",
+      reportError: { code: "run_state_corrupt" },
+    });
+    expect(outcomes[0]?.kind === "inspected" ? outcomes[0].report : "unexpected").toBeUndefined();
+    expect(outcomes[1]).toMatchObject({
+      kind: "denied",
+      runId: "r-denied-report",
+      error: { code: "token_not_authorized" },
+    });
+    expect(outcomes[2]).toMatchObject({
+      kind: "inspected",
+      runId: "r-running",
+      row: { lifecycle: "running" },
+    });
+    expect(outcomes[2]?.kind === "inspected" ? outcomes[2].report : "unexpected").toBeUndefined();
+    expect(outcomes[3]).toMatchObject({
+      kind: "inspected",
+      runId: "r-missing",
+      row: { presence: "missing" },
+    });
+    expect(outcomes[3]?.kind === "inspected" ? outcomes[3].report : "unexpected").toBeUndefined();
+    expect(outcomes[4]).toEqual({ kind: "notFound", runId: "r-absent" });
+    expect(outcomes[5]).toMatchObject({
+      kind: "inspected",
+      runId: "r-000",
+      report: { runId: "r-000", lifecycle: "finished" },
+    });
+    // Duplicates at tail preserve order and outcomes.
+    expect(outcomes[260]).toMatchObject({
+      kind: "inspected",
+      runId: "r-000",
+      report: { runId: "r-000" },
+    });
+    expect(outcomes[261]).toMatchObject({
+      kind: "inspected",
+      runId: "r-corrupt",
+      reportError: { code: "run_state_corrupt" },
+    });
+    expect(outcomes[262]).toMatchObject({
+      kind: "inspected",
+      runId: "r-254",
+      report: { runId: "r-254" },
+    });
+
+    // Zero run.report calls sent on the wire!
+    expect(engine.written.filter((frame) => frame["method"] === "run.report")).toHaveLength(0);
+    expect(engine.written.filter((frame) => frame["method"] === "run.list")).toHaveLength(2);
+
+    // Cancel between batches: batch 1 completes, batch 2 is never sent and classifies cancelled.
+    const cancel = new AbortController();
+    const origCall = connection.call.bind(connection);
+    const spy = vi.spyOn(connection, "call").mockImplementation(async (operation, params, opts) => {
+      const result = await origCall(operation, params, opts);
+      cancel.abort(new DOMException("stop before batch 2", "AbortError"));
+      return result;
+    });
+    let cancelledOutcomes;
+    try {
+      const cancelInspect = inspectRuns(connection, input, {
+        includeReport: true,
+        signal: cancel.signal,
+      });
+      const batch1Req = await engine.next();
+      expect(batch1Req["method"]).toBe("run.list");
+      engine.send({ id: batch1Req["id"], result: { runs: runs1, reports: reports1 } });
+      cancelledOutcomes = await cancelInspect;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(cancelledOutcomes).toHaveLength(263);
+    expect(cancelledOutcomes[5]).toMatchObject({ kind: "inspected", runId: "r-000" });
+    expect(cancelledOutcomes[260]).toMatchObject({ kind: "inspected", runId: "r-000" });
+    expect(cancelledOutcomes[256]).toMatchObject({ kind: "cancelled", runId: "r-251" });
+    expect(cancelledOutcomes[262]).toMatchObject({ kind: "cancelled", runId: "r-254" });
+    expect(engine.written.filter((frame) => frame["method"] === "run.list")).toHaveLength(3);
+  });
+
+  test("classifyStartError reads internal local-validation origin marker across copies with zero public properties", () => {
+    const localMarked = markLocalValidation(
+      new SettingInvalidError("bad timeout", { details: { key: "timeout" } }),
+    );
+    // Symbol marker adds zero enumerable or string-keyed public properties (ADR 0079).
+    expect(Object.keys(localMarked)).not.toContain("localValidation");
+    expect(Object.getOwnPropertyNames(localMarked)).not.toContain("localValidation");
+    expect(isLocalValidationError(localMarked)).toBe(true);
+
+    // Preserved across inCall and withFix copies.
+    const copied = withFix(inCall(localMarked, "run.start", collieOperationNames), "fix it");
+    expect(isLocalValidationError(copied)).toBe(true);
+    expect(classifyStartError(copied, false, false)).toEqual({
+      kind: "unsent",
+      reason: { kind: "invalidInput" },
+    });
+
+    // Edge handler refusal carries local validation marker -> unsent(invalidInput).
+    let edgeError: unknown;
+    try {
+      refuseHandlersOnEdge({
+        operation: "crawl.start",
+        names: collieOperationNames,
+        handlerKind: "crawl_handler",
+        handlers: "the crawl's handlers",
+        runtime: "cloudflare_workers",
+      });
+    } catch (error) {
+      edgeError = error;
+    }
+    expect(isLocalValidationError(edgeError)).toBe(true);
+    expect(classifyStartError(edgeError, false, false)).toEqual({
+      kind: "unsent",
+      reason: { kind: "invalidInput" },
+    });
+
+    // Unmarked local error (even with a validation-like code) is NOT misclassified as invalidInput.
+    const unmarked = new ValueInvalidError("runtime stored value mismatch", {
+      details: { key: "k" },
+    });
+    expect(isLocalValidationError(unmarked)).toBe(false);
+    expect(classifyStartError(unmarked, false, false)).toEqual({ kind: "uncertain" });
+
+    // Engine reply with setting_invalid classifies as refused, never invalidInput.
+    const fromEngine = errorOfReply(
+      {
+        code: -32001,
+        message: "engine refused setting",
+        data: { code: "setting_invalid", retryable: false },
+      },
+      collieErrorClasses,
+    );
+    expect(isLocalValidationError(fromEngine)).toBe(false);
+    expect(classifyStartError(fromEngine, true, false)).toMatchObject({ kind: "refused" });
+  });
+
+  test("parse and KeyValueStore mark pre-send SchemaValidatorFailedError as local validation while leaving post-receive unmarked", async () => {
+    const throwingSchema: TypedSchema<{ readonly a: number }, { readonly a: number }> = {
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        validate: () => {
+          throw new Error("validator exploded");
+        },
+        jsonSchema: {
+          input: () => ({ type: "object", title: "ThrowingStoreValue" }),
+          output: () => ({ type: "object", title: "ThrowingStoreValue" }),
+        },
+      },
+    };
+
+    let preSendError: unknown;
+    try {
+      await parse(throwingSchema, { a: 1 }, { localValidation: true });
+    } catch (error) {
+      preSendError = error;
+    }
+    expect(preSendError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(preSendError)).toBe(true);
+    expect(classifyStartError(preSendError, false, false)).toEqual({
+      kind: "unsent",
+      reason: { kind: "invalidInput" },
+    });
+
+    let postReceiveError: unknown;
+    try {
+      await parse(throwingSchema, { a: 1 });
+    } catch (error) {
+      postReceiveError = error;
+    }
+    expect(postReceiveError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(postReceiveError)).toBe(false);
+    expect(classifyStartError(postReceiveError, false, false)).toEqual({ kind: "uncertain" });
+
+    let setCalled = false;
+    const host: KeyValueStoreHost = {
+      get: async () => ({ a: 1 }),
+      set: async () => {
+        setCalled = true;
+      },
+      getBytes: async () => null,
+      setBytes: async () => {},
+      delete: async () => false,
+      keys: () => {
+        throw new Error("unexpected keys");
+      },
+    };
+    const store = new KeyValueStore(host, "run-1", () => {});
+
+    let kvSetError: unknown;
+    try {
+      await store.set("k", { a: 1 }, throwingSchema);
+    } catch (error) {
+      kvSetError = error;
+    }
+    expect(setCalled).toBe(false);
+    expect(kvSetError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(kvSetError)).toBe(true);
+    expect(classifyStartError(kvSetError, false, false)).toEqual({
+      kind: "unsent",
+      reason: { kind: "invalidInput" },
+    });
+
+    let kvGetError: unknown;
+    try {
+      await store.get("k", throwingSchema);
+    } catch (error) {
+      kvGetError = error;
+    }
+    expect(kvGetError).toBeInstanceOf(SchemaValidatorFailedError);
+    expect(isLocalValidationError(kvGetError)).toBe(false);
+    expect(classifyStartError(kvGetError, false, false)).toEqual({ kind: "uncertain" });
   });
 
   test("stopRuns preserves finished reports, rejects continuity mismatch, and distinguishes unsent on midway cancel with zero starts or retries", async () => {

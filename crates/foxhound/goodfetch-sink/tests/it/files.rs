@@ -3,36 +3,24 @@
 //! final part on `finish`, part keys carrying the delivery ID and run epoch,
 //! atomic visibility (interrupted writes never appear as parts), valid Export
 //! encoding/compression with Records in number order, and end-to-end S3
-//! delivery through `object_store` against the pinned RustFS container.
+//! delivery through `goodfetch-engine::object_storage` against the pinned
+//! RustFS container.
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 #![expect(
     clippy::disallowed_methods,
-    reason = "integration tests use paused Clock (ADR 0059), and Linux container helpers spawn podman/docker and poll loopback TCP on the real clock"
+    reason = "integration tests use paused Clock (ADR 0059) and Linux container data-dir setup"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "in-memory test destination and loopback TCP readiness probe"
-)]
+#![expect(clippy::disallowed_types, reason = "in-memory test destination")]
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
-#[cfg(target_os = "linux")]
-use std::io::Write as _;
-#[cfg(target_os = "linux")]
-use std::net::TcpStream;
-#[cfg(target_os = "linux")]
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
 
 use flate2::read::GzDecoder;
-#[cfg(target_os = "linux")]
-use futures_util::TryStreamExt as _;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_protocol::foxhound::report::SinkStatus;
@@ -44,16 +32,13 @@ use goodfetch_sink::{
 #[cfg(target_os = "linux")]
 use goodfetch_sink::{ObjectStoreBackend, ObjectStoreDestination};
 #[cfg(target_os = "linux")]
-use goodfetch_test_support::{
-    ContainerState, container_engine, container_logs, container_state, detached_run_args,
-    force_remove_container, published_port, unicode_record,
-};
-#[cfg(target_os = "linux")]
-use object_store::ObjectStoreExt as _;
+use goodfetch_test_support::unicode_record;
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+use crate::containers::{ContainerGuard, HttpProbeMethod, HttpReadiness};
 use crate::run_files::{commit, copy, items, run_file};
 
 const SINK: &str = "lake";
@@ -283,8 +268,7 @@ async fn files_mode_rolls_by_size_and_age_and_hides_interrupted_parts() {
 /// Pinned RustFS container for S3 Files-mode conformance tests (ADR 0043).
 #[cfg(target_os = "linux")]
 struct RustFs {
-    engine: &'static str,
-    container: String,
+    _guard: ContainerGuard,
     endpoint: String,
     _data_dir: TempDir,
 }
@@ -297,13 +281,6 @@ impl RustFs {
     ));
 
     fn start(bucket: &str) -> Self {
-        let engine = container_engine();
-        let pin: toml::Table =
-            toml::from_str(Self::IMAGE_FILE).expect("ci/rustfs/image.toml is valid TOML");
-        let repo = pin["repository"].as_str().unwrap();
-        let digest = pin["digest"].as_str().unwrap();
-        let image = format!("{repo}@{digest}");
-
         let data_dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(data_dir.path().join(bucket)).unwrap();
         let mut perms = std::fs::metadata(data_dir.path()).unwrap().permissions();
@@ -315,9 +292,10 @@ impl RustFs {
         std::os::unix::fs::PermissionsExt::set_mode(&mut bperms, 0o777);
         std::fs::set_permissions(data_dir.path().join(bucket), bperms).unwrap();
 
-        let out = Command::new(engine)
-            .args(detached_run_args(false))
-            .args([
+        let vol_map = format!("{}:/data", data_dir.path().display());
+        let guard = ContainerGuard::spawn(
+            Self::IMAGE_FILE,
+            &[
                 "--user",
                 "0:0",
                 "-p",
@@ -329,51 +307,26 @@ impl RustFs {
                 "-e",
                 "RUSTFS_CHECK_UPDATE=false",
                 "-v",
-            ])
-            .arg(format!("{}:/data", data_dir.path().display()))
-            .arg(&image)
-            .arg("/data")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{engine} cannot start {image}: {}; `ci/rustfs/fetch.sh` pulls it",
-            String::from_utf8_lossy(&out.stderr).trim()
+                &vol_map,
+            ],
+            &["/data"],
         );
-        let container = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let mut guard = Self {
-            engine,
-            container,
-            endpoint: String::new(),
+        let port = guard.published_port("9000/tcp");
+        let path = format!("/{bucket}");
+        guard.wait_http(
+            &HttpReadiness {
+                service: "RustFS",
+                port,
+                method: HttpProbeMethod::Head,
+                path: &path,
+            },
+            |status| (200..500).contains(&status),
+        );
+        Self {
+            _guard: guard,
+            endpoint: format!("http://127.0.0.1:{port}"),
             _data_dir: data_dir,
-        };
-        let port = published_port(engine, &guard.container, "9000/tcp");
-        let host_port = format!("127.0.0.1:{port}");
-        guard.endpoint = format!("http://{host_port}");
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if rustfs_http_ready(&host_port, bucket) {
-                ready = true;
-                break;
-            }
-            if let ContainerState::Exited { exit_code } = container_state(engine, &guard.container)
-            {
-                panic!(
-                    "RustFS container {} exited early (code {exit_code:?}) before serving {host_port}:\n{}",
-                    guard.container,
-                    container_logs(engine, &guard.container)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(
-            ready,
-            "RustFS container did not serve HTTP on {host_port} within 20s:\n{}",
-            container_logs(engine, &guard.container)
-        );
-        guard
     }
 
     fn s3_url(&self, bucket: &str) -> String {
@@ -381,37 +334,6 @@ impl RustFs {
             "s3://goodfetch:goodfetchsecret@{bucket}/crawl?endpoint={}&region=us-east-1&allow_http=true",
             self.endpoint
         )
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn rustfs_http_ready(host_port: &str, bucket: &str) -> bool {
-    let Ok(mut stream) = TcpStream::connect(host_port) else {
-        return false;
-    };
-    let timeout = Some(Duration::from_millis(250));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-    let req = format!("HEAD /{bucket} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0_u8; 128];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| (200..500).contains(&code))
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for RustFs {
-    fn drop(&mut self) {
-        force_remove_container(self.engine, &self.container);
     }
 }
 
@@ -440,8 +362,8 @@ async fn deliver_s3_run(url: String, recs: Vec<Value>, epoch: u64) -> Option<Gua
     .unwrap()
 }
 
-/// End-to-end Files-mode Sink conformance over `object_store`'s S3 driver
-/// against the pinned RustFS container: parts roll by count, final part is
+/// End-to-end Files-mode Sink conformance over `goodfetch-engine::object_storage`'s
+/// S3 driver against the pinned RustFS container: parts roll by count, final part is
 /// written at finish, keys carry delivery ID and epoch, Unicode round-trips
 /// byte for byte, and a zombie copy with an older epoch is fenced out when
 /// conditional writes are supported.
@@ -452,9 +374,8 @@ async fn deliver_s3_run(url: String, recs: Vec<Value>, epoch: u64) -> Option<Gua
 async fn s3_files_mode_conformance_against_rustfs() {
     let rustfs = RustFs::start("goodfetch-sink-test");
     let url = rustfs.s3_url("goodfetch-sink-test");
-    let store = ObjectStoreDestination::from_url(ObjectStoreBackend::S3, SINK, &url, None)
-        .unwrap()
-        .store();
+    let inspect =
+        ObjectStoreDestination::from_url(ObjectStoreBackend::S3, SINK, &url, None).unwrap();
 
     let mut recs = items("s3-", 4);
     let unicode: Value = unicode_record()
@@ -472,14 +393,14 @@ async fn s3_files_mode_conformance_against_rustfs() {
     ));
 
     // Read all parts back directly from RustFS and verify valid Exports in order.
-    let mut part_keys = Vec::new();
-    let mut stream = store.list(None);
-    while let Some(meta) = stream.try_next().await.unwrap() {
-        let key = meta.location.as_ref().to_owned();
-        if key.contains("/part-") {
-            part_keys.push(key);
-        }
-    }
+    let mut part_keys: Vec<String> = inspect
+        .driver()
+        .list_prefix(inspect.bucket(), "")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.contains("/part-"))
+        .collect();
     part_keys.sort();
     assert_eq!(
         part_keys.len(),
@@ -494,11 +415,9 @@ async fn s3_files_mode_conformance_against_rustfs() {
             key.contains("run-1_lake_products_"),
             "missing delivery ID in {key}"
         );
-        let data = store
-            .get(&object_store::path::Path::from(key.as_str()))
-            .await
-            .unwrap()
-            .bytes()
+        let data = inspect
+            .driver()
+            .download_bytes(&inspect.object_location(key))
             .await
             .unwrap();
         round_tripped.extend(decode_jsonl(&data, ExportCompression::Zstd));

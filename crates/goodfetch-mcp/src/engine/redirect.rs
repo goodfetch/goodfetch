@@ -13,10 +13,11 @@ use std::time::Duration;
 use goodfetch_protocol::connection::CancelledBy;
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::Deadline;
+use goodfetch_rpc_client::deadline::{Deadline, redirect_engine_deadline};
 use goodfetch_rpc_client::redirect::{
     GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
 };
+use goodfetch_rpc_client::wire::patch_map_timeout;
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -389,6 +390,7 @@ impl SupervisedEngineCall {
             *redirect_payload,
             self.expiry.as_ref(),
             failure.error,
+            failure.first_dispatched_timeout_ms,
         )
         .await
     }
@@ -397,16 +399,26 @@ impl SupervisedEngineCall {
 async fn wait_redirected(
     cancel_state: &Arc<Mutex<SupervisedCancelState>>,
     guard: &mut SupervisedDropGuard,
-    redirect_payload: SupervisedRedirectPayload,
+    mut redirect_payload: SupervisedRedirectPayload,
     expiry: Option<&ExpiryBudget>,
     original: ErrorObject,
+    first_dispatched_timeout_ms: Option<u64>,
 ) -> Result<Value, ErrorObject> {
-    let HandshakeBudget::Open(call_timeout) =
-        resolve_supervised_handshake_timeout(&redirect_payload, expiry)
-    else {
+    let HandshakeBudget::Open(call_timeout) = resolve_supervised_handshake_timeout(
+        &redirect_payload,
+        expiry,
+        first_dispatched_timeout_ms,
+    ) else {
         let _ = guard.disarm_and_take_temp_link();
         return Err(original);
     };
+    if let Some(reduced_ms) = first_dispatched_timeout_ms {
+        patch_map_timeout(&mut redirect_payload.arguments, reduced_ms);
+    }
+    // Preserve the exact first-dispatched wire timeout already stamped in
+    // `redirect_payload.arguments` instead of re-subtracting task-wakeup
+    // jitter on the single-call temporary link (ADR 0038 / #5219).
+    redirect_payload.meta.timeout_setting = None;
 
     let handshake_cancel = CancellationToken::new();
     {
@@ -468,23 +480,28 @@ enum HandshakeBudget {
 
 /// Resolves whether the continuation is still within its admission-fixed
 /// expiry budget and returns the `call_timeout` for
-/// `RedirectOrchestrator::open_for_run_moved`.
+/// `RedirectOrchestrator::open_for_run_moved`, clamping any reduced
+/// first-dispatched wire timeout against the continuation's remaining expiry.
 fn resolve_supervised_handshake_timeout(
     payload: &SupervisedRedirectPayload,
     expiry: Option<&ExpiryBudget>,
+    first_dispatched_timeout_ms: Option<u64>,
 ) -> HandshakeBudget {
+    let initial_deadline = payload
+        .meta
+        .timeout_setting
+        .and_then(|key| Deadline::from_wire_params(key, payload.arguments.get("timeout")));
+    let (_, explicit_call_timeout) =
+        redirect_engine_deadline(initial_deadline, first_dispatched_timeout_ms);
     match expiry {
         Some(budget) => match budget.remaining() {
-            Some(remaining) => HandshakeBudget::Open(Some(remaining)),
+            Some(remaining) => {
+                let bounded = explicit_call_timeout.map_or(remaining, |ct| remaining.min(ct));
+                HandshakeBudget::Open(Some(bounded))
+            }
             None => HandshakeBudget::Expired,
         },
-        None => HandshakeBudget::Open(
-            payload
-                .meta
-                .timeout_setting
-                .and_then(|key| Deadline::from_wire_params(key, payload.arguments.get("timeout")))
-                .and_then(Deadline::explicit_after),
-        ),
+        None => HandshakeBudget::Open(explicit_call_timeout),
     }
 }
 
@@ -502,8 +519,8 @@ async fn run_on_redirected_link(
 ) -> Result<Value, ErrorObject> {
     let (temp_req_id, temp_reply_rx) = match temp_link.admission.submit(
         &redirect_payload.method,
-        redirect_payload.arguments,
-        redirect_payload.trace,
+        &redirect_payload.arguments,
+        &redirect_payload.trace,
         redirect_payload.meta,
         redirect_payload.progress,
         None,
@@ -511,7 +528,7 @@ async fn run_on_redirected_link(
         Ok(pair) => pair,
         Err(err) => {
             close_disarmed(guard).await;
-            return Err(err);
+            return Err(err.into_error());
         }
     };
 

@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_confinement::deny_list::Places;
 use goodfetch_counted_work::CountedWork;
@@ -28,7 +28,9 @@ use goodfetch_protocol::catalog::{Operation, Product};
 use goodfetch_protocol::connection::{Form, ProductVersion, Surface};
 use goodfetch_protocol::daemon::DaemonToken;
 use goodfetch_protocol::events::EventsSubscribeParams;
-use goodfetch_protocol::group::{ErasureTarget, LeadEpoch, MemberRoute, PlacementRequest};
+use goodfetch_protocol::group::{
+    ErasureTarget, GroupLeadStatus, LeadEpoch, MemberRoute, PlacementRequest,
+};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::live_view::LiveViewScreen;
 use goodfetch_protocol::needs_you::{NeedsYouList, NeedsYouListParams};
@@ -151,18 +153,25 @@ pub trait NotificationDispatcher: Send + Sync {
 /// Boxed future answered by a [`PeerExtensionHandler`].
 pub type PeerExtensionAnswer = Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
 
+/// Typed context passed to a [`PeerExtensionHandler`] on every authenticated
+/// `group.peer.extension` dispatch (ADRs 0054, 0055 and 0087).
+#[derive(Clone)]
+pub struct PeerExtensionContext {
+    /// Authenticated Group member that sent the extension request.
+    pub sender_member: String,
+    /// Lead epoch carried by the authenticated request.
+    pub lead_epoch: LeadEpoch,
+    /// Active Daemon group peer handle for this Group member.
+    pub peer: Arc<dyn GroupPeer>,
+}
+
 /// Handles a contribution-registered Daemon group peer-link extension RPC
 /// (`group.peer.extension`), authenticated by mTLS and fenced by `lead_epoch`
 /// (ADRs 0054, 0055 and 0087).
 pub trait PeerExtensionHandler: Send + Sync {
-    /// Handles one authenticated peer-extension request from `sender_member`
-    /// carrying `lead_epoch` and JSON `payload`.
-    fn handle(
-        &self,
-        sender_member: String,
-        lead_epoch: LeadEpoch,
-        payload: Value,
-    ) -> PeerExtensionAnswer;
+    /// Handles one authenticated peer-extension request with its sender,
+    /// `lead_epoch`, active [`GroupPeer`], and JSON `payload`.
+    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer;
 }
 
 /// Engine handles handed to a [`GroupMembershipHook`] without forming an
@@ -183,11 +192,12 @@ pub struct GroupMembershipContext {
     pub task_starter: crate::tasks::TaskStarter,
 }
 
-/// Engine runtime handles handed to a [`GroupMembershipHook`] immediately
-/// after startup wiring completes, without forming an `EngineContext` or
-/// `Runs` strong reference cycle (ADRs 0054, 0055 and 0087).
+/// Complete typed host bundle handed atomically to a [`GroupMembershipHook`]
+/// once engine startup wiring completes (and refreshed when the Daemon group
+/// peer changes), without forming an `EngineContext` or `Runs` strong
+/// reference cycle (ADRs 0054, 0055 and 0087).
 #[derive(Clone)]
-pub struct GroupRuntimeHandles {
+pub struct GroupHostHandles {
     /// Local Run index (for reading/writing per-domain Wall allowance state).
     pub run_index: RunIndex,
     /// Engine clock.
@@ -196,6 +206,51 @@ pub struct GroupRuntimeHandles {
     pub task_starter: crate::tasks::TaskStarter,
     /// Weak reference to the current Daemon group peer, if already active.
     pub peer: Option<Weak<dyn GroupPeer>>,
+    /// Contributed user stores opened by this engine.
+    stores: Arc<[UserStore]>,
+}
+
+impl GroupHostHandles {
+    /// Constructs a complete typed host bundle (for engine startup and tests).
+    #[must_use]
+    pub fn new(
+        run_index: RunIndex,
+        clock: Clock,
+        task_starter: crate::tasks::TaskStarter,
+        peer: Option<Weak<dyn GroupPeer>>,
+        stores: Vec<UserStore>,
+    ) -> Self {
+        Self {
+            run_index,
+            clock,
+            task_starter,
+            peer,
+            stores: Arc::from(stores),
+        }
+    }
+
+    /// The contributed user store for `kind`, if declared by a contribution.
+    #[must_use]
+    pub fn user_store(&self, kind: &UserStoreKind) -> Option<&UserStore> {
+        self.stores
+            .iter()
+            .find(|store| store.kind().file() == kind.file())
+    }
+}
+
+/// Why a Run is being resumed when [`GroupMembershipHook::prepare_resume`]
+/// runs, so Partition contributions distinguish a Partition `crawl.start`
+/// carrying its own explicit attachment from standalone `run.resume`,
+/// `run.retry_failed`, or startup auto-resume (#5205).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumePurpose {
+    /// A Partition `crawl.start` resuming an interrupted Partition Run or
+    /// Checkpoint, which attaches its Partition forwarder explicitly when
+    /// spawning the resumed driver.
+    PartitionStart,
+    /// Standalone `run.resume`, `run.retry_failed`, `batch.retry`, raw
+    /// `crawl.start`, or Group member startup auto-resume.
+    Standalone,
 }
 
 /// Contribution callback invoked when Daemon group membership changes or when a
@@ -207,22 +262,18 @@ pub trait GroupMembershipHook: Send + Sync {
         &self,
         run_id: &RunId,
         settings: &Resolved,
+        purpose: ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
 
-    /// Bind contributed stores before any peer message or operation can
-    /// arrive. Retain individual store handles for recovery, never the engine
-    /// context; runtime handles arrive in [`Self::bind_runtime`] once startup
-    /// wiring finishes.
-    fn bind_stores(&self, engine: &EngineContext) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Atomically bind the complete typed host bundle (contributed stores,
+    /// runtime handles, and weak group peer) once startup wiring finishes or
+    /// when the Daemon group peer changes. Retain only individual handles,
+    /// never `EngineContext` or `Runs`.
+    fn bind_host(&self, host: GroupHostHandles) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
-    /// Bind runtime handles eagerly immediately after startup wiring finishes,
-    /// or clear them on shutdown when `handles` is `None`. Retain only these
-    /// individual handles, never `EngineContext` or `Runs`.
-    fn bind_runtime(&self, handles: Option<GroupRuntimeHandles>);
-
-    /// Follow the Daemon's peer across startup and shutdown. A membership
-    /// callback's temporary peer is only guaranteed to live for that call.
-    fn bind_peer(&self, peer: Option<Weak<dyn GroupPeer>>);
+    /// Synchronously clear all bound runtime and peer handles on engine
+    /// shutdown so no strong reference cycle survives shutdown.
+    fn unbind_host(&self);
 
     /// Called on the Lead Daemon after a new Group member joins the group.
     fn on_member_added(
@@ -585,9 +636,97 @@ pub(crate) struct LiveViewRelay {
     pub(crate) from_owner: mpsc::Receiver<String>,
 }
 
-/// Shared type-erased slot holding the Daemon's `LiveView` driver once
-/// `daemon::serve` constructs it (avoids an `Arc` cycle back to `EngineContext`).
-pub(crate) type LiveViewSlot = Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>;
+/// Summary of Run handoffs completed during `group.leave` removal drain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GroupRemovalSummary {
+    /// Run IDs handed off and resumed on another Group member.
+    pub(crate) handed_off: Vec<String>,
+    /// Run IDs left checkpointed and still assigned to this Group member.
+    pub(crate) left_checkpointed: Vec<String>,
+    /// Run IDs bound to this machine (ADR 0056) that stayed assigned here.
+    pub(crate) machine_bound: Vec<String>,
+}
+
+/// Typed control interface for a running Daemon group peer link held on
+/// [`EngineContext`] without `Any` downcasting or importing `group` (ADR 0126).
+pub(crate) trait PeerLinkControl: Send + Sync {
+    /// Product version of the running peer link.
+    fn product_version(&self) -> &ProductVersion;
+
+    /// Requires that this Daemon is a confirmed Lead Daemon before acting.
+    fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError>;
+
+    /// Requires that this Lead Daemon may change group membership right now.
+    fn require_membership_change_allowed(&self) -> Result<LeadEpoch, CallError>;
+
+    /// Requires that this Lead Daemon may perform a protected control-state
+    /// action right now (confirmed and reconciled).
+    fn require_protected_action_allowed(&self) -> Result<LeadEpoch, CallError>;
+
+    /// Publishes a protected control-state change and waits until a strict
+    /// majority has durably persisted it (ADR 0055).
+    fn publish_protected_control_store(
+        &self,
+        store_name: String,
+        content: Option<String>,
+        deadline: tokio::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Option<goodfetch_protocol::group::ControlStateSnapshot>,
+                        CallError,
+                    >,
+                > + Send,
+        >,
+    >;
+
+    /// Checks whether this Daemon is currently in a group as its Lead Daemon.
+    fn is_lead_member(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>>;
+
+    /// Retains an encrypted Saved identity write-back on a non-lead Group
+    /// member until a covering Group backup is announced.
+    fn retain_saved_identity_writeback(
+        &self,
+        name: String,
+        sealed_record_base64: String,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, CallError>> + Send>>;
+
+    /// Current Lead Daemon confirmation status (`group.lead`), optionally
+    /// confirming by hand when `confirm` is `true`.
+    fn lead_status(&self, confirm: bool) -> Result<GroupLeadStatus, CallError>;
+
+    /// Closes open links and notifies hooks after a Group member is revoked.
+    fn on_member_removed(&self, member: &str);
+
+    /// Drains live Runs and hands off Checkpoints during `group.leave`.
+    fn drain_and_handoff_for_removal(
+        &self,
+        grace: Duration,
+    ) -> Pin<Box<dyn Future<Output = GroupRemovalSummary> + Send>>;
+
+    /// Takes a consistent Group backup and announces it to Group members.
+    fn take_group_backup(
+        &self,
+        destination: Option<String>,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<goodfetch_protocol::group::GroupBackupTaken, CallError>>
+                + Send,
+        >,
+    >;
+
+    /// Stops role-specific background tasks during peer link shutdown.
+    fn stop_role_tasks(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Serializes Lead Daemon demotion against in-flight promotion-recovery
+    /// writes, marking in-memory leadership demoted while running `work`.
+    fn run_demotion(
+        &self,
+        work: Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
 
 /// One peer-forwarded event whose pre-encoded JSON `data` payload is kept as a
 /// raw JSON slice so forwarding never decodes or re-encodes payloads (ADR 0140's E1).
@@ -629,6 +768,16 @@ pub(crate) trait GroupRouter: Send + Sync {
         run_id: Option<RunId>,
         placement: Option<PlacementRequest>,
     ) -> Pin<Box<dyn Future<Output = Result<RoutedCall, CallError>> + Send>>;
+
+    /// Verifies that this Group member owns `run_id` before starting a
+    /// Run-scoped streaming operation (other than `events.subscribe`).
+    /// Fast-paths locally owned Runs with zero network round trips and answers
+    /// `Err(run_moved)` carrying `advertise_url` when another Group member
+    /// owns `run_id` (ADR 0055).
+    fn verify_streaming_run_ownership(
+        &self,
+        run_id: RunId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
 
     /// Resolves how `events.subscribe` for `run_id` should be served: locally,
     /// redirected to `daemon.advertise_url`, or forwarded over the peer link.
@@ -922,7 +1071,7 @@ pub type CodeSourceWebhookHandler =
 
 struct HeldPeerLink {
     owner: TaskOwner,
-    state: Arc<dyn std::any::Any + Send + Sync>,
+    control: Arc<dyn PeerLinkControl>,
 }
 
 /// What an engine's contexts share behind one pointer, which keeps every
@@ -962,11 +1111,9 @@ struct Held {
     notification_turns: OnceLock<Arc<NotificationTurns>>,
     secrets: DriverSlot,
     local_dispatcher: Mutex<Option<Arc<dyn LocalDispatcher>>>,
-    daemon_dispatch: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     daemon_serves_accounts: AtomicBool,
     daemon_exposed: AtomicBool,
-    runs_handle: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
-    live_view_handle: Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>,
+    has_live_view: AtomicBool,
     websub: Arc<WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
@@ -1076,12 +1223,10 @@ impl EngineContext {
                 trace_page_capturer,
                 notification_turns: OnceLock::new(),
                 secrets,
-                local_dispatcher: Mutex::owned(None, engine_owner.clone()),
-                daemon_dispatch: Mutex::owned(None, engine_owner.clone()),
+                local_dispatcher: Mutex::owned(None, engine_owner),
                 daemon_serves_accounts: AtomicBool::new(false),
                 daemon_exposed: AtomicBool::new(false),
-                runs_handle: Mutex::owned(None, engine_owner.clone()),
-                live_view_handle: Arc::new(Mutex::owned(None, engine_owner)),
+                has_live_view: AtomicBool::new(false),
                 websub,
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
@@ -1483,26 +1628,25 @@ impl EngineContext {
     }
 
     /// Holds `link`, the owner of the tasks of the Daemon group's peer
-    /// link, and its running `state`, in place of the one held before, which
-    /// it cancels.
-    pub(crate) fn hold_peer_link<T: Send + Sync + 'static>(&self, link: TaskOwner, state: Arc<T>) {
-        let before = self
-            .held
-            .peer_link
-            .lock()
-            .replace(HeldPeerLink { owner: link, state });
+    /// link, and its typed `control` handle, in place of the one held before,
+    /// which it cancels.
+    pub(crate) fn hold_peer_link(&self, link: TaskOwner, control: Arc<dyn PeerLinkControl>) {
+        let before = self.held.peer_link.lock().replace(HeldPeerLink {
+            owner: link,
+            control,
+        });
         if let Some(before) = before {
             before.owner.cancel();
         }
     }
 
-    /// The running state of the Daemon group's peer link, if held as `T`.
-    pub(crate) fn peer_link_state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    /// The typed control handle of the running Daemon group's peer link.
+    pub(crate) fn peer_link_control(&self) -> Option<Arc<dyn PeerLinkControl>> {
         self.held
             .peer_link
             .lock()
             .as_ref()
-            .and_then(|held| Arc::clone(&held.state).downcast::<T>().ok())
+            .map(|held| Arc::clone(&held.control))
     }
 
     /// Stops the tasks of the Daemon group's peer link, if an owner of them
@@ -1639,18 +1783,23 @@ impl EngineContext {
         self.held.group_router.lock().clone()
     }
 
-    /// Registers or clears the public Daemon group peer handle (ADR 0054/0087).
-    pub(crate) fn set_group_peer(&self, peer: Option<Arc<dyn GroupPeer>>) {
+    /// Records an initial pre-wired group peer during engine construction
+    /// before [`Self::bind_group_hosts`] delivers the complete host bundle.
+    pub(crate) fn set_initial_group_peer(&self, peer: Arc<dyn GroupPeer>) {
+        *self.held.group_peer.lock() = Some(peer);
+        self.held.in_group.store(true, Ordering::Release);
+    }
+
+    /// Registers or clears the public Daemon group peer handle (ADR 0054/0087)
+    /// and refreshes all [`GroupMembershipHook`] bindings atomically.
+    pub(crate) async fn set_group_peer(&self, peer: Option<Arc<dyn GroupPeer>>) {
         let has_peer = peer.is_some();
-        let weak = peer.as_ref().map(Arc::downgrade);
         *self.held.group_peer.lock() = peer;
-        for hook in self.held.group_membership_hooks.iter() {
-            hook.bind_peer(weak.clone());
-        }
         self.held.in_group.store(
             has_peer || self.held.settings.group_member().is_some(),
             Ordering::Release,
         );
+        self.bind_group_hosts().await;
     }
 
     /// Sets or clears this engine's Group member name in settings and updates
@@ -1739,101 +1888,60 @@ impl EngineContext {
         self.held.daemon_exposed.load(Ordering::Acquire)
     }
 
-    /// Stores the Daemon's dispatch handle (type-erased to avoid a module cycle
-    /// with `composition`) for locally dispatched group-forwarded calls
-    /// (`RpcLocalDispatcher`), cleared by [`Self::clear_runtime_handles`] at
-    /// shutdown.
-    pub(crate) fn set_daemon_dispatch<T: Send + Sync + 'static>(&self, dispatch: Option<Arc<T>>) {
-        *self.held.daemon_dispatch.lock() =
-            dispatch.map(|handle| handle as Arc<dyn std::any::Any + Send + Sync>);
-    }
-
-    /// Returns the Daemon's dispatch handle as `T`, if this engine is serving
-    /// as a Daemon.
-    pub(crate) fn daemon_dispatch<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.held
-            .daemon_dispatch
-            .lock()
-            .as_ref()
-            .and_then(|held| Arc::clone(held).downcast::<T>().ok())
-    }
-
-    /// Stores the engine's `Runs` registry handle for group peer handlers.
-    pub(crate) fn set_runs_handle<T: Send + Sync + 'static>(&self, handle: Option<Arc<T>>) {
-        *self.held.runs_handle.lock() = handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
-    }
-
-    /// Retrieves the engine's `Runs` registry handle as `T`.
-    pub(crate) fn runs_handle<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.held
-            .runs_handle
-            .lock()
-            .as_ref()
-            .and_then(|held| Arc::clone(held).downcast::<T>().ok())
-    }
-
-    /// Stores the Daemon's `LiveView` driver handle for group peer handlers.
-    pub(crate) fn set_live_view_handle<T: Send + Sync + 'static>(&self, handle: Option<Arc<T>>) {
-        *self.held.live_view_handle.lock() =
-            handle.map(|h| h as Arc<dyn std::any::Any + Send + Sync>);
-    }
-
-    /// Retrieves the Daemon's `LiveView` driver handle as `T`.
-    pub(crate) fn live_view_handle<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.held
-            .live_view_handle
-            .lock()
-            .as_ref()
-            .and_then(|held| Arc::clone(held).downcast::<T>().ok())
+    /// Marks whether this engine has a running Daemon Live view driver.
+    pub(crate) fn set_has_live_view(&self, active: bool) {
+        self.held.has_live_view.store(active, Ordering::Release);
     }
 
     /// Whether this engine has a running Live view driver (true on a Daemon,
     /// false on an Attached engine).
     pub fn has_live_view(&self) -> bool {
-        self.held.live_view_handle.lock().is_some()
+        self.held.has_live_view.load(Ordering::Acquire)
     }
 
-    /// Returns a shared slot handle for reading the Daemon's `LiveView` once
-    /// `daemon::serve` initializes it, without creating an `Arc` cycle back to
-    /// [`EngineContext`].
-    pub(crate) fn live_view_slot(&self) -> LiveViewSlot {
-        Arc::clone(&self.held.live_view_handle)
-    }
-
-    /// Eagerly binds engine runtime handles onto every registered
-    /// [`GroupMembershipHook`] immediately after startup wiring completes
-    /// (ADRs 0054, 0055 and 0087).
-    pub(crate) fn bind_group_runtime_handles(&self) {
+    /// Assembles the complete typed host bundle delivered to registered
+    /// [`GroupMembershipHook`] implementations.
+    pub(crate) fn group_host_handles(&self) -> GroupHostHandles {
         let peer = self.held.group_peer.lock().as_ref().map(Arc::downgrade);
-        let handles = GroupRuntimeHandles {
-            run_index: self.run_index().clone(),
-            clock: self.clock(),
-            task_starter: self.task_starter().clone(),
+        GroupHostHandles::new(
+            self.run_index().clone(),
+            self.clock(),
+            self.task_starter().clone(),
             peer,
-        };
+            self.stores.contributed.clone(),
+        )
+    }
+
+    /// Atomically binds the complete typed host bundle onto every registered
+    /// [`GroupMembershipHook`] once startup wiring finishes or when the Daemon
+    /// group peer changes (ADRs 0054, 0055 and 0087).
+    pub(crate) async fn bind_group_hosts(&self) {
+        if self.held.group_membership_hooks.is_empty() {
+            return;
+        }
+        let handles = self.group_host_handles();
         for hook in self.held.group_membership_hooks.iter() {
-            hook.bind_runtime(Some(handles.clone()));
+            hook.bind_host(handles.clone()).await;
         }
     }
 
-    /// Clears the runtime handles (`group_router`, `local_dispatcher`,
-    /// `runs_handle`, `live_view_handle`, `erasure`, `peer_link`, and ledger
+    /// Clears the runtime handles (`group_router`, `group_peer`,
+    /// `local_dispatcher`, `has_live_view`, `erasure`, `peer_link`, and ledger
     /// group authority) when an engine shuts down so no `Arc` cycle keeps
     /// `Runs`, `Events`, `Peering`, or `EngineContext` alive past shutdown.
     pub(crate) fn clear_runtime_handles(&self) {
         self.held.has_group_router.store(false, Ordering::Release);
+        self.held.has_live_view.store(false, Ordering::Release);
         *self.held.group_router.lock() = None;
         *self.held.group_peer.lock() = None;
         *self.held.local_dispatcher.lock() = None;
-        *self.held.daemon_dispatch.lock() = None;
-        *self.held.runs_handle.lock() = None;
-        *self.held.live_view_handle.lock() = None;
         *self.held.erasure.lock() = None;
-        *self.held.peer_link.lock() = None;
+        if let Some(held) = self.held.peer_link.lock().take() {
+            held.owner.cancel();
+        }
         self.ledger().set_authority(None);
         for hook in self.held.group_membership_hooks.iter() {
-            hook.bind_peer(None);
-            hook.bind_runtime(None);
+            hook.unbind_host();
         }
     }
 

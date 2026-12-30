@@ -6,6 +6,8 @@
 //! with `closed` before it is sent, and a reply that says the Run
 //! ended notes it, which `close()` and the handle's drop read (ADR 0078).
 
+mod settlement;
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -22,8 +24,8 @@ use goodfetch_protocol::run::{
     Checkpoint as WireCheckpoint, Lifecycle, RUN_ABORT, RunAbortParams, RunId, RunReport,
 };
 use goodfetch_protocol::run_trace::RunTrace as WireRunTrace;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 
 use crate::call::{After, Call, Note, Query};
@@ -177,32 +179,23 @@ impl<Id> Host<Id> {
     }
 
     /// What settles after a Run call finishes, if anything: ending calls
-    /// (`run.finish`, `run.stop`, `run.abort`) save any armed Daemon Response
-    /// recording on both `Ok` and `Err` outcomes (ADRs 0105 and 0116), while
-    /// `run.report` saves only on an `Ok` reply whose `lifecycle` is ended.
+    /// (`run.finish`, `run.stop`, `run.abort`, `run.report`, `crawl.serve`)
+    /// disarm and publish any armed Daemon Response recording only when the
+    /// settled outcome confirms Run `Lifecycle` termination (ADR 0102).
     fn on_settled(&self, method: &str) -> Option<After> {
-        if self.value.is_some() {
+        if self.value.is_some() || !settlement::is_recording_ending_method(method) {
             return None;
         }
-        if matches!(method, "run.finish" | "run.stop" | "run.abort") {
-            let run = Arc::clone(&self.run);
-            Some(Box::new(move |outcome| {
-                Box::pin(async move { run.save_recording_on_end(outcome).await })
-            }))
-        } else if method == "run.report" {
-            let run = Arc::clone(&self.run);
-            Some(Box::new(move |outcome| {
-                Box::pin(async move {
-                    if outcome.as_ref().is_ok_and(says_ended) {
-                        run.save_recording_on_end(outcome).await
-                    } else {
-                        outcome
-                    }
-                })
-            }))
-        } else {
-            None
-        }
+        let run = Arc::clone(&self.run);
+        Some(Box::new(move |outcome| {
+            Box::pin(async move {
+                if settlement::confirms_run_ended(&outcome) {
+                    run.save_recording_on_end(outcome).await
+                } else {
+                    outcome
+                }
+            })
+        }))
     }
 
     /// The raw call of `operation` on the handle's value (ADR 0099), of
@@ -458,14 +451,6 @@ impl<Id> ConnectionHost<Id> {
             Some(value),
         )
     }
-}
-
-/// Whether `reply` reports a Run `lifecycle` other than `running`.
-fn says_ended(reply: &Value) -> bool {
-    reply
-        .get("lifecycle")
-        .and_then(|lifecycle| Lifecycle::deserialize(lifecycle).ok())
-        .is_some_and(|lifecycle| lifecycle != Lifecycle::Running)
 }
 
 /// Whether the value `value` names in `run`, or the Run itself when it
@@ -768,7 +753,14 @@ impl HeldRun {
         interest: Interest,
         build: Box<dyn Fn(Value) -> Result<T, Error> + Send + Sync>,
     ) -> EventStream<T> {
-        EventStream::published(self.connection.published(), method, params, interest, build)
+        EventStream::published(
+            self.connection.published(),
+            Some(self.run_id.clone()),
+            method,
+            params,
+            interest,
+            build,
+        )
     }
 
     fn open_close<P: Serialize + Send + 'static>(
@@ -843,7 +835,7 @@ impl HeldRun {
     /// On a write failure, records a `RunWarning` on the ended Run best-effort
     /// (ADR 0116). On a failed Run (`outcome` is `Err`), attempts the write and
     /// logs any write error while keeping the Run's own error (ADR 0105).
-    async fn save_recording_on_end(&self, outcome: Result<Value, Error>) -> Result<Value, Error> {
+    async fn save_recording_on_end<T>(&self, outcome: Result<T, Error>) -> Result<T, Error> {
         let Some(path) = self.take_record_path() else {
             return outcome;
         };
@@ -870,62 +862,68 @@ impl HeldRun {
     }
 
     /// Closes the Run for every handle, as [`crate::Run::close`] says: it
-    /// is closed at once, and the future sends its abort if it still ran
-    /// and is not detached, streaming any Daemon recording once ended.
-    pub(crate) fn close(&self) -> impl Future<Output = Result<(), Error>> + Send + 'static {
+    /// is closed at once; a non-detached Run that already ended publishes any
+    /// still-armed Daemon recording once without sending `run.abort`, while a
+    /// non-detached running Run sends `run.abort` and publishes only when
+    /// `run.abort` confirms termination (ADR 0102).
+    pub(crate) fn close(
+        self: &Arc<Self>,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static {
         let was = std::mem::replace(&mut *self.lock(), State::Closed);
-        let stops = was == State::Running && !self.detached;
-        let record_path = stops.then(|| self.take_record_path()).flatten();
-        let connection = self.connection.clone();
-        let run_id = self.run_id.clone();
-        let abort = stops.then(|| {
-            let params = RunAbortParams {
-                run_id: self.run_id.clone(),
-                forwarded: false,
-            };
-            self.connection
-                .call::<RunReport>(RUN_ABORT.name, &params)
-                .timeout(close_timeout())
-        });
+        let run = Arc::clone(self);
         async move {
-            let Some(abort) = abort else {
+            if run.detached {
                 return Ok(());
-            };
-            let result = match abort.await {
-                Ok(_) => Ok(()),
-                // The Connection's close ends the Run's work with it.
-                Err(error) if error.is_ended_by_close() => Ok(()),
-                Err(error) => Err(error),
-            };
-            if let Some(path) = record_path {
-                let saved =
-                    crate::run_copies::save_recording_and_report(&connection, &run_id, &path).await;
-                return match result {
-                    Ok(()) => {
-                        saved?;
-                        Ok(())
-                    }
-                    Err(run_error) => {
-                        if let Err(write_error) = saved {
-                            tracing::warn!(
-                                target: logging::CLIENT,
-                                %run_id,
-                                %write_error,
-                                "could not write Response recording after Run abort failure"
-                            );
-                        }
-                        Err(run_error)
-                    }
-                };
             }
-            result
+            match was {
+                State::Closed => Ok(()),
+                State::Ended => {
+                    if run.connection.is_closed() {
+                        Ok(())
+                    } else {
+                        match run.save_recording_on_end(Ok(())).await {
+                            Err(error) if error.is_ended_by_close() => Ok(()),
+                            other => other,
+                        }
+                    }
+                }
+                State::Running => {
+                    let params = RunAbortParams {
+                        run_id: run.run_id.clone(),
+                        forwarded: false,
+                    };
+                    let abort_outcome = run
+                        .connection
+                        .call::<RunReport>(RUN_ABORT.name, &params)
+                        .timeout(close_timeout())
+                        .await;
+                    match abort_outcome {
+                        // The Connection's close ends the Run's work with it.
+                        Err(error) if error.is_ended_by_close() => Ok(()),
+                        Ok(report) => {
+                            if settlement::is_ended_lifecycle(report.lifecycle) {
+                                run.save_recording_on_end(Ok(())).await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(error) => {
+                            if settlement::confirms_run_ended_error(&error) {
+                                run.save_recording_on_end(Err(error)).await
+                            } else {
+                                Err(error)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// Notes that the Run ended when `reply` says so: a Run report or a
     /// progress whose `lifecycle` is no longer `running`.
     fn note(&self, reply: &Value) {
-        if says_ended(reply) {
+        if settlement::says_ended(reply) {
             let mut state = self.lock();
             if *state == State::Running {
                 *state = State::Ended;

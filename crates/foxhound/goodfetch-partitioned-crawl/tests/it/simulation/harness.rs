@@ -32,7 +32,8 @@ use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::{
     AdoptPeerClient, CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
-    GroupMembershipHook, GroupPeer, Identity, PeerExtensionHandler, RunAdoptHook, RunIndex,
+    GroupMembershipHook, GroupPeer, Identity, PeerExtensionContext, PeerExtensionHandler,
+    RunAdoptHook, RunIndex,
 };
 use goodfetch_memory_site::{MemorySite, Page};
 use goodfetch_partitioned_crawl::forwarding::PEER_FORWARD_LINKS;
@@ -87,6 +88,8 @@ impl Default for HandlePlan {
 }
 
 pub(super) type HandleCallback = Arc<dyn Fn(&str, &Value) -> HandlePlan + Send + Sync>;
+pub(super) type ExtraCallsCallback =
+    Arc<dyn Fn(&str, &Value) -> Vec<(String, Value)> + Send + Sync>;
 pub(super) type HandleGate =
     Arc<dyn Fn(&str, &Value) -> Option<Arc<tokio::sync::Notify>> + Send + Sync>;
 pub(super) type FetchObserver = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
@@ -119,6 +122,8 @@ struct ClusterInner {
     forward_retries: u64,
     last_forward_err: Option<String>,
     handler: HandleCallback,
+    extra_calls: Option<ExtraCallsCallback>,
+    environment: BTreeMap<String, String>,
     handle_gate: Option<HandleGate>,
     on_start_handle: Option<FetchObserver>,
     on_end_handle: Option<FetchObserver>,
@@ -154,6 +159,8 @@ impl SimCluster {
                 forward_retries: 0,
                 last_forward_err: None,
                 handler,
+                extra_calls: None,
+                environment: BTreeMap::new(),
                 handle_gate: None,
                 on_start_handle: None,
                 on_end_handle: None,
@@ -161,6 +168,38 @@ impl SimCluster {
                 local_starters: BTreeMap::new(),
             })),
         }
+    }
+
+    pub(super) fn with_extra_calls(self, hook: ExtraCallsCallback) -> Self {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.extra_calls = Some(hook);
+        }
+        self
+    }
+
+    pub(super) fn with_environment(self, environment: BTreeMap<String, String>) -> Self {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.environment = environment;
+        }
+        self
+    }
+
+    fn extra_calls(&self) -> Option<ExtraCallsCallback> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extra_calls
+            .clone()
+    }
+
+    fn environment(&self) -> BTreeMap<String, String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .environment
+            .clone()
     }
 
     pub(super) fn with_handle_gate(self, gate: HandleGate) -> Self {
@@ -361,16 +400,20 @@ pub(super) struct SimGroupPeer {
     owner: Arc<TaskOwner>,
     cluster: SimCluster,
     extensions: OnceLock<Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>>,
+    self_peer: OnceLock<std::sync::Weak<Self>>,
 }
 
 impl SimGroupPeer {
-    pub(super) fn new(member: &str, owner: TaskOwner, cluster: SimCluster) -> Self {
-        Self {
+    pub(super) fn new(member: &str, owner: TaskOwner, cluster: SimCluster) -> Arc<Self> {
+        let peer = Arc::new(Self {
             member: member.to_owned(),
             owner: Arc::new(owner),
             cluster,
             extensions: OnceLock::new(),
-        }
+            self_peer: OnceLock::new(),
+        });
+        let _ = peer.self_peer.set(Arc::downgrade(&peer));
+        peer
     }
 
     pub(super) fn set_extensions(
@@ -378,6 +421,13 @@ impl SimGroupPeer {
         extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     ) {
         let _ = self.extensions.set(extensions);
+    }
+
+    fn peer_handle(&self) -> Arc<dyn GroupPeer> {
+        self.self_peer
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .expect("invariant: SimGroupPeer self_peer set at construction")
     }
 
     async fn dispatch_local_extension(
@@ -392,7 +442,12 @@ impl SimGroupPeer {
                 format!("unknown peer extension `{method}` on `{}`", self.member),
             ));
         };
-        handler.handle(sender, LeadEpoch::new(1), payload).await
+        let context = PeerExtensionContext {
+            sender_member: sender,
+            lead_epoch: LeadEpoch::new(1),
+            peer: self.peer_handle(),
+        };
+        handler.handle(context, payload).await
     }
 }
 
@@ -435,6 +490,7 @@ impl GroupPeer for SimGroupPeer {
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
         if member == self.member {
             let local_ext = self.extensions.get().cloned();
+            let peer = self.peer_handle();
             let sender = self.member.clone();
             let target = member;
             let is_forward = extension_method == PEER_FORWARD_LINKS;
@@ -454,7 +510,12 @@ impl GroupPeer for SimGroupPeer {
                         format!("unknown local peer extension `{extension_method}`"),
                     ));
                 };
-                let res = handler.handle(sender, LeadEpoch::new(1), payload).await;
+                let context = PeerExtensionContext {
+                    sender_member: sender,
+                    lead_epoch: LeadEpoch::new(1),
+                    peer,
+                };
+                let res = handler.handle(context, payload).await;
                 if fault == Some(PeerExtensionFault::DropReplyAfterExec) {
                     return Err(internal_err(format!(
                         "injected dropped reply after `{extension_method}` executed"
@@ -713,7 +774,7 @@ pub(super) async fn unary_member_rpc(
 /// Calls `crawl.start` on `member` over `transport` and keeps the Connection
 /// alive in a background task on `owner` to serve every `crawl_request.handle`
 /// callback through the real `goodfetch-crawl` delivery loop.
-async fn start_member_crawl_rpc(
+pub(super) async fn start_member_crawl_rpc(
     owner: &TaskOwner,
     member: &str,
     params: Value,
@@ -821,6 +882,7 @@ fn spawn_crawl_handle_loop(
     mut write: goodfetch_engine::transport::ConnectionWriter,
 ) {
     let handler = cluster.handler();
+    let extra_calls = cluster.extra_calls();
     let handle_gate = cluster.handle_gate();
     let (on_start, on_end) = cluster.observers();
     owner.spawn(async move {
@@ -900,6 +962,35 @@ fn spawn_crawl_handle_loop(
                         == Some("crawl_request.handle")
                     {
                         pending_handles.push_back(reply_val);
+                    }
+                }
+            }
+            if let Some(ref extra_hook) = extra_calls {
+                for (method, params) in extra_hook(&member_owned, &req_params) {
+                    let cid = next_call_id;
+                    next_call_id += 1;
+                    let _ = send_json_line(
+                        &mut write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": cid,
+                            "method": method,
+                            "params": params,
+                        }),
+                    )
+                    .await;
+                    while let Ok(Some(reply_raw)) = lines.next_line().await {
+                        let Ok(reply_val) = serde_json::from_str::<Value>(&reply_raw) else {
+                            continue;
+                        };
+                        if reply_val.get("id") == Some(&json!(cid)) {
+                            break;
+                        }
+                        if reply_val.get("method").and_then(Value::as_str)
+                            == Some("crawl_request.handle")
+                        {
+                            pending_handles.push_back(reply_val);
+                        }
                     }
                 }
             }
@@ -1041,11 +1132,7 @@ pub(super) async fn start_member_host_with_storage(
         None
     };
 
-    let peer = Arc::new(SimGroupPeer::new(
-        member,
-        host.owner().child(),
-        cluster.clone(),
-    ));
+    let peer = SimGroupPeer::new(member, host.owner().child(), cluster.clone());
     let (local_tx, mut local_rx) = tokio::sync::mpsc::unbounded_channel::<(
         Value,
         tokio::sync::oneshot::Sender<Result<Value, CallError>>,
@@ -1163,7 +1250,11 @@ pub(super) async fn start_member_host_with_storage(
         run_state_location,
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions::default(),
-        environment: BTreeMap::new(),
+        environment: cluster
+            .environment()
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
         keychain: Keychain::absent(),
     };
     let daemon_drain = host.owner().child();

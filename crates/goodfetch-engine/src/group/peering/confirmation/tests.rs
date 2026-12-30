@@ -15,9 +15,9 @@ use goodfetch_protocol::group::{
 use goodfetch_test_support::real_time_runtime;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::super::loopback::{clock_at, closed_address, identity, lead, now};
+use super::super::Peering;
+use super::super::loopback::{LoopbackPeerServices, clock_at, closed_address, identity, lead, now};
 use super::super::wire::ask_peer;
-use super::super::{PeerServices, Peering};
 use crate::group::CERTIFICATE_LIFETIME;
 use crate::group::identity::KeptIdentity;
 use crate::group::store;
@@ -155,7 +155,7 @@ async fn serving_member(
             initial_epoch,
             Vec::new(),
             clock,
-            PeerServices::default(),
+            LoopbackPeerServices::default(),
         )
         .unwrap(),
     );
@@ -233,9 +233,9 @@ fn peering_outbound_rpc_uses_settings_peer_opening_timeout() {
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap();
@@ -292,7 +292,7 @@ fn a_group_member_durably_records_a_higher_lead_epoch_across_restarts() {
                 reloaded_epoch,
                 Vec::new(),
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -353,7 +353,7 @@ fn a_restarting_three_member_lead_daemon_confirms_by_majority_once_one_peer_answ
                 LeadEpoch::new(1),
                 members,
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -402,7 +402,7 @@ fn a_restarting_lead_daemon_is_fenced_when_a_peer_holds_a_higher_epoch() {
                 LeadEpoch::new(1),
                 members,
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -453,7 +453,7 @@ fn operator_confirmation_unblocks_an_isolated_lead_daemon() {
                 LeadEpoch::new(1),
                 members,
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -575,7 +575,7 @@ fn a_stalling_peer_does_not_block_majority_confirmation() {
                 LeadEpoch::new(1),
                 members,
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -654,7 +654,7 @@ fn confirm_majority_retries_recovering_peer_while_another_peer_stalls() {
                 LeadEpoch::new(1),
                 Vec::new(),
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -686,7 +686,7 @@ fn confirm_majority_retries_recovering_peer_while_another_peer_stalls() {
                 LeadEpoch::new(1),
                 members,
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -755,7 +755,7 @@ async fn serving_member_at(
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices::default(),
+            LoopbackPeerServices::default(),
         )
         .unwrap(),
     );
@@ -802,7 +802,7 @@ fn a_concurrent_fencing_peer_never_desyncs_memory_from_sqlite() {
                 LeadEpoch::new(1),
                 Vec::new(),
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -830,7 +830,7 @@ fn a_concurrent_fencing_peer_never_desyncs_memory_from_sqlite() {
                 LeadEpoch::new(1),
                 members,
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );
@@ -981,7 +981,7 @@ fn confirm_majority_reloads_renewed_identity_after_renew_at() {
                 LeadEpoch::new(1),
                 members,
                 clock,
-                PeerServices::default(),
+                LoopbackPeerServices::default(),
             )
             .unwrap(),
         );

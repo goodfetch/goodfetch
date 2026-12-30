@@ -199,15 +199,18 @@ pub struct ErrorResponse {
 }
 
 /// A failure on the wire (ADR 0038).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorObject {
     /// One of JSON-RPC's predefined codes for a protocol failure; otherwise
     /// the numeric class of the Error code's group, from −32000 to −32099.
+    #[schemars(extend("arrived_in" = "0.1"))]
     pub code: i32,
     /// What went wrong, for people; never matched on.
+    #[schemars(extend("arrived_in" = "0.1"))]
     pub message: String,
     /// The Error code and its details.
+    #[schemars(extend("arrived_in" = "0.1"))]
     pub data: ErrorData,
 }
 
@@ -244,11 +247,13 @@ impl ErrorObject {
 
 /// What a failure's `data` holds: its Error code, whether the same call may
 /// succeed when made again, and the code's own details.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ErrorData {
     /// The Error code, or the name of the protocol failure.
+    #[schemars(extend("arrived_in" = "0.1"))]
     pub code: String,
     /// Whether the same call may succeed when made again.
+    #[schemars(extend("arrived_in" = "0.1"))]
     pub retryable: bool,
     /// The code's details, such as `fix`.
     #[serde(flatten, deserialize_with = "deserialize_plain_map")]

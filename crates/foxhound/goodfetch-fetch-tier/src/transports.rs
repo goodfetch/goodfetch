@@ -73,8 +73,8 @@
 //! keeps a name's answer for its TTL, so a host is looked up once, but
 //! forgets the answer of one whose every address failed to connect, so the
 //! next connection asks again (RFC 8305 section 9), as the engine's
-//! `http_client::connect` does: the proxy's name through a proxy, else the
-//! host's.
+//! `http_client::race_addresses` and `LocalBinding::forget` do: the proxy's
+//! name through a proxy, else the host's.
 //!
 //! Size: one standard HTTP transport ([`Reqwest`], backed by direct
 //! `hyper-util`), with its clients per client-certificate scope, its
@@ -242,14 +242,6 @@ impl LocalSource {
             families.push(IpFamily::Ipv6);
         }
         families
-    }
-
-    /// Its address of `family`.
-    fn address(&self, family: IpFamily) -> Option<IpAddr> {
-        match family {
-            IpFamily::Ipv4 => self.ipv4.map(IpAddr::V4),
-            IpFamily::Ipv6 => self.ipv6.map(IpAddr::V6),
-        }
     }
 }
 
@@ -1628,15 +1620,15 @@ pub(crate) struct BridgeUpstream {
     pub(crate) addresses: AddressCheck,
     local: Option<LocalSource>,
     device: goodfetch_engine::local_addresses::Device,
+    delays: Delays,
     trust: SharedTrust,
     client_certificates: Option<ClientCertificates>,
 }
 
 impl BridgeUpstream {
-    /// Connects TCP to the first of `addresses` on `port` within `deadline` on
-    /// `clock`, binding the Session's local address and interface device when
-    /// configured. Skips addresses whose IP family the Session holds no local
-    /// address for.
+    /// Races pre-judged `addresses` on `port` under RFC 8305 Happy Eyeballs
+    /// within one shared `deadline` on `clock`, delegating socket options and
+    /// dialing to [`goodfetch_engine::http_client::race_addresses`].
     #[expect(
         clippy::disallowed_types,
         reason = "the light-browser bridge opens its upstream TCP sockets through this helper (ADR 0060)"
@@ -1648,22 +1640,24 @@ impl BridgeUpstream {
         clock: &Clock,
         deadline: std::time::Duration,
     ) -> Option<tokio::net::TcpStream> {
-        for address in addresses {
-            let family = family_of(*address);
-            if let Some(local) = &self.local
-                && local.address(family).is_none()
-            {
-                continue;
-            }
-            let bind = self.local.as_ref().and_then(|local| local.address(family));
-            let connecting = connect::attempt(SocketAddr::new(*address, port), bind, &self.device);
-            if let Some(Ok(stream)) =
-                goodfetch_page::relay_deadlines::within_or_none(clock, deadline, connecting).await
-            {
-                return Some(stream);
-            }
-        }
-        None
+        let targets: Vec<SocketAddr> = addresses
+            .iter()
+            .map(|address| SocketAddr::new(*address, port))
+            .collect();
+        let options = connect::dial_options(self.local.as_ref(), &self.device);
+        goodfetch_page::relay_deadlines::within_or_none(
+            clock,
+            deadline,
+            goodfetch_engine::http_client::race_addresses(
+                "",
+                &targets,
+                *clock,
+                self.delays,
+                &options,
+            ),
+        )
+        .await
+        .and_then(|outcome| outcome.ok().map(|won| won.connection))
     }
 
     /// Opens a TLS stream to `host` over `addresses`:`port`, applying the same

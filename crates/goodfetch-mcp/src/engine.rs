@@ -6,8 +6,10 @@
 
 mod actor;
 mod admission;
+mod handle;
 mod redirect;
 mod sequence;
+mod subscription;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,8 +21,8 @@ use std::time::Duration;
 use actor::{Actor, build_hello_params, hello_timeout_map};
 pub(crate) use admission::invalid_params_error;
 use admission::{
-    Admission, CallFailure, CancelReply, cancelled_call_error, connection_closed_error,
-    validate_bounds,
+    Admission, CallFailure, CancelReply, SubmitError, cancelled_call_error,
+    connection_closed_error, validate_bounds,
 };
 pub use admission::{CallMeta, EngineLinkBounds};
 use goodfetch_protocol::catalog::Product;
@@ -29,7 +31,7 @@ use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_protocol::run::HumanPause;
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::Deadline;
+use goodfetch_rpc_client::deadline::{Deadline, redirect_engine_deadline};
 pub use goodfetch_rpc_client::error::RedirectDialError;
 pub use goodfetch_rpc_client::redirect::{
     BoxedRead, BoxedWrite, DialFuture, RedirectDialer, SharedRedirectDialer,
@@ -37,7 +39,9 @@ pub use goodfetch_rpc_client::redirect::{
 use goodfetch_rpc_client::redirect::{
     GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
 };
+use goodfetch_rpc_client::wire::patch_map_timeout;
 use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
+pub(crate) use handle::{AcquiredLink, EngineLinkHandle, HandleCallError, LinkLossCallback};
 pub use redirect::{ExpiryBudget, SupervisedCancelHandle, SupervisedEngineCall};
 use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard, TrackerCloseGuard};
 use sequence::{CallOutcome, SequenceSpec};
@@ -109,7 +113,7 @@ impl fmt::Debug for EngineLinkConfig {
 }
 
 /// Errors opening or shutting down an [`EngineLink`].
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum EngineLinkError {
     /// The engine refused `hello` or local connection bounds were invalid.
     #[error("engine refused hello: {}", .0.message)]
@@ -117,6 +121,56 @@ pub enum EngineLinkError {
     /// The underlying transport closed or failed during handshake.
     #[error("engine connection failed: {0}")]
     Transport(String),
+}
+
+impl EngineLinkError {
+    /// Projects this link-open error into a JSON-RPC [`ErrorObject`] for
+    /// `tools/call` responses: [`Self::Refused`] preserves the engine's exact
+    /// [`ErrorObject`], while [`Self::Transport`] maps to canonical
+    /// `connection_lost` (`retryable: true`).
+    #[must_use]
+    pub fn into_error_object(self) -> ErrorObject {
+        match self {
+            Self::Refused(error) => error,
+            Self::Transport(message) => connection_closed_error(&message),
+        }
+    }
+}
+
+/// Internal call outcome error distinguishing strictly pre-send rejection
+/// (`unsent`, eligible for at most one transparent reconnect) from any
+/// terminal error (including queued or in-flight `connection_lost`).
+pub(crate) enum LinkCallError {
+    ClosedPreSend {
+        error: ErrorObject,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+    },
+    Terminal(ErrorObject),
+}
+
+impl LinkCallError {
+    fn from_submit(err: SubmitError) -> Self {
+        match err {
+            SubmitError::ClosedPreSend { error, progress } => {
+                Self::ClosedPreSend { error, progress }
+            }
+            SubmitError::Rejected(error) => Self::Terminal(error),
+        }
+    }
+
+    pub(crate) fn into_error(self) -> ErrorObject {
+        match self {
+            Self::ClosedPreSend { error, .. } | Self::Terminal(error) => error,
+        }
+    }
+}
+
+enum LinkCallFailure {
+    ClosedPreSend {
+        error: ErrorObject,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+    },
+    Terminal(CallFailure),
 }
 
 /// Async factory that opens one fresh [`EngineLink`] per MCP session so each
@@ -317,7 +371,14 @@ impl EngineLink {
         let (wake_tx, wake_rx) = mpsc::channel(1);
         // Request ID 1 is reserved for `hello` and 2 for `events.subscribe`;
         // admitted tool calls start at 3.
-        let admission = Admission::new(validated, queued_unwritten, writer_unwritten, wake_tx, 3);
+        let admission = Admission::new(
+            validated,
+            queued_unwritten,
+            writer_unwritten,
+            wake_tx,
+            3,
+            tokio::runtime::Handle::current(),
+        );
         let tasks = TaskTracker::new();
         let (hello_tx, hello_rx) = oneshot::channel();
 
@@ -327,6 +388,7 @@ impl EngineLink {
             wake_rx,
             tasks.clone(),
             CancellationToken::new(),
+            redirect.clone(),
         );
         tasks.spawn(actor.run(read_half, write_half, writes, writer_rx, hello_tx));
 
@@ -360,7 +422,14 @@ impl EngineLink {
         let (writes, writer_rx) = write_queue();
         let writer_unwritten = writes.unwritten();
         let (wake_tx, wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(bounds, queued_unwritten, writer_unwritten, wake_tx, 3);
+        let admission = Admission::new(
+            bounds,
+            queued_unwritten,
+            writer_unwritten,
+            wake_tx,
+            3,
+            tokio::runtime::Handle::current(),
+        );
         if shared_across_callers {
             admission.mark_shared_across_callers();
         }
@@ -370,6 +439,7 @@ impl EngineLink {
             wake_rx,
             tasks.clone(),
             CancellationToken::new(),
+            None,
         );
         tasks.spawn(actor.run_greeted(
             greeted.reader,
@@ -394,6 +464,18 @@ impl EngineLink {
             .get(setting_key)
             .and_then(|limit| limit.value.as_u64())
             .filter(|&ms| ms >= 1)
+    }
+
+    /// Returns whether this link has already been closed or disconnected.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.admission.is_closed()
+    }
+
+    /// Registers a one-shot callback fired outside the admission mutex when
+    /// this link closes, or immediately if it is already closed.
+    pub(super) fn set_on_lost(&self, callback: impl FnOnce() + Send + 'static) {
+        self.admission.set_on_closed(Box::new(callback));
     }
 
     /// Marks this link as shared across independent callers so untargeted
@@ -421,8 +503,49 @@ impl EngineLink {
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         meta: CallMeta,
     ) -> Result<SupervisedEngineCall, ErrorObject> {
-        // Clone payload and progress sender ONLY when a redirect dialer is
-        // configured so non-redirecting links incur zero extra allocations.
+        let redirect_progress = self.redirect.as_ref().and_then(|_| progress.clone());
+        let (req_id, reply_rx) = self
+            .admission
+            .submit(method, &arguments, &trace, meta, progress, None)
+            .map_err(SubmitError::into_error)?;
+        let redirect = self.redirect.as_ref().map(|context| {
+            Box::new(SupervisedRedirectPayload {
+                context: Arc::clone(context),
+                shared_across_callers: self.admission.is_shared_across_callers(),
+                method: method.to_owned(),
+                arguments,
+                trace,
+                progress: redirect_progress,
+                meta,
+            })
+        });
+        Ok(SupervisedEngineCall::new(
+            req_id,
+            Arc::clone(&self.admission),
+            reply_rx,
+            redirect,
+        ))
+    }
+
+    /// Internal variant of [`Self::start_supervised_call`] that borrows
+    /// `arguments` and `trace` and distinguishes strictly pre-send link
+    /// closure ([`LinkCallError::ClosedPreSend`]) from terminal errors.
+    pub(crate) fn start_supervised_call_typed(
+        &self,
+        method: &str,
+        arguments: &Map<String, Value>,
+        trace: &TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        meta: CallMeta,
+    ) -> Result<SupervisedEngineCall, LinkCallError> {
+        let redirect_progress = self.redirect.as_ref().and_then(|_| progress.clone());
+        let (req_id, reply_rx) = self
+            .admission
+            .submit(method, arguments, trace, meta, progress, None)
+            .map_err(LinkCallError::from_submit)?;
+        // Clone payload ONLY after submission succeeds and ONLY when a
+        // redirect dialer is configured so non-redirecting or closed links
+        // incur zero extra allocations.
         let redirect = self.redirect.as_ref().map(|context| {
             Box::new(SupervisedRedirectPayload {
                 context: Arc::clone(context),
@@ -430,13 +553,10 @@ impl EngineLink {
                 method: method.to_owned(),
                 arguments: arguments.clone(),
                 trace: trace.clone(),
-                progress: progress.clone(),
+                progress: redirect_progress,
                 meta,
             })
         });
-        let (req_id, reply_rx) = self
-            .admission
-            .submit(method, arguments, trace, meta, progress, None)?;
         Ok(SupervisedEngineCall::new(
             req_id,
             Arc::clone(&self.admission),
@@ -471,10 +591,24 @@ impl EngineLink {
         meta: CallMeta,
         cancel: CancellationToken,
     ) -> Result<Value, ErrorObject> {
+        self.call_typed(method, &arguments, &trace, progress, meta, cancel)
+            .await
+            .map_err(LinkCallError::into_error)
+    }
+
+    pub(super) async fn call_typed(
+        &self,
+        method: &str,
+        arguments: &Map<String, Value>,
+        trace: &TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        meta: CallMeta,
+        cancel: CancellationToken,
+    ) -> Result<Value, LinkCallError> {
         let outcome = self
             .call_inner(method, arguments, trace, progress, None, meta, cancel)
             .await?;
-        outcome.into_value()
+        outcome.into_value().map_err(LinkCallError::Terminal)
     }
 
     /// Invokes `run.records`, granting credits for `$/record` notifications and
@@ -522,6 +656,20 @@ impl EngineLink {
         cancel: CancellationToken,
         max_records: usize,
     ) -> Result<Value, ErrorObject> {
+        self.call_records_with_cap_typed(&arguments, &trace, progress, meta, cancel, max_records)
+            .await
+            .map_err(LinkCallError::into_error)
+    }
+
+    pub(super) async fn call_records_with_cap_typed(
+        &self,
+        arguments: &Map<String, Value>,
+        trace: &TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        meta: CallMeta,
+        cancel: CancellationToken,
+        max_records: usize,
+    ) -> Result<Value, LinkCallError> {
         let outcome = self
             .call_inner(
                 "run.records",
@@ -533,7 +681,7 @@ impl EngineLink {
                 cancel,
             )
             .await?;
-        outcome.into_value()
+        outcome.into_value().map_err(LinkCallError::Terminal)
     }
 
     /// Streams an Export's bytes via `export.stream`, enforcing `max_bytes`
@@ -555,12 +703,24 @@ impl EngineLink {
         trace: TraceContext,
         cancel: CancellationToken,
     ) -> Result<Vec<u8>, ErrorObject> {
+        self.stream_export_typed(export_id, max_bytes, &trace, cancel)
+            .await
+            .map_err(LinkCallError::into_error)
+    }
+
+    pub(super) async fn stream_export_typed(
+        &self,
+        export_id: &str,
+        max_bytes: u64,
+        trace: &TraceContext,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>, LinkCallError> {
         let mut arguments = Map::new();
         arguments.insert("export_id".to_owned(), Value::String(export_id.to_owned()));
         let outcome = self
             .call_inner(
                 "export.stream",
-                arguments,
+                &arguments,
                 trace,
                 None,
                 Some(SequenceSpec::ExportBytes { max_bytes }),
@@ -571,7 +731,7 @@ impl EngineLink {
                 cancel,
             )
             .await?;
-        outcome.into_export_bytes()
+        outcome.into_export_bytes().map_err(LinkCallError::Terminal)
     }
 
     #[expect(
@@ -581,49 +741,49 @@ impl EngineLink {
     async fn call_inner(
         &self,
         method: &str,
-        arguments: Map<String, Value>,
-        trace: TraceContext,
+        arguments: &Map<String, Value>,
+        trace: &TraceContext,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
         meta: CallMeta,
         cancel: CancellationToken,
-    ) -> Result<CallOutcome, ErrorObject> {
-        // Clone call inputs ONLY when a redirect dialer is attached so
-        // non-redirecting links (InMemory / Attached / E1) perform zero copies.
-        let saved = self.redirect.as_ref().map(|context| {
-            (
-                Arc::clone(context),
-                arguments.clone(),
-                trace.clone(),
-                progress.clone(),
-                sequence,
-            )
-        });
+    ) -> Result<CallOutcome, LinkCallError> {
+        // Clone progress sender ONLY when a redirect dialer is attached;
+        // `arguments` and `trace` are borrowed so nominal calls copy nothing.
+        let saved_progress = self.redirect.as_ref().and_then(|_| progress.clone());
         let failure = match self
             .call_once(method, arguments, trace, progress, sequence, meta, &cancel)
             .await
         {
             Ok(outcome) => return Ok(outcome),
-            Err(failure) => failure,
+            Err(LinkCallFailure::ClosedPreSend { error, progress }) => {
+                return Err(LinkCallError::ClosedPreSend { error, progress });
+            }
+            Err(LinkCallFailure::Terminal(failure)) => failure,
         };
 
-        let Some((context, saved_args, saved_trace, saved_progress, saved_seq)) = saved else {
-            return Err(failure.error);
+        let Some(context) = self.redirect.as_ref() else {
+            return Err(LinkCallError::Terminal(failure.error));
         };
         if failure.sequence_items_received || run_moved_advertise_url(&failure.error).is_none() {
-            return Err(failure.error);
+            return Err(LinkCallError::Terminal(failure.error));
         }
         if cancel.is_cancelled() {
-            return Err(cancelled_call_error(
+            return Err(LinkCallError::Terminal(cancelled_call_error(
                 CancelledBy::Client,
                 "The tool call was cancelled.",
-            ));
+            )));
         }
 
-        let call_timeout = meta
+        let mut saved_args = arguments.clone();
+        let initial_deadline = meta
             .timeout_setting
-            .and_then(|key| Deadline::from_wire_params(key, saved_args.get("timeout")))
-            .and_then(Deadline::explicit_after);
+            .and_then(|key| Deadline::from_wire_params(key, saved_args.get("timeout")));
+        let (_, call_timeout) =
+            redirect_engine_deadline(initial_deadline, failure.first_dispatched_timeout_ms);
+        if let Some(reduced_ms) = failure.first_dispatched_timeout_ms {
+            patch_map_timeout(&mut saved_args, reduced_ms);
+        }
         let hello_params = build_hello_params(&context.temp_config);
         let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
         let runtime = tokio::runtime::Handle::current();
@@ -631,10 +791,10 @@ impl EngineLink {
             biased;
             () = cancel.cancelled() => {
                 drop(tracker_guard);
-                return Err(cancelled_call_error(
+                return Err(LinkCallError::Terminal(cancelled_call_error(
                     CancelledBy::Client,
                     "The tool call was cancelled.",
-                ));
+                )));
             }
             res = context.orchestrator.open_for_run_moved(
                 failure.error,
@@ -647,7 +807,7 @@ impl EngineLink {
                 Ok(greeted) => greeted,
                 Err(err) => {
                     tracker_guard.close_and_wait().await;
-                    return Err(err);
+                    return Err(LinkCallError::Terminal(err));
                 }
             }
         };
@@ -663,19 +823,29 @@ impl EngineLink {
         // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `TempLinkGuard::drop`
         // closes the temporary link.
         let temp_guard = TempLinkGuard::new(temp_link);
+        // Preserve the exact first-dispatched wire timeout already stamped in
+        // `saved_args` instead of re-subtracting task-wakeup jitter on the
+        // single-call temporary link (ADR 0038 / #5219).
+        let redirect_meta = CallMeta {
+            timeout_setting: None,
+            ..meta
+        };
         let redirected = temp_guard
             .link()
             .call_once(
                 method,
-                saved_args,
-                saved_trace,
+                &saved_args,
+                trace,
                 saved_progress,
-                saved_seq,
-                meta,
+                sequence,
+                redirect_meta,
                 &cancel,
             )
             .await
-            .map_err(|err| err.error);
+            .map_err(|err| match err {
+                LinkCallFailure::ClosedPreSend { error, .. } => LinkCallError::Terminal(error),
+                LinkCallFailure::Terminal(call_err) => LinkCallError::Terminal(call_err.error),
+            });
         temp_guard.close().await;
         redirected
     }
@@ -687,40 +857,47 @@ impl EngineLink {
     async fn call_once(
         &self,
         method: &str,
-        arguments: Map<String, Value>,
-        trace: TraceContext,
+        arguments: &Map<String, Value>,
+        trace: &TraceContext,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
         meta: CallMeta,
         cancel: &CancellationToken,
-    ) -> Result<CallOutcome, CallFailure> {
+    ) -> Result<CallOutcome, LinkCallFailure> {
         if cancel.is_cancelled() {
-            return Err(CallFailure::new(cancelled_call_error(
-                CancelledBy::Client,
-                "The tool call was cancelled.",
+            return Err(LinkCallFailure::Terminal(CallFailure::new(
+                cancelled_call_error(CancelledBy::Client, "The tool call was cancelled."),
             )));
         }
         let (req_id, mut reply_rx) = self
             .admission
             .submit(method, arguments, trace, meta, progress, sequence)
-            .map_err(CallFailure::new)?;
+            .map_err(|err| match err {
+                SubmitError::ClosedPreSend { error, progress } => {
+                    LinkCallFailure::ClosedPreSend { error, progress }
+                }
+                SubmitError::Rejected(error) => LinkCallFailure::Terminal(CallFailure::new(error)),
+            })?;
         let mut drop_guard = CancelOnDrop::new(Arc::clone(&self.admission), req_id);
 
         tokio::select! {
             biased;
             reply = &mut reply_rx => {
                 drop_guard.disarm();
-                reply.unwrap_or_else(|_| Err(CallFailure::new(connection_closed_error(
-                    "The engine connection closed before answering.",
-                ))))
+                match reply {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(failure)) => Err(LinkCallFailure::Terminal(failure)),
+                    Err(_) => Err(LinkCallFailure::Terminal(CallFailure::new(
+                        connection_closed_error("The engine connection closed before answering."),
+                    ))),
+                }
             }
             () = cancel.cancelled() => {
                 drop_guard.disarm();
                 drop(reply_rx);
                 self.admission.cancel(req_id, CancelReply::Discard);
-                Err(CallFailure::new(cancelled_call_error(
-                    CancelledBy::Client,
-                    "The tool call was cancelled.",
+                Err(LinkCallFailure::Terminal(CallFailure::new(
+                    cancelled_call_error(CancelledBy::Client, "The tool call was cancelled."),
                 )))
             }
         }

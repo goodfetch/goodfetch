@@ -321,6 +321,9 @@ pub(crate) struct RunPowers {
     pub(crate) progress: Option<Progress>,
 }
 
+/// Typed cross-document main-frame navigation stream `(generation, url)`.
+pub(crate) type NavigationStream = watch::Receiver<Option<(u64, String)>>;
+
 /// Optional Session-owned hooks handed to [`PageEvents::start`]: a response
 /// observer and the Session's [`TraceCaptureStage`] (`None` when
 /// `trace.keep: never`, keeping `Console.enable` and periodic frame capture
@@ -376,6 +379,10 @@ struct Shared {
     lost: watch::Sender<bool>,
     /// The main frame's document and the load states it reached.
     document: watch::Sender<Document>,
+    /// Latest cross-document main-frame navigation `(generation, url)` for
+    /// [`crate::turns::TurnWatch`], updated alongside `document` on each
+    /// committed main-frame `Page.frameNavigated` (ADR 0114, ADR 0146).
+    navigations: watch::Sender<Option<(u64, String)>>,
     /// Whether a Human pause currently holds the page (ADR 0092): model waits
     /// on document load states wait for this to clear before resolving.
     human_paused: watch::Sender<bool>,
@@ -596,6 +603,47 @@ struct State {
     /// The response observer registered for the current request, if any;
     /// cleared on release and replaced on Spare-page reuse (ADR 0143).
     observing: Option<Arc<Observing>>,
+    /// Cancelled on release into `Spare`, request replacement, or close so
+    /// in-flight `answer_waiters` body reads abort promptly instead of
+    /// outliving Spare-page reuse (ADR 0146).
+    request_cancel: CancellationToken,
+    /// Monotonic per-request generation incremented atomically alongside
+    /// `request_cancel` replacement under `lock(&shared.state)` so late
+    /// `answer_waiters` completions never mutate a reused request's `kept` or
+    /// `staged` state (ADR 0146).
+    request_generation: u64,
+}
+
+impl State {
+    /// Atomically cancels the current request's token, replaces it with a
+    /// fresh token, and advances `request_generation` under `shared.state`.
+    fn cancel_and_advance_request(&mut self) {
+        self.request_cancel.cancel();
+        self.request_cancel = CancellationToken::new();
+        self.request_generation = self.request_generation.wrapping_add(1);
+    }
+
+    /// Purges per-request listeners, waiters, tracked requests, redirect
+    /// records, sockets, judged mark, kept/staged bodies, and download flag
+    /// without touching monotonic `shared.document.generation` (ADR 0143,
+    /// ADR 0146).
+    fn clear_request_state(&mut self) {
+        self.cancel_and_advance_request();
+        self.listeners.clear();
+        self.waiters.clear();
+        self.request_waiters.clear();
+        self.response_waiters.clear();
+        self.url_waiters.clear();
+        self.file_choosers = Latest::default();
+        self.requests = Requests::default();
+        self.redirected = Latest::default();
+        self.sockets.clear();
+        self.judged = None;
+        self.kept = Latest::default();
+        self.requested = Latest::default();
+        self.staged.clear();
+        self.download_started = false;
+    }
 }
 
 /// One request, at its latest hop.
@@ -1060,6 +1108,7 @@ impl PageEvents {
             runtime_refused: std::sync::OnceLock::new(),
             lost: watch::Sender::new(false),
             document: watch::Sender::new(Document::blank()),
+            navigations: watch::Sender::new(None),
             human_paused: watch::Sender::new(false),
             observer_staged_limit,
             file_chooser_ops: AsyncMutex::owned((), run.identity.owner().state_owner()),
@@ -1322,36 +1371,19 @@ impl PageEvents {
     /// on in the browser until #2182's release turns it off.
     pub(crate) fn replace_request(&self, page_id: &watch::Sender<PageId>, next: PageId) {
         let mut state = lock(&self.shared.state);
-        state.listeners.clear();
-        state.waiters.clear();
-        state.request_waiters.clear();
-        state.response_waiters.clear();
-        state.url_waiters.clear();
-        state.file_choosers = Latest::default();
-        state.kept = Latest::default();
-        state.requested = Latest::default();
-        state.staged.clear();
+        state.clear_request_state();
         state.runtime_since = None;
-        state.download_started = false;
         page_id.send_replace(next);
     }
 
-    /// Clears the earlier request's listeners, waiters, kept/staged bodies,
-    /// response observer, and download flag on release into `Spare`, leaving
-    /// `runtime_since` intact for [`Self::disable_runtime_for_release`]
-    /// (ADR 0143).
+    /// Clears the earlier request's listeners, waiters, tracked requests,
+    /// sockets, judged mark, kept/staged bodies, response observer, and
+    /// download flag on release into `Spare`, leaving `runtime_since` intact
+    /// for [`Self::disable_runtime_for_release`] and preserving monotonic
+    /// `document.generation` (ADR 0143, ADR 0146).
     pub(crate) fn clear_for_release(&self) {
         let mut state = lock(&self.shared.state);
-        state.listeners.clear();
-        state.waiters.clear();
-        state.request_waiters.clear();
-        state.response_waiters.clear();
-        state.url_waiters.clear();
-        state.file_choosers = Latest::default();
-        state.kept = Latest::default();
-        state.requested = Latest::default();
-        state.staged.clear();
-        state.download_started = false;
+        state.clear_request_state();
         let _ = state.observing.take();
     }
 
@@ -1445,6 +1477,17 @@ impl PageEvents {
     pub(crate) async fn wait_for_document_change_since(&self, baseline: u64) {
         let mut doc = self.shared.document.subscribe();
         let _ = doc.wait_for(|d| d.generation() > baseline).await;
+    }
+
+    /// Subscribes [`crate::turns::TurnWatch`] to this page's single-reader
+    /// cross-document main-frame navigation and event-loss streams without
+    /// opening another CDP subscription (ADR 0114, ADR 0140, ADR 0146).
+    pub(crate) fn turn_watch_streams(&self) -> (PageId, NavigationStream, watch::Receiver<bool>) {
+        (
+            self.shared.page_id(),
+            self.shared.navigations.subscribe(),
+            self.shared.lost.subscribe(),
+        )
     }
 
     /// Whether a download began during the current request (ADR 0143).
@@ -2125,6 +2168,7 @@ fn listened(event: PageEventName) -> &'static Event {
 fn answer_every_waiter(shared: &Shared) {
     {
         let mut state = lock(&shared.state);
+        state.cancel_and_advance_request();
         state.listeners.clear();
         state.waiters.clear();
         state.request_waiters.clear();
@@ -3034,6 +3078,8 @@ fn answer_waiters(
         }
         return;
     };
+    let request_cancel = state.request_cancel.clone();
+    let captured_gen = state.request_generation;
     let declared = declared_length(&response.headers);
     let shared = Arc::clone(shared);
     let identity = shared.run.identity.clone();
@@ -3047,6 +3093,7 @@ fn answer_waiters(
         let kept = tokio::select! {
             biased;
             () = stopping.cancelled() => return,
+            () = request_cancel.cancelled() => return,
             kept = read_body(
                 &shared,
                 &request_id,
@@ -3060,16 +3107,26 @@ fn answer_waiters(
         match kept {
             Ok(mut handle) => {
                 let mut state = lock(&shared.state);
+                if state.request_generation != captured_gen {
+                    return;
+                }
                 reconcile_handle_encoding(&state, &request_id, &mut handle);
                 state.kept.keep(request_id.clone(), Ok(handle));
                 state.staged.remove(browser_id(&request_id));
             }
             Err(Unread::PastLimit(exceeded)) => {
                 let mut state = lock(&shared.state);
+                if state.request_generation != captured_gen {
+                    return;
+                }
                 state.kept.keep(request_id.clone(), Err(exceeded));
                 state.staged.remove(browser_id(&request_id));
             }
-            Err(Unread::Gone) => {}
+            Err(Unread::Gone) => {
+                if lock(&shared.state).request_generation != captured_gen {
+                    return;
+                }
+            }
         }
         for waiter in matched {
             // A body past the limits is no body the browser dropped: the

@@ -31,6 +31,7 @@ from goodfetch_collie_client.generated.errors import (
     FormatVersionUnsupportedError,
     SettingInvalidError,
 )
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.handle import NotGiven
 
 if TYPE_CHECKING:
@@ -162,10 +163,12 @@ def _read(file: str) -> str:
         return Path(file).read_text("utf-8")
     except FileNotFoundError as error:
         reason = "the file is not there"
-        raise SettingInvalidError(
-            f"The project file {file} cannot be read: {reason}.",
-            fix=f"Create it, or {_PROJECT_FIX}.",
-            details={"key": file, "layer": _LAYER, "reason": reason},
+        raise mark_local_validation(
+            SettingInvalidError(
+                f"The project file {file} cannot be read: {reason}.",
+                fix=f"Create it, or {_PROJECT_FIX}.",
+                details={"key": file, "layer": _LAYER, "reason": reason},
+            )
         ) from error
     except (OSError, UnicodeDecodeError) as error:
         raise _invalid_file(file, str(error)) from error
@@ -270,37 +273,43 @@ def _format_refused(
             "upgrade Goodfetch to read it"
         )
         fix = f"Upgrade Goodfetch to a version that reads {PROJECT_FORMAT} {found}."
-    return FormatVersionUnsupportedError(
-        f"The project file {file} cannot be read: {message}",
-        fix=fix,
-        details={
-            "format": PROJECT_FORMAT,
-            "found": found,
-            "supported": PROJECT_FORMAT_VERSION,
-            "fix": fix,
-        },
+    return mark_local_validation(
+        FormatVersionUnsupportedError(
+            f"The project file {file} cannot be read: {message}",
+            fix=fix,
+            details={
+                "format": PROJECT_FORMAT,
+                "found": found,
+                "supported": PROJECT_FORMAT_VERSION,
+                "fix": fix,
+            },
+        )
     )
 
 
 def _invalid_file(file: str, reason: str) -> SettingInvalidError:
     """The `setting_invalid` of the project file at `file`, unread for `reason`."""
-    return SettingInvalidError(
-        f"The project file {file} cannot be read: {reason}.",
-        fix=f"Fix the project file at {file}, or {_PROJECT_FIX}.",
-        details={"key": file, "layer": _LAYER, "reason": reason},
+    return mark_local_validation(
+        SettingInvalidError(
+            f"The project file {file} cannot be read: {reason}.",
+            fix=f"Fix the project file at {file}, or {_PROJECT_FIX}.",
+            details={"key": file, "layer": _LAYER, "reason": reason},
+        )
     )
 
 
 def _no_working_directory(error: OSError) -> SettingInvalidError:
     """The `setting_invalid` when the working directory cannot be read."""
     reason = f"the working directory cannot be read ({error})"
-    return SettingInvalidError(
-        f"No project file can be found: {reason}.",
-        fix=(
-            "Name the project file by its absolute path with `project`, or read "
-            "none with `project=None`."
-        ),
-        details={"key": "project", "layer": _LAYER, "reason": reason},
+    return mark_local_validation(
+        SettingInvalidError(
+            f"No project file can be found: {reason}.",
+            fix=(
+                "Name the project file by its absolute path with `project`, or read "
+                "none with `project=None`."
+            ),
+            details={"key": "project", "layer": _LAYER, "reason": reason},
+        )
     )
 
 
@@ -344,16 +353,18 @@ def _connect_timeout_of(file: str, value: object | None) -> ProjectTimeout | Non
     shown = _json_value(file, value)
     from goodfetch_collie_client.generated.models import SettingLimit, SettingsLayer
 
-    raise SettingInvalidError(
-        f"The project file's `{_TIMEOUT_CONNECT}`, {json.dumps(shown)}: {reason}; "
-        f"{fix}.",
-        fix=fix,
-        limit=SettingLimit(
-            key=_TIMEOUT_CONNECT,
-            value=shown,
-            layer=SettingsLayer.project_configuration,
-        ),
-        details={"key": _TIMEOUT_CONNECT, "layer": _LAYER, "reason": reason},
+    raise mark_local_validation(
+        SettingInvalidError(
+            f"The project file's `{_TIMEOUT_CONNECT}`, {json.dumps(shown)}: {reason}; "
+            f"{fix}.",
+            fix=fix,
+            limit=SettingLimit(
+                key=_TIMEOUT_CONNECT,
+                value=shown,
+                layer=SettingsLayer.project_configuration,
+            ),
+            details={"key": _TIMEOUT_CONNECT, "layer": _LAYER, "reason": reason},
+        )
     )
 
 

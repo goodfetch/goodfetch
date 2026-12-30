@@ -183,6 +183,7 @@ pub(super) use handle_classes::{
 mod mcp_tools;
 pub(super) mod model_defaults;
 mod points_in_time;
+mod saved_file;
 mod settings;
 
 /// The layer's settings module, and the plain-data fields that declare each
@@ -269,6 +270,9 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
             Product::Foxhound => mcp_tools::foxhound_file()?,
         },
     ));
+    if layer.product == Product::Collie {
+        files.push(("saved_file.py", saved_file::collie_file()?));
+    }
     let mut submodules: BTreeSet<&str> = files
         .iter()
         .filter_map(|(name, _)| name.strip_suffix(".py"))

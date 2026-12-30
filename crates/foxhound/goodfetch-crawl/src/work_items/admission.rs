@@ -25,12 +25,12 @@ use goodfetch_protocol::page::request::SecretHeader;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::validation::CheckedSeed;
+use super::validation::{CheckedSeed, CheckedTransferred};
 use super::{
     AttemptKey, Changed, ENDED, KeyedAdd, Leased, SUCCEEDED, leasable_added, still_leased,
 };
 use crate::invariants::Invariants;
-use crate::partition::{ForwardedItem, PartitionRouter};
+use crate::partition::{PartitionRouter, RoutedCrawlRequest, TransferredCrawlRequest};
 
 /// What a work item the Frontier admits carries beside its URL.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +54,10 @@ pub(crate) struct Adding<'a> {
     pub(crate) forefront: bool,
     /// Its depth: 0 for a seed.
     pub(crate) depth: u32,
+    /// Attempts already made before transfer (`0` for newly admitted requests).
+    pub(crate) attempts: u32,
+    /// Attempt count from prior retry cycles (`0` for newly admitted requests).
+    pub(crate) retried_from: u32,
     /// Optional initial revisit interval hint in milliseconds (e.g. from a
     /// sitemap `<changefreq>`).
     pub(crate) initial_interval_ms: Option<u64>,
@@ -131,6 +135,8 @@ fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> A
         priority,
         forefront: false,
         depth: 0,
+        attempts: 0,
+        retried_from: 0,
         initial_interval_ms,
     }
 }
@@ -359,6 +365,69 @@ pub(crate) fn admit_seeds(
                 priority: seed.priority,
                 forefront: seed.forefront,
                 depth: 0,
+                attempts: 0,
+                retried_from: 0,
+                initial_interval_ms: None,
+            };
+            admit(connection, positions, invariants, policy, candidate, adding)
+        })
+        .collect()
+}
+
+/// Admits transferred Crawl requests received on their owning Partition
+/// through the Frontier (ADRs 0054 and 0093): explicit seeds (`is_seed ==
+/// true`) admit as [`Candidate::Seed`] at depth 0 (widening Scope), while
+/// discovered requests (`is_seed == false`) admit as [`Candidate::Forwarded`]
+/// at their carried `depth` (enforcing Scope, domain policy, deduplication,
+/// and Bounds without widening Scope).
+pub(crate) fn admit_transferred(
+    connection: &Connection,
+    positions: &mut Positions,
+    invariants: &Invariants,
+    policy: &Policy,
+    requests: &[CheckedTransferred],
+) -> rusqlite::Result<Vec<Enqueued>> {
+    requests
+        .iter()
+        .map(|checked| {
+            let (request, checked_payload) = checked.parts();
+            let declared = Declared {
+                method: &request.method,
+                body: request.body.as_ref().map(HttpBody::bytes),
+                key: request.key.as_deref(),
+                keeps_fragment: invariants.keeps_fragment(&request.label),
+            };
+            let (candidate, depth) = if request.is_seed {
+                (
+                    Candidate::Seed {
+                        url: &request.url,
+                        declared,
+                    },
+                    0,
+                )
+            } else {
+                (
+                    Candidate::Forwarded {
+                        url: &request.url,
+                        declared,
+                        depth: request.depth,
+                    },
+                    request.depth,
+                )
+            };
+            let adding = Adding {
+                method: &request.method,
+                headers: (!request.headers.is_empty()).then_some(&request.headers),
+                secret_headers: (!request.secret_headers.is_empty())
+                    .then_some(&request.secret_headers),
+                body: request.body.as_ref(),
+                label: &request.label,
+                payload: checked_payload,
+                priority: request.priority,
+                forefront: request.forefront,
+                depth,
+                attempts: request.attempts,
+                retried_from: request.retried_from,
                 initial_interval_ms: None,
             };
             admit(connection, positions, invariants, policy, candidate, adding)
@@ -640,15 +709,24 @@ impl Coming<'_> {
                     .adding
                     .payload
                     .and_then(|p| serde_json::from_str::<Value>(p.json()).ok());
-                positions.forwarded.push(ForwardedItem {
-                    url: resolved_url.to_owned(),
-                    label: self.adding.label.to_owned(),
-                    payload: payload_json,
-                    method: self.adding.method.clone(),
-                    body: self.adding.body.cloned(),
-                    key: None,
-                    priority: self.adding.priority,
-                    forefront: self.adding.forefront,
+                let is_seed = self.keyed.is_seed();
+                positions.forwarded.push(RoutedCrawlRequest {
+                    request: TransferredCrawlRequest {
+                        url: resolved_url.to_owned(),
+                        label: self.adding.label.to_owned(),
+                        payload: payload_json,
+                        method: self.adding.method.clone(),
+                        headers: self.adding.headers.cloned().unwrap_or_default(),
+                        secret_headers: self.adding.secret_headers.cloned().unwrap_or_default(),
+                        body: self.adding.body.cloned(),
+                        key: self.keyed.declared_key().map(str::to_owned),
+                        priority: self.adding.priority,
+                        forefront: self.adding.forefront,
+                        depth: if is_seed { 0 } else { self.entering.depth },
+                        is_seed,
+                        attempts: self.adding.attempts,
+                        retried_from: self.adding.retried_from,
+                    },
                     domain_key,
                     target_partition,
                     map_epoch: router.map_epoch(),
@@ -718,6 +796,8 @@ impl Coming<'_> {
             priority: self.adding.priority,
             forefront: self.adding.forefront,
             depth: self.adding.depth,
+            attempts: self.adding.attempts,
+            retried_from: self.adding.retried_from,
             via: self.via,
         }
     }
@@ -768,6 +848,8 @@ pub(crate) struct Request {
     forefront: bool,
     /// Its work item's depth.
     depth: u32,
+    attempts: u32,
+    retried_from: u32,
     via: Via,
 }
 
@@ -817,6 +899,8 @@ impl Decided {
                         priority: request.priority,
                         forefront: request.forefront,
                         depth: request.depth,
+                        attempts: request.attempts,
+                        retried_from: request.retried_from,
                         initial_interval_ms: None,
                     },
                     via: request.via,
@@ -877,7 +961,7 @@ pub(crate) struct Positions {
     sitemap_seed: bool,
     /// Remote-Partition items discovered during this admission batch (always
     /// empty for single-run crawls).
-    forwarded: Vec<ForwardedItem>,
+    forwarded: Vec<RoutedCrawlRequest>,
     /// Whether a syndication seed is among them.
     syndication_seed: bool,
 }
@@ -1118,7 +1202,7 @@ pub(super) fn add(
         .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
     let id: String = connection.prepare_cached("INSERT INTO work_items
              (id, position, url, method, headers, secret_headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key, initial_interval_ms)
-         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, 0, 0, ?9, CASE WHEN ?10 THEN ?1 END, ?11, ?12)
+         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, 0, ?11, CASE WHEN ?12 THEN ?1 END, ?13, ?14)
          RETURNING id").and_then(|mut cached| cached.query_row((
             position,
             url.as_str(),
@@ -1128,6 +1212,8 @@ pub(super) fn add(
             adding.body.map(HttpBody::bytes),
             adding.label,
             adding.depth,
+            adding.attempts,
+            adding.retried_from,
             adding.priority,
             adding.forefront,
             key.as_deref(),

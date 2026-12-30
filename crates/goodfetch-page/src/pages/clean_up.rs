@@ -203,14 +203,8 @@ pub(super) struct ReadRequest<'a> {
 /// nothing of the cleaned page, so that no rule ran and Provenance has no line
 /// of it (ADR 0138). A served page whose handler's reads keep its untouched
 /// tree, `req.kept`, reads a copy of it, never a parse of its HTML, and leaves
-/// it as it was.
-pub(super) fn read(req: ReadRequest<'_>) -> (PageFormats, Option<FormatsRead>) {
-    read_with_options(req, None, None)
-        .expect("invariant: read without resolve cannot fail passage resolution")
-}
-
-/// Like [`read`], also resolving an optional [`PassageRef`] (`#4864`) and
-/// applying optional [`PassageSelection`] ranking/budgeting (`#4866`).
+/// it as it was. Also resolves an optional [`PassageRef`] (`#4864`) and applies
+/// optional [`PassageSelection`] ranking/budgeting (`#4866`).
 ///
 /// # Errors
 ///

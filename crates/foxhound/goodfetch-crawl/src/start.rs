@@ -47,11 +47,10 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
-use goodfetch_engine::response_limits::check_analysis_budget;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, StartResume, check_detached_resolved,
-    checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_opening_layers,
-    start_error,
+    checkpoint_interval, client_start_preflight, resume_run_with, run_error, run_id,
+    run_opening_layers, start_error,
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
@@ -60,7 +59,7 @@ use goodfetch_engine::runs::{
 };
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
-use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
+use goodfetch_engine::{CallContext, CallError, Contribution, Handler, ResumePurpose};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
@@ -106,8 +105,9 @@ use crate::partition::{
     MembershipWriter, PartitionRouter, PartitionStartOptions, StartResumeAttach,
 };
 use crate::policy::crawl_domain_policy;
+use crate::preflight::{self, PreflightMode, ValidatedPreflight};
 use crate::push;
-use crate::redeclare::Redeclared;
+use crate::redeclare::{BoundDelivery, PendingDelivery, Redeclared};
 use crate::retry;
 use crate::run_state;
 use crate::seeding;
@@ -116,25 +116,19 @@ use crate::serving::{Crawls, OpeningGuard};
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
 
-/// Callback invoked when a crawl resumes with its [`CallContext`] and resolved
-/// settings so sibling contributions (such as `goodfetch-partitioned-crawl`)
-/// can attach runtime forwarders under the Engine's authoritative settings
-/// resolution (#4504, #5141).
-pub type CallContextObserver =
-    Arc<dyn Fn(&RunId, &CallContext, &goodfetch_engine::settings::Resolved) + Send + Sync>;
-
 /// A place in a live Partition's mailbox for a hold on incoming domains.
 /// Dropping it unused releases the place without fencing any domain.
 pub struct IncomingHold {
     run_id: RunId,
-    invariants: Invariants,
     permit: OwnedPermit<run_state::Message>,
 }
 
 impl IncomingHold {
-    /// Marks `domains` as held and queues their fence on the Partition actor
-    /// before returning. Call this after writing the map and before routing
-    /// any work through it (ADR 0054).
+    /// Queues the incoming fence on the Partition delivery actor before
+    /// returning so `Admission`, `PartitionHandoffs`, `Invariants`, and the
+    /// durable SQLite sentinel update in one actor turn. Call this after
+    /// writing the map and before routing any work through it (ADR 0054,
+    /// #5204).
     ///
     /// # Errors
     ///
@@ -144,85 +138,18 @@ impl IncomingHold {
     /// # Cancel safety
     ///
     /// Dropping the future, even before its first poll, only abandons the
-    /// acknowledgement. The hold remains in force.
+    /// acknowledgement. The queued hold still executes atomically on the
+    /// Partition delivery actor.
     pub fn commit(
         self,
         domains: Vec<String>,
     ) -> impl Future<Output = Result<(), CallError>> + Send + 'static {
-        self.invariants.mark_held_incoming(&domains);
         let held = run_state::Asking::hold_incoming_domains(self.permit, domains);
         async move {
             held.await.map_err(|error| {
                 map_handoff_state_error(&self.run_id, "hold incoming domains", &error)
             })
         }
-    }
-}
-
-#[derive(Clone, Default)]
-struct StartResumeAttachments(Arc<crate::sync::Mutex<StartResumeState>>);
-
-#[derive(Default)]
-struct StartResumeState {
-    next_token: u64,
-    staged: Vec<StagedStartResume>,
-}
-
-struct StagedStartResume {
-    token: u64,
-    run_id: RunId,
-    call: CallContext,
-    attach: StartResumeAttach,
-}
-
-struct StartResumeGuard {
-    attachments: StartResumeAttachments,
-    token: u64,
-    active: bool,
-}
-
-impl Drop for StartResumeGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        if let Some(mut state) = self.attachments.0.lock_on_drop() {
-            state.staged.retain(|entry| entry.token != self.token);
-        }
-    }
-}
-
-impl StartResumeAttachments {
-    fn stage(
-        &self,
-        run_id: RunId,
-        call: CallContext,
-        attach: StartResumeAttach,
-    ) -> StartResumeGuard {
-        let mut state = self.0.lock();
-        state.next_token = state.next_token.wrapping_add(1);
-        let token = state.next_token;
-        state.staged.push(StagedStartResume {
-            token,
-            run_id,
-            call,
-            attach,
-        });
-        StartResumeGuard {
-            attachments: self.clone(),
-            token,
-            active: true,
-        }
-    }
-
-    fn take(&self, run_id: &RunId, call: &CallContext) -> Option<StartResumeAttach> {
-        let mut state = self.0.lock();
-        let index = state
-            .staged
-            .iter()
-            .position(|entry| entry.run_id == *run_id && entry.call.same_call(call))?;
-        Some(state.staged.swap_remove(index).attach)
     }
 }
 
@@ -237,8 +164,6 @@ pub struct CrawlRuntime {
     sinks: Sinks,
     redeclared: Redeclared,
     pages: code_free::Pages,
-    context_observer: Arc<OnceLock<CallContextObserver>>,
-    start_resume_attachments: StartResumeAttachments,
     feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
@@ -259,10 +184,46 @@ impl CrawlRuntime {
             sinks,
             redeclared: Redeclared::default(),
             pages: code_free::Pages::default(),
-            context_observer: Arc::new(OnceLock::new()),
-            start_resume_attachments: StartResumeAttachments::default(),
             feed_row_source,
         }
+    }
+
+    /// Synchronously installs the driver's opening barrier and spawns
+    /// `drive_resumed_crawl` with any explicitly bound redeclarations (#5205).
+    pub(crate) fn spawn_resumed_crawl(
+        &self,
+        run: goodfetch_engine::runs::RunParts,
+        context: CallContext,
+        settings: RunSettings,
+        bound: Option<BoundDelivery>,
+    ) {
+        let identity = run.identity.clone();
+        identity.spawn(self.drive_resumed_crawl_future(run, context, settings, bound));
+    }
+
+    fn drive_resumed_crawl_future(
+        &self,
+        run: goodfetch_engine::runs::RunParts,
+        context: CallContext,
+        settings: RunSettings,
+        bound: Option<BoundDelivery>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let crawls = self.crawls.clone();
+        let tiers = self.tiers.clone();
+        let sinks = self.sinks;
+        let feed_row_source = Arc::clone(&self.feed_row_source);
+        let opening = crawls.begin_opening(run.identity.id().clone());
+        Box::pin(drive_resumed_crawl(ResumedCrawlArgs {
+            run,
+            context,
+            settings,
+            sinks,
+            bound,
+            crawls,
+            tiers,
+            opening,
+            feed_row_source,
+        }))
     }
 
     /// Replaces the [`crate::feed_staging::FeedRowSource`] used to parse feed
@@ -271,13 +232,6 @@ impl CrawlRuntime {
     pub fn with_feed_row_source(mut self, source: crate::feed_staging::FeedRowSource) -> Self {
         self.feed_row_source = source;
         self
-    }
-
-    /// Registers a [`CallContextObserver`] notified whenever a crawl resumes
-    /// through the engine's driver (including automatic group Run resume on
-    /// Worker Daemon restart before any local RPC arrives, #4504).
-    pub fn on_call_context(&self, observer: CallContextObserver) {
-        let _ = self.context_observer.set(observer);
     }
 
     /// Starts one Partition Run of a Partitioned crawl with its own
@@ -313,9 +267,10 @@ impl CrawlRuntime {
         future.await.map(|started| started.started)
     }
 
-    /// Admits links forwarded from another Partition through this Partition's
-    /// Run-state admission with its Run invariants (one actor round trip,
-    /// deduplicated by its Frontier; ADR 0140, F3).
+    /// Admits transferred Crawl requests forwarded from another Partition
+    /// through this Partition's Run-state admission with its Run invariants
+    /// (one actor round trip, enforcing Scope, Bounds, and deduplication;
+    /// ADRs 0054, 0093, and 0140 F3).
     ///
     /// # Errors
     ///
@@ -324,17 +279,17 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future may still leave queued seeds admitted by the live
+    /// Dropping the future may still leave queued requests admitted by the live
     /// Run-state actor.
     pub async fn admit_forwarded(
         &self,
         run_id: &RunId,
-        seeds: Vec<Seed>,
+        requests: Vec<crate::partition::TransferredCrawlRequest>,
     ) -> Result<usize, CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        match live.asking.admit_forwarded(seeds).await {
+        match live.asking.admit_forwarded(requests).await {
             Ok(Ok(count)) => Ok(count),
             Ok(Err(refused)) => Err(refused),
             Err(error) => Err(map_handoff_state_error(
@@ -506,7 +461,6 @@ impl CrawlRuntime {
             })?;
         Ok(Some(IncomingHold {
             run_id: run_id.clone(),
-            invariants: live.invariants,
             permit,
         }))
     }
@@ -560,7 +514,7 @@ impl CrawlRuntime {
     }
 
     /// Lifts the handoff fence on `domains` on live Partition `run_id` once
-    /// the handoff has been acknowledged (ADR 0054).
+    /// the handoff has been acknowledged (ADR 0054, #5204).
     ///
     /// # Errors
     ///
@@ -568,13 +522,10 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe once `clear_held_incoming_domains` commits in SQLite:
-    /// dropping the future after the SQLite write commits and before in-memory
-    /// `held_incoming` or the Partition actor unfence completes can leave the
-    /// durable sentinel cleared while the live actor still holds the domain
-    /// fenced until re-called or resumed. Dropping before the write commits
-    /// leaves both SQLite and in-memory fences intact; a queued unfence command
-    /// on the Partition actor may still lift the fence.
+    /// Cancel-safe: dropping the future before enqueueing leaves SQLite,
+    /// `Invariants`, `PartitionHandoffs`, and `Admission` untouched; dropping
+    /// after enqueueing only drops the reply channel while the delivery actor
+    /// applies the full transition atomically in one turn.
     pub async fn unfence_domains(
         &self,
         run_id: &RunId,
@@ -583,24 +534,6 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        if !domains.is_empty() {
-            let domains_for_write = domains.clone();
-            live.run
-                .state()
-                .write(move |connection| {
-                    crate::partition::clear_held_incoming_domains(connection, &domains_for_write)
-                })
-                .await
-                .map_err(|error| {
-                    CallError::protocol(
-                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                        format!(
-                            "failed clearing durable held_incoming fence on `{run_id}`: {error}"
-                        ),
-                    )
-                })?;
-            live.invariants.clear_held_incoming(&domains);
-        }
         live.asking
             .unfence_domains(domains)
             .await
@@ -612,7 +545,7 @@ impl CrawlRuntime {
     /// `__goodfetch_held_incoming` and any stale older-epoch
     /// `__goodfetch_draining_out` sentinels in one SQLite write, clears both
     /// in-memory fences on `Invariants`, and unfences `domain_key` in the
-    /// delivery loop (#4512).
+    /// delivery loop (#4512, #5204).
     ///
     /// # Errors
     ///
@@ -620,9 +553,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe once the SQLite sentinel delete commits: dropping the
-    /// future before in-memory fences and the delivery loop unfence complete
-    /// can leave the live actor fenced until re-called or resumed.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor executes the full activation atomically in one turn.
     pub async fn activate_domain(
         &self,
         run_id: &RunId,
@@ -631,28 +564,8 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        live.run
-            .state()
-            .write(move |connection| {
-                let slice = std::slice::from_ref(&domain_for_write);
-                crate::partition::clear_held_incoming_domains(connection, slice)?;
-                crate::partition::clear_draining_out_domains(connection, slice)
-            })
-            .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed clearing handoff fences on `{run_id}` for `{domain_key}`: {error}"
-                    ),
-                )
-            })?;
-        let slice = std::slice::from_ref(&domain_key);
-        live.invariants.clear_held_incoming(slice);
-        live.invariants.clear_draining_out(slice);
         live.asking
-            .unfence_domains(vec![domain_key])
+            .activate_domain(domain_key)
             .await
             .map_err(|error| map_handoff_state_error(run_id, "activate domain", &error))
     }
@@ -662,9 +575,9 @@ impl CrawlRuntime {
     /// WITHOUT deleting live `work_items`, `visited`, `payloads`, or user
     /// `partition_domain_state` (used when `domain_key` was reassigned or
     /// re-adopted back to `run_id` at a newer epoch before older-epoch
-    /// withdrawn-target cleanup ran, #4512). When `preserve_held_incoming` is
-    /// `false`, also unfences `domain_key` in the delivery loop so it resumes
-    /// leasing immediately.
+    /// withdrawn-target cleanup ran, #4512, #5204). When
+    /// `preserve_held_incoming` is `false`, also unfences `domain_key` in the
+    /// delivery loop so it resumes leasing immediately.
     ///
     /// # Errors
     ///
@@ -672,7 +585,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe after the SQLite sentinel delete commits.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor completes the transition atomically in one turn.
     pub async fn clear_draining_out_domain(
         &self,
         run_id: &RunId,
@@ -682,42 +597,19 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        live.run
-            .state()
-            .write(move |connection| {
-                crate::partition::clear_draining_out_domains(
-                    connection,
-                    std::slice::from_ref(&domain_for_write),
-                )
-            })
+        live.asking
+            .clear_draining_out_domain(domain_key, preserve_held_incoming)
             .await
             .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed clearing stale draining_out fence on `{run_id}` for `{domain_key}`: {error}"
-                    ),
-                )
-            })?;
-        live.invariants
-            .clear_draining_out(std::slice::from_ref(&domain_key));
-        if !preserve_held_incoming {
-            live.asking
-                .unfence_domains(vec![domain_key])
-                .await
-                .map_err(|error| {
-                    map_handoff_state_error(run_id, "clear stale draining_out domain", &error)
-                })?;
-        }
-        Ok(())
+                map_handoff_state_error(run_id, "clear stale draining_out domain", &error)
+            })
     }
 
     /// Persists the durable `__goodfetch_draining_out` sentinel in
     /// `partition_domain_state` on live source Partition `run_id` before the
     /// receiving Partition activates `domain_key`, closing the crash/resume
     /// `NoConcurrentFetch` window between receiver activation and source row
-    /// cleanup (#4475, #4502).
+    /// cleanup (#4475, #4502, #5204).
     ///
     /// # Errors
     ///
@@ -725,8 +617,10 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; a queued write on
-    /// the Run-state writer may still commit the durable sentinel.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor writes the sentinel and updates `Invariants` and
+    /// `Admission` atomically in one turn.
     pub async fn mark_draining_out_durable(
         &self,
         run_id: &RunId,
@@ -735,23 +629,12 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        live.run
-            .state()
-            .write(move |connection| {
-                crate::partition::mark_draining_out_domain(connection, &domain_for_write)
-            })
+        live.asking
+            .mark_draining_out_durable(domain_key)
             .await
             .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed persisting durable draining_out fence for `{domain_key}` on `{run_id}`: {error}"
-                    ),
-                )
-            })?;
-        live.invariants.mark_draining_out(&[domain_key]);
-        Ok(())
+                map_handoff_state_error(run_id, "persist durable draining_out fence", &error)
+            })
     }
 
     /// Rolls back `draining_out` on surviving live source Partition `run_id`
@@ -760,7 +643,7 @@ impl CrawlRuntime {
     /// in-memory `draining_out`, and unfences `domains` in the delivery loop
     /// (even if clearing the SQLite sentinel fails after a failed pre-activation
     /// write) so the surviving Partition resumes crawling them instead of
-    /// deadlocking in `Lifecycle::Running` (#4475).
+    /// deadlocking in `Lifecycle::Running` (#4475, #5204).
     ///
     /// # Errors
     ///
@@ -768,9 +651,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Not cancel-safe after the SQLite sentinel delete commits: dropping the
-    /// future between the SQLite delete and the actor unfence may leave the
-    /// live actor fenced until re-called or resumed.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor executes the full rollback atomically in one turn.
     pub async fn rollback_drained_domains(
         &self,
         run_id: &RunId,
@@ -782,32 +665,15 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domains_for_write = domains.clone();
-        let sqlite_error = live
-            .run
-            .state()
-            .write(move |connection| {
-                crate::partition::clear_draining_out_domains(connection, &domains_for_write)
-            })
+        live.asking
+            .rollback_drained_domains(domains)
             .await
-            .err();
-        live.invariants.clear_draining_out(&domains);
-        let unfence_result =
-            live.asking.unfence_domains(domains).await.map_err(|error| {
-                map_handoff_state_error(run_id, "rollback drained domains", &error)
-            });
-        if let Some(error) = sqlite_error {
-            return Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("failed clearing durable draining_out fence on `{run_id}`: {error}"),
-            ));
-        }
-        unfence_result
+            .map_err(|error| map_handoff_state_error(run_id, "rollback drained domains", &error))
     }
 
     /// Commits a previously drained domain's source-side deletion on live
     /// Partition `run_id` after the receiving Partition durably acknowledged
-    /// and activated the handoff (#4475): deletes pending `work_items`,
+    /// and activated the handoff (#4475, #5204): deletes pending `work_items`,
     /// `payloads`, pending `visited`, and `partition_domain_state` (including
     /// `__goodfetch_draining_out`), updates `request_counts`, evicts deleted
     /// pending visits from in-memory `UnwrittenVisits`, lifts the draining-out
@@ -820,8 +686,10 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; a queued delete
-    /// on the Run-state writer may still commit.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor completes the full deletion and cache update atomically
+    /// in one turn.
     pub async fn commit_drained_domain(
         &self,
         run_id: &RunId,
@@ -835,7 +703,7 @@ impl CrawlRuntime {
     /// `held_incoming` fence (durable `__goodfetch_held_incoming` sentinel,
     /// `invariants.held_incoming`, and delivery-loop `handoffs.held_incoming`
     /// and `Admission` fence) is preserved so older-epoch withdrawn-target
-    /// cleanup never exposes a domain still awaiting adoption (#4512).
+    /// cleanup never exposes a domain still awaiting adoption (#4512, #5204).
     ///
     /// # Errors
     ///
@@ -843,8 +711,9 @@ impl CrawlRuntime {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops waiting for acknowledgement; a queued delete
-    /// on the Run-state writer may still commit.
+    /// Cancel-safe: dropping before enqueueing leaves all stores untouched;
+    /// dropping after enqueueing only drops the reply channel while the
+    /// delivery actor completes the full transition atomically in one turn.
     pub async fn commit_drained_domain_preserving_held(
         &self,
         run_id: &RunId,
@@ -863,47 +732,10 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let domain_for_write = domain_key.clone();
-        let drained = live
-            .run
-            .state()
-            .write(move |connection| {
-                if preserve_held_incoming {
-                    work_items::remove_drained_domain_preserving_held(connection, &domain_for_write)
-                } else {
-                    work_items::remove_drained_domain(connection, &domain_for_write)
-                }
-            })
+        live.asking
+            .commit_drained_domain(domain_key, preserve_held_incoming)
             .await
-            .map_err(|error| {
-                CallError::protocol(
-                    goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                    format!(
-                        "failed committing drained domain `{domain_key}` on `{run_id}`: {error}"
-                    ),
-                )
-            })?;
-        live.invariants
-            .frontier()
-            .forget_visited(&drained.deleted_pending_visits);
-        live.invariants
-            .commit_draining_out(&domain_key, drained.tally_delta);
-        if !preserve_held_incoming {
-            live.invariants
-                .clear_held_incoming(std::slice::from_ref(&domain_key));
-        }
-        if let Err(error) = live
-            .asking
-            .finish_drained_domain(domain_key, preserve_held_incoming)
-            .await
-        {
-            tracing::debug!(
-                %error,
-                run_id = %run_id,
-                "delivery loop closed before commit_drained_domain wake arrived"
-            );
-        }
-        Ok(())
+            .map_err(|error| map_handoff_state_error(run_id, "commit drained domain", &error))
     }
 }
 
@@ -912,7 +744,7 @@ struct ResumedCrawlArgs {
     context: CallContext,
     settings: RunSettings,
     sinks: Sinks,
-    redeclared: Redeclared,
+    bound: Option<BoundDelivery>,
     crawls: Crawls,
     tiers: FetchTiers,
     opening: OpeningGuard,
@@ -925,51 +757,65 @@ async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
         context,
         settings,
         sinks,
-        redeclared,
+        mut bound,
         crawls,
         tiers,
         opening,
         feed_row_source,
     } = args;
     // A resumed copy probes its Sinks again (ADR 0026): one that no longer
-    // meets the Run's minimum ends it. Read the Run's declared Datasets so
-    // inherited Sinks that were inactive for undeclared Datasets stay inactive
-    // on resume (ADR 0103).
-    let declared_datasets: Option<BTreeSet<String>> = match run
-        .state
-        .read(goodfetch_dataset::Declarations::read)
-        .await
-    {
-        Ok(declarations) => Some(
-            declarations
-                .declarations()
-                .iter()
-                .map(|declaration| declaration.name.clone())
-                .collect(),
-        ),
-        Err(error) => {
-            tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
-            None
-        }
+    // meets the Run's minimum ends it. Derive effective declared Datasets from
+    // the winning token-owned redeclared Datasets when present, falling back to
+    // persisted declarations only when no redeclared Datasets were attached
+    // (such as `run.resume` or un-redeclared retry reopens), so inherited Sinks
+    // targeting newly added Datasets stay active while genuinely undeclared
+    // Datasets stay inactive (ADR 0103).
+    let (redeclared_datasets, effective_own_sinks) = bound
+        .as_ref()
+        .map_or((None, BTreeSet::new()), BoundDelivery::sink_inputs);
+    let declared_datasets: Option<BTreeSet<String>> = match redeclared_datasets {
+        Some(datasets) => Some(datasets),
+        None => match run.state.read(goodfetch_dataset::Declarations::read).await {
+            Ok(declarations) => Some(
+                declarations
+                    .declarations()
+                    .iter()
+                    .map(|declaration| declaration.name.clone())
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
+                None
+            }
+        },
     };
-    let empty_sinks = BTreeSet::new();
-    let run = match CrawlRun::started(
+    let (run, hooks) = match CrawlRun::started_with(
         &run,
         &context,
         (sinks, settings.resolved()),
         declared_datasets.as_ref(),
-        &empty_sinks,
+        &effective_own_sinks,
+        |state| {
+            let bound = bound.take();
+            async move {
+                match bound {
+                    Some(bound) => bound.record(&state).await,
+                    None => Vec::new(),
+                }
+            }
+        },
     )
     .await
     {
         Ok(started) => started,
         Err(error) => {
-            redeclared.restore_delivering(run.identity.id());
+            if let Some(bound) = bound {
+                bound.restore();
+            }
             tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
             return;
         }
     };
-    let hooks = redeclared.record(run.identity().id(), run.state()).await;
     // Boxed: the resumed delivery's future is large.
     Box::pin(delivery::resume(
         delivery::Launch {
@@ -1009,10 +855,18 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let reading = runtime.clone();
     let batching = runtime.clone();
     let serving = crawls.clone();
+    let retry_spawner = runtime.clone();
+    let retry_runtime = retry::RetryRuntime::new(
+        crawls.clone(),
+        runtime.redeclared.clone(),
+        Arc::new(move |run, context, settings, bound| {
+            retry_spawner.spawn_resumed_crawl(run, context, settings, bound);
+        }),
+    );
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
     let [batch_append, batch_deliver, batch_snapshot, batch_retry] =
-        batch::handlers(&crawls, runtime.redeclared.clone());
+        batch::handlers(&retry_runtime);
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
     let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
@@ -1060,7 +914,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(add_seeds)
         .with_handler(read_outcomes)
         .with_handler(read_failed_requests)
-        .with_handler(retry::handler(crawls.clone(), runtime.redeclared.clone()))
+        .with_handler(retry::handler(retry_runtime))
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_handler(crate::quality_compare::handler())
@@ -1072,12 +926,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
 fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) -> Contribution {
     let crawls = runtime.crawls.clone();
     let tiers = runtime.tiers.clone();
-    let sinks = runtime.sinks;
-    let context_observer = Arc::clone(&runtime.context_observer);
-    let start_resume_attachments = runtime.start_resume_attachments.clone();
-    let redeclaring = runtime.redeclared.clone();
-    let resuming = crawls.clone();
-    let feed_row_source = Arc::clone(&runtime.feed_row_source);
+    let driver_runtime = runtime.clone();
     contribution
         .with_run_state_tables(work_items::TABLES)
         .with_run_state_tables(batch_ledger::TABLES)
@@ -1089,7 +938,8 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
         .with_report_part(Arc::new(crate::report::CrawlParts))
         .with_report_part(Arc::new(crate::completeness::StoppedParts))
         .with_progress_part(Arc::new(crate::progress::CrawlProgress))
-        .with_run_of_call(Arc::new(tiers.clone()))
+        .with_run_of_call(Arc::new(tiers))
+        .with_run_of_call(Arc::new(goodfetch_dataset::ExportRunOfCall))
         .with_attempt_staging(Arc::new(crawls))
         .with_sampled_folder(
             goodfetch_engine::StorageHolds::from_shared_type(
@@ -1105,29 +955,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
         .with_driver(
             RunKind::Crawl,
             Arc::new(move |run, context, settings| {
-                if let Some(attach) = start_resume_attachments.take(run.identity.id(), &context) {
-                    attach(run.identity.id(), &context);
-                } else if let Some(observer) = context_observer.get() {
-                    observer(run.identity.id(), &context, settings.resolved());
-                }
-                let (redeclared, crawls, tiers, feed_row_source) = (
-                    redeclaring.clone(),
-                    resuming.clone(),
-                    tiers.clone(),
-                    Arc::clone(&feed_row_source),
-                );
-                let opening = crawls.begin_opening(run.identity.id().clone());
-                Box::pin(drive_resumed_crawl(ResumedCrawlArgs {
-                    run,
-                    context,
-                    settings,
-                    sinks,
-                    redeclared,
-                    crawls,
-                    tiers,
-                    opening,
-                    feed_row_source,
-                }))
+                driver_runtime.drive_resumed_crawl_future(run, context, settings, None)
             }),
             DRIVING,
         )
@@ -1302,7 +1130,7 @@ impl UnpackedPartitionOptions {
 }
 
 struct ValidatedCrawlConfig {
-    fragments: labels::Fragments,
+    invariants: Invariants,
     avoid_trap_links: labels::TrapLinksAvoidance,
     labels: labels::Declared,
     datasets: Datasets,
@@ -1311,8 +1139,7 @@ struct ValidatedCrawlConfig {
 }
 
 /// Validates settings, Labels, Datasets, Fetch tiers and Sinks before opening
-/// a crawl Run, returning the resolved Label fragments, trap-link policy,
-/// declared Labels, Dataset declarations, and per-label resolved settings.
+/// a crawl Run, delegating shared Crawl preflight to [`preflight::validate`].
 async fn validate_crawl_config(
     params: &CrawlStartParams,
     settings: &RunSettings,
@@ -1322,31 +1149,29 @@ async fn validate_crawl_config(
     context: &CallContext,
 ) -> Result<ValidatedCrawlConfig, CallError> {
     delivery::check_websub_listener(settings.resolved())?;
-    check_analysis_budget(settings.resolved())?;
-    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    let label_pools = goodfetch_session_pool::LabelPools::of(&params.labels)?;
-    let (label_names, label_resolved) =
-        labels::check_label_session_settings(settings, &label_settings, &label_pools, context)?;
+    let ValidatedPreflight {
+        label_settings: _,
+        label_names,
+        label_resolved,
+        avoid_trap_links,
+        labels,
+        datasets,
+        invariants,
+    } = preflight::validate(
+        settings,
+        &params.labels,
+        &params.datasets,
+        PreflightMode::CrawlStart {
+            hooks: &params.hooks,
+            pages,
+        },
+        context,
+    )?;
     if params.detached {
         check_detached_resolved(settings.resolved(), &label_resolved, context)?;
     }
-    servable::check(settings.resolved(), &label_settings)?;
-    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
-    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
-    let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
-    servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;
-    labels.sends_from_login_pools(settings.resolved())?;
-    let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
-    labels.validate_feed_datasets(&datasets)?;
     crate::yield_check::validate(settings.resolved(), &params.labels, &datasets)?;
-    hooks::validate(
-        &params.hooks,
-        &params.labels,
-        &datasets,
-        &label_settings,
-        settings.resolved(),
-    )?;
-    check_fetch_tiers(settings.resolved(), &label_settings, context).await?;
+    check_fetch_tiers(settings.resolved(), context).await?;
     let registered_sinks: BTreeSet<String> = context
         .runs()
         .sdk_handlers()
@@ -1365,7 +1190,7 @@ async fn validate_crawl_config(
         &registered_sinks,
     )?;
     Ok(ValidatedCrawlConfig {
-        fragments,
+        invariants,
         avoid_trap_links,
         labels,
         datasets,
@@ -1407,7 +1232,7 @@ async fn build_start_setup(
     context: &CallContext,
 ) -> Result<StartSetup, CallError> {
     let ValidatedCrawlConfig {
-        fragments,
+        invariants,
         avoid_trap_links,
         labels,
         datasets,
@@ -1423,13 +1248,7 @@ async fn build_start_setup(
     )
     .await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
-    let invariants = Invariants::of_settings(
-        prep.budget.settings.resolved(),
-        &params.labels,
-        fragments,
-        avoid_trap_links.clone(),
-    )?
-    .with_partition_router(unpacked.router.clone());
+    let invariants = invariants.with_partition_router(unpacked.router.clone());
     let existing_seeds = schema_unchanged(
         context,
         prep.run_id.as_ref(),
@@ -1514,11 +1333,15 @@ async fn start_with_options(
             run_id,
             setup,
             prep.budget,
+            prep.own_sinks,
             runtime,
         ))
         .await;
     }
-    let seeds = override_seeds.unwrap_or(setup.param_seeds);
+    let (scope_seeds, seeds) = match override_seeds {
+        Some(initial_seeds) => (setup.param_seeds, initial_seeds),
+        None => (Vec::new(), setup.param_seeds),
+    };
     let inputs = seed_inputs(&seeds, setup.recording.recording_input());
     let admitted = match batch_start {
         Some(_) => Vec::new(),
@@ -1539,6 +1362,7 @@ async fn start_with_options(
         datasets: setup.datasets,
         avoid_trap_links: setup.avoid_trap_links,
         admitted,
+        scope_seeds,
         unpacked: setup.unpacked,
         recording: setup.recording,
         context,
@@ -1559,6 +1383,7 @@ async fn start_from_checkpoint(
     run_id: RunId,
     setup: StartSetup,
     budget: StartBudget,
+    own_sinks: BTreeSet<String>,
     runtime: CrawlRuntime,
 ) -> Result<CrawlStarted, CallError> {
     context
@@ -1586,9 +1411,8 @@ async fn start_from_checkpoint(
         target,
         setup.recording,
         budget,
-        runtime.redeclared,
-        &runtime.crawls,
-        &runtime.start_resume_attachments,
+        own_sinks,
+        &runtime,
         setup.declarations,
         setup.existing_seeds,
         setup.unpacked.start_resume_attach,
@@ -1651,7 +1475,7 @@ async fn prepare_start_budget(
     let limits =
         StartLimits::checked(std::mem::take(&mut params.limits), run_id.as_ref(), context).await?;
     let pages = code_free::declare(params, pages_pool, work, context).await?;
-    let own_sinks = run_own_sinks(&params.settings);
+    let own_sinks = crate::redeclare::run_own_sinks(&params.settings);
     let budget = open_start_budget(params, given_timeout, limits, context).await?;
     if require_records {
         direct_read::require_records_enabled(budget.settings.resolved())?;
@@ -1673,9 +1497,8 @@ async fn resume_from_checkpoint(
     target: ResumeTarget<'_>,
     recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
-    redeclared: Redeclared,
-    crawls: &Crawls,
-    start_resume_attachments: &StartResumeAttachments,
+    own_sinks: BTreeSet<String>,
+    runtime: &CrawlRuntime,
     declarations: StartDeclarations,
     existing_seeds: Option<Vec<Enqueued>>,
     start_resume_attach: Option<StartResumeAttach>,
@@ -1685,9 +1508,8 @@ async fn resume_from_checkpoint(
         target,
         recording,
         budget,
-        redeclared,
-        crawls,
-        start_resume_attachments,
+        own_sinks,
+        runtime,
         kept,
         hooks,
         seeds: existing_seeds.unwrap_or_default(),
@@ -1721,6 +1543,7 @@ struct OpenAndFinishStartArgs {
     datasets: Datasets,
     avoid_trap_links: labels::TrapLinksAvoidance,
     admitted: Vec<CheckedSeed>,
+    scope_seeds: Vec<Seed>,
     unpacked: UnpackedPartitionOptions,
     recording: goodfetch_engine::run::PreparedRecording,
     context: CallContext,
@@ -1745,6 +1568,7 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         keys,
         seeding: args.egress.clone(),
         admitted: args.admitted,
+        scope_seeds: args.scope_seeds,
         membership_writer: args.unpacked.membership_writer,
         kept_answers: Arc::clone(&new_answers),
         batch_start: args.batch_start,
@@ -1824,24 +1648,6 @@ async fn prepare_recording_and_egress(
     .await?;
     let egress = crawl_domain_policy(resolved, recording.is_replaying())?;
     Ok((recording, egress))
-}
-
-/// The Sink names explicitly set in the crawl Run's own `settings` map (either
-/// nested under `"sinks": { "<name>": ... }` or dotted `"sinks.<name>..."`).
-fn run_own_sinks(settings: &serde_json::Map<String, serde_json::Value>) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    if let Some(sinks) = settings.get("sinks").and_then(serde_json::Value::as_object) {
-        names.extend(sinks.keys().cloned());
-    }
-    for key in settings.keys() {
-        if let Some(rest) = key.strip_prefix("sinks.")
-            && let Some(name) = rest.split('.').next()
-            && !name.is_empty()
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    names
 }
 
 fn parse_start_identity(
@@ -2054,16 +1860,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         recording,
         partition,
         context,
-        runtime:
-            CrawlRuntime {
-                crawls,
-                tiers,
-                sinks,
-                redeclared,
-                start_resume_attachments,
-                feed_row_source,
-                ..
-            },
+        runtime,
         own_sinks,
         budget,
         egress,
@@ -2074,6 +1871,13 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
     match started {
         Started::New(run) => {
             recording.attach(&context, run.identity.id(), true, Some(run.state.clone()));
+            let CrawlRuntime {
+                crawls,
+                tiers,
+                sinks,
+                feed_row_source,
+                ..
+            } = runtime;
             Box::pin(start_new(StartNewArgs {
                 run,
                 context: &context,
@@ -2109,9 +1913,8 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 },
                 recording,
                 budget,
-                redeclared,
-                crawls: &crawls,
-                start_resume_attachments: &start_resume_attachments,
+                own_sinks,
+                runtime: &runtime,
                 kept,
                 hooks,
                 seeds: existing_seeds.unwrap_or_default(),
@@ -2121,8 +1924,15 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         }
         Started::Ended(ended) => {
             let (kept, hooks) = declarations.into_kept();
-            redeclared
-                .keep(&ended.run_id, kept.into_tuple(), hooks, &crawls)
+            runtime
+                .redeclared
+                .keep(
+                    &ended.run_id,
+                    kept.into_tuple(),
+                    hooks,
+                    own_sinks,
+                    &runtime.crawls,
+                )
                 .await;
             budget.limits.give(&ended, &context).await?;
             Ok(CrawlStarted {
@@ -2279,14 +2089,10 @@ async fn record_label_trap_links_off(
     }
 }
 
-/// Validates `fetch.*` settings and any proved capabilities required by
-/// `fetch.backend_capabilities` (ADRs 0020 and 0033; issue 1124).
-async fn check_fetch_tiers(
-    settings: &Resolved,
-    labels: &goodfetch_fetch_tier::LabelSettings,
-    context: &CallContext,
-) -> Result<(), CallError> {
-    FetchTiers::check(settings, labels, context)?;
+/// Validates any proved capabilities required by `fetch.backend_capabilities`
+/// after [`preflight::validate`] checked `fetch.*` settings (ADRs 0020 and
+/// 0033; issue 1124).
+async fn check_fetch_tiers(settings: &Resolved, context: &CallContext) -> Result<(), CallError> {
     FetchTiers::check_backend_capabilities(
         settings,
         context.engine().home(),
@@ -2442,9 +2248,8 @@ struct ResumeFromStartArgs<'a> {
     target: ResumeTarget<'a>,
     recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
-    redeclared: Redeclared,
-    crawls: &'a Crawls,
-    start_resume_attachments: &'a StartResumeAttachments,
+    own_sinks: BTreeSet<String>,
+    runtime: &'a CrawlRuntime,
     kept: KeptDeclarations,
     hooks: Vec<CrawlHookDeclaration>,
     seeds: Vec<Enqueued>,
@@ -2452,9 +2257,11 @@ struct ResumeFromStartArgs<'a> {
 }
 
 /// Resumes the Run (from its local run file or `checkpoint`), handing its
-/// prepared Response recording to [`resume_run`] so the recording is attached
-/// with live `RunState` bound only after exclusive Run ownership is acquired
-/// and before the resumed driver starts.
+/// prepared Response recording and Run Limits to [`resume_run_with`] so Limits
+/// are installed, the recording is attached with live `RunState` bound, any
+/// explicit Partition start-resume attachment runs synchronously, and staged
+/// redeclarations bind directly only after exclusive Run ownership is acquired
+/// and before the resumed driver starts (#5205).
 async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted, CallError> {
     let ResumeFromStartArgs {
         target:
@@ -2472,20 +2279,27 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
                 limits,
                 timeout,
             },
-        redeclared,
-        crawls,
-        start_resume_attachments,
+        own_sinks,
+        runtime,
         kept,
         hooks,
         seeds,
-        start_resume_attach,
+        mut start_resume_attach,
     } = args;
     let has_hooks = !hooks.is_empty();
     // A crawl still ending the Run keeps nothing: the reopen is then
-    // checked as no start's (ADR 0104's note of #2912). Stage directly for
-    // the resumed driver so a concurrent `run.retry_failed` cannot claim it.
-    let pending = redeclared
-        .keep_for_resume(&run_id, kept.into_tuple(), hooks, crawls)
+    // checked as no start's (ADR 0104's note of #2912). Stage directly under a
+    // unique per-activation token so concurrent `crawl.start` calls and
+    // `run.retry_failed` claims cannot overwrite or steal it.
+    let mut pending = runtime
+        .redeclared
+        .keep_for_resume(
+            &run_id,
+            kept.into_tuple(),
+            hooks,
+            own_sinks,
+            &runtime.crawls,
+        )
         .await;
     // When resuming from a Checkpoint, skip `hooks::undeclared` only when the
     // start kept its declarations AND declared Hooks in code (ADR 0104's note
@@ -2502,10 +2316,13 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
         path,
         rollback: None,
     });
-    let opening_guard = crawls.begin_opening(run_id.clone());
-    let start_resume_guard = start_resume_attach
-        .map(|attach| start_resume_attachments.stage(run_id.clone(), context.clone(), attach));
-    let resume_outcome = resume_run(
+    let purpose = if start_resume_attach.is_some() {
+        ResumePurpose::PartitionStart
+    } else {
+        ResumePurpose::Standalone
+    };
+    let opening_guard = runtime.crawls.begin_opening(run_id.clone());
+    let resume_outcome = resume_run_with(
         context,
         from_checkpoint,
         ResumeSource::Start(Box::new(StartResume {
@@ -2516,24 +2333,32 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
             detached,
             recorded: recorded.map(|recorded| *recorded),
             recording,
+            limits,
         })),
         Vec::new(),
+        purpose,
+        |_driver, run, context, settings| {
+            if let Some(attach) = start_resume_attach.take() {
+                attach(run.identity.id(), &context);
+            }
+            let bound = pending.take().and_then(PendingDelivery::bind);
+            runtime.spawn_resumed_crawl(run, context, settings, bound);
+        },
     )
     .await;
-    drop(start_resume_guard);
     let resumed = match resume_outcome {
         Ok(resumed) => {
-            // `with_driver` already installed the driver's own token-keyed
-            // opening barrier synchronously before `resume_run` returned
+            // `spawn_resumed_crawl` already installed the driver's own
+            // token-keyed opening barrier and bound its redeclared activation
+            // token synchronously before `resume_run_with` returned
             // `StartedAs::Resumed`, so finishing this caller's guard leaves
             // the driver's barrier armed until `Crawls::open` (or early exit)
             // while releasing immediately on `Ended`.
             opening_guard.finish();
             if let Some(pending) = pending {
                 match resumed.started_as {
-                    StartedAs::Resumed => pending.commit(),
                     StartedAs::Ended => pending.move_to_kept(),
-                    StartedAs::New => pending.cancel(),
+                    StartedAs::Resumed | StartedAs::New => pending.cancel(),
                 }
             }
             resumed
@@ -2546,7 +2371,6 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
             return Err(error);
         }
     };
-    limits.give(&resumed, context).await?;
     Ok(CrawlStarted {
         started: resumed,
         seeds,
@@ -2591,6 +2415,7 @@ struct InitializeArgs {
     keys: Option<Keys>,
     seeding: Policy,
     admitted: Vec<CheckedSeed>,
+    scope_seeds: Vec<Seed>,
     membership_writer: Option<MembershipWriter>,
     kept_answers: Arc<OnceLock<Vec<Enqueued>>>,
     batch_start: Option<batch::BatchStartInit>,
@@ -2610,6 +2435,7 @@ fn initialize(args: InitializeArgs) -> Initialize {
         keys,
         seeding,
         admitted,
+        scope_seeds,
         membership_writer,
         kept_answers,
         batch_start,
@@ -2654,6 +2480,16 @@ fn initialize(args: InitializeArgs) -> Initialize {
             &invariants,
             &admitted,
         )?;
+        for seed in &scope_seeds {
+            let url = match seed {
+                Seed::Request(request) => request.url.as_str(),
+                Seed::Sitemap(sitemap) => sitemap.sitemap.as_str(),
+                Seed::Syndication(syndication) => syndication.syndication.as_str(),
+            };
+            invariants
+                .frontier()
+                .widen_initial_seed(connection, &seeding, url)?;
+        }
         goodfetch_frontier::seeds::answered(connection, &answers)?;
         let _ = kept_answers.set(answers);
         Ok(())

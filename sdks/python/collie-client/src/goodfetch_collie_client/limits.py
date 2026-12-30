@@ -17,6 +17,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 from goodfetch_collie_client.generated.errors import SettingInvalidError
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -215,6 +216,8 @@ def _millionths(amount: Decimal) -> int | None:
 
 
 def _invalid(key: str, reason: str, fix: str) -> SettingInvalidError:
-    return SettingInvalidError(
-        f"{key}: {reason}", fix=fix, details={"key": key, "reason": reason}
+    return mark_local_validation(
+        SettingInvalidError(
+            f"{key}: {reason}", fix=fix, details={"key": key, "reason": reason}
+        )
     )

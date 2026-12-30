@@ -815,13 +815,527 @@ pub(crate) fn run_probe_fencing_and_readonly_adhoc_parity<B: RowStoreParityBacke
     );
 }
 
-/// Runs all three shared cross-engine parity suites (history takeover,
-/// concurrent replace staging + superseded finish, and probe fencing) against
-/// `backend` using distinct targets under `prefix`.
+/// Shared Scenario 4: Complete Record key identity with long keys sharing
+/// `>255`-character and `>512`-character common prefixes (same-batch and
+/// cross-batch) across `InsertOnly`, `Upsert`, `Replace` (concurrent multi-Run
+/// staging and swap), and `History` (chaining and takeover reopening),
+/// asserting exact stored rows and `delivered_count` across every engine
+/// (ADR 0026; issue #5207).
+pub(crate) fn run_long_key_parity<B: RowStoreParityBackend>(backend: &B, prefix: &str) {
+    let key = Some(vec!["sku".to_owned()]);
+    let expected_class = backend.expected_class();
+
+    // Common prefixes exceeding MySQL's former 255-char index prefix and
+    // 512-char VARCHAR cap while staying well below PostgreSQL's 2704-byte
+    // B-tree index tuple limit.
+    let p260 = "k260_".repeat(54); // 270 chars (> 255)
+    let p540 = "k540_".repeat(110); // 550 chars (> 512)
+    let k260_a = format!("{p260}-alpha");
+    let k260_b = format!("{p260}-beta");
+    let k540_a = format!("{p540}-alpha");
+    let k540_b = format!("{p540}-beta");
+    let k540_c = format!("{p540}-gamma");
+
+    // 1. InsertOnly: same-batch and cross-batch first-write-wins with no prefix drops.
+    let io_target = format!("{prefix}_long_io");
+    {
+        let r_io = run_file(&[]);
+        commit_at(
+            &r_io,
+            "products",
+            1,
+            &[
+                json!({ "sku": k260_a, "owner": "first-260-a" }),
+                json!({ "sku": k260_b, "owner": "first-260-b" }),
+                json!({ "sku": k260_a, "owner": "dup-same-260-a" }),
+                json!({ "sku": k540_a, "owner": "first-540-a" }),
+                json!({ "sku": k540_b, "owner": "first-540-b" }),
+                json!({ "sku": k540_b, "owner": "dup-same-540-b" }),
+            ],
+            T1,
+        );
+        let mut drv = Driver::new(
+            SINK,
+            backend.open_sink(&io_target, WriteMode::InsertOnly, key.clone()),
+            copy("run-long-io", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(drv.deliver(&r_io).unwrap(), Status::Complete);
+        assert_eq!(drv.delivered_count(), 6);
+
+        commit_at(
+            &r_io,
+            "products",
+            7,
+            &[
+                json!({ "sku": k260_a, "owner": "dup-cross-260-a" }),
+                json!({ "sku": k260_b, "owner": "dup-cross-260-b" }),
+                json!({ "sku": k540_a, "owner": "dup-cross-540-a" }),
+                json!({ "sku": k540_b, "owner": "dup-cross-540-b" }),
+                json!({ "sku": k540_c, "owner": "first-540-c" }),
+            ],
+            T2,
+        );
+        assert_eq!(drv.deliver(&r_io).unwrap(), Status::Complete);
+        assert_eq!(drv.delivered_count(), 11);
+    }
+    assert_eq!(
+        backend.read_replace_rows(&io_target),
+        vec![
+            (k260_a.clone(), "first-260-a".into()),
+            (k260_b.clone(), "first-260-b".into()),
+            (k540_a.clone(), "first-540-a".into()),
+            (k540_b.clone(), "first-540-b".into()),
+            (k540_c, "first-540-c".into()),
+        ],
+        "InsertOnly must keep every distinct >255/>512 common-prefix key with first-write values"
+    );
+
+    // 2. Upsert: same-batch and cross-batch last-write-wins without clobbering siblings.
+    let up_target = format!("{prefix}_long_up");
+    {
+        let r_up = run_file(&[]);
+        commit_at(
+            &r_up,
+            "products",
+            1,
+            &[
+                json!({ "sku": k260_a, "owner": "v1-260-a" }),
+                json!({ "sku": k260_b, "owner": "v1-260-b" }),
+                json!({ "sku": k260_a, "owner": "v2-260-a" }),
+                json!({ "sku": k540_a, "owner": "v1-540-a" }),
+                json!({ "sku": k540_b, "owner": "v1-540-b" }),
+                json!({ "sku": k540_a, "owner": "v2-540-a" }),
+            ],
+            T1,
+        );
+        let mut drv = Driver::new(
+            SINK,
+            backend.open_sink(&up_target, WriteMode::Upsert, key.clone()),
+            copy("run-long-up", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(drv.deliver(&r_up).unwrap(), Status::Complete);
+        assert_eq!(drv.delivered_count(), 6);
+
+        commit_at(
+            &r_up,
+            "products",
+            7,
+            &[
+                json!({ "sku": k260_b, "owner": "v2-260-b" }),
+                json!({ "sku": k540_b, "owner": "v2-540-b" }),
+            ],
+            T2,
+        );
+        assert_eq!(drv.deliver(&r_up).unwrap(), Status::Complete);
+        assert_eq!(drv.delivered_count(), 8);
+    }
+    assert_eq!(
+        backend.read_replace_rows(&up_target),
+        vec![
+            (k260_a.clone(), "v2-260-a".into()),
+            (k260_b.clone(), "v2-260-b".into()),
+            (k540_a.clone(), "v2-540-a".into()),
+            (k540_b.clone(), "v2-540-b".into()),
+        ],
+        "Upsert must update matching long keys without clobbering shared-prefix siblings"
+    );
+
+    // 3. Replace: concurrent multi-Run staging isolation (same-batch and
+    //    cross-batch >255/>512 common-prefix siblings) and atomic swap.
+    let rep_target = format!("{prefix}_long_rep");
+    let r_rep_a = run_file(&[]);
+    commit_at(
+        &r_rep_a,
+        "products",
+        1,
+        &[
+            json!({ "sku": k260_a, "owner": "A-260-a" }),
+            json!({ "sku": k260_b, "owner": "A-260-b" }),
+            json!({ "sku": k540_a, "owner": "A-540-a" }),
+        ],
+        T1,
+    );
+    let r_rep_b = run_file(&[]);
+    commit_at(
+        &r_rep_b,
+        "products",
+        1,
+        &[
+            json!({ "sku": k260_a, "owner": "B-260-a" }),
+            json!({ "sku": k260_b, "owner": "B-260-b" }),
+            json!({ "sku": k540_a, "owner": "B-540-a" }),
+            json!({ "sku": k540_b, "owner": "B-540-b" }),
+        ],
+        T2,
+    );
+    if backend.allows_concurrent_handles() {
+        let mut drv_a = Driver::new(
+            SINK,
+            backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+            copy("run-long-rep-a", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        let mut drv_b = Driver::new(
+            SINK,
+            backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+            copy("run-long-rep-b", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(drv_a.deliver(&r_rep_a).unwrap(), Status::Complete);
+        // Cross-batch >512-prefix sibling staged in Run A before swap.
+        commit_at(
+            &r_rep_a,
+            "products",
+            4,
+            &[json!({ "sku": k540_b, "owner": "A-540-b" })],
+            T2,
+        );
+        assert_eq!(drv_a.deliver(&r_rep_a).unwrap(), Status::Complete);
+        assert_eq!(drv_b.deliver(&r_rep_b).unwrap(), Status::Complete);
+
+        assert_eq!(drv_a.finish(), Status::Complete);
+        assert_eq!(drv_a.delivered_count(), 4);
+        assert_eq!(
+            backend.read_replace_rows(&rep_target),
+            vec![
+                (k260_a.clone(), "A-260-a".into()),
+                (k260_b.clone(), "A-260-b".into()),
+                (k540_a.clone(), "A-540-a".into()),
+                (k540_b.clone(), "A-540-b".into()),
+            ]
+        );
+
+        assert_eq!(drv_b.finish(), Status::Complete);
+        assert_eq!(drv_b.delivered_count(), 4);
+        assert_eq!(
+            backend.read_replace_rows(&rep_target),
+            vec![
+                (k260_a.clone(), "B-260-a".into()),
+                (k260_b.clone(), "B-260-b".into()),
+                (k540_a.clone(), "B-540-a".into()),
+                (k540_b.clone(), "B-540-b".into()),
+            ]
+        );
+    } else {
+        {
+            let mut drv_a = Driver::new(
+                SINK,
+                backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+                copy("run-long-rep-a", 1),
+                vec!["products".to_owned()],
+            )
+            .keyed(key.clone());
+            assert_eq!(drv_a.deliver(&r_rep_a).unwrap(), Status::Complete);
+            commit_at(
+                &r_rep_a,
+                "products",
+                4,
+                &[json!({ "sku": k540_b, "owner": "A-540-b" })],
+                T2,
+            );
+            assert_eq!(drv_a.deliver(&r_rep_a).unwrap(), Status::Complete);
+        }
+        {
+            let mut drv_b = Driver::new(
+                SINK,
+                backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+                copy("run-long-rep-b", 1),
+                vec!["products".to_owned()],
+            )
+            .keyed(key.clone());
+            assert_eq!(drv_b.deliver(&r_rep_b).unwrap(), Status::Complete);
+        }
+        {
+            let mut fin_a = Driver::new(
+                SINK,
+                backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+                copy("run-long-rep-a", 1),
+                vec!["products".to_owned()],
+            )
+            .keyed(key.clone());
+            assert_eq!(fin_a.finish(), Status::Complete);
+            assert_eq!(fin_a.delivered_count(), 4);
+        }
+        assert_eq!(
+            backend.read_replace_rows(&rep_target),
+            vec![
+                (k260_a.clone(), "A-260-a".into()),
+                (k260_b.clone(), "A-260-b".into()),
+                (k540_a.clone(), "A-540-a".into()),
+                (k540_b.clone(), "A-540-b".into()),
+            ]
+        );
+        {
+            let mut fin_b = Driver::new(
+                SINK,
+                backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+                copy("run-long-rep-b", 1),
+                vec!["products".to_owned()],
+            )
+            .keyed(key.clone());
+            assert_eq!(fin_b.finish(), Status::Complete);
+            assert_eq!(fin_b.delivered_count(), 4);
+        }
+        assert_eq!(
+            backend.read_replace_rows(&rep_target),
+            vec![
+                (k260_a.clone(), "B-260-a".into()),
+                (k260_b.clone(), "B-260-b".into()),
+                (k540_a.clone(), "B-540-a".into()),
+                (k540_b.clone(), "B-540-b".into()),
+            ]
+        );
+    }
+
+    // Intra-Run duplicate-key overwrite in `Replace` staging across >512-char
+    // common-prefix siblings: updating `k540_a` in a second batch replaces its
+    // staged row without colliding with sibling `k540_b`.
+    {
+        let r_rep_dup = run_file(&[]);
+        commit_at(
+            &r_rep_dup,
+            "products",
+            1,
+            &[json!({ "sku": k540_a, "owner": "C-540-a-v1" })],
+            T1,
+        );
+        let mut drv_dup = Driver::new(
+            SINK,
+            backend.open_sink(&rep_target, WriteMode::Replace, key.clone()),
+            copy("run-long-rep-dup", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(drv_dup.deliver(&r_rep_dup).unwrap(), Status::Complete);
+        commit_at(
+            &r_rep_dup,
+            "products",
+            2,
+            &[
+                json!({ "sku": k540_a, "owner": "C-540-a-v2" }),
+                json!({ "sku": k540_b, "owner": "C-540-b" }),
+            ],
+            T2,
+        );
+        assert_eq!(drv_dup.deliver(&r_rep_dup).unwrap(), Status::Complete);
+        assert_eq!(drv_dup.finish(), Status::Complete);
+        drop(drv_dup);
+        assert_eq!(
+            backend.read_replace_rows(&rep_target),
+            vec![
+                (k540_a.clone(), "C-540-a-v2".into()),
+                (k540_b.clone(), "C-540-b".into()),
+            ]
+        );
+    }
+
+    // 4. History: same-batch chaining, cross-batch closing, takeover reopening,
+    //    and post-takeover chaining across long shared-prefix keys.
+    let hist_target = format!("{prefix}_long_hist");
+    {
+        let r0 = run_file(&[]);
+        commit_at(
+            &r0,
+            "products",
+            1,
+            &[
+                json!({ "sku": k260_a, "v": 1 }),
+                json!({ "sku": k260_b, "v": 10 }),
+                json!({ "sku": k540_a, "v": 100 }),
+                json!({ "sku": k540_b, "v": 200 }),
+            ],
+            T1,
+        );
+        commit_at(
+            &r0,
+            "products",
+            5,
+            &[
+                json!({ "sku": k260_a, "v": 2 }),
+                json!({ "sku": k540_a, "v": 101 }),
+            ],
+            T2,
+        );
+        let mut d0 = Driver::new(
+            SINK,
+            backend.open_sink(&hist_target, WriteMode::History, key.clone()),
+            copy("run-long-h0", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(d0.deliver(&r0).unwrap(), Status::Complete);
+        assert_eq!(d0.delivered_count(), 6);
+    }
+    {
+        // Stale copy `run-long-h1` epoch 1 closes only `k260_a` v2 and `k540_a` v101.
+        let r1_e1 = run_file(&[]);
+        commit_at(
+            &r1_e1,
+            "products",
+            1,
+            &[
+                json!({ "sku": k260_a, "v": 3 }),
+                json!({ "sku": k540_a, "v": 102 }),
+            ],
+            T3,
+        );
+        let mut d1_e1 = Driver::new(
+            SINK,
+            backend.open_sink(&hist_target, WriteMode::History, key.clone()),
+            copy("run-long-h1", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(d1_e1.deliver(&r1_e1).unwrap(), Status::Complete);
+        assert_eq!(d1_e1.delivered_count(), 2);
+    }
+    {
+        // Epoch 2 takeover reopens `k260_a` v2 and `k540_a` v101 without touching siblings.
+        let mut d1_e2 = Driver::new(
+            SINK,
+            backend.open_sink(&hist_target, WriteMode::History, key.clone()),
+            copy("run-long-h1", 2),
+            vec!["products".to_owned()],
+        )
+        .keyed(key.clone());
+        assert_eq!(d1_e2.probe().unwrap(), ProbeOutcome::Ready(expected_class));
+    }
+    assert_eq!(
+        backend.read_history_rows(&hist_target),
+        vec![
+            HistoryRow {
+                sku: k260_a.clone(),
+                v: 1,
+                deleted: false,
+                valid_to: Some(T2.into()),
+            },
+            HistoryRow {
+                sku: k260_a.clone(),
+                v: 2,
+                deleted: false,
+                valid_to: None,
+            },
+            HistoryRow {
+                sku: k260_b.clone(),
+                v: 10,
+                deleted: false,
+                valid_to: None,
+            },
+            HistoryRow {
+                sku: k540_a.clone(),
+                v: 100,
+                deleted: false,
+                valid_to: Some(T2.into()),
+            },
+            HistoryRow {
+                sku: k540_a.clone(),
+                v: 101,
+                deleted: false,
+                valid_to: None,
+            },
+            HistoryRow {
+                sku: k540_b.clone(),
+                v: 200,
+                deleted: false,
+                valid_to: None,
+            },
+        ],
+        "History takeover must reopen only deleted long keys' latest prior versions"
+    );
+    {
+        // Follow-up cross-batch writes on epoch 2 chain cleanly onto reopened and sibling keys.
+        let r1_e2 = run_file(&[]);
+        commit_at(
+            &r1_e2,
+            "products",
+            1,
+            &[
+                json!({ "sku": k260_a, "v": 4 }),
+                json!({ "sku": k540_b, "v": 201 }),
+            ],
+            T4,
+        );
+        let mut d1_e2_write = Driver::new(
+            SINK,
+            backend.open_sink(&hist_target, WriteMode::History, key.clone()),
+            copy("run-long-h1", 2),
+            vec!["products".to_owned()],
+        )
+        .keyed(key);
+        assert_eq!(d1_e2_write.deliver(&r1_e2).unwrap(), Status::Complete);
+        assert_eq!(d1_e2_write.delivered_count(), 2);
+    }
+    assert_eq!(
+        backend.read_history_rows(&hist_target),
+        vec![
+            HistoryRow {
+                sku: k260_a.clone(),
+                v: 1,
+                deleted: false,
+                valid_to: Some(T2.into()),
+            },
+            HistoryRow {
+                sku: k260_a.clone(),
+                v: 2,
+                deleted: false,
+                valid_to: Some(T4.into()),
+            },
+            HistoryRow {
+                sku: k260_a,
+                v: 4,
+                deleted: false,
+                valid_to: None,
+            },
+            HistoryRow {
+                sku: k260_b,
+                v: 10,
+                deleted: false,
+                valid_to: None,
+            },
+            HistoryRow {
+                sku: k540_a.clone(),
+                v: 100,
+                deleted: false,
+                valid_to: Some(T2.into()),
+            },
+            HistoryRow {
+                sku: k540_a,
+                v: 101,
+                deleted: false,
+                valid_to: None,
+            },
+            HistoryRow {
+                sku: k540_b.clone(),
+                v: 200,
+                deleted: false,
+                valid_to: Some(T4.into()),
+            },
+            HistoryRow {
+                sku: k540_b,
+                v: 201,
+                deleted: false,
+                valid_to: None,
+            },
+        ],
+        "History follow-up writes must chain only matching long keys"
+    );
+}
+
+/// Runs all four shared cross-engine parity suites (history takeover,
+/// concurrent replace staging + superseded finish, probe fencing, and
+/// complete-key long-prefix parity) against `backend` using distinct targets
+/// under `prefix`.
 pub(crate) fn run_full_row_store_parity<B: RowStoreParityBackend>(backend: &B, prefix: &str) {
     run_history_takeover_parity(backend, &format!("{prefix}_history"));
     run_replace_isolation_and_superseded_finish_parity(backend, &format!("{prefix}_replace"));
     run_probe_fencing_and_readonly_adhoc_parity(backend, &format!("{prefix}_probe"));
+    run_long_key_parity(backend, prefix);
 }
 
 #[expect(
@@ -1214,6 +1728,10 @@ fn sqlite_and_duckdb_create_canonical_11_system_columns_and_3_metadata_tables() 
             &table_cols("_goodfetch_delivery_log"),
             &table_cols("_goodfetch_swaps"),
         );
+        assert!(
+            !col_names.iter().any(|c| c == "_goodfetch_key_hash"),
+            "SQLite must retain 11-column schema without dialect-internal _goodfetch_key_hash"
+        );
     }
 
     // DuckDB
@@ -1249,12 +1767,17 @@ fn sqlite_and_duckdb_create_canonical_11_system_columns_and_3_metadata_tables() 
                 .map(Result::unwrap)
                 .collect()
         };
+        let dk_target_cols = table_cols(TARGET);
         assert_canonical_sql_schema(
             "duckdb",
-            &table_cols(TARGET),
+            &dk_target_cols,
             &table_cols("_goodfetch_deliveries"),
             &table_cols("_goodfetch_delivery_log"),
             &table_cols("_goodfetch_swaps"),
+        );
+        assert!(
+            !dk_target_cols.iter().any(|c| c == "_goodfetch_key_hash"),
+            "DuckDB must retain 11-column schema without dialect-internal _goodfetch_key_hash"
         );
         let deleted_val: bool = conn
             .query_row("SELECT _goodfetch_deleted FROM items", [], |r| r.get(0))
@@ -1392,7 +1915,7 @@ fn sqlite_direct_write_refuses_keyless_records_in_keyed_modes(#[case] mode: Writ
         .write(&batch)
         .expect_err("keyed mode must refuse keyless Record");
     assert_eq!(
-        sink.map_failure(err).kind(),
+        err.kind(),
         FailureKind::RejectedRecords,
         "mode {mode:?} must map keyless Record refusal to RejectedRecords"
     );

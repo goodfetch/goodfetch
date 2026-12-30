@@ -11,6 +11,7 @@
 //! (`/v1/rpc`, `/v1/events`, records, `WebSub`, and code-source webhooks),
 //! authentication, and TLS termination.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -45,7 +46,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::call_error::CallError;
 use crate::composition::{Closing, DaemonSide};
-use crate::endpoint::{self, Authorities, Exposure, Hosts, Origins, Termination, same_token};
+use crate::endpoint::{self, Authorities, Exposure, Hosts, Origins, Termination};
 use crate::engine_context::EngineContext;
 use crate::events::Events;
 use crate::framing::MAX_MESSAGE_BYTES;
@@ -289,12 +290,12 @@ impl Serving {
     ) -> Response<HttpBody> {
         let headers = request.headers();
         let effective = if self.exposure.termination.trusts(peer) {
-            authorities.forwarded(
+            Cow::Owned(authorities.forwarded(
                 header_str(headers, "x-forwarded-host"),
                 header_str(headers, "x-forwarded-proto"),
-            )
+            ))
         } else {
-            authorities.clone()
+            Cow::Borrowed(authorities)
         };
         let host = headers
             .get(header::HOST)
@@ -306,8 +307,8 @@ impl Serving {
         if let Some(refusal) = endpoint::refusal(
             host,
             origin,
-            Hosts::Named(&effective),
-            Origins::Optional(&[&effective]),
+            Hosts::Named(effective.as_ref()),
+            Origins::Optional(&[effective.as_ref()]),
         ) {
             self.daemon
                 .engine
@@ -711,34 +712,16 @@ impl Serving {
         query: Option<&str>,
         headers: &HeaderMap,
     ) -> Option<Response<HttpBody>> {
-        let query_token = query_carries_token(query);
-        match endpoint::bearer(headers) {
-            None => {
-                self.daemon
-                    .engine
-                    .refusals()
-                    .refused(Listener::HttpListener, RefusalReason::TokenMissing)
-                    .await;
-                Some(self.unauthorized("a bearer token is required in `Authorization: Bearer`"))
-            }
-            Some(_) if query_token => {
-                self.daemon
-                    .engine
-                    .refusals()
-                    .refused(Listener::HttpListener, RefusalReason::TokenWrong)
-                    .await;
-                Some(self.unauthorized("tokens in the query string are refused"))
-            }
-            Some(given) if !same_token(given, self.token.expose_secret()) => {
-                self.daemon
-                    .engine
-                    .refusals()
-                    .refused(Listener::HttpListener, RefusalReason::TokenWrong)
-                    .await;
-                Some(self.unauthorized("the bearer token was refused"))
-            }
-            Some(_) => None,
-        }
+        let Err(refusal) = endpoint::check_bearer_token(query, headers, self.token.expose_secret())
+        else {
+            return None;
+        };
+        self.daemon
+            .engine
+            .refusals()
+            .refused(Listener::HttpListener, refusal.reason())
+            .await;
+        Some(self.unauthorized(refusal.message()))
     }
 
     async fn check_setup(&self) -> Option<Response<HttpBody>> {
@@ -883,17 +866,6 @@ fn parse_position(raw: &str, events: &Events) -> Result<LastRead, CallError> {
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
-}
-
-/// Whether a request's query string carries a token parameter (`access_token`
-/// or `token`), including percent-encoded parameter names, which ADR 0017 forbids.
-fn query_carries_token(query: Option<&str>) -> bool {
-    let Some(query) = query else {
-        return false;
-    };
-    url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| {
-        key.eq_ignore_ascii_case("access_token") || key.eq_ignore_ascii_case("token")
-    })
 }
 
 /// Builds `HelloParams` from `Goodfetch-Protocol`, `Goodfetch-Product` and

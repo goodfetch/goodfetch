@@ -64,14 +64,12 @@ pub(super) async fn check_browser_reached_page(
     page_id: &PageId,
     response: Option<&PageResponse>,
 ) -> Option<Arc<[Redirected]>> {
-    let redirects = hand_over.browser_chain.redirects();
+    let redirects = hand_over.browser_redirects();
     if redirects.is_empty() {
         return None;
     }
     if let Some(response) = response
-        && let Some(hop) = hand_over
-            .browser_chain
-            .final_hop(&hand_over.crawl_request, &response.url)
+        && let Some(hop) = hand_over.browser_final_hop(&response.url)
         && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
     {
         tiers.close_browser(page_id).await;
@@ -177,7 +175,7 @@ pub(super) fn light_redirects_lesson(
     {
         return None;
     }
-    ctx.lessons.redirects(&hand_over.browser_chain.redirects())
+    ctx.lessons.redirects(&hand_over.browser_redirects())
 }
 
 pub(super) fn note_redirects(ctx: &AttemptCtx<'_>, redirects: &[Redirected], how: Chosen) {
@@ -193,12 +191,12 @@ pub(super) fn map_browser_open_error(
     error: &CallError,
     tier: FetchTier,
 ) -> Unserved {
-    if let Some(stop) = hand_over.browser_stop.take() {
+    if let Some(stop) = hand_over.take_browser_stop() {
         return unfollowed_to_unserved(
             ctx,
             Unfollowed {
                 stop,
-                redirects: hand_over.browser_chain.redirects(),
+                redirects: hand_over.browser_redirects(),
             },
             tier,
         );
@@ -206,7 +204,7 @@ pub(super) fn map_browser_open_error(
     if error.code() == goodfetch_protocol::egress::EGRESS_REFUSED.name {
         return Unserved {
             answer: Answer::Refused(SkipReason::DomainPolicy),
-            redirects: hand_over.browser_chain.redirects(),
+            redirects: hand_over.browser_redirects(),
             sent_at: None,
             revisit_meta: None,
         };
@@ -249,8 +247,11 @@ pub(super) fn light_browser_unsent_auto(
     how: Chosen,
     outcome: &mut TierOutcome,
 ) -> Option<TierStep> {
-    let call = light_browser_unsent(request)
-        .or_else(|| (!hand_over.secret_headers.is_empty()).then_some("crawl_request.headers"))?;
+    let call = light_browser_unsent(request).or_else(|| {
+        hand_over
+            .has_secret_headers()
+            .then_some("crawl_request.headers")
+    })?;
     let message = "Lightpanda cannot send headers added by before_request Hooks.";
     if matches!(how, Chosen::Sample(_)) {
         outcome.answer = Answer::failed(AttemptFailure::named(
@@ -295,18 +296,18 @@ pub(in super::super) async fn judged(
     page_id: &PageId,
 ) -> Option<Judged> {
     let check = tiering.page_check.clone().or_else(|| run_page_check(run));
-    judged_with(tiering, page_id, check.as_ref()).await
+    judged_with(&tiering.tiers, page_id, check.as_ref()).await
 }
 
 /// How the served page `page_id` fares against the already-resolved Page check
 /// `check` of its request's Label, else the Run's (ADR 0093).
-pub(super) async fn judged_with(
-    tiering: &Tiering,
+pub(in super::super) async fn judged_with(
+    tiers: &FetchTiers,
     page_id: &PageId,
     check: Option<&PageCheck>,
 ) -> Option<Judged> {
     match check {
-        Some(check) if !check.off => tiering.tiers.judge(page_id, check).await,
+        Some(check) if !check.off => tiers.judge(page_id, check).await,
         _ => Some(Judged::Passed),
     }
 }

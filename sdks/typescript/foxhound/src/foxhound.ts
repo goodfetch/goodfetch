@@ -9,6 +9,7 @@
 // `Collie` carries under the same names.
 import {
   BaseConnection,
+  Run,
   RunNotFoundError,
   type ConnectOptions,
   type ConnectOverOptions,
@@ -19,7 +20,9 @@ import {
   type StartOptions,
 } from "@goodfetch/collie-client";
 import {
+  alsoInNamespace,
   fromWire,
+  markLocalValidation,
   openEngine,
   openOver,
   refuseHandlersOnEdge,
@@ -31,9 +34,11 @@ import {
   type Transport,
   warnEntry,
 } from "@goodfetch/collie-client/runtime";
+import { ActiveAttempts, AttemptRunner } from "./attempt.ts";
 import { BatchView, startBatchRun, type BatchRun, type StartBatchOptions } from "./batch.ts";
 import { checkCrawlStartable, checkSeedPayloads, Crawl, crawlDeclaration } from "./crawl.ts";
-import { attachWorkers, CrawlRun, handleHook, handleRequest, type CrawlHost } from "./crawl-run.ts";
+import { crawlRunHost, type CrawlReadHost } from "./crawl-reads.ts";
+import { CrawlRun } from "./crawl-run.ts";
 import { CrawlRunView } from "./crawl-run-view.ts";
 import { CrawlNotImportableError } from "./generated/errors.ts";
 import {
@@ -214,9 +219,12 @@ export class Foxhound extends BaseConnection<
   }
 
   readonly #connection: ClientConnection;
-  readonly #crawlHost: CrawlHost;
+  readonly #crawlHost: CrawlReadHost;
   /** The crawls' Runs started on this Connection and not closed, by Run ID. */
-  readonly #crawlRuns = new Map<string, CrawlRun>();
+  readonly #crawlRuns = new Map<
+    string,
+    { readonly run: CrawlRun; readonly runner: AttemptRunner }
+  >();
   /** The crawl starts not yet answered, whose work items may come before their answer is read. */
   readonly #starting = new Set<Promise<CrawlRun>>();
   /** Ephemeral `crawl.run_handler` calls currently in flight on this Connection, keyed by correlation request ID. */
@@ -229,14 +237,7 @@ export class Foxhound extends BaseConnection<
     super(connection);
     this.#connection = connection;
     const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
-    this.#crawlHost = {
-      connection,
-      calls,
-      forget: (run) => {
-        // A later start of the same Run ID holds its own entry.
-        if (this.#crawlRuns.get(run.id()) === run) this.#crawlRuns.delete(run.id());
-      },
-    };
+    this.#crawlHost = { connection, calls };
     registerModelCrawlRunOpener(this, (runId) =>
       this.#connection.openRunWith(
         "openCrawlRun",
@@ -428,22 +429,26 @@ export class Foxhound extends BaseConnection<
     }
     const workerPlan = await prepareWorkers(options.workers);
     if (crawl === undefined && workerPlan !== undefined) {
-      throw new CrawlNotImportableError(
-        "a code-free crawl runs inside the engine and cannot be spread across worker processes",
-        {
-          fix: "Omit `workers` (or set `workers: 1`) when starting a CrawlDeclaration or CrawlExtraction.",
-          details: { module: workerPlan.module, export: workerPlan.exportName },
-        },
+      throw markLocalValidation(
+        new CrawlNotImportableError(
+          "a code-free crawl runs inside the engine and cannot be spread across worker processes",
+          {
+            fix: "Omit `workers` (or set `workers: 1`) when starting a CrawlDeclaration or CrawlExtraction.",
+            details: { module: workerPlan.module, export: workerPlan.exportName },
+          },
+        ),
       );
     }
     const workerTarget = workerPlan === undefined ? undefined : this.#connection.workerTarget();
     if (workerPlan !== undefined && workerTarget === undefined) {
-      throw new CrawlNotImportableError(
-        "this Connection has no private endpoint or Daemon address for extra worker processes",
-        {
-          fix: "Connect to an Attached engine or a Daemon before starting a crawl with workers > 1.",
-          details: { module: workerPlan.module, export: workerPlan.exportName },
-        },
+      throw markLocalValidation(
+        new CrawlNotImportableError(
+          "this Connection has no private endpoint or Daemon address for extra worker processes",
+          {
+            fix: "Connect to an Attached engine or a Daemon before starting a crawl with workers > 1.",
+            details: { module: workerPlan.module, export: workerPlan.exportName },
+          },
+        ),
       );
     }
     if (crawl !== undefined) {
@@ -465,12 +470,38 @@ export class Foxhound extends BaseConnection<
       workerPlan !== undefined && workerTarget !== undefined
         ? await spawnWorkers(workerPlan, workerTarget)
         : undefined;
+    let stopWorkers: (() => Promise<void>) | undefined;
     const starting = this.#connection.startRun(
       "crawl.start",
       () => this.#crawlHost.calls.call("crawl.start", params, callOptions),
       (host, started) => {
-        const run = new CrawlRun(host, started, crawl, this.#crawlHost, detached, recordPath);
-        this.#crawlRuns.set(run.id(), run);
+        const attempts = new ActiveAttempts();
+        const run = new CrawlRun(host, started, crawl, this.#crawlHost, {
+          detached,
+          recordPath,
+          attempts,
+          onClose: (closedRun) => {
+            // A later start of the same Run ID holds its own entry.
+            if (this.#crawlRuns.get(closedRun.id())?.run === closedRun) {
+              this.#crawlRuns.delete(closedRun.id());
+            }
+          },
+          ...(pool === undefined
+            ? {}
+            : {
+                stopWorkers: async () => {
+                  await stopWorkers?.();
+                },
+              }),
+        });
+        const runner = new AttemptRunner({
+          runId: run.id(),
+          crawl,
+          crawlHost: this.#crawlHost,
+          attempts,
+          run,
+        });
+        this.#crawlRuns.set(run.id(), { run, runner });
         return run;
       },
     );
@@ -490,7 +521,7 @@ export class Foxhound extends BaseConnection<
       } else {
         try {
           await pool.join(run.id());
-          attachWorkers(run, () => pool.stop());
+          stopWorkers = () => pool.stop();
         } catch (error) {
           await pool.stop();
           await run.close();
@@ -516,31 +547,36 @@ export class Foxhound extends BaseConnection<
     }
   }
 
-  async #resolveCrawlRun(
+  async #resolveRunner(
     pending: Map<string, Crawl>,
     requestId: string,
     runId: string,
     notFoundMessage: string,
-  ): Promise<CrawlRun> {
+  ): Promise<AttemptRunner> {
     const pendingCrawl = pending.get(requestId);
     if (pendingCrawl !== undefined) {
       pending.delete(requestId);
-      return new CrawlRun(
-        this.#connection.runHost(),
+      const ephemeralRun = new Run(
+        crawlRunHost(this.#connection.runHost()),
         { runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
-        pendingCrawl,
-        this.#crawlHost,
         true,
       );
+      alsoInNamespace(ephemeralRun, "crawl");
+      return new AttemptRunner({
+        runId,
+        crawl: pendingCrawl,
+        crawlHost: this.#crawlHost,
+        run: ephemeralRun,
+      });
     }
     if (!this.#crawlRuns.has(runId)) {
       await Promise.allSettled(this.#starting);
     }
-    const run = this.#crawlRuns.get(runId);
-    if (run === undefined) {
+    const entry = this.#crawlRuns.get(runId);
+    if (entry === undefined) {
       throw new RunNotFoundError(notFoundMessage, { details: { run_id: runId } });
     }
-    return run;
+    return entry.runner;
   }
 
   /** Runs one ephemeral `crawl.run_handler` attempt on this Connection (ADR 0105). */
@@ -562,13 +598,13 @@ export class Foxhound extends BaseConnection<
     request: CrawlRequestHandleParams,
     signal: AbortSignal,
   ): Promise<CrawlRequestHandled> {
-    const run = await this.#resolveCrawlRun(
+    const runner = await this.#resolveRunner(
       this.#pendingRunHandlers,
       request.crawlRequest.id,
       request.runId,
       `the crawl request ${request.crawlRequest.id} names the Run ${request.runId}, which no crawl started on this Connection runs`,
     );
-    return handleRequest(run, request, signal);
+    return runner.handleRequest(request, signal);
   }
 
   /** Answers a `crawl_hook.handle` request with the Hook of its crawl's Run. */
@@ -576,13 +612,13 @@ export class Foxhound extends BaseConnection<
     request: CrawlHookHandleParams,
     signal: AbortSignal,
   ): Promise<CrawlHookHandled> {
-    const run = await this.#resolveCrawlRun(
+    const runner = await this.#resolveRunner(
       this.#pendingRunHooks,
       request.crawlRequest.id,
       request.runId,
       `the Hook call \`${request.hook}\` names the Run ${request.runId}, which no crawl started on this Connection runs`,
     );
-    return handleHook(run, request, signal);
+    return runner.handleHook(request, signal);
   }
 }
 

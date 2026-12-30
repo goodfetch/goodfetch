@@ -47,7 +47,12 @@ from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
 )
-from goodfetch_collie_client.goodfetch_error import GoodfetchError, runtime_message
+from goodfetch_collie_client.goodfetch_error import (
+    BaseGoodfetchError,
+    GoodfetchError,
+    is_engine_reply_error,
+    runtime_message,
+)
 from goodfetch_collie_client.handle import AsyncOpens, Subscription
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.key_value_store import AsyncKeyValueStore, KeyValueStore
@@ -61,8 +66,13 @@ from goodfetch_collie_client.listeners import (
     subscribe_published,
 )
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.portal import LoopStopped
-from goodfetch_collie_client.sequence import AsyncSequence, Reading, Reads, Sequence
+from goodfetch_collie_client.portal import (
+    LoopStopped,
+    call_sync,
+    close_sync,
+    open_sequence,
+)
+from goodfetch_collie_client.sequence import AsyncSequence, Reading, Reads
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -84,7 +94,6 @@ if TYPE_CHECKING:
         RunStarted,
         SettingsExplanation,
     )
-    from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
     from goodfetch_collie_client.handle import (
         AsyncHandleHost,
         AsyncListener,
@@ -94,6 +103,7 @@ if TYPE_CHECKING:
         Opens,
     )
     from goodfetch_collie_client.portal import PrivateLoop
+    from goodfetch_collie_client.sequence import Sequence
 
 __all__ = ["AsyncRun", "Run"]
 
@@ -286,6 +296,33 @@ class _RunScope:
         )
         return ClosedError(message, operation=operation, fix=fix)
 
+    async def publish_recording(self) -> None:
+        """Disarms and runs any armed automatic Response recording write once."""
+        save_on_end = self.save_recording_on_end
+        if save_on_end is None:
+            return
+        self.save_recording_on_end = None
+        await save_on_end()
+
+    async def publish_recording_on_failure(self) -> None:
+        """Disarms and runs any armed recording write after a terminal Run failure.
+
+        Preserves the Run's own error precedence by logging any write failure
+        after `_save_on_end` reports its `RunWarning` best-effort (ADRs 0105
+        and 0116).
+        """
+        save_on_end = self.save_recording_on_end
+        if save_on_end is None:
+            return
+        self.save_recording_on_end = None
+        try:
+            await save_on_end()
+        except Exception as write_error:
+            _logger.warning(
+                "Could not write Response recording after Run failure: %s",
+                write_error,
+            )
+
 
 class _ValueScope:
     """A value a program holds under a Run: a Session, a page, or a Locator."""
@@ -426,39 +463,17 @@ class _AsyncHost(Generic[_Id]):
         """
         self._ensure_callable(operation)
         await self.run.order.settled()
-        is_end = self._value is None and operation in (
-            "run.finish",
-            "run.stop",
-            "run.abort",
-        )
-        save_on_end = self.run.save_recording_on_end if is_end else None
-        if save_on_end is not None:
-            self.run.save_recording_on_end = None
+        is_end = self._value is None and operation in _ENDING_OPERATIONS
         try:
             result = await send()
-        except BaseException:
-            if save_on_end is not None:
-                try:
-                    await save_on_end()
-                except Exception as write_error:
-                    _logger.warning(
-                        "Could not write Response recording after Run failure: %s",
-                        write_error,
-                    )
+        except BaseException as error:
+            if is_end and _is_terminal_ending_error(error):
+                await self.run.publish_recording_on_failure()
             raise
         if self._value is None and self.run.state == "running" and _says_ended(result):
             self.run.state = "ended"
-        if save_on_end is not None:
-            await save_on_end()
-        elif (
-            self._value is None
-            and operation == "run.report"
-            and _says_ended(result)
-            and self.run.save_recording_on_end is not None
-        ):
-            save_on_report = self.run.save_recording_on_end
-            self.run.save_recording_on_end = None
-            await save_on_report()
+        if is_end and _says_ended(result):
+            await self.run.publish_recording()
         return result
 
     def read(
@@ -610,6 +625,7 @@ class _AsyncHost(Generic[_Id]):
             mine,
             listening,
             self.run.order,
+            run_id=self.run.id,
         )
         self.run.listening(self._value, subscribed)
         return subscribed.subscription()
@@ -703,26 +719,26 @@ class _SyncHost(Generic[_Id]):
         self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
     ) -> object:
         """Sends one call on the private loop and waits for its result."""
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._host.call,
-                    operation,
-                    params,
-                    timeout_setting=timeout_setting,
-                )
-            )
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._host.run.closed_error(operation) from None
+        return call_sync(
+            self._loop,
+            operation,
+            functools.partial(
+                self._host.call,
+                operation,
+                params,
+                timeout_setting=timeout_setting,
+            ),
+            closed=self._host.run.closed_error,
+        )
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call on the private loop and waits for its result."""
-        try:
-            return self._loop.call(functools.partial(self._host.raw, operation, params))
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._host.run.closed_error(operation) from None
+        return call_sync(
+            self._loop,
+            operation,
+            functools.partial(self._host.raw, operation, params),
+            closed=self._host.run.closed_error,
+        )
 
     def read(
         self,
@@ -734,17 +750,11 @@ class _SyncHost(Generic[_Id]):
 
         Any thread may read the iterator.
         """
-
-        async def reading() -> AsyncSequence[_Item]:
-            return self._host.read(operation, params, item_of)
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._host.run.closed_error(operation) from None
-        return Sequence(
-            self._loop, sequence, lambda: self._host.run.closed_error(operation)
+        return open_sequence(
+            self._loop,
+            operation,
+            functools.partial(self._host.read, operation, params, item_of),
+            closed=self._host.run.closed_error,
         )
 
     def child(self, id: _ChildId) -> HandleHost[_ChildId]:
@@ -753,11 +763,10 @@ class _SyncHost(Generic[_Id]):
 
     def close(self, operation: str, params: BaseModel) -> None:
         """Closes the value through `operation`; idempotent."""
-        try:
-            self._loop.call(functools.partial(self._host.close, operation, params))
-        except LoopStopped:
-            # Its Connection closed the Run, and the value with it.
-            return
+        close_sync(
+            self._loop,
+            functools.partial(self._host.close, operation, params),
+        )
 
     def listen(
         self,
@@ -842,15 +851,8 @@ def _listen_on_loop(
     except LoopStopped:
         return on_stopped()
 
-    async def closing() -> None:
-        subscription.close()
-
     def close() -> None:
-        try:
-            loop.call(closing)
-        except LoopStopped:
-            # Its Connection closed the Run, and the listener with it.
-            return
+        close_sync(loop, subscription.close)
 
     return Subscription(close)
 
@@ -1193,35 +1195,32 @@ class AsyncRun(AsyncRunMembers):
         self._scope.raise_failures_within(None)
 
     async def _close(self) -> None:
-        stops = self._scope.state == "running" and not self._detached
+        was = self._scope.state
         self._scope.state = "closed"
-        save_on_end = self._scope.save_recording_on_end if stops else None
-        if save_on_end is not None:
-            self._scope.save_recording_on_end = None
         try:
             await self._scope.order.settled()
-            if stops and self._connection.reachable():
+            if self._detached:
+                return
+            if was == "ended":
+                if self._connection.reachable():
+                    await self._scope.publish_recording()
+                return
+            if was == "running" and self._connection.reachable():
                 try:
                     from goodfetch_collie_client.generated.models import (
                         RunAbortParams,
                         RunId,
                     )
 
-                    await self._connection.call(
+                    result = await self._connection.call(
                         "run.abort", RunAbortParams(run_id=RunId(self.id))
                     )
-                except BaseException:
-                    if save_on_end is not None:
-                        try:
-                            await save_on_end()
-                        except Exception as write_error:
-                            _logger.warning(
-                                "Could not write recording after Run failure: %s",
-                                write_error,
-                            )
+                except BaseException as error:
+                    if _is_terminal_ending_error(error):
+                        await self._scope.publish_recording_on_failure()
                     raise
-                if save_on_end is not None:
-                    await save_on_end()
+                if _says_ended(result):
+                    await self._scope.publish_recording()
         finally:
             self._connection.forget(self)
             await self._scope.stop_listeners(None)
@@ -1257,6 +1256,41 @@ def explain_params(
     if project is not None:
         params.project = project
     return params
+
+
+_ENDING_OPERATIONS = frozenset(
+    {"run.finish", "run.stop", "run.abort", "run.report", "crawl.serve"}
+)
+
+_NON_TERMINAL_ENDING_CODES = frozenset(
+    {
+        "deadline_exceeded",
+        "call_cancelled",
+        "connection_lost",
+        "closed",
+        "engine_exited",
+        "connection_overloaded",
+        "too_many_calls",
+        "run_in_use",
+        "run_busy",
+        "run_conflict",
+        "run_not_found",
+        "run_interrupted",
+        "run_state_unavailable",
+        "run_moved",
+        "token_not_authorized",
+        "invalid_params",
+        "setting_invalid",
+        "setting_not_applicable",
+    }
+)
+
+
+def _is_terminal_ending_error(error: BaseException) -> bool:
+    """Whether an ending-call error confirms Run Lifecycle termination (ADR 0102)."""
+    if not isinstance(error, BaseGoodfetchError) or not is_engine_reply_error(error):
+        return False
+    return error.code == "run_ended" or error.code not in _NON_TERMINAL_ENDING_CODES
 
 
 def _says_ended(result: object) -> bool:
@@ -1311,10 +1345,12 @@ class Run(RunMembers):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         scope = _held[self._run][0].run
-        try:
-            return self._loop.call(functools.partial(self._run.save_recording, path))
-        except LoopStopped:
-            raise scope.closed_error("recording.save_as") from None
+        return call_sync(
+            self._loop,
+            "recording.save_as",
+            functools.partial(self._run.save_recording, path),
+            closed=scope.closed_error,
+        )
 
     def explain_settings(
         self, keys: Iterable[str] | None = None
@@ -1395,17 +1431,11 @@ class Run(RunMembers):
         """
         run = self._run
         scope = _held[run][0].run
-
-        async def reading() -> AsyncSequence[RunProgress]:
-            return run.progress()
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise scope.closed_error("run.progress") from None
-        return Sequence(
-            self._loop, sequence, lambda: scope.closed_error("run.progress")
+        return open_sequence(
+            self._loop,
+            "run.progress",
+            run.progress,
+            closed=scope.closed_error,
         )
 
     def close(self) -> None:
@@ -1425,12 +1455,11 @@ class Run(RunMembers):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        warn_entry("run.abort", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        try:
-            self._loop.call(self._run.close)
-        except LoopStopped:
-            # Its Connection closed it before stopping the loop.
-            return
+        close_sync(
+            self._loop,
+            self._run.close,
+            warn=("run.abort", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS),
+        )
 
     def __enter__(self) -> Self:
         """Holds the Run for a `with` block, which closes it."""

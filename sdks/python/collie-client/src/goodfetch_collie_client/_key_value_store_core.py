@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import ValueInvalidError
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.json_values import JSONValue, non_json
 from goodfetch_collie_client.schema import (
     SchemaCodec,
@@ -203,14 +204,16 @@ def existed(result: object) -> bool:
 
 def _not_json(key: str, refused: ValueNotJSONError) -> ValueInvalidError:
     """`value_invalid` for the value of `key` that is not JSON."""
-    return _refused(
-        f"The Key-value store refused the value of {_quoted(key)}: {refused}.",
-        key,
-        reason="value_not_json",
-        path=refused.path,
-        fix="Encode it as JSON first: a `str`, an `int`, a finite `float`, a `bool`, "
-        "`None`, a `list` or a `dict` with `str` keys, or give the schema that "
-        "encodes it.",
+    return mark_local_validation(
+        _refused(
+            f"The Key-value store refused the value of {_quoted(key)}: {refused}.",
+            key,
+            reason="value_not_json",
+            path=refused.path,
+            fix="Encode it as JSON first: a `str`, an `int`, a finite `float`, "
+            "a `bool`, `None`, a `list` or a `dict` with `str` keys, or give "
+            "the schema that encodes it.",
+        )
     )
 
 
@@ -218,13 +221,14 @@ def _rejected(
     key: str, side: str, rejected: SchemaRejectedError, fix: str
 ) -> ValueInvalidError:
     """`value_invalid` for the value of `key` its schema rejected, on `side`."""
-    return _refused(
+    error = _refused(
         f"The schema rejected the value {side} for {_quoted(key)}: {rejected}.",
         key,
         reason="value_schema",
         path=rejected.issues[0].path if rejected.issues else "",
         fix=fix,
     )
+    return mark_local_validation(error) if side == "given" else error
 
 
 def _refused(

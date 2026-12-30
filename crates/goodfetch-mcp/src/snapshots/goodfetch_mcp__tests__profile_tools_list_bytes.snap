@@ -18,11 +18,11 @@ expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap(
     },
     "full": {
       "tool_count": 114,
-      "tools_list_bytes": 194222
+      "tools_list_bytes": 194366
     },
     "run": {
       "tool_count": 23,
-      "tools_list_bytes": 33451
+      "tools_list_bytes": 33595
     }
   },
   "foxhound": {
@@ -44,15 +44,15 @@ expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap(
     },
     "data": {
       "tool_count": 11,
-      "tools_list_bytes": 16417
+      "tools_list_bytes": 16561
     },
     "full": {
       "tool_count": 141,
-      "tools_list_bytes": 246449
+      "tools_list_bytes": 246593
     },
     "run": {
       "tool_count": 23,
-      "tools_list_bytes": 33451
+      "tools_list_bytes": 33595
     }
   }
 }

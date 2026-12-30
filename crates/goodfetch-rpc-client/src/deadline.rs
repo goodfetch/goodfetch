@@ -92,6 +92,48 @@ impl Deadline {
     }
 }
 
+/// A caller [`Deadline`] paired with the Connection runtime [`Instant`] at
+/// which the call was admitted, so time spent waiting in an actor inbox counts
+/// toward expiry and wire-timeout subtraction (ADR 0080).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmittedDeadline {
+    deadline: Deadline,
+    admitted_at: Instant,
+}
+
+impl SubmittedDeadline {
+    /// Stamps `deadline` with the current clock instant of `runtime` (safe to
+    /// call from non-Tokio threads, ADR 0081).
+    #[must_use]
+    pub fn stamp(deadline: Deadline, runtime: &tokio::runtime::Handle) -> Self {
+        Self {
+            deadline,
+            admitted_at: now_on(runtime),
+        }
+    }
+
+    /// Pairs `deadline` with an already-captured admission instant.
+    #[must_use]
+    pub const fn at(deadline: Deadline, admitted_at: Instant) -> Self {
+        Self {
+            deadline,
+            admitted_at,
+        }
+    }
+
+    /// Returns the underlying caller deadline.
+    #[must_use]
+    pub const fn deadline(self) -> Deadline {
+        self.deadline
+    }
+
+    /// Returns the instant at which the call was admitted.
+    #[must_use]
+    pub const fn admitted_at(self) -> Instant {
+        self.admitted_at
+    }
+}
+
 /// Who keeps an active deadline once the call is sent; until then, the
 /// Connection bounds its wait in the queue by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +184,14 @@ impl ActiveDeadline {
     #[must_use]
     pub fn elapsed_ms(&self, at: Instant) -> u64 {
         elapsed_millis(self.started_at, at)
+    }
+
+    /// Remaining wall budget (`expires_at - at`, floored at 1 ms) for a
+    /// [`KeptBy::Client`] deadline, or `None` once already expired
+    /// (`at >= expires_at`).
+    #[must_use]
+    pub fn remaining_client_budget(&self, at: Instant) -> Option<Duration> {
+        remaining_client_budget(self.expires_at, at)
     }
 
     /// Builds a typed [`QueueDeadlineError`] for an unsent call expiring at `at`.
@@ -316,6 +366,23 @@ impl<T> Deadlines<T> {
         Some((key, deadline))
     }
 
+    /// Resolves a submission-stamped `submitted` deadline against
+    /// `hello.timeouts` using `submitted.admitted_at()`.
+    #[must_use]
+    pub fn resolve_submitted(&self, submitted: SubmittedDeadline) -> Option<ActiveDeadline> {
+        self.resolve(submitted.deadline(), submitted.admitted_at())
+    }
+
+    /// Resolves a submission-stamped `submitted` deadline and arms a local
+    /// timer for `item`.
+    pub fn arm_submitted(
+        &mut self,
+        item: T,
+        submitted: SubmittedDeadline,
+    ) -> Option<(Key, ActiveDeadline)> {
+        self.arm(item, submitted.deadline(), submitted.admitted_at())
+    }
+
     /// Arms a timer for an already-resolved [`ActiveDeadline`], returning
     /// `None` if inserting into the live wheel would exceed the panic horizon.
     pub fn arm_resolved(&mut self, item: T, deadline: &ActiveDeadline) -> Option<Key> {
@@ -386,6 +453,66 @@ pub fn now() -> Instant {
     tokio::time::sleep(Duration::ZERO).deadline()
 }
 
+/// Returns the current Tokio clock instant on `runtime` without calling the
+/// disallowed `tokio::time::Instant::now` directly. Safe to call from outside
+/// any Tokio runtime (ADR 0081) while honoring paused clocks on `runtime`.
+#[must_use]
+pub fn now_on(runtime: &tokio::runtime::Handle) -> Instant {
+    let _entered = runtime.enter();
+    now()
+}
+
+/// Computes remaining wall budget (`expires_at - at`) for a Client-kept
+/// deadline (`KeptBy::Client`), floored at 1 ms when positive, or `None` when
+/// already expired (`at >= expires_at`) so callers fail closed without dialing
+/// a `run_moved` redirect (ADR 0038, 2026-12-28).
+#[must_use]
+pub fn remaining_client_budget(expires_at: Instant, at: Instant) -> Option<Duration> {
+    if at >= expires_at {
+        return None;
+    }
+    Some(
+        expires_at
+            .saturating_duration_since(at)
+            .max(Duration::from_millis(1)),
+    )
+}
+
+/// Computes the redirect handshake timeout and wire/call [`Deadline`] for a
+/// `run_moved` redirect given an optional reduced first-dispatched explicit
+/// wire timeout (`first_dispatched_ms`) from [`apply_queued_wire_timeout`].
+///
+/// - Explicit engine-kept deadlines clamp the redirect handshake against
+///   `first_dispatched_ms` (when reduced) or the original explicit `after`,
+///   and carry that exact duration to the temporary link without subtracting
+///   redirect RTT or handshake duration.
+/// - Resolved setting defaults return `None` for the handshake call bound so
+///   only `timeout.connect` applies and the target Group member applies its
+///   defaults afresh.
+#[must_use]
+pub fn redirect_engine_deadline(
+    deadline: Option<Deadline>,
+    first_dispatched_ms: Option<u64>,
+) -> (Option<Deadline>, Option<Duration>) {
+    match (deadline, first_dispatched_ms) {
+        (Some(Deadline::ExplicitEngine { setting, .. }), Some(ms)) => {
+            let reduced = Duration::from_millis(ms);
+            (
+                Some(Deadline::ExplicitEngine {
+                    setting,
+                    after: reduced,
+                }),
+                Some(reduced),
+            )
+        }
+        (Some(Deadline::ExplicitEngine { setting, after }), None) => (
+            Some(Deadline::ExplicitEngine { setting, after }),
+            Some(after),
+        ),
+        (other, _) => (other, other.and_then(Deadline::explicit_after)),
+    }
+}
+
 /// Whole milliseconds elapsed between `started_at` and `ended_at`.
 #[must_use]
 pub fn elapsed_millis(started_at: Instant, ended_at: Instant) -> u64 {
@@ -396,13 +523,17 @@ pub fn elapsed_millis(started_at: Instant, ended_at: Instant) -> u64 {
 /// dispatch (floored at 1 ms), rewriting `line` in place when reduced.
 ///
 /// Returns `Some(left_ms)` when `line` was rewritten, or `None` when left
-/// untouched (zero JSON re-parses when unqueued or unchanged).
+/// untouched (zero JSON re-parses when elapsed wait is below 1 ms or
+/// unchanged).
 pub fn apply_queued_wire_timeout(
     line: &mut Frame,
     deadline: Option<&ActiveDeadline>,
     dispatched_at: Instant,
 ) -> Option<u64> {
     let deadline = deadline.filter(|d| d.own && d.kept_by == KeptBy::Engine)?;
+    if dispatched_at.saturating_duration_since(deadline.started_at) < Duration::from_millis(1) {
+        return None;
+    }
     let orig_ms = wire_millis(deadline.after);
     let remaining = deadline.expires_at.saturating_duration_since(dispatched_at);
     let left_ms = wire_millis(remaining).max(1);
@@ -422,7 +553,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        Deadline, Deadlines, KeptBy, MAX_LOCAL_DEADLINE_MS, apply_queued_wire_timeout, now,
+        Deadline, Deadlines, KeptBy, MAX_LOCAL_DEADLINE_MS, SubmittedDeadline,
+        apply_queued_wire_timeout, elapsed_millis, now, now_on,
     };
     use crate::wire::encode_request_line;
     use crate::write_queue::Unwritten;
@@ -635,6 +767,131 @@ mod tests {
             assert_eq!(obj.data.details["waited_for"], "calls_in_flight");
             drop(late_frame);
             assert_eq!(unwritten.bytes(), 0);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test verifies calling now_on and SubmittedDeadline::stamp from a non-Tokio OS thread"
+    )]
+    fn now_on_and_submitted_deadline_work_from_non_tokio_thread_on_paused_clock() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+
+        // Stamp on a non-Tokio OS thread without panicking (ADR 0081).
+        let (t0, submitted_explicit, submitted_client) = std::thread::spawn(move || {
+            let t0 = now_on(&handle);
+            let explicit = SubmittedDeadline::stamp(
+                Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after: Duration::from_micros(1_500),
+                },
+                &handle,
+            );
+            let client =
+                SubmittedDeadline::stamp(Deadline::Client(Duration::from_millis(250)), &handle);
+            (t0, explicit, client)
+        })
+        .join()
+        .expect("non-Tokio thread must not panic");
+
+        assert_eq!(submitted_explicit.admitted_at(), t0);
+        assert_eq!(submitted_client.admitted_at(), t0);
+
+        rt.block_on(async {
+            let mut deadlines: Deadlines<i64> = Deadlines::new();
+            let active_explicit = deadlines
+                .resolve_submitted(submitted_explicit)
+                .expect("explicit deadline resolved from admission instant");
+            assert_eq!(active_explicit.started_at, t0);
+
+            // Sub-millisecond wait (< 1 ms) leaves wire timeout untouched with zero JSON re-parse
+            // even when `wire_millis(1.5ms) == 2` and `wire_millis(0.9ms) == 1`.
+            let unwritten = Unwritten::new();
+            let mut sentinel = unwritten.charge(b"not-json-proves-zero-reparse\n".to_vec());
+            tokio::time::advance(Duration::from_micros(600)).await;
+            assert_eq!(
+                apply_queued_wire_timeout(&mut sentinel, Some(&active_explicit), now()),
+                None,
+                "elapsed < 1ms must never re-parse or rewrite wire timeout"
+            );
+            drop(sentinel);
+
+            // Advance to 150 ms total and confirm a second non-Tokio thread observes the
+            // paused clock delta via `now_on`.
+            tokio::time::advance(Duration::from_micros(149_400)).await;
+            let handle2 = tokio::runtime::Handle::current();
+            let t1 = std::thread::spawn(move || now_on(&handle2))
+                .join()
+                .expect("second non-Tokio read succeeds");
+            assert_eq!(elapsed_millis(t0, t1), 150);
+
+            // Arm the 250 ms client deadline stamped at t0: only 100 ms remain.
+            let (_key, active_client) = deadlines
+                .arm_submitted(42, submitted_client)
+                .expect("arm_submitted arms from admitted_at");
+            assert_eq!(active_client.started_at, t0);
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(deadlines.next_expired().await, Some(42));
+        });
+    }
+
+    #[test]
+    fn redirect_engine_deadline_and_remaining_client_budget_preserve_bounds_and_floor() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let started = now();
+            let expires_at = started + Duration::from_millis(200);
+            assert_eq!(
+                super::remaining_client_budget(expires_at, started + Duration::from_millis(50)),
+                Some(Duration::from_millis(150))
+            );
+            // Positive sub-millisecond remaining budget floors at 1 ms.
+            assert_eq!(
+                super::remaining_client_budget(
+                    expires_at,
+                    started + Duration::from_micros(199_600)
+                ),
+                Some(Duration::from_millis(1))
+            );
+            // At or past expiry -> None (fail closed without dialing).
+            assert_eq!(super::remaining_client_budget(expires_at, expires_at), None);
+            assert_eq!(
+                super::remaining_client_budget(expires_at, expires_at + Duration::from_millis(5)),
+                None
+            );
+
+            // Reduced first-dispatched wire timeout overrides ExplicitEngine duration.
+            let explicit = Deadline::ExplicitEngine {
+                setting: "timeout.navigation",
+                after: Duration::from_millis(1_000),
+            };
+            let (redir_deadline, handshake) =
+                super::redirect_engine_deadline(Some(explicit), Some(600));
+            assert_eq!(
+                redir_deadline,
+                Some(Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after: Duration::from_millis(600),
+                })
+            );
+            assert_eq!(handshake, Some(Duration::from_millis(600)));
+
+            // ResolvedSetting leaves handshake call timeout None (uses timeout.connect alone).
+            let resolved = Deadline::ResolvedSetting("timeout.navigation");
+            assert_eq!(
+                super::redirect_engine_deadline(Some(resolved), None),
+                (Some(resolved), None)
+            );
         });
     }
 }

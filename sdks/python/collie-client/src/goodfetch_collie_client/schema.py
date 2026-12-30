@@ -30,6 +30,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypeForm, TypeIs
 
 from goodfetch_collie_client.generated.errors import SchemaValidatorFailedError
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.json_values import (
     JSONObject,
     JSONValue,
@@ -193,7 +194,7 @@ class _Typed(SchemaCodec[T]):
         json_value = cast("JSONValue", encoded)
         # What the engine reads parses back: an alias validation does not
         # read, or a value built without validation, is refused here.
-        parsed = self._parse(json_value)
+        parsed = self._parse(json_value, local_validation=True)
         # And it parses back as the value sent: under `Any`, Pydantic's JSON
         # dump turns a `Decimal` into a string, NaN into null, a key `1`
         # into "1", where a declared field's own type reads them back.
@@ -203,9 +204,19 @@ class _Typed(SchemaCodec[T]):
         return json_value
 
     def decode(self, value: JSONValue, *, keep_unknown: bool = False) -> T:
-        return self._parse(value, extra="allow" if keep_unknown else None)
+        return self._parse(
+            value,
+            extra="allow" if keep_unknown else None,
+            local_validation=False,
+        )
 
-    def _parse(self, value: JSONValue, *, extra: Literal["allow"] | None = None) -> T:
+    def _parse(
+        self,
+        value: JSONValue,
+        *,
+        extra: Literal["allow"] | None = None,
+        local_validation: bool = False,
+    ) -> T:
         try:
             return self._adapter.validate_json(
                 json.dumps(value, allow_nan=False), extra=extra
@@ -220,7 +231,10 @@ class _Typed(SchemaCodec[T]):
         except Exception as raised:
             # Only Pydantic's `ValidationError` is a rejection: anything else
             # a validator raises is the program's bug, so the call stops here.
-            raise _validator_failed(self._wire_schema, raised) from raised
+            error = _validator_failed(self._wire_schema, raised)
+            if local_validation:
+                mark_local_validation(error)
+            raise error from raised
 
     def _dump(self, value: T) -> object:
         """`value` by alias in Python's own types, which keep what it holds."""

@@ -508,9 +508,9 @@ impl<S: Primitives> Driver<S> {
                 self.delivered = Some(probe.delivered);
                 Ok(ProbeOutcome::Ready(probe.class))
             }
-            Err(error) => {
+            Err(failure) => {
                 self.delivered = None;
-                Err(self.sink.map_failure(error))
+                Err(failure)
             }
         }
     }
@@ -534,9 +534,9 @@ impl<S: Primitives> Driver<S> {
                 self.delivered = None;
                 Ok(ProbeOutcome::Superseded { run_epoch })
             }
-            Err(error) => {
+            Err(failure) => {
                 self.delivered = None;
-                Err(self.sink.map_failure(error))
+                Err(failure)
             }
         }
     }
@@ -770,10 +770,7 @@ impl<S: Primitives> Driver<S> {
         match self.sink.flush_expired(&self.run) {
             Ok(Written::Delivered) => self.complete_delivery_pass(delivered, rejected_before),
             Ok(Written::Superseded { run_epoch }) => Status::Superseded { run_epoch },
-            Err(err) => {
-                let failure = self.sink.map_failure(err);
-                self.handle_failure(failure)
-            }
+            Err(failure) => self.handle_failure(failure),
         }
     }
 
@@ -1014,8 +1011,7 @@ impl<S: Primitives> Driver<S> {
             Ok(Written::Superseded { run_epoch }) => {
                 Ok(DatasetStep::Early(Status::Superseded { run_epoch }))
             }
-            Err(error) => {
-                let failure = self.sink.map_failure(error);
+            Err(failure) => {
                 if failure.kind() != FailureKind::RejectedRecords {
                     return Ok(DatasetStep::Early(self.handle_failure(failure)));
                 }
@@ -1119,10 +1115,9 @@ impl<S: Primitives> Driver<S> {
         }
     }
 
-    /// What the failure `error` leads to. The next attempt probes again,
-    /// since a write whose answer was lost may have landed.
-    pub(super) fn failed(&mut self, error: S::Error) -> Status {
-        let failure = self.sink.map_failure(error);
+    /// What `failure` leads to. The next attempt probes again, since a write
+    /// whose answer was lost may have landed.
+    pub(super) fn failed(&mut self, failure: Failure) -> Status {
         self.handle_failure(failure)
     }
 

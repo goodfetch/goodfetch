@@ -35,7 +35,10 @@ from pydantic import ValidationError
 
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.generated.errors import ProgramError, WebhookInvalidError
-from goodfetch_collie_client.goodfetch_error import runtime_message
+from goodfetch_collie_client.goodfetch_error import (
+    mark_local_validation,
+    runtime_message,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -349,23 +352,27 @@ def _unreadable() -> ProgramError:
 
 def _refused(reason: str, fix: str) -> ProgramError:
     """A call refused before it is checked, as a raw call's params are."""
-    return ProgramError(
-        f"{_OPERATION}: {reason}",
-        code="invalid_params",
-        group="program",
-        retryable=False,
-        fix=fix,
-        details={"operation": _OPERATION},
+    return mark_local_validation(
+        ProgramError(
+            f"{_OPERATION}: {reason}",
+            code="invalid_params",
+            group="program",
+            retryable=False,
+            fix=fix,
+            details={"operation": _OPERATION},
+        )
     )
 
 
 def _invalid(reason: str, what_failed: str) -> WebhookInvalidError:
     """`webhook_invalid` for `reason`, saying what failed."""
     fix = _FIXES[reason]
-    return WebhookInvalidError(
-        runtime_message(
-            f"{what_failed}, so it is no verified `webhook` delivery", fix=fix
-        ),
-        fix=fix,
-        details={"reason": reason},
+    return mark_local_validation(
+        WebhookInvalidError(
+            runtime_message(
+                f"{what_failed}, so it is no verified `webhook` delivery", fix=fix
+            ),
+            fix=fix,
+            details={"reason": reason},
+        )
     )

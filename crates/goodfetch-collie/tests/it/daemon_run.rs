@@ -201,6 +201,37 @@ fn on_sigterm_daemon_run_checkpoints_each_run_and_its_next_start_resumes_them() 
     );
 }
 
+/// Picks an unbound loopback port below Linux's default ephemeral range
+/// (`32_768..60_999`) and disjoint from Valkey Cluster test pools
+/// (`17_000..22_000` and `27_000..32_000`) so `group::resume()` re-binding the
+/// persisted `peer_address` after `first.terminate()` cannot lose its port to
+/// a concurrent test's `bind(0)`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "probes an unbound non-ephemeral loopback port for a group restart test (ADR 0060)"
+)]
+fn pick_non_ephemeral_peer_address(env: &TestEnv, attempt: u64) -> String {
+    const BASE: u16 = 22_000;
+    const SPAN: u16 = 5_000;
+
+    let mixed = env
+        .seed()
+        .wrapping_add(u64::from(std::process::id()).wrapping_mul(0x9e37_79b9))
+        .wrapping_add(attempt.wrapping_mul(251));
+    let start = u16::try_from(mixed % u64::from(SPAN))
+        .expect("invariant: remainder modulo SPAN fits in u16");
+    for step in 0..SPAN {
+        let port = BASE + (start + step) % SPAN;
+        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    panic!(
+        "no free non-ephemeral loopback port in {BASE}..{}",
+        BASE + SPAN
+    );
+}
+
 /// Forms a single-member Daemon group in `env`, removes the persisted
 /// *group redirect* row from `usage-ledger.sqlite`, and returns the ledger
 /// handle alongside an open `BEGIN EXCLUSIVE` SQLite connection that blocks
@@ -212,11 +243,18 @@ pub(crate) fn form_group_and_lock_redirect_ledger(
     let mut first = Foreground::start(env, COLLIE, &[]);
     let endpoint = first.serving();
     let mut client = opened(env, &endpoint);
-    let formed = client.call(
-        1,
-        "group.init",
-        &json!({ "name": "lead", "peer_address": "127.0.0.1:0" }),
-    );
+    let mut formed = Value::Null;
+    for attempt in 0..8_u64 {
+        let peer_address = pick_non_ephemeral_peer_address(env, attempt);
+        formed = client.call(
+            i64::try_from(attempt + 1).expect("invariant: attempt fits in i64"),
+            "group.init",
+            &json!({ "name": "lead", "peer_address": peer_address }),
+        );
+        if formed.get("result").is_some() {
+            break;
+        }
+    }
     assert!(formed.get("result").is_some(), "{formed}");
     drop(client);
     assert!(first.terminate(), "first foreground daemon must exit 0");

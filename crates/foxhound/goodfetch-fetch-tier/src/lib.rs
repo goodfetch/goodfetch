@@ -82,8 +82,8 @@ pub use driver::{
     ObservationTime, Reuse, Sending, Sent, Transport, TransportFailure, fetch,
 };
 pub use gate::{
-    BrowserChain, BrowserStop, ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer,
-    HopChecks, NavigationCancel, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
+    ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HandOverInputs, HopAnswer, HopChecks,
+    NavigationCancel, ReservedSend, RobotsTxtFetch, RunHandOver, room_taken,
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;

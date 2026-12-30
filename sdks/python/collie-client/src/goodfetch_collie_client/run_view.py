@@ -29,9 +29,9 @@ from goodfetch_collie_client.key_value_store import (
 )
 from goodfetch_collie_client.listeners import Order, spawner
 from goodfetch_collie_client.markers import warn_entry
-from goodfetch_collie_client.portal import LoopStopped
-from goodfetch_collie_client.run_copies import AsyncRunTrace, RunTrace, closed_error
-from goodfetch_collie_client.sequence import AsyncSequence, Reading, Sequence
+from goodfetch_collie_client.portal import call_sync, close_sync, open_sequence
+from goodfetch_collie_client.run_copies import AsyncRunTrace, RunTrace
+from goodfetch_collie_client.sequence import AsyncSequence, Reading
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.json_values import JSONValue
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.schema import JSONSchema
+    from goodfetch_collie_client.sequence import Sequence
 
 __all__ = ["AsyncRunView", "RunView"]
 
@@ -117,29 +118,20 @@ class _SyncViewStore:
                 return await self._store.get(key)
             return await self._store.get(key, schema)
 
-        try:
-            return self._loop.call(_reading)
-        except LoopStopped:
-            raise closed_error("key_value_store.get") from None
+        return call_sync(self._loop, "key_value_store.get", _reading)
 
     def get_bytes(self, key: str) -> StoredBytes | None:
-        try:
-            return self._loop.call(functools.partial(self._store.get_bytes, key))
-        except LoopStopped:
-            raise closed_error("key_value_store.get_bytes") from None
+        return call_sync(
+            self._loop,
+            "key_value_store.get_bytes",
+            functools.partial(self._store.get_bytes, key),
+        )
 
     def keys(self, *, prefix: str | None = None) -> Sequence[str]:
-        store = self._store
-
-        async def opening() -> AsyncSequence[str]:
-            return store.keys(prefix=prefix)
-
-        try:
-            sequence = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("key_value_store.keys") from None
-        return Sequence(
-            self._loop, sequence, lambda: closed_error("key_value_store.keys")
+        return open_sequence(
+            self._loop,
+            "key_value_store.keys",
+            functools.partial(self._store.keys, prefix=prefix),
         )
 
 
@@ -431,20 +423,10 @@ class RunView:
     def _progress(
         self, read: Callable[[], AsyncSequence[_Progress]]
     ) -> Sequence[_Progress]:
-        async def reading() -> AsyncSequence[_Progress]:
-            return read()
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("run.progress") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("run.progress"))
+        return open_sequence(self._loop, "run.progress", read)
 
     def _report(self, read: Callable[[], Awaitable[_Report]]) -> _Report:
-        try:
-            return self._loop.call(read)
-        except LoopStopped:
-            raise closed_error("run.report") from None
+        return call_sync(self._loop, "run.report", read)
 
     def progress(self) -> Sequence[RunProgress]:
         """The Run's progress (`run.progress`, ADR 0102), read with `for`.
@@ -504,17 +486,16 @@ class RunView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._view.stop,
-                    timeout=timeout,
-                    expected_instance=expected_instance,
-                    resend=resend,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("run.stop") from None
+        return call_sync(
+            self._loop,
+            "run.stop",
+            functools.partial(
+                self._view.stop,
+                timeout=timeout,
+                expected_instance=expected_instance,
+                resend=resend,
+            ),
+        )
 
     def timeline(
         self,
@@ -527,17 +508,16 @@ class RunView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(
-                functools.partial(
-                    self._view.timeline,
-                    after=after,
-                    kinds=kinds,
-                    limit=limit,
-                )
-            )
-        except LoopStopped:
-            raise closed_error("run.timeline") from None
+        return call_sync(
+            self._loop,
+            "run.timeline",
+            functools.partial(
+                self._view.timeline,
+                after=after,
+                kinds=kinds,
+                limit=limit,
+            ),
+        )
 
     def trace(self) -> RunTrace | None:
         """Reads the Run's trace copy (`run.trace`, ADRs 0102 and 0116).
@@ -552,10 +532,7 @@ class RunView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            trace = self._loop.call(self._view.trace)
-        except LoopStopped:
-            raise closed_error("run.trace") from None
+        trace = call_sync(self._loop, "run.trace", self._view.trace)
         return None if trace is None else RunTrace(self._loop, trace)
 
     def save_recording(self, path: str | os.PathLike[str]) -> RecordingSaved:
@@ -576,17 +553,15 @@ class RunView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(functools.partial(self._view.save_recording, path))
-        except LoopStopped:
-            raise closed_error("recording.save_as") from None
+        return call_sync(
+            self._loop,
+            "recording.save_as",
+            functools.partial(self._view.save_recording, path),
+        )
 
     def close(self) -> None:
         """Closes the view; idempotent. Frees only the view: the Run goes on."""
-        try:
-            self._loop.call(self._view.close)
-        except LoopStopped:
-            return
+        close_sync(self._loop, self._view.close)
 
     def __enter__(self) -> Self:
         """Holds the view for a `with` block, which closes it."""

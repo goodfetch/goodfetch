@@ -13,7 +13,7 @@ use std::time::Duration;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{
-    CallError, GroupMembershipContext, GroupMembershipHook, GroupPeer, GroupRuntimeHandles,
+    CallError, GroupHostHandles, GroupMembershipContext, GroupMembershipHook, GroupPeer,
 };
 use goodfetch_protocol::foxhound::crawl::{CRAWL_START, CrawlStartParams};
 use goodfetch_protocol::foxhound::dataset::DatasetRecord;
@@ -42,7 +42,7 @@ use crate::handoff::{
     read_partition_records_offline, trace_fence_domain,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
-use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PublicationSource, STORE};
+use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PublicationSource};
 
 /// [`GroupMembershipHook`] handling Group member additions, removals, and
 /// removal drains for live Partitioned crawls (ADRs 0054 and 0055).
@@ -828,7 +828,7 @@ async fn reconcile_added_handoffs_once(
     let current_map = &record.map;
     let published = pending.publication.is_some();
     if published {
-        if let Err(error) = publish_assignment(state, Some(peer), crawl_id, current_map).await {
+        if let Err(error) = publish_assignment(state, peer, crawl_id, current_map).await {
             tracing::warn!(target: super::LOG_TARGET, %crawl_id, %error, "could not republish the Partition assignment");
             return (true, false);
         }
@@ -892,39 +892,28 @@ impl GroupMembershipHook for PartitionMembershipHook {
         &self,
         run_id: &RunId,
         settings: &goodfetch_engine::settings::Resolved,
+        purpose: goodfetch_engine::ResumePurpose,
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> {
-        Arc::clone(&self.0).prepare_resume_partition(run_id.clone(), settings)
+        Arc::clone(&self.0).prepare_resume_partition(run_id.clone(), settings, purpose)
     }
 
-    fn bind_runtime(&self, handles: Option<GroupRuntimeHandles>) {
-        let bound = handles.is_some();
-        self.0.bind_runtime(handles);
-        if bound && self.0.hydrated.initialized() {
-            resume_publications(&self.0);
-        }
-    }
-
-    fn bind_peer(&self, peer: Option<std::sync::Weak<dyn GroupPeer>>) {
-        self.0.host.lock().peer_weak = peer;
-        if self.0.hydrated.initialized() {
-            resume_publications(&self.0);
-        }
-    }
-
-    fn bind_stores(
-        &self,
-        engine: &goodfetch_engine::EngineContext,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    fn bind_host(&self, host: GroupHostHandles) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let state = Arc::clone(&self.0);
-        let store = engine
-            .user_store(&STORE)
-            .expect("invariant: Partitioned crawl contribution registers its store");
-        state.bind_store(store.clone());
+        let has_peer = host.peer.is_some();
+        state.bind_host(host);
         Box::pin(async move {
             if let Err(error) = state.hydrate().await {
                 tracing::error!(target: super::LOG_TARGET, %error, "could not restore Partition ownership");
+                return;
+            }
+            if has_peer {
+                resume_publications(&state);
             }
         })
+    }
+
+    fn unbind_host(&self) {
+        self.0.unbind_host();
     }
 
     fn on_member_added(
@@ -978,7 +967,7 @@ impl GroupMembershipHook for PartitionMembershipHook {
             for record in state.all_known_crawls() {
                 if let Err(error) = remove_member(
                     &state,
-                    Some(&ctx.peer),
+                    &ctx.peer,
                     &record.crawl_id,
                     &member,
                     Vec::new(),

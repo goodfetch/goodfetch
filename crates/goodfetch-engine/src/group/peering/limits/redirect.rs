@@ -46,11 +46,11 @@ impl Peering {
         reason = "binds 127.0.0.1:0 for the machine-local group redirect server (ADR 0060)"
     )]
     async fn start_local_redirect_server(&self) -> Option<LocalRedirect> {
-        let Some(ledger) = self.services.ledger.clone() else {
+        let Some(ledger) = self.services.ledger().cloned() else {
             tracing::warn!("group redirect server skipped: usage ledger unavailable");
             return None;
         };
-        let Some(home) = self.services.home.clone() else {
+        let Some(home) = self.services.home().cloned() else {
             tracing::warn!("group redirect server skipped: home directory unavailable");
             return None;
         };
@@ -127,7 +127,7 @@ impl Peering {
                 () = owner.token().cancelled() => return,
                 () = self.clock.sleep(interval) => {}
             }
-            let Some(ledger) = self.services.ledger.clone() else {
+            let Some(ledger) = self.services.ledger().cloned() else {
                 return;
             };
             let now = self.clock.timestamp();

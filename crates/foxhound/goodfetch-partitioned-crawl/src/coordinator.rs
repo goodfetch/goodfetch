@@ -14,6 +14,7 @@ mod handoff_table;
 mod handoff_tests;
 mod peer_handlers;
 mod registry;
+mod start_gate;
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -38,8 +39,8 @@ use goodfetch_engine::run::{open_run_settings, run_id};
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
-    Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer,
-    GroupRuntimeHandles, Guard, RunIndex, give_scoped_limits,
+    Answered, CallContext, CallError, Contribution, GroupHostHandles, GroupMembershipContext,
+    GroupPeer, Guard, RunIndex, give_scoped_limits,
 };
 use goodfetch_frontier::{DomainKeys, host_of};
 use goodfetch_protocol::catalog::{ErrorGroup, Operation, Product};
@@ -71,7 +72,7 @@ use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SESSION_SOURCE, TIMEOUT_RUN};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use self::balance::{
     DomainBudget, ForwardingEvidence, ForwardingUpdate, apply_incomplete_forwards_to_report,
@@ -92,10 +93,8 @@ use self::peer_handlers::{
     ForwardLinksHandler, PrepareMemberHandler, ReadRecordsHandler, RegisterHandler,
     ReleaseMemberHandler, UnprepareMemberHandler, UnregisterHandler,
 };
-use self::registry::{
-    CrawlRegistry, MemberStart, OpeningPartition, OpeningState, StartPhase, UnregisterOutcome,
-    store_error,
-};
+use self::registry::{CrawlRegistry, OpeningPartition, UnregisterOutcome, store_error};
+use self::start_gate::{AttachOutcome, PartitionStartGate};
 use crate::aggregation::{
     aggregate_lifecycle, aggregate_reports_with_availability, refresh_yield_comparison,
     running_placeholder, sum_usage,
@@ -291,7 +290,7 @@ enum ForwarderFor {
     /// `PartitionStartOptions::start_resume_attach`.
     StartResume(Option<StartTicket>),
     /// Standalone `run.resume`, `run.retry_failed`, auto-resume, or raw
-    /// `crawl.start`: never inherits `StartPhase::Opening`'s `StartTicket`.
+    /// `crawl.start`: never inherits an opening `PartitionStartGate`'s `StartTicket`.
     StandaloneResume,
 }
 
@@ -349,29 +348,47 @@ struct ReadRecordsResponse {
     has_more: bool,
 }
 
-/// The store, peer, and runtime handles bound eagerly by the engine's
-/// `GroupMembershipHook` lifecycle without retaining `EngineContext` or `Runs`.
-#[derive(Default)]
-struct HostHandles {
-    store: Option<UserStore>,
-    /// A strong peer would keep the engine alive during shutdown.
-    peer_weak: Option<Weak<dyn GroupPeer>>,
-    runtime: Option<HostRuntime>,
-}
-
-impl HostHandles {
-    fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
-        self.peer_weak.as_ref().and_then(Weak::upgrade)
-    }
-}
-
-/// Keep these from the same engine without retaining `EngineContext` or `Runs`.
-struct HostRuntime {
+/// Complete typed host bundle bound atomically by
+/// `GroupMembershipHook::bind_host` once engine startup wiring completes and
+/// cleared atomically by `unbind_host` on shutdown, without retaining
+/// `EngineContext` or `Runs`.
+#[derive(Clone)]
+struct BoundHost {
+    store: UserStore,
+    per_major: PathBuf,
     /// Moves Wall allowance refetch stops with their Partition (ADRs 0052 and 0054).
     run_index: RunIndex,
     clock: Clock,
     /// Owns the blocking threads and the handoff reconciler (#4512).
     task_starter: TaskStarter,
+    /// Weak reference to the active Daemon group peer, when in a group.
+    /// A strong peer would keep the engine alive during shutdown.
+    peer_weak: Option<Weak<dyn GroupPeer>>,
+}
+
+impl BoundHost {
+    fn from_handles(handles: GroupHostHandles) -> Self {
+        let store = handles
+            .user_store(&STORE)
+            .expect("invariant: Partitioned crawl contribution registers its store")
+            .clone();
+        let per_major = store
+            .path()
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        Self {
+            store,
+            per_major,
+            run_index: handles.run_index,
+            clock: handles.clock,
+            task_starter: handles.task_starter,
+            peer_weak: handles.peer,
+        }
+    }
+
+    fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
+        self.peer_weak.as_ref().and_then(Weak::upgrade)
+    }
 }
 
 /// Prepared outside the writer. Enqueuing the hold and exposing the map
@@ -464,9 +481,9 @@ impl RunLocks {
 /// `Arc` cycle.
 struct State {
     runtime: CrawlRuntime,
-    /// Engine handles bound during startup or at the first call (`blocking`, `store`, `peer_weak`,
-    /// `run_index`).
-    host: Mutex<HostHandles>,
+    /// Engine handles bound atomically during startup wiring (`bind_host`) and
+    /// cleared on shutdown (`unbind_host`).
+    host: Mutex<Option<BoundHost>>,
     /// Only a complete ownership load permits guard dispatch.
     hydrated: tokio::sync::OnceCell<()>,
     /// In-memory Partitioned crawl records, live map handles, preparations,
@@ -500,7 +517,7 @@ impl State {
     fn new(runtime: CrawlRuntime) -> Self {
         Self {
             runtime,
-            host: Mutex::new(HostHandles::default()),
+            host: Mutex::new(None),
             hydrated: tokio::sync::OnceCell::new(),
             registry: Arc::new(RwLock::new(CrawlRegistry::default())),
             handoff_locks: DomainHandoffLocks::default(),
@@ -639,57 +656,43 @@ impl State {
         }
     }
 
+    fn host(&self) -> Result<BoundHost, CallError> {
+        self.host.lock().clone().ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                "Partitioned crawl host is unavailable",
+            )
+        })
+    }
+
     fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
-        self.host.lock().peer()
+        self.host.lock().as_ref().and_then(BoundHost::peer)
     }
 
     fn run_index(&self) -> Option<RunIndex> {
-        self.host
-            .lock()
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.run_index.clone())
+        self.host.lock().as_ref().map(|host| host.run_index.clone())
     }
 
     fn clock(&self) -> Option<Clock> {
-        self.host
-            .lock()
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.clock)
+        self.host.lock().as_ref().map(|host| host.clock)
     }
 
     fn monotonic_now(&self) -> tokio::time::Instant {
         self.clock().unwrap_or_else(Clock::system).now()
     }
 
-    fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
-        let host = self.host.lock();
-        let runtime = host.runtime.as_ref()?;
-        Some((host.peer()?, runtime.run_index.clone(), runtime.clock))
-    }
-
     fn reconciler_handles(&self) -> Option<(Arc<dyn GroupPeer>, Clock, TaskStarter)> {
         let host = self.host.lock();
-        let runtime = host.runtime.as_ref()?;
-        Some((host.peer()?, runtime.clock, runtime.task_starter.clone()))
+        let host = host.as_ref()?;
+        Some((host.peer()?, host.clock, host.task_starter.clone()))
     }
 
-    fn bind_runtime(&self, handles: Option<GroupRuntimeHandles>) {
-        let mut host = self.host.lock();
-        if let Some(handles) = handles {
-            if let Some(peer) = handles.peer {
-                host.peer_weak = Some(peer);
-            }
-            host.runtime = Some(HostRuntime {
-                run_index: handles.run_index,
-                clock: handles.clock,
-                task_starter: handles.task_starter,
-            });
-        } else {
-            host.runtime = None;
-            host.peer_weak = None;
-        }
+    fn bind_host(&self, handles: GroupHostHandles) {
+        *self.host.lock() = Some(BoundHost::from_handles(handles));
+    }
+
+    fn unbind_host(&self) {
+        *self.host.lock() = None;
     }
 
     async fn remember_membership_context(
@@ -697,30 +700,21 @@ impl State {
         ctx: &GroupMembershipContext,
     ) -> Result<(), CallError> {
         {
-            let mut host = self.host.lock();
-            if host.peer().is_none() {
-                host.peer_weak = Some(Arc::downgrade(&ctx.peer));
+            let mut guard = self.host.lock();
+            if let Some(host) = guard.as_mut() {
+                if host.peer().is_none() {
+                    host.peer_weak = Some(Arc::downgrade(&ctx.peer));
+                }
+                host.run_index = ctx.run_index.clone();
+                host.clock = ctx.clock;
+                host.task_starter = ctx.task_starter.clone();
             }
-            host.runtime.get_or_insert_with(|| HostRuntime {
-                run_index: ctx.run_index.clone(),
-                clock: ctx.clock,
-                task_starter: ctx.task_starter.clone(),
-            });
         }
         self.hydrate().await
     }
 
-    fn bind_store(&self, store: UserStore) {
-        self.host.lock().store = Some(store);
-    }
-
     fn bound_store(&self) -> Result<UserStore, CallError> {
-        self.host.lock().store.clone().ok_or_else(|| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                "Partitioned crawl store is not bound",
-            )
-        })
+        self.host().map(|host| host.store)
     }
 
     async fn hydrate(self: &Arc<Self>) -> Result<(), CallError> {
@@ -764,6 +758,7 @@ impl State {
 
     fn evict_forwarders_if_full(
         forwarders: &mut BTreeMap<RunId, Arc<ForwarderHandle>>,
+        forwarder_gates: &mut BTreeMap<RunId, Arc<PartitionStartGate>>,
         run_id: &RunId,
     ) -> Vec<Arc<ForwarderHandle>> {
         if forwarders.contains_key(run_id) || forwarders.len() < MAX_PARTITION_RUN_ENTRIES {
@@ -778,6 +773,7 @@ impl State {
             .map(|(k, _)| k.clone())
             .collect();
         for key in drop_keys {
+            forwarder_gates.remove(&key);
             if let Some(handle) = forwarders.remove(&key) {
                 evicted.push(handle);
             }
@@ -791,6 +787,7 @@ impl State {
             let Some(victim) = victim else {
                 break;
             };
+            forwarder_gates.remove(&victim);
             if let Some(handle) = forwarders.remove(&victim) {
                 evicted.push(handle);
             }
@@ -805,14 +802,25 @@ impl State {
         context: &CallContext,
         purpose: &ForwarderFor,
     ) -> Option<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>)> {
-        let run_id = target.local_run_id.clone();
-        let prepared = prepare_forwarder(
+        self.attach_forwarder_with_handles(
             target,
-            Arc::clone(self),
             peer,
-            context.engine().task_starter().clone(),
             context.engine().clock(),
-        );
+            context.engine().task_starter().clone(),
+            purpose,
+        )
+    }
+
+    fn attach_forwarder_with_handles(
+        self: &Arc<Self>,
+        target: ForwarderTarget,
+        peer: Arc<dyn GroupPeer>,
+        clock: Clock,
+        starter: TaskStarter,
+        purpose: &ForwarderFor,
+    ) -> Option<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>)> {
+        let run_id = target.local_run_id.clone();
+        let prepared = prepare_forwarder(target, Arc::clone(self), peer, starter, clock);
         let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
         let handle = Arc::clone(prepared.handle());
         let register = matches!(
@@ -820,17 +828,18 @@ impl State {
             ForwarderFor::StartResume(_) | ForwarderFor::StandaloneResume
         );
         let (previous, _evicted) = {
-            let clock = context.engine().clock();
             let now = clock.now();
             let mut registry = self.registry.write();
-            let evicted = Self::evict_forwarders_if_full(&mut registry.active_forwarders, &run_id);
             let CrawlRegistry {
                 prepared: prepared_starts,
                 active_forwarders,
+                forwarder_gates,
                 forwarder_seq,
                 ..
             } = &mut *registry;
-            match purpose {
+            let evicted =
+                Self::evict_forwarders_if_full(active_forwarders, forwarder_gates, &run_id);
+            let attached_gate = match purpose {
                 ForwarderFor::Start {
                     ticket,
                     max_replaceable_seq,
@@ -840,53 +849,62 @@ impl State {
                         drop(evicted);
                         return None;
                     };
-                    if entry.admission != *ticket
-                        || !matches!(
-                            entry.phase,
-                            StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
-                        )
+                    if !entry.gate.matches_ticket(ticket.as_ref()) {
+                        drop(registry);
+                        drop(evicted);
+                        return None;
+                    }
+                    if active_forwarders
+                        .get(&run_id)
+                        .is_some_and(|previous| previous.attached_seq() > *max_replaceable_seq)
+                        || forwarder_gates
+                            .get(&run_id)
+                            .is_some_and(|prev_gate| prev_gate.blocks_start(ticket.as_ref(), now))
                     {
                         drop(registry);
                         drop(evicted);
                         return None;
                     }
-                    if active_forwarders.get(&run_id).is_some_and(|previous| {
-                        previous.blocks_start(ticket.as_ref(), now)
-                            || previous.attached_seq() > *max_replaceable_seq
-                    }) {
+                    let Some(outcome) = entry.gate.attach_forwarder(now) else {
                         drop(registry);
                         drop(evicted);
                         return None;
+                    };
+                    match outcome {
+                        AttachOutcome::Hold(waiter) => {
+                            prepared.handle().set_start_waiter(waiter);
+                        }
+                        AttachOutcome::LaunchUnheld => {}
                     }
-                    if let Some(ticket) = ticket.clone() {
-                        prepared.handle().hold_start(ticket, clock);
-                    } else {
-                        entry.phase = StartPhase::Opening(OpeningState::UnheldLaunched);
-                    }
+                    entry.attached = Some(Arc::clone(&handle));
+                    Some(Arc::clone(&entry.gate))
                 }
                 ForwarderFor::StartResume(ticket) => {
                     if let Some(previous) = active_forwarders.get(&run_id) {
-                        if let Some(ticket) = ticket
-                            && let Some(MemberStart {
-                                admission: Some(opening_ticket),
-                                phase: StartPhase::Opening(OpeningState::Cancellable { cancelled }),
-                                ..
-                            }) = prepared_starts.get(&run_id)
-                            && opening_ticket == ticket
-                        {
-                            prepared
-                                .handle()
-                                .inherit_opening_start(previous, ticket, *cancelled, now);
-                        } else {
-                            previous.clear_start_admission();
-                        }
+                        previous.clear_start_waiter();
+                    }
+                    if let Some(ticket) = ticket
+                        && let Some(entry) = prepared_starts.get_mut(&run_id)
+                        && let Some(waiter) = entry.gate.waiter_for_start_resume(ticket, now)
+                    {
+                        prepared.handle().set_start_waiter(waiter);
+                        entry.attached = Some(Arc::clone(&handle));
+                        Some(Arc::clone(&entry.gate))
+                    } else {
+                        None
                     }
                 }
                 ForwarderFor::StandaloneResume => {
                     if let Some(previous) = active_forwarders.get(&run_id) {
-                        previous.clear_start_admission();
+                        previous.clear_start_waiter();
                     }
+                    None
                 }
+            };
+            if let Some(gate) = attached_gate {
+                forwarder_gates.insert(run_id.clone(), gate);
+            } else {
+                forwarder_gates.remove(&run_id);
             }
             *forwarder_seq = forwarder_seq.wrapping_add(1);
             handle.set_attached_seq(*forwarder_seq);
@@ -901,8 +919,12 @@ impl State {
         Some((router, handle))
     }
 
-    async fn admit_forwarded(&self, run_id: &RunId, seeds: Vec<Seed>) -> Result<usize, CallError> {
-        self.runtime.admit_forwarded(run_id, seeds).await
+    async fn admit_forwarded(
+        &self,
+        run_id: &RunId,
+        requests: Vec<goodfetch_crawl::partition::TransferredCrawlRequest>,
+    ) -> Result<usize, CallError> {
+        self.runtime.admit_forwarded(run_id, requests).await
     }
 
     async fn hold_incoming_domains_if_live(
@@ -1118,24 +1140,14 @@ impl State {
                 Err(error) => return Err(error),
             }
         }
-        let Some(folder) = self.resolve_run_folder(run_id).await else {
-            if self.per_major().is_none() {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "Partitioned crawl host handles are not bound when listing domains for Partition `{run_id}`"
-                    ),
-                ));
-            }
-            return Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("cannot resolve run folder for `{run_id}`"),
-            ));
-        };
+        let host = self.host()?;
+        let folder = self.resolve_run_folder_for(&host, run_id).await;
         let run_file = folder.join(RUN_FILE);
-        let per_major = self.per_major();
+        let per_major = host.per_major.clone();
         let path_for_error = run_file.clone();
-        self.run_blocking(move || try_distinct_domains_in_run_file(&run_file, per_major.as_deref()))
+        host.task_starter
+            .blocking_threads()
+            .run(move || try_distinct_domains_in_run_file(&run_file, Some(&per_major)))
             .await
             .map_err(|error| {
                 CallError::protocol(
@@ -1165,37 +1177,38 @@ impl State {
     }
 
     fn per_major(&self) -> Option<PathBuf> {
-        self.host
-            .lock()
-            .store
-            .as_ref()
-            .and_then(|store| store.path().parent())
-            .map(Path::to_path_buf)
+        self.host.lock().as_ref().map(|host| host.per_major.clone())
     }
 
-    /// Resolves a Partition Run's folder authoritatively: live runtime folder,
-    /// then cached authoritative folder, then `<per_major>/run-index.sqlite`
-    /// (`SELECT location FROM runs WHERE run_id = ?1`), falling back (uncached)
-    /// to `<per_major>/runs/<run_id>` (#4504).
-    async fn resolve_run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
+    /// Resolves a Partition Run's folder authoritatively using a bound host
+    /// bundle: live runtime folder, then cached authoritative folder, then
+    /// `<per_major>/run-index.sqlite`, falling back to `<per_major>/runs/<run_id>`
+    /// (#4504).
+    async fn resolve_run_folder_for(&self, host: &BoundHost, run_id: &RunId) -> PathBuf {
         if let Some(folder) = self.live_folder(run_id).await {
             self.set_run_folder(run_id.clone(), folder.clone());
-            return Some(folder);
+            return folder;
         }
         if let Some(folder) = self.run_folder(run_id) {
-            return Some(folder);
+            return folder;
         }
-        let per_major = self.per_major()?;
-        let lookup_pm = per_major.clone();
+        let lookup_pm = host.per_major.clone();
         let lookup_id = run_id.clone();
-        if let Some(indexed) = self
-            .run_blocking(move || lookup_run_folder_in_index(&lookup_pm, &lookup_id))
+        if let Some(indexed) = host
+            .task_starter
+            .blocking_threads()
+            .run(move || lookup_run_folder_in_index(&lookup_pm, &lookup_id))
             .await
         {
             self.set_run_folder(run_id.clone(), indexed.clone());
-            return Some(indexed);
+            return indexed;
         }
-        Some(per_major.join(RUNS).join(run_id.as_str()))
+        host.per_major.join(RUNS).join(run_id.as_str())
+    }
+
+    async fn resolve_run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
+        let host = self.host.lock().clone()?;
+        Some(self.resolve_run_folder_for(&host, run_id).await)
     }
 
     async fn run_blocking<T: Send + 'static>(
@@ -1205,56 +1218,13 @@ impl State {
         let blocking = self
             .host
             .lock()
-            .runtime
             .as_ref()
-            .map(|runtime| runtime.task_starter.blocking_threads());
+            .map(|host| host.task_starter.blocking_threads());
         match blocking {
             Some(threads) => threads.run(work).await,
             None => work(),
         }
     }
-}
-
-fn register_resume_context_observer(state: &Arc<State>) {
-    let resume_state = Arc::downgrade(state);
-    state
-        .runtime
-        .on_call_context(Arc::new(move |run_id, context, resolved| {
-            let Some(resume_state) = resume_state.upgrade() else {
-                return;
-            };
-            if let Some((record, partition_idx)) = resume_state.partition_of(run_id)
-                && let Some(peer) = context.engine().group_peer()
-            {
-                let domain_keys = resume_state.domain_keys_for(&record, run_id, &Map::new());
-                let durability = ForwardDurabilityPolicy {
-                    report_domain_bytes: report_domain_bytes_for_record(&record),
-                    ..ForwardDurabilityPolicy::from_resolved(resolved)
-                };
-                resume_state.set_durability_policy(run_id.clone(), durability);
-                let run_folder = resume_state.run_folder(run_id).or_else(|| {
-                    resume_state
-                        .per_major()
-                        .map(|pm| pm.join(RUNS).join(run_id.as_str()))
-                });
-                let map_handle = resume_state.live_map_handle(&record.crawl_id, record.map);
-                let _router = resume_state.attach_forwarder(
-                    ForwarderTarget {
-                        crawl_id: record.crawl_id,
-                        local_partition: partition_idx,
-                        local_run_id: run_id.clone(),
-                        map: map_handle,
-                        domain_keys,
-                        run_folder,
-                        durability,
-                        delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
-                    },
-                    peer,
-                    context,
-                    &ForwarderFor::StandaloneResume,
-                );
-            }
-        }));
 }
 
 /// What Foxhound's Partitioned crawl crate adds to the engine (ADRs 0054,
@@ -1264,7 +1234,6 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
 }
 
 fn contribution_for_state(state: &Arc<State>) -> Contribution {
-    register_resume_context_observer(state);
     let contribution = Contribution::new("goodfetch-partitioned-crawl")
         .with_user_store(&STORE)
         .with_run_state_tables(RUN_STATE_TABLES)
@@ -1459,8 +1428,8 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
         // On `run.resume` for an individual Partition Run, reject while a
         // prepared `crawl.start` is opening the same Run ID; otherwise cache
         // any explicit `domain_keys` overrides from `RunResumeParams` and let
-        // `prepare_resume_partition` / `register_resume_context_observer`
-        // resolve durability from `Resolved` once the resume driver runs (#4478, #5141).
+        // `prepare_resume_partition` resolve durability from `Resolved` once
+        // the resume driver runs (#4478, #5141, #5205).
         if op.name == "run.resume"
             && let Some(params) = typed.get::<RunResumeParams>()
         {
@@ -1781,11 +1750,12 @@ async fn start_prepared_partition(
     {
         Ok(started) => started,
         Err(error) => {
+            let held_domains = opening.take_inserted_held_domains();
             state.cleanup_failed_partition_start(
                 &part_run_id,
                 &attached_handle,
                 admission.as_ref(),
-                opening.inserted_held_domains(),
+                &held_domains,
             );
             return Err(error);
         }
@@ -3648,4 +3618,150 @@ fn epoch_millis(now: SystemTime) -> i64 {
             .as_millis(),
     )
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    impl State {
+        pub(super) fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
+            let host = self.host.lock();
+            let host = host.as_ref()?;
+            Some((host.peer()?, host.run_index.clone(), host.clock))
+        }
+
+        pub(super) fn bind_store(&self, store: UserStore) {
+            let per_major = store
+                .path()
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let mut guard = self.host.lock();
+            if let Some(existing) = guard.as_mut() {
+                existing.store = store;
+                existing.per_major = per_major;
+                return;
+            }
+            let owner = Arc::new(goodfetch_engine::tasks::TaskOwner::root(
+                goodfetch_engine::tasks::BlockingPolicy::Inline,
+            ));
+            let version = goodfetch_protocol::connection::ProductVersion::parse("0.1.0")
+                .expect("invariant: valid test ProductVersion");
+            let run_index = RunIndex::of(
+                per_major.join(goodfetch_protocol::home::RUN_INDEX),
+                &version,
+                None,
+                Arc::clone(&owner),
+            );
+            let task_starter: &TaskStarter = &owner;
+            *guard = Some(BoundHost {
+                store,
+                per_major,
+                run_index,
+                clock: Clock::system(),
+                task_starter: task_starter.clone(),
+                peer_weak: None,
+            });
+        }
+
+        pub(super) fn test_peer_context(
+            &self,
+            sender_member: impl Into<String>,
+            lead_epoch: LeadEpoch,
+        ) -> goodfetch_engine::PeerExtensionContext {
+            goodfetch_engine::PeerExtensionContext {
+                sender_member: sender_member.into(),
+                lead_epoch,
+                peer: self.peer().unwrap_or_else(|| Arc::new(TestStubPeer)),
+            }
+        }
+    }
+
+    pub(crate) struct TestStubPeer;
+
+    impl GroupPeer for TestStubPeer {
+        fn member_name(&self) -> &'static str {
+            "test-stub-peer"
+        }
+
+        fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn eligible_members(
+            &self,
+            _request: PlacementRequest,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Vec<goodfetch_protocol::group::MemberRoute>, CallError>>
+                    + Send,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn member_route(
+            &self,
+            _member: String,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<Option<goodfetch_protocol::group::MemberRoute>, CallError>,
+                    > + Send,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn call_member_extension(
+            &self,
+            _member: String,
+            _peer_address: String,
+            _extension_method: String,
+            _payload: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+
+        fn call_lead_extension(
+            &self,
+            _extension_method: String,
+            _payload: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+
+        fn call_member_rpc(
+            &self,
+            _member: String,
+            _peer_address: String,
+            _method: String,
+            _params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    pub(crate) fn test_ext_ctx(
+        sender_member: impl Into<String>,
+        lead_epoch: LeadEpoch,
+    ) -> goodfetch_engine::PeerExtensionContext {
+        goodfetch_engine::PeerExtensionContext {
+            sender_member: sender_member.into(),
+            lead_epoch,
+            peer: Arc::new(TestStubPeer),
+        }
+    }
+
+    pub(crate) fn test_ext_ctx_with_peer(
+        sender_member: impl Into<String>,
+        lead_epoch: LeadEpoch,
+        peer: Arc<dyn GroupPeer>,
+    ) -> goodfetch_engine::PeerExtensionContext {
+        goodfetch_engine::PeerExtensionContext {
+            sender_member: sender_member.into(),
+            lead_epoch,
+            peer,
+        }
+    }
 }

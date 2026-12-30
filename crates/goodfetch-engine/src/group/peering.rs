@@ -96,86 +96,211 @@ const OPEN_AT_MOST: usize = 64;
 /// Maximum unread bytes drained from a refused TLS link before closing it.
 const REFUSAL_DRAIN_LIMIT: usize = 32 * 1024;
 
-/// Engine services shared with the peer listener (production always provides
-/// all services; isolated loopback unit tests may leave unused ones empty).
+/// Complete typed host dependencies for a production Daemon group peer link.
 #[derive(Clone)]
-pub(super) struct PeerServices {
-    /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
-    pub(super) engine: Option<EngineContext>,
-    pub(super) audit: Option<AuditLog>,
-    pub(super) settings: Option<Settings>,
-    pub(super) run_index: Option<RunIndex>,
-    pub(super) refusals: Option<Refusals>,
-    pub(super) control_stores: Arc<ControlStateRegistry>,
-    pub(super) ledger: Option<Ledger>,
-    pub(super) response_cache: Option<ResponseCache>,
-    pub(super) events: Option<Events>,
-    pub(super) metrics: Option<Metrics>,
-    pub(super) home: Option<Home>,
-    pub(super) owner: Option<Arc<TaskOwner>>,
-    pub(super) governor: Option<Governor>,
-    pub(super) runs: Option<Runs>,
-    pub(super) live_view: Option<LiveView>,
-    pub(super) live_view_slot: Option<crate::engine_context::LiveViewSlot>,
-    pub(super) local_dispatcher: Option<Arc<dyn LocalDispatcher>>,
-    /// Whether a `SIGTERM` drain on this Group member classifies as a
-    /// `StatefulSet` scale-down removal rather than a restart (ADR 0055).
-    pub(super) sigterm_is_removal: bool,
-    /// Contribution-registered peer-link extension handlers (ADR 0087).
-    pub(super) peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
-    /// Contribution-registered Daemon group membership hooks (ADR 0087).
-    pub(super) group_membership_hooks: Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]>,
+pub(crate) struct PeerHost {
+    pub(crate) engine: EngineContext,
+    pub(crate) runs: Runs,
+    pub(crate) live_view: Option<LiveView>,
+    pub(crate) local_dispatcher: Arc<dyn LocalDispatcher>,
 }
 
-impl Default for PeerServices {
-    fn default() -> Self {
-        Self {
-            engine: None,
-            audit: None,
-            settings: None,
-            run_index: None,
-            refusals: None,
-            control_stores: Arc::new(ControlStateRegistry::with_defaults()),
-            ledger: None,
-            response_cache: None,
-            events: None,
-            metrics: None,
-            home: None,
-            owner: None,
-            governor: None,
-            runs: None,
-            live_view: None,
-            live_view_slot: None,
-            local_dispatcher: None,
-            sigterm_is_removal: false,
-            peer_extensions: Arc::new(BTreeMap::new()),
-            group_membership_hooks: Arc::new([]),
-        }
+/// Typed read view over engine services shared with [`Peering`]: production
+/// always implements this directly on [`PeerHost`], while isolated loopback
+/// unit tests supply a fixture from `#[cfg(test)] mod loopback`.
+pub(super) trait PeerServicesView: Send + Sync {
+    fn engine(&self) -> Option<&EngineContext>;
+    fn audit(&self) -> Option<&AuditLog>;
+    fn settings(&self) -> Option<&Settings>;
+    fn run_index(&self) -> Option<&RunIndex>;
+    fn refusals(&self) -> Option<Refusals>;
+    fn control_stores(&self) -> &Arc<ControlStateRegistry>;
+    fn ledger(&self) -> Option<&Ledger>;
+    fn response_cache(&self) -> Option<&ResponseCache>;
+    fn events(&self) -> Option<&Events>;
+    fn metrics(&self) -> Option<&Metrics>;
+    fn home(&self) -> Option<&Home>;
+    fn owner(&self) -> Option<&Arc<TaskOwner>>;
+    fn governor(&self) -> Option<&Governor>;
+    fn runs(&self) -> Option<&Runs>;
+    fn live_view(&self) -> Option<&LiveView>;
+    fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>>;
+    fn sigterm_is_removal(&self) -> bool;
+    fn peer_extensions(&self) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>;
+    fn group_membership_hooks(&self)
+    -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]>;
+}
+
+impl PeerServicesView for PeerHost {
+    fn engine(&self) -> Option<&EngineContext> {
+        Some(&self.engine)
+    }
+
+    fn audit(&self) -> Option<&AuditLog> {
+        Some(self.engine.audit())
+    }
+
+    fn settings(&self) -> Option<&Settings> {
+        Some(self.engine.settings())
+    }
+
+    fn run_index(&self) -> Option<&RunIndex> {
+        Some(self.engine.run_index())
+    }
+
+    fn refusals(&self) -> Option<Refusals> {
+        Some(self.engine.refusals())
+    }
+
+    fn control_stores(&self) -> &Arc<ControlStateRegistry> {
+        self.engine.control_stores()
+    }
+
+    fn ledger(&self) -> Option<&Ledger> {
+        Some(self.engine.ledger())
+    }
+
+    fn response_cache(&self) -> Option<&ResponseCache> {
+        Some(self.engine.response_cache())
+    }
+
+    fn events(&self) -> Option<&Events> {
+        Some(self.engine.events())
+    }
+
+    fn metrics(&self) -> Option<&Metrics> {
+        Some(self.engine.metrics())
+    }
+
+    fn home(&self) -> Option<&Home> {
+        Some(self.engine.home())
+    }
+
+    fn owner(&self) -> Option<&Arc<TaskOwner>> {
+        Some(self.engine.owner())
+    }
+
+    fn governor(&self) -> Option<&Governor> {
+        Some(self.engine.governor())
+    }
+
+    fn runs(&self) -> Option<&Runs> {
+        Some(&self.runs)
+    }
+
+    fn live_view(&self) -> Option<&LiveView> {
+        self.live_view.as_ref()
+    }
+
+    fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>> {
+        Some(&self.local_dispatcher)
+    }
+
+    fn sigterm_is_removal(&self) -> bool {
+        self.engine.sigterm_is_removal()
+    }
+
+    fn peer_extensions(&self) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>> {
+        self.engine.peer_extensions()
+    }
+
+    fn group_membership_hooks(
+        &self,
+    ) -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]> {
+        self.engine.group_membership_hooks()
     }
 }
 
-fn peer_services_from_engine(engine: &EngineContext) -> PeerServices {
-    PeerServices {
-        engine: Some(engine.clone()),
-        audit: Some(engine.audit().clone()),
-        settings: Some(engine.settings().clone()),
-        run_index: Some(engine.run_index().clone()),
-        refusals: Some(engine.refusals().clone()),
-        control_stores: Arc::clone(engine.control_stores()),
-        ledger: Some(engine.ledger().clone()),
-        response_cache: Some(engine.response_cache().clone()),
-        events: Some(engine.events().clone()),
-        metrics: Some(engine.metrics().clone()),
-        home: Some(engine.home().clone()),
-        owner: Some(Arc::clone(engine.owner())),
-        governor: Some(engine.governor().clone()),
-        runs: routing::runs_from_engine(engine),
-        live_view: routing::live_view_from_engine(engine),
-        live_view_slot: Some(engine.live_view_slot()),
-        local_dispatcher: engine.local_dispatcher(),
-        sigterm_is_removal: engine.sigterm_is_removal(),
-        peer_extensions: Arc::clone(engine.peer_extensions()),
-        group_membership_hooks: Arc::clone(engine.group_membership_hooks()),
+/// Engine services shared with the peer listener: production always carries a
+/// complete typed [`PeerHost`].
+#[derive(Clone)]
+pub(super) struct PeerServices(pub(super) Arc<dyn PeerServicesView>);
+
+impl PeerServices {
+    pub(super) fn engine(&self) -> Option<&EngineContext> {
+        self.0.engine()
+    }
+
+    pub(super) fn audit(&self) -> Option<&AuditLog> {
+        self.0.audit()
+    }
+
+    pub(super) fn settings(&self) -> Option<&Settings> {
+        self.0.settings()
+    }
+
+    pub(super) fn run_index(&self) -> Option<&RunIndex> {
+        self.0.run_index()
+    }
+
+    pub(super) fn refusals(&self) -> Option<Refusals> {
+        self.0.refusals()
+    }
+
+    pub(super) fn control_stores(&self) -> &Arc<ControlStateRegistry> {
+        self.0.control_stores()
+    }
+
+    pub(super) fn ledger(&self) -> Option<&Ledger> {
+        self.0.ledger()
+    }
+
+    pub(super) fn response_cache(&self) -> Option<&ResponseCache> {
+        self.0.response_cache()
+    }
+
+    pub(super) fn events(&self) -> Option<&Events> {
+        self.0.events()
+    }
+
+    pub(super) fn metrics(&self) -> Option<&Metrics> {
+        self.0.metrics()
+    }
+
+    pub(super) fn home(&self) -> Option<&Home> {
+        self.0.home()
+    }
+
+    pub(super) fn owner(&self) -> Option<&Arc<TaskOwner>> {
+        self.0.owner()
+    }
+
+    pub(super) fn governor(&self) -> Option<&Governor> {
+        self.0.governor()
+    }
+
+    pub(super) fn runs(&self) -> Option<&Runs> {
+        self.0.runs()
+    }
+
+    pub(super) fn live_view(&self) -> Option<&LiveView> {
+        self.0.live_view()
+    }
+
+    pub(super) fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>> {
+        self.0.local_dispatcher()
+    }
+
+    pub(super) fn sigterm_is_removal(&self) -> bool {
+        self.0.sigterm_is_removal()
+    }
+
+    pub(super) fn peer_extensions(
+        &self,
+    ) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>> {
+        self.0.peer_extensions()
+    }
+
+    pub(super) fn group_membership_hooks(
+        &self,
+    ) -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]> {
+        self.0.group_membership_hooks()
+    }
+}
+
+impl From<PeerHost> for PeerServices {
+    fn from(host: PeerHost) -> Self {
+        Self(Arc::new(host))
     }
 }
 
@@ -387,16 +512,16 @@ impl Presenting {
 /// [`PeerTlsError`] when the kept certificate, key or authority is
 /// unusable.
 pub(super) async fn start(
-    engine: &EngineContext,
+    host: PeerHost,
     identity: Identity,
     store: UserStore,
     listener: PeerListener,
     kept: &KeptIdentity,
     lead_epoch: LeadEpoch,
     members: Vec<String>,
-) -> Result<(), PeerTlsError> {
+) -> Result<Arc<Peering>, PeerTlsError> {
     start_with_mode(
-        engine,
+        host,
         identity,
         store,
         listener,
@@ -442,10 +567,10 @@ pub(super) fn initial_promotion_recovery(
 /// re-reporting members (ADR 0055).
 #[expect(
     clippy::too_many_arguments,
-    reason = "peer listener startup takes identity, store, listener, epoch, member roster, and promotion gate"
+    reason = "peer listener startup takes host, identity, store, listener, epoch, member roster, and promotion gate"
 )]
 pub(super) async fn start_with_mode(
-    engine: &EngineContext,
+    host: PeerHost,
     identity: Identity,
     store: UserStore,
     listener: PeerListener,
@@ -454,7 +579,7 @@ pub(super) async fn start_with_mode(
     members: Vec<String>,
     promoted: bool,
     expected_re_report: BTreeSet<String>,
-) -> Result<(), PeerTlsError> {
+) -> Result<Arc<Peering>, PeerTlsError> {
     let recovery =
         initial_promotion_recovery(kept, lead_epoch, &members, promoted, expected_re_report);
     let startup = if promoted {
@@ -468,7 +593,7 @@ pub(super) async fn start_with_mode(
         LeadStartup::Normal
     };
     start_with_startup(
-        engine, identity, store, listener, kept, lead_epoch, members, startup,
+        host, identity, store, listener, kept, lead_epoch, members, startup,
     )
     .await
 }
@@ -493,10 +618,10 @@ pub(super) enum LeadStartup {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "peer listener startup takes identity, store, listener, epoch, member roster, and LeadStartup mode"
+    reason = "peer listener startup takes host, identity, store, listener, epoch, member roster, and LeadStartup mode"
 )]
 pub(super) async fn start_with_startup(
-    engine: &EngineContext,
+    host: PeerHost,
     identity: Identity,
     store: UserStore,
     listener: PeerListener,
@@ -504,7 +629,8 @@ pub(super) async fn start_with_startup(
     lead_epoch: LeadEpoch,
     members: Vec<String>,
     startup: LeadStartup,
-) -> Result<(), PeerTlsError> {
+) -> Result<Arc<Peering>, PeerTlsError> {
+    let engine = host.engine.clone();
     let is_fenced_lead = kept.is_lead() && matches!(startup, LeadStartup::Fenced { .. });
     let defer_initial_notify = matches!(
         startup,
@@ -521,25 +647,11 @@ pub(super) async fn start_with_startup(
         members,
         startup,
         engine.clock(),
-        peer_services_from_engine(engine),
+        PeerServices::from(host),
     )?);
     peering.set_self_peer(Arc::downgrade(&peering));
     peering.hydrate_control_state().await;
-    engine.set_group_member(Some(kept.name.clone()));
-    engine
-        .ledger()
-        .set_own_redirect_member(Some(kept.name.clone()));
-    engine
-        .ledger()
-        .set_authority(Some(Arc::new(limits::GroupMemberLedger::new(
-            Arc::clone(&peering),
-            tokio::runtime::Handle::current(),
-        ))));
-    engine.set_erasure_broadcaster(Some(Arc::new(erasure::GroupErasureBroadcaster::new(
-        Arc::clone(&peering),
-    ))));
-    engine.set_group_router(Some(Arc::new(GroupRouterImpl::new(Arc::clone(&peering)))));
-    engine.set_group_peer(Some(Arc::new(GroupPeerImpl::new(Arc::clone(&peering)))));
+    attach_engine_peer_handles(&engine, &peering, &kept.name).await;
     let erasure_sync_hold = if kept.is_lead() {
         None
     } else {
@@ -586,7 +698,12 @@ pub(super) async fn start_with_startup(
         }
         *role_slot = Some(role_tasks);
     }
-    engine.hold_peer_link(group, Arc::clone(&peering));
+    engine.hold_peer_link(
+        group,
+        Arc::new(PeerLinkControlImpl {
+            peering: Arc::clone(&peering),
+        }),
+    );
     group_starter.spawn(Arc::clone(&peering).serve(listener, group_starter.part("peer link")));
     if let Some(redirect) = local_redirect {
         group_starter.spawn(limits::serve_local_redirect(
@@ -603,7 +720,31 @@ pub(super) async fn start_with_startup(
         Arc::clone(&peering),
         group_starter.part("headroom push"),
     ));
-    Ok(())
+    Ok(peering)
+}
+
+async fn attach_engine_peer_handles(
+    engine: &EngineContext,
+    peering: &Arc<Peering>,
+    member_name: &str,
+) {
+    engine.set_group_member(Some(member_name.to_owned()));
+    engine
+        .ledger()
+        .set_own_redirect_member(Some(member_name.to_owned()));
+    engine
+        .ledger()
+        .set_authority(Some(Arc::new(limits::GroupMemberLedger::new(
+            Arc::clone(peering),
+            tokio::runtime::Handle::current(),
+        ))));
+    engine.set_erasure_broadcaster(Some(Arc::new(erasure::GroupErasureBroadcaster::new(
+        Arc::clone(peering),
+    ))));
+    engine.set_group_router(Some(Arc::new(GroupRouterImpl::new(Arc::clone(peering)))));
+    engine
+        .set_group_peer(Some(Arc::new(GroupPeerImpl::new(Arc::clone(peering)))))
+        .await;
 }
 
 fn spawn_lead_role_tasks(
@@ -658,10 +799,12 @@ fn spawn_member_role_tasks(
     }
 }
 
-/// The running peer link state on `engine`, if this Daemon is currently in a
-/// group.
-pub(super) fn running(engine: &EngineContext) -> Option<Arc<Peering>> {
-    engine.peer_link_state::<Peering>()
+/// The typed control handle of the running peer link on `engine`, if this
+/// Daemon is currently in a group.
+pub(super) fn running(
+    engine: &EngineContext,
+) -> Option<Arc<dyn crate::engine_context::PeerLinkControl>> {
+    engine.peer_link_control()
 }
 
 /// Stops the peer listener and the certificate's renewal of a Daemon that
@@ -672,16 +815,13 @@ pub(super) async fn stop(engine: &EngineContext) {
     let running_peering = running(engine);
     let version = running_peering
         .as_ref()
-        .map(|p| p.identity.product_version.clone());
+        .map(|control| control.product_version().clone());
     engine.stop_peer_link().await;
     if let Some(peering) = running_peering {
-        let role_tasks = peering.role_tasks.lock().take();
-        if let Some(role_tasks) = role_tasks {
-            role_tasks.stop().await;
-        }
+        peering.stop_role_tasks().await;
     }
     engine.set_group_router(None);
-    engine.set_group_peer(None);
+    engine.set_group_peer(None).await;
     engine.set_erasure_broadcaster(None);
     engine.ledger().set_authority(None);
     engine.ledger().set_own_redirect_member(None);
@@ -713,16 +853,19 @@ pub(super) async fn stop(engine: &EngineContext) {
 /// Serves the peer link again when the Daemon starts in a group: listens
 /// at the address its group store keeps. A Daemon in no group, or whose
 /// engine keeps no group store, listens for nothing.
-pub(crate) async fn resume(engine: EngineContext, identity: Identity) {
-    let Some(store) = engine.user_store(&store::STORE).cloned() else {
-        return;
-    };
+pub(crate) async fn resume(host: PeerHost, identity: Identity) {
+    let _ = resume_peering(host, identity).await;
+}
+
+pub(super) async fn resume_peering(host: PeerHost, identity: Identity) -> Option<Arc<Peering>> {
+    let engine = host.engine.clone();
+    let store = engine.user_store(&store::STORE).cloned()?;
     let (kept, highest_epoch, bound_epoch) = match store::identity_with_epochs(&store).await {
         Ok(Some(kept)) => kept,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(error) => {
             tracing::warn!(%error, "the group store cannot be read; the peer listener stays closed");
-            return;
+            return None;
         }
     };
     let (members, startup) = if kept.is_lead() {
@@ -730,14 +873,14 @@ pub(crate) async fn resume(engine: EngineContext, identity: Identity) {
             Ok(members) => members.into_iter().map(|member| member.name).collect(),
             Err(error) => {
                 tracing::warn!(%error, "the group store's members cannot be read; the peer listener stays closed");
-                return;
+                return None;
             }
         };
         let persisted_recovery = match store::load_promotion_recovery(&store).await {
             Ok(recovery) => recovery,
             Err(error) => {
                 tracing::warn!(%error, "the group store's promotion recovery state cannot be read; the peer listener stays closed");
-                return;
+                return None;
             }
         };
         let startup = if highest_epoch > bound_epoch {
@@ -768,11 +911,11 @@ pub(crate) async fn resume(engine: EngineContext, identity: Identity) {
         Ok(listener) => listener,
         Err(error) => {
             tracing::warn!(%error, address = %kept.peer_address, "the peer listener cannot listen again");
-            return;
+            return None;
         }
     };
-    if let Err(error) = start_with_startup(
-        &engine,
+    match start_with_startup(
+        host,
         identity,
         store,
         listener,
@@ -783,12 +926,154 @@ pub(crate) async fn resume(engine: EngineContext, identity: Identity) {
     )
     .await
     {
-        tracing::warn!(%error, "the peer listener cannot present the kept identity");
-    } else {
-        engine.settings().refresh().await;
-        if let Some(peering) = running(&engine) {
-            let _ = peering.resume_assigned_runs().await;
+        Err(error) => {
+            tracing::warn!(%error, "the peer listener cannot present the kept identity");
+            None
         }
+        Ok(peering) => {
+            engine.settings().refresh().await;
+            let _ = peering.resume_assigned_runs().await;
+            Some(peering)
+        }
+    }
+}
+
+/// Typed [`crate::engine_context::PeerLinkControl`] bridge for a running
+/// Daemon group [`Peering`].
+struct PeerLinkControlImpl {
+    peering: Arc<Peering>,
+}
+
+impl crate::engine_context::PeerLinkControl for PeerLinkControlImpl {
+    fn product_version(&self) -> &goodfetch_protocol::connection::ProductVersion {
+        &self.peering.identity.product_version
+    }
+
+    fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError> {
+        self.peering.require_confirmed_lead()
+    }
+
+    fn require_membership_change_allowed(&self) -> Result<LeadEpoch, CallError> {
+        self.peering.require_membership_change_allowed()
+    }
+
+    fn require_protected_action_allowed(&self) -> Result<LeadEpoch, CallError> {
+        self.peering.require_protected_action_allowed()
+    }
+
+    fn publish_protected_control_store(
+        &self,
+        store_name: String,
+        content: Option<String>,
+        deadline: tokio::time::Instant,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<goodfetch_protocol::group::ControlStateSnapshot>,
+                        CallError,
+                    >,
+                > + Send,
+        >,
+    > {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move {
+            peering
+                .publish_protected_control_store(&store_name, content, deadline, &cancel)
+                .await
+        })
+    }
+
+    fn is_lead_member(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, CallError>> + Send>> {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move { peering.is_lead_member().await })
+    }
+
+    fn retain_saved_identity_writeback(
+        &self,
+        name: String,
+        sealed_record_base64: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, CallError>> + Send>> {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move {
+            peering
+                .retain_saved_identity_writeback(name, sealed_record_base64)
+                .await
+        })
+    }
+
+    fn lead_status(
+        &self,
+        confirm: bool,
+    ) -> Result<goodfetch_protocol::group::GroupLeadStatus, CallError> {
+        let snapshot = if confirm {
+            self.peering.confirm_by_operator()?
+        } else {
+            self.peering.lead_status()?
+        };
+        Ok(goodfetch_protocol::group::GroupLeadStatus {
+            name: self.peering.name().to_owned(),
+            lead_epoch: snapshot.lead_epoch,
+            confirmed: snapshot.confirmed,
+            confirmed_by_operator: snapshot.confirmed_by_operator,
+            warning: snapshot
+                .confirmed_by_operator
+                .then(|| super::leadership::OPERATOR_CONFIRM_WARNING.to_owned()),
+        })
+    }
+
+    fn on_member_removed(&self, member: &str) {
+        self.peering.on_member_removed(member);
+    }
+
+    fn drain_and_handoff_for_removal(
+        &self,
+        grace: Duration,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::engine_context::GroupRemovalSummary> + Send>,
+    > {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move { peering.drain_and_handoff_for_removal(grace).await })
+    }
+
+    fn take_group_backup(
+        &self,
+        destination: Option<String>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<goodfetch_protocol::group::GroupBackupTaken, CallError>,
+                > + Send,
+        >,
+    > {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move { peering.take_group_backup(destination).await })
+    }
+
+    fn stop_role_tasks(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let role_tasks = self.peering.role_tasks.lock().take();
+        Box::pin(async move {
+            if let Some(role_tasks) = role_tasks {
+                role_tasks.stop().await;
+            }
+        })
+    }
+
+    fn run_demotion(
+        &self,
+        work: Box<
+            dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send,
+        >,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move {
+            let _recovery_guard = peering.promotion_recovery_write_lock.lock().await;
+            peering.demote_leadership();
+            work().await;
+        })
     }
 }
 
@@ -825,6 +1110,14 @@ impl crate::engine_context::GroupRouter for GroupRouterImpl {
     > {
         let peering = Arc::clone(&self.peering);
         Box::pin(async move { peering.route_unary_call(call, run_id, placement).await })
+    }
+
+    fn verify_streaming_run_ownership(
+        &self,
+        run_id: goodfetch_protocol::run::RunId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send>> {
+        let peering = Arc::clone(&self.peering);
+        Box::pin(async move { peering.verify_streaming_run_ownership(&run_id).await })
     }
 
     fn route_events(
@@ -1067,18 +1360,7 @@ impl Peering {
     }
 
     pub(super) fn current_live_view(&self) -> Option<LiveView> {
-        if let Some(lv) = &self.services.live_view {
-            return Some(lv.clone());
-        }
-        self.services
-            .live_view_slot
-            .as_ref()
-            .and_then(|slot| {
-                slot.lock()
-                    .as_ref()
-                    .and_then(|held| Arc::clone(held).downcast::<LiveView>().ok())
-            })
-            .map(|lv| (*lv).clone())
+        self.services.live_view().cloned()
     }
 
     pub(super) fn verify_live_view_token(
@@ -1103,11 +1385,11 @@ impl Peering {
                         %error,
                         "could not read Kubernetes StatefulSet on drain; falling back to environment classification"
                     );
-                    self.services.sigterm_is_removal
+                    self.services.sigterm_is_removal()
                 }
             }
         } else {
-            self.services.sigterm_is_removal
+            self.services.sigterm_is_removal()
         };
         if is_removal {
             let _ = self.handoff_local_runs(deadline).await;
@@ -1119,8 +1401,8 @@ impl Peering {
     pub(super) async fn kubernetes_client(
         &self,
     ) -> Option<crate::group::kubernetes::KubernetesClient> {
-        let engine = self.services.engine.as_ref()?;
-        let settings = self.services.settings.as_ref()?;
+        let engine = self.services.engine()?;
+        let settings = self.services.settings()?;
         let snapshot = settings.snapshot().await;
         let resolved = snapshot.resolved().ok()?;
         let config = crate::group::kubernetes::KubernetesConfig::from_settings(
@@ -1222,9 +1504,10 @@ impl Peering {
         members: Vec<String>,
         startup: LeadStartup,
         clock: Clock,
-        services: PeerServices,
+        services: impl Into<PeerServices>,
     ) -> Result<Self, PeerTlsError> {
-        let state_owner = services.owner.as_ref().map(|owner| owner.state_owner());
+        let services = services.into();
+        let state_owner = services.owner().map(|owner| owner.state_owner());
         let (leadership, control_protection, re_reporting, kept_recovery) = if kept.is_lead() {
             match startup {
                 LeadStartup::Fenced { bound } => (
@@ -1281,7 +1564,7 @@ impl Peering {
                 None,
             )
         };
-        let control_state = ReplicatedState::new(Arc::clone(&services.control_stores));
+        let control_state = ReplicatedState::new(Arc::clone(services.control_stores()));
         Ok(Self {
             identity,
             name: kept.name.clone(),
@@ -1350,8 +1633,7 @@ impl Peering {
                     );
                     peering
                         .services
-                        .engine
-                        .as_ref()
+                        .engine()
                         .map(|engine| engine.response_cache().hold_reads_until_erasure_sync())
                 } else {
                     None
@@ -1510,9 +1792,9 @@ impl Peering {
         &self,
     ) -> Option<crate::engine_context::GroupMembershipContext> {
         let peering = self.self_peer.get()?.upgrade()?;
-        let home = self.services.home.clone()?;
-        let run_index = self.services.run_index.clone()?;
-        let owner = self.services.owner.clone()?;
+        let home = self.services.home().cloned()?;
+        let run_index = self.services.run_index().cloned()?;
+        let owner = self.services.owner().cloned()?;
         let task_starter: &crate::tasks::TaskStarter = &owner;
         Some(crate::engine_context::GroupMembershipContext {
             peer: Arc::new(GroupPeerImpl::new(peering)),
@@ -1533,13 +1815,13 @@ impl Peering {
 
     /// Notifies contribution membership hooks after a Group member is admitted.
     fn notify_member_added(&self, member: String, peer_address: String) {
-        if self.services.group_membership_hooks.is_empty() {
+        if self.services.group_membership_hooks().is_empty() {
             return;
         }
         let Some(ctx) = self.membership_context() else {
             return;
         };
-        let hooks = Arc::clone(&self.services.group_membership_hooks);
+        let hooks = Arc::clone(self.services.group_membership_hooks());
         ctx.task_starter.clone().spawn(async move {
             for hook in hooks.iter() {
                 hook.on_member_added(member.clone(), peer_address.clone(), ctx.clone())
@@ -1554,17 +1836,18 @@ impl Peering {
     pub(super) fn on_member_removed(&self, member: &str) {
         self.close_links_for_member(member);
         self.directory.remove(member);
+        self.route_cache.invalidate_member(member);
         self.leadership.lock().on_member_removed(member);
         self.control_protection.lock().on_member_removed(member);
         self.control_protection_notify.notify_waiters();
         self.notify_control_state();
-        if self.services.group_membership_hooks.is_empty() {
+        if self.services.group_membership_hooks().is_empty() {
             return;
         }
         let Some(ctx) = self.membership_context() else {
             return;
         };
-        let hooks = Arc::clone(&self.services.group_membership_hooks);
+        let hooks = Arc::clone(self.services.group_membership_hooks());
         let removed = member.to_owned();
         ctx.task_starter.clone().spawn(async move {
             for hook in hooks.iter() {
@@ -1643,7 +1926,7 @@ impl Peering {
 
     /// Records a peer-link refusal in the Audit log when refusals are wired.
     async fn record_refusal(&self, reason: RefusalReason) {
-        if let Some(refusals) = &self.services.refusals {
+        if let Some(refusals) = self.services.refusals() {
             refusals.refused(Listener::PeerLink, reason).await;
         }
     }
@@ -1734,8 +2017,7 @@ impl Peering {
     /// ADR 0059).
     pub(super) fn waits(&self) -> crate::waits::Waits {
         self.services
-            .settings
-            .as_ref()
+            .settings()
             .map_or_else(crate::waits::Waits::catalog_defaults, Settings::waits_now)
     }
 
@@ -1750,6 +2032,29 @@ impl Peering {
         params: &impl serde::Serialize,
     ) -> Result<T, CallError> {
         wire::ask_peer(
+            kept,
+            peer_name,
+            peer_address,
+            self.clock,
+            self.waits().peer_opening_timeout,
+            method,
+            params,
+        )
+        .await
+    }
+
+    /// Forwards unary `method` with `params` to `peer_name` at `peer_address`,
+    /// bounding only the opening phase (TLS handshake and request write) by
+    /// this engine's configured `peer_opening_timeout` (ADR 0059).
+    pub(super) async fn forward_peer<T: serde::de::DeserializeOwned>(
+        &self,
+        kept: &KeptIdentity,
+        peer_name: &str,
+        peer_address: &str,
+        method: &str,
+        params: &impl serde::Serialize,
+    ) -> Result<T, CallError> {
+        wire::forward_peer(
             kept,
             peer_name,
             peer_address,
@@ -2056,7 +2361,7 @@ impl Peering {
         revocations: &CertificateRevocationListDer<'_>,
     ) -> Result<PeerJoinResult, CallError> {
         let lead_epoch = self.require_membership_change_allowed()?;
-        if let Some(settings) = &self.services.settings {
+        if let Some(settings) = self.services.settings() {
             politeness::check_politeness_for_group(settings).await?;
         }
         let name = GroupMemberName::new(&params.name).map_err(|error| {
@@ -2567,7 +2872,6 @@ mod routing;
 mod run_index;
 mod wire;
 
-pub(in crate::group) use handoff::RemovalSummary;
 pub use handoff::{AdoptedSummary, adopt_runs, adopt_runs_with_hooks};
 pub(super) use leaving::ask_to_leave;
 pub use limits::{TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache};

@@ -69,8 +69,6 @@ impl RecordingSink {
 }
 
 impl Primitives for RecordingSink {
-    type Error = Failure;
-
     fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         let mut delivered = BTreeMap::new();
         let last = self.last_delivered();
@@ -101,10 +99,6 @@ impl Primitives for RecordingSink {
             self.delivered_at.push(clock.wall());
         }
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: Failure) -> Failure {
-        error
     }
 }
 
@@ -403,8 +397,6 @@ struct DedupWindowSink {
 }
 
 impl Primitives for DedupWindowSink {
-    type Error = Failure;
-
     fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
@@ -415,10 +407,6 @@ impl Primitives for DedupWindowSink {
 
     fn write(&mut self, _batch: &Batch) -> Result<Written, Failure> {
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: Failure) -> Failure {
-        error
     }
 
     fn dedup_window(&self) -> Option<Duration> {
@@ -654,8 +642,6 @@ struct ProbeCountingSink {
 }
 
 impl Primitives for ProbeCountingSink {
-    type Error = Failure;
-
     fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         self.probes.set(self.probes.get() + 1);
         Ok(Probe {
@@ -667,10 +653,6 @@ impl Primitives for ProbeCountingSink {
 
     fn write(&mut self, _batch: &Batch) -> Result<Written, Failure> {
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: Failure) -> Failure {
-        error
     }
 }
 

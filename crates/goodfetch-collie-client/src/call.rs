@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 
 use crate::error::Error;
 use crate::redirect::RedirectSlot;
+pub use crate::rpc::DispatchEvidence;
 use crate::rpc::{CallId, Deadline, Outgoing, OutgoingParams, Sender};
 use crate::trace_context::{self, TraceContext};
 
@@ -247,6 +248,14 @@ impl<T, P> Call<T, P> {
         self
     }
 
+    /// Attaches authoritative Connection dispatch evidence updated
+    /// synchronously when RPC admission transitions this call from queued to
+    /// sent (ADR 0081).
+    pub(crate) fn record_dispatch(mut self, evidence: DispatchEvidence) -> Self {
+        self.request.set_dispatch_evidence(evidence);
+        self
+    }
+
     /// Polls the future returned by `start` once the request has been written
     /// to the connection, stopping as soon as the call's reply arrives or the
     /// call is dropped. Nothing runs unless the call is awaited.
@@ -435,6 +444,7 @@ struct Request<P> {
     params: Result<P, Error>,
     note: Option<Note>,
     settled: Option<Settled>,
+    dispatched: Option<DispatchEvidence>,
     resend: bool,
 }
 
@@ -447,12 +457,17 @@ impl<P> Request<P> {
             params,
             note: None,
             settled: None,
+            dispatched: None,
             resend: true,
         }
     }
 
     fn set_no_resend(&mut self) {
         self.resend = false;
+    }
+
+    fn set_dispatch_evidence(&mut self, evidence: DispatchEvidence) {
+        self.dispatched = Some(evidence);
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut P)) {
@@ -544,6 +559,7 @@ impl<P: Serialize> Request<P> {
             reply,
             notified: None,
             on_sent,
+            dispatched: self.dispatched,
             streams_itself: false,
             resend: self.resend,
         };
@@ -571,25 +587,29 @@ impl<P: Serialize> Request<P> {
         waiting.replied = true;
         let result = match replied.map_err(|_| Error::closed())? {
             Ok(value) => value,
-            Err(error)
-                if error.code() == ErrorCode::RUN_MOVED
-                    && let Some(advertise_url) =
-                        error.detail_text("advertise_url").map(str::to_owned)
+            Err(failure)
+                if failure.error.code() == ErrorCode::RUN_MOVED
+                    && let Some(advertise_url) = failure
+                        .error
+                        .detail_text("advertise_url")
+                        .map(str::to_owned)
                     && let Some((method, shared)) = redirect_saved =>
             {
                 self.redirect
-                    .follow_once(
-                        &advertise_url,
+                    .follow_once(crate::redirect::FollowOnceRequest {
+                        advertise_url: &advertise_url,
                         method,
-                        OutgoingParams::Shared(shared),
+                        params: OutgoingParams::Shared(shared),
                         timeout,
+                        first_dispatched_timeout_ms: failure.first_dispatched_timeout_ms,
+                        client_expires_at: failure.client_expires_at,
                         engine_cancels,
-                        self.resend,
-                        error,
-                    )
+                        resend: self.resend,
+                        original: failure.error,
+                    })
                     .await?
             }
-            Err(error) => return Err(error),
+            Err(failure) => return Err(failure.error),
         };
         if let Some(note) = self.note {
             note(&result);

@@ -61,11 +61,11 @@ pub use operations::contribution;
 pub use peer_tls::{
     PeerIdentity, PeerTlsError, PeerTrust, accepting, client_verifier, connecting, joining,
 };
-pub(crate) use peering::resume;
 pub use peering::{
     AdoptedSummary, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, adopt_runs, adopt_runs_with_hooks,
     reindex_to_lead,
 };
+pub(crate) use peering::{PeerHost, resume};
 pub use protection::{ControlProtection, ProtectionRefusal, RecoveryState};
 
 /// Verifies that `engine` is genuinely standalone when no peer listener is
@@ -145,7 +145,7 @@ pub async fn publish_protected_control_store(
         return Ok(None);
     };
     peering
-        .publish_protected_control_store(store_name, content, deadline, cancel)
+        .publish_protected_control_store(store_name.to_owned(), content, deadline, cancel.clone())
         .await
 }
 

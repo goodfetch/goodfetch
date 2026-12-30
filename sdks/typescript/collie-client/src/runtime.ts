@@ -20,6 +20,7 @@ export type {
   Stream,
   WorkerTarget,
 } from "./client-connection.ts";
+export { isLocalValidationError, markLocalValidation } from "./goodfetch-error.ts";
 export type { ErrorClasses } from "./errors.ts";
 export { refuseHandlersOnEdge } from "./edge-runtime.ts";
 export { editDistance } from "./edit-distance.ts";

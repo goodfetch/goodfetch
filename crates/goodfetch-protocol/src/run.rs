@@ -51,9 +51,9 @@ pub use self::filesystem::{
     RUN_STATE_FILESYSTEM_UNSUPPORTED, RunStateFilesystem, RunStateFilesystemUnsupportedDetails,
 };
 pub use self::list::{
-    CREATOR_TAG, OCCURRENCE_TAG, RECIPE_TAG, RESERVED_TAG_PREFIX, ROLE_TAG, RUN_LIST, RunList,
-    RunListParams, RunSortKey, RunTrigger, SCHEDULE_TAG, SCHEDULER_TAGS, SortOrder, TRIGGER_TAG,
-    TimeRange, WATCH_ROLE,
+    CREATOR_TAG, OCCURRENCE_TAG, RECIPE_TAG, RESERVED_TAG_PREFIX, ROLE_TAG, RUN_LIST,
+    RUN_LIST_REPORT_LIMIT, RunList, RunListParams, RunListReport, RunSortKey, RunTrigger,
+    SCHEDULE_TAG, SCHEDULER_TAGS, SortOrder, TRIGGER_TAG, TimeRange, WATCH_ROLE,
 };
 pub use self::progress::{
     AttachCutReason, EngineStep, HumanPause, PauseOrigin, RUN_INTERRUPTED, RUN_PROGRESS,

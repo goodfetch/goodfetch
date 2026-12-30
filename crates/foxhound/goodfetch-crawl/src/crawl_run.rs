@@ -93,6 +93,43 @@ impl CrawlRun {
         declared_datasets: Option<&BTreeSet<String>>,
         own_sinks: &BTreeSet<String>,
     ) -> Result<Arc<Self>, CallError> {
+        let (run, ()) = Self::started_with(
+            parts,
+            context,
+            (sinks, settings),
+            declared_datasets,
+            own_sinks,
+            |_state| async {},
+        )
+        .await?;
+        Ok(run)
+    }
+
+    /// Like [`Self::started`], running `before_activate` after every Sink
+    /// probe passes and strictly before registering Dataset subscriptions,
+    /// spawning Sink delivery tasks, and starting post-Sink Run tasks. If any
+    /// Sink probe refuses the Run, `before_activate` is not called and the Run
+    /// ends `failed`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Delivery::probe`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Delivery::probe`]'s; a refused Run's ending is [`CrawlRun::end`]'s.
+    pub(crate) async fn started_with<F, Fut, T>(
+        parts: &RunParts,
+        context: &CallContext,
+        (sinks, settings): (Sinks, &Resolved),
+        declared_datasets: Option<&BTreeSet<String>>,
+        own_sinks: &BTreeSet<String>,
+        before_activate: F,
+    ) -> Result<(Arc<Self>, T), CallError>
+    where
+        F: FnOnce(RunState) -> Fut,
+        Fut: Future<Output = T>,
+    {
         let run = Self::of(
             parts,
             context,
@@ -100,71 +137,80 @@ impl CrawlRun {
             declared_datasets,
             own_sinks,
         );
-        let Err(error) = run.sinks.start().await else {
-            if let Some(warc) = &run.warc {
-                let folder = warc.folder().to_owned();
-                let critical = run
-                    .runs
-                    .watch_essential_folder(
-                        run.browser.identity.id().clone(),
-                        folder.clone(),
-                        goodfetch_engine::StorageHolds::from_shared_type(
-                            &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
-                        ),
-                    )
-                    .await;
-                if critical {
-                    tracing::warn!(
-                        run_id = %run.browser.identity.id(),
-                        folder = %folder.display(),
-                        "WARC output filesystem is at critical storage; stopping Run resumably"
-                    );
-                } else {
-                    match run.browser.state.read(crate::warc::read_committed).await {
-                        Ok(committed) => {
-                            let now = run.browser.identity.clock().wall();
-                            let id_seed = run.browser.entropy.fork().await.next_u64();
-                            let config = warc.output_config(
-                                run.browser.identity.id().clone(),
-                                now,
-                                id_seed,
-                                committed,
-                            );
-                            if let Err(error) = run.browser.trace.warc_configure(config).await {
-                                tracing::warn!(
-                                    %error,
-                                    run_id = %run.browser.identity.id(),
-                                    folder = %folder.display(),
-                                    "WARC output initialization failed; stopping Run resumably"
-                                );
-                                run.storage_failed(folder).await;
-                            }
-                        }
-                        Err(error) => {
+        let probed = match run.sinks.probe().await {
+            Ok(probed) => probed,
+            Err(error) => {
+                run.end(Ending::Failed(EndingError {
+                    code: error.code().to_owned(),
+                    message: error.message().to_owned(),
+                    details: error.details().cloned().unwrap_or_default(),
+                }))
+                .await;
+                return Err(error);
+            }
+        };
+        let value = before_activate(run.browser.state.clone()).await;
+        run.sinks.activate(probed).await;
+        run.start_post_sink_tasks(settings).await;
+        Ok((run, value))
+    }
+
+    async fn start_post_sink_tasks(&self, settings: &Resolved) {
+        if let Some(warc) = &self.warc {
+            let folder = warc.folder().to_owned();
+            let critical = self
+                .runs
+                .watch_essential_folder(
+                    self.browser.identity.id().clone(),
+                    folder.clone(),
+                    goodfetch_engine::StorageHolds::from_shared_type(
+                        &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
+                    ),
+                )
+                .await;
+            if critical {
+                tracing::warn!(
+                    run_id = %self.browser.identity.id(),
+                    folder = %folder.display(),
+                    "WARC output filesystem is at critical storage; stopping Run resumably"
+                );
+            } else {
+                match self.browser.state.read(crate::warc::read_committed).await {
+                    Ok(committed) => {
+                        let now = self.browser.identity.clock().wall();
+                        let id_seed = self.browser.entropy.fork().await.next_u64();
+                        let config = warc.output_config(
+                            self.browser.identity.id().clone(),
+                            now,
+                            id_seed,
+                            committed,
+                        );
+                        if let Err(error) = self.browser.trace.warc_configure(config).await {
                             tracing::warn!(
                                 %error,
-                                run_id = %run.browser.identity.id(),
-                                "could not read committed WARC state; stopping Run resumably"
+                                run_id = %self.browser.identity.id(),
+                                folder = %folder.display(),
+                                "WARC output initialization failed; stopping Run resumably"
                             );
-                            run.storage_failed(folder).await;
+                            self.storage_failed(folder).await;
                         }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            run_id = %self.browser.identity.id(),
+                            "could not read committed WARC state; stopping Run resumably"
+                        );
+                        self.storage_failed(folder).await;
                     }
                 }
             }
-            goodfetch_dataset::start_retention_pruning(
-                settings,
-                run.browser.state.clone(),
-                &run.browser.identity,
-            );
-            return Ok(run);
-        };
-        run.end(Ending::Failed(EndingError {
-            code: error.code().to_owned(),
-            message: error.message().to_owned(),
-            details: error.details().cloned().unwrap_or_default(),
-        }))
-        .await;
-        Err(error)
+        }
+        goodfetch_dataset::start_retention_pruning(
+            settings,
+            self.browser.state.clone(),
+            &self.browser.identity,
+        );
     }
 
     /// The record of the Run whose `parts` the registry handed the crawl

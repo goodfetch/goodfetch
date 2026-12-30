@@ -1,0 +1,9 @@
+{
+  "name": "@goodfetch/collie-live-view-react",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@goodfetch/collie-live-view": "workspace:*"
+  }
+}

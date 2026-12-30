@@ -30,7 +30,6 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{SettingJson, SettingScope};
-use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_NOT_APPLICABLE, SettingInvalidDetails, SettingLimit,
     SettingNotApplicableDetails, SettingsLayer, TIMEOUT_RUN,
@@ -240,15 +239,11 @@ fn not_applicable(key: &str, scope: SettingScope, scopes: &[SettingScope]) -> Er
     let details: Map<String, Value> = serde_json::to_value(details)
         .and_then(serde_json::from_value)
         .expect("invariant: an Error code's details serialize as an object");
-    Error::answered(ErrorObject {
-        code: SETTING_NOT_APPLICABLE.group.json_rpc_class(),
-        message: format!("`{key}` is no setting of {}: {fix}.", opening(scope)),
-        data: ErrorData {
-            code: SETTING_NOT_APPLICABLE.name.to_owned(),
-            retryable: SETTING_NOT_APPLICABLE.retryable,
-            details,
-        },
-    })
+    Error::of_protocol_details(
+        &SETTING_NOT_APPLICABLE,
+        format!("`{key}` is no setting of {}: {fix}.", opening(scope)),
+        details,
+    )
 }
 
 /// A type a [`Setting`]'s values take: `bool`, `u64`, `String`, a

@@ -395,7 +395,8 @@ pub(crate) fn validate_given<T: Serialize + DeserializeOwned>(
             "Give a value the schema accepts.",
             ValueInvalidReason::ValueSchema,
             path,
-        )),
+        )
+        .mark_local_validation()),
     }
 }
 
@@ -415,6 +416,7 @@ fn invalid_schema(key: &str, message: String) -> Error {
             exception_message: message,
         },
     )
+    .mark_local_validation()
 }
 
 /// What `get` answers of `held`, the value the engine answered for `key`:
@@ -452,6 +454,7 @@ pub(crate) fn refused(key: &str, error: &SchemaError) -> Error {
         reason,
         path,
     )
+    .mark_local_validation()
 }
 
 /// The `value_invalid` of `key`'s value, refused for `reason` at `path`.

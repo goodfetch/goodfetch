@@ -209,62 +209,32 @@ fn make_room(jar: &mut BTreeMap<CookieKey, Stored>, key: &CookieKey, now_nanos: 
     jar.len() < MAX_COOKIES
 }
 
-/// A Session's cached [`WithJar`] wrapper for one `(uncached, caching)` pair,
-/// invalidated automatically when the Session switches underlying transport or
-/// Response-cache source so cookies stay intact without serving a stale
-/// transport (ADR 0021, ADR 0046; issue #5016).
-struct CachedWithJar {
-    /// The underlying uncached transport that `with_jar` wraps (directly when
-    /// `caching` is `None`, or inside Response caching when `caching` is
-    /// `Some`).
-    uncached: Arc<dyn Transport>,
-    /// `(source_caching, session_caching)` when Response caching was active, so
-    /// both `run_tier.keeping_cookies_of(s)` (passing the Run's `Caching`) and
-    /// `session_tier.keeping_cookies_of(s)` (passing `session_caching`) hit
-    /// the same cached wrapper.
-    caching: Option<(Arc<Caching>, Arc<Caching>)>,
-    /// Cached `Arc<WithJar>` coerced to `Arc<dyn Transport>`.
+/// A Session's cached [`WithJar`] wrapper for one value-typed transport
+/// descriptor key `K`, invalidated automatically whenever any descriptor field
+/// changes so cookies stay intact without serving a stale transport and without
+/// raw pointer-identity checks (ADR 0021, ADR 0046; spec #5181 / #5183).
+struct CachedWithJar<K> {
+    key: K,
     with_jar: Arc<dyn Transport>,
 }
 
-impl CachedWithJar {
-    fn matches_transport(&self, uncached: &Arc<dyn Transport>) -> bool {
-        std::ptr::addr_eq(Arc::as_ptr(&self.uncached), Arc::as_ptr(uncached))
-    }
-
-    fn matches_caching(&self, caching: Option<&Arc<Caching>>) -> bool {
-        match (&self.caching, caching) {
-            (None, None) => true,
-            (Some((source, own)), Some(requested)) => {
-                Arc::ptr_eq(source, requested) || Arc::ptr_eq(own, requested)
-            }
-            _ => false,
-        }
-    }
-}
-
-/// One Session's cookie jar and its cached [`WithJar`] transport wrapper.
-struct SessionJar {
+/// One Session's cookie jar, Session-partitioned Response cache, and cached
+/// [`WithJar`] transport wrapper.
+struct SessionJar<K> {
     jar: Arc<Jar>,
-    cached: Option<CachedWithJar>,
-}
-
-/// Cached per-Session cookie-jar bundle returned by [`Jars::with_jar`].
-pub(crate) struct SessionWithJar {
-    pub(crate) jar: Arc<Jar>,
-    pub(crate) caching: Option<Arc<Caching>>,
-    pub(crate) transport: Arc<dyn Transport>,
+    session_caching: Option<Arc<Caching>>,
+    cached: Option<CachedWithJar<K>>,
 }
 
 /// The jars and cached [`WithJar`] wrappers of a Run's Sessions that send
 /// their HTTP themselves, each made at its Session's first hop and dropped as
 /// the Session retires.
-pub(crate) struct Jars {
+pub(crate) struct Jars<K> {
     clock: Clock,
-    by_session: Mutex<BTreeMap<SessionId, SessionJar>>,
+    by_session: Mutex<BTreeMap<SessionId, SessionJar<K>>>,
 }
 
-impl fmt::Debug for Jars {
+impl<K> fmt::Debug for Jars<K> {
     /// How many Sessions hold jars, never any cookie contents (STYLE.md, secrets).
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let sessions = self.by_session.lock().len();
@@ -275,7 +245,7 @@ impl fmt::Debug for Jars {
     }
 }
 
-impl Jars {
+impl<K> Jars<K> {
     /// Empty jar table whose jars read time on `clock`.
     pub(crate) fn new(clock: Clock) -> Self {
         Self {
@@ -284,89 +254,108 @@ impl Jars {
         }
     }
 
-    /// Returns the Session's [`Jar`], Session-scoped [`Caching`] (when
-    /// `caching` is `Some`), and cached [`WithJar`] transport over `uncached`,
-    /// reusing the cached wrapper whenever `uncached` and `caching` match
-    /// (ADR 0021, ADR 0046; issue #5016).
+    /// Returns the Session's [`Jar`] and Session-scoped [`Caching`] partition
+    /// (created once from the Run's immutable `run_caching` when `Some`)
+    /// without disturbing any cached [`WithJar`] chain.
+    pub(crate) fn jar_and_caching(
+        &self,
+        session: &SessionId,
+        run_caching: Option<&Arc<Caching>>,
+    ) -> (Arc<Jar>, Option<Arc<Caching>>) {
+        let mut by_session = self.by_session.lock();
+        let entry = by_session
+            .entry(session.clone())
+            .or_insert_with(|| SessionJar {
+                jar: Arc::new(Jar::new(self.clock)),
+                session_caching: None,
+                cached: None,
+            });
+        let session_caching = Self::resolve_caching(session, entry, run_caching);
+        (Arc::clone(&entry.jar), session_caching)
+    }
+
+    /// Returns the Session's cached [`WithJar`] transport for value-typed
+    /// descriptor `key`, reusing the cached chain whenever `key` matches and
+    /// rebuilding (invalidating the prior chain while preserving the Session's
+    /// [`Jar`] and Response-cache partition) on any descriptor change
+    /// (ADR 0021, ADR 0046; spec #5181 / #5183).
     ///
-    /// `wrap_inner` constructs the inner transport from `(session_caching,
-    /// uncached)` on a cache miss, keeping `cookies` decoupled from `cached`.
+    /// `build_inner` constructs the inner transport from `session_caching` on
+    /// a cache miss, keeping `cookies` decoupled from `cached` and `http_tier`.
     pub(crate) fn with_jar(
         &self,
         session: &SessionId,
-        uncached: &Arc<dyn Transport>,
-        caching: Option<&Arc<Caching>>,
-        wrap_inner: impl FnOnce(Option<&Arc<Caching>>, &Arc<dyn Transport>) -> Arc<dyn Transport>,
-    ) -> SessionWithJar {
-        let (resolved, replaced) = {
+        key: &K,
+        run_caching: Option<&Arc<Caching>>,
+        build_inner: impl FnOnce(Option<&Arc<Caching>>) -> Arc<dyn Transport>,
+    ) -> Arc<dyn Transport>
+    where
+        K: Clone + Eq,
+    {
+        let (transport, replaced) = {
             let mut by_session = self.by_session.lock();
             if let Some(entry) = by_session.get_mut(session) {
-                Self::resolve_entry(session, entry, uncached, caching, wrap_inner)
+                Self::resolve_entry(session, entry, key, run_caching, build_inner)
             } else {
                 let mut entry = SessionJar {
                     jar: Arc::new(Jar::new(self.clock)),
+                    session_caching: None,
                     cached: None,
                 };
                 let result =
-                    Self::resolve_entry(session, &mut entry, uncached, caching, wrap_inner);
+                    Self::resolve_entry(session, &mut entry, key, run_caching, build_inner);
                 by_session.insert(session.clone(), entry);
                 result
             }
         };
         drop(replaced);
-        resolved
+        transport
+    }
+
+    fn resolve_caching(
+        session: &SessionId,
+        entry: &mut SessionJar<K>,
+        run_caching: Option<&Arc<Caching>>,
+    ) -> Option<Arc<Caching>> {
+        run_caching.map(|run| {
+            Arc::clone(
+                entry
+                    .session_caching
+                    .get_or_insert_with(|| run.of_session(session)),
+            )
+        })
     }
 
     fn resolve_entry(
         session: &SessionId,
-        entry: &mut SessionJar,
-        uncached: &Arc<dyn Transport>,
-        caching: Option<&Arc<Caching>>,
-        wrap_inner: impl FnOnce(Option<&Arc<Caching>>, &Arc<dyn Transport>) -> Arc<dyn Transport>,
-    ) -> (SessionWithJar, Option<CachedWithJar>) {
+        entry: &mut SessionJar<K>,
+        key: &K,
+        run_caching: Option<&Arc<Caching>>,
+        build_inner: impl FnOnce(Option<&Arc<Caching>>) -> Arc<dyn Transport>,
+    ) -> (Arc<dyn Transport>, Option<CachedWithJar<K>>)
+    where
+        K: Clone + Eq,
+    {
         if let Some(cached) = &entry.cached
-            && cached.matches_transport(uncached)
-            && cached.matches_caching(caching)
+            && &cached.key == key
         {
-            return (
-                SessionWithJar {
-                    jar: Arc::clone(&entry.jar),
-                    caching: cached.caching.as_ref().map(|(_, own)| Arc::clone(own)),
-                    transport: Arc::clone(&cached.with_jar),
-                },
-                None,
-            );
+            return (Arc::clone(&cached.with_jar), None);
         }
-        let cached_caching = match (&entry.cached, caching) {
-            (Some(cached), Some(requested)) if cached.matches_caching(Some(requested)) => {
-                cached.caching.clone()
-            }
-            (_, Some(requested)) => Some((Arc::clone(requested), requested.of_session(session))),
-            (_, None) => None,
-        };
-        let own_caching = cached_caching.as_ref().map(|(_, own)| Arc::clone(own));
-        let inner = wrap_inner(own_caching.as_ref(), uncached);
+        let session_caching = Self::resolve_caching(session, entry, run_caching);
+        let inner = build_inner(session_caching.as_ref());
         let with_jar: Arc<dyn Transport> = Arc::new(WithJar {
             transport: inner,
             jar: Arc::clone(&entry.jar),
         });
         let replaced = entry.cached.replace(CachedWithJar {
-            uncached: Arc::clone(uncached),
-            caching: cached_caching,
+            key: key.clone(),
             with_jar: Arc::clone(&with_jar),
         });
-        (
-            SessionWithJar {
-                jar: Arc::clone(&entry.jar),
-                caching: own_caching,
-                transport: with_jar,
-            },
-            replaced,
-        )
+        (with_jar, replaced)
     }
 
-    /// Drops the jar and cached [`WithJar`] wrapper of `session`, retired:
-    /// its cookies end with it.
+    /// Drops the jar, Session cache partition handle, and cached [`WithJar`]
+    /// wrapper of `session`, retired: its cookies end with it.
     pub(crate) fn forget(&self, session: &SessionId) {
         let removed = {
             let mut by_session = self.by_session.lock();

@@ -17,7 +17,6 @@ from goodfetch_collie_client._internal import (
     register_async_model_caller,
     register_sync_model_caller,
 )
-from goodfetch_collie_client.connection import ClientConnection, closed_error
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -26,7 +25,7 @@ from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
 from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.identities import AsyncIdentities, Identities
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
-from goodfetch_collie_client.portal import LoopStopped, PrivateLoop
+from goodfetch_collie_client.portal import PrivateLoop, call_sync, close_sync
 from goodfetch_collie_client.raw_call import raw_params
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
@@ -39,7 +38,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from goodfetch_collie_client.connection import EngineInfo
+    from goodfetch_collie_client.connection import ClientConnection, EngineInfo
     from goodfetch_collie_client.generated.models import (
         ConvertParams,
         ConvertResult,
@@ -362,10 +361,9 @@ class Connection:
             sent = raw_params(
                 operation, params, not_given, form=form, acting_for_model=True
             )
-            try:
-                return loop.call(functools.partial(connection.raw, operation, sent))
-            except LoopStopped:
-                raise closed_error(operation) from None
+            return call_sync(
+                loop, operation, functools.partial(connection.raw, operation, sent)
+            )
 
         register_sync_model_caller(self, _call_as_model)
 
@@ -422,7 +420,6 @@ class Connection:
         change a resume accepts (ADR 0033). Raises `closed` once the
         Connection is closed.
         """
-        warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
         starting = functools.partial(
             self._connection.start,
@@ -441,10 +438,12 @@ class Connection:
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
         )
-        try:
-            run = self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("run.start") from None
+        run = call_sync(
+            self._loop,
+            "run.start",
+            starting,
+            warn=("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS),
+        )
         return Run(self._loop, run)
 
     def start_recipe(
@@ -477,7 +476,6 @@ class Connection:
         for `None`, and `detached`. Raises `closed` once the Connection is
         closed.
         """
-        warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
         starting = functools.partial(
             self._connection.start_recipe,
@@ -494,10 +492,12 @@ class Connection:
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
         )
-        try:
-            run = self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("recipe.start") from None
+        run = call_sync(
+            self._loop,
+            "recipe.start",
+            starting,
+            warn=("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS),
+        )
         return Run(self._loop, run)
 
     def start_catalog_run(
@@ -531,7 +531,6 @@ class Connection:
         `target` is an `ExtractTarget`, an `AgentTarget` or a
         `PlanReplayTarget`; its options are `start_recipe`'s.
         """
-        warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
         starting = functools.partial(
             self._connection.start_catalog_run,
@@ -548,10 +547,12 @@ class Connection:
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
         )
-        try:
-            run = self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("catalog_run.start") from None
+        run = call_sync(
+            self._loop,
+            "catalog_run.start",
+            starting,
+            warn=("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS),
+        )
         return Run(self._loop, run)
 
     def open_run(self, run_id: str) -> RunView:
@@ -562,10 +563,7 @@ class Connection:
         Raises `closed` once the Connection is closed.
         """
         opening = functools.partial(self._connection.open_run, run_id)
-        try:
-            view = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("open_run") from None
+        view = call_sync(self._loop, "open_run", opening)
         return RunView(self._loop, view)
 
     def call(
@@ -587,12 +585,11 @@ class Connection:
         the Connection is closed.
         """
         sent = raw_params(operation, params, timeout, form=form)
-        try:
-            return self._loop.call(
-                functools.partial(self._connection.raw, operation, sent)
-            )
-        except LoopStopped:
-            raise closed_error(operation) from None
+        return call_sync(
+            self._loop,
+            operation,
+            functools.partial(self._connection.raw, operation, sent),
+        )
 
     def explain_settings(
         self, keys: Iterable[str] | None = None
@@ -615,10 +612,7 @@ class Connection:
         explaining = functools.partial(
             self._connection.explain_settings, None if keys is None else list(keys)
         )
-        try:
-            return self._loop.call(explaining)
-        except LoopStopped:
-            raise closed_error("config.explain") from None
+        return call_sync(self._loop, "config.explain", explaining)
 
     def convert(self, params: ConvertParams) -> ConvertResult:
         """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
@@ -629,10 +623,11 @@ class Connection:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(functools.partial(self._connection.convert, params))
-        except LoopStopped:
-            raise closed_error("document.convert") from None
+        return call_sync(
+            self._loop,
+            "document.convert",
+            functools.partial(self._connection.convert, params),
+        )
 
     @property
     def schedules(self) -> Schedules:
@@ -661,10 +656,7 @@ class Connection:
         with self._close_lock:
             if not self._closed:
                 try:
-                    self._loop.call(self._connection.close)
-                except LoopStopped:
-                    # An interrupted close stopped the loop after the close ended.
-                    pass
+                    close_sync(self._loop, self._connection.close)
                 except Exception as failure:
                     self._close_failure = failure
                 finally:

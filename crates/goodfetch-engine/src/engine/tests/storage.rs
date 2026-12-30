@@ -1748,6 +1748,123 @@ fn a_failed_stop_record_gives_waiter_resources_exhausted_and_reopen_run_interrup
     );
 }
 
+/// If a resume fails after reopening the run file but before committing live
+/// state in the registry, the remembered unrecorded critical-storage stop and
+/// its prior `redone` counters stay intact for `run.report` and for the
+/// subsequent successful resume (neither lost nor double-counted).
+///
+/// Covers: `row:RT-03`, `operation:run.resume`, `operation:run.report`
+#[test]
+fn a_failed_resume_before_commit_preserves_unrecorded_stop_and_prior_redone_counts() {
+    use crate::sync::{AtomicBool, Ordering};
+
+    let env = TestEnv::new();
+    configure(
+        &env,
+        "run_state.durability = \"batch\"\nrun_state.batch.interval = \"none\"\n",
+    );
+    let vfs =
+        CrashVfs::register(&env.unique_name("resume-fail-before-commit"), env.seed()).unwrap();
+    let faulted = vfs.clone();
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let reader_flag = Arc::clone(&fail_once);
+    let contribution = noting().with_limit_scope_reader(Arc::new(move |_| {
+        if reader_flag.swap(false, Ordering::SeqCst) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(Vec::new())
+    }));
+    let engine = engine_with(Product::Collie, Some(contribution));
+    let run_id = "resume-fail-before-commit";
+
+    let (stopped, failed_resume, report_after_fail, resumed, finished) =
+        crashing_on(&engine, &env, &vfs, |mut client| async move {
+            opened(&mut client).await;
+            call(&mut client, 1, "run.start", json!({ "run_id": run_id })).await;
+            call(
+                &mut client,
+                2,
+                "test.note",
+                json!({ "run_id": run_id, "value": 1 }),
+            )
+            .await;
+            call(
+                &mut client,
+                3,
+                "test.note",
+                json!({ "run_id": run_id, "value": 2, "rides": true }),
+            )
+            .await;
+            call(
+                &mut client,
+                4,
+                "test.note",
+                json!({ "run_id": run_id, "value": 3, "rides": true }),
+            )
+            .await;
+            faulted.fail_at(faulted.operations(), IoFault::Full);
+            let _ = call(
+                &mut client,
+                5,
+                "test.note",
+                json!({ "run_id": run_id, "value": 4 }),
+            )
+            .await;
+            let stopped = call(&mut client, 6, "run.finish", json!({ "run_id": run_id })).await;
+            faulted.free_space();
+
+            // First resume fails after reopen, before committing live state.
+            let failed_resume =
+                call(&mut client, 7, "run.resume", json!({ "run_id": run_id })).await;
+            // Remembered unrecorded stop must still be reported before commit.
+            let report_after_fail =
+                call(&mut client, 8, "run.report", json!({ "run_id": run_id })).await;
+            // Second resume succeeds and must carry the exact prior redone counts once.
+            let resumed = call(&mut client, 9, "run.resume", json!({ "run_id": run_id })).await;
+            let finished = call(&mut client, 10, "run.finish", json!({ "run_id": run_id })).await;
+            (stopped, failed_resume, report_after_fail, resumed, finished)
+        });
+
+    assert_eq!(
+        (
+            &stopped["error"]["data"]["code"],
+            &stopped["error"]["data"]["resource"],
+        ),
+        (&json!("resources_exhausted"), &json!("storage")),
+        "{stopped}"
+    );
+    assert!(
+        failed_resume.get("error").is_some(),
+        "first resume must fail before commit: {failed_resume}"
+    );
+    assert_eq!(
+        (
+            &report_after_fail["error"]["data"]["code"],
+            &report_after_fail["error"]["data"]["resource"],
+        ),
+        (&json!("resources_exhausted"), &json!("storage")),
+        "unrecorded stop must survive a failed pre-commit resume: {report_after_fail}"
+    );
+    assert_eq!(
+        resumed["result"]["started_as"],
+        json!("resumed"),
+        "{resumed}"
+    );
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(
+        finished["result"]["redone"],
+        json!({
+            "attempts": 1,
+            "batch_writes": 2,
+        }),
+        "{finished}"
+    );
+}
+
 fn person_hold_ops(
     browser: Arc<crate::sync::Mutex<Option<crate::governor::GovernedBrowser>>>,
 ) -> Contribution {

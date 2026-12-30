@@ -9,6 +9,7 @@ pub(crate) mod session;
 
 mod navigation_provenance;
 mod payment_and_challenge;
+mod settlement_parity;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -2078,4 +2079,468 @@ fn a_planted_unit_on_observed_body_reads_adds_one_a_command() {
         planted.work.read(Row::ObservedBodyReads),
         unplanted.work.read(Row::ObservedBodyReads) + planted.commands
     );
+}
+
+struct TurnWatchBrowserPages(
+    std::sync::Arc<
+        std::sync::OnceLock<std::sync::Arc<dyn goodfetch_page::page_value::BrowserPages>>,
+    >,
+);
+
+impl goodfetch_page::page_value::HandlerPages for TurnWatchBrowserPages {
+    fn value(
+        &self,
+        _run: &goodfetch_protocol::run::RunId,
+        _session: &goodfetch_protocol::page::SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> goodfetch_page::page_value::PageValue {
+        goodfetch_page::page_value::PageValue::empty()
+    }
+
+    fn observer(
+        &self,
+        _run: &goodfetch_protocol::run::RunId,
+        _session: &goodfetch_protocol::page::SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> Option<goodfetch_page::page_value::Observer> {
+        None
+    }
+
+    fn opened(&self, pages: std::sync::Arc<dyn goodfetch_page::page_value::BrowserPages>) {
+        let _ = self.0.set(pages);
+    }
+}
+
+fn turn_watch_burst_messages(id: Option<u64>, session: Option<&str>, frame_id: &str) -> Vec<Value> {
+    let mut messages = vec![
+        json!({
+            "method": "Page.navigatedWithinDocument",
+            "sessionId": session,
+            "params": {
+                "frameId": frame_id,
+                "url": "https://a.test/#same",
+                "navigationType": "fragment",
+            },
+        }),
+        json!({
+            "method": "Page.frameNavigated",
+            "sessionId": session,
+            "params": {
+                "frame": {
+                    "id": "SUBFRAME-1",
+                    "parentId": frame_id,
+                    "loaderId": "LOADER-SUB",
+                    "url": "https://a.test/embed",
+                    "domainAndRegistry": "a.test",
+                    "securityOrigin": "https://a.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                },
+                "type": "Navigation",
+            },
+        }),
+    ];
+    for idx in 0..3 {
+        messages.push(json!({
+            "method": "Animation.animationCanceled",
+            "sessionId": session,
+            "params": { "id": format!("anim-{idx}") },
+        }));
+    }
+    messages.push(json!({
+        "method": "Page.frameNavigated",
+        "sessionId": session,
+        "params": {
+            "frame": {
+                "id": frame_id,
+                "loaderId": "LOADER-B",
+                "url": "https://b.test/",
+                "domainAndRegistry": "b.test",
+                "securityOrigin": "https://b.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        },
+    }));
+    let mut reply = Map::new();
+    if let Some(id) = id {
+        reply.insert("id".to_owned(), json!(id));
+    }
+    if let Some(session) = session {
+        reply.insert("sessionId".to_owned(), json!(session));
+    }
+    reply.insert(
+        "result".to_owned(),
+        json!({ "result": { "type": "object", "value": { "value": 1 } } }),
+    );
+    messages.push(Value::Object(reply));
+    messages
+}
+
+fn turn_watch_flood_messages(session: Option<&str>) -> Vec<Value> {
+    vec![
+        json!({
+            "method": "Animation.animationCanceled",
+            "sessionId": session,
+            "params": { "id": "flood" },
+        });
+        20_000
+    ]
+}
+
+async fn assert_turn_watch_reports_events_lost(
+    watch: &mut goodfetch_page::turns::TurnWatch,
+    page_id: &goodfetch_protocol::page::PageId,
+    trace_dir: &Path,
+) {
+    let trace_owner = std::sync::Arc::new(goodfetch_engine::tasks::TaskOwner::root(
+        goodfetch_engine::tasks::BlockingPolicy::Inline,
+    ));
+    let run_trace = goodfetch_engine::run_trace::RunTrace::new(
+        std::sync::Arc::clone(&trace_owner),
+        trace_dir,
+        goodfetch_engine::mask::Masks::new().for_run(goodfetch_engine::mask::Redaction::On),
+        goodfetch_counted_work::CountedWork::default(),
+        true,
+    );
+    let expected_page_id = json!(page_id.0);
+
+    let check_err = watch
+        .check(&run_trace, "page.extract")
+        .await
+        .expect_err("lost watch must fail check with page_events_lost");
+    assert_eq!(check_err.code(), "page_events_lost");
+    assert_eq!(
+        check_err.details().and_then(|d| d.get("page_id")),
+        Some(&expected_page_id)
+    );
+
+    let live_err = watch
+        .check_agent_step(&run_trace, false)
+        .await
+        .expect_err("lost watch must fail live check_agent_step with page_events_lost");
+    assert_eq!(live_err.code(), "page_events_lost");
+    assert_eq!(
+        live_err.details().and_then(|d| d.get("page_id")),
+        Some(&expected_page_id)
+    );
+
+    let frozen_err = watch
+        .check_agent_step(&run_trace, true)
+        .await
+        .expect_err("lost watch must fail frozen check_agent_step with page_events_lost");
+    assert_eq!(frozen_err.code(), "page_events_lost");
+    assert_eq!(
+        frozen_err.details().and_then(|d| d.get("page_id")),
+        Some(&expected_page_id)
+    );
+
+    trace_owner.stop().await;
+}
+
+fn build_turn_watch_engine(
+    fake_url: &str,
+    metrics: Metrics,
+) -> (
+    goodfetch_engine::Engine,
+    std::sync::Arc<
+        std::sync::OnceLock<std::sync::Arc<dyn goodfetch_page::page_value::BrowserPages>>,
+    >,
+) {
+    use std::sync::{Arc, OnceLock};
+
+    use goodfetch_engine::{Channel, Composition, Engine, Identity};
+    use goodfetch_page::Launcher;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+
+    use crate::handler_page::NoBlocks;
+
+    let captured = Arc::new(OnceLock::new());
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_page::contribution_with(
+            (Vec::new(), Launcher::cdp_endpoint(fake_url, None)),
+            TurnWatchBrowserPages(Arc::clone(&captured)),
+            Arc::new(NoBlocks),
+        ));
+    let engine = Engine::new(identity, &composition)
+        .expect("invariant: one handler each")
+        .with_metrics(metrics);
+    (engine, captured)
+}
+
+/// An active [`TurnWatch`](goodfetch_page::turns::TurnWatch) on a shared
+/// Borrowed browser reads through the page's single `PageReader` / `PageEvents`
+/// path without adding a second `Connection` subscription or extra JSON
+/// decodes (`C1.event_visits` stays 1 per event, `C1.event_decodes` stays 1
+/// per decoded navigation event and 0 for undecoded events), and surfaces
+/// `page_events_lost` on `check` and `check_agent_step` when `PageReader`
+/// falls behind (ADR 0140, ADR 0146; `#5214`).
+/// Covers: `story:5-107`, `error:page_events_lost`
+#[test]
+fn active_turn_watch_keeps_single_event_visit_and_decode_and_surfaces_page_events_lost() {
+    let _env = goodfetch_test_support::TestEnv::new();
+    assert_active_turn_watch_single_visit_and_decode();
+    assert_active_turn_watch_surfaces_page_events_lost();
+}
+
+fn assert_active_turn_watch_single_visit_and_decode() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_page::turns::NavigatedDuringCall;
+    use goodfetch_protocol::page::PageId;
+    use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs};
+
+    use session::{Client, dependencies};
+
+    const URL_A: &str = "https://a.test/";
+    const URL_B: &str = "https://b.test/";
+
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(|cmd, cdp| {
+            let expression = cmd.params["expression"].as_str().unwrap_or_default();
+            if cmd.method != "Runtime.evaluate" || !expression.contains("trigger-burst") {
+                return CdpPipeAction::Forward;
+            }
+            let frame_id = cmd
+                .session_id
+                .as_deref()
+                .and_then(|sid| cdp.frame_id_for_session(sid))
+                .unwrap_or("TARGET-2")
+                .to_owned();
+            CdpPipeAction::Respond {
+                messages: turn_watch_burst_messages(cmd.id, cmd.session_id.as_deref(), &frame_id),
+                close_transport: false,
+            }
+        }),
+    )
+    .expect("CertifiedFakeCdp WebSocket starts");
+
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let (engine, captured) = build_turn_watch_engine(fake.url(), metrics);
+    let cdp_url = fake.url().to_owned();
+
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let client_fut = async {
+            let mut client = Client::connected(&dialer).await;
+            client.start_run(Map::new()).await;
+            let session = client
+                .call(
+                    "run.new_session",
+                    &json!({ "run_id": RUN, "source": { "kind": "cdp_url", "url": cdp_url } }),
+                )
+                .await;
+            let opened = client
+                .call(
+                    "session.new_page",
+                    &json!({ "session_id": session["session_id"] }),
+                )
+                .await;
+            let page_id = PageId(
+                opened["page_id"]
+                    .as_str()
+                    .expect("session.new_page returns page_id")
+                    .to_owned(),
+            );
+            let browser_pages = Arc::clone(
+                captured
+                    .get()
+                    .expect("HandlerPages::opened supplies BrowserPages"),
+            );
+
+            // Active TurnWatch on a shared Borrowed browser (no raw CDP
+            // session opened, so PageReader is the sole Connection reader)
+            // keeps single event visit and single event decode across 6 events.
+            let mut watch = browser_pages
+                .start_turn_watch(&page_id, URL_A)
+                .await
+                .expect("start_turn_watch succeeds");
+            assert!(
+                watch.is_active(),
+                "TurnWatch must be active on a shared Borrowed browser"
+            );
+
+            let visits_before = work.read(Row::CdpEventVisits);
+            let decodes_before = work.read(Row::CdpEventDecodes);
+            let burst_id = client
+                .start(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id.0,
+                        "function": "() => 'trigger-burst'",
+                        "world": "main",
+                    }),
+                )
+                .await;
+            let burst_reply = client.answer(burst_id).await;
+            assert!(
+                burst_reply.get("result").is_some(),
+                "burst evaluate failed: {burst_reply}"
+            );
+
+            let nav = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(nav) = watch.take_navigation() {
+                        return nav;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("TurnWatch must detect cross-document main-frame navigation");
+            assert_eq!(
+                nav,
+                NavigatedDuringCall {
+                    url: URL_A.to_owned(),
+                    navigated_to: URL_B.to_owned(),
+                }
+            );
+            assert_eq!(
+                work.read(Row::CdpEventVisits) - visits_before,
+                6,
+                "each of the 6 events must visit PageReader exactly once"
+            );
+            assert_eq!(
+                work.read(Row::CdpEventDecodes) - decodes_before,
+                3,
+                "only the 3 navigation events decode once each; undecoded Animation events decode zero times"
+            );
+            client.close().await;
+        };
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies(home.path())),
+            client_fut,
+        );
+        ended.expect("the engine got its Connection");
+    });
+    fake.shutdown();
+}
+
+fn assert_active_turn_watch_surfaces_page_events_lost() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_protocol::page::PageId;
+    use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs};
+
+    use session::{Client, dependencies};
+
+    const URL_FLOOD: &str = "https://b.test/";
+
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let trace_dir = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(|cmd, _cdp| {
+            if cmd.method == "Page.navigate" && cmd.params["url"] == URL_FLOOD {
+                return CdpPipeAction::Respond {
+                    messages: turn_watch_flood_messages(cmd.session_id.as_deref()),
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    )
+    .expect("CertifiedFakeCdp WebSocket starts");
+
+    let (engine, captured) = build_turn_watch_engine(fake.url(), Metrics::none());
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let client_fut = async {
+            let mut client = Client::connected(&dialer).await;
+            let settings = Map::from_iter([("browser".to_owned(), json!({ "headless": false }))]);
+            client.start_run(settings).await;
+            let session = client
+                .call("run.new_session", &json!({ "run_id": RUN }))
+                .await;
+            let opened = client
+                .call(
+                    "session.new_page",
+                    &json!({ "session_id": session["session_id"] }),
+                )
+                .await;
+            let page_id = PageId(
+                opened["page_id"]
+                    .as_str()
+                    .expect("session.new_page returns page_id")
+                    .to_owned(),
+            );
+            // Open a raw CDP session so `other_code_may_read == true` and
+            // TurnWatch activates on the page.
+            let _cdp = client
+                .call("page.new_cdp_session", &json!({ "page_id": page_id.0 }))
+                .await;
+            let browser_pages = Arc::clone(
+                captured
+                    .get()
+                    .expect("HandlerPages::opened supplies BrowserPages"),
+            );
+
+            let mut watch = browser_pages
+                .start_turn_watch(&page_id, URL_FLOOD)
+                .await
+                .expect("start active TurnWatch");
+            assert!(watch.is_active());
+            assert!(!watch.is_events_lost());
+
+            let goto_id = client
+                .start(
+                    "page.goto",
+                    &json!({ "page_id": page_id.0, "url": URL_FLOOD }),
+                )
+                .await;
+            let flood_reply = tokio::time::timeout(Duration::from_secs(10), client.answer(goto_id))
+                .await
+                .expect("flood page.goto timed out");
+            assert_eq!(
+                flood_reply["error"]["data"]["code"],
+                json!("page_events_lost"),
+                "{flood_reply}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !watch.is_events_lost() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("TurnWatch must observe FellBehind via PageEvents lost stream");
+            assert!(watch.is_events_lost());
+            assert!(watch.take_navigation().is_none());
+            assert_turn_watch_reports_events_lost(&mut watch, &page_id, trace_dir.path()).await;
+            client.close().await;
+        };
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies(home.path())),
+            client_fut,
+        );
+        ended.expect("the engine got its Connection");
+    });
+    fake.shutdown();
 }

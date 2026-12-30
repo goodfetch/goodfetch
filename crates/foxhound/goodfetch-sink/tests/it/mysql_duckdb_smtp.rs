@@ -3,16 +3,16 @@
 //! - DuckDB: embedded file, `GuaranteeClass::Fenced`, `upsert`, `insert_only`,
 //!   `history` and `replace`, schema evolution, epoch-1->epoch-2 takeover and
 //!   zombie fencing, `Fault::AnswerLost` retry, Unicode byte-for-byte
-//!   round-trip, Secret canary redaction, `map_failure()`.
+//!   round-trip, Secret canary redaction, `map_duckdb_error`.
 //! - SMTP: loopback SMTP receiver, `GuaranteeClass::AtLeastOnce`,
 //!   `X-Goodfetch-Delivery-Id` and `X-Goodfetch-Run-Epoch` headers, decoded
 //!   MIME body Unicode byte-for-byte round-trip, non-vacuous Secret canary
-//!   redaction, `map_failure()`.
+//!   redaction, `map_smtp_error`.
 //! - MySQL/MariaDB: pinned `mariadb:11-ubi9` container, `GuaranteeClass::Fenced`,
 //!   `upsert`, `insert_only`, `history` and `replace`, schema evolution,
 //!   epoch-1->epoch-2 takeover and zombie fencing, `Fault::AnswerLost` retry,
 //!   Unicode byte-for-byte round-trip, non-vacuous Secret canary redaction,
-//!   `map_failure()`.
+//!   `map_mysql_error`.
 #![expect(
     clippy::disallowed_methods,
     reason = "container test helper spawns podman/docker and polls loopback TCP on the real clock"
@@ -704,7 +704,7 @@ impl MariaDbContainer {
 /// proves `GuaranteeClass::Fenced`, `upsert` + `insert_only` + schema evolution +
 /// `history` + `replace` + epoch-1->epoch-2 takeover + zombie fencing +
 /// `Fault::AnswerLost` retry + Unicode byte-for-byte round-trip + non-vacuous
-/// Secret canary redaction + ADR 0127 `map_failure()`.
+/// Secret canary redaction + ADR 0127 `map_mysql_error`.
 ///
 /// Covers: sink:mysql
 #[cfg(target_os = "linux")]
@@ -985,14 +985,16 @@ impl crate::write_modes::row_store_parity::RowStoreParityBackend for MariaDbPari
         valid_to: &str,
     ) {
         let key_json = format!(r#"["{sku}"]"#);
+        let key_hash =
+            goodfetch_sink::conflict_key_digest(WriteMode::History, "", "products", &key_json);
         let sql = format!(
             "INSERT INTO `{target}` (
                 `_goodfetch_delivery_id`, `_goodfetch_dataset`, `_goodfetch_record_number`,
                 `_goodfetch_run_id`, `_goodfetch_run_epoch`, `_goodfetch_committed_at`,
                 `_goodfetch_meta`, `_goodfetch_key`, `_goodfetch_deleted`,
-                `_goodfetch_valid_from`, `_goodfetch_valid_to`, `sku`, `v`
+                `_goodfetch_valid_from`, `_goodfetch_valid_to`, `_goodfetch_key_hash`, `sku`, `v`
             ) VALUES (
-                ?, 'products', 1, ?, 1, ?, NULL, ?, 0, ?, ?, ?, ?
+                ?, 'products', 1, ?, 1, ?, NULL, ?, 0, ?, ?, ?, ?, ?
             )"
         );
         self.rt.block_on(async {
@@ -1006,6 +1008,7 @@ impl crate::write_modes::row_store_parity::RowStoreParityBackend for MariaDbPari
                     key_json,
                     valid_from,
                     valid_to,
+                    key_hash.as_slice(),
                     sku,
                     v,
                 ),
@@ -1027,23 +1030,30 @@ impl crate::write_modes::row_store_parity::RowStoreParityBackend for MariaDbPari
         at: &str,
     ) {
         let key_json = format!(r#"["{sku}"]"#);
+        let key_hash =
+            goodfetch_sink::conflict_key_digest(WriteMode::History, "", "products", &key_json);
         let close_sql = format!(
             "UPDATE `{target}` SET `_goodfetch_valid_to` = ?
-             WHERE `_goodfetch_dataset` = 'products' AND `_goodfetch_key` = ? AND `_goodfetch_valid_to` IS NULL"
+             WHERE `_goodfetch_key_hash` = ?
+               AND `_goodfetch_dataset` = 'products'
+               AND `_goodfetch_key` = ?
+               AND `_goodfetch_valid_to` IS NULL"
         );
         let insert_sql = format!(
             "INSERT INTO `{target}` (
                 `_goodfetch_delivery_id`, `_goodfetch_dataset`, `_goodfetch_record_number`,
                 `_goodfetch_run_id`, `_goodfetch_run_epoch`, `_goodfetch_committed_at`,
                 `_goodfetch_meta`, `_goodfetch_key`, `_goodfetch_deleted`,
-                `_goodfetch_valid_from`, `_goodfetch_valid_to`, `sku`, `v`
+                `_goodfetch_valid_from`, `_goodfetch_valid_to`, `_goodfetch_key_hash`, `sku`, `v`
             ) VALUES (
-                ?, 'products', ?, ?, ?, ?, NULL, ?, 1, ?, NULL, ?, ?
+                ?, 'products', ?, ?, ?, ?, NULL, ?, 1, ?, NULL, ?, ?, ?
             )"
         );
         self.rt.block_on(async {
             let mut conn = self.pool.get_conn().await.unwrap();
-            conn.exec_drop(close_sql, (at, &key_json)).await.unwrap();
+            conn.exec_drop(close_sql, (at, key_hash.as_slice(), &key_json))
+                .await
+                .unwrap();
             conn.exec_drop(
                 insert_sql,
                 (
@@ -1054,6 +1064,7 @@ impl crate::write_modes::row_store_parity::RowStoreParityBackend for MariaDbPari
                     at,
                     &key_json,
                     at,
+                    key_hash.as_slice(),
                     sku,
                     v,
                 ),
@@ -1171,12 +1182,18 @@ async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
                 .unwrap()
             })
         };
+        let history_cols = cols_of("my_parity_history");
         assert_canonical_sql_schema(
             "mariadb",
-            &cols_of("my_parity_history"),
+            &history_cols,
             &cols_of("_goodfetch_deliveries"),
             &cols_of("_goodfetch_delivery_log"),
             &cols_of("_goodfetch_swaps"),
+        );
+        assert_eq!(
+            history_cols.get(11).map(String::as_str),
+            Some("_goodfetch_key_hash"),
+            "MariaDB/MySQL must place dialect-internal _goodfetch_key_hash strictly as the 12th column: {history_cols:?}"
         );
 
         let column_types = |table: &str| -> std::collections::BTreeMap<String, String> {
@@ -1196,6 +1213,53 @@ async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
                     .collect()
             })
         };
+        let hist_types = column_types("my_parity_history");
+        assert_eq!(
+            hist_types.get("_goodfetch_dataset").map(String::as_str),
+            Some("longtext")
+        );
+        assert_eq!(
+            hist_types.get("_goodfetch_key").map(String::as_str),
+            Some("longtext")
+        );
+        assert_eq!(
+            hist_types.get("_goodfetch_key_hash").map(String::as_str),
+            Some("binary")
+        );
+        let key_hash_col_type: String = rt.block_on(async {
+            let mut conn = pool.get_conn().await.unwrap();
+            conn.exec_first(
+                "SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE()
+                   AND TABLE_NAME = 'my_parity_history'
+                   AND COLUMN_NAME = '_goodfetch_key_hash'",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        });
+        assert_eq!(key_hash_col_type.to_ascii_lowercase(), "binary(32)");
+        let log_types = column_types("_goodfetch_delivery_log");
+        assert_eq!(
+            log_types.get("dataset").map(String::as_str),
+            Some("longtext")
+        );
+
+        // Append mode stores NULL in `_goodfetch_key_hash` while keeping it 12th.
+        let append_null_hashes: i64 = rt.block_on(async {
+            let mut conn = pool.get_conn().await.unwrap();
+            conn.query_first(
+                "SELECT COUNT(*) FROM `my_parity_probe` WHERE `_goodfetch_key_hash` IS NOT NULL",
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        });
+        assert_eq!(
+            append_null_hashes, 0,
+            "Append mode must leave _goodfetch_key_hash NULL"
+        );
 
         // 2. Zombie-DDL refusal BEFORE implicit-commit `ALTER TABLE` on `write`
         //    (both ADD COLUMN and MODIFY COLUMN widening).
@@ -1332,7 +1396,7 @@ async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
             "superseded zombie finish must not MODIFY COLUMN on live target table"
         );
 
-        // 4. Zero repeated `CREATE TABLE` per steady-state batch via `Com_create_table`.
+        // 4. Zero repeated `CREATE TABLE` per steady-state long-key batch via `Com_create_table`.
         let com_create_table = || -> u64 {
             rt.block_on(async {
                 let mut conn = pool.get_conn().await.unwrap();
@@ -1346,12 +1410,13 @@ async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
                     .unwrap()
             })
         };
+        let long_prefix = "steady_".repeat(80); // 560 chars (> 512)
         let r_steady = run_file(&[]);
         commit_at(
             &r_steady,
             "products",
             1,
-            &[json!({ "sku": "warm", "n": 1 })],
+            &[json!({ "sku": format!("{long_prefix}-warm"), "n": 1 })],
             T1,
         );
         let mut steady = Driver::new(
@@ -1359,14 +1424,15 @@ async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
             MySqlSink::new(
                 &dsn,
                 "steady_create_check",
-                WriteMode::Append,
+                WriteMode::Upsert,
                 SchemaContract::Evolve,
                 false,
             )
             .unwrap(),
             run_copy("run-steady", 1),
             vec!["products".to_owned()],
-        );
+        )
+        .keyed(Some(vec!["sku".to_owned()]));
         assert_eq!(steady.deliver(&r_steady).unwrap(), Status::Complete);
         let before_create_tables = com_create_table();
         for seq in 2_i64..=4 {
@@ -1374,7 +1440,7 @@ async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
                 &r_steady,
                 "products",
                 seq,
-                &[json!({ "sku": format!("item-{seq}"), "n": seq })],
+                &[json!({ "sku": format!("{long_prefix}-item-{seq}"), "n": seq })],
                 T2,
             );
             assert_eq!(steady.deliver(&r_steady).unwrap(), Status::Complete);
@@ -1382,8 +1448,132 @@ async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
         let after_create_tables = com_create_table();
         assert_eq!(
             after_create_tables, before_create_tables,
-            "steady-state MySQL/MariaDB batches must execute 0 CREATE TABLE statements (before={before_create_tables}, after={after_create_tables})"
+            "steady-state long-key MySQL/MariaDB batches must execute 0 CREATE TABLE statements (before={before_create_tables}, after={after_create_tables})"
         );
+
+        // 5. >191-character Dataset names persist without truncation in both
+        //    `_goodfetch_delivery_log` and the target table, and probe watermarks
+        //    return the exact untruncated Dataset name.
+        let long_dataset = format!("dataset_{}", "d".repeat(220));
+        assert!(long_dataset.len() > 191);
+        let r_long_ds = run_file(&[]);
+        commit_at(
+            &r_long_ds,
+            &long_dataset,
+            1,
+            &[json!({ "sku": format!("{long_prefix}-ds"), "n": 7 })],
+            T1,
+        );
+        let mut long_ds_drv = Driver::new(
+            "my_long_ds",
+            MySqlSink::new(
+                &dsn,
+                "long_dataset_target",
+                WriteMode::Upsert,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            run_copy("run-long-ds", 1),
+            vec![long_dataset.clone()],
+        )
+        .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(long_ds_drv.deliver(&r_long_ds).unwrap(), Status::Complete);
+        let (target_ds, log_ds): (String, String) = rt.block_on(async {
+            let mut conn = pool.get_conn().await.unwrap();
+            let t_ds: String = conn
+                .query_first("SELECT `_goodfetch_dataset` FROM `long_dataset_target` LIMIT 1")
+                .await
+                .unwrap()
+                .unwrap();
+            let l_ds: String = conn
+                .exec_first(
+                    "SELECT `dataset` FROM `_goodfetch_delivery_log`
+                     WHERE `target` = 'long_dataset_target' AND `run_id` = 'run-long-ds'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            (t_ds, l_ds)
+        });
+        assert_eq!(target_ds, long_dataset);
+        assert_eq!(log_ds, long_dataset);
+        let probed = {
+            use goodfetch_sink::Primitives as _;
+            let mut probe_sink = MySqlSink::new(
+                &dsn,
+                "long_dataset_target",
+                WriteMode::Upsert,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap();
+            probe_sink.probe(&run_copy("run-long-ds", 1)).unwrap()
+        };
+        assert_eq!(probed.delivered.get(&long_dataset), Some(&1));
+
+        // 6. >512-character `delivery_id` is explicitly rejected with
+        //    `FailureKind::RejectedRecords` and isolated as a dead letter
+        //    without writing truncated rows into `_goodfetch_delivery_log` or
+        //    the target table.
+        let huge_dataset = format!("oversized_{}", "x".repeat(510));
+        let r_huge_id = run_file(&[]);
+        commit_at(
+            &r_huge_id,
+            &huge_dataset,
+            1,
+            &[json!({ "sku": "bad-id", "n": 1 })],
+            T1,
+        );
+        let mut huge_id_drv = Driver::new(
+            "my_huge_id",
+            MySqlSink::new(
+                &dsn,
+                "huge_delivery_id_target",
+                WriteMode::Upsert,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            run_copy("run-huge-id", 1),
+            vec![huge_dataset.clone()],
+        )
+        .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(
+            huge_id_drv.deliver(&r_huge_id).unwrap(),
+            Status::CompleteWithRejections
+        );
+        let dead = huge_id_drv.drain_side_effects().dead_letters;
+        assert_eq!(
+            dead.len(),
+            1,
+            "oversized >512-char delivery_id must isolate as a single dead letter"
+        );
+        assert_eq!(dead[0].dataset, huge_dataset);
+        assert!(
+            !dead[0].reason.is_empty(),
+            "dead-letter reason must be non-empty"
+        );
+        let (target_rows, log_rows): (i64, i64) = rt.block_on(async {
+            let mut conn = pool.get_conn().await.unwrap();
+            let t_cnt: i64 = conn
+                .query_first("SELECT COUNT(*) FROM `huge_delivery_id_target`")
+                .await
+                .unwrap()
+                .unwrap();
+            let l_cnt: i64 = conn
+                .query_first(
+                    "SELECT COUNT(*) FROM `_goodfetch_delivery_log`
+                     WHERE `target` = 'huge_delivery_id_target'",
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            (t_cnt, l_cnt)
+        });
+        assert_eq!(target_rows, 0, "rejected delivery_id must write 0 target rows");
+        assert_eq!(log_rows, 0, "rejected delivery_id must write 0 log rows");
     })
     .await
     .unwrap();

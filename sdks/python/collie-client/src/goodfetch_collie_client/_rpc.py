@@ -93,6 +93,7 @@ from goodfetch_collie_client.goodfetch_error import (
     GoodfetchError,
     in_call,
     mark_engine_reply,
+    mark_local_validation,
 )
 
 if TYPE_CHECKING:
@@ -205,8 +206,8 @@ def whole_bound(given: object, *, key: str, fix: str, layer: str | None = None) 
     details: dict[str, object] = {"key": key, "reason": reason}
     if layer is not None:
         details["layer"] = layer
-    raise SettingInvalidError(
-        f"`{key}` is not valid: {reason}", fix=fix, details=details
+    raise mark_local_validation(
+        SettingInvalidError(f"`{key}` is not valid: {reason}", fix=fix, details=details)
     )
 
 
@@ -287,7 +288,13 @@ def _held_deadline(
     value = setting.value
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         return None
-    return _HeldDeadline(limit=setting, value=value, own=False, started_at=started_at)
+    return _HeldDeadline(
+        limit=setting,
+        value=value,
+        own=False,
+        started_at=started_at,
+        rewrite_timeout_param=deadline.rewrite_timeout_param,
+    )
 
 
 def _remaining_ms(deadline: _HeldDeadline) -> float:
@@ -300,21 +307,19 @@ def _is_expired(deadline: _HeldDeadline) -> bool:
     return round(_remaining_ms(deadline), 6) <= 0
 
 
-def _with_time_left(message_id: int, timed: _Timed, request: bytes) -> bytes:
-    """`request` with its explicit `timeout` reduced by the time spent queued.
+def _reduced_time_left_ms(deadline: _HeldDeadline) -> int | None:
+    """Remaining explicit timeout ms when leaving the queue, or None if unchanged."""
+    left = max(1, math.ceil(round(_remaining_ms(deadline), 6)))
+    return None if left >= deadline.value else left
 
-    Counts the call's own `timeout` from when the call was made, floored at
-    1 ms so a live call never sends 0 to the engine (ADR 0080). Leaves
-    `request` untouched when no full millisecond passed.
-    """
-    left = max(1, math.ceil(round(_remaining_ms(timed.deadline), 6)))
-    if left >= timed.deadline.value:
-        return request
+
+def _with_time_left(message_id: int, timed: _Timed, left_ms: int) -> bytes:
+    """Encodes `timed` with `left_ms` remaining of its explicit `timeout` (ADR 0080)."""
     return encode_message(
         {
             "id": message_id,
             "method": timed.method,
-            "params": {**timed.params, "timeout": left},
+            "params": {**timed.params, "timeout": left_ms},
         }
     )
 
@@ -472,6 +477,18 @@ class ServedRequest:
 
 
 @dataclass(frozen=True)
+class CallOutcome:
+    """Result of `Channel.call_outcome`, preserving redirect deadline state."""
+
+    ok: bool
+    value: object = None
+    error: BaseGoodfetchError | None = None
+    first_dispatched_timeout_ms: int | None = None
+    client_expires_at: float | None = None
+    client_deadline_limit: SettingLimit | None = None
+
+
+@dataclass(frozen=True)
 class _Answered:
     result: object
 
@@ -555,6 +572,8 @@ class _Waiter:
     """When False, suppresses automatic transport resend on reconnect (ADR 0081)."""
     on_dispatch: Callable[[], None] | None = None
     """Invoked once the request has been written to the wire."""
+    first_dispatched_timeout_ms: int | None = None
+    """Reduced explicit wire timeout (ms) sent on first dispatch if queued."""
 
     @property
     def answered(self) -> bool:
@@ -662,6 +681,59 @@ class Channel:
             on_dispatch=on_dispatch,
         )
 
+    async def call_outcome(
+        self,
+        method: str,
+        params: object,
+        *,
+        deadline: CallDeadline | None = None,
+        resend: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> CallOutcome:
+        """Sends `method` and returns a typed `CallOutcome`.
+
+        On failure, preserves `first_dispatched_timeout_ms` (the reduced
+        explicit wire timeout actually sent on first dispatch, if queue wait
+        lowered it) without extra allocations or re-encodes on nominal calls
+        (ADR 0038, 2026-12-28).
+        """
+        return await self._stream_outcome(
+            method,
+            params,
+            None,
+            deadline=deadline,
+            resend=resend,
+            on_dispatch=on_dispatch,
+        )
+
+    async def stream_outcome(
+        self,
+        method: str,
+        params: object,
+        notified: Callable[[str, object], None] | None,
+        *,
+        sent: Callable[[int], None] | None = None,
+        deadline: CallDeadline | None = None,
+        resume: Resumable | None = None,
+        resend: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> CallOutcome:
+        """Sends `method` as `stream` and returns a typed `CallOutcome`.
+
+        Preserves client-enforced deadline state across single-hop `run_moved`
+        redirects without re-encoding on nominal calls.
+        """
+        return await self._stream_outcome(
+            method,
+            params,
+            notified,
+            sent=sent,
+            deadline=deadline,
+            resume=resume,
+            resend=resend,
+            on_dispatch=on_dispatch,
+        )
+
     async def stream(
         self,
         method: str,
@@ -691,15 +763,44 @@ class Channel:
                 answered `attempt_ended`, whose class is outside `Exception`
                 (ADR 0093).
         """
+        outcome = await self._stream_outcome(
+            method,
+            params,
+            notified,
+            sent=sent,
+            deadline=deadline,
+            resume=resume,
+            resend=resend,
+            on_dispatch=on_dispatch,
+        )
+        if not outcome.ok:
+            if outcome.error is None:
+                message = "invariant: failed CallOutcome always carries an error"
+                raise TypeError(message)
+            raise outcome.error
+        return outcome.value
+
+    async def _stream_outcome(
+        self,
+        method: str,
+        params: object,
+        notified: Callable[[str, object], None] | None,
+        *,
+        sent: Callable[[int], None] | None = None,
+        deadline: CallDeadline | None = None,
+        resume: Resumable | None = None,
+        resend: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> CallOutcome:
         if self._failure is not None:
-            raise in_call(self._failure, method)
+            return CallOutcome(ok=False, error=in_call(self._failure, method))
         message_id = self._next_id
         # Encoded before the call waits, so params that cannot be encoded
         # fail this call alone, and its length is known to the bounds.
         request = encode_message({"id": message_id, "method": method, "params": params})
         overloaded = self._overloaded_by(len(request))
         if overloaded is not None:
-            raise in_call(overloaded, method)
+            return CallOutcome(ok=False, error=in_call(overloaded, method))
         self._next_id += 1
         started_at = anyio.current_time()
         held_deadline = _held_deadline(deadline, self._setting_timeouts, started_at)
@@ -805,8 +906,28 @@ class Channel:
             unheard()
             self._listeners.pop(message_id, None)
         if isinstance(outcome, _Raised):
-            raise outcome.error if outcome.answered else in_call(outcome.error, method)
-        return outcome.result
+            raised = (
+                outcome.error if outcome.answered else in_call(outcome.error, method)
+            )
+            held = waiter.deadline
+            client_expires_at = (
+                held.started_at + held.value / 1000
+                if held is not None and not held.rewrite_timeout_param
+                else None
+            )
+            client_deadline_limit = (
+                held.limit
+                if held is not None and not held.rewrite_timeout_param
+                else None
+            )
+            return CallOutcome(
+                ok=False,
+                error=raised,
+                first_dispatched_timeout_ms=waiter.first_dispatched_timeout_ms,
+                client_expires_at=client_expires_at,
+                client_deadline_limit=client_deadline_limit,
+            )
+        return CallOutcome(ok=True, value=outcome.result)
 
     def cap_calls_in_flight(self, cap: int | None) -> None:
         """Keeps at most `cap` calls in flight from now on, as `hello`'s result says.
@@ -842,11 +963,7 @@ class Channel:
                 told = True
                 sent(message_id)
             deadline = waiter.deadline
-            if (
-                deadline is not None
-                and deadline.own
-                and not deadline.rewrite_timeout_param
-            ):
+            if deadline is not None and not deadline.rewrite_timeout_param:
                 with anyio.CancelScope(
                     deadline=deadline.started_at + deadline.value / 1000
                 ):
@@ -1260,6 +1377,7 @@ class Channel:
                 value=deadline.value,
                 own=False,
                 started_at=now,
+                rewrite_timeout_param=deadline.rewrite_timeout_param,
             )
             waiter.deadline = deadline
         if waiter.resume is not None:
@@ -1464,8 +1582,12 @@ class Channel:
             del self._queued[message_id]
             request = queued.request
             if queued.timed is not None:
-                request = _with_time_left(message_id, queued.timed, request)
-                self._unwritten_bytes += len(request) - len(queued.request)
+                reduced = _reduced_time_left_ms(queued.timed.deadline)
+                if reduced is not None:
+                    request = _with_time_left(message_id, queued.timed, reduced)
+                    self._unwritten_bytes += len(request) - len(queued.request)
+                    if waiter is not None:
+                        waiter.first_dispatched_timeout_ms = reduced
             self._in_flight.add(message_id)
             if waiter is None:
                 await self._send_locked(request)

@@ -16,7 +16,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use goodfetch_test_client::Attached;
+use goodfetch_test_client::{Attached, HomeLayout};
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 
@@ -73,6 +73,16 @@ fn on_an_exposed_daemon_a_loopback_cdp_url_is_refused() {
     env.user_configuration(&format!(
         "daemon.address = \"{ANY_PORT}\"\ndaemon.tls.upstream = true\n"
     ));
+    // Allow `cdp_url` in Operator policy so the Exposed Daemon with accounts
+    // passes `session.allowed_sources` (ADR 0056, #1937) and exercises the
+    // loopback `cdp_url_not_allowed` refusal.
+    let layout = HomeLayout::of(env.home());
+    std::fs::create_dir_all(layout.per_major()).unwrap();
+    std::fs::write(
+        layout.operator_policy(),
+        "version = \"0.1\"\n\n[settings.session]\nallowed_sources = [\"saved_identity\", \"state_file\", \"cookie_header\", \"cdp_url\"]\n",
+    )
+    .unwrap();
     let mut daemon = Foreground::start(&env, COLLIE, &[]);
     let endpoint = daemon.serving();
     let setup_code = daemon

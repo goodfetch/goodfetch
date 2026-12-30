@@ -1765,7 +1765,7 @@ fn lift_then_deferred_final_hide_then_restore_records_effective_final_hide_over_
 }
 
 /// Regression for Finding 4: `recovery::detect` with `ConsentCheck::Off`
-/// (used by `judge_unjudged_once` / `judge_waited` / `judge_after_pause`)
+/// (used by `judge_after_pause` under `PostPauseNoLadders`)
 /// must NEVER defer `pending_ordinary` in `by_built_in` even while
 /// `consent_walls().pending()` is true, because no `consent_verdict` consumer
 /// will flush it.

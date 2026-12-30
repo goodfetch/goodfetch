@@ -943,7 +943,9 @@ impl FetchTiers {
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
         let unsent = crate::light_browser::unsent(request).or_else(|| {
-            (!hand_over.secret_headers.is_empty()).then_some(crate::light_browser::HEADERS_CALL)
+            hand_over
+                .has_secret_headers()
+                .then_some(crate::light_browser::HEADERS_CALL)
         });
         if let Some(call) = unsent {
             let error = match &choice.forced {
@@ -1085,9 +1087,7 @@ impl FetchTiers {
     /// and never leaks the `LightPage` entry, though Lightpanda's CDP target
     /// may stay open until the Session or Run ends.
     pub async fn close_light(&self, page_id: &PageId) {
-        let held = self.served.take_light_page(page_id);
         self.close_browser(page_id).await;
-        drop(held);
     }
 
     /// Synchronously detaches the live `light_browser` page `page_id` when its
@@ -2066,12 +2066,12 @@ impl FetchTiers {
                 "the engine's composition handed the fetch tiers no browser pages",
             ));
         };
-        let hand_over = if hand_over.kept_responses.is_none() && hand_over.kept_config.is_some() {
+        let hand_over = if hand_over.kept_responses().is_none() && hand_over.kept_config.is_some() {
             Arc::new(hand_over.with_fresh_kept_responses())
         } else {
             Arc::clone(hand_over)
         };
-        hand_over.browser_chain.start(
+        hand_over.start_browser_chain(
             &request.url,
             &request.method,
             request
@@ -2100,7 +2100,7 @@ impl FetchTiers {
         } else {
             pages.open(run_id, pooled, own, context).await?
         };
-        let chain = hand_over.browser_chain.redirects();
+        let chain = hand_over.browser_redirects();
         if let Some(response) = &mut opened.1.response {
             if !chain.is_empty() {
                 response.redirect_chain = chain
@@ -2112,12 +2112,10 @@ impl FetchTiers {
                     })
                     .collect();
             } else if !response.redirect_chain.is_empty() {
-                hand_over
-                    .browser_chain
-                    .record_observed_chain(&response.redirect_chain, &response.url);
+                hand_over.record_observed_browser_chain(&response.redirect_chain, &response.url);
             }
         }
-        if let Some(kept) = &hand_over.kept_responses {
+        if let Some(kept) = hand_over.kept_responses() {
             kept.bind_page(&opened.0);
             if let Some(response) = &opened.1.response {
                 kept.exclude_own_document(&response.request_id);
@@ -2307,8 +2305,7 @@ impl FetchTiers {
     ///
     /// Dropping the future may leave the page open, until its Run ends.
     pub async fn close_browser(&self, page_id: &PageId) {
-        self.served.detach_browser_page(page_id);
-        let held_light = self.served.take_light_page(page_id);
+        let held_light = self.served.take_browser_or_light(page_id);
         if let Some(pages) = self.served.browser() {
             pages.close(page_id).await;
         }
@@ -2323,8 +2320,7 @@ impl FetchTiers {
     ///
     /// Dropping the future may leave the page open, until its Run ends.
     pub async fn release_browser(&self, run: &RunIdentity, page_id: &PageId, healthy: bool) {
-        self.served.detach_browser_page(page_id);
-        let held_light = self.served.take_light_page(page_id);
+        let held_light = self.served.take_browser_or_light(page_id);
         if let Some(pages) = self.served.browser() {
             if held_light.is_some() {
                 pages.close(page_id).await;
@@ -2477,7 +2473,7 @@ impl HandlerPages for FetchTiers {
                     })
                     .cloned();
                 crate::kept_responses::CombinedObserver::compose(
-                    hand_over.capture.clone(),
+                    hand_over.capture().cloned(),
                     None,
                     warc,
                 )
@@ -2485,8 +2481,8 @@ impl HandlerPages for FetchTiers {
             PageOpening::Own(attempt) => {
                 let hand_over = self.served.lookup_attempt(run, attempt, true)?;
                 crate::kept_responses::CombinedObserver::compose(
-                    hand_over.capture.clone(),
-                    hand_over.kept_responses.clone(),
+                    hand_over.capture().cloned(),
+                    hand_over.kept_responses().cloned(),
                     hand_over.warc.clone(),
                 )
                 .or_else(|| ProgramPages.observer(run, session, opening))
@@ -2538,7 +2534,7 @@ impl HandlerPages for FetchTiers {
             PageOpening::Own(attempt) => self
                 .served
                 .lookup_attempt(run, attempt, true)
-                .map(|hand_over| hand_over.secret_headers.clone())
+                .map(|hand_over| hand_over.secret_headers().clone())
                 .unwrap_or_default(),
             PageOpening::Program | PageOpening::Handler(_) => BTreeMap::new(),
         }
@@ -2566,8 +2562,7 @@ impl HandlerPages for FetchTiers {
         params: ReadParams<'_>,
         context: &CallContext,
     ) -> Option<GuardAnswer> {
-        let served = calls::on_browser(&self.served, page_id, operation, params)
-            .or_else(|| calls::answer(&self.served, page_id, operation, params))?;
+        let served = calls::answer(&self.served, page_id, operation, params)?;
         let context = context.clone();
         Some(Box::pin(async move {
             Answered::encode(&context, &served.await?)

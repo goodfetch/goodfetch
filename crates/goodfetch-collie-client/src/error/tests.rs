@@ -407,3 +407,32 @@ fn session_persistence_failed_decodes_as_non_retryable_unavailable_with_typed_de
     assert_eq!(refusal.group(), ErrorGroup::Program);
     assert!(!refusal.retryable());
 }
+
+#[test]
+fn body_unavailable_from_forwards_correlation_metadata_and_source() {
+    let source = answer(
+        "body_not_found",
+        ErrorGroup::Unavailable,
+        &json!({
+            "operation": "page.body",
+            "call_id": "call-42",
+            "run_id": "run-7",
+            "fix": "Fetch the response body before the Run cleans up its spool.",
+        }),
+    );
+
+    let normalized = Error::body_unavailable_from(source);
+
+    assert_eq!(normalized.code(), ErrorCode::BODY_UNAVAILABLE);
+    assert_eq!(normalized.operation(), Some("page.body"));
+    assert_eq!(normalized.call_id(), Some("call-42"));
+    assert_eq!(normalized.run_id(), Some("run-7"));
+    assert_eq!(
+        normalized.fix(),
+        Some("Fetch the response body before the Run cleans up its spool.")
+    );
+    let inner = std::error::Error::source(&normalized)
+        .and_then(|err| err.downcast_ref::<Error>())
+        .expect("original error kept as source");
+    assert_eq!(inner.code(), ErrorCode::BODY_NOT_FOUND);
+}

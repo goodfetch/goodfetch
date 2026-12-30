@@ -7,9 +7,9 @@
 //!
 //! Size: one concern — resolving a single `code_source`-bound placeholder
 //! through its six built-in transports (`IMAP4rev1`, Gmail, Microsoft Graph,
-//! local webhook receiver, generic HTTP endpoint and Twilio) sharing one
-//! HTTP/1.1 client, timestamp parser, sender/pattern matcher and one-time-use
-//! table.
+//! local webhook receiver, generic HTTP endpoint and Twilio) sharing
+//! `CodeSourceEndpoint` over `goodfetch-engine::http_client`, timestamp
+//! parsing, sender/pattern matching and one-time-use tracking.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -17,16 +17,20 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use goodfetch_counted_work::Row;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::egress::{EndpointPolicy, classify_socket};
+use goodfetch_engine::code_source_endpoint::{
+    CodeSourceEndpoint, CodeSourceHttpRequest, CodeSourceHttpResponse, HttpMethod,
+};
+use goodfetch_engine::egress::Refused;
 use goodfetch_engine::hostile_input::check_headers;
+use goodfetch_engine::http_client::WholeFailure;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::tls::Trust;
 use goodfetch_engine::{CallError, EngineContext};
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::code_sources::{CODE_SOURCES, CodeSource, CodeSourceKind};
@@ -42,7 +46,6 @@ use tokio::io::{
 };
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
-use url::Url;
 
 /// Default code extraction pattern when `code_sources.<name>.pattern` is omitted.
 const DEFAULT_CODE_PATTERN: &str = r"\b(\d{4,8})\b";
@@ -161,12 +164,38 @@ pub(crate) struct CodeSourceRequest<'a> {
     pub(crate) layer: Option<SettingsLayer>,
 }
 
-/// Per-poll network policy, TLS trust, and clock context.
-struct NetContext<'a> {
-    trust: &'a Trust,
-    endpoint_policy: EndpointPolicy,
+/// Per-poll endpoint facade and clock deadline context.
+struct PollContext<'a> {
+    endpoint: &'a CodeSourceEndpoint,
     clock: Clock,
     deadline: Instant,
+}
+
+/// Typed fetch error separating egress policy refusals (which surface directly
+/// as `egress_refused`) from transport/TLS/provider errors (which surface as
+/// `secret_unavailable` with `provider_failed`).
+enum FetchError {
+    Refused(Refused),
+    Provider(String),
+}
+
+impl From<WholeFailure> for FetchError {
+    fn from(failure: WholeFailure) -> Self {
+        match failure {
+            WholeFailure::Refused(refused) => Self::Refused(refused),
+            WholeFailure::CertificateInvalid(invalid) => Self::Provider(format!(
+                "TLS certificate invalid for `{}` ({:?})",
+                invalid.host, invalid.failure
+            )),
+            WholeFailure::ClientCertificate(failure) => {
+                Self::Provider(format!("client certificate failed: {failure}"))
+            }
+            WholeFailure::Network => Self::Provider("network request failed".to_owned()),
+            WholeFailure::TooLong { status } => Self::Provider(format!(
+                "HTTP response exceeded maximum size (status {status})"
+            )),
+        }
+    }
 }
 
 impl CodeSources {
@@ -266,15 +295,22 @@ impl CodeSources {
 
         let webhook_inbox = self.resolve_webhook_inbox(request).await?;
 
-        let trust = match request.settings {
-            Some(settings) => Trust::of(settings, request.engine.tasks()).await,
-            None => Trust::default_roots(),
-        };
-        let endpoint_policy = request
-            .settings
-            .map_or_else(|| EndpointPolicy::new(false), EndpointPolicy::of);
-
         let clock = request.run.clock();
+        let blocking = request.engine.blocking_threads();
+        let endpoint = match request.settings {
+            Some(settings) => CodeSourceEndpoint::of(
+                settings,
+                request.source_name,
+                clock,
+                blocking,
+                Some(request.secrets),
+            ),
+            None => CodeSourceEndpoint::strict(clock, blocking),
+        };
+        if !matches!(request.source.kind, CodeSourceKind::Webhook { .. }) {
+            endpoint.preload_trust().await;
+        }
+
         let attempt_started = clock.timestamp();
         let window_duration = Duration::from_millis(request.source.window);
         let deadline = clock.now() + window_duration;
@@ -285,15 +321,14 @@ impl CodeSources {
                 return Ok(None);
             }
             let io_deadline = clock.now() + IO_TIMEOUT;
-            let net = NetContext {
-                trust: &trust,
-                endpoint_policy,
+            let poll = PollContext {
+                endpoint: &endpoint,
                 clock,
                 deadline: io_deadline,
             };
             let candidates = tokio::select! {
                 biased;
-                res = self.poll_once(request, webhook_inbox.as_deref(), &net) => res?,
+                res = self.poll_once(request, webhook_inbox.as_deref(), &poll) => res?,
                 () = clock.sleep_until(deadline) => return Ok(None),
             };
 
@@ -371,7 +406,7 @@ impl CodeSources {
         &self,
         request: &CodeSourceRequest<'_>,
         webhook_inbox: Option<&WebhookInbox>,
-        net: &NetContext<'_>,
+        poll: &PollContext<'_>,
     ) -> Result<Vec<CandidateMessage>, CallError> {
         let provider = kind_name(&request.source.kind);
         let result = match &request.source.kind {
@@ -387,7 +422,7 @@ impl CodeSources {
                 let pass = resolve_ref(request, password).await?;
                 let use_tls = tls.unwrap_or_else(|| !is_loopback_host(host) || *port == 993);
                 fetch_imap(
-                    net,
+                    poll,
                     host,
                     *port,
                     user.expose_secret(),
@@ -406,7 +441,7 @@ impl CodeSources {
                 let base = endpoint
                     .as_deref()
                     .unwrap_or("https://gmail.googleapis.com");
-                fetch_gmail(net, base, &token).await
+                fetch_gmail(poll, base, &token).await
             }
             CodeSourceKind::MicrosoftGraph {
                 tenant,
@@ -423,7 +458,7 @@ impl CodeSources {
                     .unwrap_or("https://login.microsoftonline.com");
                 let graph_base = endpoint.as_deref().unwrap_or("https://graph.microsoft.com");
                 fetch_microsoft_graph(
-                    net,
+                    poll,
                     auth_base,
                     graph_base,
                     tenant,
@@ -440,7 +475,7 @@ impl CodeSources {
                     let value = resolve_ref(request, reference).await?;
                     resolved_headers.push((name.clone(), value.expose_secret().to_owned()));
                 }
-                fetch_endpoint(net, url, &resolved_headers).await
+                fetch_endpoint(poll, url, &resolved_headers).await
             }
             CodeSourceKind::Twilio {
                 account_sid,
@@ -451,17 +486,18 @@ impl CodeSources {
                 let sid = resolve_ref(request, account_sid).await?;
                 let tok = resolve_ref(request, auth_token).await?;
                 let base = endpoint.as_deref().unwrap_or("https://api.twilio.com");
-                fetch_twilio(net, base, sid.expose_secret(), tok.expose_secret(), to).await
+                fetch_twilio(poll, base, sid.expose_secret(), tok.expose_secret(), to).await
             }
         };
-        result.map_err(|error| {
-            code_source_unavailable(
+        result.map_err(|error| match error {
+            FetchError::Refused(refused) => refused.error(),
+            FetchError::Provider(detail) => code_source_unavailable(
                 request.placeholder,
                 request.source_name,
                 provider,
                 SecretFailure::ProviderFailed,
-                format!("{provider} fetch failed: {error}"),
-            )
+                format!("{provider} fetch failed: {detail}"),
+            ),
         })
     }
 
@@ -568,6 +604,7 @@ impl CodeSources {
                             let _ = within_io_timeout(
                                 clock,
                                 deadline,
+                                || "I/O operation timed out".to_owned(),
                                 handle_webhook_connection(stream, &inbox_conn, seq, clock),
                             )
                             .await;
@@ -606,65 +643,19 @@ async fn bind_loopback_listener(addr: &str) -> Result<tokio::net::TcpListener, S
         .map_err(|error| format!("bind `{addr}`: {error}"))
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "ADR 0060: code_source connects to external email/SMS endpoints outside the Simulation"
-)]
-async fn connect_tcp(
-    host: &str,
-    port: u16,
-    net: &NetContext<'_>,
-) -> Result<tokio::net::TcpStream, String> {
-    let addrs: Vec<SocketAddr> = within_io_timeout(net.clock, net.deadline, async {
-        tokio::net::lookup_host((host, port))
-            .await
-            .map(Iterator::collect)
-            .map_err(|e| format!("resolve `{host}:{port}`: {e}"))
-    })
-    .await?;
-
-    if addrs.is_empty() {
-        return Err(format!("resolve `{host}:{port}` returned no addresses"));
-    }
-    if net.endpoint_policy.no_private_endpoints()
-        && let Some(private) = addrs
-            .iter()
-            .find(|address| !classify_socket(**address).is_global())
-    {
-        return Err(format!(
-            "`egress.no_private_endpoints` refused private address {} for `{host}:{port}`",
-            private.ip()
-        ));
-    }
-
-    let mut last_error = None;
-    for addr in addrs {
-        match within_io_timeout(net.clock, net.deadline, async {
-            tokio::net::TcpStream::connect(addr)
-                .await
-                .map_err(|e| format!("connect `{host}:{port}` ({addr}): {e}"))
-        })
-        .await
-        {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| format!("connect `{host}:{port}` failed")))
-}
-
-async fn within_io_timeout<T>(
+async fn within_io_timeout<T, E>(
     clock: Clock,
     deadline: Instant,
-    future: impl Future<Output = Result<T, String>>,
-) -> Result<T, String> {
+    on_timeout: impl FnOnce() -> E,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     if clock.now() >= deadline {
-        return Err("I/O operation timed out".to_owned());
+        return Err(on_timeout());
     }
     tokio::select! {
         biased;
         result = future => result,
-        () = clock.sleep_until(deadline) => Err("I/O operation timed out".to_owned()),
+        () = clock.sleep_until(deadline) => Err(on_timeout()),
     }
 }
 
@@ -899,238 +890,44 @@ fn parse_webhook_message(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Minimal HTTP/1.1 client for Gmail, Microsoft Graph, Endpoint, Twilio
-// ---------------------------------------------------------------------------
-
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
-}
-
-async fn http_request(
-    net: &NetContext<'_>,
-    method: &str,
-    raw_url: &str,
-    headers: &[(String, String)],
-    body: Option<(&str, &[u8])>,
-) -> Result<HttpResponse, String> {
-    check_headers(headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))
-        .map_err(|invalid| format!("invalid HTTP header `{}`", invalid.name))?;
-
-    let url = Url::parse(raw_url).map_err(|e| format!("invalid URL `{raw_url}`: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| format!("URL `{raw_url}` has no host"))?;
-    if host.contains(['\r', '\n']) {
-        return Err(format!("invalid host in URL `{raw_url}`"));
-    }
-    let is_https = match url.scheme() {
-        "https" => true,
-        "http" => false,
-        other => return Err(format!("unsupported URL scheme `{other}`")),
-    };
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| format!("URL `{raw_url}` has no port"))?;
-
-    let mut path_and_query = url.path().to_owned();
-    if let Some(query) = url.query() {
-        path_and_query.push('?');
-        path_and_query.push_str(query);
-    }
-    if path_and_query.contains(['\r', '\n']) {
-        return Err(format!("invalid path in URL `{raw_url}`"));
-    }
-
-    let mut req_head = String::new();
-    let _ = write!(req_head, "{method} {path_and_query} HTTP/1.1\r\n");
-    if url.port().is_some() {
-        let _ = write!(req_head, "Host: {host}:{port}\r\n");
-    } else {
-        let _ = write!(req_head, "Host: {host}\r\n");
-    }
-    req_head.push_str("Connection: close\r\n");
-    for (name, value) in headers {
-        let _ = write!(req_head, "{name}: {value}\r\n");
-    }
-    if let Some((content_type, bytes)) = body {
-        let _ = write!(req_head, "Content-Type: {content_type}\r\n");
-        let _ = write!(req_head, "Content-Length: {}\r\n", bytes.len());
-    }
-    req_head.push_str("\r\n");
-
-    let tcp = connect_tcp(host, port, net).await?;
-
-    if is_https {
-        let tls_stream = wrap_tls(tcp, host, net, false).await?;
-        within_io_timeout(
-            net.clock,
-            net.deadline,
-            send_and_read_http(tls_stream, req_head.as_bytes(), body.map(|(_, b)| b)),
-        )
-        .await
-    } else {
-        within_io_timeout(
-            net.clock,
-            net.deadline,
-            send_and_read_http(tcp, req_head.as_bytes(), body.map(|(_, b)| b)),
-        )
-        .await
-    }
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "ADR 0060: code_source wraps its outbound TCP stream in TLS using the engine's Trust"
-)]
-async fn wrap_tls(
-    tcp: tokio::net::TcpStream,
-    host: &str,
-    net: &NetContext<'_>,
-    is_imap: bool,
-) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
-    let mut config = net.trust.client_config(net.clock, None);
-    if is_imap {
-        config.alpn_protocols.clear();
-    }
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
-    within_io_timeout(net.clock, net.deadline, async {
-        connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("TLS handshake with `{host}`: {e}"))
-    })
-    .await
-}
-
-async fn send_and_read_http<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    head: &[u8],
-    body: Option<&[u8]>,
-) -> Result<HttpResponse, String> {
-    stream
-        .write_all(head)
-        .await
-        .map_err(|e| format!("write request head: {e}"))?;
-    if let Some(bytes) = body {
-        stream
-            .write_all(bytes)
-            .await
-            .map_err(|e| format!("write request body: {e}"))?;
-    }
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("flush request: {e}"))?;
-
-    let mut raw = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let mut expected_total_len: Option<usize> = None;
-    let mut headers_parsed = false;
-    loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|e| format!("read response: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if raw.len() > MAX_HTTP_BODY_BYTES + 16_384 {
-            return Err("HTTP response exceeded maximum size".to_owned());
-        }
-        if !headers_parsed && let Some(end) = find_header_end(&raw) {
-            headers_parsed = true;
-            let mut parsed_headers = [httparse::EMPTY_HEADER; 64];
-            let mut parsed_resp = httparse::Response::new(&mut parsed_headers);
-            if parsed_resp.parse(&raw[..end]).is_ok() {
-                let chunked = parsed_resp.headers.iter().any(|h| {
-                    h.name.eq_ignore_ascii_case("transfer-encoding")
-                        && std::str::from_utf8(h.value)
-                            .is_ok_and(|v| v.to_ascii_lowercase().contains("chunked"))
-                });
-                if !chunked
-                    && let Some(content_len) = parsed_resp
-                        .headers
-                        .iter()
-                        .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-                        .and_then(|h| std::str::from_utf8(h.value).ok())
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                {
-                    if content_len > MAX_HTTP_BODY_BYTES {
-                        return Err("HTTP response exceeded maximum size".to_owned());
-                    }
-                    expected_total_len = end.checked_add(content_len);
-                }
-            }
-        }
-        // Stop once a non-chunked `Content-Length` body is complete so we do
-        // not issue a trailing `read()` that can hit `WSAECONNRESET` on
-        // Windows after the peer flushes and closes its socket.
-        if expected_total_len.is_some_and(|total| raw.len() >= total) {
-            break;
-        }
-    }
-
-    let header_end = find_header_end(&raw)
-        .ok_or_else(|| "malformed HTTP response (no header end)".to_owned())?;
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut resp = httparse::Response::new(&mut headers);
-    resp.parse(&raw[..header_end])
-        .map_err(|e| format!("parse HTTP response: {e}"))?;
-    let status = resp.code.unwrap_or(0);
-    let is_chunked = resp.headers.iter().any(|h| {
-        h.name.eq_ignore_ascii_case("transfer-encoding")
-            && std::str::from_utf8(h.value)
-                .is_ok_and(|v| v.to_ascii_lowercase().contains("chunked"))
-    });
-    let body_end = expected_total_len.map_or(raw.len(), |total| total.min(raw.len()));
-    let raw_body = &raw[header_end..body_end];
-    let decoded = if is_chunked {
-        decode_chunked(raw_body)?
-    } else {
-        raw_body.to_vec()
-    };
-    Ok(HttpResponse {
-        status,
-        body: decoded,
-    })
-}
-
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|pos| pos + 4)
 }
 
-fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
-        let size_str = std::str::from_utf8(&input[..pos])
-            .map_err(|e| format!("invalid chunk size: {e}"))?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|e| format!("invalid hex chunk size `{size_str}`: {e}"))?;
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if input.len() < size {
-            return Err("truncated chunked body".to_owned());
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
-        }
-    }
-    Ok(out)
+// ---------------------------------------------------------------------------
+// Outbound HTTP delivery via CodeSourceEndpoint
+// ---------------------------------------------------------------------------
+
+async fn http_request(
+    poll: &PollContext<'_>,
+    method: HttpMethod,
+    raw_url: &str,
+    headers: &[(String, String)],
+    body: Option<(&str, &[u8])>,
+) -> Result<CodeSourceHttpResponse, FetchError> {
+    check_headers(headers.iter().map(|(n, v)| (n.as_str(), v.as_str()))).map_err(|invalid| {
+        FetchError::Provider(format!("invalid HTTP header `{}`", invalid.name))
+    })?;
+    let request = CodeSourceHttpRequest {
+        method,
+        url: raw_url,
+        headers,
+        body: body.map(|(content_type, bytes)| (content_type, Bytes::copy_from_slice(bytes))),
+    };
+    within_io_timeout(
+        poll.clock,
+        poll.deadline,
+        || FetchError::Provider("I/O operation timed out".to_owned()),
+        async {
+            poll.endpoint
+                .send(request, MAX_HTTP_BODY_BYTES)
+                .await
+                .map_err(FetchError::from)
+        },
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,31 +935,45 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------
 
 async fn fetch_imap(
-    net: &NetContext<'_>,
+    poll: &PollContext<'_>,
     host: &str,
     port: u16,
     username: &str,
     password: &str,
     mailbox: &str,
     use_tls: bool,
-) -> Result<Vec<CandidateMessage>, String> {
-    let tcp = connect_tcp(host, port, net).await?;
-    if use_tls {
-        let tls = wrap_tls(tcp, host, net, true).await?;
-        within_io_timeout(
-            net.clock,
-            net.deadline,
-            run_imap_session(tls, username, password, mailbox),
-        )
-        .await
+) -> Result<Vec<CandidateMessage>, FetchError> {
+    let scheme = if use_tls { "imaps" } else { "imap" };
+    let named = if host.contains(':') {
+        format!("{scheme}://[{host}]:{port}")
     } else {
-        within_io_timeout(
-            net.clock,
-            net.deadline,
-            run_imap_session(tcp, username, password, mailbox),
-        )
-        .await
-    }
+        format!("{scheme}://{host}:{port}")
+    };
+    let stream = within_io_timeout(
+        poll.clock,
+        poll.deadline,
+        || FetchError::Provider("I/O operation timed out".to_owned()),
+        async {
+            if use_tls {
+                poll.endpoint.open_tls(&named, host, port).await
+            } else {
+                poll.endpoint.open_tcp(&named, host, port).await
+            }
+            .map_err(FetchError::from)
+        },
+    )
+    .await?;
+    within_io_timeout(
+        poll.clock,
+        poll.deadline,
+        || FetchError::Provider("I/O operation timed out".to_owned()),
+        async {
+            run_imap_session(stream, username, password, mailbox)
+                .await
+                .map_err(FetchError::Provider)
+        },
+    )
+    .await
 }
 
 async fn run_imap_session<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1322,19 +1133,22 @@ fn extract_imap_internaldate(text: &str) -> Option<Timestamp> {
 // ---------------------------------------------------------------------------
 
 async fn fetch_gmail(
-    net: &NetContext<'_>,
+    poll: &PollContext<'_>,
     base: &str,
     token: &str,
-) -> Result<Vec<CandidateMessage>, String> {
+) -> Result<Vec<CandidateMessage>, FetchError> {
     let base = base.trim_end_matches('/');
     let auth = vec![("Authorization".to_owned(), format!("Bearer {token}"))];
     let list_url = format!("{base}/gmail/v1/users/me/messages?maxResults=10");
-    let list_resp = http_request(net, "GET", &list_url, &auth, None).await?;
+    let list_resp = http_request(poll, HttpMethod::Get, &list_url, &auth, None).await?;
     if list_resp.status != 200 {
-        return Err(format!("list messages returned HTTP {}", list_resp.status));
+        return Err(FetchError::Provider(format!(
+            "list messages returned HTTP {}",
+            list_resp.status
+        )));
     }
-    let list_json: Value =
-        serde_json::from_slice(&list_resp.body).map_err(|e| format!("parse list JSON: {e}"))?;
+    let list_json: Value = serde_json::from_slice(&list_resp.body)
+        .map_err(|e| FetchError::Provider(format!("parse list JSON: {e}")))?;
     let Some(items) = list_json.get("messages").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -1345,7 +1159,7 @@ async fn fetch_gmail(
             continue;
         };
         let msg_url = format!("{base}/gmail/v1/users/me/messages/{id}?format=full");
-        let msg_resp = http_request(net, "GET", &msg_url, &auth, None).await?;
+        let msg_resp = http_request(poll, HttpMethod::Get, &msg_url, &auth, None).await?;
         if msg_resp.status != 200 {
             continue;
         }
@@ -1400,14 +1214,14 @@ async fn fetch_gmail(
 // ---------------------------------------------------------------------------
 
 async fn fetch_microsoft_graph(
-    net: &NetContext<'_>,
+    poll: &PollContext<'_>,
     authority: &str,
     endpoint: &str,
     tenant: &str,
     client_id: &str,
     client_secret: &str,
     mailbox: &str,
-) -> Result<Vec<CandidateMessage>, String> {
+) -> Result<Vec<CandidateMessage>, FetchError> {
     let authority = authority.trim_end_matches('/');
     let token_url = format!("{authority}/{tenant}/oauth2/v2.0/token");
     let form_body = format!(
@@ -1416,25 +1230,25 @@ async fn fetch_microsoft_graph(
         percent_encode(client_secret)
     );
     let token_resp = http_request(
-        net,
-        "POST",
+        poll,
+        HttpMethod::Post,
         &token_url,
         &[],
         Some(("application/x-www-form-urlencoded", form_body.as_bytes())),
     )
     .await?;
     if token_resp.status != 200 {
-        return Err(format!(
+        return Err(FetchError::Provider(format!(
             "token endpoint returned HTTP {}",
             token_resp.status
-        ));
+        )));
     }
-    let token_json: Value =
-        serde_json::from_slice(&token_resp.body).map_err(|e| format!("parse token JSON: {e}"))?;
+    let token_json: Value = serde_json::from_slice(&token_resp.body)
+        .map_err(|e| FetchError::Provider(format!("parse token JSON: {e}")))?;
     let access_token = token_json
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| "token response missing `access_token`".to_owned())?;
+        .ok_or_else(|| FetchError::Provider("token response missing `access_token`".to_owned()))?;
 
     let endpoint = endpoint.trim_end_matches('/');
     let messages_url = format!(
@@ -1442,12 +1256,15 @@ async fn fetch_microsoft_graph(
         percent_encode(mailbox)
     );
     let auth = vec![("Authorization".to_owned(), format!("Bearer {access_token}"))];
-    let resp = http_request(net, "GET", &messages_url, &auth, None).await?;
+    let resp = http_request(poll, HttpMethod::Get, &messages_url, &auth, None).await?;
     if resp.status != 200 {
-        return Err(format!("messages endpoint returned HTTP {}", resp.status));
+        return Err(FetchError::Provider(format!(
+            "messages endpoint returned HTTP {}",
+            resp.status
+        )));
     }
-    let json: Value =
-        serde_json::from_slice(&resp.body).map_err(|e| format!("parse Graph JSON: {e}"))?;
+    let json: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| FetchError::Provider(format!("parse Graph JSON: {e}")))?;
     let Some(items) = json.get("value").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -1492,16 +1309,16 @@ async fn fetch_microsoft_graph(
 // ---------------------------------------------------------------------------
 
 async fn fetch_endpoint(
-    net: &NetContext<'_>,
+    poll: &PollContext<'_>,
     url: &str,
     headers: &[(String, String)],
-) -> Result<Vec<CandidateMessage>, String> {
-    let resp = http_request(net, "GET", url, headers, None).await?;
+) -> Result<Vec<CandidateMessage>, FetchError> {
+    let resp = http_request(poll, HttpMethod::Get, url, headers, None).await?;
     if resp.status != 200 {
-        return Err(format!("HTTP {}", resp.status));
+        return Err(FetchError::Provider(format!("HTTP {}", resp.status)));
     }
-    let json: Value =
-        serde_json::from_slice(&resp.body).map_err(|e| format!("parse endpoint JSON: {e}"))?;
+    let json: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| FetchError::Provider(format!("parse endpoint JSON: {e}")))?;
     let items: Vec<&Value> = if let Some(arr) = json.get("messages").and_then(Value::as_array) {
         arr.iter().collect()
     } else if let Some(arr) = json.as_array() {
@@ -1542,12 +1359,12 @@ async fn fetch_endpoint(
 // ---------------------------------------------------------------------------
 
 async fn fetch_twilio(
-    net: &NetContext<'_>,
+    poll: &PollContext<'_>,
     base: &str,
     account_sid: &str,
     auth_token: &str,
     to: &str,
-) -> Result<Vec<CandidateMessage>, String> {
+) -> Result<Vec<CandidateMessage>, FetchError> {
     let base = base.trim_end_matches('/');
     let url = format!(
         "{base}/2010-04-01/Accounts/{}/Messages.json?To={}&PageSize=10",
@@ -1556,12 +1373,15 @@ async fn fetch_twilio(
     );
     let basic = BASE64.encode(format!("{account_sid}:{auth_token}").as_bytes());
     let headers = vec![("Authorization".to_owned(), format!("Basic {basic}"))];
-    let resp = http_request(net, "GET", &url, &headers, None).await?;
+    let resp = http_request(poll, HttpMethod::Get, &url, &headers, None).await?;
     if resp.status != 200 {
-        return Err(format!("Twilio returned HTTP {}", resp.status));
+        return Err(FetchError::Provider(format!(
+            "Twilio returned HTTP {}",
+            resp.status
+        )));
     }
-    let json: Value =
-        serde_json::from_slice(&resp.body).map_err(|e| format!("parse Twilio JSON: {e}"))?;
+    let json: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| FetchError::Provider(format!("parse Twilio JSON: {e}")))?;
     let Some(items) = json.get("messages").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -1646,44 +1466,4 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::send_and_read_http;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    #[test]
-    fn send_and_read_http_stops_at_content_length_without_waiting_for_eof() {
-        let rt = goodfetch_runtime::current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        rt.block_on(async {
-            let (client, mut server) = tokio::io::duplex(4096);
-            let server_fut = async move {
-                let mut req = [0u8; 256];
-                let _ = server.read(&mut req).await.expect("read request");
-                let body = r#"{"code":"654321"}"#;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                server.write_all(head.as_bytes()).await.expect("write head");
-                server.write_all(body.as_bytes()).await.expect("write body");
-                server.flush().await.expect("flush");
-                // Hold the socket open without EOF to prove the client does not
-                // issue an extra read after `Content-Length` bytes arrive.
-                server
-            };
-
-            let (resp, _kept_open) = tokio::join!(
-                send_and_read_http(client, b"GET /code HTTP/1.1\r\nHost: x\r\n\r\n", None),
-                server_fut,
-            );
-            let resp = resp.expect("HTTP response");
-            assert_eq!(resp.status, 200);
-            assert_eq!(resp.body, br#"{"code":"654321"}"#);
-        });
-    }
 }

@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use goodfetch_sink::{
-    Batch, DeliveryId, Driver, Failure, FailureKind, GuaranteeClass, Primitives, Probe,
-    ProbeOutcome, RunCopy, SqliteSink, Status, Written, require,
+    Batch, DeliveryId, Driver, Failure, GuaranteeClass, Primitives, Probe, ProbeOutcome, RunCopy,
+    SqliteSink, Status, Written, require,
 };
 use goodfetch_test_support::{
     CrashKind, CrashVfs, Fault, ObservationLog, Operation, Record, TestEnv, ValueDigest,
@@ -114,9 +114,7 @@ struct Logged {
 }
 
 impl Primitives for Logged {
-    type Error = goodfetch_sink::SqliteError;
-
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
         match &mut self.handle {
             Handle::Sqlite(sink) => sink.probe(run),
             Handle::Model(class, held) => {
@@ -138,7 +136,7 @@ impl Primitives for Logged {
         }
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         let run_epoch = batch.run.run_epoch;
         for record in batch.records.iter() {
             self.log.borrow_mut().push(Record::new(
@@ -172,10 +170,6 @@ impl Primitives for Logged {
                 Ok(Written::Delivered)
             }
         }
-    }
-
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        Failure::new(FailureKind::Transient, error.to_string())
     }
 }
 

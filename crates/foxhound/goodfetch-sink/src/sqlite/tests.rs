@@ -6,6 +6,7 @@ use rusqlite::ffi;
 
 use super::SqliteSink;
 use crate::contract::{FailureKind, Primitives};
+use crate::row_store::RowStoreDialect as _;
 
 #[rstest]
 #[case::busy(ffi::SQLITE_BUSY, FailureKind::Transient)]
@@ -30,7 +31,7 @@ fn sqlite_result_codes_become_delivery_failures(#[case] code: i32, #[case] expec
     let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
     let error = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
 
-    assert_eq!(sink.map_failure(error.into()).kind(), expected);
+    assert_eq!(sink.dialect().map_failure(error.into()).kind(), expected);
 }
 
 #[test]
@@ -42,7 +43,8 @@ fn a_failure_that_is_not_sqlites_is_unrecognized() {
     let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
 
     assert_eq!(
-        sink.map_failure(rusqlite::Error::InvalidQuery.into())
+        sink.dialect()
+            .map_failure(rusqlite::Error::InvalidQuery.into())
             .kind(),
         FailureKind::Unrecognized
     );
@@ -57,7 +59,8 @@ fn a_schema_freeze_refusal_maps_to_rejected_records() {
     let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
 
     assert_eq!(
-        sink.map_failure(super::SqliteError::SchemaFrozen("extra".to_owned()))
+        sink.dialect()
+            .map_failure(super::SqliteError::SchemaFrozen("extra".to_owned()))
             .kind(),
         FailureKind::RejectedRecords
     );
@@ -72,7 +75,8 @@ fn a_concurrent_schema_drift_maps_to_transient() {
     let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
 
     assert_eq!(
-        sink.map_failure(super::SqliteError::SchemaDrift("price".to_owned()))
+        sink.dialect()
+            .map_failure(super::SqliteError::SchemaDrift("price".to_owned()))
             .kind(),
         FailureKind::Transient
     );
@@ -124,8 +128,8 @@ fn a_failed_write_leaves_the_declared_schema_and_discard_counts_for_the_retry() 
         )
         .unwrap();
 
-    let error = sink.write(&batch).unwrap_err();
-    assert_eq!(sink.map_failure(error).kind(), FailureKind::RejectedRecords);
+    let failure = sink.write(&batch).unwrap_err();
+    assert_eq!(failure.kind(), FailureKind::RejectedRecords);
     assert_eq!(sink.schema_changes(), []);
     assert_eq!(sink.schema_counters().discarded_values, 0);
 

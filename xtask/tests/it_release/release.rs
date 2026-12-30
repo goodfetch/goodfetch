@@ -14,7 +14,7 @@ use crate::common::workspace::Workspace;
 /// library outside the workspace takes the client crate by a range of the
 /// new line, its internal crate unchanged; the workspace-hack and the
 /// dev-only test support stay as they are.
-const RELEASED: [&str; 14] = [
+const RELEASED: [&str; 16] = [
     "Cargo.lock",
     "Cargo.toml",
     "crates/foxhound/goodfetch-foxhound/Cargo.toml",
@@ -26,6 +26,8 @@ const RELEASED: [&str; 14] = [
     "sdks/python/collie/pyproject.toml",
     "sdks/python/foxhound/pyproject.toml",
     "sdks/typescript/collie-client/package.json",
+    "sdks/typescript/collie-live-view-react/package.json",
+    "sdks/typescript/collie-live-view/package.json",
     "sdks/typescript/collie/package.json",
     "sdks/typescript/foxhound/package.json",
     "uv.lock",

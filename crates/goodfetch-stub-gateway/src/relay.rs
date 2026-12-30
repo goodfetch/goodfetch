@@ -1216,6 +1216,7 @@ impl Gateway {
     ) -> io::Result<Value> {
         let engines = self.index.lock().await.engines();
         let mut rows = Vec::new();
+        let mut reports = serde_json::Map::new();
         for engine in engines {
             let link = link_for(&engine, client, links, outgoing).await?;
             let answered = link.call(RUN_LIST.name, params.clone()).await?;
@@ -1231,8 +1232,19 @@ impl Gateway {
                     .filter(|row| row["run_id"].as_str().is_some_and(|id| index.holds(id)))
                     .cloned(),
             );
+            if let Some(engine_reports) = answered["result"]["reports"].as_object() {
+                for (id, report) in engine_reports {
+                    if index.holds(id) {
+                        reports.insert(id.clone(), report.clone());
+                    }
+                }
+            }
         }
-        Ok(json!({"jsonrpc": "2.0", "result": {"runs": rows}}))
+        let mut result = json!({"runs": rows});
+        if !reports.is_empty() {
+            result["reports"] = Value::Object(reports);
+        }
+        Ok(json!({"jsonrpc": "2.0", "result": result}))
     }
 }
 

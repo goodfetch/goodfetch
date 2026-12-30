@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
 import anyio
 import anyio.to_thread
-from goodfetch_collie_client.connection import closed_error, prepare_recording_sync
+from goodfetch_collie_client.connection import prepare_recording_sync
 from goodfetch_collie_client.generated.errors import ValueInvalidError
 from goodfetch_collie_client.generated.models import (
     Recording,
@@ -37,7 +37,8 @@ from goodfetch_collie_client.generated.models import (
     RunUsage,
     SecretHeader,
 )
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
+from goodfetch_collie_client.portal import call_sync
 from goodfetch_collie_client.settings import settings_on_wire
 from goodfetch_collie_client.testing import (
     AsyncProductEngine,
@@ -533,10 +534,7 @@ class TestEngine(ProductEngine[Foxhound]):
             params,
             loop=loop,
         )
-        try:
-            raw = loop.call(running)
-        except LoopStopped:
-            raise closed_error("crawl.run_handler") from None
+        raw = call_sync(loop, "crawl.run_handler", running)
         return AttemptResult(raw, dataset_handles)
 
     def run_hook(
@@ -604,10 +602,7 @@ class TestEngine(ProductEngine[Foxhound]):
             params,
             loop=loop,
         )
-        try:
-            raw = loop.call(running)
-        except LoopStopped:
-            raise closed_error("crawl.run_hook") from None
+        raw = call_sync(loop, "crawl.run_hook", running)
         return HookResult(raw)
 
 
@@ -745,9 +740,11 @@ def _build_run_hook_params(
         elif isinstance(record, dict):
             fields["record"] = dict(cast("dict[str, Any]", record))
         else:
-            raise ValueInvalidError(
-                "`record` must be a dict or Pydantic model.",
-                details={"field": "record", "hook": name},
+            raise mark_local_validation(
+                ValueInvalidError(
+                    "`record` must be a dict or Pydantic model.",
+                    details={"field": "record", "hook": name},
+                )
             )
     if settings is not None:
         fields["settings"] = settings_on_wire(settings)
@@ -775,9 +772,11 @@ def _prepare_saved_response(
         try:
             raw_bytes = file_path.read_bytes()
         except OSError as error:
-            raise ValueInvalidError(
-                f"Could not read saved document `{file_path}`: {error}",
-                details={"path": str(file_path), "reason": str(error)},
+            raise mark_local_validation(
+                ValueInvalidError(
+                    f"Could not read saved document `{file_path}`: {error}",
+                    details={"path": str(file_path), "reason": str(error)},
+                )
             ) from error
         content_type = saved.content_type
         if content_type is None and not _has_content_type_header(headers):

@@ -155,7 +155,11 @@ pub(crate) fn validate_handshake(
     Ok(())
 }
 
+mod coordinator;
+mod recording;
 mod table;
+
+pub(crate) use coordinator::LendCoordinator;
 
 /// Classifies a CDP command sent by a lent library according to ADR 0089's
 /// data-driven command table (`lending/command_table.json`, fail closed at
@@ -470,13 +474,46 @@ impl LeaseGuard {
     }
 }
 
-/// Opens a loopback WebSocket lending listener bound to port 0 (ADRs 0059,
-/// 0060, 0089).
-#[expect(
-    clippy::too_many_lines,
-    reason = "binds listener, validates WebSocket upgrade handshake, and drives accept loop"
-)]
-pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> {
+/// Bound loopback WebSocket lending listener ready to spawn once its
+/// [`LendCoordinator`] slot has transitioned from `Reserved` to `Active`
+/// (ADRs 0059, 0060, 0089, 0146; #5212).
+pub(super) struct BoundLend {
+    endpoint: LendEndpoint,
+    runner: LendRunner,
+}
+
+impl BoundLend {
+    pub(super) fn into_parts(self) -> (LendEndpoint, LendRunner) {
+        (self.endpoint, self.runner)
+    }
+}
+
+/// Spawnable WebSocket accept loop for a bound Lent-page endpoint.
+pub(super) struct LendRunner {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "ADR 0060: lending WebSocket listener binds loopback port 0 only in lending"
+    )]
+    listener: tokio::net::TcpListener,
+    authorities: Authorities,
+    token: String,
+    task_shutdown: CancellationToken,
+    task_close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>>,
+    done_tx: watch::Sender<bool>,
+    page: OpenPage,
+    page_id: PageId,
+    endpoint_id: String,
+    shared_host: bool,
+    on_detached: DetachedCallback,
+    on_target_detached: AsyncCallback,
+    on_lent_target_closed: AsyncCallback,
+    lease_guard: LeaseGuard,
+}
+
+/// Binds a loopback WebSocket lending listener to port 0 without spawning its
+/// accept loop yet so [`LendCoordinator`] can promote the reserved slot to
+/// `Active` before any teardown callback can run (ADRs 0059, 0060, 0089; #5212).
+pub(super) async fn bind(params: LendStart) -> Result<BoundLend, CallError> {
     #[expect(
         clippy::disallowed_types,
         reason = "ADR 0060: lending WebSocket listener binds loopback port 0 only in lending"
@@ -516,22 +553,69 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
         Arc::new(crate::sync::Mutex::new(None));
     let task_close_reason = Arc::clone(&close_reason);
     let (done_tx, done_rx) = watch::channel(false);
-    let page = params.page.clone();
-    let page_id = params.page_id.clone();
-    let endpoint_id = params.endpoint_id;
-    let shared_host = params.shared_host;
-    let on_detached = Arc::clone(&params.on_detached);
-    let on_target_detached = Arc::clone(&params.on_target_detached);
-    let on_lent_target_closed = Arc::clone(&params.on_lent_target_closed);
-    let mut lease_guard = LeaseGuard::new(
-        page.clock,
-        page.lease(),
+    let lease_guard = LeaseGuard::new(
+        params.page.clock,
+        params.page.lease(),
         params.lease_signal,
         params.work_item_id,
     );
 
-    let owner = page.owner.clone();
-    owner.spawn_task(async move {
+    Ok(BoundLend {
+        endpoint: LendEndpoint {
+            url,
+            headers,
+            handle: LendHandle {
+                shutdown,
+                close_reason,
+                done: done_rx,
+            },
+        },
+        runner: LendRunner {
+            listener,
+            authorities,
+            token,
+            task_shutdown,
+            task_close_reason,
+            done_tx,
+            page: params.page,
+            page_id: params.page_id,
+            endpoint_id: params.endpoint_id,
+            shared_host: params.shared_host,
+            on_detached: params.on_detached,
+            on_target_detached: params.on_target_detached,
+            on_lent_target_closed: params.on_lent_target_closed,
+            lease_guard,
+        },
+    })
+}
+
+impl LendRunner {
+    /// Spawns the bound WebSocket listener's accept and teardown loop on the
+    /// Page's [`crate::page_owner::PageOwner`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates WebSocket upgrade handshake, drives accept loop, and orders detach teardown"
+    )]
+    pub(super) fn spawn(self) {
+        let Self {
+            listener,
+            authorities,
+            token,
+            task_shutdown,
+            task_close_reason,
+            done_tx,
+            page,
+            page_id,
+            endpoint_id,
+            shared_host,
+            on_detached,
+            on_target_detached,
+            on_lent_target_closed,
+            mut lease_guard,
+        } = self;
+
+        let owner = page.owner.clone();
+        owner.spawn_task(async move {
         let mut ended_connection = None;
         let mut ended_by_page = false;
         let mut lease_ended_before_accept = None;
@@ -700,17 +784,8 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             (on_detached)(reason).await;
         }
         let _ = done_tx.send(true);
-    });
-
-    Ok(LendEndpoint {
-        url,
-        headers,
-        handle: LendHandle {
-            shutdown,
-            close_reason,
-            done: done_rx,
-        },
-    })
+        });
+    }
 }
 
 /// Deferred reply + WebSocket handles kept open across teardown so the client

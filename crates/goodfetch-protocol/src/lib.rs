@@ -72,6 +72,7 @@ pub mod routing;
 pub mod run;
 pub mod run_trace;
 pub mod sample;
+pub mod saved_file;
 pub mod schedule;
 pub mod schema_validator;
 pub mod secret_reference;

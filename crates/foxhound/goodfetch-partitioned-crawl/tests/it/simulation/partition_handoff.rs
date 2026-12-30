@@ -46,12 +46,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use goodfetch_crawl::partition::{DomainHandoffItem, DomainHandoffSnapshot};
+use goodfetch_crawl::partition::{DomainHandoffSnapshot, TransferredCrawlRequest};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::{AdoptHookOutcome, AdoptPeerClient, GroupPeer, RefetchStopped, RunIndex};
 use goodfetch_memory_site::resolve as memory_resolve;
 use goodfetch_partitioned_crawl::forwarding::{
-    ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS,
+    ForwardEnvelope, ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS,
 };
 use goodfetch_partitioned_crawl::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
@@ -296,15 +296,23 @@ fn run_handoff_simulation(
                             sender_run_epoch: 1,
                             partition_map_epoch: 1,
                             credits_requested: 4,
-                            links: vec![ForwardedLink {
-                                url: format!("https://{}/rerouted-1", moved.domain_key),
-                                label: "page".to_owned(),
-                                payload: None,
-                                method: HttpMethod::get(),
-                                body: None,
-                                key: None,
-                                priority: 0,
-                                forefront: false,
+                            links: vec![ForwardEnvelope {
+                                request: TransferredCrawlRequest {
+                                    url: format!("https://{}/rerouted-1", moved.domain_key),
+                                    label: "page".to_owned(),
+                                    payload: None,
+                                    method: HttpMethod::get(),
+                                    headers: BTreeMap::new(),
+                                    secret_headers: BTreeMap::new(),
+                                    body: None,
+                                    key: None,
+                                    priority: 0,
+                                    forefront: false,
+                                    depth: 1,
+                                    is_seed: false,
+                                    attempts: 0,
+                                    retried_from: 0,
+                                },
                                 domain_key: moved.domain_key.clone(),
                             }],
                         };
@@ -2019,6 +2027,7 @@ fn spawn_handoff_sender_host(sim: &mut Simulation, spec: HandoffSenderSpec) {
                     seen_fingerprints: vec![format!("https://{moving_domain}/page-1")],
                     domain_state: BTreeMap::new(),
                     useful_identities: Vec::new(),
+                    scope_seeds: Vec::new(),
                 },
                 refetch_stops: vec![TransferredRefetchStop {
                     domain: moving_domain,
@@ -2494,21 +2503,26 @@ fn build_single_item_handoff_request(
         sender_run_epoch: 1,
         snapshot: DomainHandoffSnapshot {
             domain_key: domain.to_owned(),
-            pending: vec![DomainHandoffItem {
+            pending: vec![TransferredCrawlRequest {
                 url,
                 label: "page".to_owned(),
                 payload: None,
                 method: HttpMethod::get(),
+                headers: BTreeMap::new(),
+                secret_headers: BTreeMap::new(),
                 body: None,
                 key: None,
                 priority: 0,
                 forefront: false,
                 depth: 0,
-                domain_key: domain.to_owned(),
+                is_seed: false,
+                attempts: 0,
+                retried_from: 0,
             }],
             seen_fingerprints: vec![format!("https://{domain}/already-seen")],
             domain_state,
             useful_identities: Vec::new(),
+            scope_seeds: Vec::new(),
         },
         refetch_stops: vec![TransferredRefetchStop {
             domain: domain.to_owned(),
@@ -6113,7 +6127,7 @@ fn restarted_worker_returns_committed_records_before_first_local_rpc() {
     }
 
     // Boot 2: fresh Daemons on the EXACT SAME `root` directories (fresh `State`
-    // with `HostHandles = None`). Send ZERO local RPCs to WORKER_A before
+    // with unbound `BoundHost`). Send ZERO local RPCs to WORKER_A before
     // querying `dataset.page` on LEAD!
     let returned_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     {

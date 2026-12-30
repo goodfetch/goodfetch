@@ -41,6 +41,23 @@ from goodfetch_collie_client.generated.errors import (
     FileWriteFailedError,
     PathNotWritableError,
 )
+from goodfetch_collie_client.generated.saved_file import (
+    CALL_PLACEHOLDER,
+    FILE_CALL_PATH_FIX_DEFAULT,
+    FILE_CALL_PATH_FIX_TEMPLATES,
+    FOLDER_CALL_PATH_FIX_DEFAULT,
+    FOLDER_CALL_PATH_FIX_TEMPLATES,
+    FORBIDDEN_CHARS,
+    NAME_MAX_BYTES,
+    PATH_REASONS,
+    POSIX_ERROR_REASONS,
+    REASON_OTHER,
+    UNSUPPORTED_DIR_SYNC_APPLE_CODES,
+    UNSUPPORTED_DIR_SYNC_POSIX_CODES,
+    WINDOWS_ERROR_NAMES,
+    WINDOWS_ERROR_REASONS,
+    WINDOWS_RESERVED_DEVICE_NAMES,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Callable, Iterator, Mapping
@@ -57,94 +74,16 @@ _NON_BASE64 = re.compile(r"[^A-Za-z0-9+/=]+")
 
 _SaveKind = Literal["file", "folder"]
 
-_PATH_REASONS = frozenset(
-    {
-        "permission_denied",
-        "read_only_filesystem",
-        "is_a_directory",
-        "not_a_directory",
-        "invalid_filename",
-        "file_too_large",
-        "not_found",
-    }
-)
-"""The reasons ADR 0116 gives `path_not_writable`; every other one is the storage's."""
-
 _REASONS: dict[int, str] = {
-    errno.ENOSPC: "storage_full",
-    errno.EACCES: "permission_denied",
-    errno.EPERM: "permission_denied",
-    errno.EROFS: "read_only_filesystem",
-    errno.EISDIR: "is_a_directory",
-    errno.ENOTDIR: "not_a_directory",
-    errno.ENAMETOOLONG: "invalid_filename",
-    errno.EFBIG: "file_too_large",
-    errno.ENOENT: "not_found",
+    code: reason
+    for name, reason in POSIX_ERROR_REASONS.items()
+    if isinstance(code := getattr(errno, name, None), int)
 }
 """ADR 0116's reason for each `errno` a file write meets; any other is `other`."""
-if hasattr(errno, "EDQUOT"):
-    _REASONS[errno.EDQUOT] = "quota_exceeded"
-
-_WINDOWS_REASONS: dict[int, str] = {
-    2: "not_found",  # ERROR_FILE_NOT_FOUND
-    3: "not_found",  # ERROR_PATH_NOT_FOUND
-    5: "permission_denied",  # ERROR_ACCESS_DENIED
-    19: "read_only_filesystem",  # ERROR_WRITE_PROTECT
-    39: "storage_full",  # ERROR_HANDLE_DISK_FULL
-    112: "storage_full",  # ERROR_DISK_FULL
-}
-"""ADR 0116's reason for each Windows error code, read before `errno`."""
-
-_WINDOWS_NAMES: dict[int, str] = {
-    2: "ERROR_FILE_NOT_FOUND",
-    3: "ERROR_PATH_NOT_FOUND",
-    5: "ERROR_ACCESS_DENIED",
-    19: "ERROR_WRITE_PROTECT",
-    39: "ERROR_HANDLE_DISK_FULL",
-    112: "ERROR_DISK_FULL",
-}
 
 _FILE_ATTRIBUTE_HIDDEN = 0x2
 _FILE_ATTRIBUTE_NORMAL = 0x80
 
-_NAME_MAX_BYTES = 255
-_FORBIDDEN_CHARS = frozenset('<>"|?*')
-_RESERVED_NAMES = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        "COM0",
-        "COM1",
-        "COM2",
-        "COM3",
-        "COM4",
-        "COM5",
-        "COM6",
-        "COM7",
-        "COM8",
-        "COM9",
-        "COM\u00b9",
-        "COM\u00b2",
-        "COM\u00b3",
-        "LPT0",
-        "LPT1",
-        "LPT2",
-        "LPT3",
-        "LPT4",
-        "LPT5",
-        "LPT6",
-        "LPT7",
-        "LPT8",
-        "LPT9",
-        "LPT\u00b9",
-        "LPT\u00b2",
-        "LPT\u00b3",
-        "CONIN$",
-        "CONOUT$",
-    }
-)
 _SEGMENT_SPLIT = re.compile(r"[\\/]")
 
 
@@ -154,7 +93,7 @@ def _is_separator(character: str) -> bool:
 
 def _is_reserved_name(part: str) -> bool:
     stem = part.split(".", 1)[0].rstrip(" ")
-    return stem.upper() in _RESERVED_NAMES
+    return stem.upper() in WINDOWS_RESERVED_DEVICE_NAMES
 
 
 def _strip_host_root(text: str) -> tuple[str | None, str | None]:
@@ -183,14 +122,14 @@ def _segment_issue(part: str) -> str | None:
         return "it contains a parent traversal (`..`)"
     if ":" in part:
         return "it contains a colon (alternate data stream)"
-    if any(ch in _FORBIDDEN_CHARS for ch in part):
+    if any(ch in FORBIDDEN_CHARS for ch in part):
         return "it contains a character forbidden on Windows"
     if part.endswith((".", " ")):
         return "a path segment ends with a dot or space"
     if _is_reserved_name(part):
         return "it uses a Windows reserved device name"
-    if len(part.encode("utf-8")) > _NAME_MAX_BYTES:
-        return "a path segment exceeds 255 bytes"
+    if len(part.encode("utf-8")) > NAME_MAX_BYTES:
+        return f"a path segment exceeds {NAME_MAX_BYTES} bytes"
     if not unicodedata.is_normalized("NFC", part):
         return "it is not in Unicode composed form (NFC)"
     return None
@@ -266,38 +205,29 @@ class _Failure:
 
 def _failure_of(error: OSError, doing: str) -> _Failure:
     winerror = getattr(error, "winerror", None)
-    if isinstance(winerror, int) and winerror in _WINDOWS_REASONS:
-        reason = _WINDOWS_REASONS[winerror]
-        os_code: str | None = _WINDOWS_NAMES[winerror]
+    if isinstance(winerror, int) and winerror in WINDOWS_ERROR_REASONS:
+        reason = WINDOWS_ERROR_REASONS[winerror]
+        os_code: str | None = WINDOWS_ERROR_NAMES[winerror]
     elif error.errno is not None:
-        reason = _REASONS.get(error.errno, "other")
+        reason = _REASONS.get(error.errno, REASON_OTHER)
         os_code = errno.errorcode.get(error.errno)
     else:
-        reason, os_code = "other", None
+        reason, os_code = REASON_OTHER, None
     return _Failure(reason, os_code, f"could not {doing}: {error}", error)
 
 
 def _path_fix(kind: _SaveKind, call: str, reason: str) -> str:
-    if reason == "invalid_filename":
-        return f"Give `{call}` a {kind} name this filesystem accepts."
-    if reason == "file_too_large":
-        return f"Give `{call}` a path on a filesystem that holds a {kind} this size."
     if kind == "folder":
-        if reason == "not_a_directory":
-            return (
-                f"Give `{call}` a folder path whose target and parent folders are "
-                "folders, not files or links."
-            )
-        return f"Give `{call}` a folder path in a parent folder this user can write."
-    if reason == "is_a_directory":
-        return f"Give `{call}` a file name, not a folder."
-    if reason == "not_a_directory":
-        return f"Give `{call}` a path whose parent folders are folders, not files."
-    return f"Give `{call}` a path in a folder this user can write."
+        template = FOLDER_CALL_PATH_FIX_TEMPLATES.get(
+            reason, FOLDER_CALL_PATH_FIX_DEFAULT
+        )
+    else:
+        template = FILE_CALL_PATH_FIX_TEMPLATES.get(reason, FILE_CALL_PATH_FIX_DEFAULT)
+    return template.replace(CALL_PLACEHOLDER, call)
 
 
 def _raise(kind: _SaveKind, failure: _Failure, path: str, call: str) -> NoReturn:
-    if failure.reason in _PATH_REASONS:
+    if failure.reason in PATH_REASONS:
         raise PathNotWritableError(
             f"The path `{path}` cannot be written ({failure.message}); "
             "nothing was written there.",
@@ -327,7 +257,7 @@ def _replaced_error_of(
     """Error for a folder-sync failure after rename already replaced `path` (ADR 0116).
 
     Always raises nonretryable `file_write_failed` with `side: "program"`,
-    `replaced: True`, and `durability: "uncertain"`, bypassing `_PATH_REASONS`
+    `replaced: True`, and `durability: "uncertain"`, bypassing `PATH_REASONS`
     even on `EACCES`.
     """
     parent = "parent folder" if kind == "folder" else "folder"
@@ -347,17 +277,33 @@ def _replaced_error_of(
     )
 
 
-_UNSUPPORTED_DIR_SYNC_ERRNOS: frozenset[int] = frozenset(
+_UNSUPPORTED_DIR_SYNC_POSIX_ERRNOS: frozenset[int] = frozenset(
     code
-    for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS")
+    for name in UNSUPPORTED_DIR_SYNC_POSIX_CODES
     if isinstance(code := getattr(errno, name, None), int)
 )
-"""POSIX errnos indicating directory `fsync(2)` is unsupported on this filesystem."""
+"""Portable POSIX errnos indicating directory `fsync(2)` is unsupported."""
+
+_UNSUPPORTED_DIR_SYNC_APPLE_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in UNSUPPORTED_DIR_SYNC_APPLE_CODES
+    if isinstance(code := getattr(errno, name, None), int)
+)
+"""Apple-only POSIX errnos indicating directory `fsync(2)` is unsupported (ADR 0116)."""
 
 
-def is_unsupported_dir_sync_errno(errnum: int | None) -> bool:
-    """Whether `errnum` reports that directory `fsync(2)` is unsupported."""
-    return errnum is not None and errnum in _UNSUPPORTED_DIR_SYNC_ERRNOS
+def is_unsupported_dir_sync_errno(
+    errnum: int | None, *, platform: str | None = None
+) -> bool:
+    """Whether `errnum` means directory `fsync(2)` is unsupported on `platform`."""
+    if errnum is None:
+        return False
+    if errnum in _UNSUPPORTED_DIR_SYNC_POSIX_ERRNOS:
+        return True
+    effective_platform = sys.platform if platform is None else platform
+    return (
+        effective_platform == "darwin" and errnum in _UNSUPPORTED_DIR_SYNC_APPLE_ERRNOS
+    )
 
 
 def _invalid_bundle_error(message: str, path: str, call: str) -> FileWriteFailedError:
@@ -395,7 +341,8 @@ def sync_folder(folder: Path) -> None:
 
     Propagates directory-open failures and real `fsync` errors; ignores only
     documented unsupported-`fsync` errnos (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`,
-    `ENOSYS`) on POSIX and is a documented no-op on Windows (ADR 0116).
+    `ENOSYS`, plus `ENODEV` on Apple `darwin` per ADR 0116's 2026-12-21
+    amendment) on POSIX and is a documented no-op on Windows (ADR 0116).
     """
     if sys.platform == "win32":
         return

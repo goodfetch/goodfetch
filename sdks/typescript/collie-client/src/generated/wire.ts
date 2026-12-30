@@ -329,6 +329,7 @@ export type CollieWireType =
   | "RunLimit"
   | "RunList"
   | "RunListParams"
+  | "RunListReport"
   | "RunMigrateParams"
   | "RunMigrating"
   | "RunOwner"
@@ -773,8 +774,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunIndexRow": f(["ended_at", "time"], ["owner", t("RunOwner")], "progress_message", "run_id", "run_instance", ["started_at", "time"], ["stop_reason", t("StopReason")]),
     "RunKeyMismatchDetails": f("wrapped_by"),
     "RunLimit": f("usage_kind"),
-    "RunList": f(["runs", i(t("RunIndexRow"))]),
-    "RunListParams": f(["ended", t("TimeRange")], "run_ids", ["started", t("TimeRange")], "watch_runs"),
+    "RunList": f(["reports", v(t("RunListReport"))], ["runs", i(t("RunIndexRow"))]),
+    "RunListParams": f(["ended", t("TimeRange")], "include_report", "run_ids", ["started", t("TimeRange")], "watch_runs"),
+    "RunListReport": f(["report", t("RunReport")]),
     "RunMigrateParams": f("run_id"),
     "RunMigrating": f("run_id"),
     "RunOwner": f(["attached", t("PrivateEndpoint")], "group_member"),

@@ -299,6 +299,12 @@ impl Stored {
                     .write_one_off(move |connection| this.admit_seeds(connection, seeds));
                 return Some(answered(answer, written.await));
             }
+            Ask::Forwarded { requests, answer } => {
+                let written = self
+                    .writer
+                    .write_one_off(move |connection| this.admit_forwarded(connection, requests));
+                return Some(answered(answer, written.await));
+            }
             Ask::Readmit { blocked, answer } => {
                 let written = self
                     .writer
@@ -610,6 +616,27 @@ impl Stored {
                     work: &self.work,
                 },
                 seeds,
+            )
+        })?;
+        Ok((admitted, given(connection, &mut positions)?))
+    }
+
+    fn admit_forwarded(
+        &self,
+        connection: &Connection,
+        requests: Vec<crate::partition::TransferredCrawlRequest>,
+    ) -> rusqlite::Result<(StagedAnswer<Vec<Enqueued>>, Given)> {
+        let mut positions = Positions::keying(connection, self.keys.clone())?;
+        let admitted = self.intake.admitting(|| {
+            admission::transferred(
+                connection,
+                &mut positions,
+                AdmissionContext {
+                    egress: &self.egress,
+                    invariants: &self.invariants,
+                    work: &self.work,
+                },
+                requests,
             )
         })?;
         Ok((admitted, given(connection, &mut positions)?))
@@ -1603,21 +1630,109 @@ impl Stored {
     }
 
     /// Exports moving `domains` from the sealed run file without deleting
-    /// source rows pre-RPC, marks them as draining out in `invariants`, and
-    /// reads the current [`Tally`] (ADR 0054, ADR 0142, #4475). Source rows
-    /// are removed post-ack by [`crate::CrawlRuntime::commit_drained_domain`].
+    /// source rows pre-RPC and reads the current [`Tally`] (ADR 0054, ADR 0142,
+    /// #4475). Source rows are removed post-ack by
+    /// [`crate::CrawlRuntime::commit_drained_domain`].
     pub(super) async fn export_and_remove_domains(
         &self,
         domains: Vec<String>,
     ) -> Result<(Vec<crate::partition::DomainHandoffSnapshot>, Tally), StateError> {
-        let invariants = self.invariants.clone();
         Ok(self
             .writer
             .write(move |connection| {
                 let snapshots = work_items::export_domains(connection, &domains)?;
                 let tally = Tally::read(connection)?;
-                invariants.mark_draining_out(&domains);
                 Ok((snapshots, tally))
+            })
+            .await?)
+    }
+
+    /// Persists durable `__goodfetch_held_incoming` sentinels for `domains`.
+    pub(super) async fn mark_held_incoming_domains(
+        &self,
+        domains: Vec<String>,
+    ) -> Result<(), StateError> {
+        Ok(self
+            .writer
+            .write(move |connection| {
+                crate::partition::mark_held_incoming_domains(
+                    connection,
+                    domains.iter().map(String::as_str),
+                )
+            })
+            .await?)
+    }
+
+    /// Clears durable `__goodfetch_held_incoming` sentinels for `domains`.
+    pub(super) async fn clear_held_incoming_domains(
+        &self,
+        domains: Vec<String>,
+    ) -> Result<(), StateError> {
+        Ok(self
+            .writer
+            .write(move |connection| {
+                crate::partition::clear_held_incoming_domains(connection, &domains)
+            })
+            .await?)
+    }
+
+    /// Atomically clears both `__goodfetch_held_incoming` and stale
+    /// `__goodfetch_draining_out` sentinels for `domain_key` in one SQLite write.
+    pub(super) async fn activate_domain_sentinels(
+        &self,
+        domain_key: String,
+    ) -> Result<(), StateError> {
+        Ok(self
+            .writer
+            .write(move |connection| {
+                let slice = std::slice::from_ref(&domain_key);
+                crate::partition::clear_held_incoming_domains(connection, slice)?;
+                crate::partition::clear_draining_out_domains(connection, slice)
+            })
+            .await?)
+    }
+
+    /// Persists the durable `__goodfetch_draining_out` sentinel for `domain_key`.
+    pub(super) async fn mark_draining_out_domain(
+        &self,
+        domain_key: String,
+    ) -> Result<(), StateError> {
+        Ok(self
+            .writer
+            .write(move |connection| {
+                crate::partition::mark_draining_out_domain(connection, &domain_key)
+            })
+            .await?)
+    }
+
+    /// Clears durable `__goodfetch_draining_out` sentinels for `domains`.
+    pub(super) async fn clear_draining_out_domains(
+        &self,
+        domains: Vec<String>,
+    ) -> Result<(), StateError> {
+        Ok(self
+            .writer
+            .write(move |connection| {
+                crate::partition::clear_draining_out_domains(connection, &domains)
+            })
+            .await?)
+    }
+
+    /// Deletes source rows for post-ack drained `domain_key`, preserving any
+    /// newer-epoch `__goodfetch_held_incoming` sentinel when requested.
+    pub(super) async fn remove_drained_domain(
+        &self,
+        domain_key: String,
+        preserve_held_incoming: bool,
+    ) -> Result<work_items::DrainedDomain, StateError> {
+        Ok(self
+            .writer
+            .write(move |connection| {
+                if preserve_held_incoming {
+                    work_items::remove_drained_domain_preserving_held(connection, &domain_key)
+                } else {
+                    work_items::remove_drained_domain(connection, &domain_key)
+                }
             })
             .await?)
     }

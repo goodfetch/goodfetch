@@ -2,12 +2,13 @@
 // call, the ID its calls carry, and the host of each handle it opens or
 // builds. Hand-written, since no catalog entry shapes it; the client
 // package's runtime implements it.
-import type { Caller, OperationTypes } from "./caller.ts";
+import type { CallDeadline, Caller, OperationTypes } from "./caller.ts";
 import type { MessageId } from "./framing.ts";
 import type { RawHost } from "./raw-call.ts";
 // The errors module itself, not the package index, which re-exports the
 // handles that import this module.
 import { SettingInvalidError } from "./generated/errors.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 
 /** The narrow stream handle `saveFile` and Run copies read from a Connection. */
 export interface HandleStream {
@@ -17,7 +18,7 @@ export interface HandleStream {
   notify?(method: string, params: unknown): void;
 }
 
-/** The narrow Connection surface Run copies (`Checkpoint`, `RunTrace`) and `saveFile` need. */
+/** The narrow Connection surface Run copies (`Checkpoint`, `RunTrace`), `saveFile`, and remote `Response` bodies need. */
 export interface RunCopyConnection {
   engine(): { readonly kind: string };
   stream(
@@ -25,6 +26,7 @@ export interface RunCopyConnection {
     params: unknown,
     options: {
       readonly signal?: AbortSignal | undefined;
+      readonly deadline?: CallDeadline | undefined;
       readonly notified?: ((method: string, params: unknown) => void) | undefined;
     },
   ): HandleStream;
@@ -169,12 +171,14 @@ export function timeoutOf<Timeout extends number | null | undefined>(
     timeout === 0
       ? "a timeout of 0 ms would end the call at once"
       : `a timeout of ${String(timeout)} ms is no whole number of milliseconds of 1 or more`;
-  throw new SettingInvalidError(
-    `The call's \`timeout\`, its \`${setting}\`: ${reason}; ${TIMEOUT_FIX}.`,
-    {
-      fix: TIMEOUT_FIX,
-      limit: { key: setting, value: timeout, layer: "run", origin: "argument" },
-      details: { key: setting, layer: "run", reason },
-    },
+  throw markLocalValidation(
+    new SettingInvalidError(
+      `The call's \`timeout\`, its \`${setting}\`: ${reason}; ${TIMEOUT_FIX}.`,
+      {
+        fix: TIMEOUT_FIX,
+        limit: { key: setting, value: timeout, layer: "run", origin: "argument" },
+        details: { key: setting, layer: "run", reason },
+      },
+    ),
   );
 }

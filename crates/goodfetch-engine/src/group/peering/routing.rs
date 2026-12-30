@@ -61,7 +61,6 @@ use crate::group::placement::{
 use crate::group::{failure_line, result_line, store};
 use crate::live_view::{Admission, LiveView, RelayedChannel, serve_relayed};
 use crate::mask::Masks;
-use crate::runs::Runs;
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
@@ -106,6 +105,29 @@ impl RouteCache {
 
     pub(super) fn invalidate_session(&self, session: &SessionId) {
         self.sessions.lock().remove(session);
+    }
+
+    pub(super) fn update_member_advertise_url(&self, member: &str, advertise_url: Option<&str>) {
+        let mut runs = self.runs.lock();
+        for route in runs.values_mut() {
+            if route.member == member {
+                route.advertise_url = advertise_url.map(str::to_owned);
+            }
+        }
+        drop(runs);
+        let mut sessions = self.sessions.lock();
+        for route in sessions.values_mut() {
+            if route.member == member {
+                route.advertise_url = advertise_url.map(str::to_owned);
+            }
+        }
+    }
+
+    pub(super) fn invalidate_member(&self, member: &str) {
+        self.runs.lock().retain(|_, route| route.member != member);
+        self.sessions
+            .lock()
+            .retain(|_, route| route.member != member);
     }
 }
 
@@ -191,27 +213,46 @@ impl LiveViewTokens {
 }
 
 /// Destination recorded when a Run moves off this Group member.
-pub(super) struct MovedTarget(pub(super) Option<String>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MovedTarget {
+    pub(super) owner: Option<String>,
+    pub(super) advertise_url: Option<String>,
+}
 
 /// Runs that have moved off this Group member, so it immediately answers
 /// `run_moved` rather than serving stale local state (ADR 0055).
 #[derive(Debug, Default)]
 pub(super) struct MovedRuns {
-    runs: Mutex<BTreeMap<RunId, Option<String>>>,
+    runs: Mutex<BTreeMap<RunId, MovedTarget>>,
 }
 
 impl MovedRuns {
-    pub(super) fn mark_moved(&self, run_id: RunId, new_owner: Option<String>) {
-        self.runs.lock().insert(run_id, new_owner);
+    pub(super) fn mark_moved(
+        &self,
+        run_id: RunId,
+        owner: Option<String>,
+        advertise_url: Option<String>,
+    ) {
+        self.runs.lock().insert(
+            run_id,
+            MovedTarget {
+                owner,
+                advertise_url,
+            },
+        );
     }
 
     pub(super) fn get(&self, run_id: &RunId) -> Option<MovedTarget> {
-        self.runs.lock().get(run_id).cloned().map(MovedTarget)
+        self.runs.lock().get(run_id).cloned()
     }
 }
 
 /// Builds a `run_moved` [`CallError`] for `run_id`.
-pub(super) fn run_moved_error(run_id: RunId, owner: Option<String>) -> CallError {
+pub(super) fn run_moved_error(
+    run_id: RunId,
+    owner: Option<String>,
+    advertise_url: Option<String>,
+) -> CallError {
     let message = match &owner {
         Some(owner) => format!("Run `{run_id}` moved to Group member `{owner}`."),
         None => format!("Run `{run_id}` moved to another Group member."),
@@ -222,7 +263,7 @@ pub(super) fn run_moved_error(run_id: RunId, owner: Option<String>) -> CallError
         &RunMovedDetails {
             run_id,
             owner,
-            advertise_url: None,
+            advertise_url,
         },
     )
 }
@@ -248,7 +289,7 @@ impl Peering {
             product_version: self.identity.product_version.clone(),
             ..MemberCapabilities::default()
         };
-        if let Some(settings) = &self.services.settings {
+        if let Some(settings) = self.services.settings() {
             // Every engine supports Chromium-family launches by default; add any
             // explicit browser named by `browser.executable_path` as well.
             caps.browsers.push("chrome".to_owned());
@@ -304,7 +345,7 @@ impl Peering {
                 }
             }
         }
-        if let Some(home) = &self.services.home {
+        if let Some(home) = self.services.home() {
             let plugins_dir = home.plugins();
             let plugins = self
                 .run_blocking(move || read_installed_plugins(&plugins_dir))
@@ -317,8 +358,7 @@ impl Peering {
     async fn run_push_headroom(self: Arc<Self>, owner: TaskOwner) {
         let mut info_rx = self
             .services
-            .governor
-            .as_ref()
+            .governor()
             .map(crate::governor::Governor::system_info);
         let mut last_pushed: Option<(MemberHeadroom, MemberCapabilities)> = None;
 
@@ -333,12 +373,15 @@ impl Peering {
 
             if headroom_changed_noticeably(last_pushed.as_ref(), &current) {
                 if kept.is_lead() {
+                    let advertise_url = current.1.advertise_url.clone();
                     self.directory.upsert(MemberRecord {
                         name: kept.name.clone(),
                         peer_address: kept.peer_address.clone(),
                         headroom: current.0,
                         capabilities: current.1.clone(),
                     });
+                    self.route_cache
+                        .update_member_advertise_url(&kept.name, advertise_url.as_deref());
                     last_pushed = Some(current);
                 } else {
                     let params = PeerHeadroomReportParams {
@@ -394,10 +437,17 @@ impl Peering {
 }
 
 impl Peering {
-    /// Marks `run_id` as moved off this Group member to `new_owner` so any
-    /// forwarded call arriving here answers `run_moved` immediately.
-    pub(super) fn mark_run_moved(&self, run_id: &RunId, new_owner: Option<String>) {
-        self.moved_runs.mark_moved(run_id.clone(), new_owner);
+    /// Marks `run_id` as moved off this Group member to `new_owner` (with its
+    /// handoff placement `advertise_url`, when known) so any forwarded call
+    /// arriving here answers `run_moved` immediately.
+    pub(super) fn mark_run_moved(
+        &self,
+        run_id: &RunId,
+        new_owner: Option<String>,
+        advertise_url: Option<String>,
+    ) {
+        self.moved_runs
+            .mark_moved(run_id.clone(), new_owner, advertise_url);
         self.route_cache.invalidate_run(run_id);
     }
 
@@ -432,12 +482,15 @@ impl Peering {
             .find(|m| m.name == name.as_str())
             .map(|m| m.peer_address)
             .unwrap_or_default();
+        let advertise_url = params.capabilities.advertise_url.clone();
         self.directory.upsert(MemberRecord {
             name: name.as_str().to_owned(),
             peer_address,
             headroom: params.headroom,
             capabilities: params.capabilities,
         });
+        self.route_cache
+            .update_member_advertise_url(name.as_str(), advertise_url.as_deref());
         Ok(PeerHeadroomReportResult {
             protocol_version: settled,
             lead_epoch,
@@ -517,12 +570,12 @@ impl Peering {
     /// owning Group member's peer address and `daemon.advertise_url`.
     async fn lead_lookup_run(&self, run_id: &RunId) -> Result<Option<MemberRoute>, CallError> {
         if self.moved_runs.get(run_id).is_none()
-            && let Some(runs) = &self.services.runs
+            && let Some(runs) = self.services.runs()
             && runs.live(run_id.clone()).await.is_ok()
         {
             return self.member_route_on_lead(&self.name).await;
         }
-        let Some(run_index) = &self.services.run_index else {
+        let Some(run_index) = self.services.run_index() else {
             return Ok(None);
         };
         let Some(row) = run_index
@@ -774,13 +827,21 @@ impl Peering {
         method: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, CallError> {
-        let Some(handler) = self.services.peer_extensions.get(method) else {
+        let Some(handler) = self.services.peer_extensions().get(method) else {
             return Err(CallError::protocol(
                 ProtocolFailure::MethodNotFound,
                 format!("No peer extension handler is registered for `{method}`."),
             ));
         };
-        handler.handle(sender_member, lead_epoch, payload).await
+        let Some(peering) = self.self_peer.get().and_then(std::sync::Weak::upgrade) else {
+            return Err(internal(&"Daemon group peer link is not active"));
+        };
+        let context = crate::engine_context::PeerExtensionContext {
+            sender_member,
+            lead_epoch,
+            peer: Arc::new(super::GroupPeerImpl::new(peering)),
+        };
+        handler.handle(context, payload).await
     }
 
     pub(super) async fn query_eligible_members(
@@ -933,7 +994,7 @@ impl Peering {
             acting_for_model: false,
         };
         let raw_line = if member == self.name {
-            let Some(dispatcher) = &self.services.local_dispatcher else {
+            let Some(dispatcher) = self.services.local_dispatcher() else {
                 return Err(internal(&"local RPC dispatcher is not wired on this peer"));
             };
             dispatcher.dispatch(call).await
@@ -980,8 +1041,7 @@ impl Peering {
             } else if member.name == self.name {
                 let info = self
                     .services
-                    .governor
-                    .as_ref()
+                    .governor()
                     .and_then(|gov| gov.system_info().borrow().clone());
                 records.push(MemberRecord {
                     name: member.name,
@@ -1032,7 +1092,7 @@ impl Peering {
             self.verify_local_run_ownership(run_id).await?;
         }
 
-        let Some(dispatcher) = &self.services.local_dispatcher else {
+        let Some(dispatcher) = self.services.local_dispatcher() else {
             return Err(internal(&"local RPC dispatcher is not wired on this peer"));
         };
         let call = ForwardedCall {
@@ -1058,32 +1118,236 @@ impl Peering {
     }
 
     /// Verifies that `run_id` has not moved away from this Group member.
-    /// Answers `run_moved` if `run_id` was marked moved or belongs to another
-    /// Group member in the Run index.
+    /// Answers `run_moved` (with a best-effort live Lead Daemon lookup for
+    /// `advertise_url` that never masks `run_moved` behind `lead_unreachable`)
+    /// if `run_id` was marked moved or belongs to another Group member in the
+    /// Run index (ADR 0055).
     async fn verify_local_run_ownership(&self, run_id: &RunId) -> Result<(), CallError> {
-        if let Some(MovedTarget(new_owner)) = self.moved_runs.get(run_id) {
-            return Err(run_moved_error(run_id.clone(), new_owner));
+        if let Some(moved) = self.moved_runs.get(run_id) {
+            let (owner, advertise_url) = self
+                .resolve_run_moved_target(run_id, moved.owner, moved.advertise_url)
+                .await;
+            return Err(run_moved_error(run_id.clone(), owner, advertise_url));
         }
-        if let Some(runs) = &self.services.runs
+        if let Some(runs) = self.services.runs()
             && runs.live(run_id.clone()).await.is_ok()
         {
             return Ok(());
         }
-        if let Some(run_index) = &self.services.run_index {
+        if let Some(run_index) = self.services.run_index() {
             match run_index.read(run_id.clone()).await {
                 Ok(Some(row)) => match row.owner {
                     Some(RunOwner::GroupMember(ref owner)) if owner != &self.name => {
-                        return Err(run_moved_error(run_id.clone(), Some(owner.clone())));
+                        let (owner, advertise_url) = self
+                            .resolve_run_moved_target(run_id, Some(owner.clone()), None)
+                            .await;
+                        return Err(run_moved_error(run_id.clone(), owner, advertise_url));
                     }
                     _ => return Ok(()),
                 },
                 Ok(None) => {
-                    return Err(run_moved_error(run_id.clone(), None));
+                    let (owner, advertise_url) =
+                        self.resolve_run_moved_target(run_id, None, None).await;
+                    return Err(run_moved_error(run_id.clone(), owner, advertise_url));
                 }
                 Err(error) => return Err(internal(&error)),
             }
         }
         Ok(())
+    }
+
+    /// Resolves `(owner, advertise_url)` for a `run_moved` error via a
+    /// best-effort live Lead Daemon lookup without ever masking `run_moved`
+    /// behind `lead_unreachable` (ADR 0055).
+    ///
+    /// When the Lead Daemon confirms that the owning Group member left the
+    /// Daemon group (`None`) or has no `daemon.advertise_url` (`None`),
+    /// returns explicit `advertise_url: None` rather than stale cached data.
+    /// Falls back to `route_cache` or `MovedRuns` solely when the Lead Daemon
+    /// is unreachable.
+    async fn resolve_run_moved_target(
+        &self,
+        run_id: &RunId,
+        hint_owner: Option<String>,
+        fallback_advertise_url: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let hint_owner = hint_owner.filter(|owner| owner != &self.name);
+        let Ok(Some((kept, _))) = store::identity(&self.store).await else {
+            return self.fallback_run_moved_target(run_id, hint_owner, fallback_advertise_url);
+        };
+        if kept.is_lead() {
+            return self
+                .resolve_run_moved_on_lead(run_id, hint_owner, fallback_advertise_url)
+                .await;
+        }
+        match self.lookup_run_owner(run_id, true).await {
+            Ok(Some(route)) if route.member != self.name => {
+                (Some(route.member), route.advertise_url)
+            }
+            Ok(Some(_)) => {
+                // Lead's Run index still points at `self` (handoff claim has
+                // not landed yet); never redirect the Client back to `self`.
+                (hint_owner, fallback_advertise_url)
+            }
+            Ok(None) => {
+                // Lead authoritatively confirmed no active Group member route
+                // (e.g. owning member left the Daemon group): emit explicit
+                // `None` rather than stale cached data.
+                (hint_owner, None)
+            }
+            Err(_) => self.fallback_run_moved_target(run_id, hint_owner, fallback_advertise_url),
+        }
+    }
+
+    async fn resolve_run_moved_on_lead(
+        &self,
+        run_id: &RunId,
+        hint_owner: Option<String>,
+        fallback_advertise_url: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let index_owner = if let Some(run_index) = self.services.run_index() {
+            match run_index.read(run_id.clone()).await {
+                Ok(Some(row)) => match row.owner {
+                    Some(RunOwner::GroupMember(owner)) if owner != self.name => Some(owner),
+                    _ => None,
+                },
+                Ok(None) => None,
+                Err(_) => {
+                    return self.fallback_run_moved_target(
+                        run_id,
+                        hint_owner,
+                        fallback_advertise_url,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let Some(owner) = index_owner.or(hint_owner) else {
+            return (None, None);
+        };
+        match self.member_route_on_lead(&owner).await {
+            Ok(Some(route)) => (Some(route.member), route.advertise_url),
+            Ok(None) => (Some(owner), None),
+            Err(_) => self.fallback_run_moved_target(run_id, Some(owner), fallback_advertise_url),
+        }
+    }
+
+    fn fallback_run_moved_target(
+        &self,
+        run_id: &RunId,
+        hint_owner: Option<String>,
+        fallback_advertise_url: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let cached = self
+            .route_cache
+            .get_run(run_id)
+            .filter(|route| route.member != self.name)
+            .filter(|route| {
+                hint_owner
+                    .as_deref()
+                    .is_none_or(|owner| route.member == owner)
+            });
+        match cached {
+            Some(route) => {
+                let owner = hint_owner.or(Some(route.member));
+                let advertise_url = route.advertise_url.or(fallback_advertise_url);
+                (owner, advertise_url)
+            }
+            None => (hint_owner, fallback_advertise_url),
+        }
+    }
+
+    /// Verifies that this Group member owns `run_id` before executing a
+    /// Run-scoped streaming operation (other than `events.subscribe`, which
+    /// routes via [`Self::route_events_for`]).
+    ///
+    /// Fast-paths locally owned live (or locally indexed) Runs with zero
+    /// network round trips; answers `run_moved { run_id, owner, advertise_url }`
+    /// when another Group member owns `run_id` or `run_id` moved away (ADR 0055).
+    pub(super) async fn verify_streaming_run_ownership(
+        &self,
+        run_id: &RunId,
+    ) -> Result<(), CallError> {
+        if let Some(moved) = self.moved_runs.get(run_id) {
+            let (owner, advertise_url) = self
+                .resolve_run_moved_target(run_id, moved.owner, moved.advertise_url)
+                .await;
+            return Err(run_moved_error(run_id.clone(), owner, advertise_url));
+        }
+        if let Some(runs) = self.services.runs()
+            && runs.live(run_id.clone()).await.is_ok()
+        {
+            return Ok(());
+        }
+        let Some((kept, _)) = store::identity(&self.store)
+            .await
+            .map_err(|error| store_failed(&error))?
+        else {
+            return Ok(());
+        };
+        if let Some(run_index) = self.services.run_index() {
+            match run_index.read(run_id.clone()).await {
+                Ok(Some(row)) => match row.owner {
+                    Some(RunOwner::GroupMember(ref owner)) if owner != &self.name => {
+                        let (owner, advertise_url) = self
+                            .resolve_run_moved_target(run_id, Some(owner.clone()), None)
+                            .await;
+                        return Err(run_moved_error(run_id.clone(), owner, advertise_url));
+                    }
+                    _ => return Ok(()),
+                },
+                Ok(None) => {}
+                Err(error) => return Err(internal(&error)),
+            }
+        }
+        if kept.is_lead() {
+            if let Some(cached) = self
+                .route_cache
+                .get_run(run_id)
+                .filter(|route| route.member != self.name)
+            {
+                let (owner, advertise_url) = self
+                    .resolve_run_moved_on_lead(run_id, Some(cached.member), cached.advertise_url)
+                    .await;
+                return Err(run_moved_error(run_id.clone(), owner, advertise_url));
+            }
+            return Ok(());
+        }
+        let prior_cached = self
+            .route_cache
+            .get_run(run_id)
+            .filter(|route| route.member != self.name);
+        match self.lookup_run_owner(run_id, true).await {
+            Ok(Some(route)) if route.member != self.name => Err(run_moved_error(
+                run_id.clone(),
+                Some(route.member),
+                route.advertise_url,
+            )),
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => {
+                if let Some(prior) = prior_cached {
+                    Err(run_moved_error(run_id.clone(), Some(prior.member), None))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => {
+                if let Some(prior) = prior_cached {
+                    Err(run_moved_error(
+                        run_id.clone(),
+                        Some(prior.member),
+                        prior.advertise_url,
+                    ))
+                } else if error.code() == GROUP_LEAD_UNREACHABLE.name {
+                    self.report_lead_reachable(false, Some(error.to_string()))
+                        .await;
+                    Err(lead_unreachable_error(error.to_string()))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     /// Resolves the owning Group member for `run_id`, consulting the local
@@ -1176,7 +1440,7 @@ impl Peering {
             // Fast path: if this Group member owns the Run live right now and
             // has not moved it, handle locally with zero network round trips.
             if self.moved_runs.get(run_id).is_none()
-                && let Some(runs) = &self.services.runs
+                && let Some(runs) = self.services.runs()
                 && runs.live(run_id.clone()).await.is_ok()
             {
                 return Ok(RoutedCall::Local);
@@ -1295,7 +1559,7 @@ impl Peering {
             acting_for_model: call.acting_for_model,
         };
         let answered = self
-            .ask_peer::<PeerRpcForwardResult>(
+            .forward_peer::<PeerRpcForwardResult>(
                 &kept,
                 &route.member,
                 &route.peer_address,
@@ -1316,16 +1580,24 @@ impl Peering {
     /// peer link (ADR 0055).
     pub(super) async fn route_events_for(&self, run_id: &RunId) -> Result<EventsRoute, CallError> {
         if self.moved_runs.get(run_id).is_none()
-            && let Some(runs) = &self.services.runs
+            && let Some(runs) = self.services.runs()
             && runs.live(run_id.clone()).await.is_ok()
         {
             return Ok(EventsRoute::Local);
         }
-        let Some(route) = self.lookup_run_owner(run_id, false).await? else {
+        let Some(mut route) = self.lookup_run_owner(run_id, false).await? else {
             return Ok(EventsRoute::Local);
         };
         if route.member == self.name {
             return Ok(EventsRoute::Local);
+        }
+        if route.advertise_url.is_none()
+            && let Ok(Some(refreshed)) = self.lookup_run_owner(run_id, true).await
+        {
+            route = refreshed;
+            if route.member == self.name {
+                return Ok(EventsRoute::Local);
+            }
         }
         if let Some(url) = route.advertise_url {
             Ok(EventsRoute::Redirect {
@@ -1428,7 +1700,7 @@ impl Peering {
             }
         }
         let (tx, rx) = mpsc::channel(RELAY_CAPACITY);
-        let Some(task_owner) = &self.services.owner else {
+        let Some(task_owner) = self.services.owner() else {
             return Err(internal(&"task owner is not wired for forwarded events"));
         };
         let cancel = task_owner.token().clone();
@@ -1479,7 +1751,7 @@ impl Peering {
             let _ = write(stream, &failure_line(Some(request.id), &error)).await;
             return;
         }
-        let Some(events) = &self.services.events else {
+        let Some(events) = self.services.events() else {
             let _ = write(
                 stream,
                 &failure_line(
@@ -1566,9 +1838,12 @@ impl Peering {
         let lead_epoch = self.admit_epoch(requested_epoch).await?;
         let _ = presented_name(presented, member)?;
         if let Some(run_id) = session_run_id(session)
-            && let Some(MovedTarget(owner)) = self.moved_runs.get(&run_id)
+            && let Some(moved) = self.moved_runs.get(&run_id)
         {
-            return Err(run_moved_error(run_id, owner));
+            let (owner, advertise_url) = self
+                .resolve_run_moved_target(&run_id, moved.owner, moved.advertise_url)
+                .await;
+            return Err(run_moved_error(run_id, owner, advertise_url));
         }
         let Some(live_view) = self.current_live_view() else {
             return Err(CallError::protocol(
@@ -1822,7 +2097,7 @@ impl Peering {
 
         let (to_owner, mut from_viewer) = mpsc::channel::<String>(RELAY_CAPACITY);
         let (to_viewer, from_owner) = mpsc::channel::<String>(RELAY_CAPACITY);
-        let Some(task_owner) = &self.services.owner else {
+        let Some(task_owner) = self.services.owner() else {
             return Err(internal(&"task owner is not wired for Live view relay"));
         };
         let cancel = task_owner.token().clone();
@@ -1887,7 +2162,7 @@ impl Peering {
                 return;
             }
         };
-        let admission = if let Some(settings) = &self.services.settings {
+        let admission = if let Some(settings) = self.services.settings() {
             let machine = settings.snapshot().await;
             Admission::of(machine.resolved().ok())
         } else {
@@ -1951,20 +2226,6 @@ impl Peering {
             }
         }
     }
-}
-
-/// Type-erased accessor used by `Peering::from_engine` to extract `Runs` and
-/// `LiveView` handles stored on [`EngineContext`].
-pub(super) fn runs_from_engine(engine: &crate::engine_context::EngineContext) -> Option<Runs> {
-    engine.runs_handle::<Runs>().map(|r| (*r).clone())
-}
-
-pub(super) fn live_view_from_engine(
-    engine: &crate::engine_context::EngineContext,
-) -> Option<LiveView> {
-    engine
-        .live_view_handle::<LiveView>()
-        .map(|lv| (*lv).clone())
 }
 
 /// Scans `plugins_dir` on a blocking thread for installed Plugin folder names.

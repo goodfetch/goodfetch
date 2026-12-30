@@ -5,7 +5,7 @@ use goodfetch_protocol::connection::{CANCEL, CancelParams};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
 use goodfetch_protocol::jsonrpc::{Notification, RequestId, Version};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::WireError;
 
@@ -118,8 +118,26 @@ pub fn encode_credit_line(id: i64, credits: u32) -> Result<Vec<u8>, WireError> {
 pub fn rewrite_wire_timeout(encoded_line: &[u8], left_ms: u64) -> Option<Vec<u8>> {
     let mut message: Value = serde_json::from_slice(encoded_line).ok()?;
     let params = message.get_mut("params")?.as_object_mut()?;
-    params.insert(WIRE_TIMEOUT.to_owned(), Value::from(left_ms));
+    patch_map_timeout(params, left_ms);
     encode_line(&message).ok()
+}
+
+/// Cold-path helper patching `params["timeout"]` in a JSON object map to
+/// `timeout_ms` (ADR 0038, 2026-12-28).
+///
+/// Invoked only when following a `run_moved` redirect after first-dispatch
+/// queue reduction lowered an explicit wire timeout, keeping nominal calls
+/// free of extra clones, allocations, or re-encodes.
+pub fn patch_map_timeout(params: &mut Map<String, Value>, timeout_ms: u64) {
+    params.insert(WIRE_TIMEOUT.to_owned(), Value::from(timeout_ms));
+}
+
+/// Cold-path helper patching `params["timeout"]` in a JSON [`Value`] object to
+/// `timeout_ms` (ADR 0038, 2026-12-28). No-op if `params` is not a JSON object.
+pub fn patch_params_timeout(params: &mut Value, timeout_ms: u64) {
+    if let Some(map) = params.as_object_mut() {
+        patch_map_timeout(map, timeout_ms);
+    }
 }
 
 #[cfg(test)]
@@ -207,5 +225,16 @@ mod tests {
         assert_eq!(parsed["params"]["page"], "p1");
         assert_eq!(parsed["params"]["timeout"], 250);
         assert_eq!(parsed["params"]["_meta"]["traceparent"], "00-abc");
+    }
+
+    #[test]
+    fn patch_params_and_map_timeout_overwrite_only_timeout_field() {
+        let mut value = json!({ "page": "p1", "timeout": 1000 });
+        super::patch_params_timeout(&mut value, 321);
+        assert_eq!(value, json!({ "page": "p1", "timeout": 321 }));
+
+        let mut non_object = json!("not-an-object");
+        super::patch_params_timeout(&mut non_object, 100);
+        assert_eq!(non_object, json!("not-an-object"));
     }
 }

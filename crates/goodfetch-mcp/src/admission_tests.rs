@@ -675,19 +675,31 @@ fn uncapped_hello_dispatches_concurrent_tools_and_subscription_without_queueing(
         let mut call3 = harness.spawn_tool("run_report", &json!({ "run_id": "ru" }));
 
         let mut req_ids: BTreeMap<String, RequestId> = BTreeMap::new();
-        for _ in 0..5 {
+        let mut subscribe_params: Vec<Value> = Vec::new();
+        for _ in 0..10 {
             match harness.engine.read_message().await {
+                Message::Request(req) if req.method == "events.subscribe" => {
+                    subscribe_params.push(req.params.unwrap_or(Value::Null));
+                    req_ids.insert(req.method, req.id);
+                }
                 Message::Request(req) => {
                     req_ids.insert(req.method, req.id);
                 }
                 Message::Notification(notif) if notif.method == "$/credit" => {}
                 other => panic!("unexpected message: {other:?}"),
             }
-            if req_ids.len() == 4 {
+            if req_ids.len() == 4 && subscribe_params.len() == 2 {
                 break;
             }
         }
         assert!(req_ids.contains_key("events.subscribe"));
+        assert!(subscribe_params.contains(&json!({ "run_id": "ru" })));
+        assert!(subscribe_params.contains(&json!({})));
+        assert_eq!(
+            subscribe_params.len(),
+            2,
+            "run.finish and run.report for `ru` share one per-Run subscription while non-Run page.goto uses local global"
+        );
         assert!(req_ids.contains_key("run.finish"));
         assert!(req_ids.contains_key("page.goto"));
         assert!(req_ids.contains_key("run.report"));
@@ -1233,9 +1245,12 @@ fn pending_calls_overload_distinct_from_too_many_calls_without_retry() {
         )
         .await;
         let mut tmc_call = tmc_h.spawn_tool("run_report", &json!({ "run_id": "tmc" }));
+        let mut tmc_sub_id = None;
         let tmc_req = loop {
             match tmc_h.engine.read_message().await {
-                Message::Request(req) if req.method == "events.subscribe" => {}
+                Message::Request(req) if req.method == "events.subscribe" => {
+                    tmc_sub_id = Some(req.id);
+                }
                 Message::Notification(notif) if notif.method == "$/credit" => {}
                 Message::Request(req) => break req,
                 other => panic!("unexpected engine message: {other:?}"),
@@ -1256,6 +1271,9 @@ fn pending_calls_overload_distinct_from_too_many_calls_without_retry() {
         let tmc_out = await_handle(&mut tmc_call, "too_many_calls").await;
         let tmc_err = expect_error_code(&tmc_out, "too_many_calls");
         assert_eq!(tmc_err["max"], 1);
+        if let Some(sub_id) = tmc_sub_id {
+            tmc_h.engine.expect_cancel(&sub_id).await;
+        }
         tmc_h
             .engine
             .assert_no_message("too_many_calls must never be retried automatically")
@@ -1584,9 +1602,11 @@ fn engine_panicked_and_shared_link_loss_without_prohibited_replay() {
         let after_loss_peer = harness.client.peer().clone();
         drop(harness.engine);
         let start_out = await_handle(&mut in_flight_start, "in-flight run_start").await;
-        expect_error_code(&start_out, "connection_lost");
+        let start_err = expect_error_code(&start_out, "connection_lost");
+        assert_eq!(start_err["retryable"], Value::Bool(true));
         let goto_out = await_handle(&mut queued_goto, "queued page_goto").await;
-        expect_error_code(&goto_out, "connection_lost");
+        let goto_err = expect_error_code(&goto_out, "connection_lost");
+        assert_eq!(goto_err["retryable"], Value::Bool(true));
 
         let mut after_loss =
             harness.tasks.spawn(async move {
@@ -1597,8 +1617,11 @@ fn engine_panicked_and_shared_link_loss_without_prohibited_replay() {
                     .await
                     .expect("MCP tools/call transport succeeded")
             });
+        // `Harness::start` uses connector-less `McpServer::new`, so post-loss
+        // calls continue to fail closed with typed `connection_lost` (`retryable: true`).
         let after_loss_out = await_handle(&mut after_loss, "post-loss call").await;
-        expect_error_code(&after_loss_out, "connection_lost");
+        let after_loss_err = expect_error_code(&after_loss_out, "connection_lost");
+        assert_eq!(after_loss_err["retryable"], Value::Bool(true));
 
         let _ = harness.client.cancel().await;
         harness.tasks.close();
@@ -1754,6 +1777,519 @@ fn reconnect_observes_new_connection_cap() {
 
         let _ = client2.cancel().await;
         drop(engine2);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn same_session_evicts_closed_link_reconnects_without_replaying_effects() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let connector = Arc::new(ScriptedConnector {
+            caps: Mutex::new(VecDeque::from([Some(1), Some(2)])),
+            engines: Mutex::new(Vec::new()),
+            tasks: tasks.clone(),
+        });
+        let shared = SharedEngineConnector::new(ArcConnector(Arc::clone(&connector)));
+
+        let client = open_scripted_session(shared, &tasks).await;
+
+        // First call opens link 1 (cap 1): in-flight Effect `run.start` + queued `page.goto`.
+        let peer_start = client.peer().clone();
+        let mut in_flight_start = tasks.spawn(async move {
+            peer_start
+                .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
+                .await
+                .expect("run_start MCP transport succeeded")
+        });
+        pump(32).await;
+        let mut engine1 = connector.engines.lock().remove(0);
+        let start_req = engine1.read_request().await;
+        assert_eq!(start_req.method, "run.start");
+
+        let peer_goto = client.peer().clone();
+        let mut queued_goto = tasks.spawn(async move {
+            peer_goto
+                .call_tool(
+                    CallToolRequestParams::new("page_goto").with_arguments(
+                        page_goto_args("p1", "https://example.com/queued", None)
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    ),
+                )
+                .await
+                .expect("page_goto MCP transport succeeded")
+        });
+        pump(16).await;
+
+        // Drop engine 1 while `run.start` is in flight and `page.goto` is queued.
+        drop(engine1);
+        let start_err = expect_error_code(
+            &await_handle(&mut in_flight_start, "in-flight run_start").await,
+            "connection_lost",
+        );
+        assert_eq!(start_err["retryable"], Value::Bool(true));
+        let goto_err = expect_error_code(
+            &await_handle(&mut queued_goto, "queued page_goto").await,
+            "connection_lost",
+        );
+        assert_eq!(goto_err["retryable"], Value::Bool(true));
+
+        // Subsequent call on the SAME session evicts the closed link and reconnects to engine 2
+        // (cap 2), with ZERO replay of `run.start` or `page.goto`.
+        let mut after_reconnect = spawn_report(&client, &tasks);
+        pump(32).await;
+        assert_eq!(
+            connector.engines.lock().len(),
+            1,
+            "closed link must be evicted and replaced by a single fresh EngineLink"
+        );
+        let mut engine2 = connector.engines.lock().remove(0);
+        let sub_req = engine2.read_request().await;
+        assert_eq!(sub_req.method, "events.subscribe");
+        match engine2.read_message().await {
+            Message::Notification(notif) => assert_eq!(notif.method, "$/credit"),
+            other => panic!("expected $/credit for lazy events.subscribe, got {other:?}"),
+        }
+        let report_req = engine2.read_request().await;
+        assert_eq!(
+            report_req.method, "run.report",
+            "reconnected link must receive ONLY the new call, never replayed run.start/page.goto"
+        );
+        engine2
+            .reply_ok(
+                &report_req.id,
+                json!({ "run_id": "reconnected", "ok": true }),
+            )
+            .await;
+        let report_out = await_handle(&mut after_reconnect, "post-reconnect report").await;
+        assert_ne!(report_out.is_error, Some(true));
+        assert_eq!(report_out.structured_content.unwrap()["ok"], true);
+
+        let _ = client.cancel().await;
+        drop(engine2);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+enum ScriptedConnectOutcome {
+    Open { cap: Option<u64>, product: Product },
+    Err(EngineLinkError),
+}
+
+struct FallibleScriptedConnector {
+    outcomes: Mutex<VecDeque<ScriptedConnectOutcome>>,
+    engines: Mutex<Vec<FakeEngine>>,
+    tasks: TaskTracker,
+}
+
+impl EngineConnector for FallibleScriptedConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
+        Box::pin(async move {
+            let outcome = self
+                .outcomes
+                .lock()
+                .pop_front()
+                .expect("scripted connect outcome present");
+            match outcome {
+                ScriptedConnectOutcome::Err(err) => Err(err),
+                ScriptedConnectOutcome::Open { cap, product } => {
+                    let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
+                    let mut engine = FakeEngine::new(engine_io);
+                    let config = EngineLinkConfig {
+                        product,
+                        product_version: ProductVersion::parse("0.1.0").expect("valid version"),
+                        token: None,
+                        live_view_base_url: None,
+                        redirect_dialer: None,
+                        connect_timeout: None,
+                    };
+                    let mut handle = self.tasks.spawn(EngineLink::connect(mcp_io, config));
+                    let hello = engine.read_request().await;
+                    engine
+                        .reply_hello(&hello.id, product, cap, Vec::new())
+                        .await;
+                    let (link, _) = await_handle(&mut handle, "fallible scripted connect").await?;
+                    self.engines.lock().push(engine);
+                    Ok(link)
+                }
+            }
+        })
+    }
+}
+
+struct ArcFallibleConnector(Arc<FallibleScriptedConnector>);
+
+impl EngineConnector for ArcFallibleConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
+        self.0.connect()
+    }
+}
+
+#[test]
+fn call_tool_projects_engine_link_errors_while_read_resource_keeps_internal_error() {
+    use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+    use rmcp::model::{ErrorCode, ReadResourceRequestParams};
+    use rmcp::service::ServiceError;
+
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let refused_obj = ErrorObject {
+            code: -32000,
+            message: "Daemon refused MCP client version.".to_owned(),
+            data: ErrorData {
+                code: "protocol_version_unsupported".to_owned(),
+                retryable: false,
+                details: json!({ "fix": "Run `goodfetch-foxhound daemon restart`." })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            },
+        };
+        let connector = Arc::new(FallibleScriptedConnector {
+            outcomes: Mutex::new(VecDeque::from([
+                ScriptedConnectOutcome::Err(EngineLinkError::Transport(
+                    "socket unreachable".to_owned(),
+                )),
+                ScriptedConnectOutcome::Err(EngineLinkError::Refused(refused_obj)),
+                ScriptedConnectOutcome::Open {
+                    cap: Some(4),
+                    product: Product::Foxhound,
+                },
+                ScriptedConnectOutcome::Err(EngineLinkError::Transport(
+                    "daemon offline during export read".to_owned(),
+                )),
+                ScriptedConnectOutcome::Open {
+                    cap: Some(4),
+                    product: Product::Foxhound,
+                },
+            ])),
+            engines: Mutex::new(Vec::new()),
+            tasks: tasks.clone(),
+        });
+        let server = McpServer::with_connector(
+            ServerOptions {
+                product: Product::Foxhound,
+                version: "0.1.0".to_owned(),
+                profile: ResolvedProfile::for_product(Product::Foxhound, ProfileName::Data),
+                resources: ResourceStore::default(),
+                continuation: None,
+            },
+            SharedEngineConnector::new(ArcFallibleConnector(Arc::clone(&connector))),
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        tasks.spawn(async move {
+            let _ = transports::serve_io(server, server_r, server_w).await;
+        });
+        let (client_r, client_w) = tokio::io::split(client_io);
+        let client = RecordingClient::default()
+            .serve((client_r, client_w))
+            .await
+            .expect("client initialized");
+
+        // 1. EngineLinkError::Transport on tools/call -> typed CallToolResult (`connection_lost`, retryable: true).
+        let transport_res = client
+            .call_tool(CallToolRequestParams::new("run_report").with_arguments(Map::new()))
+            .await
+            .expect("Transport connect failure must project as CallToolResult, not -32603");
+        let transport_err = expect_error_code(&transport_res, "connection_lost");
+        assert_eq!(transport_err["retryable"], Value::Bool(true));
+
+        // 2. EngineLinkError::Refused on tools/call -> typed CallToolResult with exact engine ErrorObject.
+        let refused_res = client
+            .call_tool(CallToolRequestParams::new("run_report").with_arguments(Map::new()))
+            .await
+            .expect("Refused connect failure must project as CallToolResult, not -32603");
+        let refused_err = expect_error_code(&refused_res, "protocol_version_unsupported");
+        assert_eq!(refused_err["retryable"], Value::Bool(false));
+        assert_eq!(
+            refused_err["fix"],
+            "Run `goodfetch-foxhound daemon restart`."
+        );
+
+        // 3. Register an export URI on link 1, drop link 1, then verify read_resource preserves McpError::internal_error.
+        let peer_export = client.peer().clone();
+        let mut export_call = tasks.spawn(async move {
+            peer_export
+                .call_tool(
+                    CallToolRequestParams::new("run_export").with_arguments(
+                        json!({ "run_id": "run_1", "dataset": "pages", "format": "json" })
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    ),
+                )
+                .await
+                .expect("run_export call")
+        });
+        pump(32).await;
+        let mut eng1 = connector.engines.lock().remove(0);
+        let mut export_req = eng1.read_request().await;
+        if export_req.method == "events.subscribe" {
+            let _ = eng1.read_message().await;
+            export_req = eng1.read_request().await;
+        }
+        assert_eq!(export_req.method, "run.export");
+        let payload = b"[{\"ok\":true}]\n";
+        eng1.reply_ok(
+            &export_req.id,
+            json!({
+                "export_id": "run_1.export-1-reconn",
+                "format": "json",
+                "compression": "none",
+                "records": 1,
+                "last_number": 1,
+                "size": payload.len(),
+                "sha256": "0".repeat(64),
+                "run_epoch": 1
+            }),
+        )
+        .await;
+        let export_out = await_handle(&mut export_call, "run_export").await;
+        assert_ne!(export_out.is_error, Some(true));
+        drop(eng1);
+        pump(16).await;
+
+        let read_err = client
+            .read_resource(ReadResourceRequestParams::new(
+                "goodfetch://exports/run_1.export-1-reconn",
+            ))
+            .await
+            .expect_err("read_resource must preserve McpError::internal_error on connect failure");
+        match read_err {
+            ServiceError::McpError(err) => {
+                assert_eq!(err.code, ErrorCode::INTERNAL_ERROR);
+                assert!(
+                    err.message.contains("daemon offline during export read"),
+                    "unexpected internal error message: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected ServiceError::McpError, got {other:?}"),
+        }
+
+        // 4. Subsequent read_resource reconnects to link 2 and streams the export cleanly.
+        let peer_read = client.peer().clone();
+        let mut read_ok = tasks.spawn(async move {
+            peer_read
+                .read_resource(ReadResourceRequestParams::new(
+                    "goodfetch://exports/run_1.export-1-reconn",
+                ))
+                .await
+                .expect("read_resource succeeds after reconnect")
+        });
+        pump(32).await;
+        let mut eng2 = connector.engines.lock().remove(0);
+        let stream_req = eng2.read_request().await;
+        assert_eq!(stream_req.method, "export.stream");
+        eng2.write_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/chunk",
+            "params": {
+                "id": stream_req.id,
+                "offset": 0,
+                "data": data_encoding::BASE64.encode(payload)
+            }
+        }))
+        .await;
+        eng2.reply_ok(
+            &stream_req.id,
+            json!({ "size": payload.len(), "sha256": "0".repeat(64), "run_epoch": 1 }),
+        )
+        .await;
+        let read_result = await_handle(&mut read_ok, "reconnected read_resource").await;
+        assert_eq!(read_result.contents.len(), 1);
+
+        let _ = client.cancel().await;
+        drop(eng2);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn lazy_events_subscribe_reopens_only_on_progress_call_and_respects_cap_one() {
+    async fn send_client(w: &mut WriteHalf<DuplexStream>, msg: Value) {
+        let mut bytes = serde_json::to_vec(&msg).unwrap();
+        bytes.push(b'\n');
+        w.write_all(&bytes).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    async fn recv_client(lines: &mut tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>) -> Value {
+        for _ in 0..600 {
+            if let Some(res) = poll_once(Box::pin(lines.next_line())).await {
+                let text = res.unwrap().expect("client line");
+                return serde_json::from_str::<Value>(&text).unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("timed out reading MCP server reply");
+    }
+
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let connector = Arc::new(ScriptedConnector {
+            caps: Mutex::new(VecDeque::from([Some(2), Some(2), Some(1)])),
+            engines: Mutex::new(Vec::new()),
+            tasks: tasks.clone(),
+        });
+        let server = McpServer::with_connector(
+            ServerOptions {
+                product: Product::Collie,
+                version: "0.1.0".to_owned(),
+                profile: ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
+                resources: ResourceStore::default(),
+                continuation: None,
+            },
+            SharedEngineConnector::new(ArcConnector(Arc::clone(&connector))),
+        );
+        // Speak raw JSON-RPC over serve_io so we control `_meta.progressToken` explicitly.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        tasks.spawn(async move {
+            let _ = transports::serve_io(server, server_r, server_w).await;
+        });
+        let (client_r, mut client_w) = tokio::io::split(client_io);
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_client(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "raw-lazy-sub", "version": "1.0.0" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(recv_client(&mut client_lines).await["id"], 1);
+        send_client(
+            &mut client_w,
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+        pump(16).await;
+
+        // 1. Link 1 (cap 2): call WITHOUT progressToken -> NO events.subscribe opened!
+        send_client(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "run_report", "arguments": {} }
+            }),
+        )
+        .await;
+        pump(32).await;
+        let mut eng1 = connector.engines.lock().remove(0);
+        let r1 = eng1.read_request().await;
+        assert_eq!(
+            r1.method, "run.report",
+            "non-progress call must not open events.subscribe"
+        );
+        eng1.reply_ok(&r1.id, json!({ "gen": 1 })).await;
+        assert_eq!(recv_client(&mut client_lines).await["id"], 2);
+
+        // Drop link 1 so next call reconnects to link 2 (cap 2).
+        drop(eng1);
+        pump(16).await;
+
+        // 2. Link 2 (cap 2): first post-reconnect call WITHOUT progressToken -> STILL no events.subscribe!
+        send_client(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "run_report", "arguments": {} }
+            }),
+        )
+        .await;
+        pump(32).await;
+        let mut eng2 = connector.engines.lock().remove(0);
+        let r2 = eng2.read_request().await;
+        assert_eq!(
+            r2.method, "run.report",
+            "post-reconnect non-progress call must keep events.subscribe closed"
+        );
+        eng2.reply_ok(&r2.id, json!({ "gen": 2 })).await;
+        assert_eq!(recv_client(&mut client_lines).await["id"], 3);
+
+        // 3. Link 2 (cap 2): next call WITH progressToken -> lazily opens events.subscribe + $/credit!
+        send_client(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_report",
+                    "arguments": {},
+                    "_meta": { "progressToken": "prog-gen2" }
+                }
+            }),
+        )
+        .await;
+        let sub2 = eng2.read_request().await;
+        assert_eq!(sub2.method, "events.subscribe");
+        match eng2.read_message().await {
+            Message::Notification(notif) => assert_eq!(notif.method, "$/credit"),
+            other => panic!("expected $/credit, got {other:?}"),
+        }
+        let r3 = eng2.read_request().await;
+        assert_eq!(r3.method, "run.report");
+        eng2.reply_ok(&r3.id, json!({ "gen": 2, "prog": true }))
+            .await;
+        assert_eq!(recv_client(&mut client_lines).await["id"], 4);
+
+        // Drop link 2 so next call reconnects to link 3 (cap 1).
+        drop(eng2);
+        pump(16).await;
+
+        // 4. Link 3 (cap 1): progressToken call MUST skip events.subscribe (single-slot guard).
+        send_client(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_report",
+                    "arguments": {},
+                    "_meta": { "progressToken": "prog-cap1" }
+                }
+            }),
+        )
+        .await;
+        pump(32).await;
+        let mut eng3 = connector.engines.lock().remove(0);
+        let r4 = eng3.read_request().await;
+        assert_eq!(
+            r4.method, "run.report",
+            "cap == 1 reconnected link must skip events.subscribe even with progressToken"
+        );
+        eng3.reply_ok(&r4.id, json!({ "gen": 3 })).await;
+        assert_eq!(recv_client(&mut client_lines).await["id"], 5);
+
+        drop(client_w);
+        drop(client_lines);
+        drop(eng3);
         tasks.close();
         tasks.wait().await;
     });
@@ -2535,5 +3071,85 @@ fn empty_delay_queue_resets_wheel_after_multi_year_uptime() {
         harness.engine.reply_ok(&hold2_req.id, json!({})).await;
         let _ = await_handle(&mut hold2, "hold2").await;
         harness.shutdown().await;
+    });
+}
+
+#[test]
+fn direct_link_inbox_wait_counts_toward_expiry_and_wire_subtraction() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let (link, mut engine) =
+            connect_direct_link(&tasks, 64 * 1024, EngineLinkBounds::default(), Some(4)).await;
+        let nav_meta = CallMeta {
+            cancellable: true,
+            timeout_setting: Some("timeout.navigation"),
+        };
+
+        // Start two timed calls on free slots and poll each once so Admission stamps `admitted_at`
+        // and enqueues into Admission's inbox before the actor task runs.
+        let link_expired = link.clone();
+        let mut expired_fut = Box::pin(async move {
+            link_expired
+                .call(
+                    "page.goto",
+                    page_goto_args("p1", "https://example.com/inbox-expired", Some(json!(200)))
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    None,
+                    nav_meta,
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        assert!(poll_once(&mut expired_fut).await.is_none());
+
+        let link_sub = link.clone();
+        let mut sub_fut = Box::pin(async move {
+            link_sub
+                .call(
+                    "page.goto",
+                    page_goto_args("p1", "https://example.com/inbox-sub", Some(json!(500)))
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    None,
+                    nav_meta,
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        assert!(poll_once(&mut sub_fut).await.is_none());
+
+        // Advance paused clock 250 ms BEFORE yielding to the actor task.
+        tokio::time::advance(Duration::from_millis(250)).await;
+
+        let expired_err = expired_fut
+            .await
+            .expect_err("200 ms call expired in inbox before actor drained it");
+        assert_eq!(expired_err.data.code, "deadline_exceeded");
+        assert_eq!(expired_err.data.details["waited_for"], "calls_in_flight");
+
+        let sub_req = engine.read_request().await;
+        assert_eq!(sub_req.method, "page.goto");
+        assert_eq!(
+            sub_req.params.as_ref().unwrap()["url"],
+            "https://example.com/inbox-sub"
+        );
+        assert_eq!(
+            sub_req.params.as_ref().unwrap()["timeout"],
+            250,
+            "500 ms call must subtract 250 ms inbox wait on immediate dispatch"
+        );
+        engine.reply_ok(&sub_req.id, json!({})).await;
+        assert!(sub_fut.await.is_ok());
+
+        link.close().await;
+        drop(engine);
+        tasks.close();
+        tasks.wait().await;
     });
 }

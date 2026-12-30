@@ -936,11 +936,8 @@ fn save_error(error: SaveError, path: &str, folder: &Path) -> CallError {
 
 /// What to change in the path argument, for `reason` (ADR 0116's `fix`).
 fn path_fix(reason: &str) -> &'static str {
-    match reason {
-        "is_a_directory" => "Give a file name, not a folder.",
-        "not_a_directory" => "Give a path whose parent folders are folders, not files.",
-        "invalid_filename" => "Give a file name this filesystem accepts.",
-        "file_too_large" => "Give a path on a filesystem that holds a file this size.",
-        _ => "Give a path in a folder this user can write.",
-    }
+    goodfetch_protocol::saved_file::path_fix(
+        goodfetch_protocol::saved_file::SaveTargetKind::File,
+        reason,
+    )
 }

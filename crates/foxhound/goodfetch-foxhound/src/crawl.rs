@@ -253,7 +253,8 @@ impl<'a> Crawl<'a> {
                 &format!("the crawl already declares the Label `{name}`"),
                 "Declare each Label once, and use the Label the first `crawl.label` returned.",
                 &json!({ "label": name }),
-            ));
+            )
+            .mark_local_validation());
         }
         let name: Arc<str> = Arc::from(name);
         self.labels.push(Declared {
@@ -300,7 +301,8 @@ impl<'a> Crawl<'a> {
                 &format!("the Label `{}` already has a handler", label.name),
                 "Attach one handler to each Label.",
                 &json!({ "label": &*label.name }),
-            ));
+            )
+            .mark_local_validation());
         }
         *slot = Some(Arc::new(move |delivered: Delivered| {
             let context = delivered.decode_context::<P>()?;
@@ -337,7 +339,8 @@ impl<'a> Crawl<'a> {
                 &DatasetDuplicateDetails {
                     dataset: name.to_owned(),
                 },
-            ));
+            )
+            .mark_local_validation());
         }
         let (wire, encoder) = declaration.into_parts()?;
         let name = Arc::from(wire.name.as_str());
@@ -771,7 +774,8 @@ impl<'a> Crawl<'a> {
                 &format!("the crawl attaches no handler to the Label `{label_name}`"),
                 "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
                 &json!({ "label": label_name }),
-            ));
+            )
+            .mark_local_validation());
         }
         Ok(self.run_declarations())
     }
@@ -856,6 +860,7 @@ impl<'a> Crawl<'a> {
                 closest,
             },
         )
+        .mark_local_validation()
     }
 
     #[cfg(feature = "test-util")]
@@ -880,7 +885,8 @@ impl<'a> Crawl<'a> {
                         &format!("Hook `{hook_name}` is scoped to Labels {scoped:?}, not `{name}`"),
                         "Pass a Label that this Hook is scoped to.",
                         &json!({ "field": "label", "hook": hook_name, "label": name }),
-                    ));
+                    )
+                    .mark_local_validation());
                 }
                 Ok(name.to_owned())
             }
@@ -894,7 +900,8 @@ impl<'a> Crawl<'a> {
                     ),
                     "Pass `.label(&label)` on `HookInput` naming one of the Labels this Hook is scoped to.",
                     &json!({ "field": "label", "hook": hook_name }),
-                )),
+                )
+                .mark_local_validation()),
             },
         }
     }
@@ -919,7 +926,8 @@ impl<'a> Crawl<'a> {
                             dataset: name.to_owned(),
                             declared: self.declared_datasets(),
                         },
-                    ));
+                    )
+                    .mark_local_validation());
                 }
                 if let Some(scoped) = &wire.datasets
                     && !scoped.iter().any(|allowed| allowed == name)
@@ -931,7 +939,8 @@ impl<'a> Crawl<'a> {
                         ),
                         "Pass a Dataset that this Hook is scoped to.",
                         &json!({ "field": "dataset", "hook": hook_name, "dataset": name }),
-                    ));
+                    )
+                    .mark_local_validation());
                 }
                 Ok(Some(name.to_owned()))
             }
@@ -953,12 +962,15 @@ impl<'a> Crawl<'a> {
             .labels
             .iter()
             .find(|declared| declared.handler.is_none())?;
-        Some(Error::of_sdk(
-            &LABEL_UNHANDLED,
-            &format!("the crawl attaches no handler to the Label `{name}`"),
-            "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
-            &json!({ "label": &**name }),
-        ))
+        Some(
+            Error::of_sdk(
+                &LABEL_UNHANDLED,
+                &format!("the crawl attaches no handler to the Label `{name}`"),
+                "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
+                &json!({ "label": &**name }),
+            )
+            .mark_local_validation(),
+        )
     }
 
     /// The names of the Labels the crawl declares, in order.
@@ -1200,6 +1212,7 @@ fn label_unknown(label: &str, declared: Vec<String>) -> Error {
             declared,
         },
     )
+    .mark_local_validation()
 }
 
 /// The `payload_invalid` of a Payload that does not serialize, or of a

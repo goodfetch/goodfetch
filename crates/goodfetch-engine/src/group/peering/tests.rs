@@ -31,7 +31,7 @@ impl super::Peering {
         lead_epoch: goodfetch_protocol::group::LeadEpoch,
         members: Vec<String>,
         clock: crate::clock::Clock,
-        services: super::PeerServices,
+        services: impl Into<super::PeerServices>,
     ) -> Result<Self, crate::group::PeerTlsError> {
         Self::new_with_recovery(
             identity, store, kept, lead_epoch, members, false, None, clock, services,
@@ -51,7 +51,7 @@ impl super::Peering {
         promoted_fresh: bool,
         recovery: Option<crate::group::store::PromotionRecovery>,
         clock: crate::clock::Clock,
-        services: super::PeerServices,
+        services: impl Into<super::PeerServices>,
     ) -> Result<Self, crate::group::PeerTlsError> {
         let startup = if promoted_fresh {
             super::LeadStartup::PromotedFresh {

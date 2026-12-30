@@ -35,12 +35,26 @@ use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 
 use super::stored::{Stored, Within};
-use super::{Learned, RunState, in_queue_order};
+use super::{Learned, Opening, RunState, in_queue_order};
 use crate::intake::Intake;
 use crate::invariants::fixture;
 use crate::staging::Staging;
 use crate::tier_choice::{self, AttemptPlan, Sampling, TierChoices, Weighed};
 use crate::work_items;
+
+impl RunState {
+    pub(crate) fn owned(
+        admission: Admission,
+        pool: goodfetch_session_pool::SessionPool,
+        choices: TierChoices,
+        opening: Opening,
+        stored: Stored,
+        owner: goodfetch_engine::sync::StateOwner,
+    ) -> Self {
+        Self::try_owned(admission, pool, choices, opening, stored, owner)
+            .expect("test RunState uses fresh Invariants")
+    }
+}
 
 const KEY: &str = "tiers.test";
 

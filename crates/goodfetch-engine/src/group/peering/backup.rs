@@ -155,7 +155,7 @@ pub(super) async fn backup_periodically(peering: Arc<Peering>, owner: TaskOwner)
 
 impl Peering {
     async fn backup_interval(&self) -> Duration {
-        let Some(settings) = &self.services.settings else {
+        let Some(settings) = self.services.settings() else {
             return Duration::from_mins(15);
         };
         let snapshot = settings.snapshot().await;
@@ -163,7 +163,7 @@ impl Peering {
     }
 
     async fn configured_backup_destination(&self) -> Option<String> {
-        let settings = self.services.settings.as_ref()?;
+        let settings = self.services.settings()?;
         let snapshot = settings.snapshot().await;
         snapshot
             .resolved()
@@ -257,13 +257,11 @@ impl Peering {
         let lead_epoch = self.require_protected_action_allowed()?;
         let engine = self
             .services
-            .engine
-            .as_ref()
+            .engine()
             .ok_or_else(|| internal(&"Group backup requires an engine context"))?;
         let settings = self
             .services
-            .settings
-            .as_ref()
+            .settings()
             .ok_or_else(|| internal(&"Group backup requires settings"))?;
         let snapshot_settings = settings.snapshot().await;
         let resolved = snapshot_settings
@@ -304,7 +302,7 @@ impl Peering {
         )
         .map_err(|error| internal(&error))?;
 
-        let usage_ledger = if let Some(ledger) = self.services.ledger.clone() {
+        let usage_ledger = if let Some(ledger) = self.services.ledger().cloned() {
             self.run_blocking(move || ledger.snapshot_for_backup())
                 .await
                 .map_err(|error| internal(&error))?
@@ -312,14 +310,14 @@ impl Peering {
             goodfetch_protocol::group::BackupUsageLedger::default()
         };
 
-        let run_index = if let Some(index) = &self.services.run_index {
+        let run_index = if let Some(index) = self.services.run_index() {
             index.rows().await.map_err(|error| internal(&error))?
         } else {
             Vec::new()
         };
 
         let (audit_entries, audit_member_progress) =
-            if let Some(audit) = self.services.audit.clone() {
+            if let Some(audit) = self.services.audit().cloned() {
                 self.run_blocking(move || {
                     let entries = audit.export()?;
                     let progress = audit.member_progress()?;

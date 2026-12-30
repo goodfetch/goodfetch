@@ -13,7 +13,11 @@ import type {
   TestEngine as ProductTestEngine,
   TestEngineOptions,
 } from "@goodfetch/collie-client/testing";
-import { assertJsonObject, startProductTestEngine } from "@goodfetch/collie-client/runtime";
+import {
+  assertJsonObject,
+  markLocalValidation,
+  startProductTestEngine,
+} from "@goodfetch/collie-client/runtime";
 import {
   checkPayload,
   datasetUnknown,
@@ -375,24 +379,28 @@ async function prepareHandlerPayload(
 ): Promise<Record<string, unknown> | undefined> {
   if (!hasPayloadSchema(label)) {
     if (payload === undefined) return undefined;
-    throw new PayloadInvalidError(
-      `The Label \`${labelName}\` declares no Payload, so passing a payload is invalid.`,
-      {
-        fix: "Omit `payload` when calling `runHandler` for a Label without a payload schema.",
-        details: { label: labelName, issues: [] },
-      },
+    throw markLocalValidation(
+      new PayloadInvalidError(
+        `The Label \`${labelName}\` declares no Payload, so passing a payload is invalid.`,
+        {
+          fix: "Omit `payload` when calling `runHandler` for a Label without a payload schema.",
+          details: { label: labelName, issues: [] },
+        },
+      ),
     );
   }
   assertJsonObject(payload, (refusal) => {
-    throw new PayloadInvalidError(
-      `the Payload for the Label ${labelName} was not sent: ${refusal.path || "its root"}: ${refusal.found} is not JSON`,
-      {
-        fix: "Send a Payload its Label's schema accepts, made of JSON values only.",
-        details: {
-          label: labelName,
-          issues: [{ path: refusal.path, message: `${refusal.found} is not JSON` }],
+    throw markLocalValidation(
+      new PayloadInvalidError(
+        `the Payload for the Label ${labelName} was not sent: ${refusal.path || "its root"}: ${refusal.found} is not JSON`,
+        {
+          fix: "Send a Payload its Label's schema accepts, made of JSON values only.",
+          details: {
+            label: labelName,
+            issues: [{ path: refusal.path, message: `${refusal.found} is not JSON` }],
+          },
         },
-      },
+      ),
     );
   });
   await checkPayload(label, payload);

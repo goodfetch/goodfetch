@@ -359,15 +359,43 @@ impl RunState {
         }
     }
 
+    /// Marks initial held-incoming domains in both `Admission` and `Invariants`
+    /// when the delivery actor opens (#5204).
+    pub(crate) fn hold_initial_incoming(&mut self, domains: &[String]) {
+        self.fence_domains(domains);
+        self.fences.mark_held_incoming(domains);
+    }
+
+    /// Fences `domains` in `Admission` and `Invariants` and persists durable
+    /// `__goodfetch_held_incoming` sentinels in one actor turn (ADR 0054,
+    /// #5204). Keeps in-memory fences in place on write failure so the
+    /// publisher must retry until restart recovery is durable.
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn hold_incoming_domains(
+        &mut self,
+        domains: Vec<String>,
+    ) -> Result<(), StateError> {
+        if domains.is_empty() {
+            return Ok(());
+        }
+        self.fence_domains(&domains);
+        self.fences.mark_held_incoming(&domains);
+        self.stored.mark_held_incoming_domains(domains).await
+    }
+
     /// Whether `domain_key` has no in-flight attempts in `Admission` and no
     /// undrawn leased work items waiting for a Session draw.
     pub(crate) fn domain_idle(&self, domain_key: &str) -> bool {
         self.admission.in_flight(domain_key) == 0 && !self.has_undrawn_for(domain_key)
     }
 
-    /// Seals the open batch, exports and removes moving `domains` from the run
-    /// file, and replaces the in-memory `Tally` (ADR 0054, ADR 0142). On error,
-    /// unfences `domains` so the source Partition resumes serving them.
+    /// Seals the open batch, exports moving `domains` from the run file, marks
+    /// them draining out on `Invariants`, and replaces the in-memory `Tally`
+    /// (ADR 0054, ADR 0142). On error, unfences `domains` so the source
+    /// Partition resumes serving them.
     ///
     /// # Errors
     ///
@@ -384,6 +412,7 @@ impl RunState {
         }
         match self.stored.export_and_remove_domains(domains.clone()).await {
             Ok((snapshots, tally)) => {
+                self.fences.mark_draining_out(&domains);
                 self.tally = std::sync::Arc::new(tally);
                 Ok(snapshots)
             }
@@ -397,8 +426,9 @@ impl RunState {
     }
 
     /// Installs an incoming Partition handoff snapshot while fencing its
-    /// domain, withdrawing purged work items, updating tally, and offering
-    /// newly installed pending work items through the single gate-offer seam.
+    /// domain, marking `held_incoming` on `Invariants`, withdrawing purged
+    /// work items, updating tally, and offering newly installed pending work
+    /// items through the single gate-offer seam.
     ///
     /// # Errors
     ///
@@ -410,6 +440,8 @@ impl RunState {
         let domain_key = snapshot.domain_key.clone();
         self.admission.fence_key(&domain_key);
         let installed = self.stored.install_domain_handoff(snapshot).await?;
+        self.fences
+            .mark_held_incoming(std::slice::from_ref(&domain_key));
         let committed = self.commits();
         if !installed.purged_ids.is_empty() {
             for id in &installed.purged_ids {
@@ -426,13 +458,7 @@ impl RunState {
         Ok(count)
     }
 
-    /// Restores queued prefixes for `domains` while still fenced, then lifts
-    /// each domain's fence in `Admission` (ADR 0054).
-    ///
-    /// # Errors
-    ///
-    /// The run file's.
-    pub(crate) async fn unfence_domains(
+    async fn refill_and_unfence_admission(
         &mut self,
         domains: &[String],
         now_ms: u64,
@@ -447,10 +473,170 @@ impl RunState {
         Ok(())
     }
 
-    /// Completes post-ack cleanup of a drained domain removed from this
-    /// Partition: clears gate, revisit, and pending caches, preserves a fence
-    /// when `keep_fenced` is true, and applies drained tally deltas.
-    pub(crate) fn finish_drained_domain(&mut self, domain_key: &str, keep_fenced: bool) {
+    /// Clears durable `__goodfetch_held_incoming` sentinels, clears in-memory
+    /// `held_incoming`, restores queued prefixes while still fenced, then
+    /// lifts each domain's fence in `Admission` (ADR 0054, #5204).
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn unfence_domains(
+        &mut self,
+        domains: &[String],
+        now_ms: u64,
+        refill_revisits: bool,
+    ) -> Result<(), StateError> {
+        if !domains.is_empty() {
+            self.stored
+                .clear_held_incoming_domains(domains.to_vec())
+                .await?;
+            self.fences.clear_held_incoming(domains);
+        }
+        self.refill_and_unfence_admission(domains, now_ms, refill_revisits)
+            .await
+    }
+
+    /// Atomically clears both durable `__goodfetch_held_incoming` and stale
+    /// `__goodfetch_draining_out` sentinels, clears both in-memory fences,
+    /// restores queued prefixes, and unfences `domain_key` in `Admission`
+    /// (#4512, #5204).
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn activate_domain(
+        &mut self,
+        domain_key: &str,
+        now_ms: u64,
+        refill_revisits: bool,
+    ) -> Result<(), StateError> {
+        let domain_owned = domain_key.to_owned();
+        self.stored
+            .activate_domain_sentinels(domain_owned.clone())
+            .await?;
+        let slice = std::slice::from_ref(&domain_owned);
+        self.fences.clear_held_incoming(slice);
+        self.fences.clear_draining_out(slice);
+        self.refill_and_unfence_admission(slice, now_ms, refill_revisits)
+            .await
+    }
+
+    /// Clears a stale `draining_out` fence for `domain_key` across SQLite and
+    /// `Invariants` without deleting live domain rows, optionally unfencing
+    /// `Admission` when `preserve_held_incoming` is `false` (#4512, #5204).
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn clear_draining_out_domain(
+        &mut self,
+        domain_key: &str,
+        preserve_held_incoming: bool,
+        now_ms: u64,
+        refill_revisits: bool,
+    ) -> Result<(), StateError> {
+        let domain_owned = domain_key.to_owned();
+        let slice = std::slice::from_ref(&domain_owned);
+        self.stored
+            .clear_draining_out_domains(slice.to_vec())
+            .await?;
+        self.fences.clear_draining_out(slice);
+        if !preserve_held_incoming {
+            self.refill_and_unfence_admission(slice, now_ms, refill_revisits)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Persists the durable `__goodfetch_draining_out` sentinel and marks
+    /// `domain_key` draining out in `Admission` and `Invariants` (#4475,
+    /// #4502, #5204).
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn mark_draining_out_durable(
+        &mut self,
+        domain_key: &str,
+    ) -> Result<(), StateError> {
+        let domain_owned = domain_key.to_owned();
+        self.stored
+            .mark_draining_out_domain(domain_owned.clone())
+            .await?;
+        let slice = std::slice::from_ref(&domain_owned);
+        self.fence_domains(slice);
+        self.fences.mark_draining_out(slice);
+        Ok(())
+    }
+
+    /// Rolls back `draining_out` on a surviving source Partition: attempts to
+    /// clear durable `__goodfetch_draining_out` sentinels, always clears
+    /// in-memory `draining_out`, and unfences `unfence_admission` domains even
+    /// if the SQLite clear failed so the surviving Partition keeps making
+    /// progress (#4475, #5204). Returns `(result, woke_delivery)`.
+    pub(crate) async fn rollback_drained_domains(
+        &mut self,
+        domains: &[String],
+        unfence_admission: &[String],
+        now_ms: u64,
+        refill_revisits: bool,
+    ) -> (Result<(), StateError>, bool) {
+        let sqlite_error = self
+            .stored
+            .clear_draining_out_domains(domains.to_vec())
+            .await
+            .err();
+        self.fences.clear_draining_out(domains);
+        let mut fill_error = None;
+        for key in unfence_admission {
+            if let Err(error) = self.fill(Some(key), now_ms, refill_revisits).await
+                && fill_error.is_none()
+            {
+                fill_error = Some(error);
+            }
+        }
+        for key in unfence_admission {
+            self.admission.unfence_key(key);
+        }
+        let woke = !unfence_admission.is_empty();
+        let result = match (sqlite_error, fill_error) {
+            (Some(error), _) | (None, Some(error)) => Err(error),
+            (None, None) => Ok(()),
+        };
+        (result, woke)
+    }
+
+    /// Commits post-ack cleanup of a drained domain in one actor turn: deletes
+    /// source rows in SQLite (preserving `__goodfetch_held_incoming` when
+    /// `preserve_held_incoming` is true), evicts deleted pending visits from
+    /// `UnwrittenVisits`, updates `Invariants`, clears gate/revisit/pending
+    /// caches, preserves a fence when `keep_fenced` is true, and applies
+    /// drained tally deltas (#4475, #4512, #5204).
+    ///
+    /// # Errors
+    ///
+    /// The run file's.
+    pub(crate) async fn commit_drained_domain(
+        &mut self,
+        domain_key: &str,
+        preserve_held_incoming: bool,
+        keep_fenced: bool,
+    ) -> Result<(), StateError> {
+        let drained = self
+            .stored
+            .remove_drained_domain(domain_key.to_owned(), preserve_held_incoming)
+            .await?;
+        self.stored
+            .invariants()
+            .frontier()
+            .forget_visited(&drained.deleted_pending_visits);
+        self.fences
+            .commit_draining_out(domain_key, drained.tally_delta);
+        if !preserve_held_incoming {
+            let domain_owned = domain_key.to_owned();
+            self.fences
+                .clear_held_incoming(std::slice::from_ref(&domain_owned));
+        }
         self.admission.remove_key(domain_key);
         self.revisits.remove_domain(domain_key);
         self.kept.remove_domain(domain_key);
@@ -460,6 +646,7 @@ impl RunState {
             self.admission.unfence_key(domain_key);
         }
         self.apply_drained_tally_deltas();
+        Ok(())
     }
 
     /// Seals the open batch and returns the union of persisted, queued/active,

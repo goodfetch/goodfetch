@@ -198,7 +198,7 @@ impl Peering {
         } else if let Some(group_owner) = self.group_owner.get() {
             let cancel = group_owner.child_token();
             group_owner.spawn(task_future(cancel));
-        } else if let Some(owner) = self.services.owner.as_ref() {
+        } else if let Some(owner) = self.services.owner() {
             let cancel = owner.child_token();
             owner.spawn(task_future(cancel));
         }
@@ -224,7 +224,7 @@ impl Peering {
         let retained = store::load_retained_state(&self.store)
             .await
             .map_err(|error| store_failed(&error))?;
-        let audit_entries = if let Some(audit) = self.services.audit.clone() {
+        let audit_entries = if let Some(audit) = self.services.audit().cloned() {
             let after = retained.covered_audit_sequence;
             self.run_blocking(move || audit.entries_after(after))
                 .await
@@ -240,20 +240,18 @@ impl Peering {
             let state = self.control_state.lock().await;
             state.snapshots_with_epoch()
         };
-        let run_index_rows = if let Some(index) = &self.services.run_index {
+        let run_index_rows = if let Some(index) = self.services.run_index() {
             index.rows().await.unwrap_or_default()
         } else {
             Vec::new()
         };
-        let journaled_usage = if let Some(home) = self.services.home.clone() {
+        let journaled_usage = if let Some(home) = self.services.home().cloned() {
             let version = self.identity.product_version.clone();
             let now_ts = self.clock.timestamp().to_string();
             let readers = self
                 .services
-                .engine
-                .as_ref()
-                .and_then(crate::engine_context::EngineContext::runs_handle::<crate::runs::Runs>)
-                .map(|r| r.limit_scope_readers())
+                .runs()
+                .map(crate::runs::Runs::limit_scope_readers)
                 .unwrap_or_default();
             self.run_blocking(move || {
                 scan_volume_journaled_usage(&home, &version, &now_ts, &readers)
@@ -316,7 +314,7 @@ impl Peering {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
         let _ = self.require_re_report_allowed(params.writeback_only)?;
         let member = presented_name(presented, &params.member)?;
-        if !params.writebacks.is_empty() && self.services.engine.is_none() {
+        if !params.writebacks.is_empty() && self.services.engine().is_none() {
             return Err(internal(
                 &"no engine context wired for saved-identity writebacks",
             ));
@@ -333,7 +331,7 @@ impl Peering {
         let mut accepted_journaled_usage = 0_u64;
         let mut max_ledger_seq = 0_u64;
 
-        if let Some(ledger) = self.services.ledger.clone() {
+        if let Some(ledger) = self.services.ledger().cloned() {
             let slices = params.slices;
             let charges = params.charges;
             let journaled = params.journaled_usage;
@@ -369,7 +367,7 @@ impl Peering {
 
         let mut accepted_audit_entries = 0_u64;
         let mut max_audit_seq = 0_u64;
-        if let Some(audit) = self.services.audit.as_ref() {
+        if let Some(audit) = self.services.audit() {
             for entry in params.audit_entries {
                 if crate::audit::is_local_maintenance_kind(&entry.kind) {
                     continue;
@@ -388,7 +386,7 @@ impl Peering {
             }
         }
 
-        if let Some(index) = &self.services.run_index {
+        if let Some(index) = self.services.run_index() {
             for mut row in params.run_index_rows {
                 row.owner = Some(RunOwner::GroupMember(member.as_str().to_owned()));
                 index.write(row).await.map_err(|error| internal(&error))?;
@@ -398,7 +396,7 @@ impl Peering {
         let mut accepted_writebacks = 0_u64;
         let mut max_wb_seq = 0_u64;
         if !params.writebacks.is_empty() {
-            let engine = self.services.engine.as_ref().ok_or_else(|| {
+            let engine = self.services.engine().ok_or_else(|| {
                 internal(&"no engine context wired for saved-identity writebacks")
             })?;
             let records: Vec<goodfetch_protocol::group::BackupSavedIdentity> = params
@@ -534,8 +532,8 @@ impl Peering {
 
     async fn finish_demotion_to_member(&self) {
         self.swap_to_member_tasks().await;
-        if let Some(engine) = &self.services.engine
-            && let Some(peering) = super::super::running(engine)
+        if let Some(engine) = self.services.engine()
+            && let Some(peering) = self.self_peer.get().and_then(std::sync::Weak::upgrade)
         {
             engine.ledger().set_authority(Some(Arc::new(
                 super::super::limits::GroupMemberLedger::new(

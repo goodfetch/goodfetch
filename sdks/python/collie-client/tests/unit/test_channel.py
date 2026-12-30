@@ -18,6 +18,8 @@ import pytest
 from anyio.abc import ByteStream
 from goodfetch_collie_client._interruption import Interruption
 from goodfetch_collie_client._rpc import (
+    CallDeadline,
+    CallOutcome,
     Channel,
     ChannelBounds,
     ServedRequest,
@@ -27,6 +29,7 @@ from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ConnectionOverloadedError,
 )
+from goodfetch_collie_client.generated.models import SettingLimit, SettingsLayer
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -589,5 +592,154 @@ async def test_interrupted_while_waiting_on_write_lock_never_calls_sent() -> Non
         assert errors[0].details == {"by": "client"}
         assert answers == {"a": "call.a", "c": "call.c"}
         assert channel._unwritten_bytes == 0  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await engine.aclose()
+
+
+class _RecordingEngine(ByteStream):
+    """An engine that records decoded messages and lets the test reply to each."""
+
+    def __init__(self) -> None:
+        self.messages: list[Mapping[str, object]] = []
+        self._message_added = anyio.Event()
+        self._replies, self._to_client = anyio.create_memory_object_stream[bytes](
+            math.inf
+        )
+
+    async def next_message(self, index: int) -> Mapping[str, object]:
+        while len(self.messages) <= index:
+            self._message_added = anyio.Event()
+            if len(self.messages) > index:
+                break
+            await self._message_added.wait()
+        return self.messages[index]
+
+    async def reply(self, call_id: object, result: object) -> None:
+        answer = {"jsonrpc": "2.0", "id": call_id, "result": result}
+        await self._replies.send((json.dumps(answer) + "\n").encode())
+
+    async def fail(self, call_id: object, message: str = "moved") -> None:
+        answer = {
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "error": {"code": -32000, "message": message},
+        }
+        await self._replies.send((json.dumps(answer) + "\n").encode())
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        try:
+            return await self._to_client.receive()
+        except anyio.ClosedResourceError:
+            raise anyio.EndOfStream from None
+
+    async def send(self, item: bytes) -> None:
+        await anyio.lowlevel.checkpoint()
+        for line in item.decode().splitlines():
+            self.messages.append(cast("Mapping[str, object]", json.loads(line)))
+        self._message_added.set()
+
+    async def send_eof(self) -> None:
+        self._replies.close()
+
+    async def aclose(self) -> None:
+        self._replies.close()
+        self._to_client.close()
+
+
+@pytest.mark.anyio
+async def test_call_outcome_reports_reduced_timeout_only_when_queued() -> None:
+    """`call_outcome` captures reduced wire timeout only when queue wait lowered it."""
+    engine = _RecordingEngine()
+    channel = Channel(engine, _Owner(), {})
+    channel.cap_calls_in_flight(1)
+    channel.bound_by_timeout_settings(
+        [
+            SettingLimit(
+                key="timeout.navigation",
+                value=5_000,
+                layer=SettingsLayer.default,
+            )
+        ]
+    )
+
+    try:
+        # 1) Unqueued explicit timeout failing -> first_dispatched_timeout_ms is None.
+        unqueued_outcome: list[CallOutcome] = []
+
+        async def run_unqueued() -> None:
+            unqueued_outcome.append(
+                await channel.call_outcome(
+                    "page.goto",
+                    {"url": "https://example.test", "timeout": 1_000},
+                    deadline=CallDeadline("timeout.navigation", 1_000),
+                )
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_unqueued)
+            req0 = await engine.next_message(0)
+            await engine.fail(req0["id"])
+
+        assert len(unqueued_outcome) == 1
+        assert unqueued_outcome[0].ok is False
+        assert unqueued_outcome[0].first_dispatched_timeout_ms is None
+
+        # 2) Queued explicit timeout reduced before dispatch + queued default timeout.
+        explicit_outcome: list[CallOutcome] = []
+        default_outcome: list[CallOutcome] = []
+        reduced: int | None = None
+
+        async def run_blocker() -> None:
+            await channel.call("sample.echo", {})
+
+        async def run_queued_explicit() -> None:
+            explicit_outcome.append(
+                await channel.call_outcome(
+                    "page.goto",
+                    {"url": "https://example.test", "timeout": 1_000},
+                    deadline=CallDeadline("timeout.navigation", 1_000),
+                )
+            )
+
+        async def run_queued_default() -> None:
+            default_outcome.append(
+                await channel.call_outcome(
+                    "page.goto",
+                    {"url": "https://example.test"},
+                    deadline=CallDeadline("timeout.navigation", None),
+                )
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_blocker)
+            req1 = await engine.next_message(1)
+            tg.start_soon(run_queued_explicit)
+            await anyio.wait_all_tasks_blocked()
+            tg.start_soon(run_queued_default)
+            await anyio.wait_all_tasks_blocked()
+
+            await anyio.sleep(0.15)
+            await engine.reply(req1["id"], "done")
+
+            req2 = await engine.next_message(2)
+            req2_params = cast("Mapping[str, object]", req2["params"])
+            raw_reduced = req2_params.get("timeout")
+            assert isinstance(raw_reduced, int)
+            reduced = raw_reduced
+            assert 500 <= reduced < 950
+            await engine.fail(req2["id"])
+
+            req3 = await engine.next_message(3)
+            req3_params = cast("Mapping[str, object]", req3["params"])
+            assert "timeout" not in req3_params
+            await engine.fail(req3["id"])
+
+        assert len(explicit_outcome) == 1
+        assert explicit_outcome[0].ok is False
+        assert explicit_outcome[0].first_dispatched_timeout_ms == reduced
+        assert len(default_outcome) == 1
+        assert default_outcome[0].ok is False
+        assert default_outcome[0].first_dispatched_timeout_ms is None
     finally:
         await engine.aclose()

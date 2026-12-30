@@ -484,12 +484,14 @@ def subscribe_published(
     mine: Callable[[object], bool],
     listening: Listening[_Model],
     order: Order,
+    *,
+    run_id: str | None = None,
 ) -> Subscribed:
     """Delivers to `listening`'s listener the events of `shared` that `mine` takes.
 
-    It joins `shared`, the Connection's Subscription, first, so that the
-    Subscription is in flight before the engine arms the listener, then
-    sends the call `method`, which arms it. Like `subscribe`, it returns at
+    It joins `shared`, the Connection's Subscription (keyed by `run_id`), first,
+    so that the Subscription is in flight before the engine arms the listener,
+    then sends the call `method`, which arms it. Like `subscribe`, it returns at
     once and sends after every hold `order` had. The listener's own queue
     holds at most `shared.listener_queue` events, the one it has included,
     and each event's credit is back as it takes it. Past that bound, it
@@ -501,7 +503,9 @@ def subscribe_published(
         RuntimeError: No asyncio or Trio loop runs on this thread.
     """
     spawn = spawner()
-    published = _Published(connection, shared, method, params, mine, listening, order)
+    published = _Published(
+        connection, shared, method, params, mine, listening, order, run_id=run_id
+    )
     spawn(published.run)
     return published
 
@@ -525,9 +529,12 @@ class _Published(_Subscribed[_Model]):
         mine: Callable[[object], bool],
         listening: Listening[_Model],
         order: Order,
+        *,
+        run_id: str | None = None,
     ) -> None:
         super().__init__(connection, method, params, listening, order)
         self._shared = shared
+        self._run_id = run_id
         self._reader = Reader(
             takes=lambda event, data: event == listening.event and mine(data),
             take=self._take,
@@ -550,7 +557,7 @@ class _Published(_Subscribed[_Model]):
             group.start_soon(self._deliver_taken, receive)
             with send:
                 try:
-                    await self._shared.join(self._reader)
+                    await self._shared.join(self._reader, run_id=self._run_id)
                     if not self._closed:
                         # It leaves as the call ends, before the close's hold is set.
                         await self._call()
@@ -563,7 +570,7 @@ class _Published(_Subscribed[_Model]):
         """Leaves the Subscription; once: it does nothing when it already left."""
         if self._left:
             return
-        await self._shared.leave(self._reader)
+        await self._shared.leave(self._reader, run_id=self._run_id)
         self._left = True
 
     async def _grant_first(self, written: anyio.Event) -> None:
@@ -679,17 +686,26 @@ def _events_in(params: object) -> list[tuple[str, dict[str, object]]]:
 class ResumedEvents(ResumedStream[dict[str, object]]):
     """`events.subscribe`, sent again after the last event it read (spec 606).
 
-    As the engine instance that published that event, with the credits it
-    granted less the events it received, so its readers lose no event.
-    TypeScript's `resumed-stream.ts` is its twin.
+    As the engine instance that published that event, preserving `run_id` and
+    other original params alongside `after` with the credits granted less the
+    events received, so its readers lose no event. TypeScript's
+    `stream.ts` / `resumed-stream.ts` are its twins.
     """
 
     def __init__(
         self,
         notified: Callable[[str, object], None] | None,
         engine_instance: Callable[[], str | None],
+        *,
+        base_params: Mapping[str, object] | None = None,
+        initial_after: dict[str, object] | None = None,
     ) -> None:
         """Wraps `notified`; `engine_instance` names the engine instance reached."""
+        preserved: dict[str, object] = (
+            {}
+            if base_params is None
+            else {k: v for k, v in base_params.items() if k != "after"}
+        )
 
         def read(method: str, params: object) -> ReadItems[dict[str, object]] | None:
             if method != EVENTS:
@@ -703,9 +719,15 @@ class ResumedEvents(ResumedStream[dict[str, object]]):
             )
             return ReadItems(count=len(positions), last=last)
 
+        def build_params(last: dict[str, object] | None) -> dict[str, object]:
+            effective = last if last is not None else initial_after
+            if effective is None:
+                return {**preserved}
+            return {**preserved, "after": effective}
+
         super().__init__(
             read=read,
-            params=lambda last: {} if last is None else {"after": last},
+            params=build_params,
             notified=notified,
         )
 

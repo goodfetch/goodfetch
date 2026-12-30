@@ -54,6 +54,7 @@ mod composition;
 mod convert;
 #[cfg(feature = "executable")]
 mod deploy_templates;
+mod discovery;
 mod engine_choice;
 #[cfg(feature = "executable")]
 pub mod executable;

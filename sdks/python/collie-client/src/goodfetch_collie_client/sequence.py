@@ -25,18 +25,18 @@ from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 import anyio
 
+from goodfetch_collie_client._portal import call_on_loop, close_sync
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, wait_for
-from goodfetch_collie_client.portal import LoopStopped
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from typing import Self
 
+    from goodfetch_collie_client._portal import PrivateLoop
     from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.listeners import Order, Streams
-    from goodfetch_collie_client.portal import PrivateLoop
 
 __all__ = ["AsyncSequence", "Sequence"]
 
@@ -356,12 +356,13 @@ class Sequence(Generic[_Item_co]):
                 attempt ended (ADR 0093), raised in the same way.
         """
         try:
-            return self._loop.call(self._sequence.__anext__)
+            return call_on_loop(
+                self._loop,
+                self._sequence.__anext__,
+                self._stopped,
+            )
         except StopAsyncIteration:
             raise StopIteration from None
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._stopped() from None
 
     def close(self) -> None:
         """Stops reading at once, cancelling the call before the Run's next one."""
@@ -382,13 +383,4 @@ def _close_on(loop: PrivateLoop, sequence: AsyncSequence[_Item]) -> None:
     Released on the loop's own thread, it cannot wait there: the async
     twin, released right after, closes itself.
     """
-
-    async def closing() -> None:
-        sequence.close()
-
-    try:
-        loop.call(closing)
-    except LoopStopped:
-        # Its Connection closed the Run, and the sequence with it; or this
-        # is the loop's own thread.
-        return
+    close_sync(loop, sequence.close)

@@ -8,12 +8,15 @@ use std::sync::Arc;
 
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::connection::{CONNECTION_LOST, CancelledBy, cancelled_call};
-use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, META, RequestMeta, TraceContext};
+use goodfetch_protocol::jsonrpc::{
+    ErrorData, ErrorObject, META, RequestId, RequestMeta, TraceContext, Version,
+};
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::Deadline;
-use goodfetch_rpc_client::wire::{BorrowedRequest, encode_line};
+use goodfetch_rpc_client::deadline::{Deadline, SubmittedDeadline};
+use goodfetch_rpc_client::wire::encode_line;
 use goodfetch_rpc_client::write_queue::{Frame, Unwritten};
 use serde_json::{Map, Value, json};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{CallOutcome, ProgressUpdate, SequenceSpec};
@@ -70,11 +73,13 @@ impl Drop for Permit {
 
 /// Terminal failure delivered for an admitted call, recording whether any
 /// sequence notification (`$/record` or `$/chunk`) had already been observed
-/// so callers only follow `run_moved` before the first sequence item (ADR 0055).
+/// so callers only follow `run_moved` before the first sequence item (ADR 0055),
+/// and any reduced first-dispatched explicit wire timeout (ADR 0038).
 #[derive(Debug)]
 pub(super) struct CallFailure {
     pub(super) error: ErrorObject,
     pub(super) sequence_items_received: bool,
+    pub(super) first_dispatched_timeout_ms: Option<u64>,
 }
 
 impl CallFailure {
@@ -82,6 +87,7 @@ impl CallFailure {
         Self {
             error,
             sequence_items_received: false,
+            first_dispatched_timeout_ms: None,
         }
     }
 }
@@ -115,11 +121,20 @@ impl PendingCall {
     }
 }
 
+/// Commit-time FIFO ordering key assigned under the admission mutex alongside
+/// `inbox.push_back` (matching `goodfetch-collie-client`'s `Ticket` order,
+/// ADR 0038).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct QueueTicket {
+    pub(super) order: u64,
+    pub(super) id: i64,
+}
+
 /// One admitted call handed from [`Admission`] to the engine actor.
 pub(super) struct SubmittedCall {
-    pub(super) id: i64,
+    pub(super) ticket: QueueTicket,
     pub(super) meta: CallMeta,
-    pub(super) deadline: Option<Deadline>,
+    pub(super) deadline: Option<SubmittedDeadline>,
     pub(super) call: PendingCall,
 }
 
@@ -140,10 +155,47 @@ pub(super) enum ActorEvent {
     Close,
 }
 
+/// One-shot callback fired outside the admission mutex when a link closes.
+pub(super) type OnClosedCallback = Box<dyn FnOnce() + Send>;
+
+/// Why [`Admission::reserve_slot`] rejected a call before off-lock encoding.
+#[derive(Debug)]
+pub(super) enum ReserveError {
+    /// Rejected strictly pre-send because the link was already closed.
+    Closed(ErrorObject),
+    /// Rejected because `connection.max_pending_calls` is saturated.
+    Overloaded(ErrorObject),
+}
+
+/// Why [`Admission::submit`] or [`Admission::commit_submission`] rejected a
+/// call synchronously before it entered the actor inbox.
+#[derive(Debug)]
+pub(super) enum SubmitError {
+    /// Rejected strictly pre-send (`unsent`, before entering `state.inbox`)
+    /// because the link was already closed; returns any progress sender so a
+    /// reconnectable handle can retry at most once without cloning.
+    ClosedPreSend {
+        error: ErrorObject,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+    },
+    /// Terminal rejection (`connection_overloaded` or wire encode failure).
+    Rejected(ErrorObject),
+}
+
+impl SubmitError {
+    pub(super) fn into_error(self) -> ErrorObject {
+        match self {
+            Self::ClosedPreSend { error, .. } | Self::Rejected(error) => error,
+        }
+    }
+}
+
 struct AdmissionState {
     next_id: i64,
+    last_order: u64,
     pending_calls: usize,
     closed: bool,
+    on_closed: Option<OnClosedCallback>,
     /// Externally bounded by `CallBounds.max_pending_calls()` (at most
     /// `max_pending_calls` submits plus cancellations for live calls and one
     /// close signal; STYLE.md).
@@ -162,6 +214,7 @@ pub(super) struct Admission {
     queued: Unwritten,
     writer: Unwritten,
     wake: mpsc::Sender<()>,
+    runtime: Handle,
     shared_across_callers: AtomicUsize,
     state: Mutex<AdmissionState>,
 }
@@ -185,17 +238,21 @@ impl Admission {
         writer: Unwritten,
         wake: mpsc::Sender<()>,
         first_id: i64,
+        runtime: Handle,
     ) -> Arc<Self> {
         Arc::new(Self {
             bounds,
             queued,
             writer,
             wake,
+            runtime,
             shared_across_callers: AtomicUsize::new(0),
             state: Mutex::new(AdmissionState {
                 next_id: first_id,
+                last_order: 0,
                 pending_calls: 0,
                 closed: false,
+                on_closed: None,
                 inbox: VecDeque::new(),
             }),
         })
@@ -230,17 +287,39 @@ impl Admission {
         frame.dispatch(&self.writer);
     }
 
+    /// Registers a one-shot callback invoked outside the admission mutex when
+    /// this link closes, or immediately if it is already closed.
+    pub(super) fn set_on_closed(&self, callback: OnClosedCallback) {
+        let fire_now = {
+            let Some(mut state) = self.state.lock_if_live() else {
+                callback();
+                return;
+            };
+            if state.closed {
+                Some(callback)
+            } else {
+                state.on_closed = Some(callback);
+                None
+            }
+        };
+        if let Some(cb) = fire_now {
+            cb();
+        }
+    }
+
     /// Reserves a pending-call slot and unique request ID under lock, then
     /// releases the lock before off-lock JSON-RPC encoding.
-    fn reserve_slot(self: &Arc<Self>) -> Result<(i64, Permit), ErrorObject> {
+    pub(super) fn reserve_slot(self: &Arc<Self>) -> Result<(i64, Permit), ReserveError> {
         let mut state = self.state.lock();
         if state.closed {
             drop(state);
-            return Err(connection_closed_error("The engine connection is closed."));
+            return Err(ReserveError::Closed(connection_closed_error(
+                "The engine connection is closed.",
+            )));
         }
         if let Some(refused) = self.bounds.refuses_pending(state.pending_calls) {
             drop(state);
-            return Err(refused().to_error_object());
+            return Err(ReserveError::Overloaded(refused().to_error_object()));
         }
         let id = state.next_id;
         state.next_id += 1;
@@ -259,7 +338,7 @@ impl Admission {
         clippy::too_many_arguments,
         reason = "internal commit step pairs off-lock encoded frame with reserved Permit and call metadata"
     )]
-    fn commit_submission(
+    pub(super) fn commit_submission(
         &self,
         id: i64,
         permit: Permit,
@@ -269,27 +348,36 @@ impl Admission {
         run_id: Option<String>,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
-    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>), ErrorObject> {
+    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>), SubmitError> {
+        let submitted_deadline = deadline.map(|d| SubmittedDeadline::stamp(d, &self.runtime));
         let mut state = self.state.lock();
         if state.closed {
             drop(state);
             drop(permit);
-            return Err(connection_closed_error("The engine connection is closed."));
+            return Err(SubmitError::ClosedPreSend {
+                error: connection_closed_error("The engine connection is closed."),
+                progress,
+            });
         }
         let waiting = self.queued.bytes().saturating_add(self.writer.bytes());
         if let Some(refused) = self.bounds.refuses_bytes(waiting, encoded.len()) {
             drop(state);
             drop(permit);
-            return Err(refused().to_error_object());
+            return Err(SubmitError::Rejected(refused().to_error_object()));
         }
         let frame = self.queued.charge(encoded);
         let (reply_tx, reply_rx) = oneshot::channel();
+        state.last_order += 1;
+        let ticket = QueueTicket {
+            order: state.last_order,
+            id,
+        };
         state
             .inbox
             .push_back(ActorEvent::Submit(Box::new(SubmittedCall {
-                id,
+                ticket,
                 meta,
-                deadline,
+                deadline: submitted_deadline,
                 call: PendingCall {
                     frame,
                     run_id,
@@ -306,20 +394,29 @@ impl Admission {
     }
 
     /// Synchronously validates local admission bounds, encodes the request
-    /// off-lock via [`BorrowedRequest`], charges `queued` unwritten bytes, and
-    /// enqueues the call for the actor.
+    /// off-lock via [`BorrowedRequest`] without cloning `arguments`, charges
+    /// `queued` unwritten bytes, and enqueues the call for the actor.
     ///
-    /// Never awaits; returns `connection_overloaded` immediately when past
-    /// either bound or `connection_lost` once closed.
+    /// Never awaits; returns [`SubmitError::ClosedPreSend`] if the link was
+    /// closed before entering the inbox, or [`SubmitError::Rejected`] past
+    /// local bounds.
     pub(super) fn submit(
         self: &Arc<Self>,
         method: &str,
-        arguments: Map<String, Value>,
-        trace: TraceContext,
+        arguments: &Map<String, Value>,
+        trace: &TraceContext,
         meta: CallMeta,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
-    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>), ErrorObject> {
+    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>), SubmitError> {
+        let (id, permit) = match self.reserve_slot() {
+            Ok(pair) => pair,
+            Err(ReserveError::Closed(error)) => {
+                return Err(SubmitError::ClosedPreSend { error, progress });
+            }
+            Err(ReserveError::Overloaded(error)) => return Err(SubmitError::Rejected(error)),
+        };
+
         let deadline = meta
             .timeout_setting
             .and_then(|key| Deadline::from_wire_params(key, arguments.get("timeout")));
@@ -327,14 +424,24 @@ impl Admission {
             .get("run_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let params = attach_trace_meta(arguments, trace);
-
-        let (id, permit) = self.reserve_slot()?;
+        let params = ParamsWithMeta {
+            arguments,
+            meta: build_request_meta(trace),
+        };
 
         // Encode outside the admission mutex so serialization never stalls
         // concurrent callers, cancellation, or actor inbox draining.
-        let encoded = encode_line(&BorrowedRequest::new(id, method, &params))
-            .map_err(|err| connection_closed_error(&format!("failed to encode request: {err}")))?;
+        let request = BorrowedParamsRequest {
+            jsonrpc: Version,
+            id: RequestId::Number(id),
+            method,
+            params,
+        };
+        let encoded = encode_line(&request).map_err(|err| {
+            SubmitError::Rejected(connection_closed_error(&format!(
+                "failed to encode request: {err}"
+            )))
+        })?;
 
         self.commit_submission(
             id, permit, encoded, meta, deadline, run_id, progress, sequence,
@@ -350,7 +457,7 @@ impl Admission {
         if let Some(pos) = state
             .inbox
             .iter()
-            .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
+            .position(|event| matches!(event, ActorEvent::Submit(call) if call.ticket.id == id))
         {
             let removed = state.inbox.remove(pos);
             // Dropping a Permit reacquires this mutex.
@@ -365,20 +472,25 @@ impl Admission {
         }
     }
 
-    /// Signals the actor to close and refuses further submissions.
+    /// Signals the actor to close, refuses further submissions, and fires any
+    /// registered one-shot close callback outside the mutex.
     pub(super) fn close(&self) {
-        let should_wake = {
+        let (should_wake, on_closed) = {
             let Some(mut state) = self.state.lock_on_drop() else {
                 return;
             };
+            let on_closed = state.on_closed.take();
             if state.closed {
-                false
+                (false, on_closed)
             } else {
                 state.closed = true;
                 state.inbox.push_back(ActorEvent::Close);
-                true
+                (true, on_closed)
             }
         };
+        if let Some(cb) = on_closed {
+            cb();
+        }
         if should_wake {
             let _ = self.wake.try_send(());
         }
@@ -390,37 +502,82 @@ impl Admission {
         out.append(&mut state.inbox);
     }
 
-    /// Marks the admission gate closed and returns any unconsumed submissions
-    /// so the actor can fail them with `connection_lost`.
+    /// Returns whether this admission gate has already been closed.
+    pub(super) fn is_closed(&self) -> bool {
+        self.state.lock_if_live().is_none_or(|state| state.closed)
+    }
+
+    /// Marks the admission gate closed, fires any registered one-shot close
+    /// callback outside the mutex, and returns any unconsumed submissions so
+    /// the actor can fail them with `connection_lost`.
     pub(super) fn mark_closed_and_drain(&self) -> Vec<PendingCall> {
         let mut drained = Vec::new();
-        let mut state = self.state.lock();
-        state.closed = true;
-        while let Some(event) = state.inbox.pop_front() {
-            if let ActorEvent::Submit(submit) = event {
-                drained.push(submit.call);
+        let on_closed = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            while let Some(event) = state.inbox.pop_front() {
+                if let ActorEvent::Submit(submit) = event {
+                    drained.push(submit.call);
+                }
             }
+            state.on_closed.take()
+        };
+        if let Some(cb) = on_closed {
+            cb();
         }
         drained
     }
 }
 
-/// Attaches `_meta` carrying `traceparent` and `tracestate` (never `baggage`)
-/// when either is present (ADR 0132).
-fn attach_trace_meta(mut arguments: Map<String, Value>, trace: TraceContext) -> Value {
+/// Builds a [`RequestMeta`] carrying `traceparent` and `tracestate` (never
+/// `baggage`) when either is present (ADR 0132).
+fn build_request_meta(trace: &TraceContext) -> Option<RequestMeta> {
     if trace.traceparent.is_some() || trace.tracestate.is_some() {
-        let meta = RequestMeta {
-            traceparent: trace.traceparent,
-            tracestate: trace.tracestate,
+        Some(RequestMeta {
+            traceparent: trace.traceparent.clone(),
+            tracestate: trace.tracestate.clone(),
             raw: false,
             form: None,
             acting_for_model: false,
-        };
-        if let Ok(value) = serde_json::to_value(meta) {
-            arguments.insert(META.to_owned(), value);
-        }
+        })
+    } else {
+        None
     }
-    Value::Object(arguments)
+}
+
+/// Zero-copy serializer combining borrowed tool `arguments` with an optional
+/// `_meta` trace header so pre-send rejections avoid cloning `arguments`.
+struct ParamsWithMeta<'a> {
+    arguments: &'a Map<String, Value>,
+    meta: Option<RequestMeta>,
+}
+
+#[derive(serde::Serialize)]
+struct BorrowedParamsRequest<'a> {
+    jsonrpc: Version,
+    id: RequestId,
+    method: &'a str,
+    params: ParamsWithMeta<'a>,
+}
+
+impl serde::Serialize for ParamsWithMeta<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let overwrites_meta = self.meta.is_some() && self.arguments.contains_key(META);
+        let len =
+            self.arguments.len() + usize::from(self.meta.is_some()) - usize::from(overwrites_meta);
+        let mut map = serializer.serialize_map(Some(len))?;
+        for (key, value) in self.arguments {
+            if self.meta.is_some() && key == META {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if let Some(meta) = &self.meta {
+            map.serialize_entry(META, meta)?;
+        }
+        map.end()
+    }
 }
 
 /// Builds a JSON-RPC [`ErrorObject`] from a canonical [`ErrorCodeDefinition`].
@@ -472,7 +629,7 @@ mod tests {
 
     use goodfetch_protocol::connection::WaitedFor;
     use goodfetch_rpc_client::deadline::{Deadlines, now};
-    use goodfetch_rpc_client::wire::encode_request_line;
+    use goodfetch_rpc_client::wire::{BorrowedRequest, encode_request_line};
 
     use super::*;
 
@@ -616,10 +773,22 @@ mod tests {
             max_queued_write_bytes: Some(32),
         })
         .unwrap();
+        let rt = goodfetch_runtime::current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
         let queued = Unwritten::new();
         let writer = Unwritten::new();
         let (wake_tx, _wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(bounds, queued.clone(), writer.clone(), wake_tx, 3);
+        let admission = Admission::new(
+            bounds,
+            queued.clone(),
+            writer.clone(),
+            wake_tx,
+            3,
+            rt.handle().clone(),
+        );
 
         // 1) Reserve slot under cap 1: mutex is released immediately so concurrent
         // callers / cancel / drain are never blocked during off-lock encoding.
@@ -630,10 +799,13 @@ mod tests {
             "admission mutex must not be held while encoding"
         );
         // Concurrent second caller sees pending_calls == 1 -> overloaded immediately.
-        let overloaded = admission
+        let ReserveError::Overloaded(overloaded) = admission
             .reserve_slot()
             .err()
-            .expect("second caller refused while first encodes");
+            .expect("second caller refused while first encodes")
+        else {
+            panic!("expected Overloaded refusal while first encodes");
+        };
         assert_eq!(overloaded.data.code, "connection_overloaded");
         assert_eq!(overloaded.data.details["bound"], "pending_calls");
 
@@ -643,7 +815,7 @@ mod tests {
         let held_writer = writer.charge(vec![b'w'; 20]);
         let encoded = encode_line(&BorrowedRequest::new(id, "run.report", &json!({}))).unwrap();
         assert!(20 + encoded.len() > 32);
-        let byte_err = admission
+        let SubmitError::Rejected(byte_err) = admission
             .commit_submission(
                 id,
                 permit,
@@ -654,18 +826,24 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_err();
+            .unwrap_err()
+        else {
+            panic!("expected Rejected overload on byte cap");
+        };
         assert_eq!(byte_err.data.code, "connection_overloaded");
         assert_eq!(byte_err.data.details["bound"], "queued_write_bytes");
         assert_eq!(queued.bytes(), 0);
         assert_eq!(admission.state.lock().pending_calls, 0);
         drop(held_writer);
 
-        // 3) Close racing with off-lock encoding fails with `connection_lost`
-        // and leaves pending_calls and queued bytes at zero.
+        // 3) Close racing with off-lock encoding fails with strictly pre-send
+        // `ClosedPreSend` (`connection_lost`) and leaves pending_calls and
+        // queued bytes at zero.
         let (id2, permit2) = admission.reserve_slot().expect("slot freed after refusal");
         admission.close();
-        let closed_err = admission
+        let SubmitError::ClosedPreSend {
+            error: closed_err, ..
+        } = admission
             .commit_submission(
                 id2,
                 permit2,
@@ -676,7 +854,10 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_err();
+            .unwrap_err()
+        else {
+            panic!("expected ClosedPreSend when link closes before inbox enqueue");
+        };
         assert_eq!(closed_err.data.code, "connection_lost");
         assert_eq!(queued.bytes(), 0);
         assert_eq!(admission.state.lock().pending_calls, 0);

@@ -15,7 +15,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivatePkcs8KeyDer};
 use serde_json::json;
 
-use super::{LeadStartup, Peering, start_with_startup};
+use super::{LeadStartup, PeerHost, Peering, start_with_startup};
 use crate::audit::Origin;
 use crate::call_error::CallError;
 use crate::clock::Clock;
@@ -37,11 +37,12 @@ use crate::user_store::UserStore;
 
 /// Promotes this Group member to Lead Daemon from a Group backup (ADR 0055).
 pub(in crate::group) async fn promote_from_backup(
-    engine: &EngineContext,
+    host: PeerHost,
     identity: Identity,
     store: UserStore,
     params: GroupPromoteParams,
 ) -> Result<GroupPromoted, CallError> {
+    let engine = &host.engine;
     let Some((kept, current_epoch)) = store::identity(&store)
         .await
         .map_err(|error| store_failed(&error))?
@@ -113,11 +114,14 @@ pub(in crate::group) async fn promote_from_backup(
     .await
     .map_err(|error| store_failed(&error))?;
 
+    let runs = host.runs.clone();
+    let engine = host.engine.clone();
     let peering =
-        restart_as_promoted_lead(engine, &identity, &store, &new_identity, &backup, new_epoch)
+        restart_as_promoted_lead(host, &identity, &store, &new_identity, &backup, new_epoch)
             .await?;
     finish_promoted_lead(
-        engine,
+        &engine,
+        &runs,
         &store,
         &peering,
         new_identity,
@@ -132,14 +136,15 @@ pub(in crate::group) async fn promote_from_backup(
 /// Stops the old member peer listener and restarts it as the promoted Lead
 /// Daemon at `new_epoch`.
 async fn restart_as_promoted_lead(
-    engine: &EngineContext,
+    host: PeerHost,
     identity: &Identity,
     store: &UserStore,
     new_identity: &KeptIdentity,
     backup: &GroupBackupDocument,
     new_epoch: LeadEpoch,
 ) -> Result<Arc<Peering>, CallError> {
-    super::stop(engine).await;
+    let engine = host.engine.clone();
+    super::stop(&engine).await;
     let listener = listen_peer(&new_identity.peer_address)
         .await
         .map_err(|error| internal(&error))?;
@@ -148,8 +153,8 @@ async fn restart_as_promoted_lead(
         .await
         .map_err(|error| store_failed(&error))?;
 
-    start_with_startup(
-        engine,
+    let peering = start_with_startup(
+        host,
         identity.clone(),
         store.clone(),
         listener,
@@ -165,8 +170,7 @@ async fn restart_as_promoted_lead(
     .map_err(|error| internal(&error))?;
     engine.settings().refresh().await;
 
-    super::running(engine)
-        .ok_or_else(|| internal(&"promoted Lead Daemon peer listener did not start"))
+    Ok(peering)
 }
 
 #[expect(
@@ -175,6 +179,7 @@ async fn restart_as_promoted_lead(
 )]
 async fn finish_promoted_lead(
     engine: &EngineContext,
+    runs: &crate::runs::Runs,
     store: &UserStore,
     peering: &Arc<Peering>,
     new_identity: KeptIdentity,
@@ -183,7 +188,7 @@ async fn finish_promoted_lead(
     confirm: bool,
     clock: Clock,
 ) -> Result<GroupPromoted, CallError> {
-    apply_own_retained_and_volume_usage(engine, store, identity, clock).await;
+    apply_own_retained_and_volume_usage(engine, runs, store, identity, clock).await;
     peering
         .notify_promotion_peers_once(Some(&backup.lead_name))
         .await;
@@ -578,6 +583,7 @@ async fn restore_lead_stores(
 
 async fn apply_own_retained_and_volume_usage(
     engine: &EngineContext,
+    runs: &crate::runs::Runs,
     store: &UserStore,
     identity: &Identity,
     clock: Clock,
@@ -601,10 +607,7 @@ async fn apply_own_retained_and_volume_usage(
         let home = engine.home().clone();
         let version = identity.product_version.clone();
         let now_ts = clock.timestamp().to_string();
-        let readers = engine
-            .runs_handle::<crate::runs::Runs>()
-            .map(|r| r.limit_scope_readers())
-            .unwrap_or_default();
+        let readers = runs.limit_scope_readers();
         engine
             .owner()
             .blocking(move || {
@@ -624,20 +627,34 @@ async fn apply_own_retained_and_volume_usage(
 /// Demotes a reachable Lead Daemon into an ordinary Group member (`group
 /// demote`, ADR 0055).
 pub(in crate::group) async fn demote_lead(
-    engine: &EngineContext,
+    host: PeerHost,
     identity: Identity,
     store: UserStore,
     params: GroupDemoteParams,
 ) -> Result<GroupDemoted, CallError> {
-    let demoted = {
-        let running_peering = super::running(engine);
-        let _recovery_guard = match running_peering.as_ref() {
-            Some(peering) => Some(peering.promotion_recovery_write_lock.lock().await),
-            None => None,
-        };
-        if let Some(peering) = running_peering.as_ref() {
-            peering.demote_leadership();
-        }
+    let engine = host.engine.clone();
+    let demoted = if let Some(peering) = super::running(&engine) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let store_clone = store.clone();
+        peering
+            .run_demotion(Box::new(move || {
+                Box::pin(async move {
+                    let _ = tx.send(
+                        store::demote_to_member(
+                            &store_clone,
+                            params.new_lead_name,
+                            params.new_lead_address,
+                            params.lead_epoch,
+                        )
+                        .await,
+                    );
+                })
+            }))
+            .await;
+        rx.await
+            .map_err(|_| internal(&"demotion task stopped before committing"))?
+            .map_err(|error| store_failed(&error))?
+    } else {
         store::demote_to_member(
             &store,
             params.new_lead_name,
@@ -657,12 +674,12 @@ pub(in crate::group) async fn demote_lead(
 
     // Restart peer listener as an ordinary Group member (stops lead tasks &
     // installs GroupMemberLedger authority).
-    super::stop(engine).await;
+    super::stop(&engine).await;
     let listener = listen_peer(&demoted_identity.peer_address)
         .await
         .map_err(|error| internal(&error))?;
-    super::start(
-        engine,
+    let _ = super::start(
+        host,
         identity,
         store,
         listener,

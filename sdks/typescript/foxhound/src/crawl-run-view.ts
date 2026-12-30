@@ -15,12 +15,12 @@ import {
   readCrawlOutcomes,
   readCrawlRecords,
   readCrawlRejectedRecords,
-  type CrawlHost,
+  type CrawlReadHost,
   type FailedRequestsOptions,
   type OutcomesOptions,
   type RecordsOptions,
   type RejectedRecordsOptions,
-} from "./crawl-run.ts";
+} from "./crawl-reads.ts";
 import type { Export, ExportOptions, StaticExport, StaticExportOptions } from "./export.ts";
 import type {
   CrawlRequestOutcome,
@@ -39,11 +39,11 @@ import type {
  * ID.
  */
 export class CrawlRunView extends RunView {
-  readonly #crawlHost: CrawlHost;
+  readonly #crawlHost: CrawlReadHost;
   readonly #actingForModel: boolean;
 
   /** @internal `Foxhound.openCrawlRun()` opens a view; a program never constructs one. */
-  constructor(host: RunHost, id: string, crawlHost: CrawlHost, actingForModel = false) {
+  constructor(host: RunHost, id: string, crawlHost: CrawlReadHost, actingForModel = false) {
     super(crawlRunHost(host), id);
     this.#crawlHost = crawlHost;
     this.#actingForModel = actingForModel;

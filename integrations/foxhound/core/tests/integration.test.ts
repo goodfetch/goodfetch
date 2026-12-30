@@ -220,7 +220,11 @@ describe(
         const cdpErr = await expectToolError(
           client.call("run.new_session", {
             run_id: actingRunId,
-            source: { kind: "cdp_url", url: "ws://127.0.0.1:9222/devtools/browser/test" },
+            source: {
+              kind: "cdp_url",
+              url: "ws://127.0.0.1:9222/devtools/browser/test",
+              domains: ["example.test"],
+            },
           }),
         );
         expect(cdpErr.code).toBe("cdp_url_not_allowed");
@@ -232,6 +236,7 @@ describe(
             source: {
               kind: "cdp_url",
               url: "ws://127.0.0.1:9222/devtools/browser/test",
+              domains: ["example.test"],
               exclusive: true,
             },
           }),

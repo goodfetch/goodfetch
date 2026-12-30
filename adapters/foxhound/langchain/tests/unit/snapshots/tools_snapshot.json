@@ -5690,6 +5690,18 @@
             "default": null,
             "description": "When they ended: only Runs that ended match."
           },
+          "include_report": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Include each ended Run's stored report in `reports` (ADR 0102); requires 1..=256 `run_ids`."
+          },
           "lifecycle": {
             "default": null,
             "description": "Their Lifecycle."
@@ -9088,6 +9100,18 @@
             "default": null,
             "description": "When they ended: only Runs that ended match."
           },
+          "include_report": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Include each ended Run's stored report in `reports` (ADR 0102); requires 1..=256 `run_ids`."
+          },
           "lifecycle": {
             "default": null,
             "description": "Their Lifecycle."
@@ -10408,6 +10432,18 @@
           "ended": {
             "default": null,
             "description": "When they ended: only Runs that ended match."
+          },
+          "include_report": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Include each ended Run's stored report in `reports` (ADR 0102); requires 1..=256 `run_ids`."
           },
           "lifecycle": {
             "default": null,

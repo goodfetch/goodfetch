@@ -384,6 +384,7 @@ fn invalid(reason: WebhookInvalidReason, what_failed: &str) -> Error {
         },
         &WebhookInvalidDetails { reason },
     )
+    .mark_local_validation()
 }
 
 #[cfg(test)]

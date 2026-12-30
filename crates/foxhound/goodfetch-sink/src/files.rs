@@ -558,59 +558,7 @@ impl<D: FileDestination> FilesSink<D> {
             PutOutcome::Superseded { run_epoch } => Ok(Some(run_epoch)),
         }
     }
-}
-
-impl<D: FileDestination> Primitives for FilesSink<D> {
-    type Error = FilesError<D::Error>;
-
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        let probed = self
-            .destination
-            .probe(run)
-            .map_err(FilesError::Destination)?;
-        if let Some(run_epoch) = probed.superseded_by {
-            return Ok(Probe {
-                class: probed.class,
-                delivered: BTreeMap::new(),
-                superseded_by: Some(run_epoch),
-            });
-        }
-        // A retry after a mid-batch failure will replay every unflushed Record.
-        for buffer in self.buffers.values_mut() {
-            buffer.clear_open_part();
-        }
-        self.merge_next_parts(probed.next_parts);
-        Ok(Probe {
-            class: probed.class,
-            delivered: probed.delivered,
-            superseded_by: None,
-        })
-    }
-
-    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Self::Error> {
-        let probed = self
-            .destination
-            .probe(run)
-            .map_err(FilesError::Destination)?;
-        if let Some(run_epoch) = probed.superseded_by {
-            return Ok(ProbeOutcome::Superseded { run_epoch });
-        }
-        // Healthy reprobes must preserve open parts and their rotation deadlines.
-        self.merge_next_parts(probed.next_parts);
-        Ok(ProbeOutcome::Ready(probed.class))
-    }
-
-    fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {
-        self.buffers
-            .get(dataset)
-            .and_then(|buffer| buffer.first_number)
-    }
-
-    fn published_records(&self) -> Option<u64> {
-        Some(self.published_records)
-    }
-
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
+    fn write_inner(&mut self, batch: &Batch) -> Result<Written, FilesError<D::Error>> {
         let now = self.clock.now();
         let config = self.config.clone();
         self.buffers
@@ -681,7 +629,72 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
         Ok(Written::Delivered)
     }
 
-    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    fn map_files_error(&self, error: FilesError<D::Error>) -> Failure {
+        match error {
+            FilesError::PartNumberExhausted => Failure::new(
+                FailureKind::Permanent,
+                "the Files-mode Sink ran out of part numbers for this Dataset",
+            ),
+            FilesError::Encode(err) => Failure::new(FailureKind::Permanent, err.to_string()),
+            FilesError::Destination(err) => self.destination.map_failure(err),
+        }
+    }
+}
+
+impl<D: FileDestination> Primitives for FilesSink<D> {
+    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
+        let probed = self
+            .destination
+            .probe(run)
+            .map_err(|err| self.destination.map_failure(err))?;
+        if let Some(run_epoch) = probed.superseded_by {
+            return Ok(Probe {
+                class: probed.class,
+                delivered: BTreeMap::new(),
+                superseded_by: Some(run_epoch),
+            });
+        }
+        // A retry after a mid-batch failure will replay every unflushed Record.
+        for buffer in self.buffers.values_mut() {
+            buffer.clear_open_part();
+        }
+        self.merge_next_parts(probed.next_parts);
+        Ok(Probe {
+            class: probed.class,
+            delivered: probed.delivered,
+            superseded_by: None,
+        })
+    }
+
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Failure> {
+        let probed = self
+            .destination
+            .probe(run)
+            .map_err(|err| self.destination.map_failure(err))?;
+        if let Some(run_epoch) = probed.superseded_by {
+            return Ok(ProbeOutcome::Superseded { run_epoch });
+        }
+        // Healthy reprobes must preserve open parts and their rotation deadlines.
+        self.merge_next_parts(probed.next_parts);
+        Ok(ProbeOutcome::Ready(probed.class))
+    }
+
+    fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {
+        self.buffers
+            .get(dataset)
+            .and_then(|buffer| buffer.first_number)
+    }
+
+    fn published_records(&self) -> Option<u64> {
+        Some(self.published_records)
+    }
+
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
+        self.write_inner(batch)
+            .map_err(|err| self.map_files_error(err))
+    }
+
+    fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         let now = self.clock.now();
         let expired: Vec<String> = self
             .buffers
@@ -690,7 +703,10 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             .map(|(ds, _)| ds.clone())
             .collect();
         for dataset in expired {
-            if let Some(superseded) = self.flush_dataset(&dataset, run)? {
+            if let Some(superseded) = self
+                .flush_dataset(&dataset, run)
+                .map_err(|err| self.map_files_error(err))?
+            {
                 return Ok(Written::Superseded {
                     run_epoch: superseded,
                 });
@@ -713,27 +729,19 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             .min()
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
+    fn finish(&mut self, run: &RunCopy) -> Result<Written, Failure> {
         let datasets: Vec<String> = self.buffers.keys().cloned().collect();
         for dataset in datasets {
-            if let Some(superseded) = self.flush_dataset(&dataset, run)? {
+            if let Some(superseded) = self
+                .flush_dataset(&dataset, run)
+                .map_err(|err| self.map_files_error(err))?
+            {
                 return Ok(Written::Superseded {
                     run_epoch: superseded,
                 });
             }
         }
         Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: Self::Error) -> Failure {
-        match error {
-            FilesError::PartNumberExhausted => Failure::new(
-                FailureKind::Permanent,
-                "the Files-mode Sink ran out of part numbers for this Dataset",
-            ),
-            FilesError::Encode(err) => Failure::new(FailureKind::Permanent, err.to_string()),
-            FilesError::Destination(err) => self.destination.map_failure(err),
-        }
     }
 }
 
@@ -923,5 +931,46 @@ mod tests {
     fn a_part_key_must_match_the_entire_sink_name() {
         let key = "p/run/sink2/a/epoch-2/part-00003-id-r11-16.jsonl";
         assert_eq!(parse_part_key("p", "run", "sink", key), None);
+    }
+
+    #[test]
+    fn files_sink_primitives_translate_destination_failures_directly() {
+        struct AuthFailingDestination;
+
+        impl FileDestination for AuthFailingDestination {
+            type Error = &'static str;
+
+            fn probe(&mut self, _run: &RunCopy) -> Result<FileProbe, Self::Error> {
+                Err("denied")
+            }
+
+            fn put_part_chunks(
+                &mut self,
+                _key: &str,
+                _chunks: Vec<Bytes>,
+                _run: &RunCopy,
+            ) -> Result<PutOutcome, Self::Error> {
+                Err("denied")
+            }
+
+            fn map_failure(&self, error: Self::Error) -> Failure {
+                Failure::new(FailureKind::Auth, error)
+            }
+        }
+
+        let mut sink = FilesSink::new(
+            "out",
+            "p",
+            FilesConfig::default(),
+            Clock::system(),
+            AuthFailingDestination,
+        );
+        let run = RunCopy {
+            run_id: "r1".to_owned(),
+            run_epoch: 1,
+        };
+
+        let failure: Failure = sink.probe(&run).unwrap_err();
+        assert_eq!(failure.kind(), FailureKind::Auth);
     }
 }

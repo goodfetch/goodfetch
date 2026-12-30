@@ -164,9 +164,6 @@ arrow-schema = { version = "60.0.0", default-features = false }
 mongodb = { version = "3.10.2", default-features = false, features = ["bson-3", "compat-3-3-0", "rustls-tls", "dns-resolver"] }
 # MySQL and MariaDB Sink (ADR 0026; issue 1163).
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring"] }
-# Object-store Sinks in Files mode (ADR 0026; issues 1152 and 1156): S3,
-# GCS and Azure Blob through `object_store` over reqwest + rustls.
-object_store = { version = "0.14.2", default-features = false }
 parquet = { version = "60.0.0", default-features = false, features = ["arrow", "snap", "zstd"] }
 # The Avro reader the Avro Exports are read back with in tests (spec #582).
 apache-avro = { version = "0.22.0", default-features = false }
@@ -202,6 +199,9 @@ goodfetch-counted-work = { path = "crates/goodfetch-counted-work" }
 # The Encoding a document's own bytes declare, read as Chrome reads it (ADR
 # 0119), which the fetch tiers and Collie's client crate both read.
 goodfetch-encoding = { path = "crates/goodfetch-encoding" }
+# Pure synchronous HTTP endpoint guards shared by goodfetch-engine and
+# goodfetch-mcp (ADRs 0017 and 0049).
+goodfetch-endpoint-guard = { path = "crates/goodfetch-endpoint-guard" }
 # A `stealth` Session's Identity profile drawn from the population data
 # (ADR 0035), which the page crate narrows by the identity settings.
 goodfetch-identity-profile = { path = "crates/goodfetch-identity-profile" }
@@ -306,7 +306,7 @@ rmcp = { version = "3.12.0", default-features = false }
 # (spec #579): HTTP/1.1 and HTTP/2 over the engine's own rustls
 # configuration (no provider of its own, no system proxy), with none of its
 # content decoding, which the fetch driver does as Chrome does (ADR 0119).
-reqwest = { version = "0.13.5", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2"] }
 # The HTTP fetch tier's transport in HTTP-only `stealth` Sessions (spec #579,
 # ADR 0020): BoringSSL through `btls` and the `http2` fork, which send a
 # browser's TLS ClientHello and HTTP/2 settings, with its emulation profiles

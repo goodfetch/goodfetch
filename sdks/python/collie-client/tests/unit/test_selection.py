@@ -25,6 +25,7 @@ from goodfetch_collie_client._rpc import (
     ChannelBounds,
     ServedRequest,
     TransportEnd,
+    error_of_reply,
 )
 from goodfetch_collie_client.connection import ClientConnection
 from goodfetch_collie_client.connection_type import Connection
@@ -35,10 +36,23 @@ from goodfetch_collie_client.generated.errors import (
     ConnectionLostError,
     ConnectionOverloadedError,
     ProgramError,
+    SettingInvalidError,
+    ValueInvalidError,
 )
 from goodfetch_collie_client.generated.models import NeedsYouItem, RunId
 from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
+from goodfetch_collie_client.goodfetch_error import (
+    __all__ as GOODFETCH_ERROR_EXPORTS,
+)
+from goodfetch_collie_client.goodfetch_error import (
+    in_call,
+    is_engine_reply_error,
+    is_local_validation_error,
+    mark_local_validation,
+)
+from goodfetch_collie_client.handle import not_given, timeout_of
 from goodfetch_collie_client.handlerless import PlanReplayTarget
+from goodfetch_collie_client.raw_call import raw_params
 from goodfetch_collie_client.run import Run
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.selection import (
@@ -52,7 +66,9 @@ from goodfetch_collie_client.selection import (
     UnsentReason,
     async_inspect_runs,
     async_stop_runs,
+    classify_start_error,
     inspect_runs,
+    invalid_selection_params,
     new_planned_run_id,
     sort_needs_you_items,
     stop_runs,
@@ -289,6 +305,33 @@ class _FakeAsyncConnection:
 
     async def open_run(self, run_id: str) -> AsyncRunView:
         return await self._conn.open_run(run_id)
+
+
+def _wire_row(
+    run_id: str,
+    *,
+    lifecycle: str = "finished",
+    presence: str = "present",
+    run_instance: str | None = None,
+) -> dict[str, object]:
+    empty_tags: list[str] = []
+    row: dict[str, object] = {
+        "run_id": run_id,
+        "location": f"runs/{run_id}",
+        "kind": "collie",
+        "needs": "collie",
+        "tags": empty_tags,
+        "lifecycle": lifecycle,
+        "verdict": None if lifecycle == "running" else "verified",
+        "completeness": None if lifecycle == "running" else "complete",
+        "started_at": "2026-12-01T09:00:00Z",
+        "ended_at": None if lifecycle == "running" else "2026-12-01T09:05:00Z",
+        "presence": presence,
+        "replayed": False,
+    }
+    if run_instance is not None:
+        row["run_instance"] = run_instance
+    return row
 
 
 def _wire_report(run_id: str, lifecycle: str) -> dict[str, object]:
@@ -682,41 +725,27 @@ def test_sync_inspect_and_stop_runs_parity() -> None:
         def drive_inspect() -> None:
             req = peer.next_frame()
             assert req["method"] == "run.list"
-            assert cast("dict[str, object]", req["params"])["run_ids"] == ["r-1"]
-            empty_tags: list[str] = []
+            params = cast("dict[str, object]", req["params"])
+            assert params["run_ids"] == ["r-1"]
+            assert params["include_report"] is True
             peer.reply(
                 {
                     "jsonrpc": "2.0",
                     "id": req["id"],
                     "result": {
                         "runs": [
-                            {
-                                "run_id": "r-1",
-                                "location": "runs/r-1",
-                                "kind": "collie",
-                                "needs": "collie",
-                                "tags": empty_tags,
-                                "lifecycle": "finished",
-                                "verdict": "verified",
-                                "completeness": "complete",
-                                "started_at": "2026-12-01T09:00:00Z",
-                                "ended_at": "2026-12-01T09:05:00Z",
-                                "presence": "present",
-                                "replayed": False,
-                                "run_instance": "00000000000000000000000000000009",
+                            _wire_row(
+                                "r-1",
+                                run_instance="00000000000000000000000000000009",
+                            )
+                        ],
+                        "reports": {
+                            "r-1": {
+                                "status": "available",
+                                "report": _wire_report("r-1", "finished"),
                             }
-                        ]
+                        },
                     },
-                }
-            )
-            rep = peer.next_frame()
-            assert rep["method"] == "run.report"
-            assert rep["params"] == {"run_id": "r-1"}
-            peer.reply(
-                {
-                    "jsonrpc": "2.0",
-                    "id": rep["id"],
-                    "result": _wire_report("r-1", "finished"),
                 }
             )
 
@@ -730,6 +759,7 @@ def test_sync_inspect_and_stop_runs_parity() -> None:
         assert inspected[0].row.run_instance.root == "00000000000000000000000000000009"
         assert inspected[0].report is not None
         assert inspected[0].report.lifecycle == "finished"
+        assert "run.report" not in peer.written_methods()
 
         def drive_stop() -> None:
             req = peer.next_frame()
@@ -1331,59 +1361,58 @@ def test_sync_inspect_runs_cross_thread_cancel_aborts_list_and_report() -> None:
         assert isinstance(outcomes1[0].error, CallCancelledError)
         assert isinstance(outcomes1[1].error, CallCancelledError)
 
-    # 2. Cancel while `run.report` is in flight; second run stays unsent.
+    # 2. Cancel while batch 2 of `run.list` is in flight; batch 1 outcomes stay intact.
     peer2 = _SyncScriptedPeer()
     with _open_sync_connection(peer2) as conn2:
         cancel2 = SelectionCancel()
+        ids = [f"r-{index:03d}" for index in range(260)]
 
         def drive_report_cancel() -> None:
-            req = peer2.next_frame()
-            assert req["method"] == "run.list"
-            empty_tags: list[str] = []
+            req1 = peer2.next_frame()
+            assert req1["method"] == "run.list"
+            params1 = cast("dict[str, object]", req1["params"])
+            assert params1["include_report"] is True
+            batch1 = cast("list[str]", params1["run_ids"])
+            assert len(batch1) == 256
             peer2.reply(
                 {
                     "jsonrpc": "2.0",
-                    "id": req["id"],
+                    "id": req1["id"],
                     "result": {
-                        "runs": [
-                            {
-                                "run_id": rid,
-                                "location": f"runs/{rid}",
-                                "kind": "collie",
-                                "needs": "collie",
-                                "tags": empty_tags,
-                                "lifecycle": "finished",
-                                "verdict": "verified",
-                                "completeness": "complete",
-                                "started_at": "2026-12-01T09:00:00Z",
-                                "ended_at": "2026-12-01T09:05:00Z",
-                                "presence": "present",
-                                "replayed": False,
+                        "runs": [_wire_row(rid) for rid in batch1],
+                        "reports": {
+                            rid: {
+                                "status": "available",
+                                "report": _wire_report(rid, "finished"),
                             }
-                            for rid in ("r-1", "r-2")
-                        ]
+                            for rid in batch1
+                        },
                     },
                 }
             )
-            rep1 = peer2.next_frame()
-            assert rep1["method"] == "run.report"
-            assert rep1["params"] == {"run_id": "r-1"}
+            req2 = peer2.next_frame()
+            assert req2["method"] == "run.list"
+            params2 = cast("dict[str, object]", req2["params"])
+            assert params2["include_report"] is True
+            assert len(cast("list[str]", params2["run_ids"])) == 4
             cancel2.cancel()
             cancel_frame = peer2.next_frame()
             assert cancel_frame["method"] == "$/cancel"
 
         with _drive_in_thread(peer2, drive_report_cancel):
-            outcomes2 = inspect_runs(
-                conn2, ["r-1", "r-2"], include_report=True, cancel=cancel2
-            )
+            outcomes2 = inspect_runs(conn2, ids, include_report=True, cancel=cancel2)
 
-        assert [(o.run_id, o.kind) for o in outcomes2] == [
-            ("r-1", "cancelled"),
-            ("r-2", "cancelled"),
+        assert len(outcomes2) == 260
+        assert outcomes2[0].kind == "inspected"
+        assert outcomes2[0].report is not None
+        assert outcomes2[255].kind == "inspected"
+        assert outcomes2[255].report is not None
+        assert [(o.run_id, o.kind) for o in outcomes2[256:]] == [
+            (f"r-{index:03d}", "cancelled") for index in range(256, 260)
         ]
-        assert isinstance(outcomes2[0].error, CallCancelledError)
-        assert outcomes2[1].error is None
-        assert peer2.written_methods().count("run.report") == 1
+        assert all(isinstance(o.error, CallCancelledError) for o in outcomes2[256:])
+        assert peer2.written_methods().count("run.list") == 2
+        assert peer2.written_methods().count("run.report") == 0
 
 
 def test_sync_stop_runs_cross_thread_cancel_aborts_in_flight() -> None:
@@ -1683,15 +1712,24 @@ def test_sync_selection_closed_connection_and_stateful_cancelled_parity() -> Non
         calls += 1
         return calls >= 2
 
+    two_batch_ids = [f"r-{index:03d}" for index in range(257)]
+
     def drive_single_list() -> None:
         req = peer.next_frame()
         assert req["method"] == "run.list"
+        assert (
+            len(cast("list[str]", cast("dict[str, object]", req["params"])["run_ids"]))
+            == 256
+        )
         peer.reply({"jsonrpc": "2.0", "id": req["id"], "result": {"runs": []}})
 
     with _drive_in_thread(peer, drive_single_list):
-        listed = inspect_runs(conn, ["r-missing"], cancelled=cancel_on_second_call)
-    assert [o.kind for o in listed] == ["cancelled"]
-    assert calls == 2  # Once before run.list, once in _before_report.
+        listed = inspect_runs(conn, two_batch_ids, cancelled=cancel_on_second_call)
+    assert len(listed) == 257
+    assert all(o.kind == "not_found" for o in listed[:256])
+    assert listed[256].kind == "cancelled"
+    assert listed[256].error is None
+    assert calls == 2  # Once before batch 1, once before batch 2.
     assert peer.written_methods().count("run.list") == 1
 
     conn.close()
@@ -1747,6 +1785,352 @@ def test_sync_selection_closed_connection_and_stateful_cancelled_parity() -> Non
     assert stop_exc.value.operation == "open_run"
 
     closed_starts = sel.start(review, conn)
-    assert [o.kind for o in closed_starts] == ["uncertain"]
+    assert [o.kind for o in closed_starts] == ["unsent"]
+    assert closed_starts[0].reason is None
     assert isinstance(closed_starts[0].error, ClosedError)
     assert closed_starts[0].error.operation == "run.start"
+    assert "run.start" not in peer.written_methods()
+
+
+def _build_batched_inspect_fixture() -> list[str]:
+    ids = ["r-corrupt", "r-denied-report", "r-running", "r-missing", "r-absent"]
+    ids.extend(f"r-{index:03d}" for index in range(255))
+    # 260 unique IDs -> 2 batches (256 + 4), plus 3 tail duplicates -> 263 entries.
+    ids.extend(["r-000", "r-corrupt", "r-254"])
+    return ids
+
+
+def _build_batch1_reply(batch_ids: list[str]) -> dict[str, object]:
+    reports: dict[str, object] = {}
+    runs: list[dict[str, object]] = []
+    for run_id in batch_ids:
+        if run_id == "r-absent":
+            continue
+        if run_id == "r-corrupt":
+            reports[run_id] = {
+                "status": "unavailable",
+                "error": {
+                    "code": -32007,
+                    "message": "corrupt run report",
+                    "data": {"code": "run_state_corrupt", "retryable": False},
+                },
+            }
+            runs.append(_wire_row(run_id))
+        elif run_id == "r-denied-report":
+            reports[run_id] = {
+                "status": "unavailable",
+                "error": {
+                    "code": -32002,
+                    "message": "report denied",
+                    "data": {"code": "token_not_authorized", "retryable": False},
+                },
+            }
+            runs.append(_wire_row(run_id))
+        elif run_id == "r-running":
+            runs.append(_wire_row(run_id, lifecycle="running"))
+        elif run_id == "r-missing":
+            runs.append(_wire_row(run_id, presence="missing"))
+        else:
+            reports[run_id] = {
+                "status": "available",
+                "report": _wire_report(run_id, "finished"),
+            }
+            runs.append(_wire_row(run_id))
+    return {"runs": runs, "reports": reports}
+
+
+@pytest.mark.anyio
+async def test_async_inspect_runs_batches_256_dedup_reports_and_cancel() -> None:
+    """Batches >256 deduplicated IDs inline with zero run.report (asyncio + Trio)."""
+    peer = _ScriptedPeer()
+    conn = await _open_client(peer)
+    adapter = _FakeAsyncConnection(conn)
+
+    input_ids = _build_batched_inspect_fixture()
+    assert len(input_ids) == 263
+
+    outcomes: list[InspectRunOutcome] = []
+
+    async def drive_full() -> None:
+        req1 = await peer.next_frame()
+        assert req1["method"] == "run.list"
+        params1 = cast("dict[str, object]", req1["params"])
+        assert params1["include_report"] is True
+        batch1 = cast("list[str]", params1["run_ids"])
+        assert len(batch1) == 256
+        peer.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": req1["id"],
+                "result": _build_batch1_reply(batch1),
+            }
+        )
+
+        req2 = await peer.next_frame()
+        assert req2["method"] == "run.list"
+        params2 = cast("dict[str, object]", req2["params"])
+        assert params2["include_report"] is True
+        batch2 = cast("list[str]", params2["run_ids"])
+        assert len(batch2) == 4
+        peer.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": req2["id"],
+                "result": {
+                    "runs": [_wire_row(rid) for rid in batch2],
+                    "reports": {
+                        rid: {
+                            "status": "available",
+                            "report": _wire_report(rid, "finished"),
+                        }
+                        for rid in batch2
+                    },
+                },
+            }
+        )
+
+    async def run_full() -> None:
+        outcomes.extend(
+            await async_inspect_runs(
+                adapter,  # type: ignore[arg-type]
+                input_ids,
+                include_report=True,
+            )
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(drive_full)
+        group.start_soon(run_full)
+
+    assert len(outcomes) == 263
+    assert outcomes[0].kind == "inspected"
+    assert outcomes[0].run_id == "r-corrupt"
+    assert outcomes[0].report is None
+    assert outcomes[0].error is not None
+    assert getattr(outcomes[0].error, "code", None) == "run_state_corrupt"
+    assert is_engine_reply_error(outcomes[0].error)
+
+    assert outcomes[1].kind == "denied"
+    assert outcomes[1].run_id == "r-denied-report"
+    assert outcomes[1].error is not None
+    assert getattr(outcomes[1].error, "code", None) == "token_not_authorized"
+
+    assert outcomes[2].kind == "inspected"
+    assert outcomes[2].run_id == "r-running"
+    assert outcomes[2].row is not None
+    assert outcomes[2].row.lifecycle == "running"
+    assert outcomes[2].report is None
+    assert outcomes[2].error is None
+
+    assert outcomes[3].kind == "inspected"
+    assert outcomes[3].run_id == "r-missing"
+    assert outcomes[3].row is not None
+    assert outcomes[3].row.presence == "missing"
+    assert outcomes[3].report is None
+
+    assert outcomes[4].kind == "not_found"
+    assert outcomes[4].run_id == "r-absent"
+
+    assert outcomes[5].kind == "inspected"
+    assert outcomes[5].run_id == "r-000"
+    assert outcomes[5].report is not None
+    assert outcomes[5].report.run_id.root == "r-000"
+
+    # Tail duplicates preserve caller order and resolved outcomes across batches.
+    assert outcomes[260].kind == "inspected"
+    assert outcomes[260].run_id == "r-000"
+    assert outcomes[260].report is not None
+    assert outcomes[261].kind == "inspected"
+    assert outcomes[261].run_id == "r-corrupt"
+    assert getattr(outcomes[261].error, "code", None) == "run_state_corrupt"
+    assert outcomes[262].kind == "inspected"
+    assert outcomes[262].run_id == "r-254"
+    assert outcomes[262].report is not None
+    assert outcomes[262].report.run_id.root == "r-254"
+
+    assert [f.get("method") for f in peer.written].count("run.report") == 0
+    assert [f.get("method") for f in peer.written].count("run.list") == 2
+
+    # Between-batch cancellation: batch 1 outcomes survive, batch 2 is never sent.
+    cancel_between = SelectionCancel()
+
+    class _CancelAfterFirstBatch(_FakeAsyncConnection):
+        async def call(
+            self,
+            operation: str,
+            params: Mapping[str, object] | None = None,
+        ) -> object:
+            result = await super().call(operation, params)
+            cancel_between.cancel()
+            return result
+
+    between_outcomes: list[InspectRunOutcome] = []
+
+    async def drive_between() -> None:
+        req = await peer.next_frame()
+        assert req["method"] == "run.list"
+        batch1 = cast("list[str]", cast("dict[str, object]", req["params"])["run_ids"])
+        peer.reply(
+            {
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": _build_batch1_reply(batch1),
+            }
+        )
+
+    async def run_between() -> None:
+        between_outcomes.extend(
+            await async_inspect_runs(
+                _CancelAfterFirstBatch(conn),  # type: ignore[arg-type]
+                input_ids,
+                include_report=True,
+                cancel=cancel_between,
+            )
+        )
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(drive_between)
+        group.start_soon(run_between)
+
+    assert len(between_outcomes) == 263
+    assert between_outcomes[5].kind == "inspected"
+    assert between_outcomes[260].kind == "inspected"
+    assert between_outcomes[261].kind == "inspected"
+    assert all(
+        o.kind == "cancelled" and o.error is None for o in between_outcomes[256:260]
+    )
+    assert between_outcomes[262].kind == "cancelled"
+    assert between_outcomes[262].error is None
+    assert [f.get("method") for f in peer.written].count("run.list") == 3
+    assert [f.get("method") for f in peer.written].count("run.report") == 0
+
+    await peer.aclose()
+    await conn.close()
+
+
+def test_sync_inspect_runs_batches_256_dedup_reports_and_cancel() -> None:
+    """Sync inspect_runs batches >256 deduplicated IDs inline with zero run.report."""
+    peer = _SyncScriptedPeer()
+    input_ids = _build_batched_inspect_fixture()
+
+    with _open_sync_connection(peer) as conn:
+
+        def drive_full() -> None:
+            req1 = peer.next_frame()
+            assert req1["method"] == "run.list"
+            params1 = cast("dict[str, object]", req1["params"])
+            assert params1["include_report"] is True
+            batch1 = cast("list[str]", params1["run_ids"])
+            assert len(batch1) == 256
+            peer.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req1["id"],
+                    "result": _build_batch1_reply(batch1),
+                }
+            )
+            req2 = peer.next_frame()
+            assert req2["method"] == "run.list"
+            params2 = cast("dict[str, object]", req2["params"])
+            assert params2["include_report"] is True
+            batch2 = cast("list[str]", params2["run_ids"])
+            assert len(batch2) == 4
+            peer.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req2["id"],
+                    "result": {
+                        "runs": [_wire_row(rid) for rid in batch2],
+                        "reports": {
+                            rid: {
+                                "status": "available",
+                                "report": _wire_report(rid, "finished"),
+                            }
+                            for rid in batch2
+                        },
+                    },
+                }
+            )
+
+        with _drive_in_thread(peer, drive_full):
+            outcomes = inspect_runs(conn, input_ids, include_report=True)
+
+        assert len(outcomes) == 263
+        assert outcomes[0].kind == "inspected"
+        assert getattr(outcomes[0].error, "code", None) == "run_state_corrupt"
+        assert outcomes[1].kind == "denied"
+        assert outcomes[4].kind == "not_found"
+        assert outcomes[260].kind == "inspected"
+        assert outcomes[260].report is not None
+        assert outcomes[262].kind == "inspected"
+        assert outcomes[262].report is not None
+        assert peer.written_methods().count("run.list") == 2
+        assert peer.written_methods().count("run.report") == 0
+
+
+def test_classify_start_error_uses_local_validation_origin_marker() -> None:
+    """Origin marker classifies local validation cleanly with zero public surface."""
+    # Zero public ADR 0079 surface additions on goodfetch_error.__all__.
+    assert "mark_local_validation" not in GOODFETCH_ERROR_EXPORTS
+    assert "is_local_validation_error" not in GOODFETCH_ERROR_EXPORTS
+
+    local_marked = mark_local_validation(
+        SettingInvalidError("bad timeout", details={"key": "timeout"})
+    )
+    assert "local_validation" not in local_marked.__dict__
+    assert is_local_validation_error(local_marked) is True
+
+    # Preserved across `in_call` copies.
+    copied = in_call(local_marked, "run.start")
+    assert copied is not local_marked
+    assert is_local_validation_error(copied) is True
+    assert classify_start_error(copied, dispatched=False, cancelled=False) == (
+        "unsent",
+        UnsentReason.invalid_input(),
+    )
+
+    # Real Collie pre-send validation sites carry the marker.
+    with pytest.raises(SettingInvalidError) as timeout_exc:
+        timeout_of(timedelta(0), "timeout.navigation")
+    assert is_local_validation_error(timeout_exc.value) is True
+    assert classify_start_error(
+        timeout_exc.value, dispatched=False, cancelled=False
+    ) == ("unsent", UnsentReason.invalid_input())
+
+    sel_err = invalid_selection_params("selection.start", "bad", "fix")
+    assert is_local_validation_error(sel_err) is True
+    assert classify_start_error(sel_err, dispatched=False, cancelled=False) == (
+        "unsent",
+        UnsentReason.invalid_input(),
+    )
+
+    with pytest.raises(ProgramError) as raw_exc:
+        raw_params("run.list", {"_meta": {}}, not_given)
+    assert is_local_validation_error(raw_exc.value) is True
+
+    # Unmarked local error (even with validation-like code) is NOT invalid_input.
+    unmarked = ValueInvalidError("runtime stored value mismatch", details={"key": "k"})
+    assert is_local_validation_error(unmarked) is False
+    assert classify_start_error(unmarked, dispatched=False, cancelled=False) == (
+        "uncertain",
+        None,
+    )
+
+    # Engine reply error preserves engine-reply marker across `in_call` -> refused.
+    from_engine = error_of_reply(
+        {
+            "code": -32001,
+            "message": "engine refused setting",
+            "data": {"code": "setting_invalid", "retryable": False},
+        },
+        ERROR_CLASSES,
+    )
+    assert is_local_validation_error(from_engine) is False
+    assert is_engine_reply_error(from_engine) is True
+    engine_copied = in_call(from_engine, "run.start")
+    assert is_engine_reply_error(engine_copied) is True
+    assert is_local_validation_error(engine_copied) is False
+    assert classify_start_error(engine_copied, dispatched=True, cancelled=False) == (
+        "refused",
+        None,
+    )

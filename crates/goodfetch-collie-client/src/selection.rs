@@ -9,7 +9,7 @@
 mod plan;
 mod start;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -18,7 +18,8 @@ use std::time::Duration;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::needs_you::NeedsYouItem;
 use goodfetch_protocol::run::{
-    Lifecycle, RUN_LIST, RunId, RunIndexRow, RunInstance, RunList, RunListParams, RunReport,
+    Lifecycle, RUN_LIST, RUN_LIST_REPORT_LIMIT, RunId, RunIndexRow, RunInstance, RunList,
+    RunListParams, RunListReport, RunReport,
 };
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -119,9 +120,10 @@ impl SelectionCancel {
 /// Options for inspecting a list of Run IDs ([`inspect_runs`]).
 #[derive(Clone, Debug, Default)]
 pub struct InspectRunsOptions {
-    /// Also read each ended Run's [`RunReport`] through [`RunView::report`].
+    /// Also request each ended Run's stored [`RunReport`] in the batched
+    /// `run.list` calls (ADR 0102).
     pub include_report: bool,
-    /// Cooperative cancellation handle; remaining IDs are classified as
+    /// Cooperative cancellation handle; remaining batches are classified as
     /// [`InspectRunOutcome::Cancelled`] without sending more calls.
     pub cancel: Option<SelectionCancel>,
 }
@@ -396,107 +398,326 @@ pub(crate) async fn race_cancel<T>(
     }
 }
 
-pub(crate) fn inspect_list_failure(
-    run_ids: &[RunId],
-    cancel: Option<&SelectionCancel>,
-    error: &Error,
-) -> Vec<InspectRunOutcome> {
-    if is_cancelled(cancel) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
-            .collect();
+pub(crate) fn dedup_run_ids(run_ids: &[RunId]) -> Vec<RunId> {
+    let mut seen = HashSet::with_capacity(run_ids.len());
+    let mut unique = Vec::with_capacity(run_ids.len());
+    for run_id in run_ids {
+        if seen.insert(run_id) {
+            unique.push(run_id.clone());
+        }
     }
-    if is_authorization_refusal(error) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Denied {
+    unique
+}
+
+struct InspectedRun {
+    row: RunIndexRow,
+    report: Option<Answer<RunReport>>,
+    report_error: Option<Error>,
+}
+
+enum ResolvedInspect {
+    Inspected(Box<InspectedRun>),
+    NotFound,
+    Denied(Error),
+    Cancelled,
+    Failed(Error),
+}
+
+impl ResolvedInspect {
+    fn inspected(
+        row: RunIndexRow,
+        report: Option<Answer<RunReport>>,
+        report_error: Option<Error>,
+    ) -> Self {
+        Self::Inspected(Box::new(InspectedRun {
+            row,
+            report,
+            report_error,
+        }))
+    }
+
+    fn clone_for(&self, run_id: RunId) -> InspectRunOutcome {
+        match self {
+            Self::Inspected(inspected) => InspectRunOutcome::Inspected {
+                run_id,
+                row: inspected.row.clone(),
+                report: inspected.report.clone(),
+                report_error: inspected
+                    .report_error
+                    .as_ref()
+                    .map(Error::clone_without_source),
+            },
+            Self::NotFound => InspectRunOutcome::NotFound { run_id },
+            Self::Denied(error) => InspectRunOutcome::Denied {
                 run_id,
                 error: error.clone_without_source(),
-            })
-            .collect();
+            },
+            Self::Cancelled => InspectRunOutcome::Cancelled { run_id },
+            Self::Failed(error) => InspectRunOutcome::Failed {
+                run_id,
+                error: error.clone_without_source(),
+            },
+        }
     }
-    run_ids
-        .iter()
-        .cloned()
-        .map(|run_id| InspectRunOutcome::Failed {
-            run_id,
-            error: error.clone_without_source(),
-        })
-        .collect()
-}
 
-pub(crate) fn index_rows_by_id(listed: RunList) -> HashMap<RunId, RunIndexRow> {
-    listed
-        .runs
-        .into_iter()
-        .map(|row| (row.run_id.clone(), row))
-        .collect()
-}
-
-pub(crate) fn inspect_step_before_report(
-    run_id: &RunId,
-    cancel: Option<&SelectionCancel>,
-    rows_by_id: &HashMap<RunId, RunIndexRow>,
-    include_report: bool,
-    outcomes: &mut Vec<InspectRunOutcome>,
-) -> Option<RunIndexRow> {
-    if is_cancelled(cancel) {
-        outcomes.push(InspectRunOutcome::Cancelled {
-            run_id: run_id.clone(),
-        });
-        return None;
-    }
-    let Some(row) = rows_by_id.get(run_id).cloned() else {
-        outcomes.push(InspectRunOutcome::NotFound {
-            run_id: run_id.clone(),
-        });
-        return None;
-    };
-    if !include_report || row.lifecycle == Lifecycle::Running {
-        outcomes.push(InspectRunOutcome::Inspected {
-            run_id: run_id.clone(),
-            row,
-            report: None,
-            report_error: None,
-        });
-        return None;
-    }
-    Some(row)
-}
-
-pub(crate) fn classify_inspect_report(
-    run_id: RunId,
-    row: RunIndexRow,
-    cancel: Option<&SelectionCancel>,
-    result: Result<Answer<RunReport>, Error>,
-) -> InspectRunOutcome {
-    match result {
-        Ok(report) => InspectRunOutcome::Inspected {
-            run_id,
-            row,
-            report: Some(report),
-            report_error: None,
-        },
-        Err(report_error) => {
-            if is_cancelled(cancel) {
-                InspectRunOutcome::Cancelled { run_id }
-            } else if is_authorization_refusal(&report_error) {
-                InspectRunOutcome::Denied {
-                    run_id,
-                    error: report_error,
-                }
-            } else {
+    fn into_outcome(self, run_id: RunId) -> InspectRunOutcome {
+        match self {
+            Self::Inspected(inspected) => {
+                let InspectedRun {
+                    row,
+                    report,
+                    report_error,
+                } = *inspected;
                 InspectRunOutcome::Inspected {
                     run_id,
                     row,
-                    report: None,
-                    report_error: Some(report_error),
+                    report,
+                    report_error,
                 }
             }
+            Self::NotFound => InspectRunOutcome::NotFound { run_id },
+            Self::Denied(error) => InspectRunOutcome::Denied { run_id, error },
+            Self::Cancelled => InspectRunOutcome::Cancelled { run_id },
+            Self::Failed(error) => InspectRunOutcome::Failed { run_id, error },
         }
+    }
+}
+
+pub(crate) struct InspectBatchState {
+    resolved: HashMap<RunId, ResolvedInspect>,
+}
+
+impl InspectBatchState {
+    pub(crate) fn new(unique_len: usize) -> Self {
+        Self {
+            resolved: HashMap::with_capacity(unique_len),
+        }
+    }
+
+    pub(crate) fn cancel_remaining(&mut self, remaining: &[RunId]) {
+        for run_id in remaining {
+            self.resolved
+                .insert(run_id.clone(), ResolvedInspect::Cancelled);
+        }
+    }
+
+    pub(crate) fn record_batch_result(
+        &mut self,
+        chunk: &[RunId],
+        remaining_from_chunk: &[RunId],
+        include_report: bool,
+        cancel: Option<&SelectionCancel>,
+        result: Result<Answer<RunList>, Error>,
+    ) -> bool {
+        match result {
+            Ok(listed) => {
+                self.record_batch_ok(chunk, include_report, listed);
+                true
+            }
+            Err(error) => {
+                self.record_batch_err(remaining_from_chunk, cancel, error);
+                false
+            }
+        }
+    }
+
+    fn record_batch_ok(&mut self, chunk: &[RunId], include_report: bool, listed: Answer<RunList>) {
+        let (mut listed, mut raw_list) = listed.into_parts();
+        let mut raw_reports = raw_list
+            .as_object_mut()
+            .and_then(|obj| obj.remove("reports"))
+            .and_then(|val| match val {
+                Value::Object(map) => Some(map),
+                _ => None,
+            });
+        let mut rows_by_id: HashMap<RunId, RunIndexRow> = listed
+            .runs
+            .into_iter()
+            .map(|row| (row.run_id.clone(), row))
+            .collect();
+
+        for run_id in chunk {
+            let Some(row) = rows_by_id.remove(run_id) else {
+                self.resolved
+                    .insert(run_id.clone(), ResolvedInspect::NotFound);
+                continue;
+            };
+            if !include_report || row.lifecycle == Lifecycle::Running {
+                self.resolved
+                    .insert(run_id.clone(), ResolvedInspect::inspected(row, None, None));
+                continue;
+            }
+            let outcome = match listed.reports.remove(run_id) {
+                Some(RunListReport::Available { report }) => {
+                    let raw_report = raw_reports
+                        .as_mut()
+                        .and_then(|map| map.remove(run_id.as_str()))
+                        .and_then(|mut entry| {
+                            entry.as_object_mut().and_then(|obj| obj.remove("report"))
+                        })
+                        .unwrap_or_else(|| serde_json::to_value(&*report).unwrap_or(Value::Null));
+                    ResolvedInspect::inspected(
+                        row,
+                        Some(Answer::from_parts(*report, raw_report)),
+                        None,
+                    )
+                }
+                Some(RunListReport::Unavailable { error }) => {
+                    let decoded = Error::answered(error);
+                    if is_authorization_refusal(&decoded) {
+                        ResolvedInspect::Denied(decoded)
+                    } else {
+                        ResolvedInspect::inspected(row, None, Some(decoded))
+                    }
+                }
+                None => ResolvedInspect::inspected(row, None, None),
+            };
+            self.resolved.insert(run_id.clone(), outcome);
+        }
+    }
+
+    fn record_batch_err(
+        &mut self,
+        remaining: &[RunId],
+        cancel: Option<&SelectionCancel>,
+        error: Error,
+    ) {
+        if is_cancelled(cancel) {
+            self.cancel_remaining(remaining);
+            return;
+        }
+        let denied = is_authorization_refusal(&error);
+        let Some((last, rest)) = remaining.split_last() else {
+            return;
+        };
+        for run_id in rest {
+            let entry = if denied {
+                ResolvedInspect::Denied(error.clone_without_source())
+            } else {
+                ResolvedInspect::Failed(error.clone_without_source())
+            };
+            self.resolved.insert(run_id.clone(), entry);
+        }
+        let last_entry = if denied {
+            ResolvedInspect::Denied(error)
+        } else {
+            ResolvedInspect::Failed(error)
+        };
+        self.resolved.insert(last.clone(), last_entry);
+    }
+
+    pub(crate) fn finish(mut self, run_ids: &[RunId]) -> Vec<InspectRunOutcome> {
+        let mut remaining_counts: HashMap<&RunId, usize> =
+            HashMap::with_capacity(self.resolved.len());
+        for run_id in run_ids {
+            *remaining_counts.entry(run_id).or_insert(0) += 1;
+        }
+        let mut outcomes = Vec::with_capacity(run_ids.len());
+        for run_id in run_ids {
+            let is_last = match remaining_counts.get_mut(run_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(count) => {
+                    *count = 0;
+                    true
+                }
+                None => true,
+            };
+            let outcome = if is_last {
+                match self.resolved.remove(run_id) {
+                    Some(entry) => entry.into_outcome(run_id.clone()),
+                    None => InspectRunOutcome::Cancelled {
+                        run_id: run_id.clone(),
+                    },
+                }
+            } else {
+                match self.resolved.get(run_id) {
+                    Some(entry) => entry.clone_for(run_id.clone()),
+                    None => InspectRunOutcome::Cancelled {
+                        run_id: run_id.clone(),
+                    },
+                }
+            };
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+}
+
+pub(crate) struct InspectBatchPlan {
+    unique: Vec<RunId>,
+    offset: usize,
+    options: InspectRunsOptions,
+    state: InspectBatchState,
+}
+
+impl InspectBatchPlan {
+    pub(crate) fn start(
+        run_ids: &[RunId],
+        options: InspectRunsOptions,
+    ) -> Result<Self, Vec<InspectRunOutcome>> {
+        if run_ids.is_empty() {
+            return Err(Vec::new());
+        }
+        if is_cancelled(options.cancel.as_ref()) {
+            return Err(run_ids
+                .iter()
+                .cloned()
+                .map(|run_id| InspectRunOutcome::Cancelled { run_id })
+                .collect());
+        }
+        let unique = dedup_run_ids(run_ids);
+        let state = InspectBatchState::new(unique.len());
+        Ok(Self {
+            unique,
+            offset: 0,
+            options,
+            state,
+        })
+    }
+
+    pub(crate) fn cancel(&self) -> Option<&SelectionCancel> {
+        self.options.cancel.as_ref()
+    }
+
+    pub(crate) fn next_batch(&mut self) -> Option<RunListParams> {
+        if self.offset >= self.unique.len() {
+            return None;
+        }
+        let remaining = &self.unique[self.offset..];
+        if is_cancelled(self.options.cancel.as_ref()) {
+            self.state.cancel_remaining(remaining);
+            self.offset = self.unique.len();
+            return None;
+        }
+        let end = (self.offset + RUN_LIST_REPORT_LIMIT).min(self.unique.len());
+        let chunk = &self.unique[self.offset..end];
+        Some(RunListParams {
+            run_ids: chunk.to_vec(),
+            include_report: self.options.include_report,
+            ..RunListParams::default()
+        })
+    }
+
+    pub(crate) fn record(&mut self, result: Result<Answer<RunList>, Error>) -> bool {
+        let end = (self.offset + RUN_LIST_REPORT_LIMIT).min(self.unique.len());
+        let remaining = &self.unique[self.offset..];
+        let chunk = &self.unique[self.offset..end];
+        let keep_going = self.state.record_batch_result(
+            chunk,
+            remaining,
+            self.options.include_report,
+            self.options.cancel.as_ref(),
+            result,
+        );
+        self.offset = if keep_going { end } else { self.unique.len() };
+        keep_going
+    }
+
+    pub(crate) fn finish(self, run_ids: &[RunId]) -> Vec<InspectRunOutcome> {
+        self.state.finish(run_ids)
     }
 }
 
@@ -523,70 +744,26 @@ pub(crate) fn classify_stop_outcome(
     }
 }
 
-async fn inspect_runs_with<F, Fut, O>(
+async fn inspect_runs_with<F, Fut>(
     run_ids: &[RunId],
     options: InspectRunsOptions,
-    list_runs: F,
-    open_run: O,
+    mut list_runs: F,
 ) -> Vec<InspectRunOutcome>
 where
-    F: FnOnce(RunListParams) -> Fut,
-    Fut: IntoFuture<Output = Result<RunList, Error>>,
-    O: Fn(&RunId) -> Result<RunView, Error>,
+    F: FnMut(RunListParams) -> Fut,
+    Fut: IntoFuture<Output = Result<Answer<RunList>, Error>>,
 {
-    if run_ids.is_empty() {
-        return Vec::new();
-    }
-    let cancel = options.cancel.as_ref();
-    if is_cancelled(cancel) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
-            .collect();
-    }
-
-    let params = RunListParams {
-        run_ids: run_ids.to_vec(),
-        ..RunListParams::default()
+    let mut plan = match InspectBatchPlan::start(run_ids, options) {
+        Ok(plan) => plan,
+        Err(early) => return early,
     };
-    let listed = match race_cancel(cancel, list_runs(params)).await {
-        Ok(listed) => listed,
-        Err(error) => return inspect_list_failure(run_ids, cancel, &error),
-    };
-
-    let rows_by_id = index_rows_by_id(listed);
-    let mut outcomes = Vec::with_capacity(run_ids.len());
-    for run_id in run_ids {
-        let Some(row) = inspect_step_before_report(
-            run_id,
-            cancel,
-            &rows_by_id,
-            options.include_report,
-            &mut outcomes,
-        ) else {
-            continue;
-        };
-        let view = match open_run(run_id) {
-            Ok(view) => view,
-            Err(error) => {
-                outcomes.push(InspectRunOutcome::Failed {
-                    run_id: run_id.clone(),
-                    error,
-                });
-                continue;
-            }
-        };
-        let report_result = race_cancel(cancel, view.report()).await;
-        outcomes.push(classify_inspect_report(
-            run_id.clone(),
-            row,
-            cancel,
-            report_result,
-        ));
-        view.close();
+    while let Some(params) = plan.next_batch() {
+        let result = race_cancel(plan.cancel(), list_runs(params)).await;
+        if !plan.record(result) {
+            break;
+        }
     }
-    outcomes
+    plan.finish(run_ids)
 }
 
 async fn stop_runs_with<O>(
@@ -627,32 +804,29 @@ where
     outcomes
 }
 
-/// Inspects each Run ID in `run_ids` using an authorized, filter-independent
-/// `run.list` lookup (`run_ids`) — preserving `missing` and `erased` rows and
-/// reporting `lifecycle`, `verdict`, and `completeness` separately with zero
-/// Run starts. Empty input sends zero wire calls.
+/// Inspects each Run ID in `run_ids` using bounded, authorized,
+/// filter-independent `run.list` batches (at most 256 deduplicated IDs per
+/// batch, ADR 0102) — preserving caller order, duplicate IDs, `missing` and
+/// `erased` rows, and reporting `lifecycle`, `verdict`, and `completeness`
+/// separately with zero Run starts and zero `run.report` calls. Empty input
+/// sends zero wire calls.
 ///
 /// # Cancel safety
 ///
-/// Dropping the returned future cancels any in-flight `run.list` or
-/// `run.report` read and discards outcomes already collected for earlier IDs;
-/// no Run state is mutated. Use [`InspectRunsOptions::cancel`] to stop midway
-/// and keep outcomes for completed IDs.
+/// Dropping the returned future cancels any in-flight `run.list` batch and
+/// discards outcomes already collected for earlier batches; no Run state is
+/// mutated. Use [`InspectRunsOptions::cancel`] to stop between or during
+/// batches and keep outcomes for completed batches.
 pub async fn inspect_runs(
     connection: &impl Connection,
     run_ids: &[RunId],
     options: InspectRunsOptions,
 ) -> Vec<InspectRunOutcome> {
-    inspect_runs_with(
-        run_ids,
-        options,
-        |params| async move {
-            let value = serde_json::to_value(params).map_err(Error::shape)?;
-            let raw: Value = connection.call(RUN_LIST.name).params(value).await?;
-            serde_json::from_value(raw).map_err(Error::shape)
-        },
-        |run_id| connection.open_run(run_id),
-    )
+    inspect_runs_with(run_ids, options, |params| async move {
+        let value = serde_json::to_value(params).map_err(Error::shape)?;
+        let raw: Value = connection.call(RUN_LIST.name).params(value).await?;
+        serde_json::from_value(raw).map_err(Error::shape)
+    })
     .await
 }
 
@@ -698,21 +872,18 @@ impl ClientConnection {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future cancels any in-flight `run.list` or
-    /// `run.report` read and discards outcomes collected for earlier IDs; no
-    /// Run state is mutated. Use [`InspectRunsOptions::cancel`] to stop midway
-    /// and retain outcomes.
+    /// Dropping the returned future cancels any in-flight `run.list` batch and
+    /// discards outcomes already collected for earlier batches; no Run state is
+    /// mutated. Use [`InspectRunsOptions::cancel`] to stop between or during
+    /// batches and retain outcomes for completed batches.
     pub async fn inspect_runs(
         &self,
         run_ids: &[RunId],
         options: InspectRunsOptions,
     ) -> Vec<InspectRunOutcome> {
-        inspect_runs_with(
-            run_ids,
-            options,
-            |params| self.call::<RunList>(RUN_LIST.name, &params),
-            |run_id| self.open_run(run_id),
-        )
+        inspect_runs_with(run_ids, options, |params| {
+            self.call::<Answer<RunList>>(RUN_LIST.name, &params)
+        })
         .await
     }
 
@@ -822,11 +993,14 @@ mod tests {
 
     #[test]
     fn duplicate_run_ids_in_inspect_both_resolve_to_row() {
-        use std::collections::HashMap;
+        use std::collections::BTreeMap;
         use std::time::SystemTime;
 
         use goodfetch_protocol::catalog::Product;
-        use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, Tags};
+        use goodfetch_protocol::run::{
+            Lifecycle, Presence, RunId, RunIndexRow, RunKind, RunList, Tags,
+        };
+        use serde_json::json;
 
         let run_id = RunId::parse("run-dup").unwrap();
         let row = RunIndexRow {
@@ -848,21 +1022,117 @@ mod tests {
             run_instance: None,
         };
         assert_eq!(row.presence, Presence::Present);
-        let rows_by_id = HashMap::from([(run_id.clone(), row)]);
-        let mut outcomes = Vec::new();
-        assert!(
-            super::inspect_step_before_report(&run_id, None, &rows_by_id, false, &mut outcomes)
-                .is_none()
+        let input = [run_id.clone(), run_id.clone()];
+        let unique = super::dedup_run_ids(&input);
+        assert_eq!(unique.len(), 1);
+        let mut state = super::InspectBatchState::new(unique.len());
+        let listed = crate::answer::Answer::from_parts(
+            RunList {
+                runs: vec![row],
+                reports: BTreeMap::new(),
+            },
+            json!({}),
         );
-        assert!(
-            super::inspect_step_before_report(&run_id, None, &rows_by_id, false, &mut outcomes)
-                .is_none()
-        );
+        assert!(state.record_batch_result(&unique, &unique, false, None, Ok(listed)));
+        let outcomes = state.finish(&input);
         assert_eq!(outcomes.len(), 2);
         assert!(
             outcomes
                 .iter()
                 .all(|outcome| matches!(outcome, super::InspectRunOutcome::Inspected { .. }))
+        );
+    }
+
+    #[test]
+    fn inspect_runs_with_cancels_between_batches_without_sending_batch_2() {
+        use std::collections::BTreeMap;
+        use std::time::SystemTime;
+
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::run::{
+            Lifecycle, Presence, RUN_LIST_REPORT_LIMIT, RunId, RunIndexRow, RunKind, RunList, Tags,
+        };
+        use serde_json::json;
+
+        struct CancelOnDrop(Option<SelectionCancel>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if let Some(cancel) = self.0.take() {
+                    cancel.cancel();
+                }
+            }
+        }
+
+        let mut input = Vec::with_capacity(RUN_LIST_REPORT_LIMIT + 4);
+        for i in 0..(RUN_LIST_REPORT_LIMIT + 4) {
+            input.push(RunId::parse(&format!("run-{i:03}")).unwrap());
+        }
+        let cancel = SelectionCancel::new();
+        let cancel_after_first = cancel.clone();
+        let mut batches_sent = 0usize;
+
+        let outcomes = goodfetch_test_support::runtime().block_on(super::inspect_runs_with(
+            &input,
+            super::InspectRunsOptions::new()
+                .include_report(true)
+                .cancel(cancel),
+            |params| {
+                batches_sent += 1;
+                assert!(params.include_report);
+                assert_eq!(params.run_ids.len(), RUN_LIST_REPORT_LIMIT);
+                let runs = params
+                    .run_ids
+                    .iter()
+                    .map(|run_id| RunIndexRow {
+                        run_id: run_id.clone(),
+                        location: format!("runs/{run_id}"),
+                        kind: RunKind::Collie,
+                        needs: Product::Collie,
+                        tags: Tags::default(),
+                        lifecycle: Lifecycle::Running,
+                        verdict: None,
+                        completeness: None,
+                        started_at: SystemTime::UNIX_EPOCH,
+                        ended_at: None,
+                        owner: None,
+                        presence: Presence::Present,
+                        progress_message: None,
+                        stop_reason: None,
+                        replayed: false,
+                        run_instance: None,
+                    })
+                    .collect();
+                let guard = CancelOnDrop(Some(cancel_after_first.clone()));
+                async move {
+                    let _guard = guard;
+                    Ok(crate::answer::Answer::from_parts(
+                        RunList {
+                            runs,
+                            reports: BTreeMap::new(),
+                        },
+                        json!({}),
+                    ))
+                }
+            },
+        ));
+
+        assert_eq!(
+            batches_sent, 1,
+            "cancel between batches must not send batch 2"
+        );
+        assert_eq!(outcomes.len(), RUN_LIST_REPORT_LIMIT + 4);
+        assert!(matches!(
+            &outcomes[0],
+            super::InspectRunOutcome::Inspected { .. }
+        ));
+        assert!(matches!(
+            &outcomes[RUN_LIST_REPORT_LIMIT - 1],
+            super::InspectRunOutcome::Inspected { .. }
+        ));
+        assert!(
+            outcomes[RUN_LIST_REPORT_LIMIT..]
+                .iter()
+                .all(|outcome| matches!(outcome, super::InspectRunOutcome::Cancelled { .. }))
         );
     }
 }

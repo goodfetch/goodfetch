@@ -1791,10 +1791,7 @@ async fn webhook_sink_enforces_no_private_endpoints() {
     let probe_err = blocked_sink
         .probe(&run)
         .expect_err("private webhook must fail probe under no_private_endpoints");
-    assert_eq!(
-        blocked_sink.map_failure(probe_err).egress_rule(),
-        Some(EgressRule::PrivateAddress)
-    );
+    assert_eq!(probe_err.egress_rule(), Some(EgressRule::PrivateAddress));
     let batch = Batch {
         run: run.clone(),
         dataset: "pages".to_owned(),

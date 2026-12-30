@@ -6,13 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use goodfetch_engine::CallContext;
+use goodfetch_engine::admission::SecondCopies;
 use goodfetch_engine::governor::Permit;
+use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HttpFrom, HttpTier,
-    KeptResponsesConfig, LocalSource, PooledSession, ReservedSend, RunHandOver, RunTier,
-    TierChoice, UntouchedDemand, UntouchedReaders,
+    AttemptBytes, ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver,
+    HandOverInputs, HttpFrom, HttpTier, KeptResponsesConfig, LocalSource, PooledSession,
+    ReservedSend, RobotsTxtFetch, RunHandOver, RunTier, TierChoice, UntouchedDemand,
+    UntouchedReaders,
 };
 use goodfetch_frontier::lastmod_trust::TrustThresholds;
 use goodfetch_frontier::revisit::SiteHintSwitches;
@@ -31,12 +34,14 @@ use goodfetch_protocol::foxhound::continuous::{
     RevisitOnUnchanged, RevisitPolicy, SITEMAP_NEWS_DEFAULT_INITIAL_MS,
     SITEMAP_NEWS_DEFAULT_MAX_MS, SITEMAP_NEWS_DEFAULT_MIN_MS,
 };
+use goodfetch_protocol::foxhound::crawl::CRAWL_CONTENT_TYPES;
 use goodfetch_protocol::foxhound::fetch::{
-    DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_BACKEND, FETCH_KEPT_RESPONSES_MAX_SIZE,
+    DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_BACKEND, FETCH_ENCODING, FETCH_KEPT_RESPONSES_MAX_SIZE,
     FETCH_KEPT_RESPONSES_URLS, FetchTier, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{CLEAN_UP_FOLLOW_LATEST, CONSENT_HANDLING};
 use goodfetch_session_pool::{PoolSettings, SendsFrom};
@@ -57,6 +62,129 @@ use crate::run_state::{Asking, Chosen, Drawing, Drawn, DrawnSession, Local, RunS
 use crate::tier_choice::{AttemptPlan, ForcedWallTest};
 use crate::tier_race::Raced;
 use crate::work_items::Leased;
+
+/// Resolves the non-empty kept-responses config for `label` over the Run's
+/// compiled config (ADR 0110).
+fn resolve_kept_config(
+    run_kept: &KeptResponsesConfig,
+    label_kept: &BTreeMap<String, KeptResponsesConfig>,
+    label: &str,
+) -> Option<KeptResponsesConfig> {
+    let config = label_kept.get(label).unwrap_or(run_kept);
+    (!config.is_empty()).then(|| config.clone())
+}
+
+struct HandOverParts<'a> {
+    of_run: std::sync::Arc<RunHandOver>,
+    crawl_request: String,
+    lease_epoch: u64,
+    domain_key: String,
+    second_copies: SecondCopies,
+    lease: std::sync::Arc<dyn LeaseCheck>,
+    fetch_admission: FetchAdmission,
+    reserved_send: ReservedSend,
+    label: &'a str,
+    labels: &'a labels::Declared,
+    run_encoding: Option<&'a str>,
+    run_content_types: &'a ContentTypes,
+    untouched: std::sync::Arc<UntouchedReaders>,
+    kept_config: Option<KeptResponsesConfig>,
+    warc: Option<goodfetch_fetch_tier::WarcCapture>,
+    site_files: Option<RobotsTxtFetch>,
+    conditional_revisit: Option<ConditionalRevisit>,
+    attempt_bytes: AttemptBytes,
+}
+
+/// Canonical per-attempt [`HandOver`] builder shared between live crawl
+/// delivery ([`Fetching::prepare`]) and single-attempt test execution
+/// ([`single_attempt_hand_over`]) (Spec #5186, #5194).
+fn build_hand_over(parts: HandOverParts<'_>) -> std::sync::Arc<HandOver> {
+    let overrides =
+        parts
+            .labels
+            .hand_over_settings(parts.label, parts.run_encoding, parts.run_content_types);
+    let handle_statuses = parts
+        .labels
+        .handle_statuses(parts.label, &parts.of_run.following.handled);
+    std::sync::Arc::new(HandOver::new(HandOverInputs {
+        of_run: parts.of_run,
+        crawl_request: parts.crawl_request,
+        lease_epoch: parts.lease_epoch,
+        domain_key: parts.domain_key,
+        second_copies: parts.second_copies,
+        lease: parts.lease,
+        fetch_admission: parts.fetch_admission,
+        reserved_send: parts.reserved_send,
+        page_check: overrides.page_check,
+        extractor: overrides.extractor,
+        encoding: overrides.encoding,
+        content_types: overrides.content_types,
+        handle_statuses,
+        untouched: parts.untouched,
+        kept_config: parts.kept_config,
+        warc: parts.warc,
+        site_files: parts.site_files,
+        conditional_revisit: parts.conditional_revisit,
+        label_settings: overrides.label_settings,
+        attempt_bytes: parts.attempt_bytes,
+    }))
+}
+
+/// Inputs for building a canonical single-attempt [`HandOver`] for
+/// `crawl.run_handler` and `crawl.run_hook` (Spec #5186, #5194).
+pub(crate) struct SingleAttemptHandOverArgs<'a> {
+    pub(crate) run: &'a CrawlRun,
+    pub(crate) of_run: std::sync::Arc<RunHandOver>,
+    pub(crate) settings: &'a Resolved,
+    pub(crate) labels: &'a labels::Declared,
+    pub(crate) label: &'a str,
+    pub(crate) request_id: &'a str,
+    pub(crate) lease_epoch: u64,
+    pub(crate) url: &'a str,
+    pub(crate) second_copies: SecondCopies,
+    pub(crate) lease: std::sync::Arc<dyn LeaseCheck>,
+    pub(crate) secret_headers: BTreeMap<String, SecretHeader>,
+}
+
+/// Builds a canonical [`HandOver`] for a single-attempt test call using the
+/// same domain-key, untouched-page, kept-responses, and Label-override
+/// builders as live Crawl delivery (Spec #5186, #5194).
+pub(crate) fn single_attempt_hand_over(
+    args: SingleAttemptHandOverArgs<'_>,
+) -> std::sync::Arc<HandOver> {
+    let domain_key = args.of_run.keys.key(args.url);
+    let untouched = Untouched::of(args.run, args.labels, None);
+    let (run_kept, label_kept) = kept_responses_for_run(args.settings, args.labels);
+    let kept_config = resolve_kept_config(&run_kept, &label_kept, args.label);
+    let run_encoding = args.settings.get::<Option<&str>>(&FETCH_ENCODING);
+    let run_content_types =
+        ContentTypes::of(args.settings.value(&CRAWL_CONTENT_TYPES)).unwrap_or_default();
+    let attempt_bytes = args.of_run.pending_bytes.attempt();
+    let mut hand_over = build_hand_over(HandOverParts {
+        of_run: args.of_run,
+        crawl_request: args.request_id.to_owned(),
+        lease_epoch: args.lease_epoch,
+        domain_key,
+        second_copies: args.second_copies,
+        lease: args.lease,
+        fetch_admission: FetchAdmission::default(),
+        reserved_send: ReservedSend::default(),
+        label: args.label,
+        labels: args.labels,
+        run_encoding,
+        run_content_types: &run_content_types,
+        untouched: std::sync::Arc::clone(untouched.of_label(args.label)),
+        kept_config,
+        warc: None,
+        site_files: None,
+        conditional_revisit: None,
+        attempt_bytes,
+    });
+    if !args.secret_headers.is_empty() {
+        hand_over = std::sync::Arc::new(hand_over.with_secret_headers(args.secret_headers));
+    }
+    hand_over
+}
 
 /// Compiles `fetch.kept_responses.*` for the Run and each declared Label once
 /// at crawl start (ADRs 0110 and 0140).
@@ -598,12 +726,7 @@ impl Fetching {
         };
         let admission = FetchAdmission::holding(permit);
         let watch = Watch::new(self.run.identity().metrics());
-        let overrides = self.labels.hand_over_settings(
-            label,
-            self.run_encoding.as_deref(),
-            &self.run_content_types,
-        );
-        let hand_over = std::sync::Arc::new(HandOver {
+        let hand_over = build_hand_over(HandOverParts {
             of_run: std::sync::Arc::clone(&self.of_run),
             crawl_request: request.id.clone(),
             lease_epoch: leased.lease_epoch,
@@ -620,26 +743,16 @@ impl Fetching {
             ),
             fetch_admission: admission.clone(),
             reserved_send,
-            page_check: overrides.page_check,
-            extractor: overrides.extractor,
-            encoding: overrides.encoding,
-            content_types: overrides.content_types,
-            handle_statuses: self
-                .labels
-                .handle_statuses(label, &self.of_run.following.handled),
+            label,
+            labels: &self.labels,
+            run_encoding: self.run_encoding.as_deref(),
+            run_content_types: &self.run_content_types,
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
-            capture: None,
             kept_config: self.kept_config_for(label),
-            kept_responses: None,
             warc: tiering.warc().cloned(),
             site_files: reader.as_ref().map(HttpTier::robots_txt_fetch),
             conditional_revisit: revisit.conditional,
-            label_settings: overrides.label_settings,
-            secret_headers: BTreeMap::new(),
-            browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
-            browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
             attempt_bytes,
-            navigation_cancelled: None,
         });
         let handling = self.handling(label, hand_over);
         PreparedAttempt {
@@ -682,11 +795,7 @@ impl Fetching {
     }
 
     fn kept_config_for(&self, label: &str) -> Option<KeptResponsesConfig> {
-        let config = self
-            .label_kept_responses
-            .get(label)
-            .unwrap_or(&self.run_kept_responses);
-        (!config.is_empty()).then(|| config.clone())
+        resolve_kept_config(&self.run_kept_responses, &self.label_kept_responses, label)
     }
 
     /// The Run's HTTP tier as the pool Session `session`, holding `local`,

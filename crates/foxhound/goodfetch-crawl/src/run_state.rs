@@ -537,6 +537,8 @@ pub(crate) struct RunState {
     /// waits for the loop.
     tally: Arc<Tally>,
     stored: Stored,
+    /// Exclusive fence mutator for this crawl's `Invariants` (#5204).
+    fences: crate::invariants::ActorFences,
     /// Its pending work items as the run file's readers may not see them
     /// yet, and every one whole while they fit within the Run's memory
     /// budget (#2169).
@@ -636,15 +638,19 @@ impl OutcomeWriter {
 pub(crate) type Claim = Pin<Box<dyn Future<Output = Result<Vec<String>, ChargeError>> + Send>>;
 
 impl RunState {
-    pub(crate) fn owned(
+    pub(crate) fn try_owned(
         admission: Admission,
         pool: SessionPool,
         choices: TierChoices,
         (tally, whole, revisits): Opening,
         stored: Stored,
         owner: goodfetch_engine::sync::StateOwner,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, &'static str> {
+        let fences = stored
+            .invariants()
+            .claim_actor_fences()
+            .ok_or("delivery actor fence control already claimed for this crawl")?;
+        Ok(Self {
             admission,
             pool,
             browser_holds: HashMap::new(),
@@ -653,6 +659,7 @@ impl RunState {
             latencies: Latencies::default(),
             tally: Arc::new(tally),
             stored,
+            fences,
             kept: Kept::new(whole),
             revisits: RevisitTracker::from_opened(revisits),
             claims: crate::sync::AsyncMutex::owned(FuturesUnordered::new(), owner),
@@ -660,7 +667,7 @@ impl RunState {
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),
             analysis_budget: AnalysisBudget::unlimited(),
-        }
+        })
     }
 
     /// Configures the Run's pending-analysis byte budget from `pending`.
@@ -862,7 +869,7 @@ impl RunState {
     /// Applies any pending post-ack drained-domain tally decrements queued on
     /// `Invariants` after `commit_drained_domain` deleted source rows (#4475).
     pub(crate) fn apply_drained_tally_deltas(&mut self) {
-        let deltas = self.stored.invariants().take_drained_tally_deltas();
+        let deltas = self.fences.take_drained_tally_deltas();
         if deltas.is_empty() {
             return;
         }

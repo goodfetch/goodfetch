@@ -22,19 +22,35 @@ from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ClosedError,
     ProgramError,
+    SchemaValidatorFailedError,
 )
 from goodfetch_collie_client.generated.models import (
     Asked,
     FormatsRequest,
     MarkdownFormat,
 )
+from goodfetch_collie_client.goodfetch_error import is_local_validation_error
 from goodfetch_collie_client.selection import (
     DispatchDecision,
     SelectionCancel,
     UnsentReason,
+    classify_start_error,
 )
-from goodfetch_foxhound.crawl import AsyncCrawl, AsyncCrawlContext, Crawl, CrawlContext
+from goodfetch_foxhound._crawl_core import DatasetRecord, check_startable, read_record
+from goodfetch_foxhound.crawl import (
+    AsyncCrawl,
+    AsyncCrawlContext,
+    Crawl,
+    CrawlContext,
+    seed,
+)
 from goodfetch_foxhound.crawl_run import CrawlRun
+from goodfetch_foxhound.generated.errors import (
+    CrawlNotImportableError,
+    LabelUnhandledError,
+    LabelUnknownError,
+    RecordInvalidError,
+)
 from goodfetch_foxhound.generated.models import (
     CrawlExtraction,
     RequestSeed,
@@ -47,6 +63,8 @@ from goodfetch_foxhound.selection import (
     StartCrawlSelectionOptions,
 )
 from goodfetch_foxhound.testing import connect_over
+from goodfetch_foxhound.workers import prepare_workers
+from pydantic import BaseModel, field_validator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
@@ -657,14 +675,19 @@ def test_sync_crawl_selection_closed_foxhound_translates_loop_stopped() -> None:
     assert callable_cancelled[0].error is None
 
     outcomes = sel.start(review, foxhound)
-    assert [o.kind for o in outcomes] == ["uncertain"]
+    assert [o.kind for o in outcomes] == ["unsent"]
+    assert outcomes[0].reason is None
     assert isinstance(outcomes[0].error, ClosedError)
     assert outcomes[0].error.operation == "crawl.start"
+    assert peer.written_methods() == ["hello"]
 
 
-def test_sync_crawl_selection_emits_crawl_start_experimental_warning() -> None:
-    """Sync CrawlSelection preserves `crawl.start` ExperimentalWarning via markers."""
-    script = """
+def _run_crawl_selection_warning_probe(
+    settings_json: str | None = None,
+) -> dict[str, object]:
+    """Starts one sync CrawlSelection in a fresh process and reports warnings."""
+    settings_arg = "None" if settings_json is None else settings_json
+    script = f"""
 import json, math, warnings
 import anyio
 from anyio.abc import ByteStream
@@ -682,7 +705,7 @@ class Peer(ByteStream):
     def __init__(self):
         self._s, self._r = anyio.create_memory_object_stream(math.inf)
     def _reply(self, req_id, result):
-        line = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\\n"
+        line = json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": result}}) + "\\n"
         self._s.send_nowait(line.encode())
     async def receive(self, max_bytes=65536):
         try:
@@ -694,23 +717,23 @@ class Peer(ByteStream):
             f = json.loads(line)
             m = f.get("method")
             if m == "hello":
-                self._reply(f["id"], {
+                self._reply(f["id"], {{
                     "protocol_version": "0.1",
                     "product": "foxhound",
                     "product_version": "0.0.0",
                     "engine_instance": "0123456789abcdef",
-                })
+                }})
             elif m == "crawl.start":
-                self._reply(f["id"], {
+                self._reply(f["id"], {{
                     "run_id": f["params"]["run_id"],
                     "lifecycle": "running",
                     "started_at": "2026-12-01T09:00:00Z",
                     "started_as": "new",
                     "needs": "foxhound",
                     "seeds": [],
-                })
+                }})
             elif m == "bye":
-                self._reply(f["id"], {})
+                self._reply(f["id"], {{}})
                 self._s.close()
     async def send_eof(self):
         self._s.close()
@@ -723,6 +746,7 @@ sel.add(SelectedCrawlSpec.create(
     CrawlExtraction(formats=FormatsRequest(markdown=MarkdownFormat(Asked(True)))),
     seeds=[RequestSeed(url="https://example.test/warn", label="page")],
     detached=True,
+    settings={settings_arg},
 ))
 review = sel.review()
 with warnings.catch_warnings(record=True) as heard:
@@ -730,7 +754,12 @@ with warnings.catch_warnings(record=True) as heard:
     with connect_over(Peer()) as fh:
         outcomes = sel.start(review, fh)
 exp = [str(w.message) for w in heard if issubclass(w.category, ExperimentalWarning)]
-print(json.dumps({"kinds": [o.kind for o in outcomes], "warnings": exp}))
+dep = [str(w.message) for w in heard if issubclass(w.category, DeprecationWarning)]
+print(json.dumps({{
+    "kinds": [o.kind for o in outcomes],
+    "experimental": exp,
+    "deprecated": dep,
+}}))
 """
     completed = subprocess.run(
         [sys.executable, "-c", script],
@@ -739,7 +768,114 @@ print(json.dumps({"kinds": [o.kind for o in outcomes], "warnings": exp}))
         check=True,
         timeout=30,
     )
-    payload = cast("dict[str, object]", json.loads(completed.stdout))
+    return cast("dict[str, object]", json.loads(completed.stdout))
+
+
+def test_sync_crawl_selection_emits_crawl_start_experimental_warning() -> None:
+    """Sync CrawlSelection preserves `crawl.start` ExperimentalWarning via markers."""
+    payload = _run_crawl_selection_warning_probe()
     assert payload["kinds"] == ["started"]
-    warn_msgs = cast("list[str]", payload["warnings"])
+    warn_msgs = cast("list[str]", payload["experimental"])
     assert any("`crawl.start`" in msg for msg in warn_msgs)
+
+
+def test_sync_crawl_selection_emits_deprecated_settings_warning() -> None:
+    """Sync CrawlSelection preserves deprecated-Settings DeprecationWarning."""
+    payload = _run_crawl_selection_warning_probe('{"sample": {"echo_repeats": 3}}')
+    assert payload["kinds"] == ["started"]
+    dep_msgs = cast("list[str]", payload["deprecated"])
+    assert any("`sample.echo_repeats`" in msg for msg in dep_msgs)
+
+
+def test_foxhound_pre_send_validation_errors_classify_as_unsent_invalid_input() -> None:
+    """Foxhound pre-send errors carry origin marker -> unsent(invalid_input)."""
+    # 1. `label_unhandled`
+    unhandled_crawl = Crawl()
+    unhandled_crawl.label("unhandled")
+    with pytest.raises(LabelUnhandledError) as unhandled_exc:
+        check_startable(
+            unhandled_crawl,
+            [RequestSeed(url="https://example.test/", label="unhandled")],
+        )
+    assert is_local_validation_error(unhandled_exc.value) is True
+    assert classify_start_error(
+        unhandled_exc.value, dispatched=False, cancelled=False
+    ) == ("unsent", UnsentReason.invalid_input())
+
+    # 2. `label_unknown`
+    handled_crawl = _sync_crawl()
+    with pytest.raises(LabelUnknownError) as unknown_exc:
+        check_startable(
+            handled_crawl,
+            [RequestSeed(url="https://example.test/", label="missing")],
+        )
+    assert is_local_validation_error(unknown_exc.value) is True
+    assert classify_start_error(
+        unknown_exc.value, dispatched=False, cancelled=False
+    ) == ("unsent", UnsentReason.invalid_input())
+
+    # 3. `crawl_not_importable` (both code-free and local-scope Crawl)
+    with pytest.raises(CrawlNotImportableError) as code_free_exc:
+        prepare_workers(None, 2)
+    assert is_local_validation_error(code_free_exc.value) is True
+    assert classify_start_error(
+        code_free_exc.value, dispatched=False, cancelled=False
+    ) == ("unsent", UnsentReason.invalid_input())
+
+    with pytest.raises(CrawlNotImportableError) as local_exc:
+        prepare_workers(handled_crawl, 2)
+    assert is_local_validation_error(local_exc.value) is True
+    assert classify_start_error(local_exc.value, dispatched=False, cancelled=False) == (
+        "unsent",
+        UnsentReason.invalid_input(),
+    )
+
+    # 4. Post-read record decode (`read_record`) is NOT marked as pre-send validation.
+    class _Item(BaseModel):
+        count: int
+
+    schema_crawl = Crawl()
+    items = schema_crawl.dataset("items", schema=_Item)
+    bad_record = DatasetRecord[object].model_construct(
+        number=1,
+        value={"count": "not-an-int"},
+    )
+    with pytest.raises(RecordInvalidError) as read_exc:
+        read_record(items, bad_record)
+    assert is_local_validation_error(read_exc.value) is False
+
+    # 5. Throwing Seed Payload schema validator -> pre-send `unsent(invalid_input)`,
+    #    while post-read Record decode with a throwing validator stays unmarked.
+    class _ThrowingPayload(BaseModel):
+        value: str
+
+        @field_validator("value")
+        @classmethod
+        def _explode(cls, value: str) -> str:
+            message = f"validator bug on {value}"
+            raise RuntimeError(message)
+
+    payload_crawl = Crawl()
+    payload_label = payload_crawl.label("payload_page", payload=_ThrowingPayload)
+    with pytest.raises(SchemaValidatorFailedError) as payload_exc:
+        seed(
+            "https://example.test/seed",
+            payload_label,
+            payload=_ThrowingPayload.model_construct(value="boom"),
+        )
+    assert is_local_validation_error(payload_exc.value) is True
+    assert classify_start_error(
+        payload_exc.value, dispatched=False, cancelled=False
+    ) == ("unsent", UnsentReason.invalid_input())
+
+    throwing_items = payload_crawl.dataset("throwing_items", schema=_ThrowingPayload)
+    raw_throwing = DatasetRecord[object].model_construct(
+        number=1,
+        value={"value": "boom"},
+    )
+    with pytest.raises(SchemaValidatorFailedError) as decode_exc:
+        read_record(throwing_items, raw_throwing)
+    assert is_local_validation_error(decode_exc.value) is False
+    assert classify_start_error(
+        decode_exc.value, dispatched=False, cancelled=False
+    ) == ("uncertain", None)

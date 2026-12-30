@@ -10,20 +10,34 @@ included; Rust's `Response` and TypeScript's are its twins.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import contextlib
+import functools
+import hashlib
+import math
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+import anyio
 import anyio.to_thread
 
 from goodfetch_collie_client import _decoding
+from goodfetch_collie_client._file_saving import CHUNKS_AHEAD
+from goodfetch_collie_client._framing import object_members
+from goodfetch_collie_client._rpc import CallDeadline
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import (
+    BodyNotFoundError,
     BodyUnavailableError,
     ResponseNotJSONError,
 )
 from goodfetch_collie_client.markers import warn_experimental
+from goodfetch_collie_client.portal import call_sync
 
 if TYPE_CHECKING:
+    from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated import models
     from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
     from goodfetch_collie_client.json_values import JSONValue
@@ -31,7 +45,12 @@ if TYPE_CHECKING:
 __all__ = ["AsyncResponse", "Response"]
 
 _BODY = "response.body"
+_PAGE_BODY = "page.body"
 _TIMEOUT = "timeout.wait"
+_STRICT_BASE64 = re.compile(
+    r"^(?:[A-Za-z0-9+/]{4})*"
+    r"(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"
+)
 
 
 class _ResponseHead:
@@ -137,6 +156,199 @@ def _read(handle: models.BodyHandle) -> bytes:
     return body
 
 
+def _sole_failure(failures: BaseExceptionGroup[BaseException]) -> BaseException:
+    """Returns the lone leaf failure of `failures`, or `failures` if multiple."""
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [failures]
+    while pending:
+        failure = pending.pop()
+        if isinstance(failure, BaseExceptionGroup):
+            group = cast("BaseExceptionGroup[BaseException]", failure)
+            pending.extend(group.exceptions)
+        else:
+            leaves.append(failure)
+    return leaves[0] if len(leaves) == 1 else failures
+
+
+async def _stream_remote_body(
+    connection: ClientConnection,
+    handle: models.BodyHandle,
+) -> bytes:
+    """Streams a remote `BodyHandle` via `page.body` under `$/credit` (ADR 0024).
+
+    Never touches the local filesystem. Validates every incoming `$/chunk`
+    incrementally (`offset == len(buf)`, strict Base64, and
+    `len(buf) + len(decoded) <= handle.size`), sending `$/cancel` immediately
+    and raising `BodyUnavailableError` on any violation without buffering past
+    `handle.size`. On completion verifies `len(buf) == handle.size`,
+    `PageBodyRead.size == handle.size`, and lowercase hex SHA-256 against
+    `handle.body`.
+    """
+    raw_size = cast("object", handle.size)
+    if isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
+        raise BodyUnavailableError(
+            f"response body handle declared invalid size {raw_size!r}"
+        )
+    declared_size = raw_size
+    buf = bytearray()
+    chunk_error: BodyUnavailableError | None = None
+    call_id: list[int] = []
+    call_sent = anyio.Event()
+    credit_send, credit_recv = anyio.create_memory_object_stream[None](math.inf)
+    stream_scope = anyio.CancelScope()
+
+    def fail_chunk(message: str, cause: BaseException | None = None) -> None:
+        nonlocal chunk_error
+        if chunk_error is not None:
+            return
+        err = BodyUnavailableError(message)
+        if cause is not None:
+            err.__cause__ = cause
+        chunk_error = err
+        stream_scope.cancel()
+        credit_send.close()
+
+    def notified(notification: str, chunk: object) -> None:
+        if notification != "$/chunk" or chunk_error is not None:
+            return
+        members = object_members(chunk)
+        if members is None:
+            fail_chunk("received malformed `$/chunk` notification for response body")
+            return
+        offset = members.get("offset")
+        data = members.get("data")
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or not isinstance(data, str)
+        ):
+            fail_chunk("received `$/chunk` with invalid `offset` or `data`")
+            return
+        if offset != len(buf):
+            fail_chunk(
+                f"response body chunk offset {offset} does not match "
+                f"received length {len(buf)}"
+            )
+            return
+        remaining = declared_size - len(buf)
+        if data:
+            if len(data) % 4 != 0:
+                fail_chunk("response body chunk contains invalid Base64")
+                return
+            padding = 2 if data.endswith("==") else 1 if data.endswith("=") else 0
+            if (len(data) // 4) * 3 - padding > remaining:
+                fail_chunk(
+                    f"response body chunk would exceed declared size {declared_size}"
+                )
+                return
+            if _STRICT_BASE64.fullmatch(data) is None:
+                fail_chunk("response body chunk contains invalid Base64")
+                return
+            try:
+                decoded = base64.b64decode(data, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                fail_chunk(
+                    f"response body chunk contains invalid Base64: {exc}",
+                    cause=exc,
+                )
+                return
+            if len(decoded) > remaining:
+                fail_chunk(
+                    f"response body chunk would exceed declared size {declared_size}"
+                )
+                return
+            buf.extend(decoded)
+        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            credit_send.send_nowait(None)
+
+    def sent(message_id: int) -> None:
+        call_id.append(message_id)
+        call_sent.set()
+
+    async def grant_credits() -> None:
+        await call_sent.wait()
+        if chunk_error is not None:
+            return
+        await connection.notify("$/credit", {"id": call_id[0], "credits": CHUNKS_AHEAD})
+        async with credit_recv:
+            async for _ in credit_recv:
+                if chunk_error is not None:
+                    return
+                await connection.notify("$/credit", {"id": call_id[0], "credits": 1})
+
+    params: dict[str, object] = {
+        "run_id": handle.run_id.root,
+        "body": handle.body,
+    }
+
+    async def make_call() -> object:
+        stream_result: object = None
+        try:
+            with stream_scope:
+                stream_result = await connection.stream(
+                    _PAGE_BODY,
+                    params,
+                    notified,
+                    sent=sent,
+                    deadline=CallDeadline(_TIMEOUT, None, rewrite_timeout_param=False),
+                )
+        except Exception:
+            if chunk_error is not None:
+                raise chunk_error from None
+            raise
+        finally:
+            credit_send.close()
+        if chunk_error is not None:
+            raise chunk_error
+        return stream_result
+
+    result: object = None
+    failed: BaseException | None = None
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(grant_credits)
+            result = await make_call()
+            group.cancel_scope.cancel()
+    except BaseExceptionGroup as failures:
+        failed = _sole_failure(failures)
+    if chunk_error is not None:
+        raise chunk_error
+    if failed is not None:
+        if isinstance(failed, BodyNotFoundError):
+            raise BodyUnavailableError(
+                str(failed),
+                operation=failed.operation,
+                call_id=failed.call_id,
+                run_id=failed.run_id,
+                fix=failed.fix,
+            ) from failed
+        raise failed
+
+    if len(buf) != declared_size:
+        raise BodyUnavailableError(
+            f"response body stream ended after {len(buf)} bytes "
+            f"where handle declared {declared_size}"
+        )
+    members = object_members(result)
+    reported_size = None if members is None else members.get("size")
+    if (
+        isinstance(reported_size, bool)
+        or not isinstance(reported_size, int)
+        or reported_size != declared_size
+    ):
+        raise BodyUnavailableError(
+            f"response body stream reported size {reported_size!r} "
+            f"where handle declared {declared_size}"
+        )
+    actual_digest = hashlib.sha256(buf).hexdigest()
+    if actual_digest != handle.body:
+        raise BodyUnavailableError(
+            f"response body SHA-256 digest {actual_digest} "
+            f"does not match handle digest {handle.body}"
+        )
+    return bytes(buf)
+
+
 class AsyncResponse(_ResponseHead):
     """The response a page's request got, in the async API.
 
@@ -159,6 +371,10 @@ class AsyncResponse(_ResponseHead):
             _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
         )
         handle = result_of(models.BodyHandle, answer)
+        if self._host.connection.engine.kind == "remote":
+            return await _stream_remote_body(
+                self._host.connection, handle
+            ), handle.encoding
         return await anyio.to_thread.run_sync(_read, handle), handle.encoding
 
     async def body(self) -> bytes:
@@ -176,6 +392,10 @@ class AsyncResponse(_ResponseHead):
         call on the page does.
 
         Experimental: outside semver until it is promoted (ADR 0030).
+
+        Reads a page body by its handle, for a Client that cannot read the
+        handle's file: sends the body in `$/chunk` notifications of at most 64
+        KiB, one per credit granted with `$/credit`, then answers its size.
 
         It answers its body's bytes, as the server sent them once their
         content coding is undone, read through that handle.
@@ -251,6 +471,13 @@ class Response(_ResponseHead):
             _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
         )
         handle = result_of(models.BodyHandle, answer)
+        if self._host.connection.engine.kind == "remote":
+            body = call_sync(
+                self._host.loop,
+                _PAGE_BODY,
+                functools.partial(_stream_remote_body, self._host.connection, handle),
+            )
+            return body, handle.encoding
         return _read(handle), handle.encoding
 
     def body(self) -> bytes:
@@ -268,6 +495,10 @@ class Response(_ResponseHead):
         call on the page does.
 
         Experimental: outside semver until it is promoted (ADR 0030).
+
+        Reads a page body by its handle, for a Client that cannot read the
+        handle's file: sends the body in `$/chunk` notifications of at most 64
+        KiB, one per credit granted with `$/credit`, then answers its size.
 
         It answers its body's bytes, as the server sent them once their
         content coding is undone, read through that handle.

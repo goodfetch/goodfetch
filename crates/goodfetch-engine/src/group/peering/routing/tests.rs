@@ -29,10 +29,12 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
-use super::super::loopback::{self, Lead, clock_at, identity, now, opened_store};
-use super::super::{PeerServices, Peering, ask_lead};
+use super::super::loopback::{
+    self, Lead, LoopbackPeerServices, clock_at, identity, now, opened_store,
+};
+use super::super::{Peering, ask_lead};
 use super::{LIVE_VIEW_TOKEN_TTL, LiveViewTokens};
 use crate::engine_context::{
     EventsRoute, ForwardedCall, LiveViewRoute, LocalDispatcher, RoutedCall,
@@ -226,7 +228,7 @@ async fn spawn_member(
     lead: &Lead,
     name: &str,
     clock: crate::clock::Clock,
-    services: PeerServices,
+    services: LoopbackPeerServices,
 ) -> PeerNode {
     let env = TestEnv::new();
     let store = opened_store(&env);
@@ -252,6 +254,7 @@ async fn spawn_member(
         )
         .unwrap(),
     );
+    peering.set_self_peer(Arc::downgrade(&peering));
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     PeerNode {
@@ -292,10 +295,10 @@ async fn lead_with_index(clock: crate::clock::Clock) -> (Lead, RunIndex, Arc<Tas
         None,
         Arc::clone(&owner),
     );
-    let services = PeerServices {
+    let services = LoopbackPeerServices {
         run_index: Some(run_index.clone()),
         owner: Some(Arc::clone(&owner)),
-        ..PeerServices::default()
+        ..LoopbackPeerServices::default()
     };
     let lead =
         loopback::lead_with_services(clock, now() + Duration::from_hours(12), services).await;
@@ -338,14 +341,15 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
         let disp_b = RecordingDispatcher::new("member-b");
         let disp_c = RecordingDispatcher::new("member-c");
 
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
         let member_b = spawn_member(
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -353,9 +357,9 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
             &lead,
             "member-c",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_c) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -385,7 +389,7 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
 
         member_b
             .peering
-            .mark_run_moved(&run_id, Some("member-c".to_owned()));
+            .mark_run_moved(&run_id, Some("member-c".to_owned()), None);
         lead_index
             .write(index_row(run_id.as_str(), "member-c"))
             .await
@@ -405,7 +409,7 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
         assert_eq!(disp_c.count(), 1);
         assert_eq!(disp_c.traceparents(), vec![Some(traceparent.to_owned())]);
 
-        member_c.peering.mark_run_moved(&run_id, None);
+        member_c.peering.mark_run_moved(&run_id, None, None);
         let err = member_a
             .peering
             .route_unary_call(call, Some(run_id), None)
@@ -700,9 +704,9 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             &lead,
             "member-a",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 owner: Some(Arc::clone(&member_a_owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -719,9 +723,9 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 live_view: Some(lv_b),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -746,10 +750,10 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             &lead,
             "member-c",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 events: Some(events_c.clone()),
                 live_view: Some(lv_c),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -802,7 +806,8 @@ fn lead_lookup_routes_lead_owned_daemon_run() {
     goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
 
         let lead_run = RunId::parse("run-on-lead").unwrap();
         let mut lead_row = index_row(lead_run.as_str(), "lead");
@@ -836,7 +841,8 @@ fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
     goodfetch_test_support::real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
 
         let lead_run = RunId::parse("run-on-lead-moved").unwrap();
         let mut lead_row = index_row(lead_run.as_str(), "lead");
@@ -845,7 +851,7 @@ fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
         )));
         lead_index.write(lead_row).await.unwrap();
         lead.peering
-            .mark_run_moved(&lead_run, Some("member-b".to_owned()));
+            .mark_run_moved(&lead_run, Some("member-b".to_owned()), None);
 
         let looked_up = member_a
             .peering
@@ -878,14 +884,15 @@ fn placed_run_start_caches_engine_generated_run_id_route() {
             "member-b",
             json!({ "run_id": generated_run.as_str(), "served_by": "member-b" }),
         );
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
         let member_b = spawn_member(
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -947,14 +954,15 @@ fn placed_run_start_error_reply_does_not_cache_route() {
             "member-b",
             json!({ "code": -32000, "message": "limit reached" }),
         );
-        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
         let member_b = spawn_member(
             &lead,
             "member-b",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -1055,9 +1063,9 @@ domains = ["example.com"]
             &lead,
             "member-a",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -1111,9 +1119,9 @@ fn unreachable_group_member_dials_emit_group_member_unreachable() {
             &lead,
             "member-a",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 owner: Some(Arc::clone(&member_a_owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -1232,10 +1240,10 @@ fn live_view_redirect_token_is_single_use_session_scoped_and_expires_after_one_m
     ));
 }
 
-async fn report_member_advertise(
+async fn report_member_headroom(
     member: &PeerNode,
     name: &str,
-    url: Option<&str>,
+    advertise_url: Option<&str>,
     clock: crate::clock::Clock,
 ) {
     let kept = store::identity(&member.peering.store)
@@ -1257,7 +1265,7 @@ async fn report_member_advertise(
             ready: true,
         },
         capabilities: MemberCapabilities {
-            advertise_url: url.map(str::to_owned),
+            advertise_url: advertise_url.map(str::to_owned),
             product_version: identity().product_version,
             ..MemberCapabilities::default()
         },
@@ -1267,6 +1275,449 @@ async fn report_member_advertise(
         ask_lead(&kept, clock, timeout, GROUP_HEADROOM_REPORT, &report)
             .await
             .unwrap();
+}
+
+/// `verify_local_run_ownership` resolves `run_moved.advertise_url` via live
+/// Lead Daemon lookup on both Lead and follower Group members, and emits
+/// explicit `advertise_url: None` (never stale cached data) when the Lead
+/// Daemon confirms the owning Group member lacks `daemon.advertise_url` or
+/// left the Daemon group (ADR 0055).
+///
+/// Covers: `story:3-109`, `story:3-110`
+#[test]
+fn verify_local_run_ownership_resolves_live_advertise_url_and_clears_stale_when_departed_or_unadvertised()
+ {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
+        let member_b =
+            spawn_member(&lead, "member-b", clock, LoopbackPeerServices::default()).await;
+        let member_c =
+            spawn_member(&lead, "member-c", clock, LoopbackPeerServices::default()).await;
+
+        report_member_headroom(
+            &member_b,
+            "member-b",
+            Some("https://member-b-live.example.test"),
+            clock,
+        )
+        .await;
+        report_member_headroom(&member_c, "member-c", None, clock).await;
+
+        // 1. Live Lead lookup overrides stale MovedRuns advertise_url on both follower and Lead.
+        let run_b = RunId::parse("run-moved-live-b").unwrap();
+        lead_index
+            .write(index_row(run_b.as_str(), "member-b"))
+            .await
+            .unwrap();
+        member_a.peering.mark_run_moved(
+            &run_b,
+            Some("member-b".to_owned()),
+            Some("https://stale-b.example.test".to_owned()),
+        );
+
+        let err_follower = member_a
+            .peering
+            .verify_local_run_ownership(&run_b)
+            .await
+            .expect_err("follower must answer run_moved");
+        assert_eq!(err_follower.code(), RUN_MOVED.name);
+        let details = err_follower.details().unwrap();
+        assert_eq!(details.get("owner"), Some(&json!("member-b")));
+        assert_eq!(
+            details.get("advertise_url"),
+            Some(&json!("https://member-b-live.example.test"))
+        );
+
+        let err_lead = lead
+            .peering
+            .verify_local_run_ownership(&run_b)
+            .await
+            .expect_err("lead must answer run_moved for member-b's run");
+        assert_eq!(err_lead.code(), RUN_MOVED.name);
+        let details = err_lead.details().unwrap();
+        assert_eq!(details.get("owner"), Some(&json!("member-b")));
+        assert_eq!(
+            details.get("advertise_url"),
+            Some(&json!("https://member-b-live.example.test"))
+        );
+
+        // 2. Owner with no `daemon.advertise_url`: explicit None even with stale cache + MovedRuns.
+        let run_c = RunId::parse("run-moved-unadvertised-c").unwrap();
+        lead_index
+            .write(index_row(run_c.as_str(), "member-c"))
+            .await
+            .unwrap();
+        member_a.peering.mark_run_moved(
+            &run_c,
+            Some("member-c".to_owned()),
+            Some("https://stale-c.example.test".to_owned()),
+        );
+        member_a.peering.route_cache.insert_run(
+            run_c.clone(),
+            goodfetch_protocol::group::MemberRoute {
+                member: "member-c".to_owned(),
+                peer_address: member_c.peer_address.clone(),
+                advertise_url: Some("https://cached-stale-c.example.test".to_owned()),
+            },
+        );
+
+        let err_unadv = member_a
+            .peering
+            .verify_local_run_ownership(&run_c)
+            .await
+            .expect_err("follower must answer run_moved");
+        assert_eq!(err_unadv.code(), RUN_MOVED.name);
+        let details = err_unadv.details().unwrap();
+        assert_eq!(details.get("owner"), Some(&json!("member-c")));
+        assert_eq!(
+            details.get("advertise_url"),
+            None,
+            "unadvertised owner must emit explicit None rather than stale cached URL: {details:?}"
+        );
+
+        let err_lead_unadv = lead
+            .peering
+            .verify_local_run_ownership(&run_c)
+            .await
+            .expect_err("lead must answer run_moved");
+        assert_eq!(err_lead_unadv.code(), RUN_MOVED.name);
+        assert_eq!(err_lead_unadv.details().unwrap().get("advertise_url"), None);
+
+        // 3. Owning Group member left the Daemon group: explicit None even with stale cache + MovedRuns.
+        let _ = store::revoke(&lead.peering.store, "member-b".to_owned(), now())
+            .await
+            .unwrap();
+        lead.peering.directory.remove("member-b");
+        member_a.peering.route_cache.insert_run(
+            run_b.clone(),
+            goodfetch_protocol::group::MemberRoute {
+                member: "member-b".to_owned(),
+                peer_address: member_b.peer_address.clone(),
+                advertise_url: Some("https://cached-stale-b.example.test".to_owned()),
+            },
+        );
+
+        let err_departed = member_a
+            .peering
+            .verify_local_run_ownership(&run_b)
+            .await
+            .expect_err("follower must answer run_moved for departed owner");
+        assert_eq!(err_departed.code(), RUN_MOVED.name);
+        assert_eq!(
+            err_departed.details().unwrap().get("advertise_url"),
+            None,
+            "departed owner must emit explicit None rather than stale URL"
+        );
+
+        let err_lead_departed = lead
+            .peering
+            .verify_local_run_ownership(&run_b)
+            .await
+            .expect_err("lead must answer run_moved for departed owner");
+        assert_eq!(err_lead_departed.code(), RUN_MOVED.name);
+        assert_eq!(
+            err_lead_departed.details().unwrap().get("owner"),
+            Some(&json!("member-b"))
+        );
+        assert_eq!(
+            err_lead_departed.details().unwrap().get("advertise_url"),
+            None
+        );
+
+        drop((member_a, member_b, member_c));
+        lead_owner.stop().await;
+    });
+}
+
+/// When the Lead Daemon is unreachable, `verify_local_run_ownership` never
+/// masks `run_moved` behind `lead_unreachable` and falls back to `route_cache`
+/// or `MovedRuns` for `advertise_url` (ADR 0055).
+///
+/// Covers: `story:3-109`, `story:3-110`
+#[test]
+fn verify_local_run_ownership_falls_back_to_cache_and_moved_runs_when_lead_unreachable() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, _lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a_env = TestEnv::new();
+        let member_a_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let member_a_index = RunIndex::of(
+            member_a_env.home().join("run-index.sqlite"),
+            &identity().product_version,
+            None,
+            Arc::clone(&member_a_owner),
+        );
+        let member_a = spawn_member(
+            &lead,
+            "member-a",
+            clock,
+            LoopbackPeerServices {
+                run_index: Some(member_a_index.clone()),
+                owner: Some(Arc::clone(&member_a_owner)),
+                ..LoopbackPeerServices::default()
+            },
+        )
+        .await;
+
+        let run_moved = RunId::parse("run-moved-offline-fallback").unwrap();
+        member_a.peering.mark_run_moved(
+            &run_moved,
+            Some("member-b".to_owned()),
+            Some("https://moved-fallback.example.test".to_owned()),
+        );
+
+        let run_cached = RunId::parse("run-cached-offline-fallback").unwrap();
+        member_a_index
+            .write(index_row(run_cached.as_str(), "member-b"))
+            .await
+            .unwrap();
+        member_a.peering.route_cache.insert_run(
+            run_cached.clone(),
+            goodfetch_protocol::group::MemberRoute {
+                member: "member-b".to_owned(),
+                peer_address: "127.0.0.1:9999".to_owned(),
+                advertise_url: Some("https://cached-fallback.example.test".to_owned()),
+            },
+        );
+
+        // Shut down Lead Daemon so peer lookups fail with `group_lead_unreachable`.
+        drop(lead);
+        lead_owner.stop().await;
+
+        let err_moved = member_a
+            .peering
+            .verify_local_run_ownership(&run_moved)
+            .await
+            .expect_err("must still return run_moved when Lead is unreachable");
+        assert_eq!(err_moved.code(), RUN_MOVED.name);
+        let details = err_moved.details().unwrap();
+        assert_eq!(details.get("owner"), Some(&json!("member-b")));
+        assert_eq!(
+            details.get("advertise_url"),
+            Some(&json!("https://moved-fallback.example.test"))
+        );
+
+        let err_cached = member_a
+            .peering
+            .verify_local_run_ownership(&run_cached)
+            .await
+            .expect_err("must still return run_moved from run_index when Lead is unreachable");
+        assert_eq!(err_cached.code(), RUN_MOVED.name);
+        let details = err_cached.details().unwrap();
+        assert_eq!(details.get("owner"), Some(&json!("member-b")));
+        assert_eq!(
+            details.get("advertise_url"),
+            Some(&json!("https://cached-fallback.example.test"))
+        );
+
+        drop(member_a);
+        member_a_owner.stop().await;
+    });
+}
+
+/// `verify_streaming_run_ownership` returns `run_moved` carrying the live
+/// `advertise_url` for remote-owned Runs, explicit `advertise_url: None` when
+/// the owner has no `daemon.advertise_url` or leaves the group, `Ok(())` for
+/// unknown Runs (letting local execution answer `run_not_found`), and
+/// fast-paths locally owned Runs with zero network round trips (ADR 0055).
+///
+/// Covers: `story:3-109`, `story:3-110`
+#[test]
+fn verify_streaming_run_ownership_answers_run_moved_for_remote_runs_and_fast_paths_local_runs() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a_env = TestEnv::new();
+        let member_a_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let member_a_index = RunIndex::of(
+            member_a_env.home().join("run-index.sqlite"),
+            &identity().product_version,
+            None,
+            Arc::clone(&member_a_owner),
+        );
+        let member_a = spawn_member(
+            &lead,
+            "member-a",
+            clock,
+            LoopbackPeerServices {
+                run_index: Some(member_a_index.clone()),
+                owner: Some(Arc::clone(&member_a_owner)),
+                ..LoopbackPeerServices::default()
+            },
+        )
+        .await;
+        let member_b =
+            spawn_member(&lead, "member-b", clock, LoopbackPeerServices::default()).await;
+        let member_c =
+            spawn_member(&lead, "member-c", clock, LoopbackPeerServices::default()).await;
+
+        report_member_headroom(&member_b, "member-b", Some("ws://127.0.0.1:9443"), clock).await;
+        report_member_headroom(&member_c, "member-c", None, clock).await;
+
+        let run_b = RunId::parse("run-stream-on-b").unwrap();
+        let run_c = RunId::parse("run-stream-on-c").unwrap();
+        let run_local = RunId::parse("run-stream-local-a").unwrap();
+        let run_missing = RunId::parse("run-stream-missing").unwrap();
+        lead_index
+            .write(index_row(run_b.as_str(), "member-b"))
+            .await
+            .unwrap();
+        lead_index
+            .write(index_row(run_c.as_str(), "member-c"))
+            .await
+            .unwrap();
+        member_a_index
+            .write(index_row(run_local.as_str(), "member-a"))
+            .await
+            .unwrap();
+
+        // Remote advertised owner: follower and Lead emit run_moved with advertise_url.
+        for (label, peering) in [("follower", &member_a.peering), ("lead", &lead.peering)] {
+            let err = peering
+                .verify_streaming_run_ownership(&run_b)
+                .await
+                .expect_err("remote streaming run must answer run_moved");
+            assert_eq!(err.code(), RUN_MOVED.name, "{label}");
+            let details = err.details().unwrap();
+            assert_eq!(details.get("owner"), Some(&json!("member-b")), "{label}");
+            assert_eq!(
+                details.get("advertise_url"),
+                Some(&json!("ws://127.0.0.1:9443")),
+                "{label}"
+            );
+        }
+
+        // Remote owner without advertise_url: run_moved with advertise_url: None.
+        for (label, peering) in [("follower", &member_a.peering), ("lead", &lead.peering)] {
+            let err = peering
+                .verify_streaming_run_ownership(&run_c)
+                .await
+                .expect_err("unadvertised remote streaming run must answer run_moved");
+            assert_eq!(err.code(), RUN_MOVED.name, "{label}");
+            let details = err.details().unwrap();
+            assert_eq!(details.get("owner"), Some(&json!("member-c")), "{label}");
+            assert_eq!(details.get("advertise_url"), None, "{label}");
+        }
+
+        // Unknown Run passes ownership check so local execution returns run_not_found.
+        assert!(
+            member_a
+                .peering
+                .verify_streaming_run_ownership(&run_missing)
+                .await
+                .is_ok()
+        );
+        assert!(
+            lead.peering
+                .verify_streaming_run_ownership(&run_missing)
+                .await
+                .is_ok()
+        );
+
+        // Departed owner: both follower (with cached route) and Lead emit run_moved with advertise_url: None.
+        let _ = store::revoke(&lead.peering.store, "member-b".to_owned(), now())
+            .await
+            .unwrap();
+        lead.peering.directory.remove("member-b");
+        for (label, peering) in [("follower", &member_a.peering), ("lead", &lead.peering)] {
+            let err = peering
+                .verify_streaming_run_ownership(&run_b)
+                .await
+                .expect_err("departed owner must still answer run_moved, not run_not_found");
+            assert_eq!(err.code(), RUN_MOVED.name, "{label}");
+            assert_eq!(err.details().unwrap().get("advertise_url"), None, "{label}");
+        }
+
+        // Locally owned Run fast-paths with zero network round trips even when Lead is down.
+        drop((lead, member_b, member_c));
+        lead_owner.stop().await;
+        assert!(
+            member_a
+                .peering
+                .verify_streaming_run_ownership(&run_local)
+                .await
+                .is_ok(),
+            "locally owned Run must pass with zero Lead round trips"
+        );
+
+        drop(member_a);
+        member_a_owner.stop().await;
+    });
+}
+
+/// Reporting headroom with a new or changed `daemon.advertise_url` refreshes
+/// already-cached `RouteCache` entries so `route_events_for` switches from
+/// `Forward` to `Redirect`, and `on_member_removed` invalidates cached Run and
+/// Session routes for that member (ADR 0055).
+///
+/// Covers: `story:3-106`, `story:3-109`
+#[test]
+fn headroom_report_refreshes_cached_advertise_url_and_member_removal_invalidates_route_cache() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+        let member_b =
+            spawn_member(&lead, "member-b", clock, LoopbackPeerServices::default()).await;
+
+        let run_id = RunId::parse("run-stale-adv-cache").unwrap();
+        let session_id = SessionId(format!("{run_id}.session-1"));
+        lead_index
+            .write(index_row(run_id.as_str(), "member-b"))
+            .await
+            .unwrap();
+
+        // Simulate a Run placed on `member-b` before its first headroom report
+        // delivered `daemon.advertise_url`.
+        let pre_heartbeat = goodfetch_protocol::group::MemberRoute {
+            member: "member-b".to_owned(),
+            peer_address: member_b.peer_address.clone(),
+            advertise_url: None,
+        };
+        lead.peering
+            .route_cache
+            .insert_run(run_id.clone(), pre_heartbeat.clone());
+        lead.peering
+            .route_cache
+            .insert_session(session_id.clone(), pre_heartbeat);
+
+        assert!(
+            matches!(
+                lead.peering.route_events_for(&run_id).await.unwrap(),
+                EventsRoute::Forward { ref owner, .. } if owner == "member-b"
+            ),
+            "before headroom report, unadvertised owner forwards over peer link"
+        );
+
+        report_member_headroom(&member_b, "member-b", Some("ws://127.0.0.1:9455"), clock).await;
+
+        assert!(
+            matches!(
+                lead.peering.route_events_for(&run_id).await.unwrap(),
+                EventsRoute::Redirect { ref url, ref owner }
+                    if url == "ws://127.0.0.1:9455" && owner == "member-b"
+            ),
+            "headroom report must refresh cached advertise_url so route_events_for redirects"
+        );
+
+        lead.peering.on_member_removed("member-b");
+        assert!(
+            lead.peering.route_cache.get_run(&run_id).is_none(),
+            "on_member_removed must invalidate cached Run routes for the removed member"
+        );
+        assert!(
+            lead.peering.route_cache.get_session(&session_id).is_none(),
+            "on_member_removed must invalidate cached Session routes for the removed member"
+        );
+
+        drop((lead, member_b));
+        lead_owner.stop().await;
+    });
 }
 
 async fn assert_live_view_redirect_retry_once(
@@ -1298,7 +1749,7 @@ async fn assert_live_view_redirect_retry_once(
         .unwrap();
     member_b
         .peering
-        .mark_run_moved(run_redirect, Some("member-c".to_owned()));
+        .mark_run_moved(run_redirect, Some("member-c".to_owned()), None);
 
     let retried = member_a
         .peering
@@ -1316,7 +1767,7 @@ async fn assert_live_view_redirect_retry_once(
         clock.wall()
     ));
 
-    member_c.peering.mark_run_moved(run_redirect, None);
+    member_c.peering.mark_run_moved(run_redirect, None, None);
     let Err(err) = member_a.peering.route_live_view_for(session_redirect).await else {
         panic!("second run_moved must stop after 1 retry");
     };
@@ -1332,15 +1783,15 @@ async fn assert_live_view_relay_retry_once(
     session_relay: &SessionId,
     clock: crate::clock::Clock,
 ) {
-    report_member_advertise(member_b, "member-b", None, clock).await;
-    report_member_advertise(member_c, "member-c", None, clock).await;
+    report_member_headroom(member_b, "member-b", None, clock).await;
+    report_member_headroom(member_c, "member-c", None, clock).await;
     lead_index
         .write(index_row(run_relay.as_str(), "member-c"))
         .await
         .unwrap();
     member_b
         .peering
-        .mark_run_moved(run_relay, Some("member-c".to_owned()));
+        .mark_run_moved(run_relay, Some("member-c".to_owned()), None);
 
     let screen = LiveViewScreen {
         width: 640,
@@ -1369,7 +1820,7 @@ async fn assert_live_view_relay_retry_once(
     ));
     drop(relay);
 
-    member_c.peering.mark_run_moved(run_relay, None);
+    member_c.peering.mark_run_moved(run_relay, None, None);
     let Err(relay_err) = member_a
         .peering
         .open_live_view_relay_stream(
@@ -1399,7 +1850,7 @@ async fn assert_events_forward_retry_once(
         .unwrap();
     member_b
         .peering
-        .mark_run_moved(run_events, Some("member-c".to_owned()));
+        .mark_run_moved(run_events, Some("member-c".to_owned()), None);
     let mut ev_rx = member_a
         .peering
         .forward_events_stream(
@@ -1430,7 +1881,7 @@ async fn assert_events_forward_retry_once(
     assert_eq!(batch[0].event, "run.axes_changed");
     drop(ev_rx);
 
-    member_c.peering.mark_run_moved(run_events, None);
+    member_c.peering.mark_run_moved(run_events, None, None);
     let ev_err = member_a
         .peering
         .forward_events_stream(
@@ -1472,10 +1923,10 @@ async fn spawn_stream_member(
         lead,
         name,
         clock,
-        PeerServices {
+        LoopbackPeerServices {
             events: Some(events.clone()),
             live_view: Some(lv),
-            ..PeerServices::default()
+            ..LoopbackPeerServices::default()
         },
     )
     .await;
@@ -1498,9 +1949,9 @@ fn live_view_and_event_streams_retry_once_on_run_moved() {
             &lead,
             "member-a",
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 owner: Some(Arc::clone(&member_a_owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .await;
@@ -1517,14 +1968,14 @@ fn live_view_and_event_streams_retry_once_on_run_moved() {
         let (member_c, events_c, lv_owner_c, events_owner_c) =
             spawn_stream_member(&lead, "member-c", &sessions, clock).await;
 
-        report_member_advertise(
+        report_member_headroom(
             &member_b,
             "member-b",
             Some("https://member-b.example.test"),
             clock,
         )
         .await;
-        report_member_advertise(
+        report_member_headroom(
             &member_c,
             "member-c",
             Some("https://member-c.example.test"),
@@ -1567,6 +2018,185 @@ fn live_view_and_event_streams_retry_once_on_run_moved() {
         lv_owner_b.stop().await;
         lv_owner_c.stop().await;
         member_a_owner.stop().await;
+        lead_owner.stop().await;
+    });
+}
+
+struct GatedDispatcher {
+    member: String,
+    entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+    release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl LocalDispatcher for GatedDispatcher {
+    fn dispatch(&self, call: ForwardedCall) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+        let member = self.member.clone();
+        let entered_tx = self.entered_tx.lock().take();
+        let release_rx = self.release_rx.lock().take();
+        Box::pin(async move {
+            if let Some(tx) = entered_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx {
+                let _ = rx.await;
+            }
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": call.id,
+                "result": {
+                    "served_by": member,
+                    "method": call.method,
+                }
+            });
+            let mut out = serde_json::to_vec(&payload).unwrap();
+            out.push(b'\n');
+            out
+        })
+    }
+}
+
+/// Forwarded unary calls bound only peer link opening (TLS handshake and
+/// request send) by `peer_opening_timeout`, so a live remote peer's execution
+/// can outlast the default 10 s opening timeout and still return its reply.
+#[test]
+fn forwarded_unary_call_outlasts_peer_opening_timeout() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated_dispatcher = Arc::new(GatedDispatcher {
+            member: "member-b".to_owned(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let member_b = spawn_member(
+            &lead,
+            "member-b",
+            clock,
+            LoopbackPeerServices {
+                local_dispatcher: Some(gated_dispatcher as Arc<dyn LocalDispatcher>),
+                ..LoopbackPeerServices::default()
+            },
+        )
+        .await;
+
+        let slow_run = RunId::parse("run-slow-forward").unwrap();
+        lead_index
+            .write(index_row(slow_run.as_str(), "member-b"))
+            .await
+            .unwrap();
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa09c902b7-01";
+        let slow_call = sample_progress_call(&slow_run, traceparent);
+
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let peering_a = Arc::clone(&member_a.peering);
+        owner.spawn(async move {
+            let outcome = peering_a
+                .route_unary_call(slow_call, Some(slow_run), None)
+                .await;
+            let _ = outcome_tx.send(outcome);
+        });
+
+        entered_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        release_tx.send(()).unwrap();
+
+        let RoutedCall::Forwarded(bytes) = outcome_rx
+            .await
+            .unwrap()
+            .expect("forwarded unary call whose remote dispatcher outlasts peer_opening_timeout must succeed")
+        else {
+            panic!("expected forwarded response from member-b");
+        };
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["result"]["served_by"], "member-b");
+
+        drop(member_b);
+        drop(member_a);
+        owner.stop().await;
+        lead_owner.stop().await;
+    });
+}
+
+/// Forwarded unary calls still fail with `group_member_unreachable` once the
+/// default 10 s `peer_opening_timeout` elapses while the remote peer stalls
+/// during the TLS handshake.
+#[test]
+fn forwarded_unary_call_fails_within_peer_opening_timeout_when_handshake_stalls() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
+
+        // Stall accepted TCP connections without completing the TLS handshake,
+        // signaling once `member-a` opens TCP to `stall_addr` (after `ask_lead`
+        // completed under real time).
+        let stalling = listen_peer("127.0.0.1:0").await.unwrap();
+        let stall_addr = stalling.local_address().unwrap().to_string();
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let stall_owner = owner.part("stall");
+        let stall_token = stall_owner.token().clone();
+        stall_owner.spawn(async move {
+            tokio::select! {
+                () = stall_token.cancelled() => {}
+                accepted = stalling.accept() => {
+                    if let Ok(_stream) = accepted {
+                        let _ = accepted_tx.send(());
+                        stall_token.cancelled().await;
+                    }
+                }
+            }
+        });
+        let (_, stall_cert) = lead.member("member-stalled", now() + Duration::from_hours(12));
+        lead.admit_at("member-stalled", &stall_addr, stall_cert)
+            .await;
+
+        let stalled_run = RunId::parse("run-stalled-handshake").unwrap();
+        lead_index
+            .write(index_row(stalled_run.as_str(), "member-stalled"))
+            .await
+            .unwrap();
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa09c902b7-01";
+        let stalled_call = sample_progress_call(&stalled_run, traceparent);
+
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let peering_a = Arc::clone(&member_a.peering);
+        owner.spawn(async move {
+            let outcome = peering_a
+                .route_unary_call(stalled_call, Some(stalled_run), None)
+                .await;
+            let _ = outcome_tx.send(outcome);
+        });
+
+        accepted_rx.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let err = outcome_rx
+            .await
+            .unwrap()
+            .err()
+            .expect("stalling peer handshake must fail with group_member_unreachable");
+        tokio::time::resume();
+
+        assert_eq!(err.code(), GROUP_MEMBER_UNREACHABLE.name);
+
+        stall_owner.cancel();
+        drop(member_a);
+        owner.stop().await;
         lead_owner.stop().await;
     });
 }

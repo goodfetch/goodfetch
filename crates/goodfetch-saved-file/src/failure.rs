@@ -5,23 +5,13 @@
 use std::io;
 use std::path::Path;
 
-/// The reasons ADR 0116 gives `path_not_writable`; every other one is the
-/// storage's.
-const PATH_REASONS: [&str; 7] = [
-    "permission_denied",
-    "read_only_filesystem",
-    "is_a_directory",
-    "not_a_directory",
-    "invalid_filename",
-    "file_too_large",
-    "not_found",
-];
+use goodfetch_protocol::saved_file;
 
 /// Whether `reason` blames the path the program chose, `path_not_writable`,
 /// rather than the storage, `file_write_failed`.
 #[must_use]
 pub fn blames_path(reason: &str) -> bool {
-    PATH_REASONS.contains(&reason)
+    saved_file::PATH_REASONS.contains(&reason)
 }
 
 /// `name`, the OS's name of an error found before the OS gives one, on the
@@ -42,16 +32,16 @@ pub fn unix_code(name: &'static str) -> Option<&'static str> {
 #[must_use]
 pub fn reason_of(kind: io::ErrorKind) -> &'static str {
     match kind {
-        io::ErrorKind::StorageFull => "storage_full",
-        io::ErrorKind::QuotaExceeded => "quota_exceeded",
-        io::ErrorKind::PermissionDenied => "permission_denied",
-        io::ErrorKind::ReadOnlyFilesystem => "read_only_filesystem",
-        io::ErrorKind::IsADirectory => "is_a_directory",
-        io::ErrorKind::NotADirectory => "not_a_directory",
-        io::ErrorKind::InvalidFilename => "invalid_filename",
-        io::ErrorKind::FileTooLarge => "file_too_large",
-        io::ErrorKind::NotFound => "not_found",
-        _ => "other",
+        io::ErrorKind::StorageFull => saved_file::REASON_STORAGE_FULL,
+        io::ErrorKind::QuotaExceeded => saved_file::REASON_QUOTA_EXCEEDED,
+        io::ErrorKind::PermissionDenied => saved_file::REASON_PERMISSION_DENIED,
+        io::ErrorKind::ReadOnlyFilesystem => saved_file::REASON_READ_ONLY_FILESYSTEM,
+        io::ErrorKind::IsADirectory => saved_file::REASON_IS_A_DIRECTORY,
+        io::ErrorKind::NotADirectory => saved_file::REASON_NOT_A_DIRECTORY,
+        io::ErrorKind::InvalidFilename => saved_file::REASON_INVALID_FILENAME,
+        io::ErrorKind::FileTooLarge => saved_file::REASON_FILE_TOO_LARGE,
+        io::ErrorKind::NotFound => saved_file::REASON_NOT_FOUND,
+        _ => saved_file::REASON_OTHER,
     }
 }
 
@@ -61,51 +51,74 @@ pub fn reason_of(kind: io::ErrorKind) -> &'static str {
 pub fn reason_for_path(kind: io::ErrorKind, path: &Path) -> &'static str {
     #[cfg(windows)]
     if kind == io::ErrorKind::PermissionDenied && path.is_dir() {
-        return "is_a_directory";
+        return saved_file::REASON_IS_A_DIRECTORY;
     }
     #[cfg(not(windows))]
     let _ = path;
     reason_of(kind)
 }
 
+#[cfg(any(unix, windows))]
+const OS_CODE_TABLE_LEN: usize = 128;
+
+#[cfg(unix)]
+const fn build_unix_os_code_table() -> [Option<&'static str>; OS_CODE_TABLE_LEN] {
+    let mut table = [None; OS_CODE_TABLE_LEN];
+    let mut i = 0;
+    while i < saved_file::POSIX_COMMON_OS_CODES.len() {
+        let (code, name) = saved_file::POSIX_COMMON_OS_CODES[i];
+        assert!(code >= 0);
+        table[code.cast_unsigned() as usize] = Some(name);
+        i += 1;
+    }
+    #[cfg(target_os = "linux")]
+    let platform: &[(i32, &'static str)] = &saved_file::LINUX_OS_CODES;
+    #[cfg(target_vendor = "apple")]
+    let platform: &[(i32, &'static str)] = &saved_file::APPLE_OS_CODES;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let platform: &[(i32, &'static str)] = &[];
+    let mut j = 0;
+    while j < platform.len() {
+        let (code, name) = platform[j];
+        assert!(code >= 0);
+        table[code.cast_unsigned() as usize] = Some(name);
+        j += 1;
+    }
+    table
+}
+
+#[cfg(unix)]
+const UNIX_OS_CODE_TABLE: [Option<&'static str>; OS_CODE_TABLE_LEN] = build_unix_os_code_table();
+
+#[cfg(windows)]
+const fn build_windows_os_code_table() -> [Option<&'static str>; OS_CODE_TABLE_LEN] {
+    let mut table = [None; OS_CODE_TABLE_LEN];
+    let mut i = 0;
+    while i < saved_file::WINDOWS_ERRORS.len() {
+        let entry = saved_file::WINDOWS_ERRORS[i];
+        assert!(entry.code >= 0);
+        table[entry.code.cast_unsigned() as usize] = Some(entry.os_code);
+        i += 1;
+    }
+    table
+}
+
+#[cfg(windows)]
+const WINDOWS_OS_CODE_TABLE: [Option<&'static str>; OS_CODE_TABLE_LEN] =
+    build_windows_os_code_table();
+
 /// The OS's own name of the error numbered `code`, for the errors a file
 /// write meets.
 #[must_use]
 pub fn os_code(code: i32) -> Option<&'static str> {
     #[cfg(unix)]
-    let name = match code {
-        1 => Some("EPERM"),
-        2 => Some("ENOENT"),
-        5 => Some("EIO"),
-        9 => Some("EBADF"),
-        13 => Some("EACCES"),
-        20 => Some("ENOTDIR"),
-        21 => Some("EISDIR"),
-        23 => Some("ENFILE"),
-        24 => Some("EMFILE"),
-        27 => Some("EFBIG"),
-        28 => Some("ENOSPC"),
-        30 => Some("EROFS"),
-        #[cfg(target_os = "linux")]
-        36 => Some("ENAMETOOLONG"),
-        #[cfg(target_vendor = "apple")]
-        63 => Some("ENAMETOOLONG"),
-        #[cfg(target_os = "linux")]
-        122 => Some("EDQUOT"),
-        #[cfg(target_vendor = "apple")]
-        69 => Some("EDQUOT"),
-        _ => None,
-    };
+    let name = usize::try_from(code)
+        .ok()
+        .and_then(|idx| UNIX_OS_CODE_TABLE.get(idx).copied().flatten());
     #[cfg(windows)]
-    let name = match code {
-        2 => Some("ERROR_FILE_NOT_FOUND"),
-        3 => Some("ERROR_PATH_NOT_FOUND"),
-        5 => Some("ERROR_ACCESS_DENIED"),
-        19 => Some("ERROR_WRITE_PROTECT"),
-        39 => Some("ERROR_HANDLE_DISK_FULL"),
-        112 => Some("ERROR_DISK_FULL"),
-        _ => None,
-    };
+    let name = usize::try_from(code)
+        .ok()
+        .and_then(|idx| WINDOWS_OS_CODE_TABLE.get(idx).copied().flatten());
     #[cfg(not(any(unix, windows)))]
     let name = {
         let _ = code;

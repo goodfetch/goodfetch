@@ -31,9 +31,9 @@ use rstest::rstest;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::super::loopback::{clock_at, identity, name, now};
+use super::super::Peering;
+use super::super::loopback::{LoopbackPeerServices, clock_at, identity, name, now};
 use super::super::wire::ask_peer;
-use super::super::{PeerServices, Peering};
 use super::{replicate_control_state, sync_control_state};
 use crate::control_state::{
     STORE_NAMED_TOKENS, STORE_OPERATOR_POLICY, STORE_USAGE_LIMITS, STORE_USER_CONFIGURATION,
@@ -93,9 +93,9 @@ async fn start_lead_node(clock: crate::clock::Clock) -> PeerNode {
             epoch,
             vec![kept.name.clone()],
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings.clone()),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -194,9 +194,9 @@ async fn start_worker_node(
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings.clone()),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -500,10 +500,10 @@ async fn start_ledger_lead_node(
             epoch,
             vec![kept.name.clone()],
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 ledger: Some(ledger.clone()),
                 owner: Some(Arc::clone(&owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -567,7 +567,7 @@ async fn run_one_sync(
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices::default(),
+            LoopbackPeerServices::default(),
         )
         .unwrap(),
     );
@@ -701,9 +701,9 @@ async fn start_push_only_worker_node_with_notification(
             LeadEpoch::new(1),
             Vec::new(),
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings.clone()),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -1322,10 +1322,10 @@ async fn start_promoted_node_from_backup(
             true,
             recovery,
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings),
                 owner: Some(Arc::clone(&owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -1662,9 +1662,9 @@ fn promoted_lead_suspends_actions_and_recovers_from_re_reporting_peer_even_when_
                 LeadEpoch::new(2),
                 Vec::new(),
                 clock,
-                PeerServices {
+                LoopbackPeerServices {
                     events: Some(sync_events),
-                    ..PeerServices::default()
+                    ..LoopbackPeerServices::default()
                 },
             )
             .unwrap(),
@@ -2027,10 +2027,10 @@ async fn start_promoted_node_custom(
             true,
             recovery,
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings),
                 owner: Some(Arc::clone(&owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -2400,10 +2400,10 @@ fn unconfirmed_restarting_lead_skips_disk_refresh_and_refuses_publish_control_st
                     "worker-b".to_owned(),
                 ],
                 clock,
-                PeerServices {
+                LoopbackPeerServices {
                     settings: Some(settings.clone()),
                     owner: Some(Arc::clone(&owner)),
-                    ..PeerServices::default()
+                    ..LoopbackPeerServices::default()
                 },
             )
             .unwrap(),
@@ -2800,7 +2800,7 @@ async fn start_mock_k8s_statefulset_server(
 /// JSON reply.
 async fn run_resume_engine_probe<F, Fut>(env: &TestEnv, probe: F) -> serde_json::Value
 where
-    F: FnOnce(crate::engine_context::EngineContext) -> Fut + Send + Sync + 'static,
+    F: FnOnce(super::super::PeerHost) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<serde_json::Value, crate::call_error::CallError>>
         + Send
         + 'static,
@@ -2842,7 +2842,17 @@ where
             let probe = Arc::clone(&probe);
             async move {
                 let run = probe.lock().take().expect("resume probe called once");
-                run(ctx.engine().clone()).await
+                let engine = ctx.engine().clone();
+                let local_dispatcher = engine
+                    .local_dispatcher()
+                    .expect("invariant: engine startup wires local_dispatcher");
+                let host = super::super::PeerHost {
+                    engine,
+                    runs: ctx.runs().clone(),
+                    live_view: ctx.daemon_live_view(),
+                    local_dispatcher,
+                };
+                run(host).await
             }
         },
     ));
@@ -3035,9 +3045,11 @@ fn promoted_lead_restarted_via_peering_resume_stays_in_group_re_reporting_in_vm_
             v1,
         )
         .await;
-        let vm_reply = run_resume_engine_probe(&vm_env, move |engine| async move {
-            super::super::resume(engine.clone(), identity()).await;
-            let peering = super::super::running(&engine).expect("VM peering resumed");
+        let vm_reply = run_resume_engine_probe(&vm_env, move |host| async move {
+            let engine = host.engine.clone();
+            let peering = super::super::resume_peering(host, identity())
+                .await
+                .expect("VM peering resumed");
             let unconfirmed_before_confirm = peering.is_unconfirmed();
             peering.confirm_by_operator().unwrap();
             let before_re_report = crate::group::require_protected_action_allowed(&engine)
@@ -3137,9 +3149,11 @@ fn promoted_lead_restarted_via_peering_resume_stays_in_group_re_reporting_in_vm_
             v1,
         )
         .await;
-        let k8s_reply = run_resume_engine_probe(&k8s_env, move |engine| async move {
-            super::super::resume(engine.clone(), identity()).await;
-            let peering = super::super::running(&engine).expect("K8s peering resumed");
+        let k8s_reply = run_resume_engine_probe(&k8s_env, move |host| async move {
+            let engine = host.engine.clone();
+            let peering = super::super::resume_peering(host, identity())
+                .await
+                .expect("K8s peering resumed");
             // K8s StatefulSet immediately confirmed leadership, yet recovery MUST
             // still block protected actions with `group_re_reporting`.
             let confirmed_immediately_by_k8s = !peering.is_unconfirmed();
@@ -3317,10 +3331,10 @@ async fn start_promoted_node_at_epoch(
             true,
             recovery,
             clock,
-            PeerServices {
+            LoopbackPeerServices {
                 settings: Some(settings),
                 owner: Some(Arc::clone(&owner)),
-                ..PeerServices::default()
+                ..LoopbackPeerServices::default()
             },
         )
         .unwrap(),
@@ -3952,11 +3966,13 @@ fn fenced_lead_restarted_via_peering_resume_stays_fenced_and_transitions_on_high
         let lead_addr_for_push = lead_addr.clone();
         let v2_owned = v2.to_owned();
         let non_promoted_reply =
-            run_resume_engine_probe(&non_promoted_env, move |engine| async move {
-                super::super::resume(engine.clone(), identity()).await;
+            run_resume_engine_probe(&non_promoted_env, move |host| async move {
+                let engine = host.engine.clone();
+                let peering = super::super::resume_peering(host, identity())
+                    .await
+                    .expect("fenced lead resumed");
                 // Give any errant background confirmation task a window to run.
                 tokio::time::sleep(Duration::from_millis(120)).await;
-                let peering = super::super::running(&engine).expect("fenced lead resumed");
                 let act_code = peering
                     .require_confirmed_lead()
                     .unwrap_err()
@@ -4066,9 +4082,11 @@ fn fenced_lead_restarted_via_peering_resume_stays_fenced_and_transitions_on_high
             );
             owner.stop().await;
         }
-        let promoted_reply = run_resume_engine_probe(&promoted_env, move |engine| async move {
-            super::super::resume(engine.clone(), identity()).await;
-            let peering = super::super::running(&engine).expect("fenced promoted lead resumed");
+        let promoted_reply = run_resume_engine_probe(&promoted_env, move |host| async move {
+            let engine = host.engine.clone();
+            let peering = super::super::resume_peering(host, identity())
+                .await
+                .expect("fenced promoted lead resumed");
             let act_code = peering
                 .require_confirmed_lead()
                 .unwrap_err()
@@ -4457,12 +4475,12 @@ fn re_report_prevalidates_before_mutating_and_commits_recovery_atomically_before
                     true,
                     recovery,
                     clock,
-                    PeerServices {
+                    LoopbackPeerServices {
                         settings: Some(settings),
                         audit: Some(audit.clone()),
                         run_index: Some(run_index.clone()),
                         owner: Some(Arc::clone(&owner)),
-                        ..PeerServices::default()
+                        ..LoopbackPeerServices::default()
                     },
                 )
                 .unwrap(),
@@ -4717,10 +4735,10 @@ fn re_report_prevalidates_before_mutating_and_commits_recovery_atomically_before
                     true,
                     recovery,
                     clock,
-                    PeerServices {
+                    LoopbackPeerServices {
                         settings: Some(settings),
                         owner: Some(Arc::clone(&owner)),
-                        ..PeerServices::default()
+                        ..LoopbackPeerServices::default()
                     },
                 )
                 .unwrap(),
@@ -4807,9 +4825,11 @@ fn re_report_prevalidates_before_mutating_and_commits_recovery_atomically_before
             // Simulate crash immediately after commit and restart via peering::resume.
             owner.stop().await;
             let d_addr_resume = d_addr.clone();
-            let resumed = run_resume_engine_probe(&env5, move |engine| async move {
-                super::super::resume(engine.clone(), identity()).await;
-                let peering = super::super::running(&engine).expect("promoted d resumed");
+            let resumed = run_resume_engine_probe(&env5, move |host| async move {
+                let engine = host.engine.clone();
+                let peering = super::super::resume_peering(host, identity())
+                    .await
+                    .expect("promoted d resumed");
                 let ready =
                     *peering.control_protection.lock().recovery_state() == RecoveryState::Ready;
                 let rep_a: PeerMemberReReportResult = ask_peer(
@@ -5237,9 +5257,11 @@ fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_
             }
             owner.stop().await;
         }
-        let reply = run_resume_engine_probe(&env, move |engine| async move {
-            super::super::resume(engine.clone(), identity()).await;
-            let peering = super::super::running(&engine).expect("lead resumed");
+        let reply = run_resume_engine_probe(&env, move |host| async move {
+            let engine = host.engine.clone();
+            let peering = super::super::resume_peering(host, identity())
+                .await
+                .expect("lead resumed");
             let resumed = peering.resume_assigned_runs().await;
             let lead_err = peering
                 .require_confirmed_lead()
@@ -5614,11 +5636,12 @@ fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_
             );
             let successor_addr = successor.kept.peer_address.clone();
             let k8s_lead_addr_probe = k8s_lead_addr.clone();
-            let k8s_reply = run_resume_engine_probe(&env_k8s, move |engine| async move {
+            let k8s_reply = run_resume_engine_probe(&env_k8s, move |host| async move {
+                let engine = host.engine.clone();
                 let store = engine.user_store(&store::STORE).expect("group store").clone();
                 let listener = listen_peer(&k8s_lead_addr_probe).await.unwrap();
                 let start_fut = super::super::start_with_startup(
-                    &engine,
+                    host,
                     identity(),
                     store,
                     listener,
@@ -5651,9 +5674,7 @@ fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_
                 };
                 let (start_res, (running_before, hello_while_held)) =
                     tokio::join!(start_fut, probe_fut);
-                start_res.unwrap();
-
-                let peering = super::super::running(&engine).expect("k8s lead running");
+                let peering = start_res.unwrap();
                 let wired_group = peering.group_owner.get().is_some();
                 let wired_role = peering.role_tasks.lock().is_some();
 

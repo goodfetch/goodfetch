@@ -98,9 +98,9 @@ use goodfetch_engine::{
 };
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{
-    BrowserPages, DocumentReader, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Kept,
-    Observer, OwnFetch, PageValue, PooledSession, ReadDocument, Reader, Reading as DocumentReading,
-    ReleaseOptions, SparePageMode,
+    BrowserPages, DocumentReader, EngineFetch, FetchedBody, FinishedBody, HandlerPages, HeldPlace,
+    Kept, Observer, OwnFetch, PageValue, PooledSession, ReadDocument, Reader,
+    Reading as DocumentReading, ReleaseOptions, SparePageMode,
 };
 use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_page::{Launcher, Party};
@@ -4324,11 +4324,10 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                                 0
                             } else {
                                 match pending.read().await? {
-                                    FetchedBody::Whole(bytes) => bytes.len(),
-                                    FetchedBody::Cut { received, .. } => {
+                                    FinishedBody::Whole(bytes) => bytes.len(),
+                                    FinishedBody::Cut { received, .. } => {
                                         usize::try_from(received).unwrap_or(usize::MAX)
                                     }
-                                    FetchedBody::Pending(_) => 0,
                                 }
                             }
                         }

@@ -55,6 +55,11 @@ impl<T> Answer<T> {
     pub fn into_parts(self) -> (T, Value) {
         (self.typed, self.raw)
     }
+
+    /// Builds an [`Answer`] from its typed view and raw JSON.
+    pub(crate) fn from_parts(typed: T, raw: Value) -> Self {
+        Self { typed, raw }
+    }
 }
 
 impl<T> Deref for Answer<T> {

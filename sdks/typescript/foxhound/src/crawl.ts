@@ -26,11 +26,12 @@ import {
   checkJsonObject,
   editDistance,
   linkPatternOnWire,
+  markLocalValidation,
   parse,
   wireSchema,
   type SchemaIssue,
 } from "@goodfetch/collie-client/runtime";
-import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
+import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-reads.ts";
 import type {
   AttemptError,
   BlockCause,
@@ -221,7 +222,7 @@ export async function checkRecords(
       continue;
     }
     if (schema !== undefined) {
-      const parsed = await parse(schema, checked.value);
+      const parsed = await parse(schema, checked.value, { localValidation: true });
       if ("issues" in parsed) {
         refused.push({
           position,
@@ -248,10 +249,12 @@ export function recordsRefused(
     ({ position, issues }) =>
       `the Record at ${String(position)}: ${issues.map(({ path, message }) => `${path || "its root"}: ${message}`).join(", ")}`,
   );
-  return new RecordInvalidError(`the Dataset ${dataset} did not stage ${named.join("; ")}`, {
-    fix: "Push Records its Dataset's schema accepts, made of JSON values only, each holding every field of its Dataset's key.",
-    details: { dataset, records: refused },
-  });
+  return markLocalValidation(
+    new RecordInvalidError(`the Dataset ${dataset} did not stage ${named.join("; ")}`, {
+      fix: "Push Records its Dataset's schema accepts, made of JSON values only, each holding every field of its Dataset's key.",
+      details: { dataset, records: refused },
+    }),
+  );
 }
 
 /**
@@ -449,10 +452,10 @@ export interface AttemptRun {
   readonly keyValueStore: KeyValueStore;
   /**
    * Reads `dataset`'s Records as the Run's own `records` does, through the
-   * last one committed when the read is sent, then ends (ADR 0103): it
-   * never follows the Run, which cannot end while this attempt holds its
-   * request. It reads only what has committed, never the attempt's own
-   * staged Records.
+   * last one committed when the read is sent (clamping any supplied `through`
+   * option to that committed position), then ends (ADR 0103): it never
+   * follows the Run, which cannot end while this attempt holds its request.
+   * It reads only what has committed, never the attempt's own staged Records.
    *
    * @experimental
    */
@@ -980,10 +983,12 @@ export class Crawl {
   label(name: string, options?: LabelOptions<undefined>): Label;
   label(name: string, options: LabelOptions = {}): Label<object | undefined> {
     if (this.#labels.has(name)) {
-      throw new LabelDuplicateError(`the Crawl already declares the Label ${name}`, {
-        fix: "Declare each Label once, and use the Label the first `crawl.label` returned.",
-        details: { label: name },
-      });
+      throw markLocalValidation(
+        new LabelDuplicateError(`the Crawl already declares the Label ${name}`, {
+          fix: "Declare each Label once, and use the Label the first `crawl.label` returned.",
+          details: { label: name },
+        }),
+      );
     }
     const label = new Label<object | undefined>(name, options.payload);
     if (options.payload !== undefined) this.#hasPayloadSchemas = true;
@@ -1000,10 +1005,12 @@ export class Crawl {
   handle<P extends object | undefined>(label: Label<P>, handler: Handler<P>): void {
     const declared = this.#declared(label);
     if (declared.handler !== undefined) {
-      throw new LabelDuplicateError(`the Label ${label.name} already has a handler`, {
-        fix: "Attach one handler to each Label.",
-        details: { label: label.name },
-      });
+      throw markLocalValidation(
+        new LabelDuplicateError(`the Label ${label.name} already has a handler`, {
+          fix: "Attach one handler to each Label.",
+          details: { label: label.name },
+        }),
+      );
     }
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `handle` binds `handler` to `label`'s own `P`, and the runtime decodes each incoming request's Payload against that Label's schema.
     declared.handler = handler as (context: CrawlContext<object | undefined>) => unknown;
@@ -1026,10 +1033,12 @@ export class Crawl {
     options: DatasetOptions<JSONObject> & { readonly schema?: RecordSchema } = {},
   ): Dataset<object, unknown> {
     if (this.#datasets.has(name)) {
-      throw new DatasetDuplicateError(`the Crawl already declares the Dataset ${name}`, {
-        fix: "Declare each Dataset once, and use the Dataset the first `crawl.dataset` returned.",
-        details: { dataset: name },
-      });
+      throw markLocalValidation(
+        new DatasetDuplicateError(`the Crawl already declares the Dataset ${name}`, {
+          fix: "Declare each Dataset once, and use the Dataset the first `crawl.dataset` returned.",
+          details: { dataset: name },
+        }),
+      );
     }
     const schema = options.schema === undefined ? undefined : wireSchema(options.schema);
     if (schema !== undefined) checkKey(name, schema, options.key ?? []);
@@ -1213,23 +1222,27 @@ export class Crawl {
         ? explicit
         : (fnName ?? `${stage}#${String(position)}`);
     if (this.#hooks.some((existing) => existing.wire.name === name)) {
-      throw new HookDuplicateError(
-        `the Crawl already declares a Hook named \`${name}\` (refused at stage \`${stage}\`)`,
-        {
-          fix: "Give each Hook its own `name` in its options.",
-          details: { hook: name, stage },
-        },
+      throw markLocalValidation(
+        new HookDuplicateError(
+          `the Crawl already declares a Hook named \`${name}\` (refused at stage \`${stage}\`)`,
+          {
+            fix: "Give each Hook its own `name` in its options.",
+            details: { hook: name, stage },
+          },
+        ),
       );
     }
     let labels: string[] | undefined;
     if (options?.labels !== undefined) {
       if (options.labels.length === 0) {
-        throw new HookIneffectiveError(
-          `the Hook \`${name}\` at stage \`${stage}\` has an empty \`labels\` list and can never run`,
-          {
-            fix: "Scope the Hook to at least one Label it can see, or omit `labels` to run for every Label.",
-            details: { hook: name, stage },
-          },
+        throw markLocalValidation(
+          new HookIneffectiveError(
+            `the Hook \`${name}\` at stage \`${stage}\` has an empty \`labels\` list and can never run`,
+            {
+              fix: "Scope the Hook to at least one Label it can see, or omit `labels` to run for every Label.",
+              details: { hook: name, stage },
+            },
+          ),
         );
       }
       labels = options.labels.map((label) => this.#declared(label).label.name);
@@ -1237,12 +1250,14 @@ export class Crawl {
     let datasets: string[] | undefined;
     if (options?.datasets !== undefined) {
       if (options.datasets.length === 0) {
-        throw new HookIneffectiveError(
-          `the Hook \`${name}\` at stage \`${stage}\` has an empty \`datasets\` list and can never run`,
-          {
-            fix: "Scope the Hook to at least one Dataset it can see, or omit `datasets` to run for every Dataset.",
-            details: { hook: name, stage },
-          },
+        throw markLocalValidation(
+          new HookIneffectiveError(
+            `the Hook \`${name}\` at stage \`${stage}\` has an empty \`datasets\` list and can never run`,
+            {
+              fix: "Scope the Hook to at least one Dataset it can see, or omit `datasets` to run for every Dataset.",
+              details: { hook: name, stage },
+            },
+          ),
         );
       }
       datasets = options.datasets.map((dataset) => this.#declaredDataset(dataset).declaration.name);
@@ -1262,10 +1277,12 @@ export class Crawl {
   #declaredDataset(dataset: Dataset<object, unknown>): DeclaredDataset {
     const declared = this.#datasets.get(dataset.name);
     if (declared?.dataset !== dataset) {
-      throw new DatasetUnknownError(`the Crawl does not declare the Dataset ${dataset.name}`, {
-        fix: "Use a Dataset this crawl's `crawl.dataset` returned, or declare it on this crawl.",
-        details: { dataset: dataset.name, declared: [...this.#datasets.keys()] },
-      });
+      throw markLocalValidation(
+        new DatasetUnknownError(`the Crawl does not declare the Dataset ${dataset.name}`, {
+          fix: "Use a Dataset this crawl's `crawl.dataset` returned, or declare it on this crawl.",
+          details: { dataset: dataset.name, declared: [...this.#datasets.keys()] },
+        }),
+      );
     }
     return declared;
   }
@@ -1285,10 +1302,12 @@ export class Crawl {
   #checkStartable(seeds: readonly Seed[]): void {
     for (const [name, { handler }] of this.#labels) {
       if (handler === undefined) {
-        throw new LabelUnhandledError(`the Crawl attaches no handler to the Label ${name}`, {
-          fix: "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
-          details: { label: name },
-        });
+        throw markLocalValidation(
+          new LabelUnhandledError(`the Crawl attaches no handler to the Label ${name}`, {
+            fix: "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
+            details: { label: name },
+          }),
+        );
       }
     }
     const unknown = seeds.flatMap(labelsOf).find((label) => !this.#labels.has(label));
@@ -1296,10 +1315,12 @@ export class Crawl {
   }
 
   #unknown(name: string): LabelUnknownError {
-    return new LabelUnknownError(`the Crawl does not declare the Label ${name}`, {
-      fix: "Use a Label this crawl's `crawl.label` returned, or declare it on this crawl.",
-      details: { label: name, declared: [...this.#labels.keys()] },
-    });
+    return markLocalValidation(
+      new LabelUnknownError(`the Crawl does not declare the Label ${name}`, {
+        fix: "Use a Label this crawl's `crawl.label` returned, or declare it on this crawl.",
+        details: { label: name, declared: [...this.#labels.keys()] },
+      }),
+    );
   }
 
   #declaration(): Pick<CrawlStartParams, "labels" | "datasets" | "hooks"> {
@@ -1332,12 +1353,14 @@ function checkKey(dataset: string, schema: WireObject, key: readonly string[]): 
   const requires = Array.isArray(required) ? required : [];
   const field = key.find((name) => !requires.includes(name));
   if (field === undefined) return;
-  throw new DatasetKeyInvalidError(
-    `the Dataset ${dataset}'s key names ${field}, which is no top-level field its schema requires`,
-    {
-      fix: "Key a Dataset only by fields its schema requires, or require the field in its schema.",
-      details: { dataset, reason: "not_required", field },
-    },
+  throw markLocalValidation(
+    new DatasetKeyInvalidError(
+      `the Dataset ${dataset}'s key names ${field}, which is no top-level field its schema requires`,
+      {
+        fix: "Key a Dataset only by fields its schema requires, or require the field in its schema.",
+        details: { dataset, reason: "not_required", field },
+      },
+    ),
   );
 }
 
@@ -1439,10 +1462,12 @@ export function runHandlerDeclaration(
 } {
   const labelName = declaredIn(crawl, label);
   if (handlerIn(crawl, labelName) === undefined) {
-    throw new LabelUnhandledError(`the Crawl attaches no handler to the Label ${labelName}`, {
-      fix: "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
-      details: { label: labelName },
-    });
+    throw markLocalValidation(
+      new LabelUnhandledError(`the Crawl attaches no handler to the Label ${labelName}`, {
+        fix: "Attach one with `crawl.handle(label, handler)`, or stop declaring the Label.",
+        details: { label: labelName },
+      }),
+    );
   }
   const declared = declarationOf(crawl);
   const datasets: Record<string, DatasetDeclaration> = {};
@@ -1492,10 +1517,12 @@ export function runHookDeclaration(
       closest === undefined
         ? "Declare a Hook on the Crawl before calling `runHook`."
         : `Pass \`${closest}\` or name the Hook explicitly with \`{ name: ... }\`.`;
-    throw new HookUnknownError(message, {
-      fix,
-      details: { hook: hookName, closest: closest ?? null },
-    });
+    throw markLocalValidation(
+      new HookUnknownError(message, {
+        fix,
+        details: { hook: hookName, closest: closest ?? null },
+      }),
+    );
   }
 
   const labelNames = Object.keys(declared.labels ?? {});
@@ -1505,12 +1532,14 @@ export function runHookDeclaration(
   if (label !== undefined) {
     labelName = declaredIn(crawl, label);
     if (scopedLabels !== undefined && !scopedLabels.includes(labelName)) {
-      throw new ValueInvalidError(
-        `Hook \`${hookName}\` is scoped to Labels ${JSON.stringify(scopedLabels)}, not \`${labelName}\`.`,
-        {
-          fix: "Pass a Label that this Hook is scoped to.",
-          details: { field: "label", hook: hookName, label: labelName },
-        },
+      throw markLocalValidation(
+        new ValueInvalidError(
+          `Hook \`${hookName}\` is scoped to Labels ${JSON.stringify(scopedLabels)}, not \`${labelName}\`.`,
+          {
+            fix: "Pass a Label that this Hook is scoped to.",
+            details: { field: "label", hook: hookName, label: labelName },
+          },
+        ),
       );
     }
     resolvedLabel = label;
@@ -1518,10 +1547,12 @@ export function runHookDeclaration(
     const only = scopedLabels[0];
     const handle = only === undefined ? undefined : labelNamed(crawl, only);
     if (only === undefined || handle === undefined) {
-      throw new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
-        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
-        details: { field: "label", hook: hookName },
-      });
+      throw markLocalValidation(
+        new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
+          fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+          details: { field: "label", hook: hookName },
+        }),
+      );
     }
     labelName = only;
     resolvedLabel = handle;
@@ -1529,20 +1560,24 @@ export function runHookDeclaration(
     const only = labelNames[0];
     const handle = only === undefined ? undefined : labelNamed(crawl, only);
     if (only === undefined || handle === undefined) {
-      throw new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
-        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
-        details: { field: "label", hook: hookName },
-      });
+      throw markLocalValidation(
+        new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
+          fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+          details: { field: "label", hook: hookName },
+        }),
+      );
     }
     labelName = only;
     resolvedLabel = handle;
   } else {
-    throw new ValueInvalidError(
-      `\`runHook\` for \`${hookName}\` requires \`label\` when multiple or no Labels match.`,
-      {
-        fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
-        details: { field: "label", hook: hookName },
-      },
+    throw markLocalValidation(
+      new ValueInvalidError(
+        `\`runHook\` for \`${hookName}\` requires \`label\` when multiple or no Labels match.`,
+        {
+          fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+          details: { field: "label", hook: hookName },
+        },
+      ),
     );
   }
 
@@ -1555,12 +1590,14 @@ export function runHookDeclaration(
       throw datasetUnknown(dataset, declaredDatasetNames);
     }
     if (scopedDatasets !== undefined && !scopedDatasets.includes(dataset.name)) {
-      throw new ValueInvalidError(
-        `Hook \`${hookName}\` is scoped to Datasets ${JSON.stringify(scopedDatasets)}, not \`${dataset.name}\`.`,
-        {
-          fix: "Pass a Dataset that this Hook is scoped to.",
-          details: { field: "dataset", hook: hookName, dataset: dataset.name },
-        },
+      throw markLocalValidation(
+        new ValueInvalidError(
+          `Hook \`${hookName}\` is scoped to Datasets ${JSON.stringify(scopedDatasets)}, not \`${dataset.name}\`.`,
+          {
+            fix: "Pass a Dataset that this Hook is scoped to.",
+            details: { field: "dataset", hook: hookName, dataset: dataset.name },
+          },
+        ),
       );
     }
     datasetName = dataset.name;
@@ -1631,10 +1668,12 @@ export function datasetUnknown(
   dataset: Dataset<object, unknown>,
   declared: readonly string[],
 ): DatasetUnknownError {
-  return new DatasetUnknownError(`the Crawl does not declare the Dataset ${dataset.name}`, {
-    fix: "Use a Dataset declared on the same Crawl passed to `runHandler`.",
-    details: { dataset: dataset.name, declared: [...declared] },
-  });
+  return markLocalValidation(
+    new DatasetUnknownError(`the Crawl does not declare the Dataset ${dataset.name}`, {
+      fix: "Use a Dataset declared on the same Crawl passed to `runHandler`.",
+      details: { dataset: dataset.name, declared: [...declared] },
+    }),
+  );
 }
 
 /**
@@ -1767,19 +1806,23 @@ export async function checkPayload(
   if (schema === undefined) return;
   // A declared schema reads a missing Payload as `null`, as the engine does.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `payloadOf` checked that a Payload is JSON.
-  const parsed = await parse(schema, (payload ?? null) as JSONObject | null);
+  const parsed = await parse(schema, (payload ?? null) as JSONObject | null, {
+    localValidation: true,
+  });
   if ("issues" in parsed) throw payloadRefused(label.name, parsed.issues);
 }
 
 /** The `payload_invalid` of a Payload for the Label `label` refused for `issues`. */
 function payloadRefused(label: string, issues: readonly SchemaIssue[]): PayloadInvalidError {
   const named = issues.map(({ path, message }) => `${path || "its root"}: ${message}`);
-  return new PayloadInvalidError(
-    `the Payload for the Label ${label} was not sent: ${named.join("; ")}`,
-    {
-      fix: "Send a Payload its Label's schema accepts, made of JSON values only: a string, a finite number, a boolean, null, an array or a plain object.",
-      details: { label, issues: issues.map(({ path, message }) => ({ path, message })) },
-    },
+  return markLocalValidation(
+    new PayloadInvalidError(
+      `the Payload for the Label ${label} was not sent: ${named.join("; ")}`,
+      {
+        fix: "Send a Payload its Label's schema accepts, made of JSON values only: a string, a finite number, a boolean, null, an array or a plain object.",
+        details: { label, issues: issues.map(({ path, message }) => ({ path, message })) },
+      },
+    ),
   );
 }
 

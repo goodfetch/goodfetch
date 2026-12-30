@@ -129,7 +129,7 @@ pub use listener_queue::ListenerQueue;
 pub use locator::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
 pub use raw_call::RawCall;
 pub use response::{Exchange, Response};
-pub use run::{DispatchFlag, Start, StartDispatch};
+pub use run::{DispatchEvidence, Start, StartDispatch};
 pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::{KeyValueStoreView, RunView};
 pub use schedules::{CreatedSchedule, Schedules};

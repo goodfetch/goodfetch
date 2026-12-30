@@ -5,10 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
+import { startWsPeer } from "../tests/helpers/ws-peer.ts";
 import { ClientConnection } from "./client-connection.ts";
 import { isRecord } from "./framing.ts";
 import {
   CallCancelledError,
+  DeadlineExceededError,
+  Page,
+  RunMovedError,
   collieErrorClasses,
   collieOperationClasses,
   collieOperationNames,
@@ -400,6 +404,101 @@ describe("ClientConnection reconnect caps and rawCall deadlines", () => {
     third.end();
   });
 
+  test("preserves run_id alongside after on primary relink for session.on('page')", async () => {
+    const first = playedEngine();
+    const second = playedEngine();
+    const links = [second];
+    const opening = ClientConnection.open({
+      transport: first.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      timeout: 500,
+      reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+      reconnect: {
+        operationClasses: collieOperationClasses,
+        reopen: () => {
+          const next = links.shift();
+          return next === undefined
+            ? Promise.reject(new Error("no link"))
+            : Promise.resolve(next.transport);
+        },
+      },
+    });
+    await answerGreeting(first);
+    const connection = await opening;
+    onTestFinished(async () => {
+      vi.useRealTimers();
+      first.end();
+      second.end();
+      await connection.close().catch(() => undefined);
+    });
+
+    const starting = connection.start();
+    const startReq = await first.next();
+    first.send({
+      id: startReq["id"],
+      result: { run_id: "run-relink-1", lifecycle: "running", needs: "collie", started_as: "new" },
+    });
+    const run = await starting;
+
+    const sessPromise = run.newSession();
+    const sessReq = await first.next();
+    first.send({ id: sessReq["id"], result: { session_id: "sess-1" } });
+    const session = await sessPromise;
+
+    const seenPages: Page[] = [];
+    const sub = session.on("page", (page) => {
+      seenPages.push(page);
+    });
+
+    const subReq = await first.next();
+    expect(subReq).toMatchObject({
+      method: "events.subscribe",
+      params: { run_id: "run-relink-1" },
+    });
+    // Emit one session.page event on link 1 before link 1 drops.
+    first.send({
+      method: "$/events",
+      params: {
+        id: subReq["id"],
+        events: [
+          {
+            position: 4,
+            event: "session.page",
+            data: { page_id: "p1", session_id: "sess-1", url: "https://example.test" },
+          },
+        ],
+      },
+    });
+    await settled();
+    expect(seenPages).toHaveLength(1);
+    expect(seenPages[0]).toBeInstanceOf(Page);
+
+    // Drop link 1 -> relink must preserve run_id alongside after!
+    first.end();
+    await vi.advanceTimersByTimeAsync(250);
+    await answerGreeting(second);
+    await settled();
+
+    const resumed = second.written.find((message) => message["method"] === "events.subscribe");
+    expect(resumed).toMatchObject({
+      method: "events.subscribe",
+      params: {
+        run_id: "run-relink-1",
+        after: { engine_instance: "0123456789abcdef", position: 4 },
+      },
+    });
+    sub.close();
+    const stopping = run.close();
+    await settled();
+    const abortReq = second.written.find((message) => message["method"] === "run.abort");
+    if (abortReq !== undefined) {
+      second.send({ id: abortReq["id"], result: { run_id: "run-relink-1", lifecycle: "stopped" } });
+    }
+    await stopping;
+  });
+
   test(
     "openModelStream preserves _meta.acting_for_model and _meta.form across resumable reconnect",
     { tags: ["story:4-15"] },
@@ -513,6 +612,302 @@ describe("ClientConnection reconnect caps and rawCall deadlines", () => {
   );
 });
 
+function runMovedReply(id: unknown, url: string): Record<string, unknown> {
+  return {
+    id,
+    error: {
+      code: -32000,
+      message: "run moved",
+      data: {
+        code: "run_moved",
+        group: "unavailable",
+        retryable: true,
+        run_id: "run-1",
+        owner: "member-b",
+        advertise_url: url,
+      },
+    },
+  };
+}
+
+async function nextMethod(engine: PlayedEngine, method: string): Promise<Record<string, unknown>> {
+  for (;;) {
+    const msg = await engine.next();
+    if (msg["method"] === method) {
+      return msg;
+    }
+  }
+}
+
+describe("ClientConnection run_moved timeout preservation and StreamRedirect over WebSocket", () => {
+  test("preserves reduced firstDispatchedTimeoutMs on run_moved without subtracting handshake time, clamps handshake, and keeps defaults fresh", async () => {
+    const targetReceived: Record<string, unknown>[] = [];
+    const target = await startWsPeer(async (msg, send) => {
+      if (msg["method"] === "hello") {
+        // Delay handshake 80 ms to prove handshake duration is NOT subtracted from params["timeout"].
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        send({
+          id: msg["id"],
+          result: {
+            protocol_version: "0.1",
+            product: "collie",
+            product_version: "0.0.0",
+            engine_instance: "eng-target",
+            timeouts: [{ key: "timeout.navigation", value: 9_000, layer: "default" }],
+          },
+        });
+        return;
+      }
+      targetReceived.push(msg);
+      send({ id: msg["id"], result: { run_id: "run-1", ok: true } });
+    });
+    const slowTarget = await startWsPeer(() => {
+      // Never answers hello so clamped handshake timeout fires.
+    });
+    onTestFinished(async () => {
+      await target.close();
+      await slowTarget.close();
+    });
+
+    const primary = playedEngine();
+    const opening = ClientConnection.open({
+      transport: primary.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      timeout: 5_000,
+      reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+    });
+    await answerGreeting(primary, {
+      maxCallsInFlight: 1,
+      timeouts: [{ key: "timeout.navigation", value: 4_000, layer: "default" }],
+    });
+    const connection = await opening;
+    onTestFinished(async () => {
+      primary.end();
+      await connection.close().catch(() => undefined);
+    });
+
+    // 1) Explicit timeout queued ~150 ms behind max_calls_in_flight: 1 -> reduced on primary, preserved exact on target!
+    const blocker = connection.call("run.list", {});
+    const blockerReq = await primary.next();
+    const movedExplicit = connection.call("run.report", { run_id: "run-1", timeout: 1_000 });
+    const movedDefault = connection.call("run.report", { run_id: "run-1" });
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    primary.send({ id: blockerReq["id"], result: { runs: [] } });
+    await blocker;
+
+    const primaryExplicit = await primary.next();
+    const primaryReduced = paramsOf(primaryExplicit)["timeout"];
+    if (typeof primaryReduced !== "number") {
+      throw new TypeError("expected numeric timeout on primary dispatch");
+    }
+    expect(primaryReduced).toBeGreaterThanOrEqual(500);
+    expect(primaryReduced).toBeLessThan(950);
+    primary.send(runMovedReply(primaryExplicit["id"], target.url));
+    expect(await movedExplicit).toEqual({ run_id: "run-1", ok: true });
+
+    const primaryDefault = await primary.next();
+    expect("timeout" in paramsOf(primaryDefault)).toBe(false);
+    primary.send(runMovedReply(primaryDefault["id"], target.url));
+    expect(await movedDefault).toEqual({ run_id: "run-1", ok: true });
+
+    // Target received exact reduced firstDispatchedTimeoutMs (NOT 1000, NOT minus 80ms handshake!) and NO timeout on default call.
+    expect(paramsOf(targetReceived[0] ?? {})["timeout"]).toBe(primaryReduced);
+    expect("timeout" in paramsOf(targetReceived[1] ?? {})).toBe(false);
+
+    // 2) Handshake clamped to min(timeout.connect=5000, firstDispatchedTimeoutMs): stall on slowTarget expires fast!
+    const blocker2 = connection.call("run.list", {});
+    const blocker2Req = await primary.next();
+    const clampedCall = failure(connection.call("run.report", { run_id: "run-1", timeout: 220 }));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    primary.send({ id: blocker2Req["id"], result: { runs: [] } });
+    await blocker2;
+
+    const primaryClamped = await primary.next();
+    const clampedReduced = paramsOf(primaryClamped)["timeout"];
+    if (typeof clampedReduced !== "number") {
+      throw new TypeError("expected numeric timeout on clamped dispatch");
+    }
+    expect(clampedReduced).toBeLessThan(180);
+    primary.send(runMovedReply(primaryClamped["id"], slowTarget.url));
+
+    const handshakeErr = await clampedCall;
+    expect(handshakeErr).toBeInstanceOf(DeadlineExceededError);
+    expect(handshakeErr).toMatchObject({
+      code: "deadline_exceeded",
+      limit: { key: "timeout", value: clampedReduced, layer: "run", origin: "argument" },
+      details: { waited_for: "hello" },
+    });
+  });
+
+  test("session.on('page') follows single-hop StreamRedirect with after/events.resync, closes temp WS, and fails closed on 2nd redirect", async () => {
+    let targetMode: "deliver" | "second-redirect" = "deliver";
+    let targetSubscribeParams: Record<string, unknown> | undefined;
+    const target = await startWsPeer((msg, send) => {
+      if (msg["method"] === "hello") {
+        send({
+          id: msg["id"],
+          result: {
+            protocol_version: "0.1",
+            product: "collie",
+            product_version: "0.0.0",
+            engine_instance: "eng-member-b",
+          },
+        });
+        return;
+      }
+      if (msg["method"] === "events.subscribe") {
+        targetSubscribeParams = paramsOf(msg);
+        if (targetMode === "second-redirect") {
+          send({
+            id: msg["id"],
+            result: { redirect: { owner: "member-c", url: "ws://127.0.0.1:19999" } },
+          });
+          return;
+        }
+        send({
+          method: "$/events",
+          params: {
+            id: msg["id"],
+            events: [
+              { position: 1, event: "events.resync", data: {} },
+              {
+                position: 2,
+                event: "session.page",
+                data: { page_id: "page-from-b", session_id: "sess-1", url: "https://b.test" },
+              },
+            ],
+          },
+        });
+      }
+    });
+    onTestFinished(async () => {
+      await target.close();
+    });
+
+    const primary = playedEngine();
+    const opening = ClientConnection.open({
+      transport: primary.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      timeout: 5_000,
+      reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+    });
+    await answerGreeting(primary);
+    const connection = await opening;
+    onTestFinished(async () => {
+      primary.end();
+      await connection.close().catch(() => undefined);
+    });
+
+    const starting = connection.start();
+    const startReq = await primary.next();
+    primary.send({
+      id: startReq["id"],
+      result: { run_id: "run-sr-1", lifecycle: "running", needs: "collie", started_as: "new" },
+    });
+    const run = await starting;
+
+    const sessPromise = run.newSession();
+    const sessReq = await primary.next();
+    primary.send({ id: sessReq["id"], result: { session_id: "sess-1" } });
+    const session = await sessPromise;
+
+    const pages: Page[] = [];
+    const pageArrived = Promise.withResolvers<void>();
+    const sub = session.on("page", (page) => {
+      pages.push(page);
+      if (pages.length === 2) {
+        pageArrived.resolve();
+      }
+    });
+
+    const primarySub = await primary.next();
+    expect(primarySub).toMatchObject({
+      method: "events.subscribe",
+      params: { run_id: "run-sr-1" },
+    });
+    // Emit one event on primary, then send StreamRedirect to target.
+    primary.send({
+      method: "$/events",
+      params: {
+        id: primarySub["id"],
+        events: [
+          {
+            position: 7,
+            event: "session.page",
+            data: { page_id: "page-from-a", session_id: "sess-1", url: "https://a.test" },
+          },
+        ],
+      },
+    });
+    primary.send({
+      id: primarySub["id"],
+      result: { redirect: { owner: "member-b", url: target.url } },
+    });
+
+    await pageArrived.promise;
+    expect(pages).toHaveLength(2);
+    expect(pages[0]).toBeInstanceOf(Page);
+    expect(pages[1]).toBeInstanceOf(Page);
+    expect(targetSubscribeParams).toEqual({
+      run_id: "run-sr-1",
+      after: { engine_instance: "0123456789abcdef", position: 7 },
+    });
+
+    // Closing the last listener closes the temporary redirected WebSocket.
+    sub.close();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(target.closedCount()).toBeGreaterThanOrEqual(1);
+
+    // Second consecutive StreamRedirect fails explicit events.subscribe stream with RunMovedError.
+    targetMode = "second-redirect";
+    const explicit = connection.stream("events.subscribe", { run_id: "run-sr-1" }, {});
+    const primarySub2 = await nextMethod(primary, "events.subscribe");
+    primary.send({
+      id: primarySub2["id"],
+      result: { redirect: { owner: "member-b", url: target.url } },
+    });
+    const loopErr = await failure(explicit.result);
+    expect(loopErr).toBeInstanceOf(RunMovedError);
+
+    // Finish run cleanly before close.
+    const finishing = run.finish();
+    const finishReq = await nextMethod(primary, "run.finish");
+    primary.send({
+      id: finishReq["id"],
+      result: {
+        run_id: "run-sr-1",
+        kind: "collie",
+        lifecycle: "finished",
+        verdict: "verified",
+        completeness: "complete",
+        started_at: "2026-10-22T06:00:00Z",
+        ended_at: "2026-10-22T06:00:01Z",
+        usage: {
+          model: {
+            calls: 0,
+            tokens: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            price: null,
+          },
+          browser_time: 0,
+          proxy_bytes: 0,
+          requests: 0,
+        },
+      },
+    });
+    await finishing;
+  });
+});
+
 describe("Run raw handle abort signal forwarding", () => {
   test("forwards AbortSignal from run.call(run.finish) into Daemon recording settlement", async () => {
     const work = mkdtempSync(join(tmpdir(), "gf-raw-signal-"));
@@ -600,5 +995,74 @@ describe("Run raw handle abort signal forwarding", () => {
     }
     expect(nextMsg["method"]).toBe("$/cancel");
     expect(paramsOf(nextMsg)["id"]).toBe(saveReq["id"]);
+  });
+
+  test("preserves Client-kept dispatchTimeout remaining wall budget on run_moved and fails closed when expired", async () => {
+    const targetReceived: Record<string, unknown>[] = [];
+    let targetMode: "slow-call" | "slow-hello" = "slow-call";
+    const target = await startWsPeer(async (msg, send) => {
+      if (msg["method"] === "hello") {
+        if (targetMode === "slow-hello") {
+          await new Promise((resolve) => setTimeout(resolve, 160));
+        }
+        send({
+          id: msg["id"],
+          result: {
+            protocol_version: "0.1",
+            product: "collie",
+            product_version: "0.0.0",
+            engine_instance: "eng-target-dispatch",
+          },
+        });
+        return;
+      }
+      if (msg["method"] === "run.start") {
+        targetReceived.push(msg);
+      }
+      // Stall longer than the remaining Client-kept dispatchTimeout budget.
+    });
+    onTestFinished(async () => {
+      await target.close();
+    });
+
+    const primary = playedEngine();
+    const opening = ClientConnection.open({
+      transport: primary.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      timeout: 5_000,
+      reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+    });
+    await answerGreeting(primary);
+    const connection = await opening;
+    onTestFinished(async () => {
+      primary.end();
+      await connection.close().catch(() => undefined);
+    });
+
+    // 1) Partially elapsed dispatchTimeout (250 ms; 100 ms on primary) carries
+    //    remaining ~150 ms across redirect without adding `timeout` to wire params.
+    const t0 = Date.now();
+    const starting1 = failure(connection.start({ dispatchTimeout: 250 }));
+    const req1 = await nextMethod(primary, "run.start");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    primary.send(runMovedReply(req1["id"], target.url));
+    const err1 = await starting1;
+    expect(err1).toBeInstanceOf(DeadlineExceededError);
+    expect(Date.now() - t0).toBeLessThan(450);
+    expect(targetReceived).toHaveLength(1);
+    expect(targetReceived.map((msg) => paramsOf(msg)["timeout"])).toEqual([undefined]);
+
+    // 2) Remaining budget exhausted during redirected `hello` fails closed
+    //    without ever dispatching `run.start` to the target.
+    targetMode = "slow-hello";
+    const starting2 = failure(connection.start({ dispatchTimeout: 200 }));
+    const req2 = await nextMethod(primary, "run.start");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    primary.send(runMovedReply(req2["id"], target.url));
+    const err2 = await starting2;
+    expect(err2).toBeInstanceOf(DeadlineExceededError);
+    expect(targetReceived).toHaveLength(1);
   });
 });

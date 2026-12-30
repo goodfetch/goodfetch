@@ -17,6 +17,7 @@ import {
   type Served,
   type WorkerTarget,
 } from "./client-connection.ts";
+import { markLocalValidation } from "./goodfetch-error.ts";
 import { checkDeploymentVariables } from "./deployment-variables.ts";
 import {
   detectEdgeRuntime,
@@ -220,10 +221,12 @@ export function locateEngine<S>(
   const named = env[variable];
   if (named === "") {
     // An empty value is never taken for unset (ADR 0083).
-    throw new SettingInvalidError(`${variable} is set but empty`, {
-      fix: `Set ${variable} to ${name}'s executable, ${executable}, or leave it unset to use the one ${product.package} installed.`,
-      details: { key: variable, reason: "an empty value names no executable" },
-    });
+    throw markLocalValidation(
+      new SettingInvalidError(`${variable} is set but empty`, {
+        fix: `Set ${variable} to ${name}'s executable, ${executable}, or leave it unset to use the one ${product.package} installed.`,
+        details: { key: variable, reason: "an empty value names no executable" },
+      }),
+    );
   }
   if (named !== undefined) {
     return {

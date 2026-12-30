@@ -12,6 +12,8 @@
 //! [`ended_in_stage`] runs a request or page stage's chain, the Record
 //! stage's `record_stage`.
 
+mod single;
+
 use std::collections::BTreeMap;
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -48,6 +50,12 @@ use goodfetch_protocol::settings::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
+
+pub(crate) use single::SingleAskDrain;
+pub(super) use single::{
+    DirectAskDrain, SingleHookClassifyCtx, SingleHookDispatch, classify_single_hook_answer,
+    dispatch_single_hook, single_hook_deadline,
+};
 
 use super::{Answer, failed, given_back};
 use crate::crawl_run::CrawlRun;
@@ -319,6 +327,33 @@ pub(super) async fn before_request(
     }))
 }
 
+/// Parses and scheme-checks a `before_request` Hook's rewritten URL under the
+/// canonical Crawl rule (ADRs 0093 and 0104).
+pub(super) fn parse_rewritten_url(
+    hook: &CrawlHookDeclaration,
+    label: &str,
+    raw: &str,
+) -> Result<goodfetch_frontier::Url, Box<AttemptFailure>> {
+    let Ok(parsed) = goodfetch_frontier::Url::parse(raw) else {
+        return Err(Box::new(invalid_hook_change_failure(
+            hook,
+            label,
+            &format!("The rewritten URL `{raw}` is not a valid absolute URL."),
+        )));
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Box::new(invalid_hook_change_failure(
+            hook,
+            label,
+            &format!(
+                "The rewritten URL `{raw}` uses scheme `{}`, which a crawl cannot fetch.",
+                parsed.scheme()
+            ),
+        )));
+    }
+    Ok(parsed)
+}
+
 /// Parses a `before_request` Hook's rewritten URL and checks it against the
 /// crawl's scope and the Run's domain policy (ADRs 0093 and 0104).
 async fn check_rewritten_url(
@@ -328,23 +363,8 @@ async fn check_rewritten_url(
     request: &CrawlRequest,
     raw: &str,
 ) -> Result<goodfetch_frontier::ParsedUrl, Answer> {
-    let Ok(parsed) = goodfetch_frontier::Url::parse(raw) else {
-        return Err(invalid_hook_change(
-            hook,
-            label,
-            &format!("The rewritten URL `{raw}` is not a valid absolute URL."),
-        ));
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(invalid_hook_change(
-            hook,
-            label,
-            &format!(
-                "The rewritten URL `{raw}` uses scheme `{}`, which a crawl cannot fetch.",
-                parsed.scheme()
-            ),
-        ));
-    }
+    let parsed =
+        parse_rewritten_url(hook, label, raw).map_err(|failure| Answer::failed(*failure))?;
     let hop = ChainHop {
         crawl_request: request.id.clone(),
         url: parsed.clone(),
@@ -521,7 +541,7 @@ fn forbidden_header_in_hook(hook: &CrawlHookDeclaration, label: &str, name: &str
 /// Validates and applies a `before_request` Hook's returned plain and secret
 /// headers using the canonical crawl rule (ADR 0104), returning an
 /// [`AttemptFailure`] on forbidden or malformed headers.
-pub(crate) fn validate_before_request_headers(
+pub(super) fn validate_before_request_headers(
     hook: &CrawlHookDeclaration,
     label: &str,
     handled: CrawlHookHandled,
@@ -540,7 +560,7 @@ pub(crate) fn validate_before_request_headers(
 }
 
 /// Wraps an invalid Hook change message as `hook_failed` [`AttemptFailure`].
-pub(crate) fn invalid_hook_change_failure(
+pub(super) fn invalid_hook_change_failure(
     hook: &CrawlHookDeclaration,
     label: &str,
     message: &str,
@@ -556,7 +576,7 @@ pub(crate) fn invalid_hook_change_failure(
 }
 
 /// Wraps a wrong-stage Hook ending call as `hook_failed` [`AttemptFailure`].
-pub(crate) fn unexpected_ending_failure(
+pub(super) fn unexpected_ending_failure(
     hook: &CrawlHookDeclaration,
     label: &str,
     ending: &CrawlHookEnding,
@@ -577,27 +597,6 @@ pub(crate) fn unexpected_ending_failure(
             hook.name
         ),
     )
-}
-
-/// Wraps a Hook failure (`hook_failed`, `handler_failed`, or a Goodfetch error
-/// raised inside a Hook) into the canonical `hook_failed` [`AttemptFailure`].
-pub(crate) fn hook_raised_failure(
-    stage: &CrawlHookStage,
-    (hook, label): (&str, &str),
-    (code, retryable): (String, bool),
-    message: &str,
-    details: &Map<String, Value>,
-) -> AttemptFailure {
-    raised(stage, (hook, label), (code, retryable), message, details)
-}
-
-/// Wraps an invalid Hook change or wrong-stage ending in `hook_failed`.
-pub(super) fn invalid_hook_change(
-    hook: &CrawlHookDeclaration,
-    label: &str,
-    message: &str,
-) -> Answer {
-    Answer::failed(invalid_hook_change_failure(hook, label, message))
 }
 
 /// Wraps a wrong-stage ending call in `hook_failed`.

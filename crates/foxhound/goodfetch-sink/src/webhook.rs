@@ -72,7 +72,7 @@ impl Default for WebhookConfig {
     }
 }
 
-/// Errors returned by [`WebhookSink`] before translation.
+/// Errors returned by [`WebhookSink`] construction and payload serialization.
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {
     /// The webhook destination URL is unusable (missing host or unsupported scheme).
@@ -84,20 +84,9 @@ pub enum WebhookError {
     /// A configured webhook header name or value is not valid HTTP header syntax.
     #[error("webhook header `{0}` is not valid HTTP header syntax")]
     HeaderSyntax(String),
-    /// A delivery failure already classified for the driver.
-    #[error("{0}")]
-    Delivery(Failure),
-    /// A single Record's signed payload exceeded `webhook.max_batch_bytes`.
-    #[error(
-        "a single Record's signed webhook payload exceeded `webhook.max_batch_bytes` ({0} bytes)"
-    )]
-    RecordTooLarge(usize),
     /// Failed to serialize the delivery payload.
     #[error("failed to serialize webhook payload: {0}")]
     Serialize(String),
-    /// No active Tokio runtime available when called synchronously.
-    #[error("webhook Sink requires an active Tokio runtime")]
-    NoRuntime,
 }
 
 #[derive(Serialize)]
@@ -355,7 +344,7 @@ impl WebhookSink {
         while let Some(slice) = stack.pop() {
             let body = self
                 .build_body(&batch.run, &batch.dataset, slice)
-                .map_err(|error| self.map_failure(error))?;
+                .map_err(|error| Failure::new(FailureKind::Unrecognized, error.to_string()))?;
             if body.len() > self.config.max_batch_bytes {
                 if slice.len() == 1 {
                     return Err(Failure::new(
@@ -382,17 +371,13 @@ impl WebhookSink {
 }
 
 impl Primitives for WebhookSink {
-    type Error = WebhookError;
-
-    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, WebhookError> {
+    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
         if let Err(refused) = self.endpoint.judge(&self.url) {
-            return Err(WebhookError::Delivery(
-                Failure::new(
-                    FailureKind::Permanent,
-                    "webhook destination endpoint refused by egress policy",
-                )
-                .with_egress_rule(refused.rule),
-            ));
+            return Err(Failure::new(
+                FailureKind::Permanent,
+                "webhook destination endpoint refused by egress policy",
+            )
+            .with_egress_rule(refused.rule));
         }
         Ok(Probe {
             class: GuaranteeClass::AtLeastOnce,
@@ -401,37 +386,18 @@ impl Primitives for WebhookSink {
         })
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, WebhookError> {
+    fn write(&mut self, batch: &Batch) -> Result<Written, Failure> {
         self.write_with_timeout(batch, DEFAULT_WRITE_TIMEOUT)
     }
 
-    fn write_with_timeout(
-        &mut self,
-        batch: &Batch,
-        timeout: Duration,
-    ) -> Result<Written, WebhookError> {
-        crate::contract::block_on_current(WebhookError::NoRuntime, async {
-            self.send_batch(batch, timeout)
-                .await
-                .map_err(WebhookError::Delivery)
-        })
-    }
-
-    fn map_failure(&self, error: WebhookError) -> Failure {
-        match error {
-            WebhookError::Delivery(failure) => failure,
-            WebhookError::UrlUnusable
-            | WebhookError::HeaderInvalid(_)
-            | WebhookError::HeaderSyntax(_) => {
-                Failure::new(FailureKind::Permanent, error.to_string())
-            }
-            WebhookError::RecordTooLarge(_) => {
-                Failure::new(FailureKind::RejectedRecords, error.to_string())
-            }
-            WebhookError::Serialize(_) | WebhookError::NoRuntime => {
-                Failure::new(FailureKind::Unrecognized, error.to_string())
-            }
-        }
+    fn write_with_timeout(&mut self, batch: &Batch, timeout: Duration) -> Result<Written, Failure> {
+        crate::contract::block_on_current(
+            Failure::new(
+                FailureKind::Unrecognized,
+                "webhook Sink requires an active Tokio runtime",
+            ),
+            self.send_batch(batch, timeout),
+        )
     }
 }
 

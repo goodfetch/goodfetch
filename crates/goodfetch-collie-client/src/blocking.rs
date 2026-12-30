@@ -512,6 +512,11 @@ impl RawCall {
         Self { raw, runtime }
     }
 
+    /// Splits this blocking raw call into its async call and driving runtime.
+    pub(crate) fn into_parts(self) -> (crate::RawCall, BlockingRuntime) {
+        (self.raw, self.runtime)
+    }
+
     /// Sends `params`, as [`crate::RawCall::params`] does.
     pub fn params(self, params: Value) -> Self {
         Self {
@@ -802,6 +807,10 @@ impl Response {
     /// raises what ended it, as a call on the page does.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Reads a page body by its handle, for a Client that cannot read the
+    /// handle's file: sends the body in `$/chunk` notifications of at most 64
+    /// KiB, one per credit granted with `$/credit`, then answers its size.
     ///
     /// Its body's bytes, as [`crate::Response::body`] reads them, blocking
     /// the calling thread until they are read.

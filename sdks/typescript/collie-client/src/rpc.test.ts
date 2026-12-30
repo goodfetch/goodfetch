@@ -462,6 +462,61 @@ describe("a Channel under the engine's cap on calls in flight", () => {
     }
   });
 
+  test("callOutcome reports reduced firstDispatchedTimeoutMs only when queue wait lowered explicit wire timeout", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const engine = playedEngine();
+      const channel = openedChannel(engine);
+      channel.capCallsInFlight(1);
+      channel.boundByTimeoutSettings([
+        { key: "timeout.navigation", value: 5_000, layer: "default" },
+      ]);
+
+      // 1) Nominal unqueued call failing: firstDispatchedTimeoutMs is undefined.
+      const unqueued = channel.callOutcome(
+        "page.goto",
+        { url: "https://example.test", timeout: 1_000 },
+        { deadline: { key: "timeout.navigation", value: 1_000 } },
+      );
+      await settled();
+      engine.send({ id: 0, error: { code: -32000, message: "moved" } });
+      expect(await unqueued).toMatchObject({ ok: false, firstDispatchedTimeoutMs: undefined });
+
+      // 2) Queued explicit timeout reduced from 1000 -> 600 before dispatch, then fails.
+      const blocker = channel.call("sample.echo", {});
+      const queuedExplicit = channel.callOutcome(
+        "page.goto",
+        { url: "https://example.test", timeout: 1_000 },
+        { deadline: { key: "timeout.navigation", value: 1_000 } },
+      );
+      const queuedDefault = channel.callOutcome(
+        "page.goto",
+        { url: "https://example.test" },
+        { deadline: { key: "timeout.navigation", value: undefined } },
+      );
+
+      await vi.advanceTimersByTimeAsync(400);
+      engine.send({ id: 1, result: "done" });
+      await blocker;
+      await settled();
+
+      const sentExplicit = engine.written[2];
+      expect(
+        isRecord(sentExplicit) && isRecord(sentExplicit["params"])
+          ? sentExplicit["params"]["timeout"]
+          : undefined,
+      ).toBe(600);
+      engine.send({ id: 2, error: { code: -32000, message: "moved" } });
+      expect(await queuedExplicit).toMatchObject({ ok: false, firstDispatchedTimeoutMs: 600 });
+
+      await settled();
+      engine.send({ id: 3, error: { code: -32000, message: "moved" } });
+      expect(await queuedDefault).toMatchObject({ ok: false, firstDispatchedTimeoutMs: undefined });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test(
     "fails a queued call that gives no timeout of its own at its setting's value, as hello's result resolved it",
     { tags: ["error:deadline_exceeded"] },

@@ -109,15 +109,22 @@ impl PeerIo {
     }
 
     async fn expect_cancel_for(&mut self, expected_id: &RequestId) {
-        let msg = self
-            .next_message()
-            .await
-            .expect("$/cancel expected before EOF");
-        let Message::Notification(notif) = msg else {
-            panic!("expected $/cancel notification, got {msg:?}");
-        };
-        assert_eq!(notif.method, "$/cancel");
-        assert_eq!(notif.params.unwrap()["id"], json!(expected_id));
+        loop {
+            let msg = self
+                .next_message()
+                .await
+                .expect("$/cancel expected before EOF");
+            let Message::Notification(notif) = msg else {
+                panic!("expected $/cancel notification, got {msg:?}");
+            };
+            assert_eq!(notif.method, "$/cancel");
+            let id = notif.params.unwrap()["id"].clone();
+            if id == json!(2) && *expected_id != RequestId::Number(2) {
+                continue;
+            }
+            assert_eq!(id, json!(expected_id));
+            return;
+        }
     }
 
     async fn expect_initial_sequence_credit(&mut self, expected_id: i64) {
@@ -137,7 +144,14 @@ impl PeerIo {
                     None => return,
                     Some(line) => {
                         let msg: Message = serde_json::from_str(&line).expect("valid json");
-                        if matches!(msg, Message::Notification(ref n) if n.method == "$/credit") {
+                        if matches!(
+                            msg,
+                            Message::Notification(ref n)
+                                if n.method == "$/credit"
+                                    || (n.method == "$/cancel"
+                                        && n.params.as_ref().and_then(|p| p.get("id"))
+                                            == Some(&json!(2)))
+                        ) {
                             continue;
                         }
                         panic!("expected EOF, got message: {msg:?}");
@@ -339,6 +353,16 @@ async fn connect_primary(
     dialer: Option<SharedRedirectDialer>,
     connect_timeout: Option<Duration>,
 ) -> (EngineLink, PeerIo) {
+    connect_primary_with_cap(tasks, token, dialer, connect_timeout, Some(8)).await
+}
+
+async fn connect_primary_with_cap(
+    tasks: &TaskTracker,
+    token: Option<&str>,
+    dialer: Option<SharedRedirectDialer>,
+    connect_timeout: Option<Duration>,
+    max_in_flight: Option<u64>,
+) -> (EngineLink, PeerIo) {
     let (mcp_io, peer_io) = tokio::io::duplex(64 * 1024);
     let mut peer = PeerIo::new(peer_io);
     let config = EngineLinkConfig {
@@ -352,7 +376,8 @@ async fn connect_primary(
     let conn = tasks.spawn(EngineLink::connect(mcp_io, config));
     let hello = peer.expect_request().await;
     assert_eq!(hello.method, "hello");
-    peer.reply_hello(&hello.id, "primary-member", Some(8)).await;
+    peer.reply_hello(&hello.id, "primary-member", max_in_flight)
+        .await;
     let (link, _) = conn
         .await
         .expect("connect task ok")
@@ -1396,6 +1421,756 @@ fn fail_closed_no_dialer_missing_or_invalid_url_and_second_run_moved() {
             assert_eq!(err, second_err);
             assert_eq!(dials.load(Ordering::Acquire), 1);
             target_eof.notified().await;
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        }
+    });
+}
+
+#[test]
+fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervised_run_moved() {
+    paused_rt().block_on(async {
+        // Subcase A: unary call queued behind cap=1 preserves exact reduced first-dispatched timeout
+        // across RTT and redirect handshake; default-governed call refreshes defaults on target.
+        {
+            let tasks = TaskTracker::new();
+            let target_eof = Arc::new(Notify::new());
+            let eof_cb = Arc::clone(&target_eof);
+
+            let (dialer, dials, _) = target_peer_dialer(&tasks, move |url, mut target| {
+                let eof = Arc::clone(&eof_cb);
+                async move {
+                    let hello = target.expect_request().await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    target
+                        .reply_hello(&hello.id, "target-timeout", Some(4))
+                        .await;
+                    let req = target.expect_tool_request().await;
+                    if url.ends_with(":9051") {
+                        assert_eq!(req.method, "page.goto");
+                        assert_eq!(
+                            req.params.as_ref().unwrap()["timeout"],
+                            json!(3_800),
+                            "unary redirect must send exact first-dispatched timeout"
+                        );
+                    } else {
+                        assert_eq!(req.method, "page.goto");
+                        assert!(
+                            req.params.as_ref().unwrap().get("timeout").is_none(),
+                            "default-governed redirect must leave timeout absent on target"
+                        );
+                    }
+                    target
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "result": ok_navigation_value("https://preserved.example/")
+                        }))
+                        .await;
+                    target.expect_eof().await;
+                    eof.notify_one();
+                }
+            });
+
+            let (link, mut primary) = connect_primary_with_cap(
+                &tasks,
+                None,
+                Some(dialer),
+                Some(Duration::from_secs(10)),
+                Some(1),
+            )
+            .await;
+
+            // Explicit timeout: 5000 ms, queued 1200 ms -> first-dispatched 3800 ms.
+            let goto = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_200),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call(
+                                "page.goto",
+                                obj(json!({ "page": "p1", "url": "https://a.test/", "timeout": 5_000 })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
+
+            let primary_goto = primary.expect_tool_request().await;
+            assert_eq!(
+                primary_goto.params.as_ref().unwrap()["timeout"],
+                json!(3_800)
+            );
+            tokio::time::advance(Duration::from_millis(250)).await;
+            primary
+                .reply_error(
+                    &primary_goto.id,
+                    &run_moved_err(Some("ws://127.0.0.1:9051")),
+                )
+                .await;
+            goto.await.unwrap().expect("unary redirected ok");
+            target_eof.notified().await;
+
+            // Default-governed call (no explicit timeout): queued 1000 ms -> target gets no wire timeout.
+            let default_goto = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_000),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call(
+                                "page.goto",
+                                obj(json!({ "page": "p1", "url": "https://default.test/" })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
+
+            let primary_default = primary.expect_tool_request().await;
+            assert!(
+                primary_default
+                    .params
+                    .as_ref()
+                    .unwrap()
+                    .get("timeout")
+                    .is_none()
+            );
+            primary
+                .reply_error(
+                    &primary_default.id,
+                    &run_moved_err(Some("ws://127.0.0.1:9052")),
+                )
+                .await;
+            default_goto.await.unwrap().expect("default redirected ok");
+            target_eof.notified().await;
+            assert_eq!(dials.load(Ordering::Acquire), 2);
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        }
+
+        // Subcase B: handshake clamps connect_timeout (10 s) against first_dispatched_timeout_ms (150 ms).
+        {
+            let tasks = TaskTracker::new();
+            let (dialer, dials, started, _dropped) = HangingDialer::build();
+            let (link, mut primary) = connect_primary_with_cap(
+                &tasks,
+                None,
+                Some(dialer),
+                Some(Duration::from_secs(10)),
+                Some(1),
+            )
+            .await;
+
+            let goto = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(350),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call(
+                                "page.goto",
+                                obj(json!({ "page": "p1", "url": "https://clamp.test/", "timeout": 500 })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
+
+            let req = primary.expect_tool_request().await;
+            assert_eq!(req.params.as_ref().unwrap()["timeout"], json!(150));
+            primary
+                .reply_error(&req.id, &run_moved_err(Some("ws://127.0.0.1:9053")))
+                .await;
+            started.notified().await;
+
+            tokio::time::advance(Duration::from_millis(149)).await;
+            yield_turns(10).await;
+            assert!(!goto.is_finished(), "must not expire before 150 ms");
+            tokio::time::advance(Duration::from_millis(2)).await;
+            let err = goto.await.unwrap().expect_err("must expire at 150 ms");
+            assert_eq!(err.data.code, "deadline_exceeded");
+            assert_eq!(dials.load(Ordering::Acquire), 1);
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        }
+
+        // Subcase C: sequence call (`call_records`) preserves first_dispatched_timeout_ms across run_moved.
+        {
+            let tasks = TaskTracker::new();
+            let target_eof = Arc::new(Notify::new());
+            let eof_cb = Arc::clone(&target_eof);
+
+            let (dialer, dials, _) = target_peer_dialer(&tasks, move |_, mut target| {
+                let eof = Arc::clone(&eof_cb);
+                async move {
+                    let hello = target.expect_request().await;
+                    target
+                        .reply_hello(&hello.id, "target-seq-timeout", Some(4))
+                        .await;
+                    let req = target.expect_request().await;
+                    assert_eq!(req.method, "run.records");
+                    assert_eq!(req.params.as_ref().unwrap()["timeout"], json!(3_000));
+                    target.expect_initial_sequence_credit(3).await;
+                    target
+                        .send_json(&json!({ "jsonrpc": "2.0", "id": 3, "result": { "last": 0 } }))
+                        .await;
+                    target.expect_eof().await;
+                    eof.notify_one();
+                }
+            });
+
+            let (link, mut primary) = connect_primary_with_cap(
+                &tasks,
+                None,
+                Some(dialer),
+                Some(Duration::from_secs(10)),
+                Some(1),
+            )
+            .await;
+
+            let seq = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_000),
+                || {
+                    tasks.spawn({
+                        let link = link.clone();
+                        async move {
+                            link.call_records(
+                                obj(json!({ "run_id": "run-moved-1", "timeout": 4_000 })),
+                                TraceContext::default(),
+                                None,
+                                CallMeta {
+                                    cancellable: true,
+                                    timeout_setting: Some("timeout.navigation"),
+                                },
+                                CancellationToken::new(),
+                            )
+                            .await
+                        }
+                    })
+                },
+            )
+            .await;
+
+            let req = primary.expect_tool_request().await;
+            assert_eq!(req.method, "run.records");
+            assert_eq!(req.params.as_ref().unwrap()["timeout"], json!(3_000));
+            primary
+                .reply_error(&req.id, &run_moved_err(Some("ws://127.0.0.1:9054")))
+                .await;
+            seq.await.unwrap().expect("sequence redirected ok");
+            assert_eq!(dials.load(Ordering::Acquire), 1);
+            target_eof.notified().await;
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        }
+
+        // Subcase D: supervised continuation preserves first_dispatched_timeout_ms across run_moved.
+        {
+            let tasks = TaskTracker::new();
+            let target_eof = Arc::new(Notify::new());
+            let eof_cb = Arc::clone(&target_eof);
+
+            let (dialer, dials, _) = target_peer_dialer(&tasks, move |_, mut target| {
+                let eof = Arc::clone(&eof_cb);
+                async move {
+                    let hello = target.expect_request().await;
+                    target
+                        .reply_hello(&hello.id, "target-sup-timeout", Some(4))
+                        .await;
+                    let req = target.expect_tool_request().await;
+                    assert_eq!(req.method, "page.goto");
+                    assert_eq!(req.params.as_ref().unwrap()["timeout"], json!(2_500));
+                    target
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "result": ok_navigation_value("https://sup-preserved.example/")
+                        }))
+                        .await;
+                    target.expect_eof().await;
+                    eof.notify_one();
+                }
+            });
+
+            let (link, mut primary) = connect_primary_with_cap(
+                &tasks,
+                None,
+                Some(dialer),
+                Some(Duration::from_secs(10)),
+                Some(1),
+            )
+            .await;
+
+            let waiter = run_behind_blocker(
+                &tasks,
+                &link,
+                &mut primary,
+                Duration::from_millis(1_500),
+                || {
+                    let sup = link
+                        .start_supervised_call(
+                            "page.goto",
+                            obj(json!({ "page": "p1", "url": "https://sup.test/", "timeout": 4_000 })),
+                            TraceContext::default(),
+                            None,
+                            CallMeta {
+                                cancellable: true,
+                                timeout_setting: Some("timeout.navigation"),
+                            },
+                        )
+                        .unwrap();
+                    tasks.spawn(sup.wait())
+                },
+            )
+            .await;
+
+            let req = primary.expect_tool_request().await;
+            assert_eq!(req.params.as_ref().unwrap()["timeout"], json!(2_500));
+            primary
+                .reply_error(&req.id, &run_moved_err(Some("ws://127.0.0.1:9055")))
+                .await;
+            waiter.await.unwrap().expect("supervised redirected ok");
+            assert_eq!(dials.load(Ordering::Acquire), 1);
+            target_eof.notified().await;
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        }
+    });
+}
+
+async fn run_behind_blocker<T>(
+    tasks: &TaskTracker,
+    link: &EngineLink,
+    primary: &mut PeerIo,
+    wait: Duration,
+    submit_queued: impl FnOnce() -> T,
+) -> T {
+    let blocker = tasks.spawn({
+        let link = link.clone();
+        async move {
+            link.call(
+                "engine.info",
+                Map::new(),
+                TraceContext::default(),
+                None,
+                CallMeta::default(),
+                CancellationToken::new(),
+            )
+            .await
+        }
+    });
+    let blocker_req = primary.expect_tool_request().await;
+    let queued = submit_queued();
+    yield_turns(20).await;
+    tokio::time::advance(wait).await;
+    primary
+        .send_json(&json!({ "jsonrpc": "2.0", "id": blocker_req.id, "result": {} }))
+        .await;
+    blocker.await.unwrap().expect("blocker ok");
+    queued
+}
+
+#[test]
+fn per_run_events_subscribe_follows_stream_redirect_routes_progress_tears_down_at_refcount_zero_and_respects_cap_one()
+ {
+    const VALID_RUN_ID: &str = "01ke6p4ym0j8x3v5wq2rtbn7hc";
+
+    paused_rt().block_on(async {
+        // Subcase A: ref-counted per-Run events.subscribe follows single-hop StreamRedirect
+        // carrying after, routes RunProgress & NeedsYouChanged to active calls, keeps temp WS
+        // open while refcount == 1, and immediately cancels + closes temp WS at refcount == 0.
+        {
+            let tasks = TaskTracker::new();
+            let target_ready = Arc::new(Notify::new());
+            let send_second_event = Arc::new(Notify::new());
+            let target_eof = Arc::new(Notify::new());
+            let ready_cb = Arc::clone(&target_ready);
+            let second_cb = Arc::clone(&send_second_event);
+            let eof_cb = Arc::clone(&target_eof);
+
+            let (dialer, dials, _) = target_peer_dialer(&tasks, move |url, mut target| {
+                let ready = Arc::clone(&ready_cb);
+                let second = Arc::clone(&second_cb);
+                let eof = Arc::clone(&eof_cb);
+                async move {
+                    assert_eq!(url, "ws://127.0.0.1:9060");
+                    let hello = target.expect_request().await;
+                    target
+                        .reply_hello(&hello.id, "target-events-member", Some(8))
+                        .await;
+                    let sub = target.expect_request().await;
+                    assert_eq!(sub.method, "events.subscribe");
+                    let sub_params = sub.params.as_ref().unwrap();
+                    assert_eq!(sub_params["run_id"], VALID_RUN_ID);
+                    assert_eq!(
+                        sub_params["after"],
+                        json!({ "engine_instance": "primary-member", "position": 4 })
+                    );
+                    let credit = target.next_message().await.expect("initial $/credit");
+                    assert!(matches!(credit, Message::Notification(n) if n.method == "$/credit"));
+
+                    target
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/events",
+                            "params": {
+                                "id": sub.id,
+                                "events": [
+                                    {
+                                        "position": 9,
+                                        "event": "run.progress",
+                                        "data": {
+                                            "run_id": VALID_RUN_ID,
+                                            "position": 9,
+                                            "at": "2026-01-01T00:00:00Z",
+                                            "lifecycle": "running",
+                                            "writer": "live",
+                                            "epoch": 1,
+                                            "pauses": [],
+                                            "last": false,
+                                            "message": "redirected-run-progress"
+                                        }
+                                    },
+                                    {
+                                        "position": 10,
+                                        "event": "needs_you.changed",
+                                        "data": {
+                                            "run_id": VALID_RUN_ID,
+                                            "kind": "approval"
+                                        }
+                                    }
+                                ]
+                            }
+                        }))
+                        .await;
+                    ready.notify_one();
+
+                    // After first call ends (refcount 2 -> 1), temp WS must stay alive and deliver.
+                    second.notified().await;
+                    target
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/events",
+                            "params": {
+                                "id": sub.id,
+                                "events": [{
+                                    "position": 11,
+                                    "event": "run.progress",
+                                    "data": {
+                                        "run_id": VALID_RUN_ID,
+                                        "position": 11,
+                                        "at": "2026-01-01T00:00:01Z",
+                                        "lifecycle": "running",
+                                        "writer": "live",
+                                        "epoch": 1,
+                                        "pauses": [],
+                                        "last": false,
+                                        "message": "after-first-call-ended"
+                                    }
+                                }]
+                            }
+                        }))
+                        .await;
+
+                    // Once second call ends (refcount 1 -> 0), temp WS receives $/cancel and EOF immediately.
+                    target.expect_eof().await;
+                    eof.notify_one();
+                }
+            });
+
+            let (link, mut primary) =
+                connect_primary(&tasks, None, Some(dialer), Some(Duration::from_secs(5))).await;
+
+            let (p1_tx, mut p1_rx) = mpsc::channel::<ProgressUpdate>(16);
+            let (p2_tx, mut p2_rx) = mpsc::channel::<ProgressUpdate>(16);
+
+            let call1 = tasks.spawn({
+                let link = link.clone();
+                async move {
+                    link.call(
+                        "run.report",
+                        obj(json!({ "run_id": VALID_RUN_ID })),
+                        TraceContext::default(),
+                        Some(p1_tx),
+                        CallMeta::default(),
+                        CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            // Primary sees per-Run events.subscribe { run_id }, $/credit, then call1.
+            let sub_req = primary.expect_request().await;
+            assert_eq!(sub_req.method, "events.subscribe");
+            assert_eq!(sub_req.params.as_ref().unwrap()["run_id"], VALID_RUN_ID);
+            let call1_req = primary.expect_tool_request().await;
+            assert_eq!(call1_req.method, "run.report");
+
+            // Second concurrent progress call on same Run reuses the ref-counted Subscription.
+            let call2 = tasks.spawn({
+                let link = link.clone();
+                async move {
+                    link.call(
+                        "run.report",
+                        obj(json!({ "run_id": VALID_RUN_ID })),
+                        TraceContext::default(),
+                        Some(p2_tx),
+                        CallMeta::default(),
+                        CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+            let call2_req = primary.expect_request().await;
+            assert_eq!(
+                call2_req.method, "run.report",
+                "second call on same Run must share per-Run Subscription without a second events.subscribe"
+            );
+
+            // Primary sends one event at pos 4, then StreamRedirect to target.
+            primary
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/events",
+                    "params": {
+                        "id": sub_req.id,
+                        "events": [{
+                            "position": 4,
+                            "event": "run.progress",
+                            "data": {
+                                "run_id": VALID_RUN_ID,
+                                "position": 4,
+                                "at": "2026-01-01T00:00:00Z",
+                                "lifecycle": "running",
+                                "writer": "live",
+                                "epoch": 1,
+                                "pauses": [],
+                                "last": false,
+                                "message": "primary-progress"
+                            }
+                        }]
+                    }
+                }))
+                .await;
+            primary
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": sub_req.id,
+                    "result": {
+                        "redirect": {
+                            "url": "ws://127.0.0.1:9060",
+                            "owner": "member-b"
+                        }
+                    }
+                }))
+                .await;
+
+            target_ready.notified().await;
+            yield_turns(20).await;
+
+            // Both active calls received primary + redirected RunProgress + NeedsYouChanged.
+            let mut got1 = Vec::new();
+            while let Ok(u) = p1_rx.try_recv() {
+                got1.push(u.message);
+            }
+            let mut got2 = Vec::new();
+            while let Ok(u) = p2_rx.try_recv() {
+                got2.push(u.message);
+            }
+            assert!(got1.iter().any(|m| m.contains("redirected-run-progress")), "{got1:?}");
+            assert!(got1.iter().any(|m| m.contains("Waiting for a person (approval)")), "{got1:?}");
+            assert!(got2.iter().any(|m| m.contains("redirected-run-progress")), "{got2:?}");
+            assert!(got2.iter().any(|m| m.contains("Waiting for a person (approval)")), "{got2:?}");
+
+            // Complete call1 (refcount 2 -> 1): redirected WS remains active.
+            primary
+                .send_json(&json!({ "jsonrpc": "2.0", "id": call1_req.id, "result": { "done": 1 } }))
+                .await;
+            call1.await.unwrap().expect("call1 ok");
+
+            send_second_event.notify_one();
+            let after_first = p2_rx.recv().await.expect("call2 still receives progress");
+            assert!(after_first.message.contains("after-first-call-ended"), "{after_first:?}");
+
+            // Complete call2 (refcount 1 -> 0): temp redirected WS must close immediately.
+            primary
+                .send_json(&json!({ "jsonrpc": "2.0", "id": call2_req.id, "result": { "done": 2 } }))
+                .await;
+            call2.await.unwrap().expect("call2 ok");
+            target_eof.notified().await;
+            assert_eq!(dials.load(Ordering::Acquire), 1);
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        }
+
+        // Subcase B: second consecutive StreamRedirect fails closed (1 dial, temp WS closes cleanly).
+        {
+            let tasks = TaskTracker::new();
+            let target_eof = Arc::new(Notify::new());
+            let eof_cb = Arc::clone(&target_eof);
+
+            let (dialer, dials, _) = target_peer_dialer(&tasks, move |_, mut target| {
+                let eof = Arc::clone(&eof_cb);
+                async move {
+                    let hello = target.expect_request().await;
+                    target
+                        .reply_hello(&hello.id, "target-hop-1", Some(8))
+                        .await;
+                    let sub = target.expect_request().await;
+                    assert_eq!(sub.method, "events.subscribe");
+                    target
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": sub.id,
+                            "result": {
+                                "redirect": {
+                                    "url": "ws://127.0.0.1:9062",
+                                    "owner": "member-c"
+                                }
+                            }
+                        }))
+                        .await;
+                    target.expect_eof().await;
+                    eof.notify_one();
+                }
+            });
+
+            let (link, mut primary) =
+                connect_primary(&tasks, None, Some(dialer), Some(Duration::from_secs(5))).await;
+            let (p_tx, _p_rx) = mpsc::channel::<ProgressUpdate>(8);
+            let call = tasks.spawn({
+                let link = link.clone();
+                async move {
+                    link.call(
+                        "run.report",
+                        obj(json!({ "run_id": VALID_RUN_ID })),
+                        TraceContext::default(),
+                        Some(p_tx),
+                        CallMeta::default(),
+                        CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            let sub_req = primary.expect_request().await;
+            assert_eq!(sub_req.method, "events.subscribe");
+            let call_req = primary.expect_tool_request().await;
+            primary
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": sub_req.id,
+                    "result": {
+                        "redirect": {
+                            "url": "ws://127.0.0.1:9061",
+                            "owner": "member-b"
+                        }
+                    }
+                }))
+                .await;
+
+            target_eof.notified().await;
+            assert_eq!(dials.load(Ordering::Acquire), 1);
+            primary
+                .send_json(&json!({ "jsonrpc": "2.0", "id": call_req.id, "result": { "ok": true } }))
+                .await;
+            call.await.unwrap().expect("primary call finishes cleanly");
+
+            link.close().await;
+            tasks.close();
+            tasks.wait().await;
+        }
+
+        // Subcase C: max_calls_in_flight == 1 guard skips local events.subscribe so call never deadlocks.
+        {
+            let tasks = TaskTracker::new();
+            let (link, mut primary) = connect_primary_with_cap(
+                &tasks,
+                None,
+                None,
+                Some(Duration::from_secs(5)),
+                Some(1),
+            )
+            .await;
+
+            let (p_tx, _p_rx) = mpsc::channel::<ProgressUpdate>(8);
+            let call = tasks.spawn({
+                let link = link.clone();
+                async move {
+                    link.call(
+                        "run.report",
+                        obj(json!({ "run_id": VALID_RUN_ID })),
+                        TraceContext::default(),
+                        Some(p_tx),
+                        CallMeta::default(),
+                        CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            let first = primary.expect_request().await;
+            assert_eq!(
+                first.method, "run.report",
+                "cap == 1 must skip events.subscribe and dispatch the tool call directly"
+            );
+            primary
+                .send_json(&json!({ "jsonrpc": "2.0", "id": first.id, "result": { "ok": true } }))
+                .await;
+            call.await.unwrap().expect("cap == 1 call succeeds without deadlock");
 
             link.close().await;
             tasks.close();

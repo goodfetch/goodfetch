@@ -705,7 +705,9 @@ impl Pages {
                 }
             })?;
         let arrived = match events {
-            Some(events) => arrival::arrived(page_id, arrived, events).await,
+            Some(events) => {
+                arrival::arrived(page.run.identity.id(), page_id, arrived, events).await
+            }
             None => match arrived {
                 Arrived::Document(doc) => doc.map(|doc| *doc),
                 Arrived::Download { .. } => None,
@@ -744,11 +746,7 @@ impl Pages {
             }),
         );
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
-        let super::DetectedNavigation {
-            block,
-            consent_observed,
-            read,
-        } = Box::pin(self.detect_navigation(
+        let (block, consent_observed, read) = Box::pin(self.detect_navigation(
             page,
             &judging,
             &mut response,

@@ -1,16 +1,15 @@
 //! Blocking twins of [`crate::RunSelection::start`], [`crate::inspect_runs`],
 //! and [`crate::stop_runs`] (ADR 0081, #4832, #4833).
 
-use goodfetch_protocol::run::{RUN_LIST, RunId, RunList, RunListParams};
-use serde_json::Value;
+use goodfetch_protocol::run::{RUN_LIST, RunId, RunList};
 
 use super::{ClientConnection, Connection, Run, RunView};
+use crate::answer::Answer;
 use crate::error::Error;
 use crate::selection::{
-    InspectRunOutcome, InspectRunsOptions, RunSelection, SelectedRunKind, SelectionReview,
-    StartOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
-    UnsentReason, classify_inspect_report, classify_stop_outcome, index_rows_by_id,
-    inspect_list_failure, inspect_step_before_report, is_cancelled, race_cancel,
+    InspectBatchPlan, InspectRunOutcome, InspectRunsOptions, RunSelection, SelectedRunKind,
+    SelectionReview, StartOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget,
+    StopRunsOptions, UnsentReason, classify_stop_outcome, is_cancelled, race_cancel,
 };
 
 /// Blocking twin of [`crate::StartRunOutcome`].
@@ -74,80 +73,33 @@ pub fn start_selection(
 
 /// Inspects each Run ID in `run_ids`, blocking the calling thread (blocking
 /// twin of [`crate::inspect_runs`]).
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "matches the async inspect_runs owned-options signature"
-)]
 pub fn inspect_runs(
     connection: &impl Connection,
     run_ids: &[RunId],
     options: InspectRunsOptions,
 ) -> Vec<InspectRunOutcome> {
-    if run_ids.is_empty() {
-        return Vec::new();
-    }
-    let cancel = options.cancel.as_ref();
-    if is_cancelled(cancel) {
-        return run_ids
-            .iter()
-            .cloned()
-            .map(|run_id| InspectRunOutcome::Cancelled { run_id })
-            .collect();
-    }
-
-    let params = RunListParams {
-        run_ids: run_ids.to_vec(),
-        ..RunListParams::default()
+    let mut plan = match InspectBatchPlan::start(run_ids, options) {
+        Ok(plan) => plan,
+        Err(early) => return early,
     };
-    let listed: Result<RunList, Error> = (|| {
-        let value = serde_json::to_value(params).map_err(Error::shape)?;
-        let raw: Value = connection.call(RUN_LIST.name).params(value).send()?;
-        serde_json::from_value(raw).map_err(Error::shape)
-    })();
-    let listed = match listed {
-        Ok(listed) => listed,
-        Err(error) => return inspect_list_failure(run_ids, cancel, &error),
-    };
-
-    let rows_by_id = index_rows_by_id(listed);
-    let mut outcomes = Vec::with_capacity(run_ids.len());
-    for run_id in run_ids {
-        let Some(row) = inspect_step_before_report(
-            run_id,
-            cancel,
-            &rows_by_id,
-            options.include_report,
-            &mut outcomes,
-        ) else {
-            continue;
-        };
-        let view = match connection.open_run(run_id) {
-            Ok(view) => view,
-            Err(error) => {
-                outcomes.push(InspectRunOutcome::Failed {
-                    run_id: run_id.clone(),
-                    error,
-                });
-                continue;
+    while let Some(params) = plan.next_batch() {
+        let result: Result<Answer<RunList>, Error> = match serde_json::to_value(params)
+            .map_err(Error::shape)
+        {
+            Ok(value) => {
+                let (raw_call, runtime) = connection.call(RUN_LIST.name).params(value).into_parts();
+                let cancel_cloned = plan.cancel().cloned();
+                let raw = runtime
+                    .wait(async move { race_cancel(cancel_cloned.as_ref(), raw_call).await });
+                raw.and_then(|value| serde_json::from_value(value).map_err(Error::shape))
             }
+            Err(error) => Err(error),
         };
-        let async_view = view.into_inner();
-        let runtime = async_view.runtime();
-        let report_call = async_view.report();
-        let cancel_cloned = options.cancel.clone();
-        let report_result = runtime.wait(async move {
-            let result = race_cancel(cancel_cloned.as_ref(), report_call).await;
-            async_view.close();
-            result
-        });
-        outcomes.push(classify_inspect_report(
-            run_id.clone(),
-            row,
-            cancel,
-            report_result,
-        ));
+        if !plan.record(result) {
+            break;
+        }
     }
-    outcomes
+    plan.finish(run_ids)
 }
 
 /// Stops each selected Run in `targets`, blocking the calling thread (blocking

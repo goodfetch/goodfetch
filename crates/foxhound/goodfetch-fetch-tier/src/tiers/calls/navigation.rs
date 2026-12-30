@@ -33,17 +33,19 @@ use goodfetch_protocol::page::{
 use url::Url;
 
 use super::super::decoding::Opened;
+use super::super::http_auth::HttpAuth;
+use super::super::http_tier::{HttpTier, PageRequestTransport};
 use super::super::provenance::page_response;
 use super::super::served::{History, Served, ServedPage};
 use super::{answered, leased, refused};
 use crate::chain::{FollowRuntime, Gating, HopGate, Skip, Stop, follow};
-use crate::driver::{Fetched, Hop};
+use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::untouched::UntouchedReaders;
 
 /// Which navigation a call asks of a served page.
 #[derive(Clone, Debug)]
-pub(super) enum Step {
+pub(in crate::tiers) enum Step {
     /// `goto`: to this URL, a new entry of its history.
     To(String),
     /// `reload`: its entry's URL again.
@@ -77,18 +79,49 @@ fn resolve_step(page: &ServedPage, step: Step) -> Option<(String, History)> {
     }
 }
 
-pub(super) async fn navigate(
-    tiers: &Served,
-    page_id: &PageId,
-    page: Arc<ServedPage>,
-    step: Step,
+async fn fetch_navigation_hop(
+    run: &BrowserRun,
+    http: &HttpTier,
+    http_auth: Option<&HttpAuth>,
+    nav_hand_over: &HandOver,
+    hop: &Hop,
     operation: &'static str,
-) -> Result<Navigated, CallError> {
-    let Some((url, at)) = resolve_step(&page, step) else {
-        return Ok(Navigated { response: None });
+) -> Result<Fetched, FetchFailure> {
+    let clock = run.identity.clock();
+    let fetched = if http_auth.is_some_and(|auth| auth.covers(&hop.url)) {
+        http.send_page_request(hop, &clock, PageRequestTransport::Secret)
+            .await?
+    } else {
+        http.fetch_hop(hop, &clock).await?
     };
-    let url = Url::parse(&url).map_err(|error| failed(&url, &error))?;
-    let run = Arc::clone(&page.document().run);
+    let Some(auth) = http_auth else {
+        return Ok(fetched);
+    };
+    auth.retry_if_challenged(run, http, hop, fetched, |wire_hop| {
+        let clock = &clock;
+        async move {
+            leased(nav_hand_over, operation).map_err(FetchFailure::from)?;
+            nav_hand_over
+                .sent(wire_hop.url.as_str(), false)
+                .await
+                .map_err(FetchFailure::from)?;
+            run.send_window
+                .sending(Some(nav_hand_over.lease.as_ref()), operation)
+                .await
+                .map_err(FetchFailure::from)?;
+            http.send_page_request(&wire_hop, clock, PageRequestTransport::Secret)
+                .await
+        }
+    })
+    .await
+}
+
+async fn follow_navigation(
+    page: &ServedPage,
+    run: &Arc<BrowserRun>,
+    url: Url,
+    operation: &'static str,
+) -> Result<Fetched, CallError> {
     let gate = Navigating {
         hand_over: Arc::clone(page.hand_over()),
         operation,
@@ -101,6 +134,8 @@ pub(super) async fn navigate(
         Arc::clone(&page.hand_over().lease),
         &page.hand_over().label_settings,
     );
+    let http_auth = HttpAuth::bind(run, &page.hand_over().label_settings, http)?;
+    let nav_hand_over = page.hand_over();
     // A document tier runs no refresh: a handler's own navigation is given
     // the stub (ADR 0118).
     let following = http.following_without_refresh();
@@ -112,13 +147,15 @@ pub(super) async fn navigate(
         owner: identity.owner(),
         work: identity.metrics().counted_work(),
     };
-    let fetched = follow(first, &following, &gate, on, |hop| {
+    follow(first, &following, &gate, on, |hop| {
         // The first hop's permit is released once its answer arrived; a
         // later hop's, by the chain (ADR 0118).
         let held = permit.take();
         let refused_at_connection = &refused_at_connection;
+        let http_auth = http_auth.as_ref();
         async move {
-            let fetched = http.fetch_hop(&hop, &clock).await;
+            let fetched =
+                fetch_navigation_hop(run, http, http_auth, nav_hand_over, &hop, operation).await;
             drop(held);
             if let Err(failure) = &fetched
                 && failure.error().code() == EGRESS_REFUSED.name
@@ -132,7 +169,22 @@ pub(super) async fn navigate(
     .map_err(|stop| match (stop, refused_at_connection.get()) {
         (Stop::Skipped(_), Some(refused)) => refused.clone(),
         (other, _) => stopped(other),
-    })?;
+    })
+}
+
+pub(in crate::tiers) async fn navigate(
+    tiers: &Served,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    step: Step,
+    operation: &'static str,
+) -> Result<Navigated, CallError> {
+    let Some((url, at)) = resolve_step(&page, step) else {
+        return Ok(Navigated { response: None });
+    };
+    let url = Url::parse(&url).map_err(|error| failed(&url, &error))?;
+    let run = Arc::clone(&page.document().run);
+    let fetched = follow_navigation(&page, &run, url, operation).await?;
     let extractor = page.document().extractor;
     let (hand_over, forced) = (Arc::clone(page.hand_over()), page.choice().forced.is_some());
     // The page changes below, which would copy it while this call held it.

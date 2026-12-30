@@ -276,7 +276,7 @@ fn assert_operation_reference_pages(docs: &Path) {
         fs::read_to_string(docs.join("collie/reference/operations/page-wait-for-url.mdx")).unwrap();
     assert!(wait_url.contains("Promise<types.Reached>"), "{wait_url}");
     assert!(wait_url.contains("-> models.Reached"), "{wait_url}");
-    assert!(wait_url.contains("Call<Answer<Reached>"), "{wait_url}");
+    assert!(wait_url.contains("Waiter<Answer<Reached>"), "{wait_url}");
     assert!(!wait_url.contains("pageId"), "{wait_url}");
     assert!(!wait_url.contains("label=\"CLI\""), "{wait_url}");
     assert!(!wait_url.contains("label=\"MCP\""), "{wait_url}");

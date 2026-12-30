@@ -174,7 +174,7 @@ fn challenge_ladder_state_table(
         .unwrap();
     runtime.block_on(async {
         let clock = paused_clock();
-        let mut ladder = ChallengeLadder::new(
+        let mut ladder = ChallengeLadder::new_starting_at(
             BlockCause::Challenge,
             "https://example.test/challenge".to_owned(),
             403,
@@ -184,6 +184,7 @@ fn challenge_ladder_state_table(
                 ladder: Duration::from_secs(180),
             },
             clock,
+            None,
         );
         // Move the ladder to `state` via valid transitions so every pair is
         // exercised through `ChallengeLadder::apply` as well as `table::apply`.
@@ -248,7 +249,7 @@ fn challenge_ladder_state_table(
 fn absent_steps_are_skipped_in_order() {
     let none = PresentSteps::default();
     assert_eq!(
-        apply(Waiting, WaitEnded, none).unwrap(),
+        apply(Waiting, WaitEnded, none, None).unwrap(),
         TransitionOutcome::Changed { next: Unsolved }
     );
 
@@ -257,11 +258,11 @@ fn absent_steps_are_skipped_in_order() {
         ..PresentSteps::default()
     };
     assert_eq!(
-        apply(Waiting, WaitEnded, solving_only).unwrap(),
+        apply(Waiting, WaitEnded, solving_only, None).unwrap(),
         TransitionOutcome::Changed { next: Solving }
     );
     assert_eq!(
-        apply(Solving, SolversEnded, solving_only).unwrap(),
+        apply(Solving, SolversEnded, solving_only, None).unwrap(),
         TransitionOutcome::Changed { next: Unsolved }
     );
 
@@ -270,7 +271,7 @@ fn absent_steps_are_skipped_in_order() {
         ..PresentSteps::default()
     };
     assert_eq!(
-        apply(Waiting, WaitEnded, human_only).unwrap(),
+        apply(Waiting, WaitEnded, human_only, None).unwrap(),
         TransitionOutcome::Changed { next: HumanPaused }
     );
 }
@@ -284,7 +285,7 @@ fn human_pause_counts_against_no_ladder_timeout_on_paused_clock() {
         .unwrap();
     runtime.block_on(async {
         let clock = paused_clock();
-        let mut ladder = ChallengeLadder::new(
+        let mut ladder = ChallengeLadder::new_starting_at(
             BlockCause::Challenge,
             "https://example.test/challenge".to_owned(),
             403,
@@ -294,6 +295,7 @@ fn human_pause_counts_against_no_ladder_timeout_on_paused_clock() {
                 ladder: Duration::from_secs(30),
             },
             clock,
+            None,
         );
         ladder.apply(FilterRetryEnded).unwrap();
         // Spend 10 s in Waiting.
@@ -327,7 +329,7 @@ fn wait_window_caps_challenge_wait_by_remaining_ladder_budget() {
         .unwrap();
     runtime.block_on(async {
         let clock = paused_clock();
-        let mut ladder = ChallengeLadder::new(
+        let mut ladder = ChallengeLadder::new_starting_at(
             BlockCause::Captcha,
             "https://example.test/captcha".to_owned(),
             200,
@@ -337,6 +339,7 @@ fn wait_window_caps_challenge_wait_by_remaining_ladder_budget() {
                 ladder: Duration::from_secs(10),
             },
             clock,
+            None,
         );
         assert_eq!(
             ladder.wait_window(),
@@ -396,7 +399,7 @@ fn late_solver_answer_after_human_pause_ended_changes_nothing() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut ladder = ChallengeLadder::new(
+        let mut ladder = ChallengeLadder::new_starting_at(
             BlockCause::Captcha,
             "https://example.test/captcha".to_owned(),
             200,
@@ -406,6 +409,7 @@ fn late_solver_answer_after_human_pause_ended_changes_nothing() {
                 ladder: Duration::from_secs(180),
             },
             paused_clock(),
+            None,
         );
         ladder.apply(FilterRetryEnded).unwrap();
         ladder.apply(WaitEnded).unwrap();
@@ -458,4 +462,399 @@ fn headful_human_channel_excludes_linux_headless_xvfb() {
     assert!(is_visible_headful(false, Window::Headful, false, false));
     assert!(is_visible_headful(true, Window::Headless, true, false));
     assert!(is_visible_headful(true, Window::Headful, true, false));
+}
+
+/// Time spent in `Detected` running ADR 0047's Filter-list retry counts
+/// against `timeout.challenge`, never against step 2's `timeout.challenge_wait`:
+/// advancing `Clock::paused()` past `timeout.challenge_wait` in `Detected` and
+/// applying `FilterRetryEnded` still yields the full `timeout.challenge_wait`
+/// window when sufficient overall ladder budget remains, and caps by the
+/// remaining `timeout.challenge` budget when less remains (Spec #599,
+/// ADR 0047, ADR 0059; ticket #1065).
+///
+/// Covers: `story:8-67`
+#[test]
+fn filter_retry_preserves_full_challenge_wait_on_paused_clock() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let clock = paused_clock();
+        let timeouts = ChallengeTimeouts {
+            wait: Duration::from_secs(15),
+            ladder: Duration::from_secs(180),
+        };
+        let mut ladder = ChallengeLadder::new_starting_at(
+            BlockCause::Challenge,
+            "https://example.test/challenge".to_owned(),
+            403,
+            PresentSteps::default(),
+            timeouts,
+            clock,
+            None,
+        );
+        assert_eq!(ladder.state(), Detected);
+
+        // Spend more time in `Detected` (filter_retry) than `timeout.challenge_wait`.
+        clock.sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            ladder.apply(FilterRetryEnded).unwrap(),
+            TransitionOutcome::Changed { next: Waiting }
+        );
+        assert_eq!(
+            ladder.wait_window(),
+            BoundedWindow::Step(timeouts.wait),
+            "filter_retry in Detected must not reduce timeout.challenge_wait"
+        );
+        assert_eq!(
+            ladder.remaining_budget(),
+            Duration::from_secs(160),
+            "filter_retry time still counts against overall timeout.challenge"
+        );
+
+        // When the retry consumes enough overall ladder budget that less than
+        // `timeout.challenge_wait` remains, `wait_window()` caps by remaining.
+        let tight_timeouts = ChallengeTimeouts {
+            wait: Duration::from_secs(15),
+            ladder: Duration::from_secs(30),
+        };
+        let mut tight = ChallengeLadder::new_starting_at(
+            BlockCause::Challenge,
+            "https://example.test/challenge".to_owned(),
+            403,
+            PresentSteps::default(),
+            tight_timeouts,
+            clock,
+            None,
+        );
+        clock.sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            tight.apply(FilterRetryEnded).unwrap(),
+            TransitionOutcome::Changed { next: Waiting }
+        );
+        assert_eq!(
+            tight.wait_window(),
+            BoundedWindow::Ladder(Duration::from_secs(10)),
+            "wait_window caps by remaining timeout.challenge when less than challenge_wait"
+        );
+    });
+}
+
+/// Starting the Challenge ladder at a learned clearing step begins directly at
+/// that step (including `challenge_solver` -> `Solving` and `human_pause` ->
+/// `HumanPaused`), skips absent learned steps forward to the first present
+/// step or `Unsolved`, and suspends the `timeout.challenge` clock immediately
+/// when starting in `HumanPaused` or `Unsolved` (ADR 0035; spec #599, #1071).
+#[rstest]
+#[case::none_starts_at_detected(None, ALL_PRESENT, Detected)]
+#[case::filter_retry_starts_at_detected(Some(ChallengeStep::FilterRetry), ALL_PRESENT, Detected)]
+#[case::timed_wait_starts_at_waiting(Some(ChallengeStep::TimedWait), ALL_PRESENT, Waiting)]
+#[case::replace_session_starts_at_replacing(
+    Some(ChallengeStep::ReplaceSession),
+    ALL_PRESENT,
+    Replacing
+)]
+#[case::solver_starts_at_solving(Some(ChallengeStep::ChallengeSolver), ALL_PRESENT, Solving)]
+#[case::ask_model_starts_at_asking_model(Some(ChallengeStep::AskModel), ALL_PRESENT, AskingModel)]
+#[case::human_pause_starts_at_human_paused(
+    Some(ChallengeStep::HumanPause),
+    ALL_PRESENT,
+    HumanPaused
+)]
+#[case::absent_replace_skips_to_solver(
+    Some(ChallengeStep::ReplaceSession),
+    PresentSteps {
+        solving: true,
+        human_paused: true,
+        ..PresentSteps::default()
+    },
+    Solving
+)]
+#[case::absent_solver_skips_to_human_pause(
+    Some(ChallengeStep::ChallengeSolver),
+    PresentSteps {
+        human_paused: true,
+        ..PresentSteps::default()
+    },
+    HumanPaused
+)]
+#[case::absent_human_pause_ends_unsolved(
+    Some(ChallengeStep::HumanPause),
+    PresentSteps::default(),
+    Unsolved
+)]
+fn ladder_starts_at_learned_step_and_skips_absent_steps(
+    #[case] learned: Option<ChallengeStep>,
+    #[case] present: PresentSteps,
+    #[case] expected: LadderState,
+) {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let clock = paused_clock();
+        let mut ladder = ChallengeLadder::new_starting_at(
+            BlockCause::Challenge,
+            "https://example.test/challenge".to_owned(),
+            403,
+            present,
+            ChallengeTimeouts {
+                wait: Duration::from_secs(15),
+                ladder: Duration::from_secs(30),
+            },
+            clock,
+            learned,
+        );
+        assert_eq!(ladder.state(), expected);
+
+        clock.sleep(Duration::from_secs(10)).await;
+        if expected == HumanPaused || expected.is_final() {
+            assert_eq!(
+                ladder.remaining_budget(),
+                Duration::from_secs(30),
+                "starting in {expected:?} must not consume timeout.challenge"
+            );
+        } else {
+            assert_eq!(ladder.remaining_budget(), Duration::from_secs(20));
+        }
+    });
+}
+
+/// Learned Challenge steps persist per domain key in the Run's SQLite run
+/// state (`challenge_learned_steps`), update when a later step clears, survive
+/// reopening from a copy (as a Checkpoint carries the run file), and stay
+/// isolated from a second Run's run state (ADRs 0004 and 0035; #1071).
+#[test]
+fn learned_step_persists_per_domain_in_run_state_and_never_crosses_runs() {
+    use goodfetch_engine::run_state::{RunState, RunStateOptions};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_test_support::TestEnv;
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let run1_path = env.folder().join("run1.sqlite");
+        let run2_path = env.folder().join("run2.sqlite");
+        let options = RunStateOptions::default();
+
+        // Run 1 records learned steps per domain key and updates when a later step clears.
+        let owner1 = TaskOwner::root(BlockingPolicy::Inline);
+        let state1 = RunState::open(run1_path.clone(), &options, vec![super::TABLES], 1, &owner1)
+            .await
+            .expect("run1 state opens");
+
+        assert_eq!(super::learned_step(&state1, "example.test").await, None);
+        super::record_learned_step(&state1, "example.test", ChallengeStep::TimedWait).await;
+        assert_eq!(
+            super::learned_step(&state1, "example.test").await,
+            Some(ChallengeStep::TimedWait)
+        );
+        // Updating the same domain replaces the learned step; other domains stay independent.
+        super::record_learned_step(&state1, "example.test", ChallengeStep::ChallengeSolver).await;
+        super::record_learned_step(&state1, "alice.github.io", ChallengeStep::HumanPause).await;
+        assert_eq!(
+            super::learned_step(&state1, "example.test").await,
+            Some(ChallengeStep::ChallengeSolver)
+        );
+        assert_eq!(
+            super::learned_step(&state1, "alice.github.io").await,
+            Some(ChallengeStep::HumanPause)
+        );
+        assert_eq!(super::learned_step(&state1, "bob.github.io").await, None);
+
+        // A second Run's run state sees none of Run 1's learned steps.
+        let owner2 = TaskOwner::root(BlockingPolicy::Inline);
+        let state2 = RunState::open(run2_path, &options, vec![super::TABLES], 1, &owner2)
+            .await
+            .expect("run2 state opens");
+        assert_eq!(super::learned_step(&state2, "example.test").await, None);
+        assert_eq!(super::learned_step(&state2, "alice.github.io").await, None);
+        drop(state2);
+        owner2.stop().await;
+
+        // Closing Run 1 and reopening its run file (the state carried by a
+        // Checkpoint) preserves every domain's learned step.
+        drop(state1);
+        owner1.stop().await;
+
+        let owner_resumed = TaskOwner::root(BlockingPolicy::Inline);
+        let resumed = RunState::open(run1_path, &options, vec![super::TABLES], 2, &owner_resumed)
+            .await
+            .expect("resumed state opens");
+        assert_eq!(
+            super::learned_step(&resumed, "example.test").await,
+            Some(ChallengeStep::ChallengeSolver)
+        );
+        assert_eq!(
+            super::learned_step(&resumed, "alice.github.io").await,
+            Some(ChallengeStep::HumanPause)
+        );
+        drop(resumed);
+        owner_resumed.stop().await;
+    });
+}
+
+/// Every [`ChallengeStep`] variant round-trips through derived serde parsing
+/// and the `challenge_learned_steps` SQLite CHECK constraint, while unknown
+/// names parse to `None` (#1071).
+#[test]
+fn learned_step_parsing_round_trips_every_variant_and_rejects_unknown() {
+    let all = [
+        ChallengeStep::FilterRetry,
+        ChallengeStep::TimedWait,
+        ChallengeStep::ReplaceSession,
+        ChallengeStep::ChallengeSolver,
+        ChallengeStep::AskModel,
+        ChallengeStep::HumanPause,
+    ];
+    for step in all {
+        assert_eq!(super::learned::parse_step(step.as_str()), Some(step));
+    }
+    assert_eq!(super::learned::parse_step("unknown_step"), None);
+    assert_eq!(super::learned::parse_step(""), None);
+}
+
+/// When Filter lists actively blocked a request on a newly challenged page
+/// while lists are `On`, ADR 0047's Filter-list retry runs before jumping to
+/// any previously learned later step; otherwise the learned step applies
+/// directly (ADRs 0035 and 0047; #1071).
+#[rstest]
+#[case::touched_preserves_filter_retry_over_timed_wait(Some(ChallengeStep::TimedWait), true, None)]
+#[case::touched_preserves_filter_retry_over_human_pause(
+    Some(ChallengeStep::HumanPause),
+    true,
+    None
+)]
+#[case::untouched_uses_learned_timed_wait(
+    Some(ChallengeStep::TimedWait),
+    false,
+    Some(ChallengeStep::TimedWait)
+)]
+#[case::untouched_uses_learned_human_pause(
+    Some(ChallengeStep::HumanPause),
+    false,
+    Some(ChallengeStep::HumanPause)
+)]
+#[case::no_learned_step_stays_none(None, false, None)]
+fn effective_learned_step_preserves_filter_retry_when_lists_blocked_new_page(
+    #[case] learned: Option<ChallengeStep>,
+    #[case] filter_retry_needed: bool,
+    #[case] expected: Option<ChallengeStep>,
+) {
+    assert_eq!(
+        super::effective_learned_step(learned, filter_retry_needed),
+        expected
+    );
+}
+
+/// When ADR 0047's Filter-list retry in `Detected` does not clear, a deferred
+/// learned step (`HumanPause`, `ChallengeSolver`, etc.) is resumed directly
+/// after `FilterRetryEnded` (skipping `Waiting` and auto-suspending
+/// `timeout.challenge` on `Detected -> HumanPaused`), an absent deferred step
+/// lands in `Unsolved` with `learned_after_detected()` intact for `Skipped`
+/// recording, and `Some(FilterRetry)` advances to `Waiting` without
+/// self-looping back to `Detected` (ADRs 0035, 0047 and 0128; #1071).
+#[rstest]
+#[case::learned_human_pause_present_jumps_to_human_paused(
+    Some(ChallengeStep::HumanPause),
+    PresentSteps {
+        human_paused: true,
+        ..PresentSteps::default()
+    },
+    Some(ChallengeStep::HumanPause),
+    HumanPaused
+)]
+#[case::learned_human_pause_absent_headless_lands_unsolved(
+    Some(ChallengeStep::HumanPause),
+    PresentSteps::default(),
+    Some(ChallengeStep::HumanPause),
+    Unsolved
+)]
+#[case::learned_solver_absent_skips_to_human_paused(
+    Some(ChallengeStep::ChallengeSolver),
+    PresentSteps {
+        human_paused: true,
+        ..PresentSteps::default()
+    },
+    Some(ChallengeStep::ChallengeSolver),
+    HumanPaused
+)]
+#[case::learned_filter_retry_never_self_loops_to_detected(
+    Some(ChallengeStep::FilterRetry),
+    ALL_PRESENT,
+    None,
+    Waiting
+)]
+#[case::no_learned_step_advances_to_waiting(None, ALL_PRESENT, None, Waiting)]
+fn filter_retry_ended_jumps_to_deferred_learned_step_without_self_loop(
+    #[case] learned: Option<ChallengeStep>,
+    #[case] present: PresentSteps,
+    #[case] expected_deferred: Option<ChallengeStep>,
+    #[case] expected_next: LadderState,
+) {
+    assert_eq!(
+        super::deferred_learned_step(learned, true),
+        expected_deferred
+    );
+    assert_eq!(super::deferred_learned_step(learned, false), None);
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let clock = paused_clock();
+        let mut ladder = ChallengeLadder::new_starting_at(
+            BlockCause::Challenge,
+            "https://example.test/challenge".to_owned(),
+            403,
+            present,
+            ChallengeTimeouts {
+                wait: Duration::from_secs(15),
+                ladder: Duration::from_secs(30),
+            },
+            clock,
+            super::effective_learned_step(learned, true),
+        )
+        .with_learned_after_detected(super::deferred_learned_step(learned, true));
+
+        assert_eq!(ladder.state(), Detected);
+        assert_eq!(ladder.learned_after_detected(), expected_deferred);
+
+        // Burn 5 s in Detected (FilterRetry), then end without clearing.
+        clock.sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            ladder.apply(FilterRetryEnded).unwrap(),
+            TransitionOutcome::Changed {
+                next: expected_next
+            }
+        );
+        assert_eq!(ladder.state(), expected_next);
+        assert_ne!(
+            ladder.state(),
+            Detected,
+            "FilterRetryEnded must never self-loop to Detected"
+        );
+
+        // Verify `timeout.challenge` suspension on Detected -> HumanPaused / Unsolved.
+        clock.sleep(Duration::from_secs(10)).await;
+        if expected_next == HumanPaused || expected_next.is_final() {
+            assert_eq!(
+                ladder.remaining_budget(),
+                Duration::from_secs(25),
+                "transitioning Detected -> {expected_next:?} must suspend timeout.challenge"
+            );
+        } else {
+            assert_eq!(ladder.remaining_budget(), Duration::from_secs(15));
+        }
+    });
 }

@@ -35,6 +35,7 @@
 
 mod carry;
 pub(crate) mod cdp_response;
+mod downloads;
 mod emulation;
 mod ending;
 mod gestures;
@@ -86,11 +87,14 @@ use tokio_util::sync::CancellationToken;
 use crate::sync::{AsyncMutex as Mutex, Mutex as SyncMutex, Ordering, StaticAtomicU64};
 
 pub(crate) use self::carry::{CookieOp, Origins};
+pub(crate) use self::downloads::{DownloadEmit, PageDownloadBinding, SessionDownloads};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
 pub(crate) use self::gestures::{GestureSettled, GestureWatch};
 use self::hidden_pages::HiddenPages;
 pub(crate) use self::navigation::{Arrived, ArrivedDocument, browser_id, hop_id};
-pub(crate) use self::page_reader::{ClosedShadowDecision, ClosedShadowResync, SyncMode};
+pub(crate) use self::page_reader::{
+    ClosedShadowDecision, ClosedShadowResync, ClosedShadowSlot, SyncMode,
+};
 use self::page_reader::{ClosedShadowKey, PageReader};
 use self::permit_waits::PermitWaits;
 use self::popups::{AttachDisposition, SessionKey};
@@ -334,28 +338,10 @@ pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 /// page script can read, as the Proving ground's CDP probe checks, plus an
 /// early capture hook installed on `window` before any page script runs so
 /// `check.js` can prove whether an intercepted event was suppressed before
-/// any site listener could observe it (ADR 0019, #4783).
-pub(crate) const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
-(() => {
-  const key = Symbol.for("goodfetch.guard.hook");
-  if (globalThis[key]) return;
-  const types = [
-    "pointerdown", "pointerup", "pointermove", "pointerenter",
-    "mousedown", "mouseup", "mousemove", "mouseenter",
-    "click", "auxclick", "dblclick", "contextmenu", "touchstart", "touchend",
-  ];
-  const early =
-    document.readyState === "loading" &&
-    !document.documentElement &&
-    document.scripts.length === 0;
-  const hook = { early, types, active: null };
-  const dispatch = (event) => {
-    const active = hook.active;
-    if (active) active(event);
-  };
-  for (const type of types) window.addEventListener(type, dispatch, true);
-  globalThis[key] = hook;
-})();"#;
+/// any site listener could observe it (ADR 0019, #4783) and `slip_guard.js`
+/// can observe `keydown`, `keyup`, `beforeinput`, `input`, `composition*`,
+/// and `blur` ahead of any page listener (#1022).
+pub(crate) const GUARD_MARKER: &str = include_str!("guard_marker.js");
 
 /// A pipelined command already queued in submission order by [`Browser::start`],
 /// carrying its start instant and deadline so [`Browser::finish`] can run
@@ -605,6 +591,9 @@ struct BrowserState {
     emulations: self::emulation::ContextEmulations,
     /// Its hidden pages still open, by their browser context.
     hidden: HiddenPages,
+    /// Browser-level download capture routed to each Session's `RunFiles` and
+    /// each page's `page.on("download")` listeners (ADRs 0085 and 0116).
+    downloads: Arc<downloads::BrowserDownloads>,
     /// Cancelled once a task of its owner panicked: the engine treats the
     /// browser as crashed, so its connection's end reads as a crash
     /// whatever its exit (ADR 0148).
@@ -743,6 +732,7 @@ impl PageDriver {
             "context".to_owned(),
             replay::FRAME.to_owned(),
             SessionKey(0),
+            false,
         )
     }
 
@@ -1201,10 +1191,20 @@ impl Browser {
         session: Option<&TargetSession>,
         params: &C,
     ) -> Result<C::Returns, Failure> {
-        self.counted();
-        self.connection
-            .send(session, params, self.deadlines.navigation.duration())
+        self.try_send_unleased_within(session, params, self.deadlines.navigation.duration())
             .await
+    }
+
+    /// Sends `params` on `session` whatever the lease, waiting at most `limit`
+    /// for its answer, for engine-owned teardown and bounded ownership probes.
+    async fn try_send_unleased_within<C: Command>(
+        &self,
+        session: Option<&TargetSession>,
+        params: &C,
+        limit: Duration,
+    ) -> Result<C::Returns, Failure> {
+        self.counted();
+        self.connection.send(session, params, limit).await
     }
 
     /// Counts one command it sends on the row it counts its commands on,
@@ -1472,6 +1472,30 @@ impl Browser {
         Ok(())
     }
 
+    /// Enables download capture into `download_path` (`AllowAndName`,
+    /// `eventsEnabled: true`) on `context_id` so Chromium stages each download
+    /// under `<download_path>/<guid>` and reports `Browser.downloadWillBegin`
+    /// and `Browser.downloadProgress` (ADRs 0085 and 0116).
+    async fn configure_downloads(
+        &self,
+        context_id: Option<browser::BrowserContextID>,
+        download_path: &std::path::Path,
+        call: &Call,
+    ) -> Result<(), CallError> {
+        self.send(
+            None,
+            &browser::SetDownloadBehaviorParams {
+                behavior: browser::SetDownloadBehaviorBehavior::AllowAndName,
+                browser_context_id: context_id,
+                download_path: Some(download_path.display().to_string()),
+                events_enabled: Some(true),
+            },
+            call,
+        )
+        .await
+        .map(drop)
+    }
+
     /// Enables download events without saving files on `chrome-headless-shell`
     /// (`Browser.setDownloadBehavior(deny, eventsEnabled: true)`), which
     /// otherwise suppresses `Page.downloadWillBegin` on PDF navigations (#3298).
@@ -1598,6 +1622,7 @@ impl Browser {
                 self.handle_root_event(&event, &tasks);
             }
             if events.ended() != Some(SubscriptionEnd::FellBehind) {
+                self.state.downloads.browser_closed();
                 return;
             }
             tracing::warn!(
@@ -1640,6 +1665,10 @@ impl Browser {
             self.state.service_workers.detach_worker(&detached);
         } else if let Some(paused) = event.read::<fetch::RequestPausedEvent>() {
             tasks.spawn(self.clone().handle_script_fetch(paused));
+        } else if let Some(begin) = event.read::<browser::DownloadWillBeginEvent>() {
+            self.state.downloads.handle_will_begin(begin);
+        } else if let Some(progress) = event.read::<browser::DownloadProgressEvent>() {
+            self.state.downloads.handle_progress(progress);
         }
     }
 
@@ -2636,6 +2665,13 @@ impl BorrowedBrowser {
         }
     }
 
+    /// Whether closing a Session on this Borrowed browser disconnects its CDP
+    /// connection immediately (`cdp_url` single-Session connections) rather
+    /// than keeping the connection alive until `Pool::stop()`.
+    pub(crate) fn closes_on_session_end(&self) -> bool {
+        matches!(self.source, BorrowedOrigin::CdpUrl(_))
+    }
+
     /// Ends the engine's connection to the browser, which stays open, answers
     /// once every task its owner started ended, and then releases any held
     /// cloud-browser provider Politeness Permit.
@@ -3394,6 +3430,26 @@ pub(crate) struct SessionDriver<B> {
     /// Unique identifier for registering and cleaning up this Session's popup
     /// handler in `Popups` when multiple Sessions share a browser context.
     session_key: SessionKey,
+    /// Run-scoped download retention configuration for this Session's browser
+    /// context (`None` on a Borrowed browser's default context or unit tests
+    /// without a Run folder).
+    downloads: Option<SessionDownloads>,
+}
+
+async fn ensure_staging_dir(
+    tasks: &goodfetch_engine::run_identity::RunIdentity,
+    dir: std::path::PathBuf,
+) {
+    tasks
+        .owner()
+        .blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "creates the Run's download staging directory once per Session under the Run's blocking policy"
+            )]
+            let _ = std::fs::create_dir_all(&dir);
+        })
+        .await;
 }
 
 /// Disposes a freshly created browser context if `context_in` fails or is
@@ -3591,7 +3647,16 @@ impl<B: Connect> SessionDriver<B> {
             explicit_non_default_context,
             opened: SyncMutex::new(Vec::new()),
             session_key: SessionKey::next(),
+            downloads: None,
         }
+    }
+
+    /// Enables browser-level download capture for this Session's browser
+    /// context, staging bytes into `downloads.staging_dir` and keeping
+    /// completed files with the Run (ADRs 0085 and 0116).
+    pub(crate) fn with_downloads(mut self, downloads: SessionDownloads) -> Self {
+        self.downloads = Some(downloads);
+        self
     }
 
     /// Connects to (or launches) the browser behind this Session, under
@@ -3636,6 +3701,34 @@ impl<B: Connect> SessionDriver<B> {
             .await
     }
 
+    async fn configure_context_downloads(
+        &self,
+        browser: &Browser,
+        context_id: &browser::BrowserContextID,
+        cdp_context: Option<browser::BrowserContextID>,
+        opening: &Call,
+    ) -> Result<(), CallError> {
+        if let Some(downloads) = &self.downloads {
+            ensure_staging_dir(&downloads.tasks, downloads.staging_dir.clone()).await;
+            browser
+                .state
+                .downloads
+                .register_context(context_id, downloads.clone());
+            if let Err(error) = browser
+                .configure_downloads(cdp_context, &downloads.staging_dir, opening)
+                .await
+            {
+                browser.state.downloads.unregister_context(context_id);
+                return Err(error);
+            }
+        } else if browser.build == BrowserBuild::HeadlessShell && !self.browser.borrowed() {
+            browser
+                .enable_shell_download_events(cdp_context, opening)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// The Session's browser context in `browser`, made on first use; a
     /// Borrowed browser's default one.
     async fn context_in(&self, browser: &Browser) -> Result<browser::BrowserContextID, CallError> {
@@ -3666,9 +3759,8 @@ impl<B: Connect> SessionDriver<B> {
                         browser
                             .grant_permissions(&default, &emulation, &opening)
                             .await?;
-                        if browser.build == BrowserBuild::HeadlessShell {
-                            browser.enable_shell_download_events(None, &opening).await?;
-                        }
+                        self.configure_context_downloads(browser, &default, None, &opening)
+                            .await?;
                     }
                     browser.state.emulations.remember(&default, emulation);
                     return Ok(default);
@@ -3706,14 +3798,14 @@ impl<B: Connect> SessionDriver<B> {
                     guard.dispose_now().await;
                     return Err(error);
                 }
-                if browser.build == BrowserBuild::HeadlessShell
-                    && !self.browser.borrowed()
-                    && let Err(error) = browser
-                        .enable_shell_download_events(
-                            Some(created.browser_context_id.clone()),
-                            &opening,
-                        )
-                        .await
+                if let Err(error) = self
+                    .configure_context_downloads(
+                        browser,
+                        &created.browser_context_id,
+                        Some(created.browser_context_id.clone()),
+                        &opening,
+                    )
+                    .await
                 {
                     guard.dispose_now().await;
                     return Err(error);
@@ -3748,6 +3840,7 @@ impl<B: Connect> SessionDriver<B> {
             .popups
             .forget_session(context, self.session_key);
         browser.state.service_workers.forget(context);
+        browser.state.downloads.unregister_context(context);
         if self.browser.uses_default_context() {
             browser.state.emulations.forget(context);
             let opened = std::mem::take(&mut *self.opened.lock());
@@ -3881,6 +3974,7 @@ impl<B: Connect> SessionDriver<B> {
             context,
             frame,
             self.session_key,
+            self.explicit_non_default_context,
         ))
     }
 
@@ -3903,6 +3997,7 @@ impl<B: Connect> SessionDriver<B> {
             context,
             target_id,
             self.session_key,
+            self.explicit_non_default_context,
         ))
     }
 }
@@ -3919,6 +4014,11 @@ pub(crate) struct PageShared {
     egress: SessionEgress,
     /// Its Session's browser context.
     context: browser::BrowserContextID,
+    /// Whether this page belongs to an explicit non-default context on a
+    /// Borrowed browser (e.g. a borrowed incognito window), so browser-level
+    /// commands such as `Browser.setDownloadBehavior` must keep passing
+    /// `browserContextId` even though `browser.default_context` is true.
+    explicit_non_default_context: bool,
     /// The page's main frame, whose ID is its target's too.
     frame: FrameId,
     /// How many navigations the engine started on the page, by which one
@@ -3989,8 +4089,10 @@ impl PageDriver {
         context: browser::BrowserContextID,
         frame: FrameId,
         session_key: SessionKey,
+        explicit_non_default_context: bool,
     ) -> Self {
-        let page_reader = PageReader::new(&browser.connection, &session);
+        let page_reader = PageReader::new(&browser.connection, &session)
+            .with_downloads(Arc::clone(&browser.state.downloads));
         Self {
             browser,
             session,
@@ -4000,6 +4102,7 @@ impl PageDriver {
                 page_reader,
                 egress,
                 context,
+                explicit_non_default_context,
                 frame,
                 started: Arc::new(watch::Sender::new(0)),
                 cross_document_started: Arc::new(watch::Sender::new(0)),
@@ -4321,6 +4424,144 @@ impl PageDriver {
     pub(crate) fn subscribe_raw_cdp(&self, target: RawCdpTarget<'_>) -> RawCdpSubscription {
         let session = self.resolve_raw_target(target);
         self.browser.connection.subscribe(session.as_ref())
+    }
+
+    fn download_behavior_context_id(&self) -> Option<browser::BrowserContextID> {
+        ((!self.browser.default_context || self.explicit_non_default_context)
+            && !self.context.is_empty())
+        .then(|| self.context.clone())
+    }
+
+    /// Key identifying the `(BrowserId, browser_context_id)` scope that shares
+    /// `Browser.setDownloadBehavior` state across lends (ADR 0089; #806).
+    pub(crate) fn download_behavior_context_key(&self) -> (u64, String) {
+        (
+            self.browser.id().0,
+            self.download_behavior_context_id().unwrap_or_default(),
+        )
+    }
+
+    /// Whether this page runs in a launched `chrome-headless-shell` build,
+    /// which requires `Browser.setDownloadBehavior(deny, eventsEnabled: true)`
+    /// after lend teardown so PDF navigations still emit `Page.downloadWillBegin`
+    /// (#3298, #806).
+    pub(crate) fn is_headless_shell(&self) -> bool {
+        self.browser.launched && self.browser.build == BrowserBuild::HeadlessShell
+    }
+
+    /// Whether this page's browser context has Run-level download capture
+    /// registered (`Browser.setDownloadBehavior(allowAndName)` into the Run's
+    /// staging directory, #3288).
+    pub(crate) fn has_session_downloads(&self) -> bool {
+        self.browser
+            .state
+            .downloads
+            .session_staging_dir(&self.context)
+            .is_some()
+    }
+
+    /// Enables browser-level download capture (`Browser.setDownloadBehavior`
+    /// with `behavior: "allowAndName"`, `eventsEnabled: true`) into
+    /// `download_path` for this page's browser context so downloads started on
+    /// a Lent page stage inside the Run's folder (ADR 0089; #806).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the browser's reply, but the
+    /// `Browser.setDownloadBehavior` command may already have been written to
+    /// the browser pipe; callers must still invoke
+    /// [`Self::restore_lent_downloads`] on teardown or drop once this call has
+    /// been attempted.
+    pub(crate) async fn enable_lent_downloads(
+        &self,
+        download_path: &std::path::Path,
+        call: &Call,
+    ) -> Result<(), CallError> {
+        self.browser.state.downloads.suppress_context(&self.context);
+        self.browser
+            .send(
+                None,
+                &browser::SetDownloadBehaviorParams {
+                    behavior: browser::SetDownloadBehaviorBehavior::AllowAndName,
+                    browser_context_id: self.download_behavior_context_id(),
+                    download_path: Some(download_path.display().to_string()),
+                    events_enabled: Some(true),
+                },
+                call,
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Restores `Browser.setDownloadBehavior` for this page's browser context
+    /// after a Lent page ends (ADR 0089; #806, #3288, #3298):
+    /// - When the context has Run-level download capture registered (#3288),
+    ///   restores `allowAndName` into the Run's staging directory with
+    ///   `eventsEnabled: true` and resumes `BrowserDownloads` routing.
+    /// - Otherwise, on launched `chrome-headless-shell`, restores `deny` with
+    ///   `eventsEnabled: true` (matching `enable_shell_download_events`).
+    /// - Otherwise, on Full and Borrowed browsers, restores `default` with
+    ///   `eventsEnabled: Some(keep_events_enabled)` so in-flight lent
+    ///   downloads keep receiving `Browser.downloadProgress` until they finish.
+    ///
+    /// Runs unleased with a timeout bounded by `max_wait` (capped at the
+    /// navigation deadline) so expired crawl leases or stalled browsers never
+    /// withhold or hang teardown.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the browser's reply; if the CDP
+    /// frame was already queued on the pipe, Chromium still applies the
+    /// restored behavior.
+    pub(crate) async fn restore_lent_downloads(
+        &self,
+        keep_events_enabled: bool,
+        max_wait: Duration,
+    ) {
+        let run_staging = self
+            .browser
+            .state
+            .downloads
+            .session_staging_dir(&self.context);
+        let (behavior, download_path, events_enabled) = if let Some(staging_dir) = run_staging {
+            (
+                browser::SetDownloadBehaviorBehavior::AllowAndName,
+                Some(staging_dir.display().to_string()),
+                Some(true),
+            )
+        } else if self.is_headless_shell() {
+            (browser::SetDownloadBehaviorBehavior::Deny, None, Some(true))
+        } else {
+            (
+                browser::SetDownloadBehaviorBehavior::Default,
+                None,
+                Some(keep_events_enabled),
+            )
+        };
+        let limit = self.browser.deadlines.navigation.duration().min(max_wait);
+        if let Err(failure) = self
+            .browser
+            .try_send_unleased_within(
+                None,
+                &browser::SetDownloadBehaviorParams {
+                    behavior,
+                    browser_context_id: self.download_behavior_context_id(),
+                    download_path,
+                    events_enabled,
+                },
+                limit,
+            )
+            .await
+        {
+            tracing::debug!(
+                %failure,
+                "could not restore Browser.setDownloadBehavior after lend"
+            );
+        }
+        self.browser
+            .state
+            .downloads
+            .unsuppress_context(&self.context);
     }
 
     /// Re-applies shared browser-context settings (permissions) for this
@@ -4742,11 +4983,14 @@ impl PageDriver {
     }
 
     /// Records the registered `(host_backend_id, root_backend_id)` pairs into
-    /// this page's closed author shadow-root cache unless invalidated in flight.
-    pub(crate) fn record_closed_shadow(
+    /// this page's closed author shadow-root cache under `slot` unless
+    /// invalidated in flight.
+    pub(crate) fn record_closed_shadow_in_slot(
         &self,
         target: Option<&TargetSession>,
         context: i64,
+        slot: ClosedShadowSlot,
+        is_session_root: bool,
         pairs: std::collections::BTreeSet<(i64, i64)>,
         resync: &ClosedShadowResync,
     ) {
@@ -4754,9 +4998,78 @@ impl PageDriver {
             session: target.map_or_else(|| self.session.0.clone(), |s| s.0.clone()),
             context,
         };
+        self.page_reader.closed_shadow().record_in_slot(
+            key,
+            slot,
+            is_session_root,
+            pairs,
+            resync,
+            self.run_clock().now(),
+        );
+    }
+
+    /// Invalidates `target`'s closed-shadow cache after a `World::Main` script
+    /// ran so subsequent lazy readers probe for newly attached closed shadow
+    /// roots.
+    pub(crate) fn invalidate_closed_shadow(&self, target: Option<&TargetSession>) {
+        let session = target.map_or(self.session.0.as_str(), |s| s.0.as_str());
         self.page_reader
             .closed_shadow()
-            .record(key, pairs, resync, self.run_clock().now());
+            .invalidate_from_main_script(session);
+    }
+
+    /// Records a failed closed-shadow sync for `(target, context, slot)`,
+    /// evicting same-document slots on both `SyncMode::Cached` and
+    /// `SyncMode::AfterMiss`, advancing the session epoch to discard concurrent
+    /// stale writes, and marking root-document sessions dirty.
+    pub(crate) fn fail_closed_shadow_sync(
+        &self,
+        target: Option<&TargetSession>,
+        context: i64,
+        slot: &ClosedShadowSlot,
+        is_known_session_root: bool,
+    ) {
+        let key = ClosedShadowKey {
+            session: target.map_or_else(|| self.session.0.clone(), |s| s.0.clone()),
+            context,
+        };
+        self.page_reader
+            .closed_shadow()
+            .fail_sync(&key, slot, is_known_session_root);
+    }
+
+    /// Clears `AfterMiss` exponential backoff for `target` when an isolated
+    /// `MutationObserver` reports `dom_mutated`, keeping registered pairs.
+    pub(crate) fn reset_closed_shadow_backoff(&self, target: Option<&TargetSession>) {
+        let session = target.map_or(self.session.0.as_str(), |s| s.0.as_str());
+        self.page_reader
+            .closed_shadow()
+            .reset_backoff(session, self.run_clock().now());
+    }
+
+    /// Cached closed author shadow-root presence for `target`'s root document.
+    pub(crate) fn session_closed_shadow_presence(
+        &self,
+        target: Option<&TargetSession>,
+    ) -> Option<bool> {
+        let session = target.map_or(self.session.0.as_str(), |s| s.0.as_str());
+        self.page_reader.closed_shadow().session_presence(session)
+    }
+
+    /// Whether a `World::Main` script ran on `target` since the last
+    /// root-document closed-shadow sync or navigation.
+    pub(crate) fn session_dirty_from_main_script(&self, target: Option<&TargetSession>) -> bool {
+        let session = target.map_or(self.session.0.as_str(), |s| s.0.as_str());
+        self.page_reader
+            .closed_shadow()
+            .session_dirty_from_main_script(session)
+    }
+
+    /// Current closed-shadow invalidation epoch `(all_epoch, session_epoch)`
+    /// for `target`'s session.
+    pub(crate) fn closed_shadow_epoch(&self, target: Option<&TargetSession>) -> (u64, u64) {
+        let session = target.map_or(self.session.0.as_str(), |s| s.0.as_str());
+        self.page_reader.closed_shadow().epoch(session)
     }
 
     /// A mandatory Permit for one hop of a navigation through its Session's
@@ -5166,6 +5479,17 @@ impl PageDriver {
         result
     }
 
+    /// Sends `params` on the page's target whatever the lease, bounded by the
+    /// navigation deadline, as the engine tears down a page of its own.
+    pub(crate) async fn command_unleased<C: Command>(
+        &self,
+        params: &C,
+    ) -> Result<C::Returns, Failure> {
+        self.browser
+            .send_unleased(Some(&self.session), params)
+            .await
+    }
+
     /// The cookies of the page's browser context, as the browser holds them
     /// now, asked of the browser: a shared or service worker's target
     /// answers no `Network.getCookies`.
@@ -5306,6 +5630,7 @@ impl PageDriver {
         params: serde_json::Value,
         navigate_url: Option<&str>,
         call: &Call,
+        mut on_created: impl FnMut(&str, Option<&str>),
     ) -> Result<serde_json::Value, CallError> {
         let create = scope.begin_create();
         let result = self
@@ -5318,6 +5643,9 @@ impl PageDriver {
             .and_then(|answer| answer.get("targetId"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        if let Some(target_id) = created_target.as_deref() {
+            on_created(target_id, None);
+        }
         let adopted_rx = create.finish(created_target.clone());
         let answer = result?;
         if !self.is_local_cdp() {
@@ -5343,6 +5671,9 @@ impl PageDriver {
                     "lent target was not adopted before returning to caller",
                 ));
             };
+            if let Some(target_id) = created_target.as_deref() {
+                on_created(target_id, Some(&adopted_session.0));
+            }
             if let Some(url) = navigate_url
                 && let Err(error) = self
                     .browser
@@ -5371,6 +5702,46 @@ impl PageDriver {
         Ok(answer)
     }
 
+    /// Registers this page's main frame for routing `Browser.downloadWillBegin`
+    /// events to its `page.on("download")` listeners.
+    pub(crate) fn register_download_page(
+        &self,
+        page_id: watch::Receiver<goodfetch_protocol::page::PageId>,
+        emit: DownloadEmit,
+    ) {
+        self.browser.state.downloads.register_page(
+            self.frame.clone(),
+            PageDownloadBinding {
+                page_id,
+                context: self.context.clone(),
+                emit,
+            },
+        );
+    }
+
+    /// Associates a subframe ID with this page's main frame for download routing.
+    pub(crate) fn register_download_subframe(&self, subframe_id: &str) {
+        self.browser
+            .state
+            .downloads
+            .register_subframe(subframe_id.to_owned(), self.frame.clone());
+    }
+
+    /// Removes this page's download frame registrations on close or release.
+    pub(crate) fn unregister_download_page(&self) {
+        self.browser.state.downloads.unregister_page(&self.frame);
+    }
+
+    /// Resolves the Run-scoped [`DownloadId`] allocated for browser download
+    /// `guid` (`Browser.downloadWillBegin`), returning `None` when download
+    /// capture is disabled on this browser (e.g. played unit tests).
+    pub(crate) async fn resolve_download_id(
+        &self,
+        guid: &str,
+    ) -> Option<goodfetch_protocol::download::DownloadId> {
+        self.browser.state.downloads.resolve_download_id(guid).await
+    }
+
     /// Hands the popups of this page's Session in its browser context to
     /// `handler` and remembers `handler` on the page for `LentTab` routing.
     pub(crate) fn follow_popups(&self, handler: OnPopup) {
@@ -5392,6 +5763,7 @@ impl PageDriver {
             context,
             target_id,
             self.session_key,
+            self.explicit_non_default_context,
         )
     }
 
@@ -5419,6 +5791,7 @@ impl PageDriver {
             context,
             target_id,
             SessionKey(0),
+            false,
         ))
     }
 
@@ -5643,7 +6016,13 @@ mod lent_tests {
                 driver.run(),
                 async {
                     let res = page
-                        .create_lent_target(&scope, json!({ "url": "about:blank" }), None, &call)
+                        .create_lent_target(
+                            &scope,
+                            json!({ "url": "about:blank" }),
+                            None,
+                            &call,
+                            |_, _| {},
+                        )
                         .await;
                     drop(scope);
                     drop(page);
@@ -5747,6 +6126,7 @@ mod lent_tests {
                             json!({ "url": "about:blank" }),
                             Some("http://access.test/corpus/article"),
                             &call,
+                            |_, _| {},
                         )
                         .await;
                     drop(scope);

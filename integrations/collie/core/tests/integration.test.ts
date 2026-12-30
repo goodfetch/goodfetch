@@ -154,7 +154,7 @@ describe(
         expect(versionErr.group).toBe("unavailable");
 
         // 5. Client acting for a model (ADR 0056 / ADR 0092):
-        //    loopback cdp_url -> cdp_url_not_allowed,
+        //    loopback cdp_url (with explicit `domains` required by ADR 0056) -> cdp_url_not_allowed,
         //    model-only locked key (`proxy.kind`, `authority=not_by_model`) -> setting_locked,
         //    Secret binding (`secrets.placeholders`) -> setting_locked.
         const actingRun = await client.call("run.start", {});

@@ -159,6 +159,7 @@ details! {
     crate::dns::AddressFamilyUnavailableDetails => ErrorCode::ADDRESS_FAMILY_UNAVAILABLE,
     crate::dns::NameLookupFailedDetails => ErrorCode::NAME_LOOKUP_FAILED,
     crate::dns::NameNotResolvedDetails => ErrorCode::NAME_NOT_RESOLVED,
+    crate::download::DownloadFailedDetails => ErrorCode::DOWNLOAD_FAILED,
     crate::egress::CdpUrlNotAllowedDetails => ErrorCode::CDP_URL_NOT_ALLOWED,
     crate::egress::EgressRefusedDetails => ErrorCode::EGRESS_REFUSED,
     crate::egress::LocalAddressUnavailableDetails => ErrorCode::LOCAL_ADDRESS_UNAVAILABLE,

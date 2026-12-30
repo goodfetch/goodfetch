@@ -15,7 +15,9 @@ TypeScript's `run.ts` is its twin.
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
+import math
 import os
 import threading
 import weakref
@@ -29,6 +31,10 @@ from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._once import Once
 from goodfetch_collie_client._opened import Opened
+from goodfetch_collie_client._waiters_core import (
+    wait_event_budget,
+    wait_event_deadline_error,
+)
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.effect import (
     Effect,
@@ -53,14 +59,20 @@ from goodfetch_collie_client.goodfetch_error import (
     is_engine_reply_error,
     runtime_message,
 )
-from goodfetch_collie_client.handle import AsyncOpens, Subscription
+from goodfetch_collie_client.handle import AsyncOpens, NotGiven, Subscription, not_given
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.key_value_store import AsyncKeyValueStore, KeyValueStore
 from goodfetch_collie_client.listeners import (
+    CREDITS,
+    EVENTS,
+    REGRANT,
     Listening,
+    OpenedEventWait,
     Order,
+    Regranting,
     Streams,
     Subscribed,
+    batch_of,
     spawner,
     subscribe,
     subscribe_published,
@@ -73,10 +85,12 @@ from goodfetch_collie_client.portal import (
     open_sequence,
 )
 from goodfetch_collie_client.sequence import AsyncSequence, Reading, Reads
+from goodfetch_collie_client.waiters import AsyncExpectContext, ExpectContext
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
     from collections.abc import Sequence as Items
+    from datetime import timedelta
     from typing import Self
 
     from pydantic import BaseModel, JsonValue
@@ -92,6 +106,7 @@ if TYPE_CHECKING:
         RunId,
         RunProgress,
         RunStarted,
+        SettingLimit,
         SettingsExplanation,
     )
     from goodfetch_collie_client.handle import (
@@ -122,9 +137,18 @@ class RunHost(Streams, Protocol):
     """What a Run reaches its engine through: its Connection."""
 
     async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call and returns its result, as `AsyncHandleHost.call` does."""
+        ...
+
+    def timeout_setting(self, key: str) -> SettingLimit | None:
+        """The timeout setting `key` resolved by the engine's `hello` result, if any."""
         ...
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
@@ -435,7 +459,12 @@ class _AsyncHost(Generic[_Id]):
             raise failed
 
     async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call, unless the Run or value is closed, after what `on` sent."""
         return await self._sent(
@@ -445,7 +474,327 @@ class _AsyncHost(Generic[_Id]):
                 operation,
                 params,
                 timeout_setting=timeout_setting,
+                on_dispatch=on_dispatch,
             ),
+        )
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: Callable[[object], _Result],
+        *,
+        timeout_setting: str | None = None,
+    ) -> AsyncExpectContext[_Result]:
+        """Returns an async context manager arming `operation` before its block runs."""
+
+        async def start(on_armed: Callable[[], None]) -> _Result:
+            raw = await self.call(
+                operation,
+                params,
+                timeout_setting=timeout_setting,
+                on_dispatch=on_armed,
+            )
+            return transform(raw)
+
+        return AsyncExpectContext(start)
+
+    async def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: AsyncOpens[Any, Any] | None = None,
+    ) -> object:
+        """Arms `operation` and waits for one matching `event` payload."""
+        return await self.wait_event_armed(
+            operation,
+            params,
+            event,
+            payload,
+            predicate=predicate,
+            timeout=timeout,
+            opens=opens,
+        )
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: AsyncOpens[Any, Any] | None = None,
+    ) -> AsyncExpectContext[object]:
+        """Returns an async context manager arming a one-shot `operation` event wait."""
+        # Validate timeout synchronously when expect_event() is called.
+        wait_event_budget(timeout, self._connection.timeout_setting("timeout.wait"))
+
+        async def start(on_armed: Callable[[], None]) -> object:
+            return await self.wait_event_armed(
+                operation,
+                params,
+                event,
+                payload,
+                predicate=predicate,
+                timeout=timeout,
+                opens=opens,
+                on_armed=on_armed,
+            )
+
+        return AsyncExpectContext(start)
+
+    async def wait_event_armed(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: AsyncOpens[Any, Any] | None = None,
+        on_armed: Callable[[], None] | None = None,
+    ) -> object:
+        """Arms a one-shot event stream and cancels it after one match or timeout."""
+        self._ensure_callable(operation)
+        budget = wait_event_budget(
+            timeout, self._connection.timeout_setting("timeout.wait")
+        )
+        await self.run.order.settled()
+
+        wire = _wire(params)
+        started_at = anyio.current_time()
+        deadline = (
+            float("inf")
+            if budget is None
+            else started_at + (cast("int", budget.value) / 1000)
+        )
+        if opens is not None:
+            return await self._wait_opened_event(
+                operation,
+                wire,
+                event,
+                payload,
+                opens,
+                predicate=predicate,
+                budget=budget,
+                started_at=started_at,
+                deadline=deadline,
+                on_armed=on_armed,
+            )
+
+        send, receive = anyio.create_memory_object_stream[object](math.inf)
+        sent_event = anyio.Event()
+        call_id: int | None = None
+        done = False
+        found = False
+        matched_value: Any = None
+        stream_error: Exception | BaseGoodfetchError | None = None
+        predicate_error: Exception | BaseGoodfetchError | None = None
+
+        def on_sent(message_id: int) -> None:
+            nonlocal call_id
+            call_id = message_id
+            sent_event.set()
+
+        def on_notified(method: str, note_params: object) -> None:
+            if method != EVENTS or done:
+                return
+            try:
+                send.send_nowait(note_params)
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                return
+
+        async def grant_credits(credits: int) -> None:
+            if call_id is None:
+                return
+            with anyio.CancelScope(shield=True):
+                await self._connection.notify(
+                    "$/credit", {"id": call_id, "credits": credits}
+                )
+
+        async def grant_first(cancel_group: Callable[[], None]) -> None:
+            nonlocal stream_error
+            try:
+                await sent_event.wait()
+                await grant_credits(CREDITS)
+                if on_armed is not None:
+                    on_armed()
+            except (Exception, BaseGoodfetchError) as error:
+                if not done and stream_error is None:
+                    stream_error = error
+                cancel_group()
+
+        async def stream_task() -> None:
+            nonlocal stream_error
+            try:
+                await self._connection.stream(
+                    operation, wire, on_notified, sent=on_sent
+                )
+            except (Exception, BaseGoodfetchError) as error:
+                if not done and stream_error is None:
+                    stream_error = error
+            finally:
+                send.close()
+
+        async def consume_task(cancel_group: Callable[[], None]) -> None:
+            nonlocal done, found, matched_value, predicate_error, stream_error
+            regranting = Regranting()
+            try:
+                with receive:
+                    async for batch in receive:
+                        for item_event, data in batch_of(batch):
+                            if done:
+                                return
+                            if item_event == event:
+                                model_val = result_of(
+                                    payload, object_members(data) or {}
+                                )
+                                matched = True
+                                if predicate is not None:
+                                    try:
+                                        checked = predicate(model_val)
+                                        if inspect.isawaitable(checked):
+                                            checked = await checked
+                                        matched = bool(checked)
+                                    except (Exception, BaseGoodfetchError) as error:
+                                        done = True
+                                        predicate_error = error
+                                        cancel_group()
+                                        return
+                                if matched:
+                                    done = True
+                                    found = True
+                                    matched_value = model_val
+                                    cancel_group()
+                                    return
+                            if regranting.settle():
+                                await grant_credits(REGRANT)
+            except (Exception, BaseGoodfetchError) as error:
+                if not done and stream_error is None:
+                    stream_error = error
+                cancel_group()
+            finally:
+                if not done:
+                    cancel_group()
+
+        with anyio.CancelScope(deadline=deadline) as timeout_scope:
+            async with anyio.create_task_group() as group:
+                group.start_soon(grant_first, group.cancel_scope.cancel)
+                group.start_soon(stream_task)
+                group.start_soon(consume_task, group.cancel_scope.cancel)
+
+        if found:
+            return matched_value
+        if predicate_error is not None:
+            raise predicate_error
+        if timeout_scope.cancelled_caught and budget is not None:
+            elapsed_ms = round((anyio.current_time() - started_at) * 1000)
+            raise wait_event_deadline_error(budget, event, elapsed_ms)
+        if stream_error is not None:
+            raise stream_error
+        raise self._event_closed_error(operation, event)
+
+    async def _wait_opened_event(
+        self,
+        operation: str,
+        wire: Mapping[str, object],
+        event: str,
+        payload: type[_Model],
+        opens: AsyncOpens[Any, Any],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None,
+        budget: SettingLimit | None,
+        started_at: float,
+        deadline: float,
+        on_armed: Callable[[], None] | None,
+    ) -> object:
+        """Waits for an event that opens a live value and keeps its stream alive."""
+        run = self.run
+        value_scope = self._value
+        if value_scope is not None and not value_scope.watched:
+            value_scope.watched = True
+            weakref.finalize(self, run.released, value_scope).atexit = False
+
+        def failed_event(cause: Exception | BaseGoodfetchError, thrower: str) -> None:
+            error = ListenerFailedError(
+                f"{operation}: the listener of `{thrower}` threw, so it was removed",
+                fix="Fix the listener, then listen again with `on`.",
+                details={"event": thrower},
+            )
+            error.__cause__ = cause
+            run.failed(_Failure(value_scope, error))
+
+        def ended_error(error: Exception | BaseGoodfetchError) -> None:
+            if isinstance(error, CallCancelledError | ClosedError):
+                return
+            _logger.error(
+                "%s: the listener of `%s` stopped", operation, event, exc_info=error
+            )
+
+        opened = Opened(opens.namespace, opens.id, failed_event)
+        waiter = OpenedEventWait(
+            self._connection,
+            operation,
+            wire,
+            event,
+            payload,
+            opens,
+            opened,
+            predicate=predicate,
+            on_armed=on_armed,
+            ended_error=ended_error,
+        )
+        spawn = spawner()
+        spawn(waiter.run)
+        self.run.listening(self._value, waiter)
+
+        with anyio.CancelScope(deadline=deadline) as timeout_scope:
+            try:
+                await waiter.wait_matched()
+            except BaseException:
+                waiter.close()
+                with anyio.CancelScope(shield=True):
+                    await waiter.wait_finished()
+                raise
+
+        if waiter.found and not timeout_scope.cancelled_caught:
+            waiter.hand_over()
+            return waiter.matched_value
+
+        waiter.close()
+        with anyio.CancelScope(shield=True):
+            await waiter.wait_finished()
+        if waiter.predicate_error is not None:
+            raise waiter.predicate_error
+        if timeout_scope.cancelled_caught and budget is not None:
+            elapsed_ms = round((anyio.current_time() - started_at) * 1000)
+            raise wait_event_deadline_error(budget, event, elapsed_ms)
+        if waiter.stream_error is not None:
+            raise waiter.stream_error
+        raise self._event_closed_error(operation, event)
+
+    @staticmethod
+    def _event_closed_error(operation: str, event: str) -> ClosedError:
+        fix = (
+            "Open another page from its Session, or arm `wait_for_event` / "
+            "`expect_event` before the event happens."
+        )
+        return ClosedError(
+            runtime_message(
+                f"the page closed before `{event}` arrived",
+                operation=operation,
+                fix=fix,
+            ),
+            operation=operation,
+            fix=fix,
         )
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
@@ -716,7 +1065,12 @@ class _SyncHost(Generic[_Id]):
         return self._loop
 
     def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call on the private loop and waits for its result."""
         return call_sync(
@@ -727,8 +1081,129 @@ class _SyncHost(Generic[_Id]):
                 operation,
                 params,
                 timeout_setting=timeout_setting,
+                on_dispatch=on_dispatch,
             ),
             closed=self._host.run.closed_error,
+        )
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: Callable[[object], _Result],
+        *,
+        timeout_setting: str | None = None,
+    ) -> ExpectContext[_Result]:
+        """Returns a context manager that arms `operation` on the private loop."""
+
+        def start(on_armed: Callable[[], None]) -> Awaitable[_Result]:
+            async def call_and_transform() -> _Result:
+                raw = await self._host.call(
+                    operation,
+                    params,
+                    timeout_setting=timeout_setting,
+                    on_dispatch=on_armed,
+                )
+                return transform(raw)
+
+            return call_and_transform()
+
+        return ExpectContext(
+            self._loop,
+            start,
+            on_stopped=lambda: self._host.run.closed_error(operation),
+        )
+
+    def _adapt_sync_event_wait(
+        self,
+        predicate: Callable[[Any], bool] | None,
+        opens: Opens[Any, Any] | None,
+    ) -> tuple[
+        Callable[[Any], Awaitable[bool]] | None,
+        AsyncOpens[Any, Any] | None,
+    ]:
+        async_predicate: Callable[[Any], Awaitable[bool]] | None = None
+        if predicate is not None:
+
+            async def in_worker(candidate: object) -> bool:
+                return await anyio.to_thread.run_sync(predicate, candidate)
+
+            async_predicate = in_worker
+
+        async_opens: AsyncOpens[Any, Any] | None = None
+        if opens is not None:
+            loop = self._loop
+
+            def build(opened_payload: object, events: AsyncOpenedEvents) -> object:
+                return opens.build(opened_payload, _SyncOpenedEvents(loop, events))
+
+            async_opens = AsyncOpens(opens.namespace, opens.id, build)
+
+        return async_predicate, async_opens
+
+    def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: Opens[Any, Any] | None = None,
+    ) -> object:
+        """Arms `operation` on the private loop and waits for one matching `event`."""
+        async_predicate, async_opens = self._adapt_sync_event_wait(predicate, opens)
+        try:
+            return self._loop.call(
+                functools.partial(
+                    self._host.wait_event,
+                    operation,
+                    params,
+                    event,
+                    payload,
+                    predicate=async_predicate,
+                    timeout=timeout,
+                    opens=async_opens,
+                )
+            )
+        except LoopStopped:
+            raise self._host.run.closed_error(operation) from None
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: Opens[Any, Any] | None = None,
+    ) -> ExpectContext[object]:
+        """Returns a context manager arming a one-shot event wait on the loop."""
+        # Validate timeout synchronously when expect_event() is called.
+        wait_event_budget(
+            timeout, self._host.connection.timeout_setting("timeout.wait")
+        )
+        async_predicate, async_opens = self._adapt_sync_event_wait(predicate, opens)
+
+        def start(on_armed: Callable[[], None]) -> Awaitable[object]:
+            return self._host.wait_event_armed(
+                operation,
+                params,
+                event,
+                payload,
+                predicate=async_predicate,
+                timeout=timeout,
+                opens=async_opens,
+                on_armed=on_armed,
+            )
+
+        return ExpectContext(
+            self._loop,
+            start,
+            on_stopped=lambda: self._host.run.closed_error(operation),
         )
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:

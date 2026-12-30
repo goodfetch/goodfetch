@@ -160,6 +160,7 @@ if TYPE_CHECKING:
         AttemptError,
         Enqueued,
         EnqueuedLinks,
+        EnqueuedLinksByClickingElements,
         MatchedLink,
         RejectedRecord,
         RequestSeed,
@@ -1060,6 +1061,95 @@ class AsyncCrawlContext(CrawlContextBase[P]):
         )
         return await self._operations.crawl_request_enqueue_links(params)
 
+    @overload
+    async def enqueue_links_by_clicking_elements(
+        self,
+        locator: AsyncLocator,
+        label: Label[None],
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements: ...
+    @overload
+    async def enqueue_links_by_clicking_elements(
+        self,
+        locator: AsyncLocator,
+        label: Label[M],
+        payload: M,
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements: ...
+    @overload
+    async def enqueue_links_by_clicking_elements(
+        self,
+        locator: AsyncLocator,
+        label: Label[JSONObject],
+        payload: JSONObject,
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements: ...
+    async def enqueue_links_by_clicking_elements(
+        self,
+        locator: AsyncLocator,
+        label: Label[Any],
+        payload: object = None,
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements:
+        """Finds script-only links by clicking each element `locator` matches.
+
+        Finds links that exist only in scripts by clicking each element a
+        locator matches on the attempt's browser page in document order
+        through the guard (a handler context's
+        `enqueueLinksByClickingElements`). Main-frame navigations and popup
+        first requests started by each click are recorded and aborted before
+        leaving the browser, History API URL changes
+        (`pushState`/`replaceState`) are recorded, and any request with a
+        method other than `GET`, `HEAD` or `OPTIONS` is aborted unsent and
+        reported as `unsafe_request_aborted` with its method and URL. Each
+        recorded URL is admitted as an enqueue under `label`, `payload`,
+        `include`, `exclude`, `limit` and `priority`; a guard refusal stops
+        that click and is reported in `refused`. On a non-browser tier it
+        escalates under `fetch.tier: auto` and fails with `browser_required`
+        under a forced tier. Because clicks change the page's state, call it
+        last in a handler.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+
+        Raises:
+            LabelUnknownError: `label` is another crawl's; nothing is sent.
+            PayloadInvalidError: `payload` is not JSON, or its Label's model
+                refuses it, each issue named by its path; no link is added.
+        """
+        warn_entry(
+            "crawl_request.enqueue_links_by_clicking_elements",
+            EXPERIMENTAL_OPERATIONS,
+            DEPRECATED_OPERATIONS,
+        )
+        options = self._attempt.prepare_links_options(
+            include=include,
+            exclude=exclude,
+            limit=limit,
+            priority=priority,
+        )
+        params = self._attempt.enqueue_links_by_clicking_elements_params(
+            locator, label, payload, options
+        )
+        return await self._operations.crawl_request_enqueue_links_by_clicking_elements(
+            params
+        )
+
     async def push(self, dataset: Dataset[R], records: R | list[R]) -> None:
         """Pushes one Record, or a list of them, to `dataset` (ADR 0103).
 
@@ -1439,6 +1529,93 @@ class CrawlContext(CrawlContextBase[P]):
             answers=answers,
         )
         return self._operations.crawl_request_enqueue_links(params)
+
+    @overload
+    def enqueue_links_by_clicking_elements(
+        self,
+        locator: Locator,
+        label: Label[None],
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements: ...
+    @overload
+    def enqueue_links_by_clicking_elements(
+        self,
+        locator: Locator,
+        label: Label[M],
+        payload: M,
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements: ...
+    @overload
+    def enqueue_links_by_clicking_elements(
+        self,
+        locator: Locator,
+        label: Label[JSONObject],
+        payload: JSONObject,
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements: ...
+    def enqueue_links_by_clicking_elements(
+        self,
+        locator: Locator,
+        label: Label[Any],
+        payload: object = None,
+        *,
+        include: Sequence[LinkPattern] | None = None,
+        exclude: Sequence[LinkPattern] | None = None,
+        limit: int | None = None,
+        priority: int | None = None,
+    ) -> EnqueuedLinksByClickingElements:
+        """Finds script-only links by clicking each element `locator` matches.
+
+        Finds links that exist only in scripts by clicking each element a
+        locator matches on the attempt's browser page in document order
+        through the guard (a handler context's
+        `enqueueLinksByClickingElements`). Main-frame navigations and popup
+        first requests started by each click are recorded and aborted before
+        leaving the browser, History API URL changes
+        (`pushState`/`replaceState`) are recorded, and any request with a
+        method other than `GET`, `HEAD` or `OPTIONS` is aborted unsent and
+        reported as `unsafe_request_aborted` with its method and URL. Each
+        recorded URL is admitted as an enqueue under `label`, `payload`,
+        `include`, `exclude`, `limit` and `priority`; a guard refusal stops
+        that click and is reported in `refused`. On a non-browser tier it
+        escalates under `fetch.tier: auto` and fails with `browser_required`
+        under a forced tier. Because clicks change the page's state, call it
+        last in a handler.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+
+        Raises:
+            LabelUnknownError: `label` is another crawl's; nothing is sent.
+            PayloadInvalidError: `payload` is not JSON, or its Label's model
+                refuses it, each issue named by its path; no link is added.
+        """
+        warn_entry(
+            "crawl_request.enqueue_links_by_clicking_elements",
+            EXPERIMENTAL_OPERATIONS,
+            DEPRECATED_OPERATIONS,
+        )
+        options = self._attempt.prepare_links_options(
+            include=include,
+            exclude=exclude,
+            limit=limit,
+            priority=priority,
+        )
+        params = self._attempt.enqueue_links_by_clicking_elements_params(
+            locator, label, payload, options
+        )
+        return self._operations.crawl_request_enqueue_links_by_clicking_elements(params)
 
     def push(self, dataset: Dataset[R], records: R | list[R]) -> None:
         """Pushes one Record, or a list of them, to `dataset` (ADR 0103).

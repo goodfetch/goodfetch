@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::site_preferences::parse_response_headers;
 use goodfetch_fetch_tier::{
     Capture, Chosen, FetchTiers, HandOver, HandOverScope, HttpTier, Request, TierChoice,
     tier_provenance,
@@ -466,6 +467,14 @@ impl<'a> PageTier for NavigatedTier<'a> {
                 forwarded,
             })
         });
+        let site_preferences = page.response.as_ref().and_then(|response| {
+            parse_response_headers(
+                response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )
+        });
         record_tier(RecordTierArgs {
             trace: ctx.run.trace(),
             leased: ctx.leased,
@@ -475,6 +484,8 @@ impl<'a> PageTier for NavigatedTier<'a> {
             encoding,
             certificate_exception,
             origin: None,
+            purpose: ctx.hand_over.of_run.site_preferences.declared_purpose(),
+            site_preferences,
         })
         .await;
         Ok(page)

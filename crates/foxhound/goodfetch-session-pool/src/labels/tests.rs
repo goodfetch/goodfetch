@@ -410,3 +410,111 @@ fn exempt_pools_marks_profile_directory_and_borrowed_browser_pools_only() {
         ])
     );
 }
+
+/// A Label that gets its own pool solely for `secrets.*` or
+/// `session.http_credentials` without setting `session.source` or
+/// `session.pool.sources` inherits the Run's source / pool sources,
+/// exemption, and Saved-identity proxy pinning; an explicit `session.source:
+/// null` clears all three (B3, B1).
+///
+/// Covers: `story:8-236`, `setting:session.source`, `setting:session.pool.sources`
+#[test]
+fn label_own_pool_without_source_inherits_run_source_exemption_and_saved_identity() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let labels = BTreeMap::from([
+        (
+            "secret_only".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "secrets": {
+                        "placeholders": {
+                            "api": { "reference": "env:API", "domains": ["example.com"] }
+                        }
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "creds_only".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": {
+                        "http_credentials": [{
+                            "domains": ["example.com"],
+                            "username": "u",
+                            "password": "env:P"
+                        }]
+                    }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+        (
+            "explicit_fresh".to_owned(),
+            LabelDeclaration {
+                settings: serde_json::from_value(json!({
+                    "session": { "source": null }
+                }))
+                .unwrap(),
+                ..LabelDeclaration::default()
+            },
+        ),
+    ]);
+
+    let alice = SessionSource::SavedIdentity {
+        name: "alice".to_owned(),
+    };
+    let bob = SessionSource::SavedIdentity {
+        name: "bob".to_owned(),
+    };
+    let secret_key = PoolKey::Label("secret_only".to_owned());
+    let creds_key = PoolKey::Label("creds_only".to_owned());
+    let fresh_key = PoolKey::Label("explicit_fresh".to_owned());
+
+    // Without Run pool sources: inheriting Labels return `None` (inherit Run's
+    // `session.source`), while explicit `null` returns `Some(None)`.
+    let pools = LabelPools::of(&labels).unwrap();
+    assert_eq!(pools.source_at(&secret_key, Some(0)), None);
+    assert_eq!(pools.source_at(&creds_key, Some(0)), None);
+    assert_eq!(pools.source_at(&fresh_key, Some(0)), Some(None));
+    assert!(pools.inherits_run_source(&secret_key));
+    assert!(pools.inherits_run_source(&creds_key));
+    assert!(!pools.inherits_run_source(&fresh_key));
+    assert_eq!(
+        pools.saved_identity_pools(Some(&alice)),
+        BTreeSet::from([PoolKey::Run, secret_key.clone(), creds_key.clone()])
+    );
+    let run_running = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["example.com".to_owned()],
+        path: None,
+    };
+    assert_eq!(
+        pools.exempt_pools(Some(&run_running)),
+        BTreeSet::from([PoolKey::Run, secret_key.clone(), creds_key.clone()])
+    );
+
+    // With Run `session.pool.sources`: inheriting Labels rotate through Run's list.
+    let with_sources = pools.with_run_sources(vec![alice.clone(), bob.clone()]);
+    assert_eq!(
+        with_sources.source_at(&secret_key, Some(0)),
+        Some(Some(alice.clone()))
+    );
+    assert_eq!(
+        with_sources.source_at(&secret_key, Some(1)),
+        Some(Some(bob))
+    );
+    assert_eq!(with_sources.source_at(&fresh_key, Some(0)), Some(None));
+    assert!(with_sources.uses_run_pool_sources(&secret_key));
+    assert!(!with_sources.uses_run_pool_sources(&fresh_key));
+    assert_eq!(
+        with_sources.saved_identity_pools(None),
+        BTreeSet::from([PoolKey::Run, secret_key, creds_key])
+    );
+}

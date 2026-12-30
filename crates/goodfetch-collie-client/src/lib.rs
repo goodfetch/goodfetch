@@ -51,6 +51,7 @@ mod locator;
 pub mod logging;
 mod markers;
 mod opening_process;
+mod page_waiters;
 mod published;
 mod raw_call;
 mod redirect;
@@ -70,6 +71,7 @@ mod sync;
 pub mod testing;
 mod trace_context;
 pub mod transport;
+mod waiter;
 mod webhook;
 
 pub use ai_work::{AiWorkResult, Ended, PartialOutput};
@@ -86,6 +88,7 @@ pub use field_values::FieldValues;
 pub use generated::events;
 pub use generated::handles::{Locator, Page, Run, Schedule, Session, WebSocket, WebSocketEvent};
 pub use generated::plugins;
+pub use goodfetch_protocol::block::BlockCause;
 pub use goodfetch_protocol::checkpoint::CheckpointSaved;
 pub use goodfetch_protocol::connection::{
     CallCancelledDetails, CancelledBy, ClosedValue, DeadlineExceededDetails, WaitedFor,
@@ -96,6 +99,9 @@ pub use goodfetch_protocol::convert::{
     LayoutBlockKind,
 };
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
+pub use goodfetch_protocol::page::challenge::{
+    ChallengeStep, ChallengeStepOutcome, ChallengeStepRecord, ChallengeUnsolvedDetails,
+};
 pub use goodfetch_protocol::page::pause::{
     HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
 };
@@ -114,7 +120,10 @@ pub use goodfetch_protocol::page::tables::{
     TableSectionKind, TableSourceCell, TableSpanAttribute, TableTruncation, TableTruncationReason,
     TablesFormat, TablesOptions,
 };
-pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex, ResponseRedirect};
+pub use goodfetch_protocol::page::waits::{Count, ElementState, LoadState};
+pub use goodfetch_protocol::page::{
+    AriaRole, BlockedDetails, LocatorQuery, LocatorRegex, ResponseRedirect,
+};
 pub use goodfetch_protocol::run::{HumanPause, RecordingSaved};
 pub use goodfetch_protocol::run_trace::{
     NoTraceMark, RunTimelineParams, RunTimelineResult, TimelineArtifact, TimelineKind,
@@ -147,4 +156,5 @@ pub use selection::{
     verify_review_header,
 };
 pub use trace_context::{TraceContext, TraceContextSource};
+pub use waiter::Waiter;
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

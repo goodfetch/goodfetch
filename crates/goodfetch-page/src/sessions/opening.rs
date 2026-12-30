@@ -52,6 +52,7 @@ use crate::cdp::launch::Window;
 use crate::consent::gpc::GpcPlan;
 use crate::emulation::SessionEmulation;
 use crate::errors::cancelled;
+use crate::page_value::HeldPlace;
 use crate::pool::Seat;
 use crate::recovery::Declared;
 use crate::sync::AsyncMutex as Mutex;
@@ -181,6 +182,7 @@ impl Sessions {
         )?;
         let signing = open_signing(&run, identity.signing.as_ref(), context).await?;
         self.reach(&run, context).await?;
+        let run = self.share_run_walls(&run);
         let (position, pool, human_cell) = self.index.take_position(&run.identity)?;
         let PreparedSession {
             session,
@@ -241,6 +243,7 @@ impl Sessions {
                     OpenSessionInit {
                         owner,
                         evicting_spares: runs.evicting_spares.clone(),
+                        download_watchers: runs.download_watchers.clone(),
                         run: Arc::clone(&run),
                         position,
                         seat,
@@ -318,28 +321,37 @@ impl Sessions {
         let mut guard = OpeningGuard::new(self, session.clone(), Arc::clone(open), false);
         if let Err(error) = open.seat.open().await {
             life.open_failed(error.clone())?;
-            self.rollback_opened_session(session, open, false).await;
+            self.rollback_opened_session(session, open, true, false)
+                .await;
             guard.disarm();
             return Err(error);
         }
         guard.set_close_seat(true);
         if let Err(error) = self.claim_reached_borrowed_browser(open) {
             life.open_failed(error.clone())?;
-            self.rollback_opened_session(session, open, true).await;
+            self.rollback_opened_session(session, open, false, true)
+                .await;
             guard.disarm();
             return Err(error);
         }
         if let Err(error) = open.ensure_external_driver().await {
             life.open_failed(error.clone())?;
-            self.rollback_opened_session(session, open, true).await;
+            self.rollback_opened_session(session, open, true, true)
+                .await;
             guard.disarm();
             return Err(error);
         }
         if open.persistence.recorded_source_base.borrowed.is_some() {
             let _ = open.borrowed.borrowed_browser_verified.set(());
         }
-        // A `close()` while it opened abandoned the open (S3).
+        // A `close()` while it opened abandoned the open (S3), or a
+        // `BrowserQuit`/`BrowserCrash` moved it straight to `Closed` via
+        // `FailOpen`.
         if life.apply(SessionEvent::SourceReady, None)? != SessionEffect::Opened {
+            if life.state() == SessionState::Closed {
+                self.rollback_opened_session(session, open, true, false)
+                    .await;
+            }
             guard.disarm();
             return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
         }
@@ -382,6 +394,15 @@ impl Sessions {
         warn_gpc(run, session, gpc).await;
         warn_import(run, session, &resolved.opened, &self.pins).await;
         audit_opened_source(resolved.login_audit.as_ref(), run, session, context).await;
+        self.run_warm_up(
+            session,
+            run,
+            settings,
+            &HeldPlace::default(),
+            super::warm_up::WarmUpAbortCleanup::MarkClosed(open.position),
+            context,
+        )
+        .await?;
         Ok(SessionOpened {
             session_id: session.clone(),
         })
@@ -400,7 +421,7 @@ impl Sessions {
                 | SessionEffect::CloseChildren
                 | SessionEffect::EndAttachAndClose)
         );
-        self.rollback_opened_session(session, open, close_seat)
+        self.rollback_opened_session(session, open, true, close_seat)
             .await;
         if closing {
             let _ = life.apply(SessionEvent::ChildrenClosed, None);
@@ -507,6 +528,23 @@ impl Sessions {
         );
         let (position, pool, human_cell) = self.index.take_position(&run.identity)?;
         let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
+        // A Saved identity is bound to its recorded proxy tier / Run proxy
+        // settings (ADR 0035): when `proxy.kind` is explicitly configured, let
+        // `open_proxy` resolve it so contradicting settings raise
+        // `saved_identity_mismatch`; when `proxy.kind` is unset, preserve
+        // `opener.proxy_kind()` (`SessionPool` already pins Saved-identity
+        // pools to `ladder.base_tier()`).
+        let proxy_kind =
+            if source.saved_identity().is_some() && setup::has_configured_proxy_kind(run, own) {
+                None
+            } else {
+                opener.proxy_kind()
+            };
+        let warm_up_place = opener.held_place();
+        let warm_up_cleanup = match &opener {
+            Opener::Default => super::warm_up::WarmUpAbortCleanup::DeleteDefault(position),
+            Opener::Pool { .. } => super::warm_up::WarmUpAbortCleanup::Pooled,
+        };
         // A pool Session's relay binds the position its pool gave it, which
         // its HTTP requests leave from too (ADR 0044's #682 note).
         let PreparedSession {
@@ -535,7 +573,7 @@ impl Sessions {
                 position,
                 pool: &pool,
                 human_cell: &human_cell,
-                proxy_kind: opener.proxy_kind(),
+                proxy_kind,
                 address_ordinal: opener.address_ordinal(position),
                 local_cdp: opener.local_cdp().map(str::to_owned),
                 suppress_favicon,
@@ -573,6 +611,7 @@ impl Sessions {
                     OpenSessionInit {
                         owner,
                         evicting_spares: runs.evicting_spares.clone(),
+                        download_watchers: runs.download_watchers.clone(),
                         run: Arc::clone(run),
                         position,
                         seat,
@@ -689,6 +728,8 @@ impl Sessions {
         if let Some(human_input) = &held.human_input {
             human_input.chosen(run, &session).await;
         }
+        self.run_warm_up(&session, run, own, &warm_up_place, warm_up_cleanup, context)
+            .await?;
         Ok(position)
     }
 
@@ -711,6 +752,7 @@ impl Sessions {
             return Err(strict_http_browser_required(RUN_BORROW.name));
         }
         self.reach(&run, context).await?;
+        let run = self.share_run_walls(&run);
 
         if let Some((session_id, open)) = self
             .index
@@ -761,6 +803,7 @@ impl Sessions {
                 Arc::new(Session::build(SessionBuild {
                     owner,
                     evicting_spares: runs.evicting_spares.clone(),
+                    download_watchers: runs.download_watchers.clone(),
                     run: Arc::clone(&run),
                     position,
                     seat,
@@ -803,6 +846,7 @@ impl Sessions {
                         recorded_source_base: RecordedSourceBase::default(),
                     },
                     holds_login: true,
+                    saved_identity_pin: None,
                 }))
             },
         ) {
@@ -825,7 +869,8 @@ impl Sessions {
         let mut guard = OpeningGuard::new(self, session.clone(), Arc::clone(&open), false);
         if let Err(error) = open.seat.open().await {
             let _ = open.life.open_failed(error.clone());
-            self.rollback_opened_session(&session, &open, false).await;
+            self.rollback_opened_session(&session, &open, true, false)
+                .await;
             guard.disarm();
             return Err(error);
         }

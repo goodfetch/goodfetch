@@ -15,7 +15,9 @@
 //! older major refuses until `upgrade-files` has given it its copy (ADR
 //! 0030).
 
-use std::collections::BTreeMap;
+mod rewrite;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,8 +35,10 @@ use serde_json::{Map, Number, Value};
 use sha2::{Digest as _, Sha256};
 use toml_edit::{DocumentMut, Item};
 
+use self::rewrite::clear_key_overlaps;
+pub use self::rewrite::{remove, rewrite, set};
 use super::error::SettingsError;
-use super::keys;
+use super::keys::{self, Key};
 use super::resolve::{HostDefaults, Layers, Policy, Resolved, resolve};
 use super::values::Values;
 use crate::home::Home;
@@ -135,7 +139,7 @@ impl SettingsFiles {
     /// when that store exists, so an Attached engine running on a Group member's
     /// machine applies that Group member's `[group_member.<name>]` scope too
     /// (ADR 0055). Does no SQLite work when no group store file exists.
-    fn stored_group_member(&self) -> Option<String> {
+    pub(super) fn stored_group_member(&self) -> Option<String> {
         let path = self
             .operator_policy
             .parent()?
@@ -164,36 +168,64 @@ impl SettingsFiles {
         engine: Product,
         group_member: Option<&str>,
     ) -> Result<MachineLayers, SettingsError> {
-        let policy_text = read(&self.operator_policy, SettingsLayer::OperatorPolicy)?;
+        self.load_for_snapshot(engine, group_member).0
+    }
+
+    /// Reads both files as [`Self::load_for`] does, also returning the parsed
+    /// Operator policy when `operator-policy.toml` itself parsed cleanly even
+    /// if `configuration.toml` later fails to read or parse. Used by
+    /// [`crate::settings::MachineSettings`] so Operator policy locks and caps
+    /// remain enforceable when user configuration is broken. Blocking.
+    pub(crate) fn load_for_snapshot(
+        &self,
+        engine: Product,
+        group_member: Option<&str>,
+    ) -> (Result<MachineLayers, SettingsError>, Option<Policy>) {
+        let policy_text = match read(&self.operator_policy, SettingsLayer::OperatorPolicy) {
+            Ok(text) => text,
+            Err(error) => return (Err(error), None),
+        };
         if policy_text.is_none()
             && let Some(older) = self.older_operator_policy()
         {
-            return Err(SettingsError::OlderMajorPolicy {
-                path: older.display().to_string(),
-                major: older
-                    .parent()
-                    .and_then(Path::file_name)
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                current: self.version.line().to_string(),
-            });
+            return (
+                Err(SettingsError::OlderMajorPolicy {
+                    path: older.display().to_string(),
+                    major: older
+                        .parent()
+                        .and_then(Path::file_name)
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    current: self.version.line().to_string(),
+                }),
+                None,
+            );
         }
-        let user_text = read(&self.user_configuration, SettingsLayer::UserConfiguration)?;
-        let operator_policy = match &policy_text {
-            Some(text) => operator_policy(text, engine, &self.version)?,
-            None => Policy::default(),
+        let parsed_policy = match &policy_text {
+            Some(text) => match operator_policy(text, engine, &self.version) {
+                Ok(policy) => Some(policy),
+                Err(error) => return (Err(error), None),
+            },
+            None => None,
+        };
+        let user_text = match read(&self.user_configuration, SettingsLayer::UserConfiguration) {
+            Ok(text) => text,
+            Err(error) => return (Err(error), parsed_policy),
         };
         let (user_configuration, user_group_members) = match &user_text {
-            Some(text) => user_configuration_with_members(
+            Some(text) => match user_configuration_with_members(
                 SettingsLayer::UserConfiguration,
                 text,
                 engine,
                 &self.version,
-            )?,
+            ) {
+                Ok(values) => values,
+                Err(error) => return (Err(error), parsed_policy),
+            },
             None => (Values::default(), BTreeMap::new()),
         };
-        Ok(MachineLayers {
-            operator_policy,
+        let layers = MachineLayers {
+            operator_policy: parsed_policy.clone().unwrap_or_default(),
             user_configuration,
             user_group_members,
             group_member: group_member.map(str::to_owned),
@@ -210,7 +242,8 @@ impl SettingsFiles {
                 },
             ],
             version_defaults: version_defaults(&self.version),
-        })
+        };
+        (Ok(layers), parsed_policy)
     }
 
     /// The machine's settings on an engine of `engine`: both files read as
@@ -399,14 +432,18 @@ pub fn user_configuration_with_members(
     engine: Product,
     version: &ProductVersion,
 ) -> Result<(Values, BTreeMap<String, Values>), SettingsError> {
-    let tables = file_tables(
+    let (tables, clear) = file_tables(
         layer,
         text,
         &USER_CONFIGURATION,
         &["settings", "group_member"],
         Some(version),
     )?;
-    let values = Values::read(layer, &tables[0], engine)?;
+    let mut values = Values::read(layer, &tables[0], engine)?;
+    if let Some(clear) = clear {
+        let cleared = parse_clear_keys(layer, &USER_CONFIGURATION, &clear)?;
+        values.apply_clear(layer, &cleared, engine, layer.is_configuration())?;
+    }
     let members = parse_group_members(&tables[1], engine)?;
     Ok((values, members))
 }
@@ -421,11 +458,16 @@ pub fn user_configuration_with_members(
 pub fn project_settings(path: &Path) -> Result<Option<Map<String, Value>>, SettingsError> {
     let layer = SettingsLayer::ProjectConfiguration;
     match read(path, layer)? {
-        Some(text) => Ok(
-            file_tables(layer, &text, &USER_CONFIGURATION, &["settings"], None)?
-                .into_iter()
-                .next(),
-        ),
+        Some(text) => {
+            let (mut tables, clear) =
+                file_tables(layer, &text, &USER_CONFIGURATION, &["settings"], None)?;
+            let mut settings = tables.remove(0);
+            if let Some(clear) = clear {
+                let cleared = parse_clear_keys(layer, &USER_CONFIGURATION, &clear)?;
+                apply_clear_to_map(layer, &cleared, &mut settings)?;
+            }
+            Ok(Some(settings))
+        }
         None => Ok(None),
     }
 }
@@ -467,8 +509,13 @@ pub fn configuration(
     text: &str,
     engine: Product,
 ) -> Result<Values, SettingsError> {
-    let tables = file_tables(layer, text, &USER_CONFIGURATION, &["settings"], None)?;
-    Values::read(layer, &tables[0], engine)
+    let (tables, clear) = file_tables(layer, text, &USER_CONFIGURATION, &["settings"], None)?;
+    let mut values = Values::read(layer, &tables[0], engine)?;
+    if let Some(clear) = clear {
+        let cleared = parse_clear_keys(layer, &USER_CONFIGURATION, &clear)?;
+        values.apply_clear(layer, &cleared, engine, layer.is_configuration())?;
+    }
+    Ok(values)
 }
 
 /// Reads an Operator policy's text, whose version is its digest, on an
@@ -484,7 +531,7 @@ pub fn operator_policy(
     version: &ProductVersion,
 ) -> Result<Policy, SettingsError> {
     let layer = SettingsLayer::OperatorPolicy;
-    let tables = file_tables(
+    let (tables, clear) = file_tables(
         layer,
         text,
         &OPERATOR_POLICY,
@@ -507,8 +554,13 @@ pub fn operator_policy(
     } else {
         None
     };
+    let mut settings = Values::read(layer, &tables[0], engine)?;
+    if let Some(clear) = clear {
+        let cleared = parse_clear_keys(layer, &OPERATOR_POLICY, &clear)?;
+        settings.apply_clear(layer, &cleared, engine, layer.is_configuration())?;
+    }
     let policy = Policy {
-        settings: Values::read(layer, &tables[0], engine)?,
+        settings,
         lock: Values::read(layer, &tables[1], engine)?,
         cap: Values::read(layer, &tables[2], engine)?,
         group_members: parse_group_members(&tables[4], engine)?,
@@ -574,17 +626,20 @@ pub fn policy_version(text: &str) -> String {
         })
 }
 
-/// The file's `tables`, each empty when absent, after checking its
-/// `version` and refusing any other top-level entry: a shared file, read by
-/// an engine at the Product version `shared`, under `format`'s rule and its
-/// lowest minor (ADR 0098), and a project's under ADR 0030's default rule.
+type FileTables = (Vec<Map<String, Value>>, Option<Value>);
+
+/// The file's `tables`, each empty when absent, plus any top-level `clear`
+/// list, after checking its `version` and refusing any other top-level entry:
+/// a shared file, read by an engine at the Product version `shared`, under
+/// `format`'s rule and its lowest minor (ADR 0098), and a project's under
+/// ADR 0030's default rule.
 fn file_tables(
     layer: SettingsLayer,
     text: &str,
     format: &'static Format,
     tables: &[&str],
     shared: Option<&ProductVersion>,
-) -> Result<Vec<Map<String, Value>>, SettingsError> {
+) -> Result<FileTables, SettingsError> {
     let invalid = |reason: String| invalid_file(format.name.to_owned(), layer, reason);
     let document: DocumentMut = text
         .parse()
@@ -630,6 +685,7 @@ fn file_tables(
             install,
         });
     }
+    let clear = top.remove("clear");
     let mut found_tables = Vec::new();
     for table in tables {
         match top.remove(*table) {
@@ -643,7 +699,125 @@ fn file_tables(
             "`{other}` is no part of this file; settings go in `[settings]`"
         )));
     }
-    Ok(found_tables)
+    Ok((found_tables, clear))
+}
+
+/// Validates a top-level `clear = ["key.path", ...]` list into canonical
+/// catalog [`Key`]s, rejecting non-lists, non-strings, malformed paths,
+/// duplicate entries, unknown keys (with full dotted name), and non-clearable
+/// settings.
+fn parse_clear_keys(
+    layer: SettingsLayer,
+    format: &'static Format,
+    clear: &Value,
+) -> Result<Vec<Key>, SettingsError> {
+    let invalid = |reason: String| invalid_file(format.name.to_owned(), layer, reason);
+    let Some(entries) = clear.as_array() else {
+        return Err(invalid("`clear` must be a list of setting keys".to_owned()));
+    };
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(key) = entry.as_str() else {
+            return Err(invalid(
+                "each entry of `clear` must be a setting key string".to_owned(),
+            ));
+        };
+        if key.is_empty() || key.split('.').any(str::is_empty) {
+            return Err(invalid(format!(
+                "`clear` entry `{key}` is not a valid setting key"
+            )));
+        }
+        if !seen.insert(key) {
+            return Err(invalid(format!("duplicate entry `{key}` in `clear`")));
+        }
+        let Some(found) = keys::find(key) else {
+            return Err(SettingsError::Unknown {
+                closest: keys::closest(key).map(str::to_owned),
+                key: key.to_owned(),
+                layer: Some(layer),
+            });
+        };
+        if !found.setting.clearable {
+            return Err(SettingsError::Invalid {
+                key: key.to_owned(),
+                layer: Some(layer),
+                reason: "expected a value; `null` does not clear this setting".to_owned(),
+            });
+        }
+        resolved.push(found);
+    }
+    Ok(resolved)
+}
+
+/// Collects every flattened dotted key present in a parsed `[settings]` JSON
+/// map (including literal quoted dotted keys like `"a.b"` and partially quoted
+/// paths) so `project_settings` detects `[settings]` vs `clear` conflicts
+/// identically to [`Values::apply_clear`].
+fn collect_flattened_keys(prefix: &str, map: &Map<String, Value>, out: &mut BTreeSet<String>) {
+    for (name, value) in map {
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        if keys::find(&path).is_some() {
+            out.insert(path);
+        } else if let (true, Some(nested)) = (keys::is_prefix(&path), value.as_object()) {
+            collect_flattened_keys(&path, nested, out);
+        } else {
+            out.insert(path);
+        }
+    }
+}
+
+/// Inserts validated `clear` keys as `Value::Null` into a raw `[settings]` map
+/// (for [`project_settings`]), rejecting any key already set under any quoting
+/// or nesting form.
+fn apply_clear_to_map(
+    layer: SettingsLayer,
+    cleared: &[Key],
+    settings: &mut Map<String, Value>,
+) -> Result<(), SettingsError> {
+    let mut existing = BTreeSet::new();
+    collect_flattened_keys("", settings, &mut existing);
+    for &key in cleared {
+        let name = key.setting.name;
+        if existing.contains(name)
+            || existing
+                .iter()
+                .any(|present| clear_key_overlaps(present, name))
+        {
+            return Err(SettingsError::Invalid {
+                key: name.to_owned(),
+                layer: Some(layer),
+                reason: format!(
+                    "`{name}` cannot be both set in `[settings]` and listed in `clear`"
+                ),
+            });
+        }
+        let segments: Vec<&str> = name.split('.').collect();
+        let mut current = &mut *settings;
+        for (index, segment) in segments.iter().enumerate() {
+            if index + 1 == segments.len() {
+                current.insert((*segment).to_owned(), Value::Null);
+            } else {
+                let slot = current
+                    .entry((*segment).to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let Some(next) = slot.as_object_mut() else {
+                    return Err(SettingsError::Invalid {
+                        key: name.to_owned(),
+                        layer: Some(layer),
+                        reason: format!("`{name}` conflicts with an entry in `[settings]`"),
+                    });
+                };
+                current = next;
+            }
+        }
+        existing.insert(name.to_owned());
+    }
+    Ok(())
 }
 
 /// A TOML table as the JSON value its readers check, its tables nested.
@@ -686,156 +860,11 @@ fn json_of_value(value: &toml_edit::Value) -> Value {
     }
 }
 
-/// `text`, a settings file, with `key` set to `value` in its `table`
-/// (`settings`, or an Operator policy's `lock` or `cap`), every other byte
-/// kept: the other Product's entries, unknown ones and comments too
-/// (ADRs 0087 and 0098). `null` removes the key.
-///
-/// # Errors
-///
-/// `setting_invalid` for text that does not parse, or a value TOML cannot
-/// hold.
-pub fn rewrite(text: &str, table: &str, key: &str, value: &Value) -> Result<String, SettingsError> {
-    let invalid = |reason: String| SettingsError::Invalid {
-        key: key.to_owned(),
-        layer: None,
-        reason,
-    };
-    let mut document: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| invalid(error.message().to_owned()))?;
-    let mut segments: Vec<&str> = std::iter::once(table).chain(key.split('.')).collect();
-    let last = segments
-        .pop()
-        .ok_or_else(|| invalid("an empty key".to_owned()))?;
-    let mut current = document.as_table_mut();
-    for segment in segments {
-        let entry = current.entry(segment).or_insert_with(|| {
-            let mut table = toml_edit::Table::new();
-            table.set_implicit(true);
-            Item::Table(table)
-        });
-        current = entry
-            .as_table_mut()
-            .ok_or_else(|| invalid(format!("`{segment}` is not a table")))?;
-    }
-    if value.is_null() {
-        current.remove(last);
-    } else {
-        let written = toml_of(value).ok_or_else(|| invalid("TOML holds no `null`".to_owned()))?;
-        set_keeping_decor(current, last, written);
-    }
-    Ok(document.to_string())
-}
-
-/// `text`, a shared settings file (user configuration or an Operator
-/// policy), with `key` set to `value` in its `table` as [`rewrite`] sets
-/// it, written by an engine of `format` at the Product version `version`:
-/// it records its format version, and raises the file's lowest minor to
-/// the minor that added `key`, `added_in` (the Product major and minor the
-/// catalog records), when that is its own major's (ADR 0098).
-///
-/// # Errors
-///
-/// As [`rewrite`], and `setting_invalid` for a `version` or
-/// `lowest_minor` that does not read.
-pub fn set(
-    text: &str,
-    table: &str,
-    key: &str,
-    value: &Value,
-    format: &'static Format,
-    version: &ProductVersion,
-    added_in: ProtocolVersion,
-) -> Result<String, SettingsError> {
-    let rewritten = rewrite(text, table, key, value)?;
-    let invalid = |reason: String| SettingsError::Invalid {
-        key: format.name.to_owned(),
-        layer: None,
-        reason,
-    };
-    let mut document: DocumentMut = rewritten
-        .parse()
-        .map_err(|error: toml_edit::TomlError| invalid(error.message().to_owned()))?;
-    let opener = Opener::new(format, version.major_minor());
-    let found = Marker {
-        version: match document.get("version").and_then(Item::as_str) {
-            Some(version) => version
-                .parse()
-                .map_err(|_| invalid(format!("`{version}` is no `major.minor` version")))?,
-            None => format.version,
-        },
-        lowest_minor: match document.get(LOWEST_MINOR_KEY) {
-            None => 0,
-            Some(item) => item
-                .as_integer()
-                .and_then(|minor| u16::try_from(minor).ok())
-                .ok_or_else(|| invalid(format!("`{LOWEST_MINOR_KEY}` is no minor")))?,
-        },
-    };
-    let marked = opener.written(found, Some(added_in));
-    if marked.version != found.version {
-        set_keeping_decor(
-            document.as_table_mut(),
-            "version",
-            toml_edit::Value::from(marked.version.to_string()),
-        );
-    }
-    if marked.lowest_minor != found.lowest_minor {
-        set_keeping_decor(
-            document.as_table_mut(),
-            LOWEST_MINOR_KEY,
-            toml_edit::Value::from(i64::from(marked.lowest_minor)),
-        );
-    }
-    Ok(document.to_string())
-}
-
-/// Sets `key` of `table` to `value`, keeping its decor, the comments and
-/// spaces around it, when it has one.
-fn set_keeping_decor(table: &mut toml_edit::Table, key: &str, value: toml_edit::Value) {
-    match table.get_mut(key).and_then(Item::as_value_mut) {
-        Some(existing) => {
-            let decor = existing.decor().clone();
-            *existing = value;
-            *existing.decor_mut() = decor;
-        }
-        None => {
-            table.insert(key, Item::Value(value));
-        }
-    }
-}
-
-fn toml_of(value: &Value) -> Option<toml_edit::Value> {
-    Some(match value {
-        Value::Null => return None,
-        Value::Bool(boolean) => toml_edit::Value::from(*boolean),
-        Value::Number(number) => match number.as_i64() {
-            Some(integer) => toml_edit::Value::from(integer),
-            None => toml_edit::Value::from(number.as_f64()?),
-        },
-        Value::String(text) => toml_edit::Value::from(text.as_str()),
-        Value::Array(items) => {
-            let mut array = toml_edit::Array::new();
-            for item in items {
-                array.push(toml_of(item)?);
-            }
-            toml_edit::Value::Array(array)
-        }
-        Value::Object(entries) => {
-            let mut table = toml_edit::InlineTable::new();
-            for (name, entry) in entries {
-                table.insert(name, toml_of(entry)?);
-            }
-            toml_edit::Value::InlineTable(table)
-        }
-    })
-}
-
 /// The settings files' fuzz target's body (ADR 0067): reads `data` as an
 /// Operator policy and as user configuration, on both Products' engines;
-/// a configuration that reads, rewritten with each value it applies, reads
-/// back the same. It panics only on a bug.
+/// a configuration that reads, rewritten with each value it applies (including
+/// `clear`-ed `Value::Null` entries), reads back the same. It panics only on
+/// a bug.
 pub fn fuzz_settings_file(data: &[u8]) {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -844,6 +873,26 @@ pub fn fuzz_settings_file(data: &[u8]) {
         .expect("invariant: the crate's version is a Product version");
     for product in [Product::Collie, Product::Foxhound] {
         let _ = operator_policy(text, product, &version);
+        if let Ok(read) =
+            user_configuration(SettingsLayer::UserConfiguration, text, product, &version)
+        {
+            for (key, value) in read.applied() {
+                let rewritten = rewrite(text, "settings", key, value)
+                    .expect("invariant: a file that read rewrites");
+                let again = user_configuration(
+                    SettingsLayer::UserConfiguration,
+                    &rewritten,
+                    product,
+                    &version,
+                )
+                .expect("invariant: a rewritten file reads");
+                assert_eq!(
+                    again.applied().collect::<BTreeMap<_, _>>(),
+                    read.applied().collect::<BTreeMap<_, _>>(),
+                    "a rewrite changed what the file sets"
+                );
+            }
+        }
         let Ok(read) = configuration(SettingsLayer::UserConfiguration, text, product) else {
             continue;
         };

@@ -17,6 +17,7 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
 use goodfetch_protocol::foxhound::provenance::{ResponseOrigin, TierProvenance};
 use goodfetch_protocol::page::{LOGGED_OUT, PageId, PageResponse};
+use goodfetch_protocol::site_preferences::ResponseSitePreferences;
 use goodfetch_session_pool::escalation::Action;
 
 use super::super::super::document_answer::Document;
@@ -274,19 +275,25 @@ impl<'a> PageTier for DocumentTier<'a> {
             };
             match found(&self.tiering.tiers, &page_id, &page.facts).await {
                 Found::Unreadable(call) => {
-                    let origin = page.facts.origin.clone();
+                    let response = ResponseProvenance {
+                        origin: page.facts.origin.clone(),
+                        site_preferences: page.facts.use_signals.response_site_preferences(),
+                    };
                     let _ = page.served.close();
-                    return Err(handle_unreadable(ctx, &args, origin, call, outcome).await);
+                    return Err(handle_unreadable(ctx, &args, response, call, outcome).await);
                 }
                 Found::Blocked(cause, error) => {
-                    let origin = page.facts.origin.clone();
+                    let response = ResponseProvenance {
+                        origin: page.facts.origin.clone(),
+                        site_preferences: page.facts.use_signals.response_site_preferences(),
+                    };
                     let _ = page.served.close();
                     return Err(handle_found_block(
                         ctx,
                         session,
                         &args,
-                        origin,
-                        (cause, error),
+                        response,
+                        FoundBlock { cause, error },
                         outcome,
                     )
                     .await);
@@ -303,6 +310,8 @@ impl<'a> PageTier for DocumentTier<'a> {
             encoding: page.facts.encoding.clone(),
             certificate_exception: page.facts.certificate_exception.clone(),
             origin: page.facts.origin.clone(),
+            purpose: ctx.hand_over.of_run.site_preferences.declared_purpose(),
+            site_preferences: page.facts.use_signals.response_site_preferences(),
         })
         .await;
         if matches!(
@@ -419,6 +428,16 @@ struct InspectArgs<'a> {
     no_wall_test: bool,
 }
 
+struct ResponseProvenance {
+    origin: Option<ResponseOrigin>,
+    site_preferences: Option<ResponseSitePreferences>,
+}
+
+struct FoundBlock {
+    cause: BlockCause,
+    error: CallError,
+}
+
 /// One run on a document tier (`http`, `browser_fetch`, `discovered_api`, or
 /// transport-only in-memory `light_browser`), or routed through
 /// [`super::navigated::NavigatedTier`] when `light_browser` is browser-backed.
@@ -482,7 +501,7 @@ async fn read_lesson(
 async fn handle_unreadable(
     ctx: &AttemptCtx<'_>,
     args: &InspectArgs<'_>,
-    origin: Option<ResponseOrigin>,
+    response: ResponseProvenance,
     call: &'static str,
     outcome: &mut TierOutcome,
 ) -> TierStep {
@@ -494,7 +513,9 @@ async fn handle_unreadable(
         no_wall_test: args.no_wall_test,
         encoding: None,
         certificate_exception: None,
-        origin,
+        origin: response.origin,
+        purpose: ctx.hand_over.of_run.site_preferences.declared_purpose(),
+        site_preferences: response.site_preferences,
     })
     .await;
     let message = "The document declares no encoding and is not UTF-8: only the browser reads it.";
@@ -510,11 +531,12 @@ async fn handle_found_block(
     ctx: &AttemptCtx<'_>,
     session: RunSession<'_>,
     args: &InspectArgs<'_>,
-    origin: Option<ResponseOrigin>,
-    (cause, error): (BlockCause, CallError),
+    response: ResponseProvenance,
+    block: FoundBlock,
     outcome: &mut TierOutcome,
 ) -> TierStep {
     let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
+    let FoundBlock { cause, error } = block;
     outcome.sent_at = Some(run.identity().clock().wall());
     record_tier(RecordTierArgs {
         trace: run.trace(),
@@ -524,7 +546,9 @@ async fn handle_found_block(
         no_wall_test: args.no_wall_test,
         encoding: None,
         certificate_exception: None,
-        origin,
+        origin: response.origin,
+        purpose: ctx.hand_over.of_run.site_preferences.declared_purpose(),
+        site_preferences: response.site_preferences,
     })
     .await;
     record_block(run.trace(), leased, session.session, &cause).await;

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use goodfetch_collie::settings::{Settings, browser, network, proxy, timeout};
 use goodfetch_collie::{
-    AriaRole, Collie, Error, ErrorCode, FieldLocator, FieldTransform, PageField, Response,
-    RoleOptions, TextMatch, TextOptions, UnreadField, UnreadReason, ValueField, blocking,
+    AriaRole, Collie, Count, Error, ErrorCode, FieldLocator, FieldTransform, LoadState, PageField,
+    Response, RoleOptions, TextMatch, TextOptions, UnreadField, UnreadReason, ValueField, blocking,
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
@@ -22,7 +22,6 @@ use goodfetch_protocol::page::actions::SelectOption;
 use goodfetch_protocol::page::emulation::{
     DeviceScaleFactor, Geolocation, NetworkThrottle, Viewport,
 };
-use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{
     FormatsRequest, MarkdownContent, MarkdownFormat, MarkdownOptions, RedirectLimit,
     SelectorInvalidDetails, TargetNotUniqueDetails, TargetUnsupportedDetails,
@@ -627,12 +626,12 @@ fn goto_and_waiters_keep_shift_jis_wire_bytes_and_decode_text() {
         let run = collie.start().await.unwrap();
         let page = run.new_page().await.unwrap();
 
-        let waiting_response = page.wait_for_response().url(UrlMatcher::Glob {
-            pattern: "**/text/shift-jis".to_owned(),
-        });
-        let (responded, went) = tokio::join!(waiting_response, page.goto(&shift_jis));
-        let went = went.unwrap().unwrap();
-        let responded = responded.unwrap();
+        let (responded, went) = page
+            .wait_for_response("**/text/shift-jis")
+            .during(page.goto(&shift_jis))
+            .await
+            .unwrap();
+        let went = went.unwrap();
 
         let goto_encoding = went.encoding().map(str::to_owned);
         let goto_body = went.body().await.unwrap();
@@ -640,11 +639,11 @@ fn goto_and_waiters_keep_shift_jis_wire_bytes_and_decode_text() {
         let waited_response_body = responded.response().body().await.unwrap();
         let waited_response_text = responded.response().text().await.unwrap();
 
-        let waiting_finished = page.wait_for_request_finished().url(UrlMatcher::Glob {
-            pattern: "**/text/shift-jis?kept=1".to_owned(),
-        });
-        let (finished, _) = tokio::join!(waiting_finished, page.goto(&shift_jis_kept));
-        let finished = finished.unwrap();
+        let (finished, _) = page
+            .wait_for_request_finished("**/text/shift-jis?kept=1")
+            .during(page.goto(&shift_jis_kept))
+            .await
+            .unwrap();
         let waited_finished_body = finished.response().body().await.unwrap();
         let waited_finished_text = finished.response().text().await.unwrap();
 
@@ -677,11 +676,11 @@ fn a_finished_requests_response_reads_whole_after_the_page_moves_on() {
         let run = collie.start().await.unwrap();
         let page = run.new_page().await.unwrap();
 
-        let finished = page.wait_for_request_finished().url(UrlMatcher::Glob {
-            pattern: product.clone(),
-        });
-        let (exchange, _) = tokio::join!(finished, page.goto(&product));
-        let exchange = exchange.unwrap();
+        let (exchange, _) = page
+            .wait_for_request_finished(&product)
+            .during(page.goto(&product))
+            .await
+            .unwrap();
         page.goto(&then).await.unwrap();
         let text = exchange.response().text().await;
         run.finish().await.unwrap();
@@ -717,12 +716,12 @@ fn navigation_and_finished_waiter_decode_browser_detected_document_charset() {
         let run = collie.start().await.unwrap();
         let page = run.new_page().await.unwrap();
 
-        let waiting_finished = page.wait_for_request_finished().url(UrlMatcher::Glob {
-            pattern: "**/pages/undeclared-legacy".to_owned(),
-        });
-        let (finished, went) = tokio::join!(waiting_finished, page.goto(&undeclared));
-        let finished = finished.unwrap();
-        let went = went.unwrap().expect("a document");
+        let (finished, went) = page
+            .wait_for_request_finished("**/pages/undeclared-legacy")
+            .during(page.goto(&undeclared))
+            .await
+            .unwrap();
+        let went = went.expect("a document");
 
         let goto_encoding = went.encoding().map(str::to_owned);
         let goto_text = went.text().await.unwrap();
@@ -1314,6 +1313,161 @@ fn locators_on_proving_ground_pages() {
                 "{}",
                 has_text_details.fix
             );
+        },
+    );
+}
+
+/// Collected observations from `waiters_on_proving_ground_pages`.
+struct ProvingGroundWaitersOutcome {
+    effects_method: String,
+    effects_status: u16,
+    done_text: Option<Value>,
+    exact_count: u64,
+    range_count: u64,
+    update1_status: u16,
+    update1_bytes_len: usize,
+    update1_json: Value,
+    board_state: Option<Value>,
+}
+
+/// The `waiters-on-proving-ground-pages` client conformance case, linked:
+/// exercises `page.wait_for_response` armed across `#go.click()` and
+/// `page.wait_for_url` on `navigation/1`, `locator.wait_for_count` with exact
+/// and range bounds on `actionability/27` and `actionability/34`, and
+/// `page.wait_for_request_finished` + `page.wait_for_load_state(NetworkIdle)`
+/// on `live/1` while WebSocket and SSE streams stay open (ADRs 0080 and 0081;
+/// issue #1299).
+///
+/// Covers: `story:11-44`, `story:11-45`, `story:11-46`
+#[test]
+fn waiters_on_proving_ground_pages() {
+    let mut case = ClientCaseRun::start(
+        case_logs().as_deref(),
+        "waiters-on-proving-ground-pages",
+        RustMode::Linked,
+    )
+    .unwrap();
+    let env = TestEnv::new();
+    let proving_ground = proving_ground(&env);
+    let navigation1 = proving_ground.start_url("navigation/1").unwrap();
+    let action27 = proving_ground.start_url("actionability/27").unwrap();
+    let action34 = proving_ground.start_url("actionability/34").unwrap();
+    let live1 = proving_ground.start_url("live/1").unwrap();
+
+    let outcome = real_time_runtime().block_on(async {
+        let collie = Collie::connect(options(&env)).await.unwrap();
+        let run = collie.start().await.unwrap();
+        let page = run.new_page().await.unwrap();
+
+        // navigation/1: arm wait_for_response across #go click, then wait_for_url on SPA pushState.
+        page.goto(&navigation1).await.unwrap();
+        let (effects_exchange, _clicked) = page
+            .wait_for_response("**/effects")
+            .during(page.locator("#go").click())
+            .await
+            .unwrap();
+        let effects_method = effects_exchange.request().method.clone();
+        let effects_status = effects_exchange.response().status();
+        page.wait_for_url("**/detail").await.unwrap();
+        let done_text = page
+            .locator("#done")
+            .wait_for_function("(el) => (el.textContent === 'done' ? el.textContent : false)")
+            .await
+            .unwrap();
+
+        // actionability/27: 2x #target narrows to 1x after rerender.
+        page.goto(&action27).await.unwrap();
+        let exact_count = page
+            .locator("#target")
+            .wait_for_count(Count::exact(1))
+            .await
+            .unwrap();
+
+        // actionability/34: 4x #items li matches { min: 2, max: 5 }.
+        page.goto(&action34).await.unwrap();
+        let range_count = page
+            .locator("#items li")
+            .wait_for_count(Count {
+                min: Some(2),
+                max: Some(5),
+            })
+            .await
+            .unwrap();
+
+        // live/1: arm wait_for_request_finished across goto to read body/json, then networkidle settles.
+        let (update1, _navigated) = page
+            .wait_for_request_finished("**/updates/1")
+            .during(page.goto(&live1))
+            .await
+            .unwrap();
+        let update1_status = update1.response().status();
+        let update1_bytes_len = update1.response().body().await.unwrap().len();
+        let update1_json: Value = update1.response().json().await.unwrap();
+        page.wait_for_load_state()
+            .state(LoadState::NetworkIdle)
+            .await
+            .unwrap();
+        let board_state = page
+            .evaluate(
+                "() => ({ \
+                    state: document.getElementById('state')?.textContent, \
+                    updates: document.getElementById('updates')?.textContent, \
+                    socket: document.getElementById('socket')?.textContent, \
+                    events: document.getElementById('events')?.textContent \
+                })",
+            )
+            .await
+            .unwrap();
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+
+        ProvingGroundWaitersOutcome {
+            effects_method,
+            effects_status,
+            done_text,
+            exact_count,
+            range_count,
+            update1_status,
+            update1_bytes_len,
+            update1_json,
+            board_state,
+        }
+    });
+
+    case.check(
+        "navigation/1 catches POST /effects (204) via armed wait_for_response and resolves SPA wait_for_url",
+        || {
+            assert_eq!(outcome.effects_method, "POST");
+            assert_eq!(outcome.effects_status, 204);
+            assert_eq!(outcome.done_text, Some(json!("done")));
+        },
+    );
+    case.check(
+        "actionability/27 and actionability/34 resolve locator.wait_for_count for exact and range counts",
+        || {
+            assert_eq!(outcome.exact_count, 1);
+            assert_eq!(outcome.range_count, 4);
+        },
+    );
+    case.check(
+        "live/1 reads wait_for_request_finished body/json and resolves networkidle while WS and SSE stay open",
+        || {
+            assert_eq!(outcome.update1_status, 200);
+            assert!(outcome.update1_bytes_len > 0);
+            assert_eq!(outcome.update1_json["update"], json!(1));
+            assert!(
+                outcome.update1_json["reading"]
+                    .as_str()
+                    .is_some_and(|reading| reading.starts_with("R-")),
+                "{}",
+                outcome.update1_json
+            );
+            let board = outcome.board_state.as_ref().expect("board state");
+            assert_eq!(board["state"], json!("settled"));
+            assert_eq!(board["updates"], json!("6"));
+            assert_ne!(board["socket"], json!("0"));
+            assert_ne!(board["events"], json!("0"));
         },
     );
 }

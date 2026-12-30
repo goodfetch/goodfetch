@@ -997,6 +997,11 @@ export class ClientConnection implements AsyncDisposable {
     return this.#open(method, tag(params), wrappedOptions);
   }
 
+  /** The timeout setting `key` resolved by the engine's `hello` result, if any. */
+  timeoutSetting(key: string): ErrorLimit | undefined {
+    return this.#channel.timeoutSetting(key);
+  }
+
   /** Sends the streamed call `method` with `params` as they are, following `run_moved` once before any item arrives (ADR 0055). */
   #open(method: string, params: unknown, options: ChannelOpenOptions): Stream {
     this.#openOrThrow(method);

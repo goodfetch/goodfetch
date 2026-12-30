@@ -8,15 +8,30 @@
 // (`filter`, `and`, `or`, `first`, `last`, `nth`, nested `locator`) in one
 // synchronous DOM pass.
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
-function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
+function resolveLocator(scope, selector, steps, shown, by, testIdAttribute, onShadowRoot) {
   const testIdAttr = testIdAttribute || "data-testid";
   const closedRoots = globalThis[Symbol.for("goodfetch.guard.closedRoots")];
-  const shadowOf = (node) => node.shadowRoot ?? closedRoots?.get(node) ?? null;
+  const shadowOf = (node) => {
+    const sr = node.shadowRoot ?? closedRoots?.get(node) ?? null;
+    if (sr && onShadowRoot) onShadowRoot(sr);
+    return sr;
+  };
+  const push = (arr, ...items) => {
+    for (let i = 0; i < items.length; i += 1) {
+      Object.defineProperty(arr, arr.length, {
+        __proto__: null,
+        value: items[i],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  };
   const ancestors = (node) => {
     const chain = [];
     let current = node;
     while (current) {
-      chain.push(current);
+      push(chain, current);
       const root = current.getRootNode();
       current = root instanceof ShadowRoot ? root.host : null;
     }
@@ -75,7 +90,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       const node = snapshot.snapshotItem(index);
       if (node instanceof Element && !seen.has(node)) {
         seen.add(node);
-        found.push(node);
+        push(found, node);
       }
     }
     return found;
@@ -85,10 +100,10 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const found = [];
     const seen = new Set();
     let pierced = false;
-    const push = (element) => {
+    const add = (element) => {
       if (!seen.has(element)) {
         seen.add(element);
-        found.push(element);
+        push(found, element);
       }
     };
     const visit = (node) => {
@@ -99,7 +114,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         badSelector(css, error);
       }
       for (let index = 0; index < matches.length; index += 1) {
-        push(matches[index]);
+        add(matches[index]);
       }
       const all = node.querySelectorAll("*");
       for (let index = 0; index < all.length; index += 1) {
@@ -127,7 +142,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const elements = [];
     const visitChildren = (parent) => {
       for (let child = parent.firstElementChild; child; child = child.nextElementSibling) {
-        elements.push(child);
+        push(elements, child);
         const sr = shadowOf(child);
         if (sr) visitChildren(sr);
         visitChildren(child);
@@ -152,7 +167,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
   const collectText = (node, parts, skipElement) => {
     if (node === skipElement) return;
     if (node.nodeType === Node.TEXT_NODE) {
-      parts.push(node.nodeValue ?? "");
+      push(parts, node.nodeValue ?? "");
       return;
     }
     if (!(node instanceof Element || node instanceof ShadowRoot)) return;
@@ -160,7 +175,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       const tag = node.localName;
       if (SKIP_TAGS.has(tag)) return;
       if (tag === "input" && BUTTON_INPUT_TYPES.has(node.type)) {
-        parts.push(node.value ?? "");
+        push(parts, node.value ?? "");
         return;
       }
       if (tag === "slot" && node.getRootNode() instanceof ShadowRoot) {
@@ -310,7 +325,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const result = [];
     if (element.labels && element.labels.length > 0) {
       for (let index = 0; index < element.labels.length; index += 1) {
-        result.push(element.labels[index]);
+        push(result, element.labels[index]);
       }
       return result;
     }
@@ -318,7 +333,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const allLabels = root.querySelectorAll("label");
     for (let index = 0; index < allLabels.length; index += 1) {
       if (allLabels[index].control === element) {
-        result.push(allLabels[index]);
+        push(result, allLabels[index]);
       }
     }
     return result;
@@ -327,7 +342,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
   const collectAccessibleSubtreeText = (node, parts, includeHidden, skipElement) => {
     if (node === skipElement) return;
     if (node.nodeType === Node.TEXT_NODE) {
-      parts.push(node.nodeValue ?? "");
+      push(parts, node.nodeValue ?? "");
       return;
     }
     if (!(node instanceof Element || node instanceof ShadowRoot)) return;
@@ -339,16 +354,16 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       }
       const ariaLabel = node.getAttribute("aria-label");
       if (ariaLabel && ariaLabel.trim()) {
-        parts.push(" ", ariaLabel, " ");
+        push(parts, " ", ariaLabel, " ");
         return;
       }
       if (tag === "img" || tag === "area") {
         const alt = node.getAttribute("alt");
-        if (alt) parts.push(" ", alt, " ");
+        if (alt) push(parts, " ", alt, " ");
         return;
       }
       if (tag === "input" && BUTTON_INPUT_TYPES.has(node.type)) {
-        parts.push(" ", node.value ?? "", " ");
+        push(parts, " ", node.value ?? "", " ");
         return;
       }
       if (tag === "slot" && node.getRootNode() instanceof ShadowRoot) {
@@ -380,12 +395,12 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       if (!target) continue;
       const ariaLabel = target.getAttribute("aria-label");
       if (ariaLabel && ariaLabel.trim()) {
-        parts.push(ariaLabel.trim());
+        push(parts, ariaLabel.trim());
       } else {
         const sub = [];
         collectAccessibleSubtreeText(target, sub, true, null);
         const joined = normalizeText(sub.join(""));
-        if (joined) parts.push(joined);
+        if (joined) push(parts, joined);
       }
     }
     return parts.length > 0 ? normalizeText(parts.join(" ")) : null;
@@ -503,7 +518,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         const sub = [];
         collectAccessibleSubtreeText(label, sub, Boolean(includeHidden), element);
         const joined = normalizeText(sub.join(""));
-        if (joined) parts.push(joined);
+        if (joined) push(parts, joined);
       }
       if (parts.length > 0) return normalizeText(parts.join(" "));
     }
@@ -628,7 +643,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       if (text !== "" && matcher(text)) {
         if (!seen.has(node)) {
           seen.add(node);
-          found.push(node);
+          push(found, node);
         }
         return true;
       }
@@ -654,10 +669,10 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const elements = collectElements(root);
     const found = [];
     const seen = new Set();
-    const push = (element) => {
+    const add = (element) => {
       if (!seen.has(element)) {
         seen.add(element);
-        found.push(element);
+        push(found, element);
       }
     };
 
@@ -675,19 +690,19 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         }
       }
       if (matched) {
-        push(element);
+        add(element);
         continue;
       }
       // 2. `aria-labelledby`
       const byId = labelledByText(element);
       if (byId !== null && matcher(byId)) {
-        push(element);
+        add(element);
         continue;
       }
       // 3. `aria-label`
       const ariaLabel = element.getAttribute("aria-label");
       if (ariaLabel !== null && matcher(ariaLabel)) {
-        push(element);
+        add(element);
       }
     }
     return found;
@@ -710,7 +725,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       if (spec.selected !== undefined && selectedState(element) !== spec.selected) continue;
       if (nameMatcher !== null && !nameMatcher(accessibleName(element, role, includeHidden)))
         continue;
-      found.push(element);
+      push(found, element);
     }
     return found;
   };
@@ -719,7 +734,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const found = [];
     for (const element of collectElements(root)) {
       const value = element.getAttribute(attribute);
-      if (value !== null && matcher(value)) found.push(element);
+      if (value !== null && matcher(value)) push(found, element);
     }
     return found;
   };

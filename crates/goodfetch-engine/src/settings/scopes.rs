@@ -16,8 +16,7 @@ use goodfetch_protocol::settings::SettingsLayer;
 use serde_json::{Map, Value};
 
 use super::error::SettingsError;
-use super::values::{Values, over};
-use super::{setting, setting_product};
+use super::values::{Values, over, setting, setting_product};
 
 /// The settings a Client applies to its own transport, of
 /// `Authority::ConnectionAlone`, which the engine takes only from a Client

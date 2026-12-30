@@ -77,6 +77,7 @@ from goodfetch_foxhound.generated.errors import (
 from goodfetch_foxhound.generated.models import (
     AttemptError,
     CrawlHookDeclaration,
+    CrawlRequestEnqueueLinksByClickingElementsParams,
     CrawlRequestEnqueueLinksParams,
     CrawlRequestEnqueueParams,
     CrawlRequestKeptResponseParams,
@@ -618,6 +619,31 @@ class HandlerAttempt:
         """Checks attempt liveness and builds `crawl_request.enqueue_links` params."""
         self.ensure_running()
         return self.enqueue_links_params(locator, label, payload, options, answers)
+
+    def enqueue_links_by_clicking_elements_params(
+        self,
+        locator: AsyncLocator | Locator,
+        label: Label[Any],
+        payload: object,
+        options: dict[str, object],
+    ) -> CrawlRequestEnqueueLinksByClickingElementsParams:
+        """`enqueue_links_by_clicking_elements`'s params: `locator` under `label`.
+
+        Raises:
+            LabelUnknownError: `label` is another crawl's.
+            PayloadInvalidError: `payload` is not JSON, or its Label's model
+                refuses it.
+        """
+        fields = {
+            **self.lease(),
+            "locator": _locator_id(locator),
+            "label": declared_label(self.crawl, label),
+            **_payload_field(label, payload),
+            **options,
+        }
+        return CrawlRequestEnqueueLinksByClickingElementsParams.model_construct(
+            None, **fields
+        )
 
     def kept_response_params(
         self, url: UrlMatcher, timeout: timedelta | NotGiven | None

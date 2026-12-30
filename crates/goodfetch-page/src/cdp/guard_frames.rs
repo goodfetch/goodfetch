@@ -16,26 +16,17 @@
 //! `Page.frameDetached`, and `Target.detachedFromTarget` events plus bounded
 //! exponential backoff for post-miss re-syncs.
 
+mod closed_roots;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use goodfetch_cdp::generated::{dom, input, page, runtime};
 use goodfetch_cdp::{Failure, Refusal};
 use goodfetch_engine::CallError;
 
-use super::{CdpPage, ClosedShadowDecision, SyncMode, TargetSession};
+pub(crate) use self::closed_roots::{SyncResult, next_object_group};
+use super::{CdpPage, TargetSession};
 use crate::errors::Call;
-
-/// Registers a resolved closed shadow root on its host element inside the
-/// guard's isolated world `WeakMap`.
-const REGISTER_CLOSED_ROOT: &str = "function(root) { \
-    const key = Symbol.for('goodfetch.guard.closedRoots'); \
-    globalThis[key] ??= new WeakMap(); \
-    globalThis[key].set(this, root); \
-}";
-
-/// Object group used for `DOM.resolveNode` during closed-shadow registration
-/// so all resolved remote objects are released in one `Runtime.releaseObjectGroup`.
-const CLOSED_ROOT_OBJECT_GROUP: &str = "goodfetch-closed-roots";
 
 /// Clears an `<input type="file">` whose selection Chromium's
 /// `DOM.setFileInputFiles([])` may leave intact (treating `[]` as chooser
@@ -49,6 +40,13 @@ const CLEAR_FILE_INPUT: &str = "function() { \
     } \
 }";
 
+/// Whether measuring a child frame's offset scrolls its owner element into
+/// view first.
+#[derive(Clone, Copy)]
+enum FrameOffsetScroll {
+    IntoView,
+    NoScroll,
+}
 /// A child frame (same-origin iframe or cross-origin OOPIF) reachable by the
 /// guard, along with the parent `(session, frame_id)` chain needed to translate
 /// frame-local viewport coordinates into main-page viewport coordinates.
@@ -77,157 +75,6 @@ pub(crate) struct DescribedOwner {
 }
 
 impl CdpPage {
-    /// Discovers author closed shadow roots in the page's main document and
-    /// registers them in the guard's isolated world `context`, reusing cached
-    /// results for the same `(session, context)` unless invalidated.
-    ///
-    /// Returns `true` if at least one closed author shadow root is registered.
-    pub(crate) async fn sync_main_closed_shadow_roots(&self, context: i64, mode: SyncMode) -> bool {
-        self.sync_closed_shadow_roots_in(None, context, mode).await
-    }
-
-    /// Discovers author closed shadow roots in the document of `session` via
-    /// `DOM.getDocument(depth: -1, pierce: true)` and registers them in the
-    /// guard's isolated world `context` via `DOM.resolveNode`. Never modifies
-    /// the page's main world and skips user-agent shadow roots.
-    ///
-    /// Returns `true` if at least one closed author shadow root is registered.
-    pub(crate) async fn sync_closed_shadow_roots(
-        &self,
-        session: &TargetSession,
-        context: i64,
-        mode: SyncMode,
-    ) -> bool {
-        self.sync_closed_shadow_roots_in(Some(session), context, mode)
-            .await
-    }
-
-    async fn sync_closed_shadow_roots_in(
-        &self,
-        target: Option<&TargetSession>,
-        context: i64,
-        mode: SyncMode,
-    ) -> bool {
-        let resync = match self.page.check_closed_shadow(target, context, mode) {
-            ClosedShadowDecision::Hit(found_roots) => return found_roots,
-            ClosedShadowDecision::Resync(resync) => resync,
-        };
-
-        let Ok(doc) = self
-            .page
-            .command_target(
-                target,
-                &dom::GetDocumentParams {
-                    depth: Some(-1),
-                    pierce: Some(true),
-                },
-            )
-            .await
-        else {
-            return false;
-        };
-
-        let mut pairs = Vec::new();
-        collect_closed_shadow_roots(&doc.root, &mut pairs);
-        let registered_pairs = if pairs.is_empty() {
-            BTreeSet::new()
-        } else {
-            self.register_closed_shadow_pairs(target, context, pairs)
-                .await
-        };
-        let registered = !registered_pairs.is_empty();
-
-        self.page
-            .record_closed_shadow(target, context, registered_pairs, &resync);
-        registered
-    }
-
-    async fn register_closed_shadow_pairs(
-        &self,
-        target: Option<&TargetSession>,
-        context: i64,
-        pairs: Vec<(i64, i64)>,
-    ) -> BTreeSet<(i64, i64)> {
-        let mut registered = BTreeSet::new();
-        let mut resolved_any = false;
-        for (host_backend_id, root_backend_id) in pairs {
-            let host_obj = self
-                .page
-                .command_target(
-                    target,
-                    &dom::ResolveNodeParams {
-                        node_id: None,
-                        backend_node_id: Some(host_backend_id),
-                        object_group: Some(CLOSED_ROOT_OBJECT_GROUP.to_owned()),
-                        execution_context_id: Some(context),
-                    },
-                )
-                .await
-                .ok()
-                .and_then(|resolved| resolved.object.object_id);
-            let root_obj = self
-                .page
-                .command_target(
-                    target,
-                    &dom::ResolveNodeParams {
-                        node_id: None,
-                        backend_node_id: Some(root_backend_id),
-                        object_group: Some(CLOSED_ROOT_OBJECT_GROUP.to_owned()),
-                        execution_context_id: Some(context),
-                    },
-                )
-                .await
-                .ok()
-                .and_then(|resolved| resolved.object.object_id);
-            if host_obj.is_some() || root_obj.is_some() {
-                resolved_any = true;
-            }
-
-            if let (Some(host_id), Some(root_id)) = (host_obj.as_ref(), root_obj.as_ref()) {
-                let called = self
-                    .page
-                    .command_target(
-                        target,
-                        &runtime::CallFunctionOnParams {
-                            function_declaration: REGISTER_CLOSED_ROOT.to_owned(),
-                            object_id: Some(host_id.clone()),
-                            arguments: Some(vec![runtime::CallArgument {
-                                value: None,
-                                unserializable_value: None,
-                                object_id: Some(root_id.clone()),
-                            }]),
-                            silent: Some(true),
-                            return_by_value: Some(true),
-                            generate_preview: None,
-                            user_gesture: None,
-                            await_promise: None,
-                            execution_context_id: None,
-                            object_group: None,
-                            throw_on_side_effect: None,
-                            unique_context_id: None,
-                            serialization_options: None,
-                        },
-                    )
-                    .await;
-                if called.is_ok() {
-                    registered.insert((host_backend_id, root_backend_id));
-                }
-            }
-        }
-        if resolved_any {
-            let _ = self
-                .page
-                .command_target(
-                    target,
-                    &runtime::ReleaseObjectGroupParams {
-                        object_group: CLOSED_ROOT_OBJECT_GROUP.to_owned(),
-                    },
-                )
-                .await;
-        }
-        registered
-    }
-
     /// Returns the page's main frame as a [`ChildFrameTarget`] with an empty
     /// owner chain.
     pub(crate) fn main_frame_target(&self) -> ChildFrameTarget {
@@ -547,18 +394,45 @@ impl CdpPage {
 
     /// Computes the cumulative `(x, y)` viewport offset of a child frame in the
     /// main page's viewport by summing `DOM.getFrameOwner` + `DOM.getBoxModel`
-    /// across its ancestor chain.
+    /// across its ancestor chain, scrolling each owner into view first (for
+    /// pointer actions and consent clicks).
     pub(crate) async fn child_frame_offset(
         &self,
         owner_chain: &[(TargetSession, String)],
     ) -> Option<(f64, f64)> {
+        self.child_frame_offset_with(owner_chain, FrameOffsetScroll::IntoView)
+            .await
+    }
+
+    /// Computes the cumulative `(x, y)` viewport offset of a child frame in the
+    /// main page's viewport without scrolling any frame owner into view
+    /// (ADR 0121: locator reads never scroll).
+    pub(crate) async fn child_frame_offset_no_scroll(
+        &self,
+        owner_chain: &[(TargetSession, String)],
+    ) -> Option<(f64, f64)> {
+        self.child_frame_offset_with(owner_chain, FrameOffsetScroll::NoScroll)
+            .await
+    }
+
+    async fn child_frame_offset_with(
+        &self,
+        owner_chain: &[(TargetSession, String)],
+        scroll: FrameOffsetScroll,
+    ) -> Option<(f64, f64)> {
         let mut total_x = 0.0;
         let mut total_y = 0.0;
         for (parent_session, frame_id) in owner_chain {
-            let (ox, oy) = self
-                .frame_owner_origin((parent_session, frame_id))
-                .await
-                .ok()?;
+            let (ox, oy) = match scroll {
+                FrameOffsetScroll::IntoView => self
+                    .frame_owner_origin((parent_session, frame_id))
+                    .await
+                    .ok()?,
+                FrameOffsetScroll::NoScroll => self
+                    .frame_owner_origin_no_scroll((parent_session, frame_id))
+                    .await
+                    .ok()?,
+            };
             total_x += ox;
             total_y += oy;
         }
@@ -735,28 +609,6 @@ impl CdpPage {
             }
         }
         set_result.map(drop)
-    }
-}
-
-fn collect_closed_shadow_roots(node: &dom::Node, out: &mut Vec<(i64, i64)>) {
-    if let Some(roots) = &node.shadow_roots {
-        for root in roots {
-            if matches!(root.shadow_root_type, Some(dom::ShadowRootType::UserAgent)) {
-                continue;
-            }
-            if matches!(root.shadow_root_type, Some(dom::ShadowRootType::Closed)) {
-                out.push((node.backend_node_id, root.backend_node_id));
-            }
-            collect_closed_shadow_roots(root, out);
-        }
-    }
-    if let Some(children) = &node.children {
-        for child in children {
-            collect_closed_shadow_roots(child, out);
-        }
-    }
-    if let Some(template) = &node.template_content {
-        collect_closed_shadow_roots(template, out);
     }
 }
 

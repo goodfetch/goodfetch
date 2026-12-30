@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use goodfetch_saved_file::{
     PartialSave, PathShape, blames_path, check_path, os_code, reason_of, sync_folder, unix_code,
 };
+use sha2::{Digest as _, Sha256};
 
 /// Why a kept file did not reach the program's path, which holds what it
 /// held before.
@@ -93,13 +94,47 @@ impl SaveError {
 /// # Errors
 ///
 /// As [`SaveError`] says; none leaves a file beside `path` or changes it.
+pub(crate) fn save(
+    source: &Path,
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), SaveError> {
+    save_inner(source, path, None, cancelled)
+}
+
+/// Like [`save`], hashing every byte written to the hidden temporary file in a
+/// single pass and verifying `(written_bytes, sha256)` against
+/// `(expected_size, expected_sha256)` **before** renaming over `path`
+/// (ADR 0085; #3288, #4760). On mismatch, drops the partial file and leaves
+/// `path` untouched.
+///
+/// # Errors
+///
+/// As [`SaveError`] says, returning `SaveError::Source` if the retained bytes
+/// disagree with the recorded size or digest.
+pub(crate) fn save_verified(
+    source: &Path,
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), SaveError> {
+    save_inner(
+        source,
+        path,
+        Some((expected_size, expected_sha256)),
+        cancelled,
+    )
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "opens the kept source file under the caller's blocking policy"
 )]
-pub(crate) fn save(
+fn save_inner(
     source: &Path,
     path: &Path,
+    expected: Option<(u64, &str)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), SaveError> {
     let mut saving = Saving::create(path)?;
@@ -108,6 +143,8 @@ pub(crate) fn save(
         os_code: error.raw_os_error().and_then(os_code),
         message: format!("could not read the kept file: {error}"),
     })?;
+    let mut hasher = expected.is_some().then(Sha256::new);
+    let mut written: u64 = 0;
     let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         if cancelled() {
@@ -125,10 +162,27 @@ pub(crate) fn save(
                 });
             }
         };
-        saving.write(&buffer[..read])?;
+        let chunk = &buffer[..read];
+        if let Some(hasher) = &mut hasher {
+            hasher.update(chunk);
+        }
+        saving.write(chunk)?;
+        written = written.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
     }
     if cancelled() {
         return Err(SaveError::Cancelled);
+    }
+    if let (Some((expected_size, expected_sha256)), Some(hasher)) = (expected, hasher) {
+        let actual_sha256 = data_encoding::HEXLOWER.encode(&hasher.finalize());
+        if written != expected_size || actual_sha256 != expected_sha256 {
+            return Err(SaveError::Source {
+                reason: "other",
+                os_code: None,
+                message: format!(
+                    "retained file integrity mismatch before installation: wrote {written} bytes (expected {expected_size}) with SHA-256 `{actual_sha256}` (expected `{expected_sha256}`)"
+                ),
+            });
+        }
     }
     saving.finish()
 }

@@ -170,28 +170,53 @@ impl LabelPools {
     /// The Session source the browser Session at `source_ordinal` (0-based
     /// among browser Sessions opened in `pool`) opens from: rotates round-robin
     /// across `session.pool.sources` when configured for that pool, else falls
-    /// back to that pool's `session.source` (or `None` for the Run's default).
+    /// back to that pool's `session.source` (or `None` to inherit the Run's
+    /// default `session.source`). A Label that gets its own pool solely for
+    /// `secrets.*`, `session.http_credentials`, or `login` without setting
+    /// `session.source` or `session.pool.sources` inherits the Run's sources.
     pub fn source_at(
         &self,
         pool: &PoolKey,
         source_ordinal: Option<u64>,
     ) -> Option<Option<SessionSource>> {
         match pool {
-            PoolKey::Run => {
-                if self.run_sources.is_empty() {
-                    None
+            PoolKey::Run => self.run_source_at(source_ordinal).map(Some),
+            PoolKey::Label(label) => {
+                let own = self.labels.get(label)?;
+                if !own.source_set && !own.sources_set {
+                    self.run_source_at(source_ordinal).map(Some)
+                } else if own.sources.is_empty() {
+                    Some(own.source.clone())
                 } else {
-                    Some(Some(pick_source(&self.run_sources, source_ordinal)))
+                    Some(Some(pick_source(&own.sources, source_ordinal)))
                 }
             }
-            PoolKey::Label(label) => self.labels.get(label).map(|own| {
-                if own.sources.is_empty() {
-                    own.source.clone()
-                } else {
-                    Some(pick_source(&own.sources, source_ordinal))
-                }
-            }),
         }
+    }
+
+    fn run_source_at(&self, source_ordinal: Option<u64>) -> Option<SessionSource> {
+        (!self.run_sources.is_empty()).then(|| pick_source(&self.run_sources, source_ordinal))
+    }
+
+    /// Whether `pool` inherits the Run's `session.source` /
+    /// `session.pool.sources` (true for `PoolKey::Run`, or for a Label's own
+    /// pool that declared neither `session.source` nor `session.pool.sources`).
+    #[must_use]
+    pub fn inherits_run_source(&self, pool: &PoolKey) -> bool {
+        match pool {
+            PoolKey::Run => true,
+            PoolKey::Label(label) => self
+                .labels
+                .get(label)
+                .is_none_or(|own| !own.source_set && !own.sources_set),
+        }
+    }
+
+    /// Whether `pool` draws its Sessions from the Run's configured
+    /// `session.pool.sources` rotation list.
+    #[must_use]
+    pub fn uses_run_pool_sources(&self, pool: &PoolKey) -> bool {
+        !self.run_sources.is_empty() && self.inherits_run_source(pool)
     }
 
     /// Every declared Label that explicitly sets `session.source` or
@@ -229,32 +254,47 @@ impl LabelPools {
     /// `session.source` (`run_source`).
     #[must_use]
     pub fn exempt_pools(&self, run_source: Option<&SessionSource>) -> BTreeSet<PoolKey> {
-        let mut exempt = BTreeSet::new();
-        let run_exempt = if self.run_sources.is_empty() {
-            run_source.is_some_and(SessionSource::is_exempt_from_pool_rotation)
+        self.matching_pools(run_source, SessionSource::is_exempt_from_pool_rotation)
+    }
+
+    /// The pools whose browser Sessions open from a Saved identity (directly
+    /// or inherited from the Run's `session.source` / `session.pool.sources`),
+    /// so their proxy tier stays pinned to the Run's configured proxy binding
+    /// rather than climbing crawl-wide proxy-tier escalation (ADR 0035).
+    #[must_use]
+    pub fn saved_identity_pools(&self, run_source: Option<&SessionSource>) -> BTreeSet<PoolKey> {
+        self.matching_pools(run_source, |source| {
+            matches!(source, SessionSource::SavedIdentity { .. })
+        })
+    }
+
+    fn matching_pools(
+        &self,
+        run_source: Option<&SessionSource>,
+        predicate: fn(&SessionSource) -> bool,
+    ) -> BTreeSet<PoolKey> {
+        let mut matched = BTreeSet::new();
+        let run_matches = if self.run_sources.is_empty() {
+            run_source.is_some_and(predicate)
         } else {
-            self.run_sources
-                .iter()
-                .any(SessionSource::is_exempt_from_pool_rotation)
+            self.run_sources.iter().any(predicate)
         };
-        if run_exempt {
-            exempt.insert(PoolKey::Run);
+        if run_matches {
+            matched.insert(PoolKey::Run);
         }
         for (label, own) in &self.labels {
-            let label_exempt = if own.sources.is_empty() {
-                own.source
-                    .as_ref()
-                    .is_some_and(SessionSource::is_exempt_from_pool_rotation)
+            let label_matches = if !own.source_set && !own.sources_set {
+                run_matches
+            } else if own.sources.is_empty() {
+                own.source.as_ref().is_some_and(predicate)
             } else {
-                own.sources
-                    .iter()
-                    .any(SessionSource::is_exempt_from_pool_rotation)
+                own.sources.iter().any(predicate)
             };
-            if label_exempt {
-                exempt.insert(PoolKey::Label(label.clone()));
+            if label_matches {
+                matched.insert(PoolKey::Label(label.clone()));
             }
         }
-        exempt
+        matched
     }
 }
 

@@ -842,6 +842,26 @@ impl BodyReader<'_> {
                 self.record_hop(response.status, headers, &[], false).await;
                 Body::Whole(Vec::new())
             }
+            // Under `chrome-headless-shell`, a 401 challenge answered with
+            // `Default` (no credentials) or `CancelAuth` can still end the
+            // hidden document load with `net::ERR_INVALID_AUTH_CREDENTIALS`
+            // after `Fetch.continueResponse`; surface the 401 response cleanly
+            // rather than misclassifying it as a truncated body (#689).
+            Err(NetError::InvalidAuthCredentials) if response.status == 401 => {
+                let bytes = match self.page.response_body(network_id, None).await {
+                    ResponseBody::Bytes(bytes) => {
+                        within_limits(self.limits, &response, &bytes, 0.0)?;
+                        bytes
+                    }
+                    ResponseBody::PastAMessage => {
+                        return Err(self.limits.past_the_size(&response.url).error());
+                    }
+                    ResponseBody::NotFound | ResponseBody::Failed => Vec::new(),
+                };
+                self.record_hop(response.status, headers, &bytes, false)
+                    .await;
+                Body::Whole(bytes)
+            }
             Err(error) if !cut_after_sent_on(&error) => {
                 return Err(translate_network_failure(
                     self.driver,
@@ -1979,11 +1999,20 @@ impl<'a> Load<'a> {
         };
         let challenged =
             authentication::answer(self.driver, &challenge, || std::mem::replace(flag, true)).await;
+        let cancel_navigation = matches!(challenged.response, crate::cdp::AuthAnswer::Cancel)
+            && challenged.refused.is_some();
         went(
             self.page
                 .continue_with_auth(&challenge, challenged.response)
                 .await,
         );
+        if cancel_navigation {
+            // Under `chrome-headless-shell`, `CancelAuth` alone leaves the
+            // navigation paused at response interception or pending (issue
+            // 3296), stalling renderer-bound teardown commands such as
+            // `Network.setBlockedURLs` when closing a reused hop page (#689).
+            went(self.page.stop_loading().await);
+        }
         // The load's hop leaves only now, with the credentials: its gate
         // hears that send too (ADR 0086).
         if challenged.credentials_given {
@@ -2834,6 +2863,88 @@ mod tests {
         let result = read_two_chunks(entry, 33, "Page.stopLoading");
         let error = result.err().expect("stop on the first byte over the cap");
         assert_eq!(error.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    #[rstest::rstest]
+    #[case::send(ScriptedEntry::Send)]
+    #[case::open(ScriptedEntry::OpenAndRead)]
+    fn invalid_auth_credentials_on_401_completes_without_truncation(#[case] entry: ScriptedEntry) {
+        let url = "https://auth.test/api/basic";
+        let make_hop = || ScriptedHop {
+            url: url.to_owned(),
+            status: 401,
+            status_text: "Unauthorized",
+            response_headers: vec![
+                ("content-type", "application/json".to_owned()),
+                ("content-length", "31".to_owned()),
+                ("www-authenticate", "Basic realm=\"canaries\"".to_owned()),
+            ],
+            extra_info: ExtraInfo::Absent,
+        };
+
+        // Unbuffered 401 after `ERR_INVALID_AUTH_CREDENTIALS` returns empty whole body, not Cut.
+        let unbuffered = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![make_hop()],
+                response_received_encoded: 0.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some("net::ERR_INVALID_AUTH_CREDENTIALS"),
+            },
+        )
+        .expect("401 ERR_INVALID_AUTH_CREDENTIALS must complete cleanly");
+        assert!(matches!(unbuffered, Body::Whole(bytes) if bytes.is_empty()));
+
+        // Buffered 401 body is preserved and returned whole.
+        let buffered = run_played(entry, url, Limits::default(), 5, |mut played| async move {
+            let hop = make_hop();
+            let command = play_to_response(&mut played, "req-401", &[hop], &[]).await;
+            played
+                .send(&[
+                    replay::answer(&command, json!({})),
+                    loading_failed_event("req-401", "net::ERR_INVALID_AUTH_CREDENTIALS"),
+                ])
+                .await;
+            let body_cmd = played.command().await;
+            assert_eq!(body_cmd["method"], "Network.getResponseBody");
+            played
+                .send(&[replay::answer(
+                    &body_cmd,
+                    json!({
+                        "body": "{\"error\":\"basic_auth_required\"}",
+                        "base64Encoded": false
+                    }),
+                )])
+                .await;
+            played.hold().await;
+        })
+        .expect("buffered 401 ERR_INVALID_AUTH_CREDENTIALS must return whole body");
+        assert!(
+            matches!(buffered, Body::Whole(bytes) if bytes == br#"{"error":"basic_auth_required"}"#)
+        );
+
+        // Real mid-body network failures on 401 still report Body::Cut.
+        let reset = run_scripted(
+            entry,
+            Limits::default(),
+            5,
+            &ScriptedFetch {
+                hops: vec![make_hop()],
+                response_received_encoded: 0.0,
+                loading_finished_encoded: 0.0,
+                loading_failed: Some("net::ERR_CONNECTION_RESET"),
+            },
+        )
+        .expect("401 connection reset must return Cut");
+        assert!(matches!(
+            reset,
+            Body::Cut {
+                received: 0,
+                expected: Some(31)
+            }
+        ));
     }
 
     #[rstest::rstest]

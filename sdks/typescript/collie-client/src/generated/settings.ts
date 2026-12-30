@@ -403,6 +403,9 @@ const SPELLING: Spelling = {
       refresh: "refresh",
     }],
     source: { setting: "source", value: { fields: { "chromium_profile": "chromiumProfile" } } },
+    warmUp: ["warm_up", {
+      urls: "urls",
+    }],
   }],
   sitePreferences: ["site_preferences", {
     purpose: "purpose",

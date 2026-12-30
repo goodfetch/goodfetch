@@ -354,6 +354,7 @@ mod tests {
             plugins: Arc::clone(&base.plugins),
             walls: crate::wall_state::RunWalls::default(),
             navigation_provenance: crate::navigation_provenance::NavigationProvenance::new(),
+            purpose: base.purpose,
             engine: base.engine.clone(),
         });
         (run, trace_dir.join(RUN_TRACE_PROVENANCE))

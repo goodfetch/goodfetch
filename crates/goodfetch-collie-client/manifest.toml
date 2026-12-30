@@ -524,6 +524,7 @@ entries = [
   "dialog.accept",
   "dialog.dismiss",
   "page.add_init_script",
+  "page.add_locator_handler",
   "page.on_dialog",
   "page.route",
   "route.abort",
@@ -533,11 +534,11 @@ entries = [
   "route.fulfill",
   "session.route",
 ]
-reason = "Routes, dialogs and init scripts take a handler or script the program registers, which the generators do not write; issue 1297 adds their members."
+reason = "Routes, dialogs, locator handlers and init scripts take a handler or script the program registers, which the generators do not write; issue 1297 adds their members."
 
 [[unreached]]
 entries = ["download.save_as"]
-reason = "Issue 3288 adds `save_as` to a download kept with the Run."
+reason = "Download handle `save_as` streams bytes from a Daemon and writes atomically on the client side; area 11 SDK handle wrappers add it (issues 1301, 4796)."
 
 [[unreached]]
 entries = ["file_chooser.set_files", "run.upload_file"]

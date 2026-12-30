@@ -250,6 +250,11 @@ impl Calls {
     pub(super) fn relinked(&mut self, writes: WriteQueue, said: HelloResult) {
         self.writes = writes;
         self.instance = Some(said.engine_instance);
+        *self.shared_timeouts.lock() = said
+            .timeouts
+            .iter()
+            .map(|limit| (limit.key.clone(), limit.clone()))
+            .collect();
         self.deadlines.set_timeouts(said.timeouts);
         self.expire_late_held();
         self.cap(said.max_calls_in_flight);

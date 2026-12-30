@@ -26,12 +26,13 @@ use goodfetch_protocol::foxhound::fetch::{
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::foxhound::provenance::{
     CertificateExceptionKind, CertificateExceptionMark, EncodingProvenance, EncodingSource,
-    ForcedBy, TierChosen, TierProvenance,
+    ForcedBy, ResponseOrigin, TierChosen, TierProvenance,
 };
 use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::page::{BLOCKED, BlockedDetails, PageResponse};
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
+use goodfetch_protocol::site_preferences::{Purpose, ResponseSitePreferences};
 use url::Url;
 
 use super::calls::secrets::{bound_headers_meta, check_secret_hop_access, label_settings_error};
@@ -89,24 +90,50 @@ pub fn tier_provenance(choice: &TierChoice, how: Chosen) -> TierProvenance {
     }
 }
 
-/// Records in the Provenance of `trace`, its Run's, the tier `tier` for an attempt of the
-/// crawl request `request_id` of `label`, as [`tier_provenance`] gives it,
-/// and the `encoding` its document was read in, with where it came from
-/// (ADR 0119), when it read one; a document the browser read only by its
-/// guess, after an escalation at `fetch.encoding`, is recorded as
+/// One attempt's fetch-tier outcome to record in its Run's Provenance log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierRecord<'a> {
+    /// The crawl request's ID.
+    pub request_id: &'a str,
+    /// Its Label.
+    pub label: &'a str,
+    /// The tier it ran on and how it came there.
+    pub tier: &'a TierProvenance,
+    /// Whether the crawl's wall test was skipped for this attempt.
+    pub no_wall_test: bool,
+    /// The encoding its document was read in, and where it came from (ADR 0119).
+    pub encoding: Option<EncodingProvenance>,
+    /// The Response recording or Response cache that answered in place of the
+    /// network (ADRs 0046 and 0105).
+    pub origin: Option<&'a ResponseOrigin>,
+    /// The Run's declared `site_preferences.purpose` (ADR 0016).
+    pub purpose: Purpose,
+    /// The HTTP response-header Site preferences observed on its document's
+    /// response (ADRs 0016 and 0086).
+    pub site_preferences: Option<&'a ResponseSitePreferences>,
+}
+
+/// Records in the Provenance of `trace`, its Run's, the tier in `record` for
+/// an attempt of `record.request_id` of `record.label`, as [`tier_provenance`]
+/// gives it, and `record.encoding`, the encoding its document was read in, with
+/// where it came from (ADR 0119), when it read one; a document the browser read
+/// only by its guess, after an escalation at `fetch.encoding`, is recorded as
 /// `detected`. Answers that encoding as recorded.
 ///
 /// # Cancel safety
 ///
 /// Dropping the future never stops the line being written once it began.
-pub async fn record_tier(
-    trace: &RunTrace,
-    request_id: &str,
-    label: &str,
-    (tier, no_wall_test): (&TierProvenance, bool),
-    encoding: Option<EncodingProvenance>,
-    origin: Option<&goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
-) -> Option<EncodingProvenance> {
+pub async fn record_tier(trace: &RunTrace, record: TierRecord<'_>) -> Option<EncodingProvenance> {
+    let TierRecord {
+        request_id,
+        label,
+        tier,
+        no_wall_test,
+        encoding,
+        origin,
+        purpose,
+        site_preferences,
+    } = record;
     // The browser reads a document only a guess decodes with its own
     // detector (ADR 0119).
     let encoding = if tier.call.as_deref() == Some(ENCODING_CALL) {
@@ -126,6 +153,7 @@ pub async fn record_tier(
         "label": label,
         "tier": tier.tier,
         "chosen": tier.chosen,
+        "purpose": purpose,
     });
     if let Some(forced_by) = tier.forced_by {
         entry["forced_by"] = serde_json::json!(forced_by);
@@ -150,6 +178,9 @@ pub async fn record_tier(
     }
     if no_wall_test {
         entry["no_wall_test"] = serde_json::json!(true);
+    }
+    if let Some(site_preferences) = site_preferences.filter(|prefs| !prefs.is_empty()) {
+        entry["site_preferences"] = serde_json::json!(site_preferences);
     }
     provenance(trace, entry).await;
     encoding

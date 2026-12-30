@@ -4,6 +4,7 @@
 //! `timeout.challenge_wait`, recording each step in the Run trace and raising
 //! `challenge_unsolved` with its steps when the ladder ends without passing.
 
+mod learned;
 mod table;
 
 use std::time::Duration;
@@ -26,7 +27,37 @@ use tokio::time::Instant;
 
 use crate::errors::invalid_transition;
 
+pub(crate) use self::learned::{TABLES, read as learned_step, write as record_learned_step};
 pub(crate) use self::table::{LadderEvent, LadderState, PresentSteps, TransitionOutcome};
+
+/// Resolves the effective learned starting step for a new Challenge on a
+/// domain (ADRs 0035 and 0047; #1071): when Filter lists actively blocked a
+/// request on the new challenged page while lists are `On`, ADR 0047 requires
+/// trying `FilterRetry` first rather than jumping past `Detected` to a
+/// previously learned later step.
+pub(crate) const fn effective_learned_step(
+    learned: Option<ChallengeStep>,
+    filter_retry_needed: bool,
+) -> Option<ChallengeStep> {
+    if filter_retry_needed { None } else { learned }
+}
+
+/// Returns the deferred learned clearing step to jump to when ADR 0047's
+/// Filter-list retry in `Detected` ends without clearing (`None` when no retry
+/// was needed or when the learned step was `FilterRetry`, preventing any
+/// self-loop back to `Detected`; ADRs 0035 and 0047; #1071).
+pub(crate) const fn deferred_learned_step(
+    learned: Option<ChallengeStep>,
+    filter_retry_needed: bool,
+) -> Option<ChallengeStep> {
+    if !filter_retry_needed {
+        return None;
+    }
+    match learned {
+        None | Some(ChallengeStep::FilterRetry) => None,
+        Some(step) => Some(step),
+    }
+}
 
 /// The object name reported in `internal` on an invalid transition.
 const OBJECT: &str = "challenge_ladder";
@@ -169,6 +200,7 @@ impl BoundedWindow {
 pub(crate) struct ChallengeLadder {
     state: LadderState,
     present: PresentSteps,
+    learned_after_detected: Option<ChallengeStep>,
     block_cause: BlockCause,
     url: String,
     status: u16,
@@ -180,18 +212,29 @@ pub(crate) struct ChallengeLadder {
 }
 
 impl ChallengeLadder {
-    /// Starts a new Challenge ladder in [`LadderState::Detected`] on `clock`.
-    pub(crate) fn new(
+    /// Starts a new Challenge ladder on `clock`, beginning at the previously
+    /// learned clearing step for the domain when present (ADR 0035; spec #599,
+    /// ticket #1071). When the initial state is [`LadderState::HumanPaused`]
+    /// or final, the `timeout.challenge` clock starts suspended.
+    pub(crate) fn new_starting_at(
         block_cause: BlockCause,
         url: String,
         status: u16,
         present: PresentSteps,
         timeouts: ChallengeTimeouts,
         clock: Clock,
+        learned: Option<ChallengeStep>,
     ) -> Self {
+        let state = present.initial_state(learned);
+        let active_since = if state == LadderState::HumanPaused || state.is_final() {
+            None
+        } else {
+            Some(clock.now())
+        };
         Self {
-            state: LadderState::Detected,
+            state,
             present,
+            learned_after_detected: None,
             block_cause,
             url,
             status,
@@ -199,8 +242,26 @@ impl ChallengeLadder {
             clock,
             timeouts,
             remaining_budget: timeouts.ladder,
-            active_since: Some(clock.now()),
+            active_since,
         }
+    }
+
+    /// Configures a previously learned clearing step deferred behind ADR
+    /// 0047's Filter-list retry in `Detected` (`None` and `FilterRetry` are
+    /// normalized to `None` so `(Detected, FilterRetryEnded)` always advances
+    /// past `Detected`; #1071).
+    pub(crate) fn with_learned_after_detected(mut self, learned: Option<ChallengeStep>) -> Self {
+        self.learned_after_detected = match learned {
+            None | Some(ChallengeStep::FilterRetry) => None,
+            Some(step) => Some(step),
+        };
+        self
+    }
+
+    /// Deferred learned clearing step to jump to if `Detected` ends without
+    /// clearing, if any.
+    pub(crate) const fn learned_after_detected(&self) -> Option<ChallengeStep> {
+        self.learned_after_detected
     }
 
     /// Current state of the ladder.
@@ -267,9 +328,10 @@ impl ChallengeLadder {
     /// Returns `internal` naming `challenge_ladder`, the state and the event
     /// when the pair is one of the 19 refused pairs.
     pub(crate) fn apply(&mut self, event: LadderEvent) -> Result<TransitionOutcome, CallError> {
-        let outcome = table::apply(self.state, event, self.present).map_err(|invalid| {
-            invalid_transition(OBJECT, invalid.state.as_str(), invalid.event.as_str())
-        })?;
+        let outcome = table::apply(self.state, event, self.present, self.learned_after_detected)
+            .map_err(|invalid| {
+                invalid_transition(OBJECT, invalid.state.as_str(), invalid.event.as_str())
+            })?;
         if let TransitionOutcome::Changed { next } = outcome {
             let was_paused = self.state == LadderState::HumanPaused;
             let now_paused = next == LadderState::HumanPaused;

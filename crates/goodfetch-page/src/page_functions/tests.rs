@@ -8,7 +8,8 @@ use serde_json::json;
 
 use super::{
     COLLECT, Matches, Prepared, TARGETS, Thrown, WALK, error_message, failed, init_script, prepare,
-    prepare_on_locator, prepare_scroll_collect, walker_installer,
+    prepare_empty_locator_all, prepare_on_element, prepare_on_locator, prepare_scroll_collect,
+    walker_installer,
 };
 
 /// A source that is one function, comments and a closing `;` around it
@@ -190,4 +191,82 @@ fn isolated_prepared_calls_omit_walker_and_helpers_which_installer_bundles() {
     assert!(!collect_body.contains(crate::locator::RESOLVE_JS));
     assert!(collect_body.contains("this.collect"));
     assert!(collect_body.contains("this.resolveLocator"));
+}
+
+#[derive(Clone, Copy)]
+enum IsolatedPrepKind {
+    Prepare,
+    PrepareOnLocator,
+    PrepareScrollCollect,
+    PrepareEmptyLocatorAll,
+    PrepareOnElement,
+}
+
+/// B2: every `World::Isolated` wrapper uses a zero-parameter outer function
+/// (`arguments[0]`) so no wrapper parameter (such as `m`) leaks into user
+/// function lexical scope.
+#[rstest::rstest]
+#[case::prepare(IsolatedPrepKind::Prepare)]
+#[case::prepare_on_locator(IsolatedPrepKind::PrepareOnLocator)]
+#[case::prepare_scroll_collect(IsolatedPrepKind::PrepareScrollCollect)]
+#[case::prepare_empty_locator_all(IsolatedPrepKind::PrepareEmptyLocatorAll)]
+#[case::prepare_on_element(IsolatedPrepKind::PrepareOnElement)]
+fn isolated_prepared_calls_use_zero_param_outer_wrapper(#[case] kind: IsolatedPrepKind) {
+    let body = match kind {
+        IsolatedPrepKind::Prepare => {
+            let Prepared::Isolated(body) = prepare("() => 1", None, World::Isolated) else {
+                panic!("expected isolated call");
+            };
+            body
+        }
+        IsolatedPrepKind::PrepareOnLocator => {
+            let Prepared::Isolated(body) = prepare_on_locator(
+                "(el) => el.textContent",
+                None,
+                (crate::locator::LocatorRef::plain(".item"), Matches::One),
+                goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                World::Isolated,
+            )
+            .expect("plain locator validates") else {
+                panic!("expected isolated locator call");
+            };
+            body
+        }
+        IsolatedPrepKind::PrepareScrollCollect => {
+            let Prepared::Isolated(body) = prepare_scroll_collect(
+                "(row) => ({ key: row.id, value: null })",
+                None,
+                crate::locator::LocatorRef::plain("li"),
+                goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                World::Isolated,
+            )
+            .expect("plain locator validates") else {
+                panic!("expected isolated scroll_collect call");
+            };
+            body
+        }
+        IsolatedPrepKind::PrepareEmptyLocatorAll => {
+            let Prepared::Isolated(body) =
+                prepare_empty_locator_all("(els) => els.length", None, World::Isolated)
+            else {
+                panic!("expected isolated empty locator_all call");
+            };
+            body
+        }
+        IsolatedPrepKind::PrepareOnElement => {
+            prepare_on_element("(el) => el.id", None, World::Isolated)
+        }
+    };
+    assert!(
+        body.starts_with("function() {"),
+        "isolated wrapper must use zero-param outer function to avoid lexical scope leaks: {body}"
+    );
+    assert!(
+        body.contains("arguments[0]"),
+        "isolated wrapper must read call argument via outer arguments[0]: {body}"
+    );
+    assert!(
+        !body.contains("function(m)"),
+        "isolated wrapper must not bind wrapper parameter `m` in user function scope: {body}"
+    );
 }

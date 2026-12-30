@@ -643,11 +643,19 @@ impl Disk {
                     .execute((
                         Lifecycle::Running.as_str(),
                         i64::try_from(epoch).unwrap_or(i64::MAX),
-                    ))
-                    .map(drop)
+                    ))?;
+                crate::run_files::mark_active_downloads_interrupted(
+                    connection,
+                    "interrupted_by_resume",
+                )?;
+                Ok(())
             })
             .await
             .map_err(|error| RunError::of_state(run_id, folder, error))?;
+        let staging_folder = folder.clone();
+        self.owner
+            .blocking(move || crate::run_files::clear_downloads_staging(&staging_folder))
+            .await;
         Ok(state)
     }
 }

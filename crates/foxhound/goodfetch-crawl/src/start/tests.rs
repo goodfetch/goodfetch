@@ -2240,6 +2240,208 @@ fn a_login_pool_under_a_value_that_yields_starts(#[case] settings: Value, #[case
     assert_eq!(started["result"]["run_id"], "login", "{started}");
 }
 
+/// Forcing `fetch.tier: "light_browser"` on any scope (the Run or a declared
+/// Label) whose Session pool holds a login or Saved identity (`session.source`,
+/// `session.pool.sources`, or a Label's `login` step, including inheritance
+/// via `secrets.*` or inheriting a Run-level forced `light_browser` tier) is
+/// refused at `crawl.start` with `setting_not_applicable` naming `fetch.tier`
+/// (ADRs 0020, 0035 and 0056; #1194).
+///
+/// Covers: `story:8-236`, `setting:fetch.tier`, `setting:fetch.light_browser`, `setting:session.source`, `setting:session.pool.sources`, `error:setting_not_applicable`
+#[rstest::rstest]
+#[case::run_saved_identity(
+    json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "session": { "source": shop() },
+    }),
+    json!({ "page": {} })
+)]
+#[case::run_pool_sources(
+    json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "session": { "pool": { "sources": shop_pool() } },
+    }),
+    json!({ "page": {} })
+)]
+#[case::label_forces_light_on_run_saved_identity(
+    json!({
+        "fetch": { "tier": "auto", "light_browser": true },
+        "session": { "source": shop() },
+    }),
+    json!({
+        "account": { "settings": { "fetch": { "tier": "light_browser" } } },
+        "page": {},
+    })
+)]
+#[case::label_with_secrets_inherits_run_saved_identity_and_forces_light(
+    json!({
+        "fetch": { "tier": "auto", "light_browser": true },
+        "session": { "source": shop() },
+    }),
+    json!({
+        "secret_lbl": {
+            "settings": {
+                "fetch": { "tier": "light_browser" },
+                "secrets": {
+                    "placeholders": {
+                        "tok": { "reference": "env:TOK", "domains": ["shop.test"] }
+                    }
+                }
+            }
+        },
+        "page": {},
+    })
+)]
+#[case::label_own_saved_identity_forces_light(
+    json!({ "fetch": { "tier": "auto", "light_browser": true } }),
+    json!({
+        "account": {
+            "settings": {
+                "session": { "source": shop() },
+                "fetch": { "tier": "light_browser" },
+            }
+        },
+        "page": {},
+    })
+)]
+#[case::label_own_saved_identity_inherits_run_forced_light(
+    json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
+    json!({
+        "account": { "settings": { "session": { "source": shop() } } },
+        "page": {},
+    })
+)]
+#[case::label_own_pool_sources_forces_light(
+    json!({ "fetch": { "tier": "auto", "light_browser": true } }),
+    json!({
+        "account": {
+            "settings": {
+                "session": { "pool": { "sources": shop_pool() } },
+                "fetch": { "tier": "light_browser" },
+            }
+        },
+        "page": {},
+    })
+)]
+fn forcing_light_browser_on_a_login_or_saved_identity_pool_is_refused_at_start(
+    #[case] settings: Value,
+    #[case] labels: Value,
+) {
+    let env = TestEnv::new();
+
+    let refused = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "light-login",
+                        "seeds": seeds(1),
+                        "labels": labels,
+                        "settings": settings,
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+
+    let data = &refused["error"]["data"];
+    assert_eq!(
+        (&data["code"], &data["key"], &data["layer"]),
+        (
+            &json!("setting_not_applicable"),
+            &json!("fetch.tier"),
+            &json!("run")
+        ),
+        "expected setting_not_applicable on fetch.tier: {refused}"
+    );
+}
+
+/// Allowing `fetch.light_browser: true` under `fetch.tier: "auto"` on a Run
+/// with a direct-egress Saved identity starts cleanly (login pools skip
+/// `light_sampled` at runtime while non-login Labels may still use Lightpanda),
+/// and a Label that explicitly clears `session.source: null` or overrides
+/// `fetch.tier: "browser"` is not refused (ADRs 0020, 0035 and 0056; #1194).
+///
+/// Covers: `story:8-236`, `setting:fetch.tier`, `setting:fetch.light_browser`, `setting:session.source`
+#[rstest::rstest]
+#[case::run_saved_identity_under_auto_with_light_browser_enabled(
+    json!({
+        "fetch": { "tier": "auto", "light_browser": true },
+        "session": { "source": shop() },
+    }),
+    json!({ "page": {} }),
+    false
+)]
+#[case::run_forced_light_when_login_label_overrides_to_browser(
+    json!({ "fetch": { "tier": "light_browser", "light_browser": true } }),
+    json!({
+        "account": {
+            "settings": {
+                "session": { "source": shop() },
+                "fetch": { "tier": "browser" },
+            }
+        },
+        "page": {},
+    }),
+    true
+)]
+#[case::public_label_clearing_run_saved_identity_may_force_light(
+    json!({
+        "fetch": { "tier": "auto", "light_browser": true },
+        "session": { "source": shop() },
+    }),
+    json!({
+        "public": {
+            "settings": {
+                "session": { "source": null },
+                "fetch": { "tier": "light_browser" },
+            }
+        },
+        "page": {},
+    }),
+    true
+)]
+fn light_browser_starts_when_login_pools_are_not_forced_onto_it(
+    #[case] settings: Value,
+    #[case] labels: Value,
+    #[case] forces_light_on_non_login: bool,
+) {
+    let has_light_browser_build = goodfetch_engine::browser_cache::Platform::current()
+        .build_platform()
+        .is_some_and(|platform| {
+            goodfetch_fetch_tier::light_browser_pins()
+                .iter()
+                .any(|pin| pin.platform == Some(platform))
+        });
+    if forces_light_on_non_login && !has_light_browser_build {
+        return;
+    }
+    let env = TestEnv::new();
+
+    let started = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "light-login-ok",
+                        "seeds": seeds(1),
+                        "labels": labels,
+                        "settings": settings,
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+
+    assert_eq!(started["result"]["run_id"], "light-login-ok", "{started}");
+}
+
 /// A Label keeping its URLs' fragments on a tier that runs the page's
 /// scripts, forced or chosen by the engine, starts, as does a Label
 /// dropping them on a forced `http` tier (ADR 0120).

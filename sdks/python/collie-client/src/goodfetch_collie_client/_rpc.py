@@ -943,6 +943,10 @@ class Channel:
         """
         self._setting_timeouts = {limit.key: limit for limit in limits}
 
+    def timeout_setting(self, key: str) -> SettingLimit | None:
+        """The timeout setting `key` resolved by the engine's `hello` result, if any."""
+        return self._setting_timeouts.get(key)
+
     async def _wait_answer(
         self,
         message_id: int,

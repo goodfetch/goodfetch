@@ -289,6 +289,7 @@ proptest! {
 /// Covers: story:7-49, story:7-50, story:7-60
 #[rstest]
 #[case::evaluate("page.evaluate", Some(PluginAction::PageScript))]
+#[case::locator_evaluate("locator.evaluate", Some(PluginAction::PageScript))]
 #[case::evaluate_all("locator.evaluate_all", Some(PluginAction::PageScript))]
 #[case::init_script("page.add_init_script", Some(PluginAction::PageScript))]
 #[case::wait_for_function("page.wait_for_function", Some(PluginAction::PageScript))]
@@ -330,6 +331,17 @@ proptest! {
 #[case::is_visible("locator.is_visible", Some(PluginAction::PageRead))]
 #[case::is_hidden("locator.is_hidden", Some(PluginAction::PageRead))]
 #[case::count("locator.count", Some(PluginAction::PageRead))]
+#[case::text_content("locator.text_content", Some(PluginAction::PageRead))]
+#[case::inner_text("locator.inner_text", Some(PluginAction::PageRead))]
+#[case::inner_html("locator.inner_html", Some(PluginAction::PageRead))]
+#[case::get_attribute("locator.get_attribute", Some(PluginAction::PageRead))]
+#[case::bounding_box("locator.bounding_box", Some(PluginAction::PageRead))]
+#[case::is_enabled("locator.is_enabled", Some(PluginAction::PageRead))]
+#[case::is_disabled("locator.is_disabled", Some(PluginAction::PageRead))]
+#[case::is_checked("locator.is_checked", Some(PluginAction::PageRead))]
+#[case::is_editable("locator.is_editable", Some(PluginAction::PageRead))]
+#[case::all_text_contents("locator.all_text_contents", Some(PluginAction::PageRead))]
+#[case::all_inner_texts("locator.all_inner_texts", Some(PluginAction::PageRead))]
 #[case::load_state("page.wait_for_load_state", Some(PluginAction::PageRead))]
 #[case::url("page.wait_for_url", Some(PluginAction::PageRead))]
 #[case::wait_for("locator.wait_for", Some(PluginAction::PageRead))]
@@ -366,6 +378,7 @@ fn only_admitted_catalog_operations_are_plugin_page_callbacks() {
         refused,
         BTreeSet::from([
             "locator.scroll_collect",
+            "page.add_locator_handler",
             "page.close",
             "page.content",
             "page.keyboard.down",

@@ -312,6 +312,66 @@ const MODEL_SESSION_PROXY_ISOLATION: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const WARM_UP_HELD_PLACE_POPUPS_AND_CANCEL_SAFETY: Operation = Operation {
+    name: "test.warm_up_held_place_popups_and_cancel_safety",
+    description: "Verifies warm-up preserves PooledSession HeldPlace permit, rejects popups opened by warm-up pages, and cleans up Session and default row on mid-warm-up cancellation.",
+    ..STOPPED_OPEN
+};
+
+const ACTIVE_SAVED_IDENTITY_SESSION_PIN: Operation = Operation {
+    name: "test.active_saved_identity_session_pin",
+    description: "Verifies an open Session reusing a Saved identity pins it against expiry pruning until close and refreshes last_used_at on close.",
+    ..STOPPED_OPEN
+};
+
+const SAVED_IDENTITY_PIN_RELEASE_PATHS: Operation = Operation {
+    name: "test.saved_identity_pin_release_paths",
+    description: "Verifies Saved identity pins release on BrowserCrash, closing a Crashed Session, and seat_and_record open failure.",
+    ..STOPPED_OPEN
+};
+
+const WARM_UP_ABORT_AND_CANCEL_DURING_TEARDOWN: Operation = Operation {
+    name: "test.warm_up_abort_and_cancel_during_teardown",
+    description: "Verifies warm-up abort cleans up default row, runs.closed, index, and Saved identity pin on BrowserQuit, BrowserCrash, and cancellation during teardown.",
+    ..STOPPED_OPEN
+};
+
+const WARM_UP_ABORT_NON_DEFAULT_CRASH_CLOSED: Operation = Operation {
+    name: "test.warm_up_abort_non_default_crash_closed",
+    description: "Verifies a non-default Session aborted after a mid-warm-up BrowserCrash is marked closed in runs.closed and page_sessions so run.resume never resurrects it.",
+    ..STOPPED_OPEN
+};
+
+const WARM_UP_NO_CACHE_STORE_THROUGH_TEARDOWN: Operation = Operation {
+    name: "test.warm_up_no_cache_store_through_teardown",
+    description: "Verifies NoCacheStoreGuard stays armed until warm-up abort teardown finishes disposing the browser context on both cancellation and navigation error.",
+    ..STOPPED_OPEN
+};
+
+const WARM_UP_ABORT_NON_DEFAULT_UNINDEXED_AND_RUN_PAUSE: Operation = Operation {
+    name: "test.warm_up_abort_non_default_unindexed_and_run_pause",
+    description: "Verifies non-default warm-up abort marks page_sessions closed even when the Session left index before abort_warm_up_session or when the Run pauses mid-warm-up, while preserving completed warm-up Sessions across pause/resume.",
+    ..STOPPED_OPEN
+};
+
+const WARM_UP_TRY_DISARM_CRASH_AND_PREEMPTION: Operation = Operation {
+    name: "test.warm_up_try_disarm_crash_and_preemption",
+    description: "Verifies WarmUpGuard::try_disarm rejects a Session that crashed during final close_page or had its warm_up_abort marker preempted, running abort teardown and returning an error.",
+    ..STOPPED_OPEN
+};
+
+const WARM_UP_DEFAULT_SESSION_ENDED_BEFORE_PAUSE: Operation = Operation {
+    name: "test.warm_up_default_session_ended_before_pause",
+    description: "Verifies session_ended deletes Opener::Default's page_sessions row and skips runs.closed on mid-warm-up panic or BrowserQuit before StopReason::Pause so run.resume can open a default page, while completed default Sessions still close normally.",
+    ..STOPPED_OPEN
+};
+
+const WARM_UP_SESSION_ENDED_LOCK_AND_QUIT_DURING_PAUSE: Operation = Operation {
+    name: "test.warm_up_session_ended_lock_and_quit_during_pause",
+    description: "Verifies BlockingPolicy::Threads session_ended blocked on saved-identities.lock and watch BrowserQuit racing StopReason::Pause persist DeleteDefault (Opener::Default) and mark_session_closed (new_session) without resurrecting on run.resume or deadlocking.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -489,6 +549,7 @@ async fn session_ended(params: Value, context: CallContext) -> Result<Value, Cal
             address_ordinal: None,
             proxy_kind: None,
             local_cdp: None,
+            place: HeldPlace::default(),
         },
     };
     let position = sessions
@@ -1033,6 +1094,46 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &MODEL_SESSION_PROXY_ISOLATION,
                     model_session_proxy_isolation,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_HELD_PLACE_POPUPS_AND_CANCEL_SAFETY,
+                    warm_up_held_place_popups_and_cancel_safety,
+                ))
+                .with_handler(Handler::new(
+                    &ACTIVE_SAVED_IDENTITY_SESSION_PIN,
+                    active_saved_identity_session_pin,
+                ))
+                .with_handler(Handler::new(
+                    &SAVED_IDENTITY_PIN_RELEASE_PATHS,
+                    saved_identity_pin_release_paths,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_ABORT_AND_CANCEL_DURING_TEARDOWN,
+                    warm_up_abort_and_cancel_during_teardown,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_ABORT_NON_DEFAULT_CRASH_CLOSED,
+                    warm_up_abort_non_default_crash_closed,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_NO_CACHE_STORE_THROUGH_TEARDOWN,
+                    warm_up_no_cache_store_through_teardown,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_ABORT_NON_DEFAULT_UNINDEXED_AND_RUN_PAUSE,
+                    warm_up_abort_non_default_unindexed_and_run_pause,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_TRY_DISARM_CRASH_AND_PREEMPTION,
+                    warm_up_try_disarm_crash_and_preemption,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_DEFAULT_SESSION_ENDED_BEFORE_PAUSE,
+                    warm_up_default_session_ended_before_pause,
+                ))
+                .with_handler(Handler::new(
+                    &WARM_UP_SESSION_ENDED_LOCK_AND_QUIT_DURING_PAUSE,
+                    warm_up_session_ended_lock_and_quit_during_pause,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1088,6 +1189,28 @@ fn call_live_with_env(
 ) -> Value {
     let [answer] = calls_on_with_env(env, [(method, params)], false, environment);
     answer
+}
+
+/// Like [`call_live`], but runs with [`BlockingPolicy::Threads`] so blocking
+/// store actors and OS file locks (such as `saved-identities.lock`) can stall
+/// concurrently with live async Run teardown without stalling the runtime.
+fn call_live_threaded(env: &TestEnv, method: &str, params: Value) -> Value {
+    let engine = engine();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+    rt.block_on(async {
+        let mut deps = dependencies(env, false);
+        deps.blocking = BlockingPolicy::Threads;
+        let (network, dialer) = transport::in_memory();
+        let (served, [answer]) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            send_calls(dialer, "1.4.0", None, [(method, params)])
+        );
+        served.unwrap();
+        answer
+    })
 }
 
 /// Connects over `dialer`, completes `hello` (with optional Connection
@@ -1441,6 +1564,10 @@ fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
 #[rstest]
 #[case::configuration_alone(
     "proxy.providers",
+    Some("set it in configuration or an Operator policy, which alone set it")
+)]
+#[case::saved_identity_max_unused_age(
+    "saved_identity.max_unused_age",
     Some("set it in configuration or an Operator policy, which alone set it")
 )]
 #[case::an_operator_policy_alone("stealth.allowed_builds", Some("set it in an Operator policy"))]
@@ -2107,7 +2234,7 @@ fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
         "test.page_open_bounded",
         json!({
             "run_id": if engine_page { "engine-page-open-bounded" } else { "page-open-bounded" },
-            "timeout_ms": 500,
+            "timeout_ms": 700,
             "per_command_ms": 200,
             "engine_page": engine_page,
             "retry_after": true,
@@ -2119,7 +2246,7 @@ fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
     assert_eq!(r["code"], json!("deadline_exceeded"), "{reply}");
     assert_eq!(r["retryable"], json!(true), "{reply}");
     assert_eq!(r["limit_key"], json!("timeout.navigation"), "{reply}");
-    assert_eq!(r["limit_value"], json!(500), "{reply}");
+    assert_eq!(r["limit_value"], json!(700), "{reply}");
     assert_eq!(r["waited_for"], json!("browser_answer"), "{reply}");
     assert_eq!(r["pages_after_timeout"], json!(0), "{reply}");
     assert!(
@@ -4468,6 +4595,7 @@ async fn source_identity_and_borrowed_egress_reopen(
         machine_binding: None,
         was_lent: true,
         carried: crate::cdp::carried::Carried::default(),
+        pin: crate::sync::Mutex::new(None),
     };
     let saved_debug = format!("{saved_loaded:?}");
     assert!(
@@ -4821,6 +4949,7 @@ async fn saved_identity_reopen_bindings(
                 machine_binding: None,
                 was_lent: false,
                 carried: crate::cdp::carried::Carried::default(),
+                pin: crate::sync::Mutex::new(None),
             },
         )),
         source_domains: None,
@@ -4849,6 +4978,7 @@ async fn saved_identity_reopen_bindings(
                 machine_binding: None,
                 was_lent: false,
                 carried: crate::cdp::carried::Carried::default(),
+                pin: crate::sync::Mutex::new(None),
             },
         )),
         source_domains: None,
@@ -9072,5 +9202,3562 @@ fn open_held_default_http_borrowed_and_external_driver_failure_roll_back_cleanly
             "pos4": 1,
         }),
         "{checked}"
+    );
+}
+
+async fn warm_up_held_place_popups_and_cancel_safety(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    let run_id_pool = RunId::parse(params["run_pool"].as_str().unwrap()).unwrap();
+    let run_id_cancel = RunId::parse(params["run_cancel"].as_str().unwrap()).unwrap();
+
+    let (hang_tx, mut hang_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let fake = CertifiedFakeCdpWs::start_factory(move |_| {
+        let hang_tx = hang_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    match cmd.method.as_str() {
+                        "Page.navigate" => {
+                            let raw_url = cmd
+                                .params
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("about:blank");
+                            if raw_url.contains("hang.example") {
+                                let _ = hang_tx.send(raw_url.to_owned());
+                                return CdpPipeAction::Withhold;
+                            }
+                            let sid = cmd.session_id.as_deref().unwrap_or_default();
+                            let frame_id = fake
+                                .frame_id_for_session(sid)
+                                .unwrap_or("TARGET-1")
+                                .to_owned();
+                            // Returning `frameId` without `loaderId` resolves `page_navigation::navigate`
+                            // cleanly without requiring external HTTP or full network event synthesis.
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": { "frameId": frame_id }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "Storage.getCookies" => CdpPipeAction::Respond {
+                            messages: vec![json!({ "id": id, "result": { "cookies": [] } })],
+                            close_transport: false,
+                        },
+                        "Runtime.evaluate" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "result": { "result": { "type": "string", "value": "[]" } }
+                            })],
+                            close_transport: false,
+                        },
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+
+    // 1. PooledSession with a pre-admitted HeldPlace permit + warm-up URL:
+    //    warm-up must borrow and return the HeldPlace permit before returning,
+    //    and `new_pool_page` must take that exact permit immediately.
+    let (pool_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://warm.example/step1"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_pool = started_under(&run_id_pool, &context, Some(pool_settings)).await?;
+    let browser_pool = browser_run(&run_pool, &context);
+    let permit = sessions
+        .admit_browser_page(
+            &browser_pool,
+            &PageValue::empty(),
+            context.events(),
+            &super::EvictingSpares::default(),
+        )
+        .await?;
+    let pooled = crate::page_value::PooledSession {
+        id: SessionId("pool-warm-1".to_owned()),
+        source: None,
+        source_origin: None,
+        address_ordinal: None,
+        proxy_kind: None,
+        place: HeldPlace::holding(permit),
+        local_cdp: None,
+    };
+    let pool_sid = sessions
+        .pool_session(
+            &run_id_pool,
+            &pooled,
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let warm_navigated = fake.received().iter().any(|cmd| {
+        cmd.method == "Page.navigate"
+            && cmd.params.get("url").and_then(Value::as_str) == Some("https://warm.example/step1")
+    });
+    let permit_preserved = match pooled.place.take() {
+        Some(returned) => {
+            pooled.place.put_back(returned);
+            true
+        }
+        None => false,
+    };
+    let pages_after_warm_up = sessions.pages(&pool_sid, &context).await?.pages.len();
+    let pool_page = sessions
+        .new_pool_page(
+            &run_id_pool,
+            &pooled,
+            false,
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let permit_consumed_by_first_page = pooled.place.take().is_none();
+    sessions.close_page(&pool_page.page_id, false).await?;
+
+    // 2. Popups opened by a PageRole::WarmUp page must be rejected (`false`)
+    //    so `handle_popup_attach` closes them before running with zero open tabs.
+    let warm_opened = sessions
+        .open_page(
+            &pool_sid,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageRole::WarmUp,
+            super::PageOpening::Program,
+            &context,
+        )
+        .await?;
+    let warm_page = sessions
+        .page_raw(&warm_opened.page_id)
+        .expect("warm-up page");
+    let warm_target = warm_page.driver.target();
+    let attached_popup = crate::cdp::driver::AttachedTarget::played(
+        warm_page.driver.worker_browser().0,
+        goodfetch_cdp::SessionId("FAKE-POPUP-SESSION".to_owned()),
+        "FAKE-CTX".to_owned(),
+        "FAKE-POPUP-TARGET".to_owned(),
+    );
+    let popup_taken = sessions
+        .popup(&pool_sid, attached_popup, &warm_target, true)
+        .await;
+    let pages_during_warm = sessions.pages(&pool_sid, &context).await?.pages.len();
+    drop(warm_page);
+    sessions.close_page(&warm_opened.page_id, false).await?;
+
+    // 3. Cancel-safety (`WarmUpGuard`) + `Opener::Default` aborted row cleanup:
+    //    dropping both `new_session` and `open_held(Opener::Default)` mid-warm-up
+    //    must tear down the leaked Session and leave zero `is_default = 1` rows.
+    let (cancel_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://hang.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_cancel = started_under(&run_id_cancel, &context, Some(cancel_settings)).await?;
+    let browser_cancel = browser_run(&run_cancel, &context);
+    sessions.reach(&browser_cancel, &context).await?;
+
+    // 3a. Cancel `run.new_session` mid-warm-up.
+    let new_sid = super::session_id(&run_id_cancel, 1);
+    {
+        let mut fut = Box::pin(sessions.new_session(
+            NewSessionParams {
+                run_id: run_id_cancel.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            _ = &mut fut => panic!("new_session should have paused on withheld Page.navigate"),
+            url = hang_rx.recv() => {
+                assert_eq!(url.as_deref(), Some("https://hang.example/warm"));
+            }
+        }
+        drop(fut);
+    }
+    for _ in 0..5_000 {
+        if sessions.index.session(&new_sid).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let cancelled_new_session_gone = sessions.index.session(&new_sid).is_none();
+
+    // 3b. Cancel `open_held(..., Opener::Default, ...)` mid-warm-up.
+    let default_sid = super::session_id(&run_id_cancel, 2);
+    let emulation = super::SessionEmulation::default();
+    let fresh = fresh_source();
+    {
+        let mut fut = Box::pin(sessions.open_held(
+            &browser_cancel,
+            &fresh,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            _ = &mut fut => panic!("open_held should have paused on withheld Page.navigate"),
+            url = hang_rx.recv() => {
+                assert_eq!(url.as_deref(), Some("https://hang.example/warm"));
+            }
+        }
+        drop(fut);
+    }
+    for _ in 0..5_000 {
+        let row_count: i64 = browser_cancel
+            .state
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM page_sessions WHERE is_default = 1",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        if sessions.index.session(&default_sid).is_none() && row_count == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let cancelled_default_gone = sessions.index.session(&default_sid).is_none();
+    let default_rows_left: i64 = browser_cancel
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM page_sessions WHERE is_default = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+
+    drop(browser_pool);
+    drop(browser_cancel);
+    let_go(&run_pool).await;
+    let_go(&run_cancel).await;
+    fake.shutdown();
+
+    Ok(json!({
+        "warm_navigated": warm_navigated,
+        "permit_preserved": permit_preserved,
+        "pages_after_warm_up": pages_after_warm_up,
+        "permit_consumed_by_first_page": permit_consumed_by_first_page,
+        "popup_taken": popup_taken,
+        "pages_during_warm": pages_during_warm,
+        "cancelled_new_session_gone": cancelled_new_session_gone,
+        "cancelled_default_gone": cancelled_default_gone,
+        "default_rows_left": default_rows_left,
+    }))
+}
+
+#[test]
+fn warm_up_preserves_held_place_rejects_popups_and_cleans_up_on_cancel() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.warm_up_held_place_popups_and_cancel_safety",
+        json!({ "run_pool": "warm-pool-held", "run_cancel": "warm-cancel-safe" }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "warm_navigated": true,
+            "permit_preserved": true,
+            "pages_after_warm_up": 0,
+            "permit_consumed_by_first_page": true,
+            "popup_taken": false,
+            "pages_during_warm": 1,
+            "cancelled_new_session_gone": true,
+            "cancelled_default_gone": true,
+            "default_rows_left": 0,
+        }),
+        "{reply}"
+    );
+}
+
+async fn active_saved_identity_session_pin(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_engine::saved_identities::NewSavedIdentity;
+    use secrecy::zeroize::Zeroizing;
+    use std::collections::BTreeSet;
+    use std::time::SystemTime;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let now = SystemTime::from(context.engine().clock().timestamp());
+    let max_age = Some(Duration::from_secs(60));
+    let (key_ref, kek) = context
+        .runs()
+        .saved_identity_save_kek(None)
+        .await
+        .expect("kek");
+    context
+        .engine()
+        .saved_identities()
+        .save(
+            NewSavedIdentity {
+                name: "pinned-live".to_owned(),
+                access_mode: "standard".to_owned(),
+                identity_seed: 7,
+                browser_family: "chromium".to_owned(),
+                user_agent: None,
+                locale: None,
+                timezone_id: None,
+                proxy_binding: None,
+                narrowing: None,
+                machine_binding: None,
+                preserve_existing_machine_binding: false,
+                was_lent: false,
+                source_kind: None,
+                domains: BTreeSet::from(["portal.test".to_owned()]),
+                domain_expiries: Vec::new(),
+                cookie_count: 1,
+                origin_count: 0,
+                payload_plaintext: Zeroizing::new(
+                    br#"{"cookies":[{"name":"sid","value":"pinned","domain":"portal.test","path":"/"}],"storage":[]}"#
+                        .to_vec(),
+                ),
+            },
+            key_ref.to_string(),
+            kek,
+            now,
+            max_age,
+        )
+        .await
+        .expect("saved identity stored");
+
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let opened = sessions
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::SavedIdentity {
+                    name: "pinned-live".to_owned(),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+
+    // While the Session is open, even 120s past `last_used_at` (> 60s max_age),
+    // pruning skips `"pinned-live"`.
+    let pruned_while_open = context
+        .engine()
+        .saved_identities()
+        .prune_expired(now + Duration::from_secs(120), max_age)
+        .await
+        .expect("prune while open");
+
+    // Closing the Session refreshes `last_used_at` to wall time and releases the pin.
+    sessions.close(&opened.session_id, &context).await?;
+    let after_close = SystemTime::from(context.engine().clock().timestamp());
+    let pruned_30s_after_close = context
+        .engine()
+        .saved_identities()
+        .prune_expired(after_close + Duration::from_secs(30), max_age)
+        .await
+        .expect("prune 30s after close");
+    let pruned_70s_after_close = context
+        .engine()
+        .saved_identities()
+        .prune_expired(after_close + Duration::from_secs(70), max_age)
+        .await
+        .expect("prune 70s after close");
+
+    let_go(&run).await;
+    fake.shutdown();
+    Ok(json!({
+        "pruned_while_open": pruned_while_open,
+        "pruned_30s_after_close": pruned_30s_after_close,
+        "pruned_70s_after_close": pruned_70s_after_close,
+    }))
+}
+
+#[test]
+fn open_session_pins_saved_identity_against_expiry_until_closed() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.active_saved_identity_session_pin",
+        json!({ "run_id": "saved-id-session-pin" }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "pruned_while_open": [],
+            "pruned_30s_after_close": [],
+            "pruned_70s_after_close": ["pinned-live"],
+        }),
+        "{reply}"
+    );
+}
+
+async fn save_test_identity(
+    context: &CallContext,
+    name: &str,
+    now: std::time::SystemTime,
+    max_age: Option<Duration>,
+) {
+    use goodfetch_engine::saved_identities::NewSavedIdentity;
+    use secrecy::zeroize::Zeroizing;
+    use std::collections::BTreeSet;
+
+    let (key_ref, kek) = context
+        .runs()
+        .saved_identity_save_kek(None)
+        .await
+        .expect("kek");
+    context
+        .engine()
+        .saved_identities()
+        .save(
+            NewSavedIdentity {
+                name: name.to_owned(),
+                access_mode: "standard".to_owned(),
+                identity_seed: 7,
+                browser_family: "chromium".to_owned(),
+                user_agent: None,
+                locale: None,
+                timezone_id: None,
+                proxy_binding: None,
+                narrowing: None,
+                machine_binding: None,
+                preserve_existing_machine_binding: false,
+                was_lent: false,
+                source_kind: None,
+                domains: BTreeSet::from(["portal.test".to_owned()]),
+                domain_expiries: Vec::new(),
+                cookie_count: 1,
+                origin_count: 0,
+                payload_plaintext: Zeroizing::new(
+                    br#"{"cookies":[{"name":"sid","value":"pinned","domain":"portal.test","path":"/"}],"storage":[]}"#
+                        .to_vec(),
+                ),
+            },
+            key_ref.to_string(),
+            kek,
+            now,
+            max_age,
+        )
+        .await
+        .expect("saved identity stored");
+}
+
+fn saved_identity_resolved_source(name: &str) -> ResolvedSource {
+    ResolvedSource {
+        opened: super::OpenedSource::SavedIdentity(Box::new(
+            crate::saved_identity::LoadedForSession {
+                name: name.to_owned(),
+                access_mode: "standard".to_owned(),
+                browser_family: "chromium".to_owned(),
+                user_agent: None,
+                identity_seed: super::IdentitySeed(7),
+                locale: None,
+                timezone_id: None,
+                proxy_binding: None,
+                narrowing: None,
+                machine_binding: None,
+                was_lent: false,
+                carried: crate::cdp::carried::Carried::default(),
+                pin: crate::sync::Mutex::new(None),
+            },
+        )),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: Some((
+            SessionSource::SavedIdentity {
+                name: name.to_owned(),
+            },
+            SettingsLayer::Run,
+        )),
+        source_layer: Some(SettingsLayer::Run),
+    }
+}
+
+async fn saved_identity_pin_release_paths(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+    use std::time::SystemTime;
+
+    let max_age = Some(Duration::from_secs(60));
+    let now = SystemTime::from(context.engine().clock().timestamp());
+
+    // 1. BrowserCrash releases Saved identity pin and refreshes `last_used_at`
+    //    even before `session.close()` or `run.stop()`.
+    save_test_identity(&context, "crash-pin", now, max_age).await;
+    let fake_crash = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_crash = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_crash.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_crash_id = RunId::parse(params["run_crash"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_crash = started_under(&run_crash_id, &context, Some(settings)).await?;
+    let opened_crash = sessions_crash
+        .new_session(
+            NewSessionParams {
+                run_id: run_crash_id.clone(),
+                source: Some(Some(SessionSource::SavedIdentity {
+                    name: "crash-pin".to_owned(),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let pruned_while_open = context
+        .engine()
+        .saved_identities()
+        .prune_expired(now + Duration::from_secs(120), max_age)
+        .await
+        .expect("prune while open");
+    let open_crash = sessions_crash
+        .index
+        .session(&opened_crash.session_id)
+        .expect("crash session in index");
+    let browser = open_crash.seat.browser(1).expect("browser 1");
+    browser
+        .tasks()
+        .spawn(async { panic!("simulated browser crash for pin release test") });
+    for _ in 0..5_000 {
+        if open_crash.life.state() == super::lifecycle::SessionState::Crashed
+            && open_crash.seat.crash_count_of(1).initialized()
+            && open_crash.saved_identity_pin.lock().is_none()
+        {
+            break;
+        }
+        context
+            .engine()
+            .clock()
+            .sleep(Duration::from_millis(1))
+            .await;
+    }
+    let crash_after = SystemTime::from(context.engine().clock().timestamp());
+    let crash_pruned_30s = context
+        .engine()
+        .saved_identities()
+        .prune_expired(crash_after + Duration::from_secs(30), max_age)
+        .await
+        .expect("prune 30s after crash");
+    let crash_pruned_70s = context
+        .engine()
+        .saved_identities()
+        .prune_expired(crash_after + Duration::from_secs(70), max_age)
+        .await
+        .expect("prune 70s after crash");
+    drop(open_crash);
+    let_go(&run_crash).await;
+    fake_crash.shutdown();
+
+    // 2. Closing a Crashed Session (`end_session_with` `if crashed` branch)
+    //    releases the pin even if `session_lost` did not release it first.
+    let now2 = SystemTime::from(context.engine().clock().timestamp());
+    save_test_identity(&context, "close-crashed-pin", now2, max_age).await;
+    let fake_close = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_close = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_close.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_close_id = RunId::parse(params["run_close"].as_str().unwrap()).unwrap();
+    let (settings2, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_close = started_under(&run_close_id, &context, Some(settings2)).await?;
+    let opened_close = sessions_close
+        .new_session(
+            NewSessionParams {
+                run_id: run_close_id.clone(),
+                source: Some(Some(SessionSource::SavedIdentity {
+                    name: "close-crashed-pin".to_owned(),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let open_close = sessions_close
+        .index
+        .session(&opened_close.session_id)
+        .expect("close session in index");
+    open_close
+        .life
+        .apply(super::lifecycle::SessionEvent::BrowserCrash, None)
+        .unwrap();
+    drop(open_close);
+    let close_pruned_before = context
+        .engine()
+        .saved_identities()
+        .prune_expired(now2 + Duration::from_secs(120), max_age)
+        .await
+        .expect("prune before close of crashed");
+    sessions_close
+        .close(&opened_close.session_id, &context)
+        .await?;
+    let close_after = SystemTime::from(context.engine().clock().timestamp());
+    let close_pruned_30s = context
+        .engine()
+        .saved_identities()
+        .prune_expired(close_after + Duration::from_secs(30), max_age)
+        .await
+        .expect("prune 30s after crashed close");
+    let close_pruned_70s = context
+        .engine()
+        .saved_identities()
+        .prune_expired(close_after + Duration::from_secs(70), max_age)
+        .await
+        .expect("prune 70s after crashed close");
+    let_go(&run_close).await;
+    fake_close.shutdown();
+
+    // 3. `seat_and_record` failure (`open.seat.open()` fails) releases Saved
+    //    identity pin immediately before `run.stop()`.
+    let now3 = SystemTime::from(context.engine().clock().timestamp());
+    save_test_identity(&context, "seat-fail-pin", now3, max_age).await;
+    let fake_fail = CertifiedFakeCdpWs::start_factory(move |_| {
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Target.createBrowserContext"
+                        && let Some(id) = cmd.id
+                    {
+                        return CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "create context failed" }
+                            })],
+                            close_transport: false,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_fail = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_fail.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_fail_id = RunId::parse(params["run_fail"].as_str().unwrap()).unwrap();
+    let (settings3, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_fail = started_under(&run_fail_id, &context, Some(settings3)).await?;
+    let seat_open_failed = sessions_fail
+        .new_session(
+            NewSessionParams {
+                run_id: run_fail_id.clone(),
+                source: Some(Some(SessionSource::SavedIdentity {
+                    name: "seat-fail-pin".to_owned(),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await
+        .is_err();
+    let fail_after = SystemTime::from(context.engine().clock().timestamp());
+    let fail_pruned_70s = context
+        .engine()
+        .saved_identities()
+        .prune_expired(fail_after + Duration::from_secs(70), max_age)
+        .await
+        .expect("prune after seat open failure");
+    let_go(&run_fail).await;
+    fake_fail.shutdown();
+
+    Ok(json!({
+        "pruned_while_open": pruned_while_open,
+        "crash_pruned_30s": crash_pruned_30s,
+        "crash_pruned_70s": crash_pruned_70s,
+        "close_pruned_before": close_pruned_before,
+        "close_pruned_30s": close_pruned_30s,
+        "close_pruned_70s": close_pruned_70s,
+        "seat_open_failed": seat_open_failed,
+        "fail_pruned_70s": fail_pruned_70s,
+    }))
+}
+
+#[test]
+fn saved_identity_pin_releases_on_browser_crash_crashed_close_and_seat_open_failure() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.saved_identity_pin_release_paths",
+        json!({
+            "run_crash": "pin-release-crash",
+            "run_close": "pin-release-close-crashed",
+            "run_fail": "pin-release-seat-fail",
+        }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "pruned_while_open": [],
+            "crash_pruned_30s": [],
+            "crash_pruned_70s": ["crash-pin"],
+            "close_pruned_before": [],
+            "close_pruned_30s": [],
+            "close_pruned_70s": ["close-crashed-pin"],
+            "seat_open_failed": true,
+            "fail_pruned_70s": ["seat-fail-pin"],
+        }),
+        "{reply}"
+    );
+}
+
+async fn warm_up_abort_and_cancel_during_teardown(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+    use std::time::SystemTime;
+
+    let max_age = Some(Duration::from_secs(60));
+    let now = SystemTime::from(context.engine().clock().timestamp());
+
+    // 1. S4: Session task panic (identical `session_ended`-before-abort path as
+    //    BrowserQuit) during `Opener::Default` warm-up must still delete the
+    //    `is_default = 1` row, remove `position` from `runs.closed`, release
+    //    the Saved identity pin, and allow a subsequent default open to succeed.
+    save_test_identity(&context, "quit-warm-pin", now, max_age).await;
+    let (quit_nav_tx, mut quit_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let fake_quit = CertifiedFakeCdpWs::start_factory(move |_| {
+        let quit_nav_tx = quit_nav_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("quit-warm.example"))
+                    {
+                        let _ = quit_nav_tx.send(());
+                        return CdpPipeAction::Withhold;
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_quit = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_quit.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_quit_id = RunId::parse(params["run_quit"].as_str().unwrap()).unwrap();
+    let (settings_quit, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://quit-warm.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_quit = started_under(&run_quit_id, &context, Some(settings_quit)).await?;
+    let browser_quit = browser_run(&run_quit, &context);
+    sessions_quit.reach(&browser_quit, &context).await?;
+    let quit_sid = super::session_id(&run_quit_id, 1);
+    let emulation = super::SessionEmulation::default();
+    let quit_source = saved_identity_resolved_source("quit-warm-pin");
+    let quit_err = {
+        let mut fut = Box::pin(sessions_quit.open_held(
+            &browser_quit,
+            &quit_source,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause before panic/quit: {res:?}"),
+            _ = quit_nav_rx.recv() => {}
+        }
+        // Panic the Session's own task so `watch_session` runs `session_ended`
+        // (removing `quit_sid` from `index`, inserting `1` into `runs.closed`,
+        // and writing `closed = 1`) before `abort_warm_up_session` runs.
+        let open_quit = sessions_quit
+            .index
+            .session(&quit_sid)
+            .expect("quit warm-up session in index");
+        open_quit
+            .owner
+            .spawn(async { panic!("simulated session loss mid-warm-up") });
+        drop(open_quit);
+        fut.await.is_err()
+    };
+    let quit_index_gone = sessions_quit.index.session(&quit_sid).is_none();
+    let quit_default_rows: i64 = browser_quit
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM page_sessions WHERE is_default = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let quit_closed_cleared = !sessions_quit
+        .index
+        .entries()
+        .runs
+        .get(&run_quit_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    let quit_after = SystemTime::from(context.engine().clock().timestamp());
+    let quit_pin_pruned = context
+        .engine()
+        .saved_identities()
+        .prune_expired(quit_after + Duration::from_secs(70), max_age)
+        .await
+        .expect("prune quit-warm-pin");
+    // A subsequent default open with empty warm-up succeeds cleanly on the same Run.
+    let empty_warm = goodfetch_engine::settings::Values::read(
+        SettingsLayer::Run,
+        &serde_json::from_value(json!({ "session": { "warm_up": { "urls": [] } } })).unwrap(),
+        Product::Collie,
+    )
+    .unwrap();
+    let subsequent_default_ok = sessions_quit
+        .open_held_with_settings(
+            &browser_quit,
+            &fresh_source(),
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            super::HeldSettings {
+                own: &empty_warm,
+                own_source: None,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await
+        .is_ok();
+    drop(browser_quit);
+    let_go(&run_quit).await;
+    fake_quit.shutdown();
+
+    // 2. S5: BrowserCrash during `Opener::Default` warm-up must NOT leave a
+    //    ghost Crashed Session in `self.index`, must delete the `is_default = 1`
+    //    row, clear `runs.closed`, and release the Saved identity pin.
+    let now2 = SystemTime::from(context.engine().clock().timestamp());
+    save_test_identity(&context, "crash-warm-pin", now2, max_age).await;
+    let (crash_nav_tx, mut crash_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let fake_crash = CertifiedFakeCdpWs::start_factory(move |_| {
+        let crash_nav_tx = crash_nav_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("crash-warm.example"))
+                    {
+                        let _ = crash_nav_tx.send(());
+                        return CdpPipeAction::Withhold;
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_crash = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_crash.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_crash_id = RunId::parse(params["run_crash"].as_str().unwrap()).unwrap();
+    let (settings_crash, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://crash-warm.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_crash = started_under(&run_crash_id, &context, Some(settings_crash)).await?;
+    let browser_crash = browser_run(&run_crash, &context);
+    sessions_crash.reach(&browser_crash, &context).await?;
+    let crash_sid = super::session_id(&run_crash_id, 1);
+    let crash_source = saved_identity_resolved_source("crash-warm-pin");
+    let crash_err = {
+        let mut fut = Box::pin(sessions_crash.open_held(
+            &browser_crash,
+            &crash_source,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause before browser crash: {res:?}"),
+            _ = crash_nav_rx.recv() => {}
+        }
+        let open_crash = sessions_crash
+            .index
+            .session(&crash_sid)
+            .expect("crash warm-up session in index");
+        open_crash
+            .seat
+            .browser(1)
+            .expect("browser 1")
+            .tasks()
+            .spawn(async { panic!("simulated browser crash mid-warm-up") });
+        drop(open_crash);
+        fut.await.is_err()
+    };
+    let crash_index_gone = sessions_crash.index.session(&crash_sid).is_none();
+    let crash_default_rows: i64 = browser_crash
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM page_sessions WHERE is_default = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let crash_closed_cleared = !sessions_crash
+        .index
+        .entries()
+        .runs
+        .get(&run_crash_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    let crash_after = SystemTime::from(context.engine().clock().timestamp());
+    let crash_pin_pruned = context
+        .engine()
+        .saved_identities()
+        .prune_expired(crash_after + Duration::from_secs(70), max_age)
+        .await
+        .expect("prune crash-warm-pin");
+    drop(browser_crash);
+    let_go(&run_crash).await;
+    fake_crash.shutdown();
+
+    // 3. R2-4a: Dropping `run_warm_up` while error teardown is suspended inside
+    //    `end_session_with` (after `SessionEvent::Close` moved `life` to
+    //    `SessionState::Closing`, during `Target.disposeBrowserContext`) must
+    //    finish tearing down to `SessionState::Closed` (never stranded in
+    //    `Closing`), remove the Session from `index`, delete the default row,
+    //    and release the Saved identity pin.
+    let now3 = SystemTime::from(context.engine().clock().timestamp());
+    save_test_identity(&context, "cancel-teardown-pin", now3, max_age).await;
+    let (disposing_tx, mut disposing_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release_dispose_tx, release_dispose_rx) = std::sync::mpsc::channel::<()>();
+    let release_dispose_rx = Arc::new(crate::sync::Mutex::new(release_dispose_rx));
+    let fake_teardown = CertifiedFakeCdpWs::start_factory(move |_| {
+        let disposing_tx = disposing_tx.clone();
+        let release_dispose_rx = Arc::clone(&release_dispose_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    match cmd.method.as_str() {
+                        "Page.navigate" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "error": { "code": -32000, "message": "warm-up nav failed" }
+                            })],
+                            close_transport: false,
+                        },
+                        "Target.disposeBrowserContext" => {
+                            let _ = disposing_tx.send(());
+                            let _ = release_dispose_rx
+                                .lock()
+                                .recv_timeout(Duration::from_secs(5));
+                            CdpPipeAction::Forward
+                        }
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_teardown = Sessions::new(
+        (
+            Vec::new(),
+            Launcher::cdp_endpoint(fake_teardown.url(), None),
+        ),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_teardown_id = RunId::parse(params["run_teardown"].as_str().unwrap()).unwrap();
+    let (settings_teardown, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://fail-teardown.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_teardown = started_under(&run_teardown_id, &context, Some(settings_teardown)).await?;
+    let browser_teardown = browser_run(&run_teardown, &context);
+    sessions_teardown.reach(&browser_teardown, &context).await?;
+    let teardown_sid = super::session_id(&run_teardown_id, 1);
+    let teardown_source = saved_identity_resolved_source("cancel-teardown-pin");
+    let teardown_life = {
+        let mut fut = Box::pin(sessions_teardown.open_held(
+            &browser_teardown,
+            &teardown_source,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected error teardown to pause in disposeBrowserContext: {res:?}"),
+            _ = disposing_rx.recv() => {}
+        }
+        let open_td = sessions_teardown
+            .index
+            .session(&teardown_sid)
+            .expect("teardown session still in index while Closing");
+        assert_eq!(
+            open_td.life.state(),
+            super::lifecycle::SessionState::Closing
+        );
+        let life = open_td.life.clone();
+        drop(open_td);
+        drop(fut);
+        let _ = release_dispose_tx.send(());
+        life
+    };
+    for _ in 0..5_000 {
+        let rows: i64 = browser_teardown
+            .state
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM page_sessions WHERE is_default = 1",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        if teardown_life.state() == super::lifecycle::SessionState::Closed
+            && sessions_teardown.index.session(&teardown_sid).is_none()
+            && rows == 0
+        {
+            break;
+        }
+        context
+            .engine()
+            .clock()
+            .sleep(Duration::from_millis(1))
+            .await;
+    }
+    let teardown_closed = teardown_life.state() == super::lifecycle::SessionState::Closed;
+    let teardown_index_gone = sessions_teardown.index.session(&teardown_sid).is_none();
+    let teardown_default_rows: i64 = browser_teardown
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM page_sessions WHERE is_default = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let teardown_after = SystemTime::from(context.engine().clock().timestamp());
+    let teardown_pin_pruned = context
+        .engine()
+        .saved_identities()
+        .prune_expired(teardown_after + Duration::from_secs(70), max_age)
+        .await
+        .expect("prune cancel-teardown-pin");
+    drop(browser_teardown);
+    let_go(&run_teardown).await;
+    fake_teardown.shutdown();
+
+    Ok(json!({
+        "quit_err": quit_err,
+        "quit_index_gone": quit_index_gone,
+        "quit_default_rows": quit_default_rows,
+        "quit_closed_cleared": quit_closed_cleared,
+        "quit_pin_pruned": quit_pin_pruned,
+        "subsequent_default_ok": subsequent_default_ok,
+        "crash_err": crash_err,
+        "crash_index_gone": crash_index_gone,
+        "crash_default_rows": crash_default_rows,
+        "crash_closed_cleared": crash_closed_cleared,
+        "crash_pin_pruned": crash_pin_pruned,
+        "teardown_closed": teardown_closed,
+        "teardown_index_gone": teardown_index_gone,
+        "teardown_default_rows": teardown_default_rows,
+        "teardown_pin_pruned": teardown_pin_pruned,
+    }))
+}
+
+#[test]
+fn warm_up_abort_cleans_up_on_browser_quit_crash_and_cancel_during_teardown() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.warm_up_abort_and_cancel_during_teardown",
+        json!({
+            "run_quit": "warm-abort-quit",
+            "run_crash": "warm-abort-crash",
+            "run_teardown": "warm-abort-cancel-teardown",
+        }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "quit_err": true,
+            "quit_index_gone": true,
+            "quit_default_rows": 0,
+            "quit_closed_cleared": true,
+            "quit_pin_pruned": ["quit-warm-pin"],
+            "subsequent_default_ok": true,
+            "crash_err": true,
+            "crash_index_gone": true,
+            "crash_default_rows": 0,
+            "crash_closed_cleared": true,
+            "crash_pin_pruned": ["crash-warm-pin"],
+            "teardown_closed": true,
+            "teardown_index_gone": true,
+            "teardown_default_rows": 0,
+            "teardown_pin_pruned": ["cancel-teardown-pin"],
+        }),
+        "{reply}"
+    );
+}
+
+async fn warm_up_abort_non_default_crash_closed(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let fake = CertifiedFakeCdpWs::start_factory(move |_| {
+        let nav_tx = nav_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("crash-nondefault.example"))
+                    {
+                        let _ = nav_tx.send(());
+                        return CdpPipeAction::Withhold;
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://crash-nondefault.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+    let sid = super::session_id(&run_id, 1);
+
+    let open_err = {
+        let mut fut = Box::pin(sessions.new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause before browser crash: {res:?}"),
+            _ = nav_rx.recv() => {}
+        }
+        let open = sessions
+            .index
+            .session(&sid)
+            .expect("non-default warm-up session in index");
+        open.seat
+            .browser(1)
+            .expect("browser 1")
+            .tasks()
+            .spawn(async { panic!("simulated browser crash mid-warm-up") });
+        drop(open);
+        fut.await.is_err()
+    };
+
+    let index_gone = sessions.index.session(&sid).is_none();
+    let runs_closed_has_pos = sessions
+        .index
+        .entries()
+        .runs
+        .get(&run_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    let (db_closed, db_state_is_null): (i64, i64) = browser
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT closed, state IS NULL FROM page_sessions WHERE position = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+
+    // Simulate `run.resume`: a fresh `Sessions` reaching the Run from SQLite
+    // must NOT resurrect the aborted crashed warm-up Session.
+    let fake_resume = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts for resume");
+    let resumed_sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_resume.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    resumed_sessions.reach(&browser, &context).await?;
+    let resumed_not_resurrected = resumed_sessions.index.session(&sid).is_none();
+    let resumed_closed_has_pos = resumed_sessions
+        .index
+        .entries()
+        .runs
+        .get(&run_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+
+    drop(browser);
+    let_go(&run).await;
+    fake.shutdown();
+    fake_resume.shutdown();
+
+    Ok(json!({
+        "open_err": open_err,
+        "index_gone": index_gone,
+        "runs_closed_has_pos": runs_closed_has_pos,
+        "db_closed": db_closed,
+        "db_state_is_null": db_state_is_null,
+        "resumed_not_resurrected": resumed_not_resurrected,
+        "resumed_closed_has_pos": resumed_closed_has_pos,
+    }))
+}
+
+#[test]
+fn warm_up_abort_closes_non_default_crashed_session_so_resume_does_not_resurrect_it() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.warm_up_abort_non_default_crash_closed",
+        json!({ "run_id": "warm-abort-non-default-crash" }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "open_err": true,
+            "index_gone": true,
+            "runs_closed_has_pos": true,
+            "db_closed": 1,
+            "db_state_is_null": 1,
+            "resumed_not_resurrected": true,
+            "resumed_closed_has_pos": true,
+        }),
+        "{reply}"
+    );
+}
+
+async fn warm_up_no_cache_store_through_teardown(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    // 1. Cancellation path: dropping `new_session` mid-warm-up must keep
+    //    `no_cache_store` armed across the spawned `abort_warm_up_session`
+    //    until `Target.disposeBrowserContext` finishes.
+    let (cancel_nav_tx, mut cancel_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (cancel_dispose_tx, mut cancel_dispose_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (cancel_release_tx, cancel_release_rx) = std::sync::mpsc::channel::<()>();
+    let cancel_release_rx = Arc::new(crate::sync::Mutex::new(cancel_release_rx));
+    let fake_cancel = CertifiedFakeCdpWs::start_factory(move |_| {
+        let cancel_nav_tx = cancel_nav_tx.clone();
+        let cancel_dispose_tx = cancel_dispose_tx.clone();
+        let cancel_release_rx = Arc::clone(&cancel_release_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| match cmd
+                    .method
+                    .as_str()
+                {
+                    "Page.navigate"
+                        if cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.contains("b1-cancel.example")) =>
+                    {
+                        let _ = cancel_nav_tx.send(());
+                        CdpPipeAction::Withhold
+                    }
+                    "Target.disposeBrowserContext" => {
+                        let _ = cancel_dispose_tx.send(());
+                        let _ = cancel_release_rx
+                            .lock()
+                            .recv_timeout(Duration::from_secs(5));
+                        CdpPipeAction::Forward
+                    }
+                    _ => CdpPipeAction::Forward,
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_cancel = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_cancel.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_cancel_id = RunId::parse(params["run_cancel"].as_str().unwrap()).unwrap();
+    let (settings_cancel, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://b1-cancel.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_cancel = started_under(&run_cancel_id, &context, Some(settings_cancel)).await?;
+    let cancel_sid = super::session_id(&run_cancel_id, 1);
+    let (
+        cancel_armed_before_drop,
+        cancel_armed_right_after_drop,
+        cancel_armed_during_dispose,
+        cancel_interception,
+        cancel_life,
+    ) = {
+        let mut fut = Box::pin(sessions_cancel.new_session(
+            NewSessionParams {
+                run_id: run_cancel_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause in Page.navigate: {res:?}"),
+            _ = cancel_nav_rx.recv() => {}
+        }
+        let open = sessions_cancel
+            .index
+            .session(&cancel_sid)
+            .expect("cancel warm-up session in index");
+        let interception = Arc::clone(&open.interception);
+        let life = open.life.clone();
+        let armed_before = crate::interception::tests::cache_store_suppressed(&interception);
+        drop(open);
+        drop(fut);
+        let armed_right_after_drop =
+            crate::interception::tests::cache_store_suppressed(&interception);
+        cancel_dispose_rx
+            .recv()
+            .await
+            .expect("abort_warm_up_session disposes browser context");
+        let armed_during_dispose =
+            crate::interception::tests::cache_store_suppressed(&interception);
+        let _ = cancel_release_tx.send(());
+        (
+            armed_before,
+            armed_right_after_drop,
+            armed_during_dispose,
+            interception,
+            life,
+        )
+    };
+    for _ in 0..5_000 {
+        if cancel_life.state() == super::lifecycle::SessionState::Closed
+            && sessions_cancel.index.session(&cancel_sid).is_none()
+            && !crate::interception::tests::cache_store_suppressed(&cancel_interception)
+        {
+            break;
+        }
+        context
+            .engine()
+            .clock()
+            .sleep(Duration::from_millis(1))
+            .await;
+    }
+    let cancel_cleared_after_teardown =
+        !crate::interception::tests::cache_store_suppressed(&cancel_interception);
+    let_go(&run_cancel).await;
+    fake_cancel.shutdown();
+
+    // 2. Error path: warm-up navigation error must keep `no_cache_store` armed
+    //    until `guard.abort().await` finishes disposing the browser context.
+    let (err_dispose_tx, mut err_dispose_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (err_release_tx, err_release_rx) = std::sync::mpsc::channel::<()>();
+    let err_release_rx = Arc::new(crate::sync::Mutex::new(err_release_rx));
+    let fake_err = CertifiedFakeCdpWs::start_factory(move |_| {
+        let err_dispose_tx = err_dispose_tx.clone();
+        let err_release_rx = Arc::clone(&err_release_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    match cmd.method.as_str() {
+                        "Page.navigate" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "error": { "code": -32000, "message": "warm-up nav failed" }
+                            })],
+                            close_transport: false,
+                        },
+                        "Target.disposeBrowserContext" => {
+                            let _ = err_dispose_tx.send(());
+                            let _ = err_release_rx.lock().recv_timeout(Duration::from_secs(5));
+                            CdpPipeAction::Forward
+                        }
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_err = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_err.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_err_id = RunId::parse(params["run_err"].as_str().unwrap()).unwrap();
+    let (settings_err, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://b1-error.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_err = started_under(&run_err_id, &context, Some(settings_err)).await?;
+    let err_sid = super::session_id(&run_err_id, 1);
+    let (err_armed_during_dispose, err_returned_err, err_cleared_after_teardown) = {
+        let mut fut = Box::pin(sessions_err.new_session(
+            NewSessionParams {
+                run_id: run_err_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected error teardown to pause in disposeBrowserContext: {res:?}"),
+            _ = err_dispose_rx.recv() => {}
+        }
+        let open = sessions_err
+            .index
+            .session(&err_sid)
+            .expect("error teardown session still in index while Closing");
+        let interception = Arc::clone(&open.interception);
+        let armed_during_dispose =
+            crate::interception::tests::cache_store_suppressed(&interception);
+        drop(open);
+        let _ = err_release_tx.send(());
+        let returned_err = fut.await.is_err();
+        let cleared_after = !crate::interception::tests::cache_store_suppressed(&interception);
+        (armed_during_dispose, returned_err, cleared_after)
+    };
+    let_go(&run_err).await;
+    fake_err.shutdown();
+
+    Ok(json!({
+        "cancel_armed_before_drop": cancel_armed_before_drop,
+        "cancel_armed_right_after_drop": cancel_armed_right_after_drop,
+        "cancel_armed_during_dispose": cancel_armed_during_dispose,
+        "cancel_cleared_after_teardown": cancel_cleared_after_teardown,
+        "err_armed_during_dispose": err_armed_during_dispose,
+        "err_returned_err": err_returned_err,
+        "err_cleared_after_teardown": err_cleared_after_teardown,
+    }))
+}
+
+#[test]
+fn warm_up_no_cache_store_guard_stays_armed_through_cancel_and_error_teardown() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.warm_up_no_cache_store_through_teardown",
+        json!({
+            "run_cancel": "warm-b1-cancel",
+            "run_err": "warm-b1-error",
+        }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "cancel_armed_before_drop": true,
+            "cancel_armed_right_after_drop": true,
+            "cancel_armed_during_dispose": true,
+            "cancel_cleared_after_teardown": true,
+            "err_armed_during_dispose": true,
+            "err_returned_err": true,
+            "err_cleared_after_teardown": true,
+        }),
+        "{reply}"
+    );
+}
+
+async fn warm_up_abort_non_default_unindexed_and_run_pause(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    // 1. Session leaves `self.index` (e.g. `run_ended` or racing teardown)
+    //    BEFORE `abort_warm_up_session` runs on a non-default Session:
+    //    `runs.closed` and `page_sessions.closed` must STILL be marked closed
+    //    so `run.resume` never resurrects the aborted unreturned Session.
+    let (unindexed_nav_tx, mut unindexed_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (unindexed_release_tx, unindexed_release_rx) = std::sync::mpsc::channel::<()>();
+    let unindexed_release_rx = Arc::new(crate::sync::Mutex::new(unindexed_release_rx));
+    let fake_unindexed = CertifiedFakeCdpWs::start_factory(move |_| {
+        let unindexed_nav_tx = unindexed_nav_tx.clone();
+        let unindexed_release_rx = Arc::clone(&unindexed_release_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("b3-unindexed.example"))
+                        && let Some(id) = cmd.id
+                    {
+                        let _ = unindexed_nav_tx.send(());
+                        let _ = unindexed_release_rx
+                            .lock()
+                            .recv_timeout(Duration::from_secs(5));
+                        return CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "error": { "code": -32000, "message": "nav failed after index removal" }
+                            })],
+                            close_transport: false,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_unindexed = Sessions::new(
+        (
+            Vec::new(),
+            Launcher::cdp_endpoint(fake_unindexed.url(), None),
+        ),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_unindexed_id = RunId::parse(params["run_unindexed"].as_str().unwrap()).unwrap();
+    let (settings_unindexed, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://b3-unindexed.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_unindexed =
+        started_under(&run_unindexed_id, &context, Some(settings_unindexed)).await?;
+    let browser_unindexed = browser_run(&run_unindexed, &context);
+    let unindexed_sid = super::session_id(&run_unindexed_id, 1);
+
+    let (unindexed_open_err, unindexed_ended) = {
+        let mut fut = Box::pin(sessions_unindexed.new_session(
+            NewSessionParams {
+                run_id: run_unindexed_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause in Page.navigate: {res:?}"),
+            _ = unindexed_nav_rx.recv() => {}
+        }
+        // Remove the Session from `self.index` without marking SQLite closed
+        // or removing the live Run entry, mirroring a racing session end.
+        let ended = sessions_unindexed
+            .index
+            .entries()
+            .sessions
+            .remove(&unindexed_sid);
+        assert!(sessions_unindexed.index.session(&unindexed_sid).is_none());
+        let _ = unindexed_release_tx.send(());
+        (fut.await.is_err(), ended)
+    };
+    let unindexed_runs_closed = sessions_unindexed
+        .index
+        .entries()
+        .runs
+        .get(&run_unindexed_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    let (unindexed_db_closed, unindexed_db_state_null): (i64, i64) = browser_unindexed
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT closed, state IS NULL FROM page_sessions WHERE position = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    let fake_resume_1 = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let resumed_1 = Sessions::new(
+        (
+            Vec::new(),
+            Launcher::cdp_endpoint(fake_resume_1.url(), None),
+        ),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    resumed_1.reach(&browser_unindexed, &context).await?;
+    let unindexed_not_resurrected = resumed_1.index.session(&unindexed_sid).is_none();
+    if let Some(open) = unindexed_ended {
+        open.owner.stop().await;
+    }
+    drop(browser_unindexed);
+    let_go(&run_unindexed).await;
+    fake_unindexed.shutdown();
+    fake_resume_1.shutdown();
+
+    // 2. Real Run pause (`StopReason::Pause` -> `leave_with`) mid-warm-up of a
+    //    non-default Session while `new_session` is suspended -> subsequent
+    //    `run.resume` must NOT resurrect the aborted unreturned Session.
+    let (pause_nav_tx, mut pause_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let fake_pause = CertifiedFakeCdpWs::start_factory(move |_| {
+        let pause_nav_tx = pause_nav_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("b3-pause.example"))
+                    {
+                        let _ = pause_nav_tx.send(());
+                        return CdpPipeAction::Withhold;
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_pause = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_pause.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_pause_id = RunId::parse(params["run_pause"].as_str().unwrap()).unwrap();
+    let (settings_pause, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://b3-pause.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_pause = started_under(&run_pause_id, &context, Some(settings_pause)).await?;
+    let pause_sid = super::session_id(&run_pause_id, 1);
+    {
+        let mut fut = Box::pin(sessions_pause.new_session(
+            NewSessionParams {
+                run_id: run_pause_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause in Page.navigate: {res:?}"),
+            _ = pause_nav_rx.recv() => {}
+        }
+        // Pause the Run BEFORE polling/dropping `new_session` so `leave_with`
+        // runs and tears down the Run's index and state writer first.
+        run_pause
+            .end
+            .end(runs::Ending::Stopped(StopReason::Pause))
+            .await;
+        let _ = context.runs().ended(run_pause_id.clone()).await;
+        drop(fut);
+    }
+    drop(sessions_pause);
+    fake_pause.shutdown();
+
+    let (settings_resume_pause, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let runs::Resumed::New {
+        run: resumed_pause_run,
+        ..
+    } = context
+        .runs()
+        .resume(runs::Resume {
+            run_id: run_pause_id.clone(),
+            checkpoint: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(settings_resume_pause),
+            retry_failed: false,
+            redeclared: runs::ReopenRedeclared::ALL,
+            detached: false,
+            accept_plugin_change: Vec::new(),
+            accepted_by: None,
+        })
+        .await
+        .expect("resume paused run")
+    else {
+        panic!("expected Resumed::New for paused run");
+    };
+    let resumed_pause_browser = browser_run(&resumed_pause_run, &context);
+    let (pause_db_closed, pause_db_state_null): (i64, i64) = resumed_pause_browser
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT closed, state IS NULL FROM page_sessions WHERE position = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    let fake_pause_resume = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_pause_resumed = Sessions::new(
+        (
+            Vec::new(),
+            Launcher::cdp_endpoint(fake_pause_resume.url(), None),
+        ),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions_pause_resumed
+        .reach(&resumed_pause_browser, &context)
+        .await?;
+    let pause_not_resurrected = sessions_pause_resumed.index.session(&pause_sid).is_none();
+    let pause_resumed_closed = sessions_pause_resumed
+        .index
+        .entries()
+        .runs
+        .get(&run_pause_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    drop(resumed_pause_browser);
+    let_go(&resumed_pause_run).await;
+    fake_pause_resume.shutdown();
+
+    // 3. Regression guard: a non-default Session whose warm-up SUCCEEDED before
+    //    `StopReason::Pause` MUST still reopen on `run.resume`.
+    let fake_ok = CertifiedFakeCdpWs::start_factory(move |_| {
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    match cmd.method.as_str() {
+                        "Page.navigate" => {
+                            let sid = cmd.session_id.as_deref().unwrap_or_default();
+                            let frame_id = fake
+                                .frame_id_for_session(sid)
+                                .unwrap_or("TARGET-1")
+                                .to_owned();
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": { "frameId": frame_id }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "Storage.getCookies" => CdpPipeAction::Respond {
+                            messages: vec![json!({ "id": id, "result": { "cookies": [] } })],
+                            close_transport: false,
+                        },
+                        "Runtime.callFunctionOn" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "result": {
+                                    "result": {
+                                        "type": "object",
+                                        "value": { "origin": "https://b3-ok.example", "items": [] }
+                                    }
+                                }
+                            })],
+                            close_transport: false,
+                        },
+                        "Runtime.evaluate" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "result": { "result": { "type": "string", "value": "[]" } }
+                            })],
+                            close_transport: false,
+                        },
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_ok = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_ok.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_ok_id = RunId::parse(params["run_ok"].as_str().unwrap()).unwrap();
+    let (settings_ok, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://b3-ok.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_ok = started_under(&run_ok_id, &context, Some(settings_ok)).await?;
+    let opened_ok = sessions_ok
+        .new_session(
+            NewSessionParams {
+                run_id: run_ok_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    drop(sessions_ok);
+    run_ok
+        .end
+        .end(runs::Ending::Stopped(StopReason::Pause))
+        .await;
+    let _ = context.runs().ended(run_ok_id.clone()).await;
+    fake_ok.shutdown();
+
+    let (settings_resume_ok, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let runs::Resumed::New {
+        run: resumed_ok_run,
+        ..
+    } = context
+        .runs()
+        .resume(runs::Resume {
+            run_id: run_ok_id.clone(),
+            checkpoint: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(settings_resume_ok),
+            retry_failed: false,
+            redeclared: runs::ReopenRedeclared::ALL,
+            detached: false,
+            accept_plugin_change: Vec::new(),
+            accepted_by: None,
+        })
+        .await
+        .expect("resume completed warm-up run")
+    else {
+        panic!("expected Resumed::New for completed warm-up run");
+    };
+    let resumed_ok_browser = browser_run(&resumed_ok_run, &context);
+    let ok_db_closed: i64 = resumed_ok_browser
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT closed FROM page_sessions WHERE position = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let fake_ok_resume = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_ok_resumed = Sessions::new(
+        (
+            Vec::new(),
+            Launcher::cdp_endpoint(fake_ok_resume.url(), None),
+        ),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions_ok_resumed
+        .reach(&resumed_ok_browser, &context)
+        .await?;
+    let ok_reopened = sessions_ok_resumed
+        .index
+        .session(&opened_ok.session_id)
+        .is_some();
+    drop(resumed_ok_browser);
+    let_go(&resumed_ok_run).await;
+    fake_ok_resume.shutdown();
+
+    Ok(json!({
+        "unindexed_open_err": unindexed_open_err,
+        "unindexed_runs_closed": unindexed_runs_closed,
+        "unindexed_db_closed": unindexed_db_closed,
+        "unindexed_db_state_null": unindexed_db_state_null,
+        "unindexed_not_resurrected": unindexed_not_resurrected,
+        "pause_db_closed": pause_db_closed,
+        "pause_db_state_null": pause_db_state_null,
+        "pause_not_resurrected": pause_not_resurrected,
+        "pause_resumed_closed": pause_resumed_closed,
+        "ok_db_closed": ok_db_closed,
+        "ok_reopened": ok_reopened,
+    }))
+}
+
+#[test]
+fn warm_up_abort_closes_non_default_when_unindexed_or_run_pauses_mid_warm_up() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.warm_up_abort_non_default_unindexed_and_run_pause",
+        json!({
+            "run_unindexed": "warm-b3-unindexed",
+            "run_pause": "warm-b3-pause",
+            "run_ok": "warm-b3-ok",
+        }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "unindexed_open_err": true,
+            "unindexed_runs_closed": true,
+            "unindexed_db_closed": 1,
+            "unindexed_db_state_null": 1,
+            "unindexed_not_resurrected": true,
+            "pause_db_closed": 1,
+            "pause_db_state_null": 1,
+            "pause_not_resurrected": true,
+            "pause_resumed_closed": true,
+            "ok_db_closed": 0,
+            "ok_reopened": true,
+        }),
+        "{reply}"
+    );
+}
+
+/// Starts a `CertifiedFakeCdpWs` whose warm-up navigation and state capture
+/// succeed on `origin`, optionally pausing inside `Target.closeTarget` until
+/// the returned release sender fires.
+fn start_warm_up_succeeding_fake(
+    origin: &'static str,
+    pause_on_close_target: bool,
+) -> (
+    CertifiedFakeCdpWs,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    let (close_tx, close_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(crate::sync::Mutex::new(release_rx));
+    let fake = CertifiedFakeCdpWs::start_factory(move |_| {
+        let close_tx = close_tx.clone();
+        let release_rx = Arc::clone(&release_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    match cmd.method.as_str() {
+                        "Page.navigate" => {
+                            let sid = cmd.session_id.as_deref().unwrap_or_default();
+                            let frame_id = fake
+                                .frame_id_for_session(sid)
+                                .unwrap_or("TARGET-1")
+                                .to_owned();
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": { "frameId": frame_id }
+                                })],
+                                close_transport: false,
+                            }
+                        }
+                        "Storage.getCookies" => CdpPipeAction::Respond {
+                            messages: vec![json!({ "id": id, "result": { "cookies": [] } })],
+                            close_transport: false,
+                        },
+                        "Runtime.callFunctionOn" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "result": {
+                                    "result": {
+                                        "type": "object",
+                                        "value": { "origin": origin, "items": [] }
+                                    }
+                                }
+                            })],
+                            close_transport: false,
+                        },
+                        "Runtime.evaluate" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "result": { "result": { "type": "string", "value": "[]" } }
+                            })],
+                            close_transport: false,
+                        },
+                        "Target.closeTarget" if pause_on_close_target => {
+                            let _ = close_tx.send(());
+                            let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
+                            CdpPipeAction::Forward
+                        }
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    (fake, close_rx, release_tx)
+}
+
+async fn warm_up_try_disarm_crash_and_preemption(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    // 1. R5-B1: `BrowserCrash` during the final `close_page` transitions
+    //    `open.life` to `SessionState::Crashed` without removing `open` from
+    //    `self.index`, and `close_page` still returns `Ok(())`.
+    //    `try_disarm()` must reject `!open.life.serves()`, run `guard.abort()`,
+    //    and return `page_crashed` rather than returning a dead Session.
+    let (fake_crash, mut crash_close_rx, crash_release_tx) =
+        start_warm_up_succeeding_fake("https://r5-b1-crash.example", true);
+    let sessions_crash = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_crash.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_crash_id = RunId::parse(params["run_crash"].as_str().unwrap()).unwrap();
+    let (settings_crash, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r5-b1-crash.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_crash = started_under(&run_crash_id, &context, Some(settings_crash)).await?;
+    let browser_crash = browser_run(&run_crash, &context);
+    let crash_sid = super::session_id(&run_crash_id, 1);
+
+    let (crash_err_code, crash_interception, crash_was_indexed_while_crashed) = {
+        let mut fut = Box::pin(sessions_crash.new_session(
+            NewSessionParams {
+                run_id: run_crash_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause in final close_page: {res:?}"),
+            _ = crash_close_rx.recv() => {}
+        }
+        let open = sessions_crash
+            .index
+            .session(&crash_sid)
+            .expect("session in index during final close_page");
+        let life = open.life.clone();
+        let interception = Arc::clone(&open.interception);
+        open.seat
+            .browser(1)
+            .expect("browser 1")
+            .tasks()
+            .spawn(async { panic!("simulated browser crash during final close_page") });
+        drop(open);
+        life.ended().await;
+        assert_eq!(life.state(), super::lifecycle::SessionState::Crashed);
+        let indexed_while_crashed = sessions_crash.index.session(&crash_sid).is_some();
+        let _ = crash_release_tx.send(());
+        let err_code = fut.await.err().map(|error| error.code().to_owned());
+        (err_code, interception, indexed_while_crashed)
+    };
+    let crash_index_gone = sessions_crash.index.session(&crash_sid).is_none();
+    let crash_runs_closed = sessions_crash
+        .index
+        .entries()
+        .runs
+        .get(&run_crash_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    let (crash_db_closed, crash_db_state_null): (i64, i64) = browser_crash
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT closed, state IS NULL FROM page_sessions WHERE position = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    let crash_guard_cleared =
+        !crate::interception::tests::cache_store_suppressed(&crash_interception);
+    drop(browser_crash);
+    let_go(&run_crash).await;
+    fake_crash.shutdown();
+
+    // 2. R5-B1 preemption window: if `open.warm_up_abort` was already consumed
+    //    concurrently (e.g. by `leave_with`) before `try_disarm()` runs on a
+    //    non-pooled Session, `try_disarm()` must return `false`, run
+    //    `guard.abort().await`, and return `closed`.
+    let (fake_preempt, mut preempt_close_rx, preempt_release_tx) =
+        start_warm_up_succeeding_fake("https://r5-b1-preempt.example", true);
+    let sessions_preempt = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_preempt.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_preempt_id = RunId::parse(params["run_preempt"].as_str().unwrap()).unwrap();
+    let (settings_preempt, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r5-b1-preempt.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_preempt = started_under(&run_preempt_id, &context, Some(settings_preempt)).await?;
+    let browser_preempt = browser_run(&run_preempt, &context);
+    let preempt_sid = super::session_id(&run_preempt_id, 1);
+
+    let (preempt_err_code, preempt_interception, preempt_had_marker) = {
+        let mut fut = Box::pin(sessions_preempt.new_session(
+            NewSessionParams {
+                run_id: run_preempt_id.clone(),
+                source: None,
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause in final close_page: {res:?}"),
+            _ = preempt_close_rx.recv() => {}
+        }
+        let open = sessions_preempt
+            .index
+            .session(&preempt_sid)
+            .expect("session in index during final close_page");
+        let interception = Arc::clone(&open.interception);
+        let taken = open.warm_up_abort.lock().take();
+        let had_marker = taken == Some(super::warm_up::WarmUpAbortCleanup::MarkClosed(1));
+        drop(open);
+        let _ = preempt_release_tx.send(());
+        let err_code = fut.await.err().map(|error| error.code().to_owned());
+        (err_code, interception, had_marker)
+    };
+    let preempt_index_gone = sessions_preempt.index.session(&preempt_sid).is_none();
+    let preempt_runs_closed = sessions_preempt
+        .index
+        .entries()
+        .runs
+        .get(&run_preempt_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    let (preempt_db_closed, preempt_db_state_null): (i64, i64) = browser_preempt
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT closed, state IS NULL FROM page_sessions WHERE position = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    let preempt_guard_cleared =
+        !crate::interception::tests::cache_store_suppressed(&preempt_interception);
+    drop(browser_preempt);
+    let_go(&run_preempt).await;
+    fake_preempt.shutdown();
+
+    Ok(json!({
+        "crash_was_indexed_while_crashed": crash_was_indexed_while_crashed,
+        "crash_err_code": crash_err_code,
+        "crash_index_gone": crash_index_gone,
+        "crash_runs_closed": crash_runs_closed,
+        "crash_db_closed": crash_db_closed,
+        "crash_db_state_null": crash_db_state_null,
+        "crash_guard_cleared": crash_guard_cleared,
+        "preempt_had_marker": preempt_had_marker,
+        "preempt_err_code": preempt_err_code,
+        "preempt_index_gone": preempt_index_gone,
+        "preempt_runs_closed": preempt_runs_closed,
+        "preempt_db_closed": preempt_db_closed,
+        "preempt_db_state_null": preempt_db_state_null,
+        "preempt_guard_cleared": preempt_guard_cleared,
+    }))
+}
+
+#[test]
+fn warm_up_try_disarm_aborts_on_browser_crash_during_close_page_and_preempted_marker() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.warm_up_try_disarm_crash_and_preemption",
+        json!({
+            "run_crash": "warm-r5-b1-crash",
+            "run_preempt": "warm-r5-b1-preempt",
+        }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "crash_was_indexed_while_crashed": true,
+            "crash_err_code": goodfetch_protocol::page::PAGE_CRASHED.name,
+            "crash_index_gone": true,
+            "crash_runs_closed": true,
+            "crash_db_closed": 1,
+            "crash_db_state_null": 1,
+            "crash_guard_cleared": true,
+            "preempt_had_marker": true,
+            "preempt_err_code": goodfetch_protocol::connection::CLOSED.name,
+            "preempt_index_gone": true,
+            "preempt_runs_closed": true,
+            "preempt_db_closed": 1,
+            "preempt_db_state_null": 1,
+            "preempt_guard_cleared": true,
+        }),
+        "{reply}"
+    );
+}
+
+/// Resumes `run_id` with empty warm-up settings, counts `is_default = 1` rows
+/// in `page_sessions`, and attempts `new_default_page` on the resumed Run.
+async fn resume_and_check_default_session(
+    run_id: &RunId,
+    context: &CallContext,
+) -> Result<(i64, bool), CallError> {
+    let (settings_resume, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let runs::Resumed::New {
+        run: resumed_run, ..
+    } = context
+        .runs()
+        .resume(runs::Resume {
+            run_id: run_id.clone(),
+            checkpoint: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(settings_resume),
+            retry_failed: false,
+            redeclared: runs::ReopenRedeclared::ALL,
+            detached: false,
+            accept_plugin_change: Vec::new(),
+            accepted_by: None,
+        })
+        .await
+        .expect("resume paused run")
+    else {
+        panic!("expected Resumed::New for paused run");
+    };
+    let resumed_browser = browser_run(&resumed_run, context);
+    let default_rows: i64 = resumed_browser
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM page_sessions WHERE is_default = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let fake_resume = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_resumed = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_resume.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let new_default_page_ok = sessions_resumed
+        .new_default_page(run_id, &Map::new(), None, context)
+        .await
+        .is_ok();
+    drop(sessions_resumed);
+    drop(resumed_browser);
+    let_go(&resumed_run).await;
+    fake_resume.shutdown();
+    Ok((default_rows, new_default_page_ok))
+}
+
+async fn warm_up_default_session_ended_before_pause(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    let emulation = super::SessionEmulation::default();
+    let fresh = fresh_source();
+
+    // 1. Session task panic (`watch_session` -> `session_ended`) mid-warm-up
+    //    on `Opener::Default`, followed by `StopReason::Pause` (`leave_with`)
+    //    BEFORE `abort_warm_up_session` runs: `session_ended` must delete the
+    //    `is_default = 1` row and skip `runs.closed` so `run.resume` +
+    //    `new_default_page` succeeds.
+    let (panic_nav_tx, mut panic_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let fake_panic = CertifiedFakeCdpWs::start_factory(move |_| {
+        let panic_nav_tx = panic_nav_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("r5-b2-panic.example"))
+                    {
+                        let _ = panic_nav_tx.send(());
+                        return CdpPipeAction::Withhold;
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_panic = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_panic.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_panic_id = RunId::parse(params["run_panic"].as_str().unwrap()).unwrap();
+    let (settings_panic, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r5-b2-panic.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_panic = started_under(&run_panic_id, &context, Some(settings_panic)).await?;
+    let browser_panic = browser_run(&run_panic, &context);
+    sessions_panic.reach(&browser_panic, &context).await?;
+    let panic_sid = super::session_id(&run_panic_id, 1);
+
+    let panic_runs_closed_before_pause = {
+        let mut fut = Box::pin(sessions_panic.open_held(
+            &browser_panic,
+            &fresh,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause in Page.navigate: {res:?}"),
+            _ = panic_nav_rx.recv() => {}
+        }
+        let open = sessions_panic
+            .index
+            .session(&panic_sid)
+            .expect("default warm-up session in index");
+        open.owner
+            .spawn(async { panic!("simulated session panic mid-default-warm-up") });
+        drop(open);
+        // Wait for `watch_session` -> `session_ended` to unindex the Session
+        // while `fut` stays suspended (so `abort_warm_up_session` has not run).
+        for _ in 0..5_000 {
+            if sessions_panic.index.session(&panic_sid).is_none() {
+                break;
+            }
+            context
+                .engine()
+                .clock()
+                .sleep(Duration::from_millis(1))
+                .await;
+        }
+        assert!(sessions_panic.index.session(&panic_sid).is_none());
+        let runs_closed = sessions_panic
+            .index
+            .entries()
+            .runs
+            .get(&run_panic_id)
+            .is_some_and(|runs| runs.closed.contains(&1));
+        // Pause the Run BEFORE polling/dropping `fut` so `leave_with` never
+        // sees the already-unindexed Session and closes `run.state` first.
+        run_panic
+            .end
+            .end(runs::Ending::Stopped(StopReason::Pause))
+            .await;
+        let _ = context.runs().ended(run_panic_id.clone()).await;
+        drop(fut);
+        runs_closed
+    };
+    drop(browser_panic);
+    drop(sessions_panic);
+    fake_panic.shutdown();
+    let (panic_resumed_default_rows, panic_resumed_new_page_ok) =
+        resume_and_check_default_session(&run_panic_id, &context).await?;
+
+    // 2. `BrowserQuit` (`session_quit` -> `session_ended`) mid-warm-up on a
+    //    Borrowed `Opener::Default` Session (closing a Borrowed transport
+    //    emits `Lost::BrowserQuit`), followed by `StopReason::Pause` BEFORE
+    //    `abort_warm_up_session`: must likewise delete the default row so
+    //    `run.resume` + `new_default_page` succeeds.
+    let (quit_nav_tx, mut quit_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (quit_close_tx, quit_close_rx) = std::sync::mpsc::channel::<()>();
+    let quit_close_rx = Arc::new(crate::sync::Mutex::new(quit_close_rx));
+    let fake_quit = CertifiedFakeCdpWs::start_factory(move |_| {
+        let quit_nav_tx = quit_nav_tx.clone();
+        let quit_close_rx = Arc::clone(&quit_close_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("r5-b2-quit.example"))
+                    {
+                        let _ = quit_nav_tx.send(());
+                        let _ = quit_close_rx.lock().recv_timeout(Duration::from_secs(5));
+                        return CdpPipeAction::Respond {
+                            messages: Vec::new(),
+                            close_transport: true,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_quit = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_quit.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_quit_id = RunId::parse(params["run_quit"].as_str().unwrap()).unwrap();
+    let (settings_quit, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r5-b2-quit.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_quit = started_under(&run_quit_id, &context, Some(settings_quit)).await?;
+    let browser_quit = browser_run(&run_quit, &context);
+    sessions_quit.reach(&browser_quit, &context).await?;
+    let quit_sid = super::session_id(&run_quit_id, 1);
+    let quit_source = ResolvedSource {
+        opened: super::OpenedSource::Borrowed(super::BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: fake_quit.url().to_owned(),
+                headers: BTreeMap::new(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+                exclusive: false,
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+        }),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
+    };
+
+    let quit_runs_closed_before_pause = {
+        let mut fut = Box::pin(sessions_quit.open_held(
+            &browser_quit,
+            &quit_source,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            res = &mut fut => panic!("expected warm-up to pause in Page.navigate: {res:?}"),
+            _ = quit_nav_rx.recv() => {}
+        }
+        let open_quit = sessions_quit
+            .index
+            .session(&quit_sid)
+            .expect("default warm-up session in index");
+        let owner_cancelled = open_quit.owner.child_token();
+        drop(open_quit);
+        let _ = quit_close_tx.send(());
+        // `stop_after_its_quit` cancels `open.owner` strictly after
+        // `session_ended` finishes unindexing and writing run state.
+        owner_cancelled.cancelled().await;
+        assert!(sessions_quit.index.session(&quit_sid).is_none());
+        let runs_closed = sessions_quit
+            .index
+            .entries()
+            .runs
+            .get(&run_quit_id)
+            .is_some_and(|runs| runs.closed.contains(&1));
+        run_quit
+            .end
+            .end(runs::Ending::Stopped(StopReason::Pause))
+            .await;
+        let _ = context.runs().ended(run_quit_id.clone()).await;
+        drop(fut);
+        runs_closed
+    };
+    drop(browser_quit);
+    drop(sessions_quit);
+    fake_quit.shutdown();
+    let (quit_resumed_default_rows, quit_resumed_new_page_ok) =
+        resume_and_check_default_session(&run_quit_id, &context).await?;
+
+    // 3. Regression guard: once `Opener::Default` warm-up SUCCEEDS (clearing
+    //    `warm_up_abort`), a subsequent `session_ended` MUST still mark the
+    //    default row closed in `runs.closed` and `page_sessions`.
+    let (fake_done, _done_close_rx, _done_release_tx) =
+        start_warm_up_succeeding_fake("https://r5-b2-done.example", false);
+    let sessions_done = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_done.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_done_id = RunId::parse(params["run_done"].as_str().unwrap()).unwrap();
+    let (settings_done, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r5-b2-done.example/warm"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_done = started_under(&run_done_id, &context, Some(settings_done)).await?;
+    let browser_done = browser_run(&run_done, &context);
+    sessions_done.reach(&browser_done, &context).await?;
+    let done_pos = sessions_done
+        .open_held(
+            &browser_done,
+            &fresh_source(),
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        )
+        .await?;
+    let done_sid = super::session_id(&run_done_id, done_pos);
+    sessions_done.close(&done_sid, &context).await?;
+    let done_runs_closed = sessions_done
+        .index
+        .entries()
+        .runs
+        .get(&run_done_id)
+        .is_some_and(|runs| runs.closed.contains(&done_pos));
+    run_done
+        .end
+        .end(runs::Ending::Stopped(StopReason::Pause))
+        .await;
+    let _ = context.runs().ended(run_done_id.clone()).await;
+    drop(browser_done);
+    drop(sessions_done);
+    fake_done.shutdown();
+    let (done_resumed_default_rows, done_resumed_new_page_ok) =
+        resume_and_check_default_session(&run_done_id, &context).await?;
+
+    Ok(json!({
+        "panic_runs_closed_before_pause": panic_runs_closed_before_pause,
+        "panic_resumed_default_rows": panic_resumed_default_rows,
+        "panic_resumed_new_page_ok": panic_resumed_new_page_ok,
+        "quit_runs_closed_before_pause": quit_runs_closed_before_pause,
+        "quit_resumed_default_rows": quit_resumed_default_rows,
+        "quit_resumed_new_page_ok": quit_resumed_new_page_ok,
+        "done_runs_closed": done_runs_closed,
+        "done_resumed_default_rows": done_resumed_default_rows,
+        "done_resumed_new_page_ok": done_resumed_new_page_ok,
+    }))
+}
+
+#[test]
+fn warm_up_default_session_ended_before_run_pause_deletes_default_row() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.warm_up_default_session_ended_before_pause",
+        json!({
+            "run_panic": "warm-r5-b2-panic",
+            "run_quit": "warm-r5-b2-quit",
+            "run_done": "warm-r5-b2-done",
+        }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "panic_runs_closed_before_pause": false,
+            "panic_resumed_default_rows": 0,
+            "panic_resumed_new_page_ok": true,
+            "quit_runs_closed_before_pause": false,
+            "quit_resumed_default_rows": 0,
+            "quit_resumed_new_page_ok": true,
+            "done_runs_closed": true,
+            "done_resumed_default_rows": 1,
+            "done_resumed_new_page_ok": false,
+        }),
+        "{reply}"
+    );
+}
+
+/// Resumes `run_id` with empty warm-up settings and inspects non-default
+/// Session position `1` in `page_sessions` and `Sessions::reach`.
+async fn resume_and_check_non_default_session(
+    run_id: &RunId,
+    context: &CallContext,
+) -> Result<(i64, i64, bool, bool), CallError> {
+    let (settings_resume, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let runs::Resumed::New {
+        run: resumed_run, ..
+    } = context
+        .runs()
+        .resume(runs::Resume {
+            run_id: run_id.clone(),
+            checkpoint: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: Some(settings_resume),
+            retry_failed: false,
+            redeclared: runs::ReopenRedeclared::ALL,
+            detached: false,
+            accept_plugin_change: Vec::new(),
+            accepted_by: None,
+        })
+        .await
+        .expect("resume paused run")
+    else {
+        panic!("expected Resumed::New for paused run");
+    };
+    let resumed_browser = browser_run(&resumed_run, context);
+    let (db_closed, db_state_null): (i64, i64) = resumed_browser
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT closed, state IS NULL FROM page_sessions WHERE position = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    let fake_resume = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_resumed = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_resume.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions_resumed.reach(&resumed_browser, context).await?;
+    let sid = super::session_id(run_id, 1);
+    let not_resurrected = sessions_resumed.index.session(&sid).is_none();
+    let resumed_closed = sessions_resumed
+        .index
+        .entries()
+        .runs
+        .get(run_id)
+        .is_some_and(|runs| runs.closed.contains(&1));
+    drop(sessions_resumed);
+    drop(resumed_browser);
+    let_go(&resumed_run).await;
+    fake_resume.shutdown();
+    Ok((db_closed, db_state_null, not_resurrected, resumed_closed))
+}
+
+/// Acquires an exclusive OS lock on `saved-identities.lock` so a concurrent
+/// `Session::release_saved_identity_pin()` -> `touch_last_used()` stalls on its
+/// dedicated writer thread until the returned handle drops.
+fn hold_saved_identities_lock(context: &CallContext) -> std::fs::File {
+    let lock_path = context
+        .engine()
+        .home()
+        .saved_identities_lock(&context.identity().product_version);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).expect("create per-major dir");
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open saved-identities.lock");
+    lock_file.lock().expect("lock saved-identities.lock");
+    lock_file
+}
+
+async fn warm_up_session_ended_lock_and_quit_during_pause(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+    use std::time::SystemTime;
+
+    let emulation = super::SessionEmulation::default();
+    let max_age = Some(Duration::from_secs(60));
+    let now = SystemTime::from(context.engine().clock().timestamp());
+
+    // 1. R6-B1 (`Opener::Default` + `Sessions::close` blocked on
+    //    `saved-identities.lock` + concurrent `StopReason::Pause`):
+    //    `session_ended` must persist `DeleteDefault` BEFORE unindexing `open`
+    //    or awaiting `release_saved_identity_pin()`, so even when an untracked
+    //    `Sessions::close` stalls on `saved-identities.lock` while
+    //    `StopReason::Pause` closes `run.state`, `run.resume` sees 0 default
+    //    rows and `new_default_page` succeeds.
+    save_test_identity(&context, "r6-default-lock", now, max_age).await;
+    let (def_nav_tx, mut def_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let fake_def = CertifiedFakeCdpWs::start_factory(move |_| {
+        let def_nav_tx = def_nav_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("r6-def-lock.example"))
+                    {
+                        let _ = def_nav_tx.send(());
+                        return CdpPipeAction::Withhold;
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_def = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_def.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_def_id = RunId::parse(params["run_default_lock"].as_str().unwrap()).unwrap();
+    let (settings_def, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r6-def-lock.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_def = started_under(&run_def_id, &context, Some(settings_def)).await?;
+    let browser_def = browser_run(&run_def, &context);
+    sessions_def.reach(&browser_def, &context).await?;
+    let def_sid = super::session_id(&run_def_id, 1);
+
+    let def_source = saved_identity_resolved_source("r6-default-lock");
+    let (def_stalled_past_pause, def_close_ok) = {
+        let mut open_fut = Box::pin(sessions_def.open_held(
+            &browser_def,
+            &def_source,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            res = &mut open_fut => panic!("expected default warm-up to pause in Page.navigate: {res:?}"),
+            _ = def_nav_rx.recv() => {}
+        }
+        let lock_file = hold_saved_identities_lock(&context);
+        let mut close_fut = Box::pin(sessions_def.close(&def_sid, &context));
+        let mut close_result = None;
+        for _ in 0..5_000 {
+            if sessions_def.index.session(&def_sid).is_none() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = &mut close_fut => {
+                    close_result = Some(res);
+                    break;
+                }
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        }
+        assert!(
+            close_result.is_none(),
+            "default close must stay blocked on saved-identities.lock: {close_result:?}"
+        );
+        assert!(sessions_def.index.session(&def_sid).is_none());
+        let pause_fut = async {
+            run_def
+                .end
+                .end(runs::Ending::Stopped(StopReason::Pause))
+                .await;
+            let _ = context.runs().ended(run_def_id.clone()).await;
+        };
+        tokio::pin!(pause_fut);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut pause_fut => break,
+                res = &mut close_fut, if close_result.is_none() => {
+                    close_result = Some(res);
+                }
+            }
+        }
+        let stalled_past_pause = close_result.is_none();
+        drop(lock_file);
+        let final_res = match close_result {
+            Some(res) => res,
+            None => close_fut.await,
+        };
+        drop(open_fut);
+        (stalled_past_pause, final_res.is_ok())
+    };
+    drop(browser_def);
+    drop(sessions_def);
+    fake_def.shutdown();
+    let (def_resumed_rows, def_resumed_new_page_ok) =
+        resume_and_check_default_session(&run_def_id, &context).await?;
+
+    // 2. R6-B1 (`new_session` + `Sessions::close` blocked on
+    //    `saved-identities.lock` + concurrent `StopReason::Pause`):
+    //    `session_ended` must persist `mark_session_closed` (`closed = 1`)
+    //    BEFORE unindexing `open` or awaiting `release_saved_identity_pin()`,
+    //    so `StopReason::Pause` closing `run.state` never resurrects the
+    //    aborted non-default warm-up Session on `run.resume`.
+    save_test_identity(&context, "r6-new-lock", now, max_age).await;
+    let (new_nav_tx, mut new_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let fake_new = CertifiedFakeCdpWs::start_factory(move |_| {
+        let new_nav_tx = new_nav_tx.clone();
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("r6-new-lock.example"))
+                    {
+                        let _ = new_nav_tx.send(());
+                        return CdpPipeAction::Withhold;
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_new = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake_new.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_new_id = RunId::parse(params["run_new_lock"].as_str().unwrap()).unwrap();
+    let (settings_new, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r6-new-lock.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_new = started_under(&run_new_id, &context, Some(settings_new)).await?;
+    let new_sid = super::session_id(&run_new_id, 1);
+
+    let (new_stalled_past_pause, new_close_ok) = {
+        let mut open_fut = Box::pin(sessions_new.new_session(
+            NewSessionParams {
+                run_id: run_new_id.clone(),
+                source: Some(Some(SessionSource::SavedIdentity {
+                    name: "r6-new-lock".to_owned(),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut open_fut => panic!("expected new_session warm-up to pause in Page.navigate: {res:?}"),
+            _ = new_nav_rx.recv() => {}
+        }
+        let lock_file = hold_saved_identities_lock(&context);
+        let mut close_fut = Box::pin(sessions_new.close(&new_sid, &context));
+        let mut close_result = None;
+        for _ in 0..5_000 {
+            if sessions_new.index.session(&new_sid).is_none() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = &mut close_fut => {
+                    close_result = Some(res);
+                    break;
+                }
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        }
+        assert!(
+            close_result.is_none(),
+            "new_session close must stay blocked on saved-identities.lock: {close_result:?}"
+        );
+        assert!(sessions_new.index.session(&new_sid).is_none());
+        let pause_fut = async {
+            run_new
+                .end
+                .end(runs::Ending::Stopped(StopReason::Pause))
+                .await;
+            let _ = context.runs().ended(run_new_id.clone()).await;
+        };
+        tokio::pin!(pause_fut);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut pause_fut => break,
+                res = &mut close_fut, if close_result.is_none() => {
+                    close_result = Some(res);
+                }
+            }
+        }
+        let stalled_past_pause = close_result.is_none();
+        drop(lock_file);
+        let final_res = match close_result {
+            Some(res) => res,
+            None => close_fut.await,
+        };
+        drop(open_fut);
+        (stalled_past_pause, final_res.is_ok())
+    };
+    drop(sessions_new);
+    fake_new.shutdown();
+    let (new_db_closed, new_db_state_null, new_not_resurrected, new_resumed_closed) =
+        resume_and_check_non_default_session(&run_new_id, &context).await?;
+
+    // 3. R6-B1 (`Sessions::watch` -> `session_quit` spawned on `run.identity`
+    //    racing concurrent `StopReason::Pause` on BOTH `Opener::Default` and
+    //    `new_session` Borrowed Sessions): verifies no task-tracker deadlock
+    //    with `leave_with` / `run.owner().stop()` and clean persistence on
+    //    `run.resume`.
+    let (quit_def_nav_tx, mut quit_def_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (quit_def_close_tx, quit_def_close_rx) = std::sync::mpsc::channel::<()>();
+    let quit_def_close_rx = Arc::new(crate::sync::Mutex::new(quit_def_close_rx));
+    let fake_quit_def = CertifiedFakeCdpWs::start_factory(move |_| {
+        let quit_def_nav_tx = quit_def_nav_tx.clone();
+        let quit_def_close_rx = Arc::clone(&quit_def_close_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("r6-quit-def.example"))
+                    {
+                        let _ = quit_def_nav_tx.send(());
+                        let _ = quit_def_close_rx
+                            .lock()
+                            .recv_timeout(Duration::from_secs(5));
+                        return CdpPipeAction::Respond {
+                            messages: Vec::new(),
+                            close_transport: true,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_quit_def = Sessions::new(
+        (
+            Vec::new(),
+            Launcher::cdp_endpoint(fake_quit_def.url(), None),
+        ),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_quit_def_id = RunId::parse(params["run_quit_default"].as_str().unwrap()).unwrap();
+    let (settings_quit_def, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r6-quit-def.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_quit_def = started_under(&run_quit_def_id, &context, Some(settings_quit_def)).await?;
+    let browser_quit_def = browser_run(&run_quit_def, &context);
+    sessions_quit_def.reach(&browser_quit_def, &context).await?;
+    let quit_def_source = ResolvedSource {
+        opened: super::OpenedSource::Borrowed(super::BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: fake_quit_def.url().to_owned(),
+                headers: BTreeMap::new(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+                exclusive: false,
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+        }),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
+    };
+    {
+        let mut open_fut = Box::pin(sessions_quit_def.open_held(
+            &browser_quit_def,
+            &quit_def_source,
+            SessionPlans {
+                identity: &STANDARD,
+                emulation: &emulation,
+            },
+            Opener::Default,
+            &context,
+        ));
+        tokio::select! {
+            res = &mut open_fut => panic!("expected quit default warm-up to pause in Page.navigate: {res:?}"),
+            _ = quit_def_nav_rx.recv() => {}
+        }
+        // Trigger BrowserQuit and StopReason::Pause concurrently without waiting
+        // for teardown first so `watch` -> `run.identity.spawn(session_quit)`
+        // races `leave_with` / `run.owner().stop()` directly.
+        let _ = quit_def_close_tx.send(());
+        run_quit_def
+            .end
+            .end(runs::Ending::Stopped(StopReason::Pause))
+            .await;
+        let _ = context.runs().ended(run_quit_def_id.clone()).await;
+        drop(open_fut);
+    }
+    drop(browser_quit_def);
+    drop(sessions_quit_def);
+    fake_quit_def.shutdown();
+    let (quit_def_resumed_rows, quit_def_resumed_new_page_ok) =
+        resume_and_check_default_session(&run_quit_def_id, &context).await?;
+
+    let (quit_new_nav_tx, mut quit_new_nav_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (quit_new_close_tx, quit_new_close_rx) = std::sync::mpsc::channel::<()>();
+    let quit_new_close_rx = Arc::new(crate::sync::Mutex::new(quit_new_close_rx));
+    let fake_quit_new = CertifiedFakeCdpWs::start_factory(move |_| {
+        let quit_new_nav_tx = quit_new_nav_tx.clone();
+        let quit_new_close_rx = Arc::clone(&quit_new_close_rx);
+        (
+            CertifiedFakeCdp::new(),
+            Some(Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    if cmd.method == "Page.navigate"
+                        && cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| url.contains("r6-quit-new.example"))
+                    {
+                        let _ = quit_new_nav_tx.send(());
+                        let _ = quit_new_close_rx
+                            .lock()
+                            .recv_timeout(Duration::from_secs(5));
+                        return CdpPipeAction::Respond {
+                            messages: Vec::new(),
+                            close_transport: true,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                },
+            )),
+        )
+    })
+    .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions_quit_new = Sessions::new(
+        (
+            Vec::new(),
+            Launcher::cdp_endpoint(fake_quit_new.url(), None),
+        ),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let run_quit_new_id = RunId::parse(params["run_quit_new"].as_str().unwrap()).unwrap();
+    let (settings_quit_new, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "warm_up": { "urls": ["https://r6-quit-new.example/step"] } },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run_quit_new = started_under(&run_quit_new_id, &context, Some(settings_quit_new)).await?;
+    {
+        let mut open_fut = Box::pin(sessions_quit_new.new_session(
+            NewSessionParams {
+                run_id: run_quit_new_id.clone(),
+                source: Some(Some(SessionSource::CdpUrl {
+                    url: fake_quit_new.url().to_owned(),
+                    headers: None,
+                    domains: None,
+                    exclusive: Some(false),
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        tokio::select! {
+            res = &mut open_fut => panic!("expected quit new_session warm-up to pause in Page.navigate: {res:?}"),
+            _ = quit_new_nav_rx.recv() => {}
+        }
+        let _ = quit_new_close_tx.send(());
+        run_quit_new
+            .end
+            .end(runs::Ending::Stopped(StopReason::Pause))
+            .await;
+        let _ = context.runs().ended(run_quit_new_id.clone()).await;
+        drop(open_fut);
+    }
+    drop(sessions_quit_new);
+    fake_quit_new.shutdown();
+    let (quit_new_db_closed, quit_new_db_state_null, quit_new_not_resurrected, quit_new_closed) =
+        resume_and_check_non_default_session(&run_quit_new_id, &context).await?;
+
+    Ok(json!({
+        "def_stalled_past_pause": def_stalled_past_pause,
+        "def_close_ok": def_close_ok,
+        "def_resumed_rows": def_resumed_rows,
+        "def_resumed_new_page_ok": def_resumed_new_page_ok,
+        "new_stalled_past_pause": new_stalled_past_pause,
+        "new_close_ok": new_close_ok,
+        "new_db_closed": new_db_closed,
+        "new_db_state_null": new_db_state_null,
+        "new_not_resurrected": new_not_resurrected,
+        "new_resumed_closed": new_resumed_closed,
+        "quit_def_resumed_rows": quit_def_resumed_rows,
+        "quit_def_resumed_new_page_ok": quit_def_resumed_new_page_ok,
+        "quit_new_db_closed": quit_new_db_closed,
+        "quit_new_db_state_null": quit_new_db_state_null,
+        "quit_new_not_resurrected": quit_new_not_resurrected,
+        "quit_new_closed": quit_new_closed,
+    }))
+}
+
+#[test]
+fn warm_up_session_ended_blocked_on_saved_identity_lock_and_quit_persists_across_pause() {
+    let env = TestEnv::new();
+    let reply = call_live_threaded(
+        &env,
+        "test.warm_up_session_ended_lock_and_quit_during_pause",
+        json!({
+            "run_default_lock": "warm-r6-def-lock",
+            "run_new_lock": "warm-r6-new-lock",
+            "run_quit_default": "warm-r6-quit-def",
+            "run_quit_new": "warm-r6-quit-new",
+        }),
+    );
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "def_stalled_past_pause": true,
+            "def_close_ok": true,
+            "def_resumed_rows": 0,
+            "def_resumed_new_page_ok": true,
+            "new_stalled_past_pause": true,
+            "new_close_ok": true,
+            "new_db_closed": 1,
+            "new_db_state_null": 1,
+            "new_not_resurrected": true,
+            "new_resumed_closed": true,
+            "quit_def_resumed_rows": 0,
+            "quit_def_resumed_new_page_ok": true,
+            "quit_new_db_closed": 1,
+            "quit_new_db_state_null": 1,
+            "quit_new_not_resurrected": true,
+            "quit_new_closed": true,
+        }),
+        "{reply}"
     );
 }

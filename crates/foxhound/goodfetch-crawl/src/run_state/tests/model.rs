@@ -3028,6 +3028,166 @@ fn run_state_waiting_zero_budget_allows_undrawn_redraw() {
     assert_eq!(subject.crawl().state.undrawn(), 0);
 }
 
+/// Regression proof for B5: a Run-level Saved-identity crawl with
+/// `session.pool.max_size: 1`, `max_uses: 2`, and `reads_site_files: true`
+/// never lets the `site_files` transport draw evict the active browser Session
+/// (`session-1`) with `pool_full`; `session-1` is reused for 2 requests and
+/// rotates cleanly to `session-2` on request 3 (`max_uses`).
+///
+/// Covers: `story:8-236`, `setting:session.source`, `setting:session.pool.max_size`
+#[test]
+fn run_saved_identity_max_size_one_with_site_files_reuses_session_without_pool_full_eviction() {
+    use goodfetch_engine::governor::Governor;
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_fetch_tier::{HttpFrom, RunTier};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_session_pool::{Effect, PoolSettings};
+    use serde_json::json;
+
+    use crate::hooks::Hooks;
+    use crate::labels::Declared;
+    use crate::run_state::{AttemptSessions, Drawing};
+    use crate::tier_choice::ForcedWallTest;
+
+    let mut subject = Subject::new((Level::Batch, 64 * 1024), Bound::LOOSE, &[0, 1, 2]);
+    let mut sealed_count = 0;
+    loop {
+        let batch = subject.seal();
+        if batch.is_empty() {
+            break;
+        }
+        sealed_count += batch.len();
+    }
+    assert_eq!(sealed_count, 3);
+
+    let resolved = resolve(
+        &Layers {
+            run: Values::read(
+                SettingsLayer::Run,
+                json!({
+                    "session": {
+                        "source": { "kind": "saved_identity", "name": "alice" },
+                        "pool": { "max_size": 1, "max_uses": 2 }
+                    }
+                })
+                .as_object()
+                .unwrap(),
+                Product::Foxhound,
+            )
+            .unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let labels = Declared::none(&resolved);
+    let hooks = Hooks::of(
+        Vec::new(),
+        &resolved,
+        labels.hook_timeouts(),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let governor = Governor::unsampled();
+    let share = governor.join(1);
+    let pool_settings = PoolSettings::of(&resolved);
+    let drawing = Drawing {
+        labels: &labels,
+        settings: pool_settings,
+        run_tier: RunTier::Forced(FetchTier::Browser),
+        http_from: HttpFrom::Browser,
+        wall_test: ForcedWallTest::Off,
+        races: false,
+        hooks: &hooks,
+        reads_site_files: true,
+        wall: (subject.env.start_time(), 0),
+        places: &share,
+    };
+
+    let ids: Vec<String> = {
+        let conn = subject.reader();
+        let mut stmt = conn
+            .prepare("SELECT id FROM work_items ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut drawn_ids = Vec::new();
+    for id in ids {
+        let reserved = subject
+            .crawl()
+            .state
+            .reserve_analysis_leases(1, 1)
+            .pop()
+            .unwrap();
+        let leased = {
+            let crawl = subject.crawl.as_mut().unwrap();
+            subject
+                .runtime
+                .block_on(crawl.state.leasable(vec![(id, KEY.to_owned())]))
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let planned = subject.crawl().state.plan(&drawing, leased);
+        let Ok(drawn) = subject.crawl().state.draw(&drawing, planned, reserved) else {
+            panic!("draw succeeds");
+        };
+        assert!(
+            drawn.site_files.is_none(),
+            "site_files must not open a competing transport Session when PoolKey::Run max_size == 1"
+        );
+        drawn_ids.push(drawn.session.session.id.0.clone());
+        let wall = subject.env.start_time();
+        let (changes, _) = subject.crawl().state.settle_sessions(
+            AttemptSessions {
+                session: &drawn.session.session,
+                escalated: None,
+                transport: None,
+                site_files: None,
+                transport_answered: false,
+            },
+            &drawn.leased,
+            Effect::Success,
+            &pool_settings,
+            wall,
+        );
+        subject
+            .runtime
+            .block_on(
+                subject
+                    .crawl
+                    .as_ref()
+                    .unwrap()
+                    .writer
+                    .write(move |conn| changes.write(conn)),
+            )
+            .unwrap();
+    }
+
+    assert_eq!(drawn_ids, vec!["session-1", "session-1", "session-2"]);
+    let rows: Vec<(i64, Option<String>)> = {
+        let conn = subject.reader();
+        let mut stmt = conn
+            .prepare("SELECT position, retired_because FROM pool_sessions WHERE pool = '' ORDER BY position")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        rows,
+        vec![(1, Some("max_uses".to_owned())), (2, None)],
+        "expected session-1 retired only by max_uses (never pool_full): {rows:?}"
+    );
+    subject.close();
+}
+
 #[derive(Clone, Debug)]
 enum AllBodiesStep {
     TryLease { bodies: u64, keep: bool },

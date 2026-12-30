@@ -25,15 +25,15 @@ pub use batch::{
     StartBatch,
 };
 pub use crawl::{
-    AttemptRun, Crawl, CrawlContext, CrawlRun, Enqueue, EnqueueLinks, KeptResponse, ReadRecords,
-    ReadRejectedRecords, StartCrawl,
+    AttemptRun, Crawl, CrawlContext, CrawlRun, Enqueue, EnqueueLinks,
+    EnqueueLinksByClickingElements, KeptResponse, ReadRecords, ReadRejectedRecords, StartCrawl,
 };
 pub use export::{Export, ExportDataset, ExportStatic, StaticExport};
 pub use goodfetch_collie_client::blocking::{
     BlockingStartRunOutcome, Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect,
     EventIter, Exchange, HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator,
     Page, Query, RawCall, Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session,
-    Start, events, inspect_runs, start_selection, stop_runs,
+    Start, Waiter, events, inspect_runs, start_selection, stop_runs,
 };
 pub use hooks::{
     AfterResponseContext, BeforeRecordCommitContext, BeforeRequestContext, PageHookContext,

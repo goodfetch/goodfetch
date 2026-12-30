@@ -166,6 +166,7 @@ fn each_listened_event_is_the_catalogs(
         PageEventName::Crash,
         PageEventName::Close,
         PageEventName::Popup,
+        PageEventName::Download,
         PageEventName::FileChooser
     )]
     event: PageEventName,

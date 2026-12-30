@@ -8,7 +8,10 @@
 //! Provenance is a setting too, off by default (ticket #2448).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::{
@@ -208,6 +211,91 @@ fn resolve_local_ref<'schema>(root: &'schema Value, reference: &str) -> Option<&
 /// `site_preferences.purpose`'s values, in the catalog's order (ADR 0016).
 pub const PURPOSE_VALUES: &[&str] = &["search", "ai-input", "ai-train", "collect"];
 
+// One Purpose per choice of `site_preferences.purpose`.
+const _: () = assert!(PURPOSE_VALUES.len() == Purpose::ALL.len());
+
+/// What a run declares its results are for (`site_preferences.purpose`, ADR 0016).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Purpose {
+    /// The default, which no signal is judged against.
+    #[default]
+    Search,
+    /// Input to an AI model.
+    AiInput,
+    /// Training an AI model.
+    AiTrain,
+    /// Plain collection: text and data mining.
+    Collect,
+}
+
+impl Purpose {
+    /// Every Purpose, in the order the setting's choices list them
+    /// ([`PURPOSE_VALUES`]).
+    pub const ALL: [Self; 4] = [Self::Search, Self::AiInput, Self::AiTrain, Self::Collect];
+
+    /// The Purpose `site_preferences.purpose` names, as its choices spell
+    /// them.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        let at = PURPOSE_VALUES.iter().position(|value| *value == name)?;
+        Self::ALL.get(at).copied()
+    }
+
+    /// Its authoritative ADR 0016 kebab-case spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::AiInput => "ai-input",
+            Self::AiTrain => "ai-train",
+            Self::Collect => "collect",
+        }
+    }
+}
+
+impl fmt::Display for Purpose {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// What W3C `TDMRep`'s HTTP `tdm-reservation` header declares (`1` or `0`;
+/// ADRs 0016 and 0086).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TdmReservation {
+    /// Explicitly reserved (`tdm-reservation: 1`).
+    Reserved,
+    /// Explicitly not reserved (`tdm-reservation: 0`).
+    NotReserved,
+}
+
+/// Response-header Site preferences read from an HTTP response
+/// (`Content-Usage` and `tdm-reservation`; ADRs 0016 and 0086).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResponseSitePreferences {
+    /// Valid RFC 9651 lowercase `Content-Usage` dictionary preferences
+    /// (`true` for `y`, `false` for `n`), last valid value winning per key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content_usage: BTreeMap<String, bool>,
+    /// Valid W3C `TDMRep` `tdm-reservation` header value (`1` -> `reserved`,
+    /// `0` -> `not_reserved`), last valid value winning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub tdm_reservation: Option<TdmReservation>,
+}
+
+impl ResponseSitePreferences {
+    /// Whether neither `Content-Usage` nor `tdm-reservation` declared a valid
+    /// preference.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.content_usage.is_empty() && self.tdm_reservation.is_none()
+    }
+}
+
 fn search() -> Value {
     Value::String("search".to_owned())
 }
@@ -359,6 +447,55 @@ mod tests {
                 .iter()
                 .any(|path| path.rsplit('.').next() == Some("email")),
             "expected bounded traversal to find email: {found:?}"
+        );
+    }
+
+    #[test]
+    fn purpose_and_response_site_preferences_serialize_in_canonical_wire_form() {
+        use std::collections::BTreeMap;
+
+        use super::{PURPOSE_VALUES, Purpose, ResponseSitePreferences, TdmReservation};
+
+        for (purpose, expected) in Purpose::ALL.into_iter().zip(PURPOSE_VALUES.iter().copied()) {
+            assert_eq!(purpose.as_str(), expected);
+            assert_eq!(purpose.to_string(), expected);
+            assert_eq!(Purpose::named(expected), Some(purpose));
+            let serialized = serde_json::to_value(purpose).unwrap();
+            assert_eq!(serialized, json!(expected));
+            assert_eq!(
+                serde_json::from_value::<Purpose>(serialized).unwrap(),
+                purpose
+            );
+        }
+        assert_eq!(Purpose::named("unknown"), None);
+
+        let empty = ResponseSitePreferences::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+        let populated = ResponseSitePreferences {
+            content_usage: BTreeMap::from([
+                ("ai-use".to_owned(), false),
+                ("train-ai".to_owned(), true),
+            ]),
+            tdm_reservation: Some(TdmReservation::Reserved),
+        };
+        assert!(!populated.is_empty());
+        let wire = serde_json::to_value(&populated).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "content_usage": { "ai-use": false, "train-ai": true },
+                "tdm_reservation": "reserved",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ResponseSitePreferences>(wire).unwrap(),
+            populated
+        );
+        assert_eq!(
+            serde_json::to_value(TdmReservation::NotReserved).unwrap(),
+            json!("not_reserved")
         );
     }
 }

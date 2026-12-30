@@ -459,9 +459,17 @@ async function prepareStagingPath(
     }
     throw errorOf(kind, failureOf(error, mkdirAction), path, call);
   }
+  const random = randomBytes(6).toString("hex");
+  // Bound the hidden sibling name to <= 255 UTF-8 bytes (`NAME_MAX`) so long
+  // destination filenames never fail with `ENAMETOOLONG` (#3288).
+  // Overhead for `.` + `.` + 12 hex chars + `.partial` is 22 bytes.
+  const partialName =
+    Buffer.byteLength(name, "utf8") + 22 <= 255
+      ? `.${name}.${random}.partial`
+      : `.gf.${random}.partial`;
   return {
     target,
-    partial: join(folder, `.${name}.${randomBytes(6).toString("hex")}.partial`),
+    partial: join(folder, partialName),
   };
 }
 

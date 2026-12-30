@@ -57,6 +57,16 @@ export class Opened {
     };
   }
 
+  /** Removes a tracked value (for example, one rejected by a `waitForEvent` predicate). */
+  untrack(payload: unknown): void {
+    this.#values.delete(this.#idIn(payload));
+  }
+
+  /** Whether no opened values remain active. */
+  get isEmpty(): boolean {
+    return this.#values.size === 0;
+  }
+
   /** Whether `event` is one of an opened value's own. */
   takes(event: StreamedEvent): boolean {
     return event.event.startsWith(this.#prefix);

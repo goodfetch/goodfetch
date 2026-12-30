@@ -43,10 +43,11 @@ pub(crate) use error::not_registrable;
 pub(crate) use files::json_of_table;
 pub use files::{
     LOWEST_MINOR_KEY, MachineLayers, SettingsFiles, configuration, find_project,
-    fuzz_settings_file, operator_policy, policy_version, project_settings, rewrite, set,
+    fuzz_settings_file, operator_policy, policy_version, project_settings, remove, rewrite, set,
     user_configuration, user_configuration_with_members,
 };
 pub use hosts::HostEntry;
+pub use keys::arrived_in;
 pub(crate) use keys::fixed_keys;
 pub use resolve::{
     Effective, HostDefaults, Layers, Policy, Recipe, Resolved, RunRecipe, SettingValue, Unapplied,
@@ -59,7 +60,7 @@ pub use scopes::{
 pub(crate) use scopes::{split_connection_for_run, split_connection_for_staging};
 pub use values::{
     SessionSourcePolicy, Values, check_session_source, check_session_source_for_key,
-    check_session_source_policy, is_valid_html_attribute,
+    check_session_source_policy, is_valid_html_attribute, setting,
 };
 pub(crate) use values::{WidenedSourceDomains, by_entry, widened_source_domains};
 
@@ -98,7 +99,11 @@ struct Inner {
 struct Snapshot {
     /// The first read, for an engine that kept none before it was asked.
     first: tokio::sync::OnceCell<()>,
-    /// The reads begun and the one kept.
+    /// Monotonic read ticket counter, kept outside `kept` so starting a read
+    /// never fires a spurious `watch` notification before disk I/O publishes
+    /// the new snapshot.
+    begun: crate::sync::AtomicU64,
+    /// The latest published snapshot read.
     kept: tokio::sync::watch::Sender<Kept>,
 }
 
@@ -107,12 +112,34 @@ struct Snapshot {
 /// changed.
 #[derive(Default)]
 struct Kept {
-    /// The reads begun, each numbered in turn.
-    begun: u64,
     /// The number of the read kept, 0 for none.
     read: u64,
     /// What it read.
     machine: Option<Arc<MachineSettings>>,
+}
+
+/// Subscription to every update of the engine's machine settings snapshot
+/// (including local writes, Group-member replicated writes, and Run-admission
+/// reads), without firing the Lead Daemon's peer-replication broadcast.
+pub(crate) struct SnapshotUpdates(tokio::sync::watch::Receiver<Kept>);
+
+impl SnapshotUpdates {
+    /// Returns the latest kept machine settings snapshot (loading the initial
+    /// snapshot if none is kept yet) and marks that exact version seen
+    /// atomically so no concurrent update can be lost or spuriously
+    /// re-delivered.
+    pub(crate) async fn current(&mut self, settings: &Settings) -> Arc<MachineSettings> {
+        settings.ensure_initial_snapshot().await;
+        self.0
+            .borrow_and_update()
+            .machine
+            .clone()
+            .expect("invariant: ensure_initial_snapshot keeps a read before returning")
+    }
+
+    pub(crate) async fn changed(&mut self) -> Result<(), tokio::sync::watch::error::RecvError> {
+        self.0.changed().await
+    }
 }
 
 /// The machine's settings as one read of them found: its Operator policy
@@ -123,12 +150,25 @@ struct Kept {
 pub struct MachineSettings {
     layers: Result<MachineLayers, SettingsError>,
     resolved: Result<Resolved, SettingsError>,
+    /// Parsed Operator policy when `operator-policy.toml` itself parsed cleanly
+    /// (even if user configuration failed to parse or conflicted with it), so
+    /// Operator `[lock]` / `[cap]` bounds on `saved_identity.max_unused_age`
+    /// cannot be bypassed by a broken or conflicting user configuration.
+    operator_policy: Option<Policy>,
 }
 
 impl MachineSettings {
-    fn of(layers: Result<MachineLayers, SettingsError>, engine: Product) -> Self {
+    fn of(
+        layers: Result<MachineLayers, SettingsError>,
+        operator_policy: Option<Policy>,
+        engine: Product,
+    ) -> Self {
         let resolved = layers.clone().and_then(|machine| machine.resolve(engine));
-        Self { layers, resolved }
+        Self {
+            layers,
+            resolved,
+            operator_policy,
+        }
     }
 
     /// The layers read.
@@ -158,17 +198,38 @@ impl MachineSettings {
             .map_or_else(|_| crate::waits::Waits::catalog_defaults(), Resolved::waits)
     }
 
-    /// Configured `saved_identity.max_unused_age` from this snapshot's
-    /// resolved settings (default 30 days; `None` when cleared to `null`).
+    /// Effective `saved_identity.max_unused_age` from this snapshot (ADRs 0028,
+    /// 0035, 0098; #1047):
+    ///
+    /// - When machine settings resolve cleanly, returns the resolved duration
+    ///   (default 30 days, or `None` when cleared to `null`).
+    /// - When resolution fails (for example, broken `configuration.toml` or a
+    ///   user `clear` that conflicts with Operator policy) and
+    ///   `operator-policy.toml` itself parsed cleanly and locks or caps
+    ///   `saved_identity.max_unused_age`, enforces the Operator policy's bound.
+    /// - Otherwise (unreadable config with no Operator lock or cap on this
+    ///   key), returns `None` so broken configuration never silently deletes
+    ///   identities intended to be kept under `null`.
     pub(crate) fn saved_identity_max_unused_age(&self) -> Option<std::time::Duration> {
-        use goodfetch_protocol::page::identity::{
-            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
-        };
-        match self.resolved() {
-            Ok(resolved) => {
-                resolved.get::<Option<std::time::Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE)
+        use goodfetch_protocol::page::identity::SAVED_IDENTITY_MAX_UNUSED_AGE;
+        if let Ok(resolved) = self.resolved() {
+            return resolved.get::<Option<std::time::Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE);
+        }
+        self.operator_policy_saved_identity_bound()
+    }
+
+    fn operator_policy_saved_identity_bound(&self) -> Option<std::time::Duration> {
+        use goodfetch_protocol::page::identity::SAVED_IDENTITY_MAX_UNUSED_AGE;
+        let policy = self.operator_policy.as_ref()?;
+        let key = SAVED_IDENTITY_MAX_UNUSED_AGE.name;
+        let locked = policy.lock.get(key).and_then(Value::as_u64);
+        let capped = policy.cap.get(key).and_then(Value::as_u64);
+        match (locked, capped) {
+            (Some(lock_ms), Some(cap_ms)) => {
+                Some(std::time::Duration::from_millis(lock_ms.min(cap_ms)))
             }
-            Err(_) => Some(std::time::Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
+            (Some(ms), None) | (None, Some(ms)) => Some(std::time::Duration::from_millis(ms)),
+            (None, None) => None,
         }
     }
 
@@ -327,6 +388,7 @@ impl Settings {
             changes: tokio::sync::broadcast::Sender::new(32),
             snapshot: Snapshot {
                 first: tokio::sync::OnceCell::new(),
+                begun: crate::sync::AtomicU64::new(0),
                 kept: tokio::sync::watch::Sender::new(Kept::default()),
             },
         }))
@@ -359,6 +421,13 @@ impl Settings {
     /// push versioned updates to Group members, ADR 0055).
     pub fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.0.changes.subscribe()
+    }
+
+    /// Subscribes to every refresh of this engine's kept machine settings
+    /// snapshot (local writes, Group-member replicated cache writes, and
+    /// Run-admission refreshes).
+    pub(crate) fn subscribe_snapshot(&self) -> SnapshotUpdates {
+        SnapshotUpdates(self.0.snapshot.kept.subscribe())
     }
 
     /// Notifies subscribers that one of this engine's settings files changed.
@@ -502,6 +571,18 @@ impl Settings {
         self.read_blocking().layers.clone()
     }
 
+    async fn ensure_initial_snapshot(&self) {
+        let snapshot = &self.0.snapshot;
+        snapshot
+            .first
+            .get_or_init(|| async {
+                if snapshot.kept.borrow().machine.is_none() {
+                    self.refresh().await;
+                }
+            })
+            .await;
+    }
+
     /// The engine's snapshot of the machine's settings: read on the first
     /// call, as the engine starts, unless a read of the machine's layers
     /// kept one before; the one kept after. It reads no file once kept
@@ -513,21 +594,14 @@ impl Settings {
     ///
     /// Dropping the future leaves a read begun to finish on its own.
     pub async fn snapshot(&self) -> Arc<MachineSettings> {
-        let snapshot = &self.0.snapshot;
-        snapshot
-            .first
-            .get_or_init(|| async {
-                if snapshot.kept.borrow().machine.is_none() {
-                    self.refresh().await;
-                }
-            })
-            .await;
-        snapshot
+        self.ensure_initial_snapshot().await;
+        self.0
+            .snapshot
             .kept
             .borrow()
             .machine
             .clone()
-            .expect("invariant: the first call keeps a read before it answers")
+            .expect("invariant: ensure_initial_snapshot keeps a read before returning")
     }
 
     /// Returns the currently kept machine settings snapshot without I/O, or
@@ -600,18 +674,23 @@ impl Settings {
     /// assigned to this read alongside the loaded layers. Blocking.
     fn read_blocking_with_read(&self) -> (Arc<MachineSettings>, u64) {
         self.0.work.count(Row::ConfigurationReads);
+        let ticket = self
+            .0
+            .snapshot
+            .begun
+            .fetch_add(1, crate::sync::Ordering::Relaxed)
+            + 1;
         let kept = &self.0.snapshot.kept;
-        let mut ticket = 0;
-        kept.send_modify(|kept| {
-            kept.begun += 1;
-            ticket = kept.begun;
-        });
         let member = self.group_member();
-        let loaded = match member.as_deref() {
-            Some(member) => self.0.files.load_for(self.0.product, Some(member)),
-            None => self.0.files.load(self.0.product),
+        let (loaded, parsed_policy) = if let Some(member) = member.as_deref() {
+            self.0.files.load_for_snapshot(self.0.product, Some(member))
+        } else {
+            let stored = self.0.files.stored_group_member();
+            self.0
+                .files
+                .load_for_snapshot(self.0.product, stored.as_deref())
         };
-        let machine = Arc::new(MachineSettings::of(loaded, self.0.product));
+        let machine = Arc::new(MachineSettings::of(loaded, parsed_policy, self.0.product));
         kept.send_if_modified(|kept| {
             let later = ticket > kept.read;
             if later {
@@ -903,22 +982,6 @@ impl RunSettings {
         let project = self.project.as_ref()?;
         nested(&project.settings, key).map(|_| project.path.as_str())
     }
-}
-
-/// The catalog's setting named `name`, for a name read from a layer's
-/// values or a request; code that knows its key names the constant.
-pub fn setting(name: &str) -> Option<&'static goodfetch_protocol::catalog::Setting> {
-    keys::find(name).map(|found| found.setting)
-}
-
-/// The smallest Product that honours the setting named `name`.
-fn setting_product(name: &str) -> Product {
-    keys::find(name).map_or(Product::Collie, |found| found.product)
-}
-
-/// The protocol version that added the setting `key`, when one has it.
-pub fn arrived_in(key: &str) -> Option<goodfetch_protocol::catalog::ProtocolVersion> {
-    keys::find(key).map(|found| found.setting.arrived_in)
 }
 
 /// The value of `key` in `settings`, nested as a file nests it, or written

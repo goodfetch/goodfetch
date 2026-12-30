@@ -32,14 +32,21 @@ from goodfetch_collie_client.generated.models import (
 )
 from goodfetch_collie_client.portal import THREAD_NAME
 from goodfetch_foxhound import (
+    AbortedDiscoveryRequest,
     AsyncCrawl,
     AsyncCrawlContext,
     Crawl,
     CrawlContext,
+    DiscoveryClickRefusal,
+    EnqueuedLinksByClickingElements,
     seed,
 )
 from goodfetch_foxhound.crawl_run import handler_failed
-from goodfetch_foxhound.generated.errors import PayloadInvalidError
+from goodfetch_foxhound.generated.errors import (
+    BrowserRequiredError,
+    LabelUnknownError,
+    PayloadInvalidError,
+)
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_test_support import Finished, play_script, protocol_counts
 
@@ -2284,3 +2291,717 @@ def test_async_crawl_run_is_garbage_collected_without_registry_cycle() -> None:
     gc.collect()
     gc.collect()
     assert ref() is None, "AsyncCrawlRun leaked after frame exit + gc.collect()"
+
+
+class _DocTierLocatorsEngine(ByteStream):
+    """In-memory engine serving `http` and `browser` locator + `page.read` calls."""
+
+    def __init__(self, run_id: str) -> None:
+        self._run_id = run_id
+        self._incoming: list[bytes] = []
+        self._buffer = b""
+        self._ready = anyio.Event()
+        self._closed = False
+        self.seen_calls: list[tuple[str, dict[str, object]]] = []
+        self.pushed_by_tier: dict[str, list[dict[str, object]]] = {}
+        self.replies: dict[str, dict[str, object]] = {}
+        self.handled = anyio.Event()
+
+    def _push(self, message: dict[str, object]) -> None:
+        self._incoming.append(f"{json.dumps(message)}\n".encode())
+        self._ready.set()
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        while not self._incoming:
+            if self._closed:
+                raise anyio.EndOfStream
+            self._ready = anyio.Event()
+            await self._ready.wait()
+        return self._incoming.pop(0)
+
+    async def send(self, item: bytes | bytearray | memoryview) -> None:
+        self._buffer += bytes(item)
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            if not line.strip():
+                continue
+            parsed: dict[str, object] = json.loads(line)
+            msg_id = parsed.get("id")
+            method = parsed.get("method")
+            params = parsed.get("params")
+            params_dict: dict[str, object] = (
+                cast("dict[str, object]", params) if isinstance(params, dict) else {}
+            )
+            if isinstance(method, str):
+                self.seen_calls.append((method, params_dict))
+                if method == "hello":
+                    self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "protocol_version": "0.1",
+                                "product": "foxhound",
+                                "product_version": "0.0.0",
+                                "engine_instance": "inst",
+                            },
+                        }
+                    )
+                elif method == "crawl.start":
+                    self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "run_id": self._run_id,
+                                "lifecycle": "running",
+                                "needs": "foxhound",
+                                "started_as": "new",
+                            },
+                        }
+                    )
+                    for req_id, tier, page_id in (
+                        ("req-http", "http", "page-http"),
+                        ("req-browser", "browser", "page-browser"),
+                    ):
+                        self._push(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": f"srv-{req_id}",
+                                "method": "crawl_request.handle",
+                                "params": {
+                                    "run_id": self._run_id,
+                                    "crawl_request": {
+                                        "id": req_id,
+                                        "url": "https://sitemap-seed.test/books/1",
+                                        "label": "book",
+                                        "method": "GET",
+                                        "depth": 0,
+                                    },
+                                    "attempt": 1,
+                                    "lease_epoch": 1,
+                                    "page_id": page_id,
+                                    "session": {
+                                        "id": "session-1",
+                                        "proxy_tier": "none",
+                                        "revalidate": False,
+                                    },
+                                    "tier": tier,
+                                    "response": {
+                                        "url": "https://sitemap-seed.test/books/1",
+                                        "status": 200,
+                                        "status_text": "OK",
+                                        "headers": {"content-type": "text/html"},
+                                        "encoding": "UTF-8",
+                                        "request_id": f"doc-{req_id}",
+                                        "from_service_worker": False,
+                                        "redirect_chain": [],
+                                    },
+                                },
+                            }
+                        )
+                elif method == "locator.count":
+                    self._push({"jsonrpc": "2.0", "id": msg_id, "result": {"count": 1}})
+                elif method == "locator.is_visible":
+                    self._push(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": {"value": True}}
+                    )
+                elif method == "locator.is_hidden":
+                    self._push(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": {"value": False}}
+                    )
+                elif method == "page.read":
+                    self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "values": {"title": "The Monograph"},
+                                "value_transforms": {},
+                                "unread": [],
+                            },
+                        }
+                    )
+                elif method == "crawl_request.push":
+                    req_id = str(params_dict.get("crawl_request_id", ""))
+                    tier = "http" if req_id == "req-http" else "browser"
+                    records = params_dict.get("records")
+                    self.pushed_by_tier[tier] = (
+                        list(cast("list[dict[str, object]]", records))
+                        if isinstance(records, list)
+                        else []
+                    )
+                    self._push({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+                else:
+                    self._push({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            elif isinstance(msg_id, str) and msg_id.startswith("srv-"):
+                self.replies[msg_id] = parsed
+                if len(self.replies) == 2:
+                    self.handled.set()
+
+    async def send_eof(self) -> None:
+        self._closed = True
+        self._ready.set()
+
+    async def aclose(self) -> None:
+        self._closed = True
+        self._ready.set()
+
+
+@pytest.mark.covers("story:11-1026", "story:11-1027")
+@pytest.mark.anyio
+async def test_same_handler_uses_locators_and_page_read_on_http_and_browser() -> None:
+    """Same handler runs `get_by_role`, `get_by_text`, and `page.read` on both tiers."""
+    engine = _DocTierLocatorsEngine("run-1474-py")
+    crawl = AsyncCrawl()
+    book = crawl.label("book")
+    books = crawl.dataset("books")
+
+    @crawl.handle(book)
+    async def read_book(ctx: AsyncCrawlContext[None]) -> None:
+        heading = ctx.page.get_by_role("heading", level=1)
+        count = await heading.count()
+        visible = await heading.is_visible()
+        hidden = await heading.is_hidden()
+        read = await ctx.page.read({"title": _css("h1.title")})
+        title = _text(read, "title")
+        text_visible = await ctx.page.get_by_text(title, exact=True).is_visible()
+        record: JSONObject = {
+            "title": title,
+            "heading_count": count,
+            "heading_visible": visible,
+            "heading_hidden": hidden,
+            "text_visible": text_visible,
+        }
+        await ctx.push(books, record)
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(
+        crawl,
+        seeds=[seed("https://sitemap-seed.test/books/1", book)],
+        run_id="run-1474-py",
+    )
+    with anyio.fail_after(WAIT_SECONDS):
+        await engine.handled.wait()
+    await run.close()
+    await foxhound.close()
+
+    assert engine.pushed_by_tier["http"] == engine.pushed_by_tier["browser"]
+    assert engine.pushed_by_tier["http"] == [
+        {
+            "title": "The Monograph",
+            "heading_count": 1,
+            "heading_visible": True,
+            "heading_hidden": False,
+            "text_visible": True,
+        }
+    ]
+    assert [m for m, _ in engine.seen_calls if m == "run.start"] == []
+    assert sorted(
+        (params for method, params in engine.seen_calls if method == "locator.count"),
+        key=lambda item: str(cast("dict[str, object]", item["locator"])["page_id"]),
+    ) == [
+        {
+            "locator": {
+                "page_id": "page-browser",
+                "selector": "",
+                "by": {"kind": "role", "role": "heading", "level": 1},
+            }
+        },
+        {
+            "locator": {
+                "page_id": "page-http",
+                "selector": "",
+                "by": {"kind": "role", "role": "heading", "level": 1},
+            }
+        },
+    ]
+
+
+class _ClickDiscoveryEngine(ByteStream):
+    """In-memory engine exercising click discovery and escalation."""
+
+    def __init__(self, run_id: str, *, mode: str) -> None:
+        self._run_id = run_id
+        self._mode = mode
+        self._queue: list[bytes] = []
+        self._ready = anyio.Event()
+        self._closed = False
+        self._buffer = ""
+        self.seen_calls: list[tuple[str, dict[str, object]]] = []
+        self.replies: dict[str, dict[str, object]] = {}
+        self.handled = anyio.Event()
+
+    def _push(self, message: dict[str, object]) -> None:
+        self._queue.append(f"{json.dumps(message)}\n".encode())
+        self._ready.set()
+
+    def _deliver(
+        self,
+        srv_id: str,
+        req_id: str,
+        label: str,
+        tier: str,
+        page_id: str,
+        lease_epoch: int,
+    ) -> None:
+        self._push(
+            {
+                "jsonrpc": "2.0",
+                "id": srv_id,
+                "method": "crawl_request.handle",
+                "params": {
+                    "run_id": self._run_id,
+                    "crawl_request": {
+                        "id": req_id,
+                        "url": "https://shop.test/page",
+                        "label": label,
+                        "method": "GET",
+                        "depth": 0,
+                    },
+                    "attempt": 1,
+                    "lease_epoch": lease_epoch,
+                    "page_id": page_id,
+                    "session": {
+                        "id": "session-1",
+                        "proxy_tier": "none",
+                        "revalidate": False,
+                    },
+                    "tier": tier,
+                    "response": {
+                        "url": "https://shop.test/page",
+                        "status": 200,
+                        "status_text": "OK",
+                        "headers": {"content-type": "text/html"},
+                        "encoding": "UTF-8",
+                        "request_id": f"doc-{srv_id}",
+                        "from_service_worker": False,
+                        "redirect_chain": [],
+                    },
+                },
+            }
+        )
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        while not self._queue:
+            if self._closed:
+                raise anyio.EndOfStream
+            self._ready = anyio.Event()
+            await self._ready.wait()
+        return self._queue.pop(0)
+
+    async def send(self, item: bytes) -> None:
+        self._buffer += item.decode("utf-8")
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            if not line.strip():
+                continue
+            parsed: dict[str, object] = json.loads(line)
+            msg_id = parsed.get("id")
+            method = parsed.get("method")
+            params = parsed.get("params")
+            params_dict: dict[str, object] = (
+                cast("dict[str, object]", params) if isinstance(params, dict) else {}
+            )
+            if isinstance(method, str):
+                self.seen_calls.append((method, params_dict))
+                if method == "hello":
+                    self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "protocol_version": "0.1",
+                                "product": "foxhound",
+                                "product_version": "0.0.0",
+                                "engine_instance": "inst",
+                            },
+                        }
+                    )
+                elif method == "crawl.start":
+                    self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "run_id": self._run_id,
+                                "lifecycle": "running",
+                                "needs": "foxhound",
+                                "started_as": "new",
+                            },
+                        }
+                    )
+                    if self._mode == "click":
+                        self._deliver(
+                            "srv-browser",
+                            "req-browser",
+                            "home",
+                            "browser",
+                            "page-browser",
+                            1,
+                        )
+                    else:
+                        self._deliver(
+                            "srv-auto-http",
+                            "req-auto",
+                            "auto_label",
+                            "http",
+                            "page-auto-http",
+                            1,
+                        )
+                        self._deliver(
+                            "srv-forced-http",
+                            "req-forced",
+                            "forced_label",
+                            "http",
+                            "page-forced-http",
+                            1,
+                        )
+                        self._deliver(
+                            "srv-open-tier",
+                            "req-open",
+                            "open_label",
+                            "custom_tier",
+                            "page-open",
+                            1,
+                        )
+                elif method == "locator.count":
+                    self._push({"jsonrpc": "2.0", "id": msg_id, "result": {"count": 2}})
+                elif method == "locator.is_visible":
+                    self._push(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": {"value": True}}
+                    )
+                elif method == "page.request":
+                    self._push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "url": "https://shop.test/api/status",
+                                "status": 200,
+                                "status_text": "OK",
+                                "headers": {"content-type": "application/json"},
+                                "encoding": "UTF-8",
+                                "request_id": "sub-1",
+                                "from_service_worker": False,
+                                "redirect_chain": [],
+                            },
+                        }
+                    )
+                elif method == "crawl_request.enqueue_links_by_clicking_elements":
+                    locator_raw = params_dict.get("locator")
+                    page_id = (
+                        cast("dict[str, object]", locator_raw).get("page_id")
+                        if isinstance(locator_raw, dict)
+                        else None
+                    )
+                    click_op = "crawl_request.enqueue_links_by_clicking_elements"
+                    if page_id == "page-auto-http":
+                        self._push(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "escalated to browser",
+                                    "data": {
+                                        "code": "attempt_ended",
+                                        "group": "program",
+                                        "retryable": False,
+                                        "reason": "escalated",
+                                        "call": click_op,
+                                        "tier": "http",
+                                    },
+                                },
+                            }
+                        )
+                    elif page_id == "page-forced-http":
+                        fix = "`fetch.tier: auto` or `fetch.tier: browser`"
+                        self._push(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "browser required",
+                                    "data": {
+                                        "code": "browser_required",
+                                        "group": "program",
+                                        "retryable": False,
+                                        "key": "fetch.tier",
+                                        "tier": "http",
+                                        "label": "forced_label",
+                                        "call": click_op,
+                                        "fix": fix,
+                                    },
+                                },
+                            }
+                        )
+                    else:
+                        self._push(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "links": [
+                                        {
+                                            "kind": "added",
+                                            "id": "cr-1",
+                                            "url": "https://shop.test/item/1",
+                                        }
+                                    ],
+                                    "aborted": [
+                                        {
+                                            "kind": "unsafe_request_aborted",
+                                            "method": "POST",
+                                            "url": "https://shop.test/place-order",
+                                        }
+                                    ],
+                                    "refused": [
+                                        {
+                                            "index": 2,
+                                            "code": "deadline_exceeded",
+                                            "message": "element disabled",
+                                        }
+                                    ],
+                                },
+                            }
+                        )
+                else:
+                    self._push({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            elif isinstance(msg_id, str) and msg_id.startswith("srv-"):
+                self.replies[msg_id] = parsed
+                if self._mode == "click":
+                    self.handled.set()
+                else:
+                    if msg_id == "srv-auto-http":
+                        self._deliver(
+                            "srv-auto-browser",
+                            "req-auto",
+                            "auto_label",
+                            "browser",
+                            "page-auto-browser",
+                            2,
+                        )
+                    if len(self.replies) == 4:
+                        self.handled.set()
+
+    async def send_eof(self) -> None:
+        self._closed = True
+        self._ready.set()
+
+    async def aclose(self) -> None:
+        self._closed = True
+        self._ready.set()
+
+
+@pytest.mark.covers(
+    "story:11-1028", "operation:crawl_request.enqueue_links_by_clicking_elements"
+)
+@pytest.mark.anyio
+async def test_async_enqueue_links_by_clicking_elements_and_validation() -> None:
+    """Async `enqueue_links_by_clicking_elements` sends payload/options and checks."""
+    other_crawl = AsyncCrawl()
+    foreign = other_crawl.label("foreign")
+
+    engine = _ClickDiscoveryEngine("run-1475-click-async", mode="click")
+    crawl = AsyncCrawl()
+    home = crawl.label("home")
+    item = crawl.label(
+        "item",
+        payload={
+            "type": "object",
+            "properties": {"source": {"type": "string"}},
+            "required": ["source"],
+        },
+    )
+    observed: list[EnqueuedLinksByClickingElements] = []
+    errors: list[Exception] = []
+
+    @crawl.handle(home)
+    async def handle_home(ctx: AsyncCrawlContext[None]) -> None:
+        buttons = ctx.page.locator("button.nav")
+        with pytest.raises(LabelUnknownError) as unknown:
+            await ctx.enqueue_links_by_clicking_elements(buttons, foreign)
+        errors.append(unknown.value)
+        with pytest.raises(PayloadInvalidError) as invalid:
+            await ctx.enqueue_links_by_clicking_elements(
+                buttons, item, {"source": float("nan")}
+            )
+        errors.append(invalid.value)
+        result = await ctx.enqueue_links_by_clicking_elements(
+            buttons,
+            item,
+            {"source": "click"},
+            include=["/item/*"],
+            exclude=["/item/excluded"],
+            limit=5,
+            priority=3,
+        )
+        observed.append(result)
+
+    @crawl.handle(item)
+    async def handle_item(ctx: AsyncCrawlContext[JSONObject]) -> None:
+        del ctx
+
+    del handle_home, handle_item
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(
+        crawl,
+        seeds=[seed("https://shop.test/page", home)],
+        run_id="run-1475-click-async",
+    )
+    with anyio.fail_after(WAIT_SECONDS):
+        await engine.handled.wait()
+    await run.close()
+    await foxhound.close()
+
+    assert len(errors) == 2
+    assert len(observed) == 1
+    result = observed[0]
+    assert isinstance(result, EnqueuedLinksByClickingElements)
+    assert len(result.links) == 1
+    assert result.aborted is not None and len(result.aborted) == 1
+    assert isinstance(result.aborted[0], AbortedDiscoveryRequest)
+    assert result.aborted[0].root.kind == "unsafe_request_aborted"
+    assert result.aborted[0].root.method == "POST"
+    assert result.aborted[0].root.url == "https://shop.test/place-order"
+    assert result.refused is not None and len(result.refused) == 1
+    assert isinstance(result.refused[0], DiscoveryClickRefusal)
+    assert result.refused[0].index == 2
+    assert [
+        params
+        for method, params in engine.seen_calls
+        if method == "crawl_request.enqueue_links_by_clicking_elements"
+    ] == [
+        {
+            "run_id": "run-1475-click-async",
+            "crawl_request_id": "req-browser",
+            "lease_epoch": 1,
+            "locator": {"page_id": "page-browser", "selector": "button.nav"},
+            "label": "item",
+            "payload": {"source": "click"},
+            "include": ["/item/*"],
+            "exclude": ["/item/excluded"],
+            "limit": 5,
+            "priority": 3,
+        }
+    ]
+
+
+@pytest.mark.covers(
+    "story:11-1028", "operation:crawl_request.enqueue_links_by_clicking_elements"
+)
+def test_sync_enqueue_links_by_clicking_elements() -> None:
+    """Sync `enqueue_links_by_clicking_elements` mirrors async behavior."""
+    engine = _ClickDiscoveryEngine("run-1475-click-sync", mode="click")
+    crawl = Crawl()
+    home = crawl.label("home")
+    found = crawl.label("found")
+    done = threading.Event()
+    observed: list[EnqueuedLinksByClickingElements] = []
+
+    @crawl.handle(home)
+    def handle_home(ctx: CrawlContext[None]) -> None:
+        result = ctx.enqueue_links_by_clicking_elements(
+            ctx.page.locator("button.nav"),
+            found,
+            include=["/item/*"],
+            limit=3,
+            priority=2,
+        )
+        observed.append(result)
+        done.set()
+
+    @crawl.handle(found)
+    def handle_found(ctx: CrawlContext[None]) -> None:
+        del ctx
+
+    del handle_home, handle_found
+
+    foxhound = connect_over(engine)
+    run = foxhound.start_crawl(
+        crawl,
+        seeds=[seed("https://shop.test/page", home)],
+        run_id="run-1475-click-sync",
+    )
+    assert done.wait(timeout=WAIT_SECONDS)
+    run.close()
+    foxhound.close()
+
+    assert len(observed) == 1
+    assert observed[0].aborted is not None
+    assert observed[0].aborted[0].root.method == "POST"
+
+
+@pytest.mark.covers(
+    "story:11-1028", "operation:crawl_request.enqueue_links_by_clicking_elements"
+)
+@pytest.mark.anyio
+async def test_escalation_browser_required_open_tier_and_questions_on_http() -> None:
+    """Auto escalates with attempt unchanged; forced http fails `browser_required`."""
+    engine = _ClickDiscoveryEngine("run-1475-esc-py", mode="escalation")
+    crawl = AsyncCrawl()
+    auto_label = crawl.label("auto_label")
+    forced_label = crawl.label("forced_label")
+    open_label = crawl.label("open_label")
+    found = crawl.label("found")
+
+    auto_seen: list[tuple[str, int]] = []
+    forced_errors: list[BrowserRequiredError] = []
+    open_tiers: list[str] = []
+    http_answers: list[tuple[int, bool, int]] = []
+
+    @crawl.handle(auto_label)
+    async def handle_auto(ctx: AsyncCrawlContext[None]) -> None:
+        auto_seen.append((ctx.tier(), ctx.request.attempt))
+        await ctx.enqueue_links_by_clicking_elements(ctx.page.locator("button"), found)
+
+    @crawl.handle(forced_label)
+    async def handle_forced(ctx: AsyncCrawlContext[None]) -> None:
+        count = await ctx.page.locator("button").count()
+        visible = await ctx.page.locator("button").is_visible()
+        sub = await ctx.page.request("https://shop.test/api/status")
+        http_answers.append((count, visible, sub.status))
+        try:
+            await ctx.enqueue_links_by_clicking_elements(
+                ctx.page.locator("button"), found
+            )
+        except BrowserRequiredError as error:
+            forced_errors.append(error)
+            raise
+
+    @crawl.handle(open_label)
+    async def handle_open(ctx: AsyncCrawlContext[None]) -> None:
+        open_tiers.append(ctx.tier())
+
+    @crawl.handle(found)
+    async def handle_found(ctx: AsyncCrawlContext[None]) -> None:
+        del ctx
+
+    del handle_auto, handle_forced, handle_open, handle_found
+
+    foxhound = await async_connect_over(engine)
+    run = await foxhound.start_crawl(
+        crawl,
+        seeds=[seed("https://shop.test/page", auto_label)],
+        run_id="run-1475-esc-py",
+    )
+    with anyio.fail_after(WAIT_SECONDS):
+        await engine.handled.wait()
+    await run.close()
+    await foxhound.close()
+
+    assert auto_seen == [("http", 1), ("browser", 1)]
+    assert http_answers == [(2, True, 200)]
+    assert open_tiers == ["custom_tier"]
+    assert len(forced_errors) == 1
+    assert forced_errors[0].typed_details is not None
+    assert forced_errors[0].typed_details.tier == "http"
+    assert forced_errors[0].typed_details.label == "forced_label"
+    assert forced_errors[0].typed_details.key == "fetch.tier"
+    assert forced_errors[0].fix is not None
+    assert "fetch.tier" in forced_errors[0].fix

@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 use crate::access_mode::{self, BrowserFamily, SessionIdentityPlan, SessionSettings};
 use crate::browser_run::BrowserRun;
 use crate::emulation::{self, SessionEmulation};
+use crate::page_value::HeldPlace;
 use crate::sessions::lifecycle::Source;
 use crate::sessions::{BorrowedTarget, ResolvedSource};
 
@@ -54,10 +55,18 @@ pub(in crate::sessions) enum Opener {
         address_ordinal: Option<u64>,
         proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
         local_cdp: Option<String>,
+        place: HeldPlace,
     },
 }
 
 impl Opener {
+    pub(super) fn held_place(&self) -> HeldPlace {
+        match self {
+            Self::Pool { place, .. } => place.clone(),
+            Self::Default => HeldPlace::default(),
+        }
+    }
+
     pub(super) fn proxy_kind(&self) -> Option<goodfetch_protocol::page::proxy::ProxyKind> {
         match self {
             Self::Pool { proxy_kind, .. } => *proxy_kind,

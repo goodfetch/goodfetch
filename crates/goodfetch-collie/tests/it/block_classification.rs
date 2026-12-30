@@ -19,6 +19,7 @@ use crate::endpoint::audit_entries;
 use crate::page::{opened, started_with};
 
 mod challenge_ladder;
+mod challenge_learning_and_conditions;
 mod paywall_redirect;
 
 const SEED: u64 = 857;

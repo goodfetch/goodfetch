@@ -8,14 +8,16 @@
 //! refused at once. Of those it serves, a document tier answers, besides
 //! `page.formats`, which the page crate reads from the document:
 //!
-//! - `locator.wait_for` and `locator.wait_for_count` when the document
-//!   already meets them, its CSS selector matched against the document's
-//!   own markup, `visible` and `hidden` as the markup shows the element
-//!   (the `markup` module); `page.wait_for_url` when the page's URL already
+//! - `locator.count`, `locator.is_visible` and `locator.is_hidden` from the
+//!   document's kept tree without escalating across CSS, `XPath`, `getBy*`,
+//!   and composed steps (`locator` and `markup` modules); `locator.wait_for`
+//!   and `locator.wait_for_count` when the document already meets them,
+//!   `visible`, `hidden`, and `enabled` as the markup shows the element
+//!   (`markup` module); `page.wait_for_url` when the page's URL already
 //!   matches; `page.wait_for_load_state` at once. A document with a
-//!   declarative shadow root, whose matches the markup alone does not
-//!   give, and a wait the document does not meet escalate, a static
-//!   document never changing;
+//!   declarative shadow root, whose matches the markup alone does not give, a
+//!   frame-scoped locator, and a wait the document does not meet escalate, a
+//!   static document never changing;
 //! - `page.goto`, `page.reload`, `page.go_back` and `page.go_forward`,
 //!   fetched over the same tier through the gate (the `navigation`
 //!   module);
@@ -53,13 +55,14 @@ use std::sync::Arc;
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row as CountedRow};
 use goodfetch_engine::{CallError, ReadParams};
 use goodfetch_extractor::fields::Fields;
+use goodfetch_page::locator::{LocatorRef, render as render_locator};
 use goodfetch_page::page_value::ServedDocument;
 use goodfetch_page::url_pattern::UrlPattern;
-use goodfetch_protocol::connection::CLOSED;
+use goodfetch_protocol::connection::{CLOSED, Form};
 use goodfetch_protocol::foxhound::fetch::{RESPONSE_NOT_DOCUMENT, ResponseNotDocumentDetails};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::events::{
-    PAGE_WAIT_FOR_REQUEST_FINISHED, RESPONSE_BODY, ResponseBodyParams, WaitForRequestFinishedParams,
+    PAGE_WAIT_FOR_REQUEST_FINISHED, RESPONSE_BODY, ResponseBodyParams,
 };
 use goodfetch_protocol::page::read::{PAGE_READ, PageRead, PageReadParams};
 use goodfetch_protocol::page::request::{PAGE_REQUEST, PageRequestParams};
@@ -69,31 +72,32 @@ use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, PageCloseParams};
 use goodfetch_protocol::page::waits::{
     Count, Counted, ElementState, LOCATOR_WAIT_FOR, LOCATOR_WAIT_FOR_COUNT, LocatorWaitForParams,
     PAGE_WAIT_FOR_LOAD_STATE, PAGE_WAIT_FOR_REQUEST, PAGE_WAIT_FOR_RESPONSE, PAGE_WAIT_FOR_URL,
-    Reached, WaitForCountParams, WaitForExchangeParams, WaitForLoadStateParams, WaitForUrlParams,
+    Reached, WaitForCountParams, WaitForLoadStateParams, WaitForUrlParams,
 };
 use goodfetch_protocol::page::{
-    FormatsParams, GotoParams, PAGE_CONTENT, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD,
-    PAGE_GOTO, PAGE_RELOAD, PageId,
+    FormatsParams, GotoParams, LOCATOR_COUNT, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, Locator,
+    LocatorBool, LocatorQueryParams, PAGE_CONTENT, PAGE_FORMATS, PAGE_GO_BACK, PAGE_GO_FORWARD,
+    PAGE_GOTO, PAGE_RELOAD, PageId, TARGET_NOT_UNIQUE, TargetMatch, TargetNotUniqueDetails,
 };
 use serde::Serialize;
 use serde_json::value::RawValue;
 use url::Url;
 
-use super::provenance::page_response;
+use super::locator::{CompiledQuery, VisibilityMode, describe_element};
 use super::selected_doc;
-use super::served::{
-    BrowserCallParts, BrowserRead, LightCall, PageCall, Served as ServedState, ServedPage,
-};
+use super::served::{BrowserCallParts, BrowserRead, PageCall, Served as ServedState, ServedPage};
 use crate::gate::HandOver;
 use crate::served_calls::{Row, Verdict, verdict};
-use markup::{Shown, shown};
+use light::answer_light;
+use markup::{Shown, enabled, enabled_element, shown, shown_element, visible_in_markup};
 use navigation::{Step, navigate};
-use request::{answered, failed, refused, request, sent, sent_with};
+use request::{answered, failed, refused, request, sent};
 
+mod light;
 pub(crate) mod markup;
-mod navigation;
+pub(in crate::tiers) mod navigation;
 pub(super) mod replayed;
-mod request;
+pub(in crate::tiers) mod request;
 pub(in crate::tiers) mod secrets;
 
 /// The answer to the call `operation`, its params `params`, on the tracked
@@ -106,6 +110,7 @@ pub(super) fn answer(
     page_id: &PageId,
     operation: &'static str,
     params: ReadParams<'_>,
+    form: Form,
 ) -> Option<Served> {
     let body_request_id = if operation == RESPONSE_BODY.name {
         read::<ResponseBodyParams>(params).map(|params| params.request_id.as_str())
@@ -113,7 +118,7 @@ pub(super) fn answer(
         None
     };
     match tiers.page_call(page_id, body_request_id)? {
-        PageCall::Document(page) => answer_document(tiers, page_id, page, operation, params),
+        PageCall::Document(page) => answer_document(tiers, page_id, page, operation, params, form),
         PageCall::Light { call, browser } => {
             if let Some(browser) = browser
                 && let Some(served) = answer_browser(tiers, page_id, *browser, operation, params)
@@ -134,8 +139,12 @@ fn answer_document(
     page: Arc<ServedPage>,
     operation: &'static str,
     params: ReadParams<'_>,
+    form: Form,
 ) -> Option<Served> {
     if operation == PAGE_FORMATS.name && page.selected_doc().is_some() {
+        if let Err(error) = leased(page.hand_over(), operation) {
+            return Some(ready(Err(error)));
+        }
         if let Some(call) = page.escalated() {
             return Some(ready(Err(tiers.unserved(page_id, call, false))));
         }
@@ -156,11 +165,16 @@ fn answer_document(
             tiers.close(page_id);
             Some(ready(Ok(encoded(&serde_json::Map::new()))))
         }
-        name if name == LOCATOR_WAIT_FOR.name => {
-            Some(locator_wait_for(tiers, page_id, page, read(params)?))
-        }
-        name if name == LOCATOR_WAIT_FOR_COUNT.name => {
-            Some(locator_wait_for_count(tiers, page_id, page, read(params)?))
+        name if [
+            LOCATOR_COUNT.name,
+            LOCATOR_IS_VISIBLE.name,
+            LOCATOR_IS_HIDDEN.name,
+            LOCATOR_WAIT_FOR.name,
+            LOCATOR_WAIT_FOR_COUNT.name,
+        ]
+        .contains(&name) =>
+        {
+            answer_locator(tiers, page_id, page, name, params, form)
         }
         name if name == PAGE_WAIT_FOR_URL.name => {
             let params: &WaitForUrlParams = read(params)?;
@@ -201,7 +215,7 @@ fn answer_document(
         ]
         .contains(&name) =>
         {
-            arm_replayed(tiers, page_id, &page, name, params)
+            replayed::arm_call(tiers, page_id, &page, name, params)
         }
         _ => {
             drop(page);
@@ -215,39 +229,6 @@ fn answer_document_formats(page: &ServedPage, params: ReadParams<'_>) -> Option<
     let doc = page.selected_doc()?;
     let params: &FormatsParams = read(params)?;
     Some(selected_doc::formats_call(doc.clone(), params))
-}
-
-/// Arms a `discovered_api` replayed-call wait (`page.wait_for_request`,
-/// `page.wait_for_response`, or `page.wait_for_request_finished`).
-fn arm_replayed(
-    tiers: &Arc<ServedState>,
-    page_id: &PageId,
-    page: &ServedPage,
-    operation: &'static str,
-    params: ReadParams<'_>,
-) -> Option<Served> {
-    let (kind, waited) = if operation == PAGE_WAIT_FOR_REQUEST_FINISHED.name {
-        let params: &WaitForRequestFinishedParams = read(params)?;
-        (
-            replayed::WaitKind::Exchange,
-            (params.url.as_ref(), params.timeout),
-        )
-    } else {
-        let params: &WaitForExchangeParams = read(params)?;
-        let kind = if operation == PAGE_WAIT_FOR_REQUEST.name {
-            replayed::WaitKind::Request
-        } else {
-            replayed::WaitKind::Exchange
-        };
-        (kind, (params.url.as_ref(), params.timeout))
-    };
-    Some(replayed::arm(
-        tiers,
-        page_id,
-        page,
-        (operation, kind),
-        waited,
-    ))
 }
 
 /// `page.wait_for_url` with `params` on the served page `page_id`,
@@ -533,10 +514,61 @@ enum Wait {
     /// The one element visible, or hidden or absent, as the markup shows
     /// it: `visible` or `hidden`.
     Shown(Shown),
+    /// The one element enabled, as the markup shows it: `enabled`.
+    Enabled,
 }
 
-/// Serves `locator.wait_for` on a document-tier page, escalating/refusing
-/// composed, `by`-based, or frame-scoped locators to the browser.
+/// Dispatches document-tier locator questions and waits (`locator.count`,
+/// `locator.is_visible`, `locator.is_hidden`, `locator.wait_for`,
+/// `locator.wait_for_count`).
+fn answer_locator(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    operation: &'static str,
+    params: ReadParams<'_>,
+    form: Form,
+) -> Option<Served> {
+    match operation {
+        name if name == LOCATOR_COUNT.name => {
+            let params: &LocatorQueryParams = read(params)?;
+            Some(locator_count(tiers, page_id, page, &params.locator))
+        }
+        name if name == LOCATOR_IS_VISIBLE.name => {
+            let params: &LocatorQueryParams = read(params)?;
+            Some(locator_visibility(
+                tiers,
+                page_id,
+                page,
+                &params.locator,
+                form,
+                false,
+            ))
+        }
+        name if name == LOCATOR_IS_HIDDEN.name => {
+            let params: &LocatorQueryParams = read(params)?;
+            Some(locator_visibility(
+                tiers,
+                page_id,
+                page,
+                &params.locator,
+                form,
+                true,
+            ))
+        }
+        name if name == LOCATOR_WAIT_FOR.name => {
+            Some(locator_wait_for(tiers, page_id, page, read(params)?))
+        }
+        name if name == LOCATOR_WAIT_FOR_COUNT.name => {
+            Some(locator_wait_for_count(tiers, page_id, page, read(params)?))
+        }
+        _ => None,
+    }
+}
+
+/// Serves `locator.wait_for` on a document-tier page across CSS, `XPath`,
+/// `getBy*`, and composed steps, escalating/refusing frame-scoped locators
+/// and unmet waits to the browser.
 pub(super) fn locator_wait_for(
     tiers: &Arc<ServedState>,
     page_id: &PageId,
@@ -548,6 +580,7 @@ pub(super) fn locator_wait_for(
         ElementState::Detached => Wait::None,
         ElementState::Visible => Wait::Shown(Shown::Visible),
         ElementState::Hidden => Wait::Shown(Shown::Hidden),
+        ElementState::Enabled => Wait::Enabled,
     };
     waited_locator(
         tiers,
@@ -559,8 +592,9 @@ pub(super) fn locator_wait_for(
     )
 }
 
-/// Serves `locator.wait_for_count` on a document-tier page, escalating/refusing
-/// composed, `by`-based, or frame-scoped locators to the browser.
+/// Serves `locator.wait_for_count` on a document-tier page across CSS,
+/// `XPath`, `getBy*`, and composed steps, escalating/refusing frame-scoped
+/// locators and unmet waits to the browser.
 pub(super) fn locator_wait_for_count(
     tiers: &Arc<ServedState>,
     page_id: &PageId,
@@ -577,67 +611,246 @@ pub(super) fn locator_wait_for_count(
     )
 }
 
-/// Serves a plain locator wait on the document tier, or validates and
-/// escalates/refuses a composed, `by`-based, or frame-scoped locator that
-/// needs the browser.
+/// Answers `locator.count` directly from the served document's kept tree
+/// without escalating (ADRs 0085, 0093, 0138, 0140), escalating/refusing
+/// frame-scoped locators that require a browser.
+fn locator_count(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    locator: &Locator,
+) -> Served {
+    if !locator.frames.is_empty() {
+        if let Err(error) = goodfetch_page::locator::validate(LocatorRef::of(locator)) {
+            return ready(Err(error));
+        }
+        drop(page);
+        return ready(Err(tiers.unserved(page_id, LOCATOR_COUNT.name, false)));
+    }
+    let document = Arc::clone(page.document());
+    let work = document.run.identity.metrics().counted_work().clone();
+    let query = match CompiledQuery::compile(LocatorRef::of(locator), &work) {
+        Ok(query) => query,
+        Err(error) => return ready(Err(error)),
+    };
+    let test_id_attribute = page.test_id_attribute();
+    let page_id = locator.page_id.clone();
+    Box::pin(async move {
+        let count = on_tree(&document, move |tree| {
+            let nodes = query
+                .resolve(tree, &test_id_attribute, VisibilityMode::Markup, &work)
+                .unwrap_or_default();
+            u64::try_from(nodes.len()).unwrap_or(u64::MAX)
+        })
+        .await
+        .ok_or_else(|| closed_page(&page_id))?;
+        Ok(encoded(&Counted { count }))
+    })
+}
+
+/// Answers `locator.is_visible` (`hidden == false`) or `locator.is_hidden`
+/// (`hidden == true`) directly from the served document's markup without
+/// escalating: `0` -> `false`/`true`, `>1` -> immediate `target_not_unique`,
+/// `1` -> static markup visibility (ADRs 0085, 0093, 0138, 0140),
+/// escalating/refusing frame-scoped locators that require a browser.
+fn locator_visibility(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    locator: &Locator,
+    form: Form,
+    hidden: bool,
+) -> Served {
+    if !locator.frames.is_empty() {
+        if let Err(error) = goodfetch_page::locator::validate(LocatorRef::of(locator)) {
+            return ready(Err(error));
+        }
+        let operation = if hidden {
+            LOCATOR_IS_HIDDEN.name
+        } else {
+            LOCATOR_IS_VISIBLE.name
+        };
+        drop(page);
+        return ready(Err(tiers.unserved(page_id, operation, false)));
+    }
+    let document = Arc::clone(page.document());
+    let work = document.run.identity.metrics().counted_work().clone();
+    let query = match CompiledQuery::compile(LocatorRef::of(locator), &work) {
+        Ok(query) => query,
+        Err(error) => return ready(Err(error)),
+    };
+    let test_id_attribute = page.test_id_attribute();
+    let locator = locator.clone();
+    Box::pin(async move {
+        let page_id = locator.page_id.clone();
+        let answer = on_tree(&document, move |tree| {
+            let nodes = query
+                .resolve(tree, &test_id_attribute, VisibilityMode::Markup, &work)
+                .unwrap_or_default();
+            match nodes.as_slice() {
+                [] => Ok(hidden),
+                [element] => {
+                    let visible = visible_in_markup(element);
+                    Ok(if hidden { !visible } else { visible })
+                }
+                many => Err(many.iter().map(describe_element).collect::<Vec<_>>()),
+            }
+        })
+        .await
+        .ok_or_else(|| closed_page(&page_id))?;
+        match answer {
+            Ok(value) => Ok(encoded(&LocatorBool { value })),
+            Err(descriptions) => Err(target_not_unique(
+                form,
+                LocatorRef::of(&locator),
+                descriptions,
+            )),
+        }
+    })
+}
+
+fn closed_page(page_id: &PageId) -> CallError {
+    CallError::new(
+        &CLOSED,
+        format!("the page `{}` is closed, or its Run ended", page_id.0),
+        &serde_json::json!({ "page_id": page_id }),
+    )
+}
+
+fn target_not_unique(form: Form, locator: LocatorRef<'_>, descriptions: Vec<String>) -> CallError {
+    let target = render_locator(form, locator, None);
+    let matches: Vec<TargetMatch> = descriptions
+        .into_iter()
+        .enumerate()
+        .map(|(index, element)| TargetMatch {
+            element,
+            locator: render_locator(form, locator, Some(index)),
+        })
+        .collect();
+    let listed = matches
+        .iter()
+        .map(|found| format!("{} ({})", found.element, found.locator))
+        .collect::<Vec<_>>()
+        .join(", ");
+    CallError::new(
+        &TARGET_NOT_UNIQUE,
+        format!(
+            "{target} matched {} elements: {listed}. Make the locator match one element, or narrow it with `first()`, `last()`, or `nth()`.",
+            matches.len(),
+        ),
+        &TargetNotUniqueDetails {
+            target,
+            matches,
+            limit: None,
+            elapsed: 0,
+        },
+    )
+}
+
+/// Validates `locator` first, then serves a locator wait on the document tier
+/// across CSS, `XPath`, `getBy*`, and composed steps, answering at once when
+/// the static document already satisfies the wait and escalating/refusing
+/// frame-scoped locators or unmet waits to the browser.
 fn waited_locator(
     tiers: &Arc<ServedState>,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
-    locator: &goodfetch_protocol::page::Locator,
+    locator: &Locator,
     wait: Wait,
 ) -> Served {
-    if !locator.steps.is_empty() || locator.by.is_some() || !locator.frames.is_empty() {
-        if let Err(error) =
-            goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
-        {
-            return ready(Err(error));
-        }
+    if let Err(error) = goodfetch_page::locator::validate(LocatorRef::of(locator)) {
+        return ready(Err(error));
+    }
+    if !locator.frames.is_empty() {
         drop(page);
         return ready(Err(tiers.unserved(page_id, operation, true)));
     }
-    waited(
-        tiers,
-        page_id,
-        page,
-        operation,
-        locator.selector.clone(),
-        wait,
-    )
-}
-
-/// The wait `wait` on the served page `page_id`, answered at once when the
-/// document already meets it; any other, which a static document never
-/// meets later, is a call its tier cannot serve.
-fn waited(
-    tiers: &Arc<ServedState>,
-    page_id: &PageId,
-    page: Arc<ServedPage>,
-    operation: &'static str,
-    selector: String,
-    wait: Wait,
-) -> Served {
+    let document = Arc::clone(page.document());
+    let work = document.run.identity.metrics().counted_work().clone();
+    let plain_css = (locator.steps.is_empty()
+        && locator.by.is_none()
+        && !goodfetch_page::locator::is_xpath(&locator.selector)
+        && !super::locator::has_scope_pseudo(&locator.selector))
+    .then(|| locator.selector.clone());
+    let query = if let Some(selector) = &plain_css {
+        if !is_parseable_plain_css(selector) {
+            return ready(Err(goodfetch_page::locator::unparsed(
+                Some(selector),
+                &format!("`{selector}` is no CSS selector"),
+            )));
+        }
+        None
+    } else {
+        match CompiledQuery::compile(LocatorRef::of(locator), &work) {
+            Ok(query) => Some(query),
+            Err(error) => return ready(Err(error)),
+        }
+    };
+    let test_id_attribute = page.test_id_attribute();
+    drop(page);
     let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
-        let document = Arc::clone(page.document());
-        let work = document.run.identity.metrics().counted_work().clone();
-        let met = on_tree(page.document(), move |tree| match wait {
-            Wait::Shown(state) => {
-                let shown = shown((tree, &document.html), &selector, &work)?;
-                let met = shown == state || (state == Shown::Hidden && shown == Shown::Absent);
-                met.then(|| encoded(&Reached {}))
+        if has_declarative_shadow_root(&document.html) {
+            return Err(tiers.unserved(&page_id, operation, true));
+        }
+        let doc_html = Arc::clone(&document);
+        let met = on_tree(&document, move |tree| {
+            if let Some(selector) = &plain_css {
+                return match wait {
+                    Wait::Shown(state) => {
+                        let shown = shown((tree, &doc_html.html), selector, &work)?;
+                        let met =
+                            shown == state || (state == Shown::Hidden && shown == Shown::Absent);
+                        met.then(|| encoded(&Reached {}))
+                    }
+                    Wait::Enabled => enabled((tree, &doc_html.html), selector, &work)
+                        .filter(|&is_enabled| is_enabled)
+                        .map(|_| encoded(&Reached {})),
+                    Wait::One | Wait::None | Wait::Count(_) => {
+                        let count = matches((tree, &doc_html.html), selector, &work)?;
+                        match wait {
+                            Wait::One => (count == 1).then(|| encoded(&Reached {})),
+                            Wait::None => (count == 0).then(|| encoded(&Reached {})),
+                            Wait::Count(bounds) => (bounds.min.is_none_or(|min| count >= min)
+                                && bounds.max.is_none_or(|max| count <= max))
+                            .then(|| encoded(&Counted { count })),
+                            Wait::Shown(_) | Wait::Enabled => None,
+                        }
+                    }
+                };
             }
-            Wait::One | Wait::None | Wait::Count(_) => {
-                let count = matches((tree, &document.html), &selector, &work)?;
-                match wait {
-                    Wait::One => (count == 1).then(|| encoded(&Reached {})),
-                    Wait::None => (count == 0).then(|| encoded(&Reached {})),
-                    Wait::Count(bounds) => (bounds.min.is_none_or(|min| count >= min)
-                        && bounds.max.is_none_or(|max| count <= max))
-                    .then(|| encoded(&Counted { count })),
-                    Wait::Shown(_) => None,
+            let nodes = query
+                .as_ref()?
+                .resolve(tree, &test_id_attribute, VisibilityMode::StrictWait, &work)
+                .ok()?;
+            match wait {
+                Wait::Shown(state) => {
+                    let shown = match nodes.as_slice() {
+                        [] => Some(Shown::Absent),
+                        [element] => shown_element(tree, *element, &work),
+                        _ => None,
+                    }?;
+                    let met = shown == state || (state == Shown::Hidden && shown == Shown::Absent);
+                    met.then(|| encoded(&Reached {}))
+                }
+                Wait::Enabled => match nodes.as_slice() {
+                    [element] => enabled_element(tree, &doc_html.html, *element)
+                        .filter(|&is_enabled| is_enabled)
+                        .map(|_| encoded(&Reached {})),
+                    _ => None,
+                },
+                Wait::One | Wait::None | Wait::Count(_) => {
+                    let count = u64::try_from(nodes.len()).ok()?;
+                    match wait {
+                        Wait::One => (count == 1).then(|| encoded(&Reached {})),
+                        Wait::None => (count == 0).then(|| encoded(&Reached {})),
+                        Wait::Count(bounds) => (bounds.min.is_none_or(|min| count >= min)
+                            && bounds.max.is_none_or(|max| count <= max))
+                        .then(|| encoded(&Counted { count })),
+                        Wait::Shown(_) | Wait::Enabled => None,
+                    }
                 }
             }
         })
@@ -678,20 +891,16 @@ where
 
 /// How many elements of `tree`, the tree of the markup `html`, the CSS
 /// selector `selector` matches; `None` when the markup alone cannot tell,
-/// the selector being one the matcher does not parse or the document
-/// holding a declarative shadow root.
+/// the selector or document falling outside [`markup::exact_matcher`]'s
+/// Chromium-exact subset.
 pub(crate) fn matches(
     (tree, html): (&ParsedHtml, &str),
     selector: &str,
     work: &CountedWork,
 ) -> Option<u64> {
-    if html.to_ascii_lowercase().contains("shadowrootmode") {
-        return None;
-    }
-    let matcher = work.selector(CountedRow::PageSelectorCompilations, selector)?;
+    let matcher = markup::exact_matcher((tree, html), selector, work)?;
     u64::try_from(tree.select_matcher(&matcher).length()).ok()
 }
-
 /// Checks whether `operation` on the document-served `page` must be refused or
 /// escalated before dispatching it.
 fn check_served_gate(
@@ -700,6 +909,11 @@ fn check_served_gate(
     page: &ServedPage,
     operation: &'static str,
 ) -> Option<Served> {
+    if operation != PAGE_CLOSE.name
+        && let Err(error) = leased(page.hand_over(), operation)
+    {
+        return Some(ready(Err(error)));
+    }
     if let Some(content_type) = page.not_document()
         && Row::of(operation).is_some_and(Row::reads_document)
     {
@@ -717,68 +931,6 @@ fn check_served_gate(
     }
 }
 
-/// Handles calls on a live `light_browser` CDP page (`lightpanda serve`,
-/// issue 1653): returns `None` to let `goodfetch-page` serve the call directly
-/// on Lightpanda's CDP session, or `Some(Served)` when the call is
-/// refused/escalated (`Layout`, `Gesture`) or served via the Session's HTTP
-/// transport (`page.request` and its `response.body`, avoiding opening a
-/// second target in Lightpanda).
-fn answer_light(
-    tiers: &Arc<ServedState>,
-    page_id: &PageId,
-    call: LightCall,
-    operation: &'static str,
-    params: ReadParams<'_>,
-) -> Option<Served> {
-    let LightCall {
-        choice,
-        escalated,
-        http,
-        hand_over,
-        stored_body,
-    } = call;
-    if let Some(call) = escalated {
-        return Some(ready(Err(tiers.unserved_light(page_id, call))));
-    }
-    let forced = choice.forced.is_some();
-    match verdict(operation, &choice.tier, forced) {
-        Some(Verdict::Serve(_)) => {}
-        Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
-            return Some(ready(Err(tiers.unserved_light(page_id, operation))));
-        }
-    }
-    if operation == PAGE_REQUEST.name {
-        let params = read::<PageRequestParams>(params)?.clone();
-        let tiers = Arc::clone(tiers);
-        let page_id = page_id.clone();
-        return Some(Box::pin(async move {
-            let run = Arc::clone(hand_over.run());
-            let fetched = sent_with(&run, &hand_over, &http, &params).await?;
-            let request_id = tiers.next_light_request(&page_id)?;
-            let stored = run
-                .files
-                .store_body(
-                    fetched.body,
-                    goodfetch_engine::run_files::BodyEncodingHint::content_type(
-                        fetched.headers.get("content-type"),
-                    ),
-                )
-                .await
-                .map_err(|error| failed(fetched.url.as_str(), &error))?;
-            tiers.keep_light_body(&page_id, request_id.clone(), stored);
-            let response = page_response(&fetched.url, fetched.status, fetched.headers, request_id);
-            Ok(encoded(&response))
-        }));
-    }
-    if let Some(body) = stored_body {
-        return Some(ready(Ok(encoded(&body))));
-    }
-    // Serve every other allowed row (`Read`, `Question`, `StateWait`,
-    // `NetworkWait`, `Script`, `Navigation`, `Lifecycle`, and network
-    // `response.body`) live on Lightpanda through `goodfetch-page`.
-    None
-}
-
 /// Whether the lease of `hand_over`, the attempt a served page belongs
 /// to, still holds, so the page may send its call `operation` (ADRs 0003
 /// and 0087).
@@ -792,6 +944,40 @@ pub(super) fn leased(hand_over: &HandOver, operation: &str) -> Result<(), CallEr
         .lease
         .check()
         .map_err(|ended| hand_over.lease.withheld(ended, operation))
+}
+
+/// Zero-allocation ASCII case-insensitive scan for `shadowrootmode` in raw HTML.
+fn has_declarative_shadow_root(html: &str) -> bool {
+    const NEEDLE: &[u8] = b"shadowrootmode";
+    html.as_bytes()
+        .windows(NEEDLE.len())
+        .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+}
+
+/// Returns `true` when `selector` parses as CSS syntax (accepting unsupported
+/// pseudo-classes/elements so [`markup::exact_matcher`] escalates them), and
+/// `false` when it is syntactically unparsable.
+fn is_parseable_plain_css(selector: &str) -> bool {
+    use selectors::parser::{ParseRelative, SelectorList, SelectorParseErrorKind};
+    struct SyntaxParser;
+    impl<'i> selectors::parser::Parser<'i> for SyntaxParser {
+        type Impl = <dom_query::NodeRef<'static> as selectors::Element>::Impl;
+        type Error = SelectorParseErrorKind<'i>;
+        fn parse_nth_child_of(&self) -> bool {
+            true
+        }
+    }
+    let mut input = cssparser::ParserInput::new(selector);
+    let mut parser = cssparser::Parser::new(&mut input);
+    match SelectorList::parse(&SyntaxParser, &mut parser, ParseRelative::No) {
+        Ok(_) => true,
+        Err(err) => matches!(
+            err.kind,
+            cssparser::ParseErrorKind::Custom(
+                SelectorParseErrorKind::UnsupportedPseudoClassOrElement(_)
+            )
+        ),
+    }
 }
 
 #[cfg(test)]

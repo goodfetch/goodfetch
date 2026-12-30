@@ -17,16 +17,18 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, Canaries, Placement, ProvingGround, SecretKind, TestEnv, browser_cache,
-    chrome_for_testing_files,
+    BROWSERS_PATH_VARIABLE, Canaries, Canary, Placement, ProvingGround, SecretKind, TestEnv,
+    browser_cache, chrome_for_testing_files,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::exports::{export, save_as};
 use crate::fetch_tiers::{outcomes, requests_for};
@@ -809,6 +811,1140 @@ fn page_request_secret_refuses_invalid_certificate_exception_on_first_hop(#[case
         canaries.sightings(&proving_ground).unwrap().is_empty(),
         "zero secret canaries may reach the wire over an invalid-certificate exception on {tier}"
     );
+    let excluded = chrome_for_testing_files(&cache);
+    assert_no_canary_leaks(&canaries, &env, Some(&excluded), &replies, &stderr);
+}
+
+const LOGIN_CANARY_HOST: &str = "1.canaries.test";
+const UNLISTED_STATUS_HOST: &str = "1.statuses.test";
+const HTTP_ACCT_PW_ENV: &str = "GF_TEST_689_HTTP_ACCT_PW";
+const HTTP_OTHER_PW_ENV: &str = "GF_TEST_689_HTTP_OTHER_PW";
+const HTTP_RUN_PW_ENV: &str = "GF_TEST_689_HTTP_RUN_PW";
+const HTTP_SESSION_PW_ENV: &str = "GF_TEST_689_HTTP_SESSION_PW";
+const TYPED_RUN_PW_ENV: &str = "GF_TEST_689_TYPED_RUN_PW";
+const TYPED_LABEL_PW_ENV: &str = "GF_TEST_689_TYPED_LABEL_PW";
+
+fn sha256_hex(input: &str) -> String {
+    data_encoding::HEXLOWER.encode(&Sha256::digest(input.as_bytes()))
+}
+
+const MD5_SHIFTS: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+const MD5_CONSTANTS: [u32; 64] = [
+    0xd76a_a478,
+    0xe8c7_b756,
+    0x2420_70db,
+    0xc1bd_ceee,
+    0xf57c_0faf,
+    0x4787_c62a,
+    0xa830_4613,
+    0xfd46_9501,
+    0x6980_98d8,
+    0x8b44_f7af,
+    0xffff_5bb1,
+    0x895c_d7be,
+    0x6b90_1122,
+    0xfd98_7193,
+    0xa679_438e,
+    0x49b4_0821,
+    0xf61e_2562,
+    0xc040_b340,
+    0x265e_5a51,
+    0xe9b6_c7aa,
+    0xd62f_105d,
+    0x0244_1453,
+    0xd8a1_e681,
+    0xe7d3_fbc8,
+    0x21e1_cde6,
+    0xc337_07d6,
+    0xf4d5_0d87,
+    0x455a_14ed,
+    0xa9e3_e905,
+    0xfcef_a3f8,
+    0x676f_02d9,
+    0x8d2a_4c8a,
+    0xfffa_3942,
+    0x8771_f681,
+    0x6d9d_6122,
+    0xfde5_380c,
+    0xa4be_ea44,
+    0x4bde_cfa9,
+    0xf6bb_4b60,
+    0xbebf_bc70,
+    0x289b_7ec6,
+    0xeaa1_27fa,
+    0xd4ef_3085,
+    0x0488_1d05,
+    0xd9d4_d039,
+    0xe6db_99e5,
+    0x1fa2_7cf8,
+    0xc4ac_5665,
+    0xf429_2244,
+    0x432a_ff97,
+    0xab94_23a7,
+    0xfc93_a039,
+    0x655b_59c3,
+    0x8f0c_cc92,
+    0xffef_f47d,
+    0x8584_5dd1,
+    0x6fa8_7e4f,
+    0xfe2c_e6e0,
+    0xa301_4314,
+    0x4e08_11a1,
+    0xf753_7e82,
+    0xbd3a_f235,
+    0x2ad7_d2bb,
+    0xeb86_d391,
+];
+
+fn compress_md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
+    let (word_chunks, _) = block.as_chunks::<4>();
+    let mut words = [0_u32; 16];
+    for (word, bytes) in words.iter_mut().zip(word_chunks) {
+        *word = u32::from_le_bytes(*bytes);
+    }
+    let [mut lane_a, mut lane_b, mut lane_c, mut lane_d] = *state;
+    for round in 0..64 {
+        let (mix, word_idx) = match round {
+            0..=15 => ((lane_b & lane_c) | (!lane_b & lane_d), round),
+            16..=31 => ((lane_d & lane_b) | (!lane_d & lane_c), (5 * round + 1) % 16),
+            32..=47 => (lane_b ^ lane_c ^ lane_d, (3 * round + 5) % 16),
+            _ => (lane_c ^ (lane_b | !lane_d), (7 * round) % 16),
+        };
+        let next = lane_b.wrapping_add(
+            lane_a
+                .wrapping_add(mix)
+                .wrapping_add(MD5_CONSTANTS[round])
+                .wrapping_add(words[word_idx])
+                .rotate_left(MD5_SHIFTS[round]),
+        );
+        lane_a = lane_d;
+        lane_d = lane_c;
+        lane_c = lane_b;
+        lane_b = next;
+    }
+    state[0] = state[0].wrapping_add(lane_a);
+    state[1] = state[1].wrapping_add(lane_b);
+    state[2] = state[2].wrapping_add(lane_c);
+    state[3] = state[3].wrapping_add(lane_d);
+}
+
+fn md5_hex(input: &str) -> String {
+    let data = input.as_bytes();
+    let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress_md5_block(&mut state, block);
+    }
+    let mut tail = [0_u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_block_count = if rem.len() < 56 { 1 } else { 2 };
+    let bit_len = u64::try_from(data.len()).unwrap().wrapping_mul(8);
+    let len_offset = tail_block_count * 64 - 8;
+    tail[len_offset..len_offset + 8].copy_from_slice(&bit_len.to_le_bytes());
+    let (tail_blocks, _) = tail.as_chunks::<64>();
+    for block in &tail_blocks[..tail_block_count] {
+        compress_md5_block(&mut state, block);
+    }
+    let mut out = [0_u8; 16];
+    let (out_words, _) = out.as_chunks_mut::<4>();
+    for (slot, word) in out_words.iter_mut().zip(state) {
+        *slot = word.to_le_bytes();
+    }
+    data_encoding::HEXLOWER.encode(&out)
+}
+
+fn register_basic_canary(canaries: &mut Canaries, id: &str, user: &str, password: &str) {
+    let encoded = data_encoding::BASE64.encode(format!("{user}:{password}").as_bytes());
+    canaries.add(Canary::known(
+        id,
+        SecretKind::HttpAuthenticationPassword,
+        &encoded,
+    ));
+}
+
+fn trust_ca_for_hosts(env: &TestEnv, proving_ground: &ProvingGround, hosts: &[&str]) {
+    let ca = proving_ground.description().ca.display().to_string();
+    let mut config = String::new();
+    for host in hosts {
+        let _ = writeln!(config, "tls.trusted_cas.\"{host}\" = ['{ca}']");
+    }
+    env.user_configuration(&config);
+}
+
+fn http_cred(username: &str, password_ref: &str, domains: &[&str]) -> Value {
+    json!([{
+        "username": username,
+        "password": password_ref,
+        "domains": domains,
+    }])
+}
+
+/// Label-scoped `session.http_credentials` authenticates HTTP Basic and Digest
+/// challenges across `http`, `browser_fetch` (including first-open browser
+/// context propagation from the attempt's Label), and `browser` tiers, keeps
+/// account and anonymous Session pools and cookies strictly isolated, exercises
+/// SHA-256 / MD5 / `-sess` / multi-challenge / legacy no-qop Digest on the HTTP
+/// tier, and leaves zero password or Basic-base64 canaries in any Dataset,
+/// JSON/JSONL Export, Run trace, reply, or stderr (ADRs 0067, 0092 and 0093).
+///
+/// Covers: `story:4-110`
+#[rstest::rstest]
+#[case::http("http")]
+#[case::browser_fetch("browser_fetch")]
+#[case::browser("browser")]
+fn label_http_credentials_authenticate_basic_and_digest_and_isolate_pools(#[case] tier: &str) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 10).unwrap();
+    trust_ca_for_hosts(&env, &proving_ground, &[ENDPOINT_HOST]);
+    let mut canaries = Canaries::new(env.seed());
+    let acct_pw = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    let other_pw = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    register_basic_canary(&mut canaries, "basic-b64-acct", "acct-basic", &acct_pw);
+    register_basic_canary(&mut canaries, "basic-b64-other", "other-basic", &other_pw);
+
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(90)), |command| {
+        command
+            .env(HTTP_ACCT_PW_ENV, &acct_pw)
+            .env(HTTP_OTHER_PW_ENV, &other_pw)
+            .env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+
+    let acct_sha256 = sha256_hex(&acct_pw);
+    let other_sha256 = sha256_hex(&other_pw);
+    let acct_md5_ha1 = md5_hex(&format!("acct-basic:canaries:{acct_pw}"));
+    let acct_sha256_ha1 = sha256_hex(&format!("acct-basic:canaries:{acct_pw}"));
+
+    let acct_basic_path = format!(
+        "/api/basic?user=acct-basic&pw_sha256={acct_sha256}&echo=1&set_cookie=acct_auth=from-basic"
+    );
+    let acct_req_path =
+        format!("/api/basic?user=acct-basic&pw_sha256={acct_sha256}&echo=1&via=request");
+    let acct_goto_path =
+        format!("/api/digest?user=acct-basic&alg=md5&qop=auth&ha1={acct_md5_ha1}&via=goto");
+    let acct_digest_seed_path =
+        format!("/api/digest?user=acct-basic&alg=md5&qop=auth&ha1={acct_md5_ha1}&via=seed");
+    let other_basic_path =
+        format!("/api/basic?user=other-basic&pw_sha256={other_sha256}&echo=1&via=other");
+    let anon_basic_path =
+        format!("/api/basic?user=acct-basic&pw_sha256={acct_sha256}&echo=1&via=anon");
+    let multi_digest_path =
+        format!("/api/digest?user=acct-basic&multi=1&ha1={acct_sha256_ha1}&via=multi");
+    let sha256_sess_path = format!(
+        "/api/digest?user=acct-basic&alg=sha256-sess&qop=auth&ha1={acct_sha256_ha1}&via=sha256-sess"
+    );
+    let md5_sess_path = format!(
+        "/api/digest?user=acct-basic&alg=md5-sess&qop=auth&ha1={acct_md5_ha1}&via=md5-sess"
+    );
+    let no_qop_path =
+        format!("/api/digest?user=acct-basic&alg=md5&qop=none&ha1={acct_md5_ha1}&via=no-qop");
+
+    let acct_basic_url = over_tls(&proving_ground, ENDPOINT_HOST, &acct_basic_path);
+    let acct_req_url = over_tls(&proving_ground, ENDPOINT_HOST, &acct_req_path);
+    let acct_goto_url = over_tls(&proving_ground, ENDPOINT_HOST, &acct_goto_path);
+    let acct_digest_seed_url = over_tls(&proving_ground, ENDPOINT_HOST, &acct_digest_seed_path);
+    let other_basic_url = over_tls(&proving_ground, ENDPOINT_HOST, &other_basic_path);
+    let anon_basic_url = over_tls(&proving_ground, ENDPOINT_HOST, &anon_basic_path);
+    let multi_digest_url = over_tls(&proving_ground, ENDPOINT_HOST, &multi_digest_path);
+    let sha256_sess_url = over_tls(&proving_ground, ENDPOINT_HOST, &sha256_sess_path);
+    let md5_sess_url = over_tls(&proving_ground, ENDPOINT_HOST, &md5_sess_path);
+    let no_qop_url = over_tls(&proving_ground, ENDPOINT_HOST, &no_qop_path);
+
+    let run_id = format!("label-http-auth-{tier}");
+    let mut settings = crawl_settings(&proving_ground, tier);
+    settings.as_object_mut().unwrap().remove("secrets");
+
+    let mut sessions_by_label: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut statuses_by_label: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut replies = Vec::new();
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": run_id,
+            "datasets": [{ "name": "books" }],
+            "seeds": [
+                { "url": acct_basic_url, "label": "account" },
+                { "url": acct_digest_seed_url, "label": "account" },
+                { "url": other_basic_url, "label": "other_account" },
+                { "url": anon_basic_url, "label": "anonymous" },
+            ],
+            "labels": {
+                "account": {
+                    "settings": {
+                        "session": {
+                            "http_credentials": http_cred(
+                                "acct-basic",
+                                &format!("env:{HTTP_ACCT_PW_ENV}"),
+                                &[BOUND_DOMAIN],
+                            )
+                        }
+                    }
+                },
+                "other_account": {
+                    "settings": {
+                        "session": {
+                            "http_credentials": http_cred(
+                                "other-basic",
+                                &format!("env:{HTTP_OTHER_PW_ENV}"),
+                                &[BOUND_DOMAIN],
+                            )
+                        }
+                    }
+                },
+                "anonymous": {},
+            },
+            "settings": settings,
+        }),
+        &mut |inside, handle| {
+            replies.push(handle.clone());
+            let label = handle["crawl_request"]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let session_id = handle["session"]["id"].as_str().unwrap().to_owned();
+            let page_id = handle["page_id"].as_str().unwrap().to_owned();
+            let status = handle["response"]["status"].clone();
+            sessions_by_label
+                .entry(label.clone())
+                .or_default()
+                .insert(session_id.clone());
+            statuses_by_label
+                .entry(label.clone())
+                .or_default()
+                .push(status.clone());
+
+            if url == acct_basic_url {
+                let req = inside.call(
+                    "page.request",
+                    &json!({ "page_id": page_id, "url": acct_req_url }),
+                );
+                replies.push(req.clone());
+                assert_eq!(
+                    req["result"]["status"],
+                    json!(200),
+                    "Basic page.request must succeed on {tier}: {req}"
+                );
+
+                let nav = inside.call(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": acct_goto_url }),
+                );
+                replies.push(nav.clone());
+                assert_eq!(
+                    nav["result"]["response"]["status"],
+                    json!(200),
+                    "Digest page.goto must succeed on {tier}: {nav}"
+                );
+
+                if tier == "http" {
+                    for (name, target) in [
+                        ("multi", &multi_digest_url),
+                        ("sha256-sess", &sha256_sess_url),
+                        ("md5-sess", &md5_sess_url),
+                        ("no-qop", &no_qop_url),
+                    ] {
+                        let resp = inside.call(
+                            "page.request",
+                            &json!({ "page_id": page_id, "url": target }),
+                        );
+                        replies.push(resp.clone());
+                        assert_eq!(
+                            resp["result"]["status"],
+                            json!(200),
+                            "HTTP Digest variant `{name}` must succeed: {resp}"
+                        );
+                    }
+                }
+            }
+
+            inside.push(
+                handle,
+                "books",
+                json!({
+                    "label": label,
+                    "session": session_id,
+                    "url": url,
+                    "status": status,
+                }),
+            );
+            json!({ "result": {} })
+        },
+    );
+    replies.push(finished.clone());
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+
+    let jsonl_path = env.folder().join(format!("http-auth-{tier}.jsonl"));
+    let json_path = env.folder().join(format!("http-auth-{tier}.json"));
+    export_and_save(&mut engine, &run_id, "jsonl", &jsonl_path, &mut replies);
+    export_and_save(&mut engine, &run_id, "json", &json_path, &mut replies);
+
+    let (rest, stderr) = engine.finish_with_stderr();
+    replies.extend(rest);
+
+    assert_eq!(
+        sessions_by_label["account"],
+        BTreeSet::from(["account.session-1".to_owned()])
+    );
+    assert_eq!(
+        sessions_by_label["other_account"],
+        BTreeSet::from(["other_account.session-1".to_owned()])
+    );
+    assert_eq!(
+        sessions_by_label["anonymous"],
+        BTreeSet::from(["session-1".to_owned()])
+    );
+
+    assert_eq!(statuses_by_label["account"], vec![json!(200), json!(200)]);
+    assert_eq!(statuses_by_label["other_account"], vec![json!(200)]);
+    assert_eq!(statuses_by_label["anonymous"], vec![json!(401)]);
+
+    let digest_reqs = requests_for(&proving_ground, ENDPOINT_HOST, &acct_digest_seed_path);
+    assert!(
+        digest_reqs.iter().any(|r| {
+            r.cookies
+                .iter()
+                .any(|(k, v)| k == "acct_auth" && v == "from-basic")
+        }),
+        "account's follow-up Digest seed must carry account's Session cookie on {tier}: {digest_reqs:?}"
+    );
+    let other_reqs = requests_for(&proving_ground, ENDPOINT_HOST, &other_basic_path);
+    assert!(
+        other_reqs
+            .iter()
+            .all(|r| r.cookies.iter().all(|(k, _)| k != "acct_auth")),
+        "other_account must never receive account's cookie on {tier}: {other_reqs:?}"
+    );
+    let anon_reqs = requests_for(&proving_ground, ENDPOINT_HOST, &anon_basic_path);
+    assert_eq!(anon_reqs.len(), 1, "{anon_reqs:?}");
+    assert!(
+        anon_reqs[0].header("authorization").is_none(),
+        "anonymous pool must send zero Authorization header on {tier}: {anon_reqs:?}"
+    );
+    assert!(
+        anon_reqs[0].cookies.is_empty(),
+        "anonymous pool must receive zero account cookies on {tier}: {anon_reqs:?}"
+    );
+
+    if tier == "http" {
+        let multi_reqs = requests_for(&proving_ground, ENDPOINT_HOST, &multi_digest_path);
+        assert!(
+            multi_reqs.iter().any(|r| {
+                r.header("authorization")
+                    .is_some_and(|h| h.starts_with("Digest ") && h.contains("algorithm=SHA-256"))
+            }),
+            "multi-challenge must prefer SHA-256 Digest over MD5 and Basic: {multi_reqs:?}"
+        );
+    }
+
+    let provenance_path = HomeLayout::of(env.home()).run_trace(&run_id, RUN_TRACE_PROVENANCE);
+    assert!(provenance_path.is_file());
+    let excluded = chrome_for_testing_files(&cache);
+    assert_no_canary_leaks(&canaries, &env, Some(&excluded), &replies, &stderr);
+}
+
+/// Precedence `Session > Label > Run` holds simultaneously for
+/// `session.http_credentials` and `secrets.placeholders` (including
+/// `locator.fill` on `1.canaries.test/login` with a planted `TypedPassword`
+/// canary), with zero canary leaks across `HttpAuthenticationPassword`,
+/// `HeaderValue`, `TypedPassword`, and Basic base64 forms in Datasets, Exports,
+/// Run traces, replies, and stderr (ADRs 0067, 0092 and 0093).
+///
+/// Covers: `story:4-110`
+#[test]
+fn label_secrets_precedence_session_over_label_over_run_with_http_auth_and_login_fill() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 20).unwrap();
+    trust_ca_for_hosts(&env, &proving_ground, &[LOGIN_CANARY_HOST, ENDPOINT_HOST]);
+    let mut canaries = Canaries::new(env.seed());
+
+    let typed_plant = canaries
+        .plant_through(&proving_ground, SecretKind::TypedPassword)
+        .unwrap();
+    let login_account = typed_plant.account().unwrap().clone();
+    let run_typed_pw = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+
+    let tokens = PlantedTokens::plant(&mut canaries, &proving_ground);
+    let run_http_pw = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    let label_http_pw = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    let session_http_pw = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    register_basic_canary(&mut canaries, "basic-b64-run", "run-http", &run_http_pw);
+    register_basic_canary(
+        &mut canaries,
+        "basic-b64-label",
+        "label-http",
+        &label_http_pw,
+    );
+    register_basic_canary(
+        &mut canaries,
+        "basic-b64-session",
+        "session-http",
+        &session_http_pw,
+    );
+
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(90)), |command| {
+        command
+            .env(RUN_TOKEN_ENV, &tokens.run_token)
+            .env(RUN_ONLY_ENV, &tokens.run_only)
+            .env(LABEL_TOKEN_ENV, &tokens.label_token)
+            .env(SESSION_TOKEN_ENV, &tokens.session_token)
+            .env(HTTP_RUN_PW_ENV, &run_http_pw)
+            .env(HTTP_ACCT_PW_ENV, &label_http_pw)
+            .env(HTTP_SESSION_PW_ENV, &session_http_pw)
+            .env(TYPED_RUN_PW_ENV, &run_typed_pw)
+            .env(TYPED_LABEL_PW_ENV, &login_account.password)
+            .env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+
+    let label_basic_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        &format!(
+            "/api/basic?user=label-http&pw_sha256={}&scope=label",
+            sha256_hex(&label_http_pw)
+        ),
+    );
+    let run_basic_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        &format!(
+            "/api/basic?user=run-http&pw_sha256={}&scope=run",
+            sha256_hex(&run_http_pw)
+        ),
+    );
+    let session_basic_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        &format!(
+            "/api/basic?user=session-http&pw_sha256={}&scope=session",
+            sha256_hex(&session_http_pw)
+        ),
+    );
+    let label_hdr_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        "/api/record?scope=label-hdr",
+    );
+    let session_hdr_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        "/api/record?scope=session-hdr",
+    );
+    let login_url = over_tls(&proving_ground, LOGIN_CANARY_HOST, "/login");
+
+    let run_id = "label-secrets-precedence-full";
+    let mut settings = crawl_settings(&proving_ground, "browser");
+    settings["session"]["http_credentials"] = http_cred(
+        "run-http",
+        &format!("env:{HTTP_RUN_PW_ENV}"),
+        &[BOUND_DOMAIN],
+    );
+    settings["secrets"]["placeholders"]["login_pw"] = json!({
+        "reference": format!("env:{TYPED_RUN_PW_ENV}"),
+        "domains": [BOUND_DOMAIN],
+    });
+
+    let mut replies = Vec::new();
+    let mut logged_in_text = String::new();
+    let mut logged_in_title = String::new();
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": run_id,
+            "datasets": [{ "name": "books" }],
+            "seeds": [
+                { "url": label_basic_url, "label": "account" },
+                { "url": login_url, "label": "account" },
+                { "url": run_basic_url, "label": "run_bound" },
+            ],
+            "labels": {
+                "account": {
+                    "settings": {
+                        "session": {
+                            "http_credentials": http_cred(
+                                "label-http",
+                                &format!("env:{HTTP_ACCT_PW_ENV}"),
+                                &[BOUND_DOMAIN],
+                            )
+                        },
+                        "secrets": {
+                            "placeholders": {
+                                "api_token": {
+                                    "reference": format!("env:{LABEL_TOKEN_ENV}"),
+                                    "domains": [BOUND_DOMAIN],
+                                },
+                                "login_pw": {
+                                    "reference": format!("env:{TYPED_LABEL_PW_ENV}"),
+                                    "domains": [BOUND_DOMAIN],
+                                },
+                            }
+                        }
+                    }
+                },
+                "run_bound": {},
+            },
+            "settings": settings,
+        }),
+        &mut |inside, handle| {
+            replies.push(handle.clone());
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let page_id = handle["page_id"].as_str().unwrap().to_owned();
+            let status = handle["response"]["status"].clone();
+
+            if url == label_basic_url {
+                assert_eq!(
+                    status,
+                    json!(200),
+                    "Label HTTP Basic must override Run: {handle}"
+                );
+                let hdr_req = inside.call(
+                    "page.request",
+                    &json!({
+                        "page_id": page_id,
+                        "url": label_hdr_url,
+                        "secret_headers": {
+                            "Authorization": {
+                                "form": "value",
+                                "placeholder": "api_token",
+                                "prefix": "Bearer ",
+                            },
+                            "X-Shared": {
+                                "form": "value",
+                                "placeholder": "shared_token",
+                            },
+                        }
+                    }),
+                );
+                replies.push(hdr_req.clone());
+                assert_eq!(hdr_req["result"]["status"], json!(200), "{hdr_req}");
+
+                let opened_session = inside.call(
+                    "run.new_session",
+                    &json!({
+                        "run_id": run_id,
+                        "settings": {
+                            "session": {
+                                "http_credentials": http_cred(
+                                    "session-http",
+                                    &format!("env:{HTTP_SESSION_PW_ENV}"),
+                                    &[BOUND_DOMAIN],
+                                )
+                            },
+                            "secrets": {
+                                "placeholders": {
+                                    "api_token": {
+                                        "reference": format!("env:{SESSION_TOKEN_ENV}"),
+                                        "domains": [BOUND_DOMAIN],
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                );
+                replies.push(opened_session.clone());
+                let session_id = opened_session["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let opened_page =
+                    inside.call("session.new_page", &json!({ "session_id": session_id }));
+                replies.push(opened_page.clone());
+                let session_page_id = opened_page["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let s_basic = inside.call(
+                    "page.goto",
+                    &json!({ "page_id": session_page_id, "url": session_basic_url }),
+                );
+                replies.push(s_basic.clone());
+                assert_eq!(
+                    s_basic["result"]["response"]["status"],
+                    json!(200),
+                    "Session HTTP Basic must override Label and Run: {s_basic}"
+                );
+                let s_hdr = inside.call(
+                    "page.request",
+                    &json!({
+                        "page_id": session_page_id,
+                        "url": session_hdr_url,
+                        "secret_headers": bearer_header("api_token"),
+                    }),
+                );
+                replies.push(s_hdr.clone());
+                assert_eq!(s_hdr["result"]["status"], json!(200), "{s_hdr}");
+                let closed = inside.call("session.close", &json!({ "session_id": session_id }));
+                replies.push(closed);
+            } else if url == login_url {
+                let fill_user = inside.call(
+                    "locator.fill",
+                    &json!({
+                        "locator": { "page_id": page_id, "selector": "input[name=\"username\"]" },
+                        "value": login_account.username,
+                    }),
+                );
+                replies.push(fill_user.clone());
+                assert!(fill_user.get("result").is_some(), "{fill_user}");
+
+                let fill_pw = inside.call(
+                    "locator.fill",
+                    &json!({
+                        "locator": { "page_id": page_id, "selector": "input[name=\"password\"]" },
+                        "value": "",
+                        "secret": "login_pw",
+                    }),
+                );
+                replies.push(fill_pw.clone());
+                assert!(fill_pw.get("result").is_some(), "{fill_pw}");
+
+                let clicked = inside.call(
+                    "locator.click",
+                    &json!({
+                        "locator": { "page_id": page_id, "selector": "button[type=\"submit\"]" }
+                    }),
+                );
+                replies.push(clicked.clone());
+                assert!(clicked.get("result").is_some(), "{clicked}");
+
+                let waited = inside.call(
+                    "page.wait_for_url",
+                    &json!({
+                        "page_id": page_id,
+                        "url": { "kind": "glob", "pattern": "**/account" },
+                    }),
+                );
+                replies.push(waited.clone());
+                assert!(waited.get("result").is_some(), "{waited}");
+
+                let formats = inside.call(
+                    "page.formats",
+                    &json!({ "page_id": page_id, "formats": { "text": true, "metadata": true } }),
+                );
+                replies.push(formats.clone());
+                assert!(formats.get("result").is_some(), "{formats}");
+                logged_in_title = formats["result"]["metadata"]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                logged_in_text = formats["result"]["text"].as_str().unwrap_or("").to_owned();
+            } else if url == run_basic_url {
+                assert_eq!(
+                    status,
+                    json!(200),
+                    "Run HTTP Basic fallback must succeed: {handle}"
+                );
+            }
+
+            inside.push(handle, "books", json!({ "url": url, "status": status }));
+            json!({ "result": {} })
+        },
+    );
+    replies.push(finished.clone());
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(
+        logged_in_title, "Your account",
+        "login form submission must reach /account page title: {logged_in_title:?}"
+    );
+    assert!(
+        matches!(
+            logged_in_text.trim(),
+            "acorn" | "bramble" | "clover" | "dew" | "fern" | "heather" | "moss" | "thistle"
+        ),
+        "login form submission must reach /account canary word: {logged_in_text:?}"
+    );
+
+    let outcome_list = outcomes(&mut engine, run_id);
+    assert_eq!(outcome_list.len(), 3, "{outcome_list:?}");
+    assert!(
+        outcome_list
+            .iter()
+            .all(|(_, kind, _)| *kind == json!("succeeded")),
+        "{outcome_list:?}"
+    );
+
+    let jsonl_path = env.folder().join("precedence.jsonl");
+    let json_path = env.folder().join("precedence.json");
+    export_and_save(&mut engine, run_id, "jsonl", &jsonl_path, &mut replies);
+    export_and_save(&mut engine, run_id, "json", &json_path, &mut replies);
+
+    let (rest, stderr) = engine.finish_with_stderr();
+    replies.extend(rest);
+
+    let sightings = canaries.sightings(&proving_ground).unwrap();
+    assert!(
+        sightings.iter().any(|s| s.host == LOGIN_CANARY_HOST
+            && s.part == "body"
+            && s.placement == Placement::Planted),
+        "TypedPassword must land in 1.canaries.test/login body: {sightings:?}"
+    );
+    assert!(
+        sightings.iter().any(|s| s.host == ENDPOINT_HOST
+            && s.part == "header:authorization"
+            && s.placement == Placement::Planted),
+        "HeaderValue api_token must land in 4.canaries.test Authorization: {sightings:?}"
+    );
+    assert!(
+        sightings
+            .iter()
+            .any(|s| s.host == ENDPOINT_HOST && s.part == "header:x-shared"),
+        "Run-inherited shared_token must land in 4.canaries.test X-Shared: {sightings:?}"
+    );
+    assert!(
+        sightings.iter().all(|s| {
+            (s.host == LOGIN_CANARY_HOST && s.part == "body" && s.placement == Placement::Planted)
+                || (s.host == ENDPOINT_HOST
+                    && ((s.part == "header:authorization" && s.placement == Placement::Planted)
+                        || s.part == "header:x-shared"))
+        }),
+        "unexpected canary sightings: {sightings:?}"
+    );
+
+    let provenance_path = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PROVENANCE);
+    assert!(provenance_path.is_file());
+    let excluded = chrome_for_testing_files(&cache);
+    assert_no_canary_leaks(&canaries, &env, Some(&excluded), &replies, &stderr);
+}
+
+/// `http` and `browser_fetch` `session.http_credentials` refuses plain `http:`
+/// (`plain_http`) and `tls.accept_invalid_certs` hosts
+/// (`invalid_certificate_exception`) before resolving or retrying, leaves
+/// unlisted 401 hosts untouched without sending credentials, stops after a
+/// single authenticated retry on wrong credentials (no loop), and never leaks
+/// `Authorization` across a cross-origin redirect on crawl seeds,
+/// `page.request`, or `page.goto` (ADRs 0042, 0067, 0092 and 0118).
+///
+/// Covers: `story:4-110`
+#[rstest::rstest]
+#[case::http("http")]
+#[case::browser_fetch("browser_fetch")]
+fn http_tier_http_credentials_refusals_no_loop_and_cross_origin_redirect_no_leak(
+    #[case] tier: &str,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 30).unwrap();
+    trust_ca_for_hosts(
+        &env,
+        &proving_ground,
+        &[ENDPOINT_HOST, UNLISTED_STATUS_HOST, UNBOUND_HOST],
+    );
+    let mut canaries = Canaries::new(env.seed());
+    let acct_pw = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    register_basic_canary(&mut canaries, "basic-b64-refusals", "acct", &acct_pw);
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(90)), |command| {
+        command
+            .env(HTTP_ACCT_PW_ENV, &acct_pw)
+            .env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+
+    let pw_sha256 = sha256_hex(&acct_pw);
+    let ok_seed_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        &format!("/api/basic?user=acct&pw_sha256={pw_sha256}&case=ok"),
+    );
+    let plain_seed_path = format!("/api/basic?user=acct&pw_sha256={pw_sha256}&case=plain-seed");
+    let plain_seed_url = proving_ground.url(ENDPOINT_HOST, &plain_seed_path);
+    let plain_req_path = format!("/api/basic?user=acct&pw_sha256={pw_sha256}&case=plain-req");
+    let plain_req_url = proving_ground.url(ENDPOINT_HOST, &plain_req_path);
+    let plain_goto_path = format!("/api/basic?user=acct&pw_sha256={pw_sha256}&case=plain-goto");
+    let plain_goto_url = proving_ground.url(ENDPOINT_HOST, &plain_goto_path);
+
+    let tls_exc_url = over_tls(&proving_ground, EXPIRED_CERT_HOST, "/auth/basic");
+    let unlisted_tls_url = over_tls(&proving_ground, UNLISTED_STATUS_HOST, "/errors/401");
+    let unlisted_plain_url = proving_ground.url(UNLISTED_STATUS_HOST, "/errors/401");
+
+    let wrong_seed_path =
+        format!("/api/basic?user=wrong-user&pw_sha256={pw_sha256}&case=wrong-seed");
+    let wrong_seed_url = over_tls(&proving_ground, ENDPOINT_HOST, &wrong_seed_path);
+    let wrong_req_path = format!("/api/basic?user=wrong-user&pw_sha256={pw_sha256}&case=wrong-req");
+    let wrong_req_url = over_tls(&proving_ground, ENDPOINT_HOST, &wrong_req_path);
+
+    let seed_redir_target = over_tls(&proving_ground, UNBOUND_HOST, "/products/1?from=seed");
+    let req_redir_target = over_tls(&proving_ground, UNBOUND_HOST, "/products/1?from=req");
+    let goto_redir_target = over_tls(&proving_ground, UNBOUND_HOST, "/products/1?from=goto");
+    let redir_seed_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        &format!("/api/basic?user=acct&pw_sha256={pw_sha256}&redirect={seed_redir_target}"),
+    );
+    let redir_req_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        &format!("/api/basic?user=acct&pw_sha256={pw_sha256}&redirect={req_redir_target}"),
+    );
+    let redir_goto_url = over_tls(
+        &proving_ground,
+        ENDPOINT_HOST,
+        &format!("/api/basic?user=acct&pw_sha256={pw_sha256}&redirect={goto_redir_target}"),
+    );
+
+    let run_id = format!("label-http-auth-refusals-{tier}");
+    let mut settings = crawl_settings(&proving_ground, tier);
+    settings.as_object_mut().unwrap().remove("secrets");
+    settings["tls"] = json!({ "accept_invalid_certs": { CERT_DOMAIN: null } });
+
+    let mut replies = Vec::new();
+    let mut plain_req_reply = Value::Null;
+    let mut plain_goto_reply = Value::Null;
+    let mut tls_req_reply = Value::Null;
+    let mut unlisted_req_reply = Value::Null;
+    let mut wrong_req_reply = Value::Null;
+    let mut redir_req_reply = Value::Null;
+    let mut redir_goto_reply = Value::Null;
+    let mut seed_statuses: BTreeMap<String, Value> = BTreeMap::new();
+
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": run_id,
+            "datasets": [{ "name": "books" }],
+            "seeds": [
+                { "url": ok_seed_url, "label": "account" },
+                { "url": plain_seed_url, "label": "account" },
+                { "url": tls_exc_url, "label": "account" },
+                { "url": unlisted_tls_url, "label": "account" },
+                { "url": wrong_seed_url, "label": "account" },
+                { "url": redir_seed_url, "label": "account" },
+            ],
+            "labels": {
+                "account": {
+                    "settings": {
+                        "session": {
+                            "http_credentials": http_cred(
+                                "acct",
+                                &format!("env:{HTTP_ACCT_PW_ENV}"),
+                                &[BOUND_DOMAIN, CERT_DOMAIN],
+                            )
+                        }
+                    }
+                }
+            },
+            "settings": settings,
+        }),
+        &mut |inside, handle| {
+            replies.push(handle.clone());
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let page_id = handle["page_id"].as_str().unwrap().to_owned();
+            let status = handle["response"]["status"].clone();
+            seed_statuses.insert(url.clone(), status.clone());
+
+            if url == ok_seed_url {
+                plain_req_reply = inside.call(
+                    "page.request",
+                    &json!({ "page_id": page_id, "url": plain_req_url }),
+                );
+                replies.push(plain_req_reply.clone());
+
+                plain_goto_reply = inside.call(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": plain_goto_url }),
+                );
+                replies.push(plain_goto_reply.clone());
+
+                tls_req_reply = inside.call(
+                    "page.request",
+                    &json!({ "page_id": page_id, "url": tls_exc_url }),
+                );
+                replies.push(tls_req_reply.clone());
+
+                unlisted_req_reply = inside.call(
+                    "page.request",
+                    &json!({ "page_id": page_id, "url": unlisted_plain_url }),
+                );
+                replies.push(unlisted_req_reply.clone());
+
+                wrong_req_reply = inside.call(
+                    "page.request",
+                    &json!({ "page_id": page_id, "url": wrong_req_url }),
+                );
+                replies.push(wrong_req_reply.clone());
+
+                redir_req_reply = inside.call(
+                    "page.request",
+                    &json!({ "page_id": page_id, "url": redir_req_url }),
+                );
+                replies.push(redir_req_reply.clone());
+
+                redir_goto_reply = inside.call(
+                    "page.goto",
+                    &json!({ "page_id": page_id, "url": redir_goto_url }),
+                );
+                replies.push(redir_goto_reply.clone());
+            }
+
+            inside.push(handle, "books", json!({ "url": url, "status": status }));
+            json!({ "result": {} })
+        },
+    );
+    replies.push(finished.clone());
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+
+    let outcome_map: BTreeMap<String, (Value, Value)> = outcomes(&mut engine, &run_id)
+        .into_iter()
+        .map(|(url, kind, code)| (url, (kind, code)))
+        .collect();
+    assert_eq!(
+        outcome_map[&plain_seed_url],
+        (json!("failed"), json!("secret_input_refused")),
+        "{outcome_map:?}"
+    );
+    assert_eq!(
+        outcome_map[&tls_exc_url],
+        (json!("failed"), json!("secret_input_refused")),
+        "{outcome_map:?}"
+    );
+    assert_eq!(outcome_map[&unlisted_tls_url].0, json!("succeeded"));
+    assert_eq!(outcome_map[&wrong_seed_url].0, json!("succeeded"));
+    assert_eq!(outcome_map[&redir_seed_url].0, json!("succeeded"));
+
+    let jsonl_path = env.folder().join(format!("refusals-{tier}.jsonl"));
+    let json_path = env.folder().join(format!("refusals-{tier}.json"));
+    export_and_save(&mut engine, &run_id, "jsonl", &jsonl_path, &mut replies);
+    export_and_save(&mut engine, &run_id, "json", &json_path, &mut replies);
+
+    let (rest, stderr) = engine.finish_with_stderr();
+    replies.extend(rest);
+
+    assert_eq!(
+        plain_req_reply["error"]["data"]["code"],
+        json!("secret_input_refused")
+    );
+    assert_eq!(
+        plain_req_reply["error"]["data"]["reason"],
+        json!("plain_http")
+    );
+    assert_eq!(
+        plain_goto_reply["error"]["data"]["code"],
+        json!("secret_input_refused")
+    );
+    assert_eq!(
+        plain_goto_reply["error"]["data"]["reason"],
+        json!("plain_http")
+    );
+    for path in [&plain_seed_path, &plain_req_path, &plain_goto_path] {
+        let reqs = requests_for(&proving_ground, ENDPOINT_HOST, path);
+        assert_eq!(
+            reqs.len(),
+            1,
+            "plain HTTP must not retry on {path}: {reqs:?}"
+        );
+        assert!(
+            reqs[0].header("authorization").is_none(),
+            "plain HTTP must never receive Authorization on {path}: {reqs:?}"
+        );
+    }
+
+    assert_eq!(
+        tls_req_reply["error"]["data"]["code"],
+        json!("secret_input_refused")
+    );
+    assert_eq!(
+        tls_req_reply["error"]["data"]["reason"],
+        json!("invalid_certificate_exception")
+    );
+    let tls_reqs = requests_for(&proving_ground, EXPIRED_CERT_HOST, "/auth/basic");
+    assert_ne!(
+        tls_reqs,
+        [] as [goodfetch_test_support::ObservedRequest; 0],
+        "expected TLS request to {EXPIRED_CERT_HOST}"
+    );
+    assert!(
+        tls_reqs.iter().all(|r| r.header("authorization").is_none()),
+        "tls.accept_invalid_certs host must never receive Authorization: {tls_reqs:?}"
+    );
+
+    assert_eq!(seed_statuses[&unlisted_tls_url], json!(401));
+    assert_eq!(unlisted_req_reply["result"]["status"], json!(401));
+    let unlisted_reqs = requests_for(&proving_ground, UNLISTED_STATUS_HOST, "/errors/401");
+    assert_eq!(unlisted_reqs.len(), 2, "{unlisted_reqs:?}");
+    assert!(
+        unlisted_reqs
+            .iter()
+            .all(|r| r.header("authorization").is_none()),
+        "unlisted 401 host must never receive Authorization: {unlisted_reqs:?}"
+    );
+
+    assert_eq!(seed_statuses[&wrong_seed_url], json!(401));
+    assert_eq!(wrong_req_reply["result"]["status"], json!(401));
+    for path in [&wrong_seed_path, &wrong_req_path] {
+        let reqs = requests_for(&proving_ground, ENDPOINT_HOST, path);
+        assert_eq!(
+            reqs.len(),
+            2,
+            "wrong credentials must retry once (2 wire requests) on {path}: {reqs:?}"
+        );
+        // `http` has no preemptive auth cache; `browser_fetch` reuses Chromium's
+        // RFC 7617 protection-space cache on `/api/` after `ok_seed_url`
+        // authenticated on `ENDPOINT_HOST`, so `reqs[0]` may already carry
+        // `Authorization`, while the second challenge still cancels without looping.
+        if tier == "http" {
+            assert!(reqs[0].header("authorization").is_none());
+        }
+        assert!(reqs[1].header("authorization").is_some());
+    }
+
+    assert_eq!(seed_statuses[&redir_seed_url], json!(200));
+    assert_eq!(redir_req_reply["result"]["status"], json!(200));
+    assert_eq!(redir_goto_reply["result"]["response"]["status"], json!(200));
+    for path in [
+        "/products/1?from=seed",
+        "/products/1?from=req",
+        "/products/1?from=goto",
+    ] {
+        let reqs = requests_for(&proving_ground, UNBOUND_HOST, path);
+        assert_eq!(
+            reqs.len(),
+            1,
+            "redirect target {path} must be reached once: {reqs:?}"
+        );
+        assert!(
+            reqs[0].header("authorization").is_none(),
+            "cross-origin redirect target {path} must never receive Authorization: {reqs:?}"
+        );
+    }
+
+    let provenance_path = HomeLayout::of(env.home()).run_trace(&run_id, RUN_TRACE_PROVENANCE);
+    assert!(provenance_path.is_file());
     let excluded = chrome_for_testing_files(&cache);
     assert_no_canary_leaks(&canaries, &env, Some(&excluded), &replies, &stderr);
 }

@@ -100,24 +100,36 @@ impl LiveRun {
         env: &TestEnv,
         settings: serde_json::Map<String, Value>,
     ) -> (Self, Served) {
-        Self::start_with_options(env, settings, false).await
+        Self::start_with_options(env, settings, BTreeMap::new(), false).await
+    }
+
+    /// Same as [`Self::start_with_settings`], supplying `environment` entries
+    /// for `env:` Secret references.
+    pub(crate) async fn start_with_settings_and_env(
+        env: &TestEnv,
+        settings: serde_json::Map<String, Value>,
+        environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) -> (Self, Served) {
+        Self::start_with_options(env, settings, environment, false).await
     }
 
     /// Same as [`Self::start`], marking the Run as `strict_replay` (#4868).
     pub(crate) async fn start_strict_replay(env: &TestEnv) -> (Self, Served) {
-        Self::start_with_options(env, serde_json::Map::new(), true).await
+        Self::start_with_options(env, serde_json::Map::new(), BTreeMap::new(), true).await
     }
 
     async fn start_with_options(
         env: &TestEnv,
         settings: serde_json::Map<String, Value>,
+        environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
         strict_replay: bool,
     ) -> (Self, Served) {
         let (handed, taken) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let holding: Arc<Mutex<Option<Holding>>> = Arc::new(Mutex::new(Some((handed, released))));
         let engine = engine(holding, strict_replay);
-        let dependencies = dependencies(env);
+        let mut dependencies = dependencies(env);
+        dependencies.environment = environment;
         let (asking, asked) = mpsc::unbounded_channel();
         let (replies, mut replying) = mpsc::unbounded_channel::<Value>();
         let mut served: Served = Box::pin(async move {

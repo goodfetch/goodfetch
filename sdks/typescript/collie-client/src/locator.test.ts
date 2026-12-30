@@ -51,6 +51,9 @@ function fakeHost<Id>(
     listenPublished: () => {
       throw new Error("unexpected listenPublished");
     },
+    waitEvent: () => {
+      throw new Error("unexpected waitEvent");
+    },
   };
 }
 

@@ -8,7 +8,7 @@ use std::fmt;
 
 use data_encoding::BASE64;
 use goodfetch_cdp::generated::{fetch, network, page};
-use goodfetch_cdp::{Failure, Subscription};
+use goodfetch_cdp::{Failure, RawEvent, Subscription};
 use goodfetch_clean_up_rules::matching::ResourceKind;
 use goodfetch_engine::CallError;
 use goodfetch_engine::mask::{Masks, Scope};
@@ -104,6 +104,12 @@ impl PausedRequest {
     /// iframe's.
     pub(crate) fn loads_document(&self) -> bool {
         self.event.resource_type == network::ResourceType::Document
+    }
+
+    /// Whether it is a beacon/hyperlink ping (`ResourceType::Ping`, e.g.
+    /// `navigator.sendBeacon`).
+    pub(crate) fn is_ping(&self) -> bool {
+        self.event.resource_type == network::ResourceType::Ping
     }
 
     /// What it loads, as the Filter lists match it; a document is a frame's
@@ -306,6 +312,15 @@ pub(crate) struct RedirectHop {
     pub(crate) location: Option<String>,
 }
 
+/// Why a child frame detached (`Page.frameDetached.reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameDetachReason {
+    /// Permanently removed from the frame tree (`remove` or unlisted).
+    Remove,
+    /// Swapped out to/from an out-of-process frame (`swap`).
+    Swap,
+}
+
 /// What the interception follows of a page's events.
 #[derive(Debug)]
 pub(crate) enum InterceptionEvent {
@@ -319,10 +334,34 @@ pub(crate) enum InterceptionEvent {
     },
     /// A frame scheduled, or asked for, a navigation to `url`.
     NavigationScheduled { frame: String, url: String },
+    /// A same-process child frame attached to the page (`Page.frameAttached`).
+    FrameAttached {
+        frame: String,
+        parent_frame_id: String,
+    },
+    /// A cross-document navigation committed (`Page.frameNavigated`).
+    FrameNavigated {
+        frame: String,
+        parent_frame_id: Option<String>,
+        loader_id: String,
+        url: String,
+    },
+    /// A child frame detached from the page (`Page.frameDetached`).
+    FrameDetached {
+        frame: String,
+        reason: FrameDetachReason,
+    },
+    /// The main frame changed URL within its current document
+    /// (`history.pushState`/`replaceState`).
+    NavigatedWithinDocument { frame: String, url: String },
+    /// The page turned a navigation into a download (`Page.downloadWillBegin`).
+    DownloadWillBegin { frame: String, url: String },
     /// A request is about to be sent (used to check 3xx non-HTTP `Location`
-    /// redirects on clean relayed pages running without `Fetch.enable`).
+    /// redirects on clean relayed pages running without `Fetch.enable`, and to
+    /// associate main-frame subrequests with their `loaderId`).
     RequestSent {
         network_id: String,
+        loader_id: String,
         url: String,
         method: String,
         frame: Option<String>,
@@ -365,8 +404,10 @@ impl InterceptionEvents {
     /// Dropping the future loses no event.
     pub(crate) async fn next(&mut self) -> Option<InterceptionEvent> {
         while let Some(event) = self.events.next().await {
-            if self.loads && event.read::<page::LoadEventFiredEvent>().is_some() {
-                return Some(InterceptionEvent::Loaded);
+            if self.loads
+                && let Some(load_event) = decode_load_event(&event)
+            {
+                return Some(load_event);
             }
             if let Some(started) = event.read::<page::FrameStartedNavigatingEvent>() {
                 return Some(InterceptionEvent::NavigationStarted {
@@ -399,6 +440,7 @@ impl InterceptionEvents {
                 });
                 return Some(InterceptionEvent::RequestSent {
                     network_id: sent.request_id,
+                    loader_id: sent.loader_id,
                     url: sent.request.url,
                     method: sent.request.method,
                     frame: sent.frame_id,
@@ -445,6 +487,52 @@ impl InterceptionEvents {
         }
         None
     }
+}
+
+/// Decodes page-target lifecycle events followed only when `loads` is true.
+fn decode_load_event(event: &RawEvent) -> Option<InterceptionEvent> {
+    if event.read::<page::LoadEventFiredEvent>().is_some() {
+        return Some(InterceptionEvent::Loaded);
+    }
+    if let Some(attached) = event.read::<page::FrameAttachedEvent>() {
+        return Some(InterceptionEvent::FrameAttached {
+            frame: attached.frame_id,
+            parent_frame_id: attached.parent_frame_id,
+        });
+    }
+    if let Some(navigated) = event.read::<page::FrameNavigatedEvent>() {
+        return Some(InterceptionEvent::FrameNavigated {
+            frame: navigated.frame.id,
+            parent_frame_id: navigated.frame.parent_id,
+            loader_id: navigated.frame.loader_id,
+            url: navigated.frame.url,
+        });
+    }
+    if let Some(detached) = event.read::<page::FrameDetachedEvent>() {
+        let reason = match detached.reason {
+            page::FrameDetachedReason::Swap => FrameDetachReason::Swap,
+            page::FrameDetachedReason::Remove | page::FrameDetachedReason::Unlisted => {
+                FrameDetachReason::Remove
+            }
+        };
+        return Some(InterceptionEvent::FrameDetached {
+            frame: detached.frame_id,
+            reason,
+        });
+    }
+    if let Some(within) = event.read::<page::NavigatedWithinDocumentEvent>() {
+        return Some(InterceptionEvent::NavigatedWithinDocument {
+            frame: within.frame_id,
+            url: within.url,
+        });
+    }
+    if let Some(download) = event.read::<page::DownloadWillBeginEvent>() {
+        return Some(InterceptionEvent::DownloadWillBegin {
+            frame: download.frame_id,
+            url: download.url,
+        });
+    }
+    None
 }
 
 /// First non-empty line of header `wanted` (ASCII case-insensitive) in `headers`.

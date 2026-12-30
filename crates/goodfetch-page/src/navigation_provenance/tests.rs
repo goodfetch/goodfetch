@@ -370,9 +370,9 @@ fn site_preferences_attach_to_ordinary_entry_without_duplicating_event() {
     ledger.attach_site_preferences(
         &nav,
         SitePreferencesNote {
-            purpose: Some("ai-input".to_owned()),
-            content_usage: Some("ai=n".to_owned()),
-            tdm_reservation: Some("1".to_owned()),
+            purpose: Some(Purpose::AiInput),
+            content_usage: BTreeMap::from([("ai-use".to_owned(), false)]),
+            tdm_reservation: Some(TdmReservation::Reserved),
         },
     );
     let prefs = ledger
@@ -389,8 +389,14 @@ fn site_preferences_attach_to_ordinary_entry_without_duplicating_event() {
         prefs.as_ref(),
     );
     assert_eq!(entry["site_preferences"]["purpose"], json!("ai-input"));
-    assert_eq!(entry["site_preferences"]["content_usage"], json!("ai=n"));
-    assert_eq!(entry["site_preferences"]["tdm_reservation"], json!("1"));
+    assert_eq!(
+        entry["site_preferences"]["content_usage"],
+        json!({ "ai-use": false })
+    );
+    assert_eq!(
+        entry["site_preferences"]["tdm_reservation"],
+        json!("reserved")
+    );
     assert_eq!(ledger.snapshot()[&nav].total_c4_entries(), 1);
 }
 
@@ -602,9 +608,9 @@ fn passive_ordinary_forwards_site_prefs_and_revoke_final_hide_clears_witness() {
     let ledger = NavigationProvenance::new();
     let passive = key("p1", "l-passive-prefs");
     let note = SitePreferencesNote {
-        purpose: Some("ai-input".to_owned()),
-        content_usage: Some("ai=n".to_owned()),
-        tdm_reservation: Some("1".to_owned()),
+        purpose: Some(Purpose::AiInput),
+        content_usage: BTreeMap::from([("ai-use".to_owned(), false)]),
+        tdm_reservation: Some(TdmReservation::Reserved),
     };
     ledger.attach_site_preferences(&passive, note.clone());
     let d_passive = ledger.record_consent_outcome(
@@ -1336,4 +1342,115 @@ fn parse_provenance_entries_classifies_consent_pause_outcomes_as_person_non_runn
     assert_eq!(runner_nav.ordinary_entries, 1);
     assert_eq!(runner_nav.consent_extra_entries, 1);
     assert_eq!(parsed.total_c4_entries, 2);
+}
+
+#[test]
+fn site_preferences_from_response_and_attach_if_absent_preserve_q4_multi_frame_and_retry_bounds() {
+    // 1. Typed parsing: headers absent omits content_usage and tdm_reservation, keeps purpose.
+    let minimal = SitePreferencesNote::from_response(
+        Purpose::Search,
+        [
+            ("content-type", "text/html"),
+            ("content-usage", "Train-AI=n"),
+        ],
+    );
+    assert_eq!(
+        serde_json::to_value(&minimal).unwrap(),
+        json!({ "purpose": "search" })
+    );
+
+    // 2. Typed parsing: CDP newline-joined and repeated headers parse identically (last valid wins).
+    let parsed = SitePreferencesNote::from_response(
+        Purpose::AiTrain,
+        [
+            ("Content-Usage", "ai-use=n, train-ai=n\ntrain-ai=y"),
+            ("TDM-Reservation", "1\n0\ninvalid"),
+        ],
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap(),
+        json!({
+            "purpose": "ai-train",
+            "content_usage": { "ai-use": false, "train-ai": true },
+            "tdm_reservation": "not_reserved",
+        })
+    );
+
+    // 3. attach_site_preferences_if_absent does not invoke fallback closure once already attached.
+    let ledger = NavigationProvenance::new();
+    let nav = key("p-q4", "loader-main");
+    ledger.attach_site_preferences(&nav, parsed.clone());
+    let mut fallback_called = false;
+    ledger.attach_site_preferences_if_absent(&nav, || {
+        fallback_called = true;
+        SitePreferencesNote::from_response(Purpose::Collect, [])
+    });
+    assert!(!fallback_called);
+    assert_eq!(
+        ledger.snapshot()[&nav].site_preferences,
+        Some(parsed.clone())
+    );
+
+    // 4. Fallback attaches when ResponseReceived did not populate first, and respects closed pages.
+    let fallback_nav = key("p-q4", "loader-fallback");
+    ledger.attach_site_preferences_if_absent(&fallback_nav, || minimal.clone());
+    assert_eq!(
+        ledger.snapshot()[&fallback_nav].site_preferences,
+        Some(minimal)
+    );
+
+    // 5. Q4 + multi-frame + filter-list retry: attaching site preferences before
+    //    deferred ordinary, witnessed runner consent across frames, and a separate
+    //    filter-list retry keeps site_preferences on the single ordinary entry and
+    //    preserves exact Q4 bounds (1 ordinary + 1 consent_extra, retry separate).
+    ledger.defer_ordinary(
+        &nav,
+        DeferredOrdinary {
+            session_id: "s1".to_owned(),
+            url: "https://example.test/doc".to_owned(),
+            verdict: "passed",
+        },
+    );
+    ledger.record_filter_list_retry(&nav);
+    ledger.record_witness(
+        &nav,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "subframe-1".to_owned(),
+        },
+    );
+    let consent = ledger.record_consent_outcome(
+        &nav,
+        "subframe-1".to_owned(),
+        "https://cmp.example.test/".to_owned(),
+        ConsentOutcomeKind::Refused,
+        "Onetrust".to_owned(),
+        ConsentVerification::Verified,
+    );
+    assert_eq!(consent.slot, Some(ProvenanceSlot::ConsentExtra));
+    assert!(consent.site_preferences.is_none());
+
+    let (deferred, flushed_prefs) = ledger
+        .flush_deferred_ordinary(&nav)
+        .expect("ordinary slot remains free for deferred built-in verdict");
+    assert_eq!(flushed_prefs, Some(parsed.clone()));
+    let ordinary_entry = build_weakly_checked_entry(&nav, &deferred, flushed_prefs.as_ref());
+    assert_eq!(ordinary_entry["site_preferences"], json!(parsed));
+
+    let snap = ledger.snapshot();
+    let record = &snap[&nav];
+    assert_eq!(record.ordinary_entries, 1);
+    assert_eq!(record.consent_extra_entries, 1);
+    assert_eq!(record.filter_list_retry_entries, 1);
+    assert_eq!(record.total_c4_entries(), 2);
+    assert!(ledger.verify_q4().is_ok());
+
+    // 6. Closed/pruned page rejects late attach_site_preferences_if_absent without resurrecting.
+    ledger.prune_page(&PageId("p-q4".to_owned()));
+    let mut late_called = false;
+    ledger.attach_site_preferences_if_absent(&nav, || {
+        late_called = true;
+        SitePreferencesNote::from_response(Purpose::Search, [])
+    });
+    assert!(!late_called);
+    assert!(!ledger.snapshot().contains_key(&nav));
 }

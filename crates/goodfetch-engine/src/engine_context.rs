@@ -1048,6 +1048,11 @@ impl Stores {
     pub(crate) fn run_index(&self) -> &RunIndex {
         &self.run_index
     }
+
+    /// The per-major Saved identity store.
+    pub(crate) fn saved_identities(&self) -> &SavedIdentityStore {
+        &self.saved_identities
+    }
 }
 
 /// What every Run and call of one engine is given beside its own inputs.

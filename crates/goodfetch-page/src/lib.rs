@@ -50,6 +50,7 @@ mod lending;
 #[cfg(test)]
 mod live_run;
 pub mod locator;
+mod locator_handlers;
 pub mod navigation_provenance;
 pub mod noindex;
 mod page_children;

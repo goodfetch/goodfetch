@@ -27,7 +27,9 @@ use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use goodfetch_engine::site_preferences::parse_response_headers;
 use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::site_preferences::{Purpose, TdmReservation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -210,17 +212,42 @@ pub struct NonRunnerEvent {
 
 /// Optional Site preferences metadata coordinated with `#4063` on the ordinary
 /// navigation Provenance entry without duplicating a C4 event.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SitePreferencesNote {
     /// Declared `site_preferences.purpose` (ADR 0016 kebab-case).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
-    /// Response `Content-Usage` header signal when present.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_usage: Option<String>,
-    /// Response `tdm-reservation` header signal when present.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tdm_reservation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<Purpose>,
+    /// Valid RFC 9651 lowercase `Content-Usage` dictionary preferences
+    /// (`true` for `y`, `false` for `n`), last valid value winning per key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub content_usage: BTreeMap<String, bool>,
+    /// Valid W3C `TDMRep` `tdm-reservation` header value (`1` -> `reserved`,
+    /// `0` -> `not_reserved`), last valid value winning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdm_reservation: Option<TdmReservation>,
+}
+
+impl SitePreferencesNote {
+    /// Builds a [`SitePreferencesNote`] from the Run's declared `purpose` and
+    /// HTTP response headers (`Content-Usage` and `tdm-reservation`), parsed
+    /// canonically via [`parse_response_headers`]. Always records `purpose`;
+    /// leaves `content_usage` empty and `tdm_reservation` `None` (zero extra
+    /// allocations) when neither header declared a valid preference.
+    #[must_use]
+    pub fn from_response<'a>(
+        purpose: Purpose,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        let (content_usage, tdm_reservation) = match parse_response_headers(headers) {
+            Some(prefs) => (prefs.content_usage, prefs.tdm_reservation),
+            None => (BTreeMap::new(), None),
+        };
+        Self {
+            purpose: Some(purpose),
+            content_usage,
+            tdm_reservation,
+        }
+    }
 }
 
 /// Which C4 Provenance slot an emitted entry claimed on its navigation.
@@ -717,6 +744,28 @@ impl NavigationProvenance {
             return;
         }
         ledger.touch_or_insert(key).site_preferences = Some(note);
+    }
+
+    /// Attaches optional Site preferences metadata (`#4063`) onto `key` only
+    /// when none is already attached: zero-cost (never invokes `build` and
+    /// does not touch LRU order) when `ResponseReceived` already populated it.
+    pub fn attach_site_preferences_if_absent(
+        &self,
+        key: &NavigationKey,
+        build: impl FnOnce() -> SitePreferencesNote,
+    ) {
+        let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
+        if ledger
+            .records
+            .get(key)
+            .is_some_and(|entry| entry.record.site_preferences.is_some())
+        {
+            return;
+        }
+        ledger.touch_or_insert(key).site_preferences = Some(build());
     }
 
     /// Records a qualifying runner intervention witness on `key`.

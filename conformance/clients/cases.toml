@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "82"
+version = "83"
 
 [[capability]]
 name = "lifecycle"
@@ -327,6 +327,31 @@ covers = [
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }
+
+# `blocked` and `challenge_unsolved`: typed facts and the Session stays open
+# (ADRs 0035, 0079, 0092 and 0118; issue 1320): a Block cause raises `blocked`
+# (`BlockedError`, a `PageError`) from the call that waits for the navigation
+# that met it (such as `goto` or `waitForURL`), or else from the page's next
+# call once, naming the Block cause as a wire value (keeping an unknown cause
+# as received), the URL, the status and `retryAfter` as a point in time (or
+# `null`); an unsolved challenge raises `challenge_unsolved`
+# (`ChallengeUnsolvedError`, a `PageError` whose group is area 8's) with its
+# Block cause, URL, status and ladder `steps`; and the Session stays open with
+# its cookies. Played by the Scripted engine in TypeScript and Python (asyncio,
+# Trio and the sync API), attached and as a Daemon, and in Rust as a Daemon
+# and linked.
+[[capability.case]]
+id = "blocked-and-challenge-unsolved"
+covers = [
+  "story:11-102",
+  "error:blocked",
+  "error:challenge_unsolved",
+  "block-cause:rate_limit",
+  "block-cause:ip_block",
+  "block-cause:challenge",
+  "block-cause:captcha",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 
 # One proxy per Session and basic-auth credentials as settings (ADRs 0088 and
 # 0092; issue 1322): `proxy.server`, `proxy.bypass`, `proxy.username`,
@@ -996,6 +1021,54 @@ id = "cancellation-reaches-the-engine"
 covers = ["story:11-47"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = ["daemon"] }
+
+# App-state waiters arm on the wire before the triggering action and
+# `wait_for_timeout` / `waitForTimeout` is removed (ADRs 0080 and 0081;
+# issue 1299): arming `page.wait_for_response` before `locator.click` sends
+# the waiter first; `page.wait_for_request`, `page.wait_for_request_finished`,
+# `page.wait_for_url`, `page.wait_for_load_state`, `page.wait_for_function`,
+# `locator.wait_for`, `locator.wait_for_count` (exact and bounded),
+# `locator.wait_for_function`, and `wait_for_event` (`page.on` with predicate
+# filtering and `$/cancel` on match) each play their wire contract; cancelling
+# an in-flight waiter sends `$/cancel` naming its call id without surfacing
+# `call_cancelled`; and `waitForTimeout` / `wait_for_timeout` is rejected
+# without wire traffic (`RemovedError` at runtime in TypeScript and Python,
+# compile-fail in Rust). Attached and daemon in TypeScript and Python, three
+# ways in Python, and daemon (async and blocking) in Rust.
+[[capability.case]]
+id = "waiters-arm-when-called-and-wait-for-timeout-is-removed"
+covers = [
+  "story:11-44",
+  "story:11-45",
+  "story:11-46",
+  "story:11-177",
+  "error:removed",
+  "operation:page.wait_for_url",
+  "operation:page.wait_for_response",
+  "operation:page.wait_for_request",
+  "operation:page.wait_for_request_finished",
+  "operation:page.wait_for_load_state",
+  "operation:page.wait_for_function",
+  "operation:locator.wait_for",
+  "operation:locator.wait_for_count",
+  "operation:locator.wait_for_function",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# App-state waiters against live Proving ground pages (ADRs 0080 and 0081;
+# issue 1299): `navigation/1` exercises armed `page.wait_for_response` across
+# a `#go` click and `page.wait_for_url` on SPA `pushState`; `actionability/27`
+# and `actionability/34` exercise `locator.wait_for_count` with exact and
+# bounded counts; `live/1` exercises armed `page.wait_for_request_finished`
+# reading its JSON body and `page.wait_for_load_state("networkidle")` settling
+# while WebSocket and SSE streams stay open. Attached in TypeScript and
+# Python (three ways), linked in Rust.
+[[capability.case]]
+id = "waiters-on-proving-ground-pages"
+covers = ["story:11-44", "story:11-45", "story:11-46"]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = ["attached", "linked"]
 
 [[capability]]
 name = "catalog-mapping"

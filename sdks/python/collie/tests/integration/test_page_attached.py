@@ -22,6 +22,7 @@ import anyio.to_thread
 import pytest
 from collie_calls import failure, locator_on, open_collie, response_on
 from goodfetch_collie import (
+    AsyncExchange,
     AsyncResponse,
     BodyUnavailableError,
     ClosedError,
@@ -35,7 +36,6 @@ from goodfetch_collie import (
 )
 from goodfetch_collie_client.generated.models import (
     FormatsRequest,
-    PageExchange,
     PageField,
     SelectOption,
     UrlMatcher,
@@ -382,7 +382,7 @@ async def test_navigation_and_finished_waiter_decode_browser_detected_document_c
     plain_text = await plain_response.text()
     await page.goto(then)
 
-    finished: list[PageExchange] = []
+    finished: list[AsyncExchange] = []
     navigated: list[AsyncResponse | None] = []
     matcher = UrlMatcher.model_validate(
         {"kind": "glob", "pattern": "**/pages/undeclared-legacy"}
@@ -832,3 +832,168 @@ async def test_locators_on_proving_ground_pages(
         assert invalid_has_text.typed_details.selector == "button:has-text('Save')"
         assert invalid_has_text.fix is not None
         assert "hasText" in invalid_has_text.fix
+
+
+@pytest.mark.covers("story:11-44", "story:11-45", "story:11-46")
+@pytest.mark.client_case(id="waiters-on-proving-ground-pages", mode="attached")
+@three_ways
+async def test_waiters_on_proving_ground_pages(
+    way: Way,
+    env: Mapping[str, str],
+    proving_ground: ProvingGround,
+    client_case: ClientCaseRecord,
+) -> None:
+    """App-state waiters across live Proving ground pages."""
+    navigation1 = await start_url(proving_ground, "navigation/1")
+    action27 = await start_url(proving_ground, "actionability/27")
+    action34 = await start_url(proving_ground, "actionability/34")
+    live1 = await start_url(proving_ground, "live/1")
+
+    if way is Way.SYNC:
+
+        def _play_sync() -> tuple[
+            str, int, object, int, int, int, bytes, object, object
+        ]:
+            from goodfetch_collie import Collie
+
+            collie = Collie.connect(env=env)
+            run = collie.start()
+            page = run.new_page()
+
+            page.goto(navigation1)
+            with page.expect_response("**/effects") as info:
+                page.locator("#go").click()
+            ex = info.value
+            effects_method, effects_status = ex.request.method, ex.response.status
+            page.wait_for_url("**/detail")
+            done_text = page.locator("#done").wait_for_function(
+                "(el) => (el.textContent === 'done' ? el.textContent : false)"
+            )
+
+            page.goto(action27)
+            exact_count = page.locator("#target").wait_for_count(1)
+
+            page.goto(action34)
+            range_count = page.locator("#items li").wait_for_count({"min": 2, "max": 5})
+
+            with page.expect_request_finished("**/updates/1") as fin_info:
+                page.goto(live1)
+            fin = fin_info.value
+            update1_status = fin.response.status
+            update1_bytes = fin.response.body()
+            update1_json = fin.response.json()
+
+            page.wait_for_load_state("networkidle")
+            board_state = page.evaluate(
+                "() => ({"
+                " state: document.getElementById('state')?.textContent,"
+                " updates: document.getElementById('updates')?.textContent,"
+                " socket: document.getElementById('socket')?.textContent,"
+                " events: document.getElementById('events')?.textContent"
+                " })"
+            )
+
+            run.finish()
+            collie.close()
+            return (
+                effects_method,
+                effects_status,
+                done_text,
+                exact_count,
+                range_count,
+                update1_status,
+                update1_bytes,
+                update1_json,
+                board_state,
+            )
+
+        (
+            effects_method,
+            effects_status,
+            done_text,
+            exact_count,
+            range_count,
+            update1_status,
+            update1_bytes,
+            update1_json,
+            board_state,
+        ) = await anyio.to_thread.run_sync(_play_sync)
+    else:
+        collie = await open_collie(way, env)
+        run = await collie.start()
+        page = await run.new_page()
+
+        # navigation/1: arm expect_response across #go click, then wait_for_url.
+        await page.goto(navigation1)
+        async with page.expect_response("**/effects") as info:
+            await locator_on(way, page, "#go").click()
+        ex = await info.value
+        effects_method, effects_status = ex.request.method, ex.response.status
+        await page.wait_for_url("**/detail")
+        done_text = await locator_on(way, page, "#done").wait_for_function(
+            "(el) => (el.textContent === 'done' ? el.textContent : false)"
+        )
+
+        # actionability/27: 2x #target narrows to 1x after rerender.
+        await page.goto(action27)
+        exact_count = await locator_on(way, page, "#target").wait_for_count(1)
+
+        # actionability/34: 4x #items li matches {min: 2, max: 5}.
+        await page.goto(action34)
+        range_count = await locator_on(way, page, "#items li").wait_for_count(
+            {"min": 2, "max": 5}
+        )
+
+        # live/1: arm expect_request_finished across goto, then networkidle.
+        async with page.expect_request_finished("**/updates/1") as fin_info:
+            await page.goto(live1)
+        fin = await fin_info.value
+        update1_status = fin.response.status
+        update1_bytes = await fin.response.body()
+        update1_json = await fin.response.json()
+
+        await page.wait_for_load_state("networkidle")
+        board_state = await page.evaluate(
+            "() => ({"
+            " state: document.getElementById('state')?.textContent,"
+            " updates: document.getElementById('updates')?.textContent,"
+            " socket: document.getElementById('socket')?.textContent,"
+            " events: document.getElementById('events')?.textContent"
+            " })"
+        )
+
+        await run.finish()
+        await collie.close()
+
+    with client_case.check(
+        "navigation/1 catches POST /effects (204) via armed expect_response"
+        " and resolves SPA wait_for_url"
+    ):
+        assert effects_method == "POST"
+        assert effects_status == 204
+        assert done_text == "done"
+
+    with client_case.check(
+        "actionability/27 and actionability/34 resolve locator.wait_for_count"
+        " for exact and range counts"
+    ):
+        assert exact_count == 1
+        assert range_count == 4
+
+    with client_case.check(
+        "live/1 reads expect_request_finished body/json and resolves"
+        " networkidle while WS and SSE stay open"
+    ):
+        assert update1_status == 200
+        assert len(update1_bytes) > 0
+        assert isinstance(update1_json, dict)
+        parsed = cast("dict[str, object]", update1_json)
+        assert parsed["update"] == 1
+        reading = parsed["reading"]
+        assert isinstance(reading, str) and reading.startswith("R-")
+        assert isinstance(board_state, dict)
+        board = cast("dict[str, object]", board_state)
+        assert board["state"] == "settled"
+        assert board["updates"] == "6"
+        assert board["socket"] != "0"
+        assert board["events"] != "0"

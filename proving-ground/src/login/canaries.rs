@@ -29,6 +29,8 @@
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
+mod http_auth;
+
 use super::{field, mfa_page, page};
 use crate::clock;
 use crate::exchange::{Reply, Request};
@@ -473,6 +475,12 @@ pub(crate) fn respond(
         }
         (&Method::GET | &Method::POST, "/api/record") if kind == SecretKind::EndpointToken => {
             endpoint(seed, &planted, request)
+        }
+        (&Method::GET | &Method::POST, "/api/basic") if kind == SecretKind::EndpointToken => {
+            http_auth::basic_endpoint(seed, &planted, request)
+        }
+        (&Method::GET | &Method::POST, "/api/digest") if kind == SecretKind::EndpointToken => {
+            http_auth::digest_endpoint(seed, &planted, request)
         }
         (_, path) if kind == SecretKind::EndpointToken => path
             .strip_prefix("/api/redirect/")

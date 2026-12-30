@@ -14,3 +14,4 @@ mod handler_streams;
 mod inputs;
 mod locators;
 mod settings_types;
+mod waiters;

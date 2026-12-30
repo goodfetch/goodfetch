@@ -384,7 +384,7 @@ fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
     let _ = start_and_finish(&mut engine, "dl-run");
     let _ = engine.finish();
 
-    // Store a download file in the Run's folder (`files/<sha256>`) and its `run_files` row.
+    // Store a download file in the Run's folder (`files/<sha256>`) and its `run_downloads` row.
     let layout = HomeLayout::of(env.home());
     let files_dir = layout.run_folder("dl-run").join("files");
     std::fs::create_dir_all(&files_dir).unwrap();
@@ -393,8 +393,8 @@ fn run_downloads_save_from_run_folder_and_are_removed_on_run_discard() {
     Connection::open(layout.run_file("dl-run"))
         .unwrap()
         .execute(
-            "INSERT INTO run_files (position, kind, name, sha256, size) VALUES (1, 'download', 'report.csv', ?1, ?2)",
-            rusqlite::params![SHA256, i64::try_from(BYTES.len()).unwrap()],
+            "INSERT INTO run_downloads (position, url, suggested_filename, state, size, sha256) VALUES (1, 'https://example.test/report.csv', 'report.csv', 'complete', ?1, ?2)",
+            rusqlite::params![i64::try_from(BYTES.len()).unwrap(), SHA256],
         )
         .unwrap();
 

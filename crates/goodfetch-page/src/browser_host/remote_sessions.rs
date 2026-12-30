@@ -22,12 +22,14 @@ use goodfetch_engine::transport;
 use goodfetch_engine::{Answered, CallContext, CallError, Guard, wire};
 use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::daemon::DaemonEndpoint;
+use goodfetch_protocol::download::DownloadId;
 use goodfetch_protocol::jsonrpc::{ErrorObject, RequestId};
 use goodfetch_protocol::page::browser_host::{
     BROWSER_HOST, BrowserHostAddress, BrowserHostMode, BrowserHostSetting,
 };
 use goodfetch_protocol::page::dialog::PAGE_ON_DIALOG;
 use goodfetch_protocol::page::lend::PAGE_LEND;
+use goodfetch_protocol::page::locator_handler::PAGE_ADD_LOCATOR_HANDLER;
 use goodfetch_protocol::page::recovery::SESSION_ON_LOGIN;
 use goodfetch_protocol::page::route::{PAGE_ROUTE, SESSION_ROUTE};
 use goodfetch_protocol::page::session::{SESSION_NEW_PAGE, SESSION_SAVE_IDENTITY};
@@ -37,6 +39,7 @@ use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer, TIMEOUT_HUMAN_PAUSE,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use crate::page_value::PageOpening;
 use crate::sync::{Mutex as StdMutex, MutexGuard};
@@ -74,10 +77,23 @@ pub(super) enum DefaultSession {
     Closed(SessionId),
 }
 
+/// State of one deduplicated Browser-host download registration on the driving
+/// engine.
+#[derive(Clone, Debug)]
+pub(super) enum RemoteDownloadSlot {
+    /// Registration (`begin_download`) is currently in progress.
+    Pending,
+    /// Registered in the driving Run's `run_downloads` under this local ID.
+    Registered(DownloadId),
+    /// Registration failed; waiters should observe `None`.
+    Failed,
+}
+
 pub(super) type LocalHandles = BTreeMap<String, (Arc<BrowserHostLink>, String)>;
 pub(super) type RemoteHandles = BTreeMap<(u64, String), String>;
 pub(super) type LocalLends = BTreeMap<String, (Arc<BrowserHostLink>, TransportGeneration, String)>;
 pub(super) type RemoteLends = BTreeMap<(u64, String, TransportGeneration), String>;
+pub(super) type RemoteDownloadKey = (u64, String, TransportGeneration);
 
 #[derive(Default)]
 pub(super) struct RemoteState {
@@ -128,6 +144,17 @@ pub(super) struct RemoteState {
     pub(super) remote_dialogs: RemoteHandles,
     pub(super) remote_cdp_sessions: RemoteHandles,
     pub(super) remote_lends: RemoteLends,
+    /// Deduplicated in-flight or registered remote Download translations,
+    /// scoped by transport generation so Personal Browser host reconnects
+    /// reusing remote download IDs never collide with prior generations.
+    pub(super) remote_downloads: BTreeMap<RemoteDownloadKey, watch::Receiver<RemoteDownloadSlot>>,
+    /// Completed `(link_id, remote_download_id, generation) -> local DownloadId`
+    /// map for translating errors/traces/events consistently until Run close.
+    pub(super) remote_download_ids: BTreeMap<RemoteDownloadKey, DownloadId>,
+    /// Per-link FIFO insertion order for `remote_downloads` /
+    /// `remote_download_ids`, capping both maps at `MAX_REMOTE_EPHEMERAL_IDS`
+    /// without lexicographical eviction hazards.
+    pub(super) remote_downloads_order: BTreeMap<u64, VecDeque<(String, TransportGeneration)>>,
     /// Learned blocking-off domains per Run synced across sibling Browser hosts.
     pub(super) blocking_off_domains: BTreeMap<RunId, BTreeSet<String>>,
     /// Work-item lease checks bound to remote handler pages (ADR 0003).
@@ -292,8 +319,9 @@ impl RemoteSessions {
     }
 
     /// Translates remote IDs in an incoming reverse handler request
-    /// (`route.handle`, `dialog.handle`, `session.login`), interning new
-    /// `route_id` / `dialog_id` / `page_id` / `session_id` values.
+    /// (`route.handle`, `dialog.handle`, `locator_handler.handle`,
+    /// `session.login`), interning new `route_id` / `dialog_id` / `page_id` /
+    /// `session_id` values.
     pub(super) fn translate_handler_params(&self, link: &Arc<BrowserHostLink>, params: &mut Value) {
         let Some(obj) = params.as_object_mut() else {
             return;
@@ -322,6 +350,15 @@ impl RemoteSessions {
         {
             let local = state.intern_page(link, &remote_pid);
             obj.insert("page_id".to_owned(), Value::String(local.0));
+        }
+        if let Some(locator) = obj.get_mut("locator").and_then(Value::as_object_mut)
+            && let Some(remote_pid) = locator
+                .get("page_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        {
+            let local = state.intern_page(link, &remote_pid);
+            locator.insert("page_id".to_owned(), Value::String(local.0));
         }
         if let Some(remote_sid) = obj
             .get("session_id")
@@ -556,6 +593,7 @@ impl RemoteSessions {
             name if name == PAGE_ROUTE.name
                 || name == SESSION_ROUTE.name
                 || name == PAGE_ON_DIALOG.name
+                || name == PAGE_ADD_LOCATOR_HANDLER.name
                 || name == SESSION_ON_LOGIN.name
         )
         .then(|| (context.id(), context.client().clone()))

@@ -11,7 +11,7 @@ import {
   type ErrorIdentity,
   type ErrorLimit,
 } from "../goodfetch-error.ts";
-import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, AttachEndedDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, ContinuationCapacityExceededDetails, ContinuationExpiredDetails, ContinuationNotFoundDetails, ContinuationOwnerLostDetails, ContinuationReadCancelledDetails, ContinuationUnsupportedDetails, ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewGrantInvalidDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PassageInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PermissionDeniedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ReplayNotAllowedDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SettingsAuditUnconfirmedDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, SnapshotStaleDetails, SuggestionExampleInvalidDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TextPatternInvalidDetails, TokenNotAuthorizedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
+import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, AttachEndedDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, ContinuationCapacityExceededDetails, ContinuationExpiredDetails, ContinuationNotFoundDetails, ContinuationOwnerLostDetails, ContinuationReadCancelledDetails, ContinuationUnsupportedDetails, ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, DownloadFailedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewGrantInvalidDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PassageInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PermissionDeniedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ReplayNotAllowedDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SettingsAuditUnconfirmedDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, SnapshotStaleDetails, SuggestionExampleInvalidDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TextPatternInvalidDetails, TokenNotAuthorizedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
 import { collieWire } from "./wire.ts";
 
 export {
@@ -1099,6 +1099,26 @@ export class DomainNotAllowedError extends RefusedError<"domain_not_allowed"> {
 }
 
 /**
+ * The browser download failed, was cancelled, or was interrupted before completing, so no complete file is kept with the Run. `download.save_as` raises this without writing to the destination path.
+ */
+export class DownloadFailedError extends UnavailableError<"download_failed"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<DownloadFailedDetails> | undefined;
+
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "DownloadFailedDetails" }, types: collieWire.types };
+  }
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "DownloadFailedError", code: "download_failed", group: "unavailable", retryable: false });
+    this.typedDetails = detailsOf<DownloadFailedDetails>(fields.details, ["downloadId", "reason"], DownloadFailedError.detailsWire);
+  }
+}
+
+/**
  * The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.
  */
 export class EdgeHandlersUnsupportedError extends ProgramError<"edge_handlers_unsupported"> {
@@ -2007,7 +2027,7 @@ export class PageFunctionFailedError extends ProgramError<"page_function_failed"
 }
 
 /**
- * A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed. Raised by the call that waited on that request, such as the `goto` whose document it was, or by the call the dialog blocked, or else by the next call on its page. The details name the handler, the URL of the request or of the dialog's document, and what the failure said.
+ * A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed; a locator handler failed the guarded action it interrupted and stayed registered. Raised by the call that waited on that request, such as the `goto` whose document it was, by the call the dialog blocked, by the guarded action the locator handler interrupted, or else by the next call on its page. The details name the handler, the URL of the request or of the page's document, and what the failure said.
  */
 export class PageHandlerFailedError extends ProgramError<"page_handler_failed"> {
   /**
@@ -2636,6 +2656,15 @@ export class RecordingInvalidError extends ProgramError<"recording_invalid"> {
 export class RemoteDebuggingDisabledByPolicyError extends RefusedError<"remote_debugging_disabled_by_policy"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "RemoteDebuggingDisabledByPolicyError", code: "remote_debugging_disabled_by_policy", group: "refused", retryable: false });
+  }
+}
+
+/**
+ * A call to a removed tombstone, such as `waitForTimeout` / `wait_for_timeout`: it does nothing and is never sent. Its `fix` names the app-state waits and the host's own timer.
+ */
+export class RemovedError extends ProgramError<"removed"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "RemovedError", code: "removed", group: "program", retryable: false });
   }
 }
 
@@ -3433,9 +3462,13 @@ export class SettingsAuditUnconfirmedError extends UnavailableError<"settings_au
    */
   readonly typedDetails: Readonly<SettingsAuditUnconfirmedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "SettingsAuditUnconfirmedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SettingsAuditUnconfirmedError", code: "settings_audit_unconfirmed", group: "unavailable", retryable: false });
-    this.typedDetails = detailsOf<SettingsAuditUnconfirmedDetails>(fields.details, ["applied", "layer"]);
+    this.typedDetails = detailsOf<SettingsAuditUnconfirmedDetails>(fields.details, ["applied", "layer"], SettingsAuditUnconfirmedError.detailsWire);
   }
 }
 
@@ -3711,6 +3744,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   detach_unsupported: DetachUnsupportedError,
   dialog_already_handled: DialogAlreadyHandledError,
   domain_not_allowed: DomainNotAllowedError,
+  download_failed: DownloadFailedError,
   edge_handlers_unsupported: EdgeHandlersUnsupportedError,
   effect_key_invalid: EffectKeyInvalidError,
   effect_key_reused: EffectKeyReusedError,
@@ -3816,6 +3850,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   recipe_invalid: RecipeInvalidError,
   recording_invalid: RecordingInvalidError,
   remote_debugging_disabled_by_policy: RemoteDebuggingDisabledByPolicyError,
+  removed: RemovedError,
   replay_not_allowed: ReplayNotAllowedError,
   resources_exhausted: ResourcesExhaustedError,
   response_limit_exceeded: ResponseLimitExceededError,
@@ -3940,6 +3975,7 @@ export type CollieErrorCode =
   | "detach_unsupported"
   | "dialog_already_handled"
   | "domain_not_allowed"
+  | "download_failed"
   | "edge_handlers_unsupported"
   | "effect_key_invalid"
   | "effect_key_reused"
@@ -4046,6 +4082,7 @@ export type CollieErrorCode =
   | "recipe_invalid"
   | "recording_invalid"
   | "remote_debugging_disabled_by_policy"
+  | "removed"
   | "replay_not_allowed"
   | "resources_exhausted"
   | "response_limit_exceeded"
@@ -4171,6 +4208,7 @@ export type CollieError =
   | DetachUnsupportedError
   | DialogAlreadyHandledError
   | DomainNotAllowedError
+  | DownloadFailedError
   | EdgeHandlersUnsupportedError
   | EffectKeyInvalidError
   | EffectKeyReusedError
@@ -4277,6 +4315,7 @@ export type CollieError =
   | RecipeInvalidError
   | RecordingInvalidError
   | RemoteDebuggingDisabledByPolicyError
+  | RemovedError
   | ReplayNotAllowedError
   | ResourcesExhaustedError
   | ResponseLimitExceededError

@@ -474,11 +474,150 @@ fn enqueue_links_resolves_against_the_documents_base_url(
     );
 }
 
+/// Builds `crawl_request.links` / `crawl_request.enqueue_links` params for a
+/// custom `locator` on the attempt `handle`, optionally targeting `label`.
+fn attempt_locator_params(handle: &Value, locator: &Value, label: Option<&str>) -> Value {
+    let mut params = json!({
+        "run_id": handle["run_id"],
+        "crawl_request_id": handle["crawl_request"]["id"],
+        "lease_epoch": handle["lease_epoch"],
+        "locator": locator,
+    });
+    if let Some(label) = label {
+        params["label"] = json!(label);
+    }
+    params
+}
+
+/// Probes composed, frame-scoped, and invalid-regex locators on a forced
+/// `http` tier attempt so tests can verify steps are honored rather than
+/// silently stripped down to their root selector.
+struct ComposedHttpProbe {
+    unmatched_links: Value,
+    unmatched_enqueued: Value,
+    matched_wait_ok: bool,
+    matched_count: Value,
+    matched_links: Value,
+    matched_enqueued: Value,
+    error_codes: Vec<Value>,
+}
+
+fn composed_refusal_codes(
+    inside: &mut Inside<'_>,
+    handle: &Value,
+    unmatched: &Value,
+) -> Vec<Value> {
+    let page_id = &handle["page_id"];
+    let frame_scoped = json!({
+        "page_id": page_id,
+        "frames": [{ "kind": "owner", "locator": { "selector": "iframe" } }],
+        "selector": "a",
+        "steps": [{ "kind": "filter", "has_text": "Three" }],
+    });
+    let bad_regex = json!({
+        "page_id": page_id,
+        "selector": "a",
+        "steps": [{ "kind": "filter", "has_text": { "pattern": "(?=First)" } }],
+    });
+    let refusal_calls = [
+        ("locator.wait_for", json!({ "locator": unmatched })),
+        (
+            "locator.wait_for_count",
+            json!({ "locator": unmatched, "count": { "min": 1 } }),
+        ),
+        ("locator.wait_for", json!({ "locator": frame_scoped })),
+        (
+            "locator.wait_for_count",
+            json!({ "locator": frame_scoped, "count": { "min": 1 } }),
+        ),
+        (
+            "crawl_request.links",
+            attempt_locator_params(handle, &frame_scoped, None),
+        ),
+        (
+            "crawl_request.enqueue_links",
+            attempt_locator_params(handle, &frame_scoped, Some("page")),
+        ),
+        ("locator.wait_for", json!({ "locator": bad_regex })),
+        (
+            "crawl_request.links",
+            attempt_locator_params(handle, &bad_regex, None),
+        ),
+    ];
+    refusal_calls
+        .into_iter()
+        .map(|(method, params)| inside.call(method, &params)["error"]["data"]["code"].clone())
+        .collect()
+}
+
+fn probe_composed_http_locators(inside: &mut Inside<'_>, handle: &Value) -> ComposedHttpProbe {
+    let page_id = &handle["page_id"];
+    let unmatched = json!({
+        "page_id": page_id,
+        "selector": "a",
+        "steps": [{ "kind": "filter", "has_text": "First" }],
+    });
+    let matched = json!({
+        "page_id": page_id,
+        "selector": "a",
+        "steps": [{ "kind": "filter", "has_text": "Three" }],
+    });
+
+    // Unmatched filter step: link reads/enqueues return empty lists rather than all 8 `<a>`.
+    let unmatched_links = inside.call(
+        "crawl_request.links",
+        &attempt_locator_params(handle, &unmatched, None),
+    )["result"]["links"]
+        .clone();
+    let unmatched_enqueued = inside.call(
+        "crawl_request.enqueue_links",
+        &attempt_locator_params(handle, &unmatched, Some("page")),
+    )["result"]["links"]
+        .clone();
+
+    // Matched filter step: resolves only the single filtered link.
+    let matched_wait_ok = inside
+        .call(
+            "locator.wait_for",
+            &json!({ "locator": matched, "state": "attached" }),
+        )
+        .get("result")
+        .is_some();
+    let matched_count = inside.call(
+        "locator.wait_for_count",
+        &json!({ "locator": matched, "count": { "min": 1, "max": 1 } }),
+    )["result"]["count"]
+        .clone();
+    let matched_links = inside.call(
+        "crawl_request.links",
+        &attempt_locator_params(handle, &matched, None),
+    )["result"]["links"]
+        .clone();
+    let matched_enqueued = inside.call(
+        "crawl_request.enqueue_links",
+        &attempt_locator_params(handle, &matched, Some("page")),
+    )["result"]["links"]
+        .clone();
+
+    ComposedHttpProbe {
+        unmatched_links,
+        unmatched_enqueued,
+        matched_wait_ok,
+        matched_count,
+        matched_links,
+        matched_enqueued,
+        error_codes: composed_refusal_codes(inside, handle, &unmatched),
+    }
+}
+
 /// On a forced `http` tier, composed locators with non-empty `steps` are never
 /// silently stripped down to their root selector: `locator.wait_for`,
 /// `locator.wait_for_count`, `crawl_request.links`, and
-/// `crawl_request.enqueue_links` all refuse with `browser_required`, and an
-/// invalid regex in `steps` fails immediately with `pattern_unsupported` (#2329).
+/// `crawl_request.enqueue_links` evaluate `steps` on the served document
+/// (#1474) — returning zero matches / `browser_required` for an unmatched
+/// filter, narrowing to only matching elements for a matched filter, refusing
+/// frame-scoped locators, and failing an invalid regex in `steps` immediately
+/// with `pattern_unsupported` (#2329).
 ///
 /// Covers: `operation:locator.wait_for`, `operation:locator.wait_for_count`, `operation:crawl_request.links`, `operation:crawl_request.enqueue_links`, `error:browser_required`, `error:pattern_unsupported`
 #[test]
@@ -488,7 +627,7 @@ fn composed_locators_refuse_on_forced_http_tier_instead_of_dropping_steps() {
     let seeds = [json!({ "url": proving_ground.url("links.test", "/answers/"), "label": "index" })];
     let mut engine = crate::site::engine_on(&env, &proving_ground);
 
-    let mut codes = Vec::new();
+    let mut probed = None;
     let report = crawl_declaring(
         &mut engine,
         "composed-http-refusal",
@@ -496,73 +635,54 @@ fn composed_locators_refuse_on_forced_http_tier_instead_of_dropping_steps() {
         &json!({ "index": {}, "page": {} }),
         &served(&proving_ground, &["links.test"]),
         &mut |inside: &mut Inside<'_>, handle: &Value| {
-            let composed = json!({
-                "page_id": handle["page_id"],
-                "selector": "a",
-                "steps": [{ "kind": "filter", "has_text": "First" }],
-            });
-            let bad_regex = json!({
-                "page_id": handle["page_id"],
-                "selector": "a",
-                "steps": [{ "kind": "filter", "has_text": { "pattern": "(?=First)" } }],
-            });
-            let calls = [
-                ("locator.wait_for", json!({ "locator": composed })),
-                (
-                    "locator.wait_for_count",
-                    json!({ "locator": composed, "count": { "min": 1 } }),
-                ),
-                (
-                    "crawl_request.links",
-                    json!({
-                        "run_id": handle["run_id"],
-                        "crawl_request_id": handle["crawl_request"]["id"],
-                        "lease_epoch": handle["lease_epoch"],
-                        "locator": composed,
-                    }),
-                ),
-                (
-                    "crawl_request.enqueue_links",
-                    json!({
-                        "run_id": handle["run_id"],
-                        "crawl_request_id": handle["crawl_request"]["id"],
-                        "lease_epoch": handle["lease_epoch"],
-                        "locator": composed,
-                        "label": "page",
-                    }),
-                ),
-                ("locator.wait_for", json!({ "locator": bad_regex })),
-                (
-                    "crawl_request.links",
-                    json!({
-                        "run_id": handle["run_id"],
-                        "crawl_request_id": handle["crawl_request"]["id"],
-                        "lease_epoch": handle["lease_epoch"],
-                        "locator": bad_regex,
-                    }),
-                ),
-            ];
-            for (method, params) in calls {
-                let reply = inside.call(method, &params);
-                codes.push(reply["error"]["data"]["code"].clone());
+            if handle["crawl_request"]["label"] == "index" {
+                probed = Some(probe_composed_http_locators(inside, handle));
             }
             json!({ "result": {} })
         },
     );
     assert!(engine.finished());
 
+    let probed = probed.expect("index handler ran");
+    let expected_url = proving_ground.url("links.test", "/answers/3");
     assert_eq!(
-        (&report["result"]["lifecycle"], codes),
+        (
+            &report["result"]["lifecycle"],
+            probed.unmatched_links,
+            probed.unmatched_enqueued,
+            probed.matched_wait_ok,
+            probed.matched_count,
+            probed.matched_links,
+            probed.matched_enqueued,
+            probed.error_codes,
+        ),
         (
             &json!("finished"),
+            json!([]),
+            json!([]),
+            true,
+            json!(1),
+            json!([{
+                "url": expected_url,
+                "href": "3",
+                "text": "Three",
+                "attributes": { "href": "3", "data-isbn": "978-3" },
+            }]),
+            json!([{
+                "kind": "added",
+                "id": "2",
+                "url": expected_url,
+            }]),
             vec![
                 json!("browser_required"),
                 json!("browser_required"),
                 json!("browser_required"),
                 json!("browser_required"),
+                json!("invalid_params"),
+                json!("invalid_params"),
                 json!("pattern_unsupported"),
                 json!("pattern_unsupported"),
-            ]
+            ],
         )
     );
 }

@@ -777,3 +777,102 @@ fn what_an_attempt_staged_names_the_frontier_identity_of_each_request_it_added()
         )
     );
 }
+
+#[test]
+fn fetched_preserves_purpose_and_replaces_site_preferences_only_on_tier_recording() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::provenance::{RobotsTxtMark, TierChosen, TierProvenance};
+    use goodfetch_protocol::site_preferences::{Purpose, ResponseSitePreferences, TdmReservation};
+
+    let staging = Staging::default();
+    staging.open(request("1"), 1);
+    let key = AttemptKey::new("1", 1);
+
+    // 1. Pre-fetch robots_txt_ignored partial update.
+    staging.fetched(
+        key,
+        work_items::Fetched {
+            robots_txt: Some(RobotsTxtMark::Ignored),
+            ..work_items::Fetched::default()
+        },
+    );
+
+    // 2. HTTP tier records purpose + response site_preferences; robots_txt_ignored is preserved.
+    let http_prefs = ResponseSitePreferences {
+        content_usage: BTreeMap::from([("ai-use".to_owned(), false)]),
+        tdm_reservation: Some(TdmReservation::Reserved),
+    };
+    staging.fetched(
+        key,
+        work_items::Fetched {
+            tier: Some(TierProvenance {
+                tier: FetchTier::Http,
+                chosen: TierChosen::Forced,
+                forced_by: None,
+                call: None,
+                calls_sent_on: None,
+            }),
+            purpose: Some(Purpose::AiTrain),
+            site_preferences: Some(http_prefs.clone()),
+            ..work_items::Fetched::default()
+        },
+    );
+
+    // 3. Partial robots_txt_ignored update after tier recording must NOT wipe purpose or site_preferences.
+    staging.fetched(
+        key,
+        work_items::Fetched {
+            robots_txt: Some(RobotsTxtMark::Ignored),
+            ..work_items::Fetched::default()
+        },
+    );
+    let after_partial = staging.take("1", 1);
+    assert_eq!(
+        after_partial.fetched.robots_txt,
+        Some(RobotsTxtMark::Ignored)
+    );
+    assert_eq!(after_partial.fetched.purpose, Some(Purpose::AiTrain));
+    assert_eq!(
+        after_partial.fetched.site_preferences,
+        Some(http_prefs.clone())
+    );
+
+    // 4. Tier escalation to browser with NO site_preferences replaces stale HTTP site_preferences with None.
+    staging.open(request("2"), 1);
+    let key2 = AttemptKey::new("2", 1);
+    staging.fetched(
+        key2,
+        work_items::Fetched {
+            tier: Some(TierProvenance {
+                tier: FetchTier::Http,
+                chosen: TierChosen::Compared,
+                forced_by: None,
+                call: None,
+                calls_sent_on: None,
+            }),
+            purpose: Some(Purpose::AiInput),
+            site_preferences: Some(http_prefs),
+            ..work_items::Fetched::default()
+        },
+    );
+    staging.fetched(
+        key2,
+        work_items::Fetched {
+            tier: Some(TierProvenance {
+                tier: FetchTier::Browser,
+                chosen: TierChosen::Escalation,
+                forced_by: None,
+                call: Some("page.click".to_owned()),
+                calls_sent_on: None,
+            }),
+            purpose: Some(Purpose::AiInput),
+            site_preferences: None,
+            ..work_items::Fetched::default()
+        },
+    );
+    let escalated = staging.take("2", 1);
+    assert_eq!(escalated.fetched.purpose, Some(Purpose::AiInput));
+    assert_eq!(escalated.fetched.site_preferences, None);
+}

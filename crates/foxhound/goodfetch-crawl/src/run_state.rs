@@ -301,11 +301,9 @@ impl Learned {
         label: &str,
         domain_key: &str,
         url: &str,
-        (http_from, now): (HttpFrom, u64),
+        attempt: crate::tier_choice::ServeAttempt,
     ) -> AttemptPlan {
-        let (plan, unit) = self
-            .choices
-            .serve_attempt(label, domain_key, url, http_from, now);
+        let (plan, unit) = self.choices.serve_attempt(label, domain_key, url, attempt);
         if let Some(unit) = unit {
             self.counted
                 .0
@@ -1638,6 +1636,7 @@ impl RunState {
         let request = &leased.crawl_request;
         let labels = drawing.labels;
         let key = labels.pool(&request.label);
+        let holds_login = labels.login(&request.label).is_some();
         let http_from = labels.http_from(&request.label, drawing.http_from);
         let from = if http_from.from_transport() {
             SendsFrom::Transport
@@ -1662,7 +1661,11 @@ impl RunState {
                     &request.label,
                     &leased.waiting.key,
                     &request.url,
-                    (http_from, drawing.wall.1),
+                    crate::tier_choice::ServeAttempt {
+                        http_from,
+                        holds_login,
+                        now: drawing.wall.1,
+                    },
                 )
             };
             match labels.choose(&request.label, drawing.run_tier.clone()) {
@@ -1694,16 +1697,18 @@ impl RunState {
         // wall probe draws a transport Session beside the browser Session
         // when the forced tier sends from the transport (#1638).
         let sends_from = match &chosen {
-            Chosen::Planned(plan) => plan.sends_from(from),
+            Chosen::Planned(plan) => plan.sends_from(from, holds_login),
             Chosen::Racing(_) => SendsFrom::Browser,
         };
         let from_transport = match &chosen {
             Chosen::Planned(AttemptPlan::Sample(sampled))
             | Chosen::Racing(AttemptPlan::Sample(sampled)) => sampled.from == SendsFrom::Transport,
             Chosen::Planned(AttemptPlan::ForcedProbe(probe)) => {
-                crate::tier_choice::sends_from(&probe.choice) == SendsFrom::Transport
+                crate::tier_choice::sends_from(&probe.choice, holds_login) == SendsFrom::Transport
             }
-            Chosen::Racing(learned) => learned.sends_from(from) == SendsFrom::Transport,
+            Chosen::Racing(learned) => {
+                learned.sends_from(from, holds_login) == SendsFrom::Transport
+            }
             Chosen::Planned(_) => false,
         };
         Planned {
@@ -1769,31 +1774,36 @@ impl RunState {
             self.drawn_session((labels, key), transport, untaken(SendsFrom::Transport))
         });
         // A site file is never read from a browser page, nor from a client
-        // other than a Session's own transport (#2422). A pool that holds a
-        // login has its read by a Session of the Run's pool, drawn even
-        // when it must make room, so its own Sessions' transports send
-        // nothing (#2418).
+        // other than a Session's own transport (#2422). A Label's login pool
+        // has its read by a Session of the Run's pool so its own Sessions'
+        // transports send nothing (#2418); when the reading pool is the same
+        // pool or itself holds a login, reuse without evicting so a
+        // `max_size: 1` Run-level login/Saved-identity Session is never
+        // retired with `pool_full` before its first use finishes.
         let login = labels.login(&planned.leased.crawl_request.label).is_some();
         let reading = if login { PoolKey::Run } else { key.clone() };
-        let site_files =
-            (drawing.reads_site_files && sends_from == SendsFrom::Browser && transport.is_none())
-                .then(|| {
-                    if login {
-                        Some(self.transport(&reading, &transport_wanted, drawing))
-                    } else {
-                        self.pool.draw_reusing(
-                            &reading,
-                            domain_key,
-                            SendsFrom::Transport,
-                            &drawing.settings,
-                            drawing.wall.0,
-                        )
-                    }
-                })
-                .flatten()
-                .map(|reader| {
-                    self.drawn_session((labels, &reading), reader, untaken(SendsFrom::Transport))
-                });
+        let may_make_room = login && reading != *key && !labels.pool_holds_login(&reading);
+        let site_files = (drawing.reads_site_files
+            && sends_from == SendsFrom::Browser
+            && transport.is_none()
+            && (may_make_room || drawing.settings.max_size > 1))
+            .then(|| {
+                if may_make_room {
+                    Some(self.transport(&reading, &transport_wanted, drawing))
+                } else {
+                    self.pool.draw_reusing(
+                        &reading,
+                        domain_key,
+                        SendsFrom::Transport,
+                        &drawing.settings,
+                        drawing.wall.0,
+                    )
+                }
+            })
+            .flatten()
+            .map(|reader| {
+                self.drawn_session((labels, &reading), reader, untaken(SendsFrom::Transport))
+            });
         let Planned { leased, chosen, .. } = planned;
         if sends_from == SendsFrom::Browser && session.status != PoolStatus::Reserved {
             self.browser_holds
@@ -1832,9 +1842,10 @@ impl RunState {
         (sends_from, place): (SendsFrom, HeldPlace),
     ) -> DrawnSession {
         let source = labels.pool_source_at(key, self.pool.source_ordinal(&session.id));
-        let source_origin = (*key == PoolKey::Run && source.as_ref().is_some_and(Option::is_some))
-            .then(|| labels.run_pool_sources_origin())
-            .flatten();
+        let source_origin = (labels.uses_run_pool_sources(key)
+            && source.as_ref().is_some_and(Option::is_some))
+        .then(|| labels.run_pool_sources_origin())
+        .flatten();
         let in_browser = PooledSession {
             id: session.id.clone(),
             source,

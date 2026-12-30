@@ -21,6 +21,7 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use url::Url;
 
+use super::super::http_auth::HttpAuth;
 use super::super::http_tier::{HttpTier, PageRequestTransport};
 use super::super::provenance::page_response;
 use super::super::served::{Served as ServedState, ServedPage};
@@ -34,7 +35,7 @@ use crate::redirects;
 /// to, following up to its count of redirects as Fetch does, each hop
 /// through the gate and checking that attempt's lease first; its
 /// response's body is kept for `response.body`.
-pub(super) async fn request(
+pub(in crate::tiers) async fn request(
     tiers: &ServedState,
     page_id: &PageId,
     page: Arc<ServedPage>,
@@ -99,6 +100,7 @@ pub(super) async fn sent_with(
     } = asked(params)?;
     let request_secrets =
         secrets::RequestSecrets::bind(run, &hand_over.label_settings, params, body.as_ref())?;
+    let http_auth = HttpAuth::bind(run, &hand_over.label_settings, http)?;
     let mut hop = Hop {
         url,
         read: Hop::idempotent(&method),
@@ -108,7 +110,16 @@ pub(super) async fn sent_with(
     };
     let mut chain = vec![hop.url.to_string()];
     loop {
-        let fetched = send_hop(run, hand_over, &gate, http, &hop, request_secrets.as_ref()).await?;
+        let fetched = send_hop(
+            run,
+            hand_over,
+            &gate,
+            http,
+            &hop,
+            request_secrets.as_ref(),
+            http_auth.as_ref(),
+        )
+        .await?;
         match location(&fetched) {
             // A count of 0 answers the 3xx itself.
             Some(_) if max_redirects == 0 => {}
@@ -150,6 +161,7 @@ async fn send_hop(
     http: &HttpTier,
     hop: &Hop,
     request_secrets: Option<&secrets::RequestSecrets>,
+    http_auth: Option<&HttpAuth>,
 ) -> Result<Fetched, CallError> {
     leased(hand_over, PAGE_REQUEST.name)?;
     // Enforce access guards (`other_code_may_read`, `tls.accept_invalid_certs`)
@@ -196,22 +208,47 @@ async fn send_hop(
     run.send_window
         .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
         .await?;
-    // A Secret-bearing `page.request` bypasses any Fetch backend and the
+    // A Secret-bearing `page.request` (or one to a host covered by
+    // `session.http_credentials`) bypasses any Fetch backend and the
     // Response cache (unless replaying); an Effect bypasses any Fetch backend
     // (ADRs 0033, 0092, 0104 and 0106).
-    let transport_mode = if request_secrets.is_some() {
-        PageRequestTransport::Secret
-    } else if run.send_window.in_effect() {
-        PageRequestTransport::BypassBackend
-    } else {
-        PageRequestTransport::Standard
-    };
+    let transport_mode =
+        if request_secrets.is_some() || http_auth.is_some_and(|auth| auth.covers(&hop.url)) {
+            PageRequestTransport::Secret
+        } else if run.send_window.in_effect() {
+            PageRequestTransport::BypassBackend
+        } else {
+            PageRequestTransport::Standard
+        };
     let sent = run.identity.clock().now();
     let fetched = http
         .send_page_request(hop_to_send, &run.identity.clock(), transport_mode)
         .await;
+    let fetched = match fetched {
+        Ok(fetched) => match http_auth {
+            Some(auth) => {
+                auth.retry_if_challenged(run, http, hop_to_send, fetched, |wire_hop| async move {
+                    leased(hand_over, PAGE_REQUEST.name)?;
+                    hand_over.sent(wire_hop.url.as_str(), false).await?;
+                    run.send_window
+                        .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
+                        .await?;
+                    http.send_page_request(
+                        &wire_hop,
+                        &run.identity.clock(),
+                        PageRequestTransport::Secret,
+                    )
+                    .await
+                    .map_err(FetchFailure::into_error)
+                })
+                .await
+            }
+            None => Ok(fetched),
+        },
+        Err(failure) => Err(failure.into_error()),
+    };
     drop(permit);
-    let fetched = fetched.map_err(FetchFailure::into_error)?;
+    let fetched = fetched?;
     hand_over
         .of_run
         .answered(hop, run.identity.clock().now().duration_since(sent))

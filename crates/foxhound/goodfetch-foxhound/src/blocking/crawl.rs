@@ -17,7 +17,9 @@ use std::time::Duration;
 use goodfetch_collie_client::{Answer, BoxError, DispatchEvidence, Error, Limits};
 use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
-use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod};
+use goodfetch_protocol::foxhound::frontier::{
+    Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, HttpMethod,
+};
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
@@ -647,6 +649,47 @@ impl<P> CrawlContext<P> {
         }
     }
 
+    /// Finds links that exist only in scripts by clicking each element a
+    /// locator matches on the attempt's browser page in document order
+    /// through the guard (a handler context's
+    /// `enqueueLinksByClickingElements`). Main-frame navigations and popup
+    /// first requests started by each click are recorded and aborted before
+    /// leaving the browser, History API URL changes
+    /// (`pushState`/`replaceState`) are recorded, and any request with a
+    /// method other than `GET`, `HEAD` or `OPTIONS` is aborted unsent and
+    /// reported as `unsafe_request_aborted` with its method and URL. Each
+    /// recorded URL is admitted as an enqueue under `label`, `payload`,
+    /// `include`, `exclude`, `limit` and `priority`; a guard refusal stops
+    /// that click and is reported in `refused`. On a non-browser tier it
+    /// escalates under `fetch.tier: auto` and fails with `browser_required`
+    /// under a forced tier. Because clicks change the page's state, call it
+    /// last in a handler.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// This is the click-discovery enqueue of `locator`, as
+    /// [`crate::CrawlContext::enqueue_links_by_clicking_elements`], which
+    /// `send()` sends.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a Payload is given by value, as the async, TypeScript and Python SDKs take it, and encoded at once"
+    )]
+    pub fn enqueue_links_by_clicking_elements<Q: Serialize + DeserializeOwned>(
+        &self,
+        locator: &blocking::Locator,
+        label: &Label<Q>,
+        payload: Q,
+    ) -> EnqueueLinksByClickingElements {
+        EnqueueLinksByClickingElements {
+            enqueue: self.inner.enqueue_links_by_clicking_elements_of(
+                locator.id(),
+                label,
+                &payload,
+            ),
+            connection: self.blocking_connection(),
+        }
+    }
+
     /// Returns the first kept response of the crawl request's own page whose
     /// URL matches `url`, in arrival order, waiting under `timeout.wait` for
     /// one to arrive from the start of the request's navigation (redirects and
@@ -1073,6 +1116,74 @@ impl EnqueueLinks {
 
     /// The enqueue with `set` applied to its async twin.
     fn with(self, set: impl FnOnce(crate::EnqueueLinks) -> crate::EnqueueLinks) -> Self {
+        Self {
+            enqueue: set(self.enqueue),
+            ..self
+        }
+    }
+}
+
+/// The enqueue of script-only links discovered by clicking each element a
+/// locator matches from inside a blocking handler's attempt, as
+/// [`crate::EnqueueLinksByClickingElements`]. Browser tier only; call last
+/// in a handler. Nothing is sent until
+/// [`EnqueueLinksByClickingElements::send`].
+#[must_use = "an enqueue of links is sent only by send()"]
+#[derive(Debug)]
+pub struct EnqueueLinksByClickingElements {
+    enqueue: crate::EnqueueLinksByClickingElements,
+    connection: blocking::ClientConnection,
+}
+
+impl EnqueueLinksByClickingElements {
+    /// The links, each matching one of `patterns`, as
+    /// [`crate::EnqueueLinksByClickingElements::include`].
+    pub fn include<I>(self, patterns: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<crate::LinkPattern>,
+    {
+        self.with(|enqueue| enqueue.include(patterns))
+    }
+
+    /// The links, each matching none of `patterns`, as
+    /// [`crate::EnqueueLinksByClickingElements::exclude`].
+    pub fn exclude<I>(self, patterns: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<crate::LinkPattern>,
+    {
+        self.with(|enqueue| enqueue.exclude(patterns))
+    }
+
+    /// At most `limit` links added, as
+    /// [`crate::EnqueueLinksByClickingElements::limit`].
+    pub fn limit(self, limit: u64) -> Self {
+        self.with(|enqueue| enqueue.limit(limit))
+    }
+
+    /// The links, of `priority` among the requests of their domain, as
+    /// [`crate::EnqueueLinksByClickingElements::priority`].
+    pub fn priority(self, priority: i64) -> Self {
+        self.with(|enqueue| enqueue.priority(priority))
+    }
+
+    /// Clicks the matched elements, enqueues the discovered links, and blocks
+    /// the calling thread until the Frontier answers what it did with each
+    /// link along with any aborted unsafe requests and guard refusals.
+    ///
+    /// # Errors
+    ///
+    /// As awaiting [`crate::EnqueueLinksByClickingElements`].
+    pub fn send(self) -> Result<EnqueuedLinksByClickingElements, Error> {
+        self.connection.wait(self.enqueue.into_future())
+    }
+
+    /// The enqueue with `set` applied to its async twin.
+    fn with(
+        self,
+        set: impl FnOnce(crate::EnqueueLinksByClickingElements) -> crate::EnqueueLinksByClickingElements,
+    ) -> Self {
         Self {
             enqueue: set(self.enqueue),
             ..self
@@ -1534,6 +1645,7 @@ const _: () = {
     send_static::<StartCrawl>();
     send_static::<Enqueue>();
     send_static::<EnqueueLinks>();
+    send_static::<EnqueueLinksByClickingElements>();
     send_sync_static::<ReadRecords<()>>();
     send_sync_static::<ReadRejectedRecords>();
 };

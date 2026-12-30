@@ -18,7 +18,9 @@ use serde_json::{Map, Value, json};
 use crate::errors::{Closed, closed};
 
 use super::calls::TransportGeneration;
-use super::remote_sessions::{LocalHandles, RemoteHandles, RemoteState};
+use super::remote_sessions::{
+    LocalHandles, RemoteDownloadKey, RemoteDownloadSlot, RemoteHandles, RemoteState,
+};
 use super::{BrowserHostLink, MAX_HANDLED_EPHEMERAL_IDS, MAX_REMOTE_EPHEMERAL_IDS};
 
 pub(super) const CDP_ENDPOINT_FIELD: &str = "cdp_endpoint_id";
@@ -128,6 +130,12 @@ impl RemoteState {
             .retain(|(lid, _), _| !link_ids.contains(lid));
         self.remote_lends
             .retain(|(lid, _, _), _| !link_ids.contains(lid));
+        self.remote_downloads
+            .retain(|(lid, _, _), _| !link_ids.contains(lid));
+        self.remote_download_ids
+            .retain(|(lid, _, _), _| !link_ids.contains(lid));
+        self.remote_downloads_order
+            .retain(|lid, _| !link_ids.contains(lid));
     }
 
     pub(super) fn record_handled_route(&mut self, rid: String) {
@@ -165,6 +173,52 @@ impl RemoteState {
                 .next()
         {
             map.remove(&oldest_key);
+        }
+    }
+
+    /// Ensures `link_id` has room for one more entry in `remote_downloads`
+    /// (capped at `MAX_REMOTE_EPHEMERAL_IDS`), evicting the oldest settled
+    /// (non-`Pending`) entries in FIFO insertion order. Returns `false` if all
+    /// tracked entries for `link_id` are still `Pending`.
+    pub(super) fn make_room_for_remote_download(&mut self, link_id: u64) -> bool {
+        let Some(queue) = self.remote_downloads_order.get_mut(&link_id) else {
+            return true;
+        };
+        while queue.len() >= MAX_REMOTE_EPHEMERAL_IDS {
+            let Some(idx) = queue.iter().position(|(remote_id, generation)| {
+                let key = (link_id, remote_id.clone(), *generation);
+                match self.remote_downloads.get(&key) {
+                    None => true,
+                    Some(rx) => !matches!(*rx.borrow(), RemoteDownloadSlot::Pending),
+                }
+            }) else {
+                return false;
+            };
+            if let Some((remote_id, generation)) = queue.remove(idx) {
+                let key = (link_id, remote_id, generation);
+                self.remote_downloads.remove(&key);
+                self.remote_download_ids.remove(&key);
+            }
+        }
+        true
+    }
+
+    /// Removes an unsettled remote download entry from `remote_downloads`,
+    /// `remote_download_ids`, and its per-link FIFO order queue.
+    pub(super) fn remove_pending_remote_download(&mut self, key: &RemoteDownloadKey) {
+        self.remote_downloads.remove(key);
+        self.remote_download_ids.remove(key);
+        let (link_id, remote_id, generation) = key;
+        if let Some(queue) = self.remote_downloads_order.get_mut(link_id) {
+            if let Some(idx) = queue
+                .iter()
+                .rposition(|(rid, entry_gen)| rid == remote_id && entry_gen == generation)
+            {
+                queue.remove(idx);
+            }
+            if queue.is_empty() {
+                self.remote_downloads_order.remove(link_id);
+            }
         }
     }
 
@@ -504,6 +558,19 @@ impl RemoteState {
                 changed = true;
             }
         }
+        if let Some(remote) = obj.get("download_id").and_then(Value::as_str)
+            && let Some((_, local)) = self
+                .remote_download_ids
+                .range(
+                    (link_id, remote.to_owned(), TransportGeneration(0))
+                        ..=(link_id, remote.to_owned(), TransportGeneration(u64::MAX)),
+                )
+                .next_back()
+            && local.0 != remote
+        {
+            obj.insert("download_id".to_owned(), Value::String(local.0.clone()));
+            changed = true;
+        }
         if let Some(remote) = obj.get(CDP_ENDPOINT_FIELD).and_then(Value::as_str)
             && let Some((_, local)) = self
                 .remote_lends
@@ -549,6 +616,15 @@ impl RemoteState {
                 if !remote.is_empty() && remote != local {
                     replacements.insert(remote.as_str(), local.as_str());
                 }
+            }
+        }
+        for ((_, remote, _), local) in self
+            .remote_download_ids
+            .range((link_id, String::new(), TransportGeneration(0))..)
+            .take_while(|((lid, _, _), _)| *lid == link_id)
+        {
+            if !remote.is_empty() && remote != &local.0 {
+                replacements.insert(remote.as_str(), local.0.as_str());
             }
         }
         for ((_, remote, _), local) in self

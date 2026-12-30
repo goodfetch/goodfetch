@@ -42,25 +42,6 @@ pub struct Matched {
 #[error("`{0}` is no CSS selector")]
 pub struct SelectorInvalid(pub String);
 
-/// Every element of `document`, a served page's tree, that `selector`
-/// matches, in document order, as [`matched_in`] reads them: a handler's
-/// own read of a page, on its kept tree (spec #1577's #1918); a crawl
-/// request's own document is read once, by [`matched_in`] as its untouched
-/// tree is read.
-///
-/// # Errors
-///
-/// When `selector` is no CSS selector.
-pub(crate) fn matched(
-    document: &ParsedHtml,
-    selector: &str,
-    work: &CountedWork,
-) -> Result<Vec<Matched>, SelectorInvalid> {
-    let matcher = matcher(selector, work)?;
-    let controls = work.literal_selector(Row::PageSelectorCompilations, CONTROLS);
-    Ok(matched_in(document, &matcher, &controls))
-}
-
 /// What names the ids a button or a tab shows and hides: `aria-controls`.
 pub(crate) const CONTROLS: &str = "[aria-controls]";
 
@@ -72,6 +53,17 @@ pub(crate) fn matched_in(
     matcher: &dom_query::Matcher,
     controls: &dom_query::Matcher,
 ) -> Vec<Matched> {
+    let selection = document.select_matcher(matcher);
+    matched_nodes(document, selection.nodes(), controls)
+}
+
+/// Every element in `nodes` (already resolved in document order from
+/// `document`), read with its `href`, text, attributes, and markup sight.
+pub(crate) fn matched_nodes(
+    document: &ParsedHtml,
+    nodes: &[dom_query::NodeRef<'_>],
+    controls: &dom_query::Matcher,
+) -> Vec<Matched> {
     let controlled = controlled_ids(
         document
             .select_matcher(controls)
@@ -79,9 +71,7 @@ pub(crate) fn matched_in(
             .iter()
             .filter_map(|control| control.attr("aria-controls")),
     );
-    let selection = document.select_matcher(matcher);
-    selection
-        .nodes()
+    nodes
         .iter()
         .map(|node| {
             // The element, then each element holding it outward.
@@ -618,4 +608,4 @@ pub(crate) fn browser_matched(answer: &Value) -> Option<(String, String, String,
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

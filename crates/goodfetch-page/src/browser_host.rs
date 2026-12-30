@@ -18,6 +18,7 @@
 //! machine sleeps.
 
 mod calls;
+mod downloads;
 mod link;
 mod negotiation;
 mod offline;

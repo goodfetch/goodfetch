@@ -201,8 +201,30 @@ impl<T> EventStream<T> {
         event: &'static str,
         build: Build<T>,
     ) -> Self {
+        Self::open_with_sent(sender, redirect_slot, method, params, event, None, build)
+    }
+
+    /// As [`Self::open`], firing `on_sent` right after the call's wire line is
+    /// enqueued so a waiter can start its trigger action in order (ADR 0080).
+    pub(crate) fn open_with_sent(
+        sender: Sender,
+        redirect_slot: RedirectSlot,
+        method: &str,
+        params: Result<Value, Error>,
+        event: &'static str,
+        on_sent: Option<oneshot::Sender<()>>,
+        build: Build<T>,
+    ) -> Self {
         let source = Source::Own(Batches::default());
-        let flow = Flow::open(sender, redirect_slot, method, params, event, source);
+        let flow = Flow::open(
+            sender,
+            redirect_slot,
+            method,
+            params,
+            event,
+            source,
+            on_sent,
+        );
         Self {
             reads: Reads::Flow(Box::new(flow), build),
         }
@@ -211,18 +233,28 @@ impl<T> EventStream<T> {
     /// Sends the call of `method` with `params`, whose events open values
     /// as `opens` says, and returns its stream, which builds each opening
     /// payload, with the stream of that value's own events, each
-    /// `{event, data}`, with `build`; `params` that are an error send
+    /// `{event, data}`, with `build`, firing `on_sent` right after the call's
+    /// wire line is enqueued (ADR 0080). `params` that are an error send
     /// nothing, and the stream hands that error once.
-    pub(crate) fn opening(
+    pub(crate) fn opening_with_sent(
         sender: Sender,
         redirect_slot: RedirectSlot,
         method: &str,
         params: Result<Value, Error>,
         opens: Opens,
+        on_sent: Option<oneshot::Sender<()>>,
         build: BuildOpened<T>,
     ) -> Self {
         let source = Source::Own(Batches::default());
-        let flow = Flow::open(sender, redirect_slot, method, params, opens.opener, source);
+        let flow = Flow::open(
+            sender,
+            redirect_slot,
+            method,
+            params,
+            opens.opener,
+            source,
+            on_sent,
+        );
         Self {
             reads: Reads::Opening(Opening::new(flow, opens), build),
         }
@@ -258,6 +290,7 @@ impl<T> EventStream<T> {
             params,
             event,
             source,
+            None,
         );
         Self {
             reads: Reads::Flow(Box::new(flow), build),
@@ -313,6 +346,15 @@ impl<T> EventStream<T> {
         EventStream { reads }
     }
 
+    /// Detaches an opening stream after a one-shot waiter matched a value so
+    /// the returned handle (such as a [`crate::WebSocket`]) keeps receiving
+    /// its own events until it closes or is dropped (ADR 0081).
+    pub(crate) fn detach_opened(&mut self) {
+        if let Reads::Opening(opening, _) = &mut self.reads {
+            opening.detach();
+        }
+    }
+
     /// The next event, or `None` once the stream has ended. Goodfetch's
     /// own method, so the `futures` crate is never required (ADR 0081).
     ///
@@ -365,6 +407,7 @@ impl Flow {
         params: Result<Value, Error>,
         event: &'static str,
         source: Source,
+        on_sent: Option<oneshot::Sender<()>>,
     ) -> Self {
         let (reply, replied) = oneshot::channel();
         let streams_itself = matches!(source, Source::Own(_));
@@ -396,7 +439,7 @@ impl Flow {
                     timeout: None,
                     reply,
                     notified: Some(notified),
-                    on_sent: None,
+                    on_sent,
                     dispatched: None,
                     // A published stream's events come on the Connection's
                     // event stream, its call only arming them.

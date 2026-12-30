@@ -98,13 +98,20 @@ pub(crate) enum Expected {
     Failed(LoaderId, NetError),
 }
 
-/// A document a navigation arrived at: its HTTP response and the browser's
+/// A document a navigation arrived at: its HTTP response, the browser's
 /// `loaderId` of the committed main-frame document (`Some` whenever
-/// `Page.frameNavigated` fired for it).
+/// `Page.frameNavigated` fired for it), and, when a later document replaced
+/// the requested one before the wait condition settled, that committed
+/// replacement document's HTTP response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ArrivedDocument {
     pub(crate) response: PageResponse,
     pub(crate) loader: Option<LoaderId>,
+    pub(crate) committed_response: Option<PageResponse>,
+    /// Whether `Settlement::AlsoOnStopped` settled the navigation early before
+    /// `WaitUntil` fired (e.g. `<head><script>window.stop()</script></head>`
+    /// or a suppressed client reload; ADR 0052; #1071).
+    pub(crate) settled_early: bool,
 }
 
 /// Where a navigation arrived.
@@ -115,6 +122,9 @@ pub(crate) enum Arrived {
     Document(Option<Box<ArrivedDocument>>),
     /// At a file the browser downloads.
     Download {
+        /// The browser's GUID for this download, correlating `Page.downloadWillBegin`
+        /// with `Browser.downloadWillBegin`.
+        guid: String,
         /// The file's URL.
         url: String,
         /// The name the browser suggests for it.
@@ -207,13 +217,15 @@ pub(crate) struct Navigation {
     committed: Vec<LoaderId>,
     content_loaded: BTreeSet<LoaderId>,
     loaded: BTreeSet<LoaderId>,
-    /// The download the main frame began, its URL and suggested name.
-    download: Option<(String, String)>,
+    /// The download the main frame began: its GUID, URL and suggested name.
+    download: Option<(String, String, String)>,
     /// The URL the main frame was last asked to navigate to in its own tab.
     requested: Option<String>,
     /// Whether the main frame stopped loading since the last navigation
     /// it started to another document.
     stopped: bool,
+    /// When a committed navigation may settle before `WaitUntil` fires.
+    settlement: Settlement,
     /// The document the back/forward cache restored in the main frame,
     /// which fires no `load` and has no response: only a Borrowed browser,
     /// whose launch the engine never chose, keeps the cache on (ADR 0121).
@@ -221,6 +233,18 @@ pub(crate) struct Navigation {
     /// What the main frame's `beforeunload` dialog asked.
     unload: Unload,
     crashed: bool,
+}
+
+/// When a committed navigation may settle before `WaitUntil` fires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settlement {
+    /// Wait strictly until `WaitUntil` fires.
+    WaitUntil,
+    /// Also settle immediately if the main frame stops loading or every
+    /// client-initiated reload started after it was aborted before `load`
+    /// fired (e.g. a Challenge `setTimeout(location.reload, 20)` suppressed
+    /// mid-load while a slow subresource was in flight; ADR 0052; #1071).
+    AlsoOnStopped,
 }
 
 /// What the main frame's `beforeunload` dialog asked since its events
@@ -259,10 +283,20 @@ impl Navigation {
             download: None,
             requested: None,
             stopped: false,
+            settlement: Settlement::WaitUntil,
             restored: None,
             unload: Unload::Unasked,
             crashed: false,
         }
+    }
+
+    /// Configures this follower to settle a committed document immediately
+    /// when the main frame stops loading (`Page.frameStoppedLoading`) or
+    /// every later client-initiated reload is aborted before `load` fires
+    /// (used only by Wall refetch reloads; ADR 0052; #1071).
+    pub(crate) fn finish_on_stopped(mut self) -> Self {
+        self.settlement = Settlement::AlsoOnStopped;
+        self
     }
 
     /// Follows the navigation `command` starts through the page's
@@ -365,7 +399,7 @@ impl Navigation {
             }
         } else if let Some(download) = event.read::<page::DownloadWillBeginEvent>() {
             if download.frame_id == self.frame {
-                self.download = Some((download.url, download.suggested_filename));
+                self.download = Some((download.guid, download.url, download.suggested_filename));
             }
         } else if event.is_any(&[
             page::JavascriptDialogOpeningEvent::METHOD,
@@ -582,12 +616,16 @@ impl Navigation {
         }
         let (place, loader, refused) = match expected {
             Expected::Download => {
-                return self.download.clone().map(|(url, suggested_filename)| {
-                    Ok(Arrived::Download {
-                        url,
-                        suggested_filename,
-                    })
-                });
+                return self
+                    .download
+                    .clone()
+                    .map(|(guid, url, suggested_filename)| {
+                        Ok(Arrived::Download {
+                            guid,
+                            url,
+                            suggested_filename,
+                        })
+                    });
             }
             Expected::Loader(loader) => (self.place(loader), loader, None),
             Expected::Failed(loader, error) => (self.place(loader), loader, Some(error)),
@@ -653,11 +691,30 @@ impl Navigation {
             return overtaken.then_some(Err(Ended::Interrupted));
         }
         let current = self.committed.last()?;
-        self.reached(current, wait_until).then(|| {
+        let reached = self.reached(current, wait_until);
+        // Gate `later_aborted` early settlement on `DOMContentLoaded` so an
+        // aborted `<head>` `location.reload()` cannot settle while remaining
+        // response chunks carrying `<body>` are still in flight (ADR 0052;
+        // #1071).
+        let later_aborted = !later.is_empty()
+            && self.content_loaded.contains(current)
+            && later
+                .iter()
+                .all(|next| self.failed.get(*next) == Some(&NetError::Aborted));
+        let settled_early = !reached
+            && self.settlement == Settlement::AlsoOnStopped
+            && (self.stopped || later_aborted);
+        let settled = reached || settled_early;
+        settled.then(|| {
             Ok(Arrived::Document(response.cloned().map(|response| {
+                let committed_response = (current != loader)
+                    .then(|| self.responses.get(current).cloned())
+                    .flatten();
                 Box::new(ArrivedDocument {
                     response,
                     loader: Some(current.clone()),
+                    committed_response,
+                    settled_early,
                 })
             })))
         })
@@ -672,9 +729,15 @@ impl Navigation {
             .contains(loader)
             .then(|| self.committed.last().cloned())
             .flatten();
+        let committed_response = committed
+            .as_ref()
+            .filter(|current| *current != loader)
+            .and_then(|current| self.responses.get(current).cloned());
         Arrived::Document(Some(Box::new(ArrivedDocument {
             response,
             loader: committed,
+            committed_response,
+            settled_early: false,
         })))
     }
 

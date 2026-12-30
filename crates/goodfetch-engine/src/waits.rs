@@ -12,6 +12,7 @@ use goodfetch_protocol::browser_cache::MAX_UNUSED_AGE;
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::connection::TIMEOUT_HELLO;
 use goodfetch_protocol::governor::SAMPLE_INTERVAL;
+use goodfetch_protocol::page::identity::SAVED_IDENTITY_MAX_UNUSED_AGE;
 use goodfetch_protocol::politeness::POLITENESS_DEGRADED_MAX;
 use goodfetch_protocol::run::durability::RUN_STATE_COMMIT_INTERVAL;
 use goodfetch_protocol::secrets::TIMEOUT_SECRET;
@@ -79,6 +80,8 @@ pub struct WaitInputs {
     pub timeout_first_byte: Duration,
     /// `browser_cache.max_unused_age` (default `Some(30 d)`).
     pub max_unused_age: Option<Duration>,
+    /// `saved_identity.max_unused_age` (default `Some(30 d)`).
+    pub saved_identity_max_unused_age: Option<Duration>,
     /// `audit.retention` (default `None`).
     pub audit_retention: Option<Duration>,
     /// `governor.sample_interval` (default 1 s).
@@ -101,6 +104,9 @@ impl WaitInputs {
             timeout_plugin: catalog_duration(&TIMEOUT_PLUGIN),
             timeout_first_byte: catalog_duration(&TIMEOUT_FIRST_BYTE),
             max_unused_age: catalog_optional_duration(&MAX_UNUSED_AGE),
+            saved_identity_max_unused_age: catalog_optional_duration(
+                &SAVED_IDENTITY_MAX_UNUSED_AGE,
+            ),
             audit_retention: catalog_optional_duration(&AUDIT_RETENTION),
             governor_sample_interval: catalog_duration(&SAMPLE_INTERVAL),
             politeness_degraded_max: catalog_duration(&POLITENESS_DEGRADED_MAX),
@@ -151,6 +157,9 @@ pub struct Waits {
     /// Audit log periodic pruning cadence: `min(audit.retention, 24 h)`,
     /// independent of `browser_cache.max_unused_age` (default 24 h).
     pub audit_prune_every: Duration,
+    /// Saved identity periodic expiry sweep cadence:
+    /// `min(saved_identity.max_unused_age, 24 h)` (default 24 h).
+    pub saved_identity_sweep_every: Duration,
     /// Task owner warning delay while draining on stop: `timeout.close / 3`
     /// (default 10 s).
     pub task_stop_told_after: Duration,
@@ -281,6 +290,9 @@ impl Waits {
             connection_linger: connection_linger(inputs.timeout_close),
             live_view_start_within: live_view_start_within(inputs.timeout_launch),
             audit_prune_every: audit_prune_every(inputs.audit_retention),
+            saved_identity_sweep_every: saved_identity_sweep_every(
+                inputs.saved_identity_max_unused_age,
+            ),
             task_stop_told_after: task_stop_told_after(inputs.timeout_close),
             cpu_pool_keep_alive: cpu_pool_keep_alive(inputs.timeout_close),
             run_poll: run_poll(inputs.governor_sample_interval),
@@ -453,6 +465,16 @@ pub fn browser_cache_clean_up_cadence(max_unused_age: Duration) -> Duration {
 pub fn audit_prune_every(audit_retention: Option<Duration>) -> Duration {
     let daily = Duration::from_hours(24);
     audit_retention.map_or(daily, |retention| at_least_one_ms(retention.min(daily)))
+}
+
+/// Saved identity periodic expiry sweep cadence derived from
+/// `saved_identity.max_unused_age` (default 24 h; caps at 24 h and scales
+/// down when `saved_identity.max_unused_age` is shorter than one day)
+/// (ADRs 0059 and 0098; #1047).
+#[must_use]
+pub fn saved_identity_sweep_every(max_unused_age: Option<Duration>) -> Duration {
+    let daily = Duration::from_hours(24);
+    max_unused_age.map_or(daily, |age| at_least_one_ms(age.min(daily)))
 }
 
 /// Task owner drain warning delay derived from `timeout.close` (default 10 s).

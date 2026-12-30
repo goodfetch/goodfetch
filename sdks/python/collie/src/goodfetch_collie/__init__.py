@@ -115,6 +115,7 @@ from goodfetch_collie_client.generated.errors import (
     DetachUnsupportedError,
     DialogAlreadyHandledError,
     DomainNotAllowedError,
+    DownloadFailedError,
     EdgeHandlersUnsupportedError,
     EffectKeyInvalidError,
     EffectKeyReusedError,
@@ -225,6 +226,7 @@ from goodfetch_collie_client.generated.errors import (
     RecordingInvalidError,
     RefusedError,
     RemoteDebuggingDisabledByPolicyError,
+    RemovedError,
     ReplayNotAllowedError,
     ResourcesExhaustedError,
     ResponseLimitExceededError,
@@ -327,7 +329,12 @@ from goodfetch_collie_client.key_value_store import (
 from goodfetch_collie_client.limits import Limits, Money, Prices
 from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
-from goodfetch_collie_client.response import AsyncResponse, Response
+from goodfetch_collie_client.response import (
+    AsyncExchange,
+    AsyncResponse,
+    Exchange,
+    Response,
+)
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_copies import (
     AsyncCheckpoint,
@@ -373,6 +380,15 @@ from goodfetch_collie_client.selection import (
     stop_runs,
 )
 from goodfetch_collie_client.sequence import AsyncSequence, Sequence
+from goodfetch_collie_client.waiters import (
+    AsyncExpectContext,
+    AsyncExpectInfo,
+    CountBounds,
+    CountInput,
+    ExpectContext,
+    ExpectInfo,
+    URLMatcherInput,
+)
 from goodfetch_collie_client.webhook import verify_webhook
 
 from goodfetch_collie.collie import AsyncCollie, Collie, Connecting
@@ -380,11 +396,16 @@ from goodfetch_collie.collie import AsyncCollie, Collie, Connecting
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import (
         AriaRole,
+        BlockedDetails,
         BrowserLaunchParams,
         BrowserLaunchResult,
         CallCancelledDetails,
         ChallengeSolveParams,
         ChallengeSolveResult,
+        ChallengeStep,
+        ChallengeStepOutcome,
+        ChallengeStepRecord,
+        ChallengeUnsolvedDetails,
         CheckpointSaved,
         CodeReadParams,
         CodeReadResult,
@@ -446,6 +467,7 @@ if TYPE_CHECKING:
         WaitedFor,
     )
     from goodfetch_collie_client.generated.open_values import (
+        BlockCause,
         CancelledBy,
         ClosedValue,
     )
@@ -477,12 +499,18 @@ if TYPE_CHECKING:
 _LAZY_MODELS = frozenset(
     {
         "AriaRole",
+        "BlockCause",
+        "BlockedDetails",
         "BrowserLaunchParams",
         "BrowserLaunchResult",
         "CallCancelledDetails",
         "CancelledBy",
         "ChallengeSolveParams",
         "ChallengeSolveResult",
+        "ChallengeStep",
+        "ChallengeStepOutcome",
+        "ChallengeStepRecord",
+        "ChallengeUnsolvedDetails",
         "CheckpointSaved",
         "ClosedValue",
         "CodeReadParams",
@@ -609,6 +637,9 @@ __all__ = [
     "AsyncCollie",
     "AsyncConnection",
     "AsyncDecisionHandler",
+    "AsyncExchange",
+    "AsyncExpectContext",
+    "AsyncExpectInfo",
     "AsyncExtractHandler",
     "AsyncIdentities",
     "AsyncKeyValueStore",
@@ -633,6 +664,8 @@ __all__ = [
     "AsyncSequence",
     "AttachEndedError",
     "AuthorityKeyMismatchError",
+    "BlockCause",
+    "BlockedDetails",
     "BlockedError",
     "BodyNotFoundError",
     "BodyUnavailableError",
@@ -667,6 +700,10 @@ __all__ = [
     "ChallengeSolveParams",
     "ChallengeSolveResult",
     "ChallengeSolverUnavailableError",
+    "ChallengeStep",
+    "ChallengeStepOutcome",
+    "ChallengeStepRecord",
+    "ChallengeUnsolvedDetails",
     "ChallengeUnsolvedError",
     "Checkpoint",
     "CheckpointBehindError",
@@ -695,6 +732,8 @@ __all__ = [
     "ConvertEncodingUnresolvedError",
     "ConvertFormatUnsupportedError",
     "ConvertInputInvalidError",
+    "CountBounds",
+    "CountInput",
     "CreatedSchedule",
     "DaemonDrainingError",
     "DaemonStopUnconfirmedError",
@@ -710,6 +749,7 @@ __all__ = [
     "DialogAlreadyHandledError",
     "DispatchDecision",
     "DomainNotAllowedError",
+    "DownloadFailedError",
     "EdgeHandlersUnsupportedError",
     "Effect",
     "EffectDone",
@@ -730,7 +770,10 @@ __all__ = [
     "EngineOutputInvalidError",
     "EnginePanickedError",
     "EventLoopMismatchError",
+    "Exchange",
     "ExecutableBlockedBySmartAppControlError",
+    "ExpectContext",
+    "ExpectInfo",
     "ExperimentalWarning",
     "ExplainedSetting",
     "ExtractContentParams",
@@ -877,6 +920,7 @@ __all__ = [
     "RefusedError",
     "RemoteDaemon",
     "RemoteDebuggingDisabledByPolicyError",
+    "RemovedError",
     "ReplayNotAllowedError",
     "Reported",
     "ResourcesExhaustedError",
@@ -994,6 +1038,7 @@ __all__ = [
     "TooManyRedirectsError",
     "TraceSaved",
     "TraceStepArtifact",
+    "URLMatcherInput",
     "UnavailableError",
     "UnsentReason",
     "UpgradeSourceUnsupportedError",

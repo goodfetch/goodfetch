@@ -416,10 +416,12 @@ impl Engine {
         reference: &goodfetch_protocol::secret_reference::SecretReference,
     ) -> Result<secrecy::SecretString, crate::secrets::SecretError> {
         let owner = TaskOwner::root(dependencies.blocking);
+        let audit_owner = Arc::new(owner.part("Audit log"));
+        stop_parts_in_order(&owner, [Arc::clone(&audit_owner)]);
         let audit = Arc::new(AuditLog::of(
             &dependencies.home,
             dependencies.run_state.vfs.clone(),
-            part_stopped_with(&owner, "Audit log"),
+            audit_owner,
         ));
         let secrets = Secrets::new(
             Carried {
@@ -925,13 +927,14 @@ impl Engine {
             self.metrics.counted_work().clone(),
         );
         let governor = self.governor(&settings, dependencies.clock, owner, &events);
+        let connections = Arc::new(owner.part("engine's store connections"));
         let stores = Stores::of(
             &dependencies.home,
             &self.identity().product_version,
             dependencies.run_state.vfs.clone(),
             (
                 Arc::new(owner.part("engine's stores")),
-                part_stopped_with(owner, "engine's store connections"),
+                Arc::clone(&connections),
             ),
             (self.metrics.counted_work().clone(), &governor, &settings),
             &self.user_stores,
@@ -952,6 +955,7 @@ impl Engine {
                 needs_you,
                 sandbox_probe,
                 stores,
+                connections,
                 daemon,
                 events: events.clone(),
                 governor: governor.clone(),
@@ -1119,13 +1123,58 @@ impl Engine {
         Some(Arc::new(ThroughTheReach::new(reach, Arc::clone(forwarder))))
     }
 
+    /// Starts the Audit log, listener refusals, and background store
+    /// maintenance tasks (Audit pruning and Saved identity expiry sweep on
+    /// their derived daily cadences; ADRs 0098 and 0140), wiring ordered
+    /// shutdown drain so maintenance finishes before store connections close
+    /// and Audit closes last.
+    fn start_audit_and_refusals(
+        &self,
+        dependencies: &Dependencies,
+        settings: &Settings,
+        stores: &Stores,
+        connections: Arc<TaskOwner>,
+        owner: &TaskOwner,
+    ) -> (Arc<AuditLog>, Refusals) {
+        let audit_owner = Arc::new(owner.part("Audit log"));
+        let maintenance = Arc::new(owner.part("store maintenance"));
+        let refusals_owner = Arc::new(owner.part("listener refusals"));
+        let audit = Arc::new(
+            AuditLog::of(
+                &dependencies.home,
+                dependencies.run_state.vfs.clone(),
+                Arc::clone(&audit_owner),
+            )
+            .counting_on(dependencies.run_state.work.clone())
+            .retained_under(settings.clone())
+            .sending_to(self.audit_events.clone()),
+        );
+        audit.start_pruning(dependencies.clock, &maintenance);
+        stores.saved_identities().start_expiry_sweep(
+            Arc::clone(&audit),
+            settings.clone(),
+            dependencies.clock,
+            &maintenance,
+        );
+        let refusals = Refusals::new(
+            (*audit).clone(),
+            dependencies.clock,
+            Arc::clone(&refusals_owner),
+        )
+        .limited_under(settings.clone());
+        stop_parts_in_order(
+            owner,
+            [maintenance, refusals_owner, connections, audit_owner],
+        );
+        (audit, refusals)
+    }
+
     /// What the engine's Runs and calls are given, under `settings` with
-    /// `needs_you` and `stores`, and the engine's
-    /// Secret-provider driver, which records in the same Audit log: both
-    /// over `dependencies`' home and clock, the driver over its environment
-    /// map, its keychain and a fork of its entropy. Nothing here opens the
-    /// keychain: it opens on the first reference that needs it. The Audit
-    /// log starts pruning: now, then once a day (ADR 0140).
+    /// `parts`, and the engine's Secret-provider driver, which records in the
+    /// same Audit log: both over `dependencies`' home and clock, the driver
+    /// over its environment map, its keychain and a fork of its entropy.
+    /// Nothing here opens the keychain: it opens on the first reference that
+    /// needs it.
     fn engine_context(
         &self,
         dependencies: &mut Dependencies,
@@ -1137,27 +1186,13 @@ impl Engine {
             needs_you,
             sandbox_probe,
             stores,
+            connections,
             daemon,
             events,
             governor,
         } = parts;
-        let audit = Arc::new(
-            AuditLog::of(
-                &dependencies.home,
-                dependencies.run_state.vfs.clone(),
-                part_stopped_with(owner, "Audit log"),
-            )
-            .counting_on(dependencies.run_state.work.clone())
-            .retained_under(settings.clone())
-            .sending_to(self.audit_events.clone()),
-        );
-        audit.start_pruning(dependencies.clock, owner);
-        let refusals = Refusals::new(
-            (*audit).clone(),
-            dependencies.clock,
-            part_stopped_with(owner, "listener refusals"),
-        )
-        .limited_under(settings.clone());
+        let (audit, refusals) =
+            self.start_audit_and_refusals(dependencies, &settings, &stores, connections, owner);
         let context = EngineContext::new(
             dependencies.home.clone(),
             dependencies.clock,
@@ -1439,26 +1474,19 @@ pub enum AttachedFailure {
     Panicked,
 }
 
-/// Writes the install Limits the managed Operator policy of the engine's
-/// major, `version`'s, names as that major's managed rows in the Usage
-/// ledger of `context`, as each engine does when it starts (ADR 0041); a
-/// policy that names none, or none at all, leaves that major no managed
-/// row. The Run registry answers no command before it ends.
-/// A part of `owner` named `part` for the actors of a store the engine's
-/// Runs, Connections and calls share, such as the Audit log's writer: its
-/// actors end once every sender is gone, which `owner`'s stop would not
-/// see, since whoever waits for the engine's readers, such as the Run
-/// registry, holds a sender. A task of `owner` stops the part once that
-/// stop began, which the engine starts after its Runs and Connections have
-/// stopped, and `owner`'s stop waits for that task (ADR 0060).
-fn part_stopped_with(owner: &TaskOwner, part: &'static str) -> Arc<TaskOwner> {
-    let part = Arc::new(owner.part(part));
-    let (stopping, stopped) = (owner.token().clone(), Arc::clone(&part));
+/// Stops `parts` sequentially once `owner` begins stopping, waiting for each
+/// part's tasks and actors to finish before closing the next part's actors:
+/// maintenance tasks drain before store connections close, and store
+/// connections and listener refusals drain before the Audit log's writer
+/// closes last (ADR 0060).
+pub(crate) fn stop_parts_in_order<const N: usize>(owner: &TaskOwner, parts: [Arc<TaskOwner>; N]) {
+    let stopping = owner.token().clone();
     owner.spawn(async move {
         stopping.cancelled().await;
-        stopped.stop().await;
+        for part in parts {
+            part.stop().await;
+        }
     });
-    part
 }
 
 /// Writes the managed Operator policy's Limits into the Usage ledger, from
@@ -1785,6 +1813,7 @@ struct EngineContextParts {
     needs_you: NeedsYou,
     sandbox_probe: SandboxProbe,
     stores: Stores,
+    connections: Arc<TaskOwner>,
     daemon: Option<Arc<dyn ToTheDaemon>>,
     events: Events,
     governor: Governor,

@@ -2587,6 +2587,15 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1028
+title = "As a developer, I want a call a tier cannot serve exactly to escalate to the browser under `fetch.tier: auto`, rerunning the attempt without counting a retry, and to fail with `browser_required` naming `fetch.tier` under a forced tier, and `tier()` to report this attempt's tier as an open string, so that a forced tier never silently changes meaning (ADRs 0093, 0110, 0119; G3)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1029
 title = "As a developer, I want `ctx.response` to hold the final response after redirects with its status, headers as received, redirect chain (a refresh hop marked) and body, `text()` decoding with the document's own encoding so that it agrees with `page.content()`, and `json()` reading UTF-8, so that a handler reads the bytes the crawl saw (ADRs 0118, 0119; H16, H17, H25, D04)."
 milestone = "M2 Client surfaces"

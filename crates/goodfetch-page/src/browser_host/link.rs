@@ -17,6 +17,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::events::Events;
 use goodfetch_engine::governor::{HostGovernor, Permit, RunShare};
 use goodfetch_engine::known_certificates::{CERT_PINS_NOTIFICATION, KnownCertificates};
+use goodfetch_engine::run_files::RunFiles;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::run_trace::RunTrace;
@@ -27,7 +28,9 @@ use goodfetch_engine::transport::Connection;
 use goodfetch_engine::{CallContext, CallError, wire};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult, ProductVersion, Surface};
-use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS_SUBSCRIBE, EventsSubscribeParams};
+use goodfetch_protocol::events::{
+    CREDIT, CreditParams, EVENTS, EVENTS_SUBSCRIBE, EventsSubscribeParams,
+};
 use goodfetch_protocol::governor::{RUN_SHARE, SystemInfo, WorkKind};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::lend::AttachCutReason;
@@ -61,6 +64,7 @@ pub(crate) struct BrowserHostLink {
     pub(super) run_id: RunId,
     pub(super) run_identity: RunIdentity,
     pub(super) run_state: RunState,
+    pub(super) run_files: RunFiles,
     pub(super) lends: StdMutex<RemoteLendsState>,
     pub(super) next_attach_grant_id: AtomicU64,
     pub(super) calls: CallsMap,
@@ -123,6 +127,10 @@ pub(crate) struct BrowserHostLink {
     /// Keeps a personal host waiter registered on [`PersonalHostRegistry`]
     /// until this link shuts down.
     pub(super) _personal_guard: Option<PersonalWaiterGuard>,
+    /// Tracks active download replication tasks from this Browser host so
+    /// `finish_and_close` lets completed downloads finish copying before
+    /// `run.finish` wipes the Browser host.
+    pub(super) download_tasks: TaskOwner,
     /// Owner of this link's reader/writer/event/reconnect tasks.
     pub(super) owner: TaskOwner,
 }
@@ -300,6 +308,7 @@ impl BrowserHostLink {
         personal_guard: Option<PersonalWaiterGuard>,
     ) -> Arc<Self> {
         let owner = run.identity.owner().child();
+        let download_tasks = owner.child();
         let shutdown = CancellationToken::new();
         let host_governor = HostGovernor::new();
         let share = run
@@ -319,6 +328,7 @@ impl BrowserHostLink {
             run_id: run.identity.id().clone(),
             run_identity: run.identity.clone(),
             run_state: run.state.clone(),
+            run_files: run.files.clone(),
             lends: StdMutex::new(RemoteLendsState::default()),
             next_attach_grant_id: AtomicU64::new(1),
             calls: Arc::new(StdMutex::new(LinkCalls::default())),
@@ -347,6 +357,7 @@ impl BrowserHostLink {
             events,
             run_trace: run.trace.clone(),
             _personal_guard: personal_guard,
+            download_tasks,
             owner,
         })
     }
@@ -688,7 +699,7 @@ impl BrowserHostLink {
                     },
                 };
                 let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
-                link.publish_event_bridge_batch(batch, &remote, &events, &run_id)
+                link.publish_event_bridge_batch(generation, batch, &remote, &events, &run_id)
                     .await;
                 if count > 0 {
                     let refill = wire::notification_line(
@@ -714,8 +725,9 @@ impl BrowserHostLink {
 
     async fn publish_event_bridge_batch(
         self: &Arc<Self>,
+        generation: TransportGeneration,
         batch: Vec<Value>,
-        remote: &RemoteSessions,
+        remote: &Arc<RemoteSessions>,
         events: &Events,
         run_id: &RunId,
     ) {
@@ -733,7 +745,13 @@ impl BrowserHostLink {
             if name == "engine.system_info" {
                 self.update_governor(data);
             }
-            remote.translate_event_data(self, data);
+            if name == "page.download" {
+                remote
+                    .translate_download_event(self, generation, data)
+                    .await;
+            } else {
+                remote.translate_event_data(self, data);
+            }
             if name == "page.close"
                 && let Some(pid) = data.get("page_id").and_then(Value::as_str)
             {
@@ -753,6 +771,36 @@ impl BrowserHostLink {
                 events.publish(event, scope, data).await;
             }
         }
+    }
+
+    /// Translates and routes over this link the pages `batch` announces, then
+    /// forwards it to the program as `$/events` of `local_call_id` on `stream`.
+    /// Returns `false` once the Client Connection's writer is gone.
+    pub(super) async fn forward_event_batch(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        mut batch: Vec<Value>,
+        remote: &Arc<RemoteSessions>,
+        local_call_id: &RequestId,
+        stream: &goodfetch_engine::CallStream,
+    ) -> bool {
+        for event in &mut batch {
+            let is_download = event.get("event").and_then(Value::as_str) == Some("page.download");
+            if let Some(data) = event.get_mut("data") {
+                if is_download {
+                    remote
+                        .translate_download_event(self, generation, data)
+                        .await;
+                } else {
+                    remote.translate_event_data(self, data);
+                }
+            }
+        }
+        let payload = json!({
+            "id": local_call_id,
+            "events": batch,
+        });
+        stream.notify(EVENTS, &payload).await
     }
 
     /// Feeds one `engine.system_info` report from the Browser host into
@@ -821,6 +869,7 @@ impl BrowserHostLink {
             self.retire_dropped_lends(dropped_lends).await;
         }
         self.owner.stop().await;
+        self.download_tasks.stop().await;
         let trailing_pauses = std::mem::take(&mut *self.mirrored_pauses.lock());
         drop(trailing_pauses);
     }

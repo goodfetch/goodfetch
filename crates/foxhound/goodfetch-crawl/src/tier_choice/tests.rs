@@ -11,8 +11,8 @@ use goodfetch_session_pool::SendsFrom;
 use rusqlite::Connection;
 
 use super::{
-    AttemptPlan, Between, ForcedOutcome, ForcedWallTest, Replay, Sampled, Sampling, TABLES,
-    TierChoices, Unit, Weighed, encoded, read, record, segment,
+    AttemptPlan, Between, ForcedOutcome, ForcedWallTest, Replay, Sampled, Sampling, ServeAttempt,
+    TABLES, TierChoices, Unit, Weighed, encoded, read, record, segment,
 };
 
 const KEY: &str = "tiers.test";
@@ -59,7 +59,16 @@ fn plan_from(
     now: u64,
 ) -> AttemptPlan {
     choices
-        .serve_attempt(label, KEY, &format!("http://tiers.test{path}"), from, now)
+        .serve_attempt(
+            label,
+            KEY,
+            &format!("http://tiers.test{path}"),
+            ServeAttempt {
+                http_from: from,
+                holds_login: false,
+                now,
+            },
+        )
         .0
 }
 
@@ -680,7 +689,7 @@ fn a_label_learned_onto_discovered_api_replays_from_the_cheapest_client_that_mat
     assert_eq!(
         expected
             .each_ref()
-            .map(|plan| plan.sends_from(SendsFrom::Transport)),
+            .map(|plan| plan.sends_from(SendsFrom::Transport, false)),
         [SendsFrom::Transport, SendsFrom::Browser, SendsFrom::Browser]
     );
 }
@@ -994,7 +1003,7 @@ fn a_forced_tier_sends_from_its_own_client_whatever_the_label_sends_its_http_fro
         browser_fetch: false,
     });
     let from_either = |plan: &AttemptPlan| {
-        [SendsFrom::Browser, SendsFrom::Transport].map(|from| plan.sends_from(from))
+        [SendsFrom::Browser, SendsFrom::Transport].map(|from| plan.sends_from(from, false))
     };
 
     assert_eq!(
@@ -1010,6 +1019,19 @@ fn a_forced_tier_sends_from_its_own_client_whatever_the_label_sends_its_http_fro
             [SendsFrom::Browser, SendsFrom::Transport],
             [SendsFrom::Browser; 2],
         ]
+    );
+
+    // A pool holding a login (such as a Saved identity) routes forced
+    // `fetch.tier: http` via the browser so its cookies, Identity profile,
+    // sticky proxy binding, and mismatch checks are never bypassed on raw
+    // transport (B2).
+    assert_eq!(
+        forced(FetchTier::Http).sends_from(SendsFrom::Transport, true),
+        SendsFrom::Browser
+    );
+    assert_eq!(
+        forced(FetchTier::Http).sends_from(SendsFrom::Browser, true),
+        SendsFrom::Browser
     );
 }
 
@@ -1262,6 +1284,60 @@ fn forced_tier_wall_probe_and_discovered_api_replay_persist() {
     );
 }
 
+/// A Label that previously learned `FetchTier::LightBrowser` (e.g. before a
+/// login or Saved identity was attached on resume) is invalidated and resampled
+/// once `holds_login` is true so `auto` never routes login pools through
+/// Lightpanda (`source: Some(None)`), while non-login pools still keep the
+/// learned `light_browser` choice (ADRs 0020, 0035 and 0056; #1194).
+///
+/// Covers: `story:8-236`, `setting:fetch.light_browser`, `setting:session.source`
+#[test]
+fn learned_light_browser_choice_is_dropped_when_pool_holds_login() {
+    let mut choices = TierChoices::default();
+    for page in 1..=3 {
+        let path = format!("/blog/{page}");
+        let AttemptPlan::Sample(sampled) = plan_at(&mut choices, "listing", &path, START) else {
+            panic!("expected sample for {path}");
+        };
+        choices.classify(&sampled, light(), false, START);
+    }
+
+    assert_eq!(
+        choices
+            .serve_attempt(
+                "listing",
+                KEY,
+                "http://tiers.test/blog/4",
+                ServeAttempt {
+                    http_from: HttpFrom::Browser,
+                    holds_login: false,
+                    now: START,
+                },
+            )
+            .0,
+        AttemptPlan::On(TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        })
+    );
+
+    assert!(matches!(
+        choices
+            .serve_attempt(
+                "listing",
+                KEY,
+                "http://tiers.test/blog/5",
+                ServeAttempt {
+                    http_from: HttpFrom::Browser,
+                    holds_login: true,
+                    now: START,
+                },
+            )
+            .0,
+        AttemptPlan::Sample(_)
+    ));
+}
+
 /// Under `fetch.strict_http`, forced HTTP uses `ForcedWallTest::Off` and sends
 /// from `SendsFrom::Transport` with zero wall probe; `servable::check` and
 /// `hooks::validate` reject kept responses, URL fragments, and navigation hooks
@@ -1285,7 +1361,14 @@ fn strict_http_plan_and_early_servable_and_hook_conflicts() {
     let choices = TierChoices::default();
     let plan = choices.serve_forced("page", KEY, strict_choice.clone(), ForcedWallTest::Off);
     assert_eq!(plan, AttemptPlan::On(strict_choice));
-    assert_eq!(plan.sends_from(SendsFrom::Browser), SendsFrom::Transport);
+    assert_eq!(
+        plan.sends_from(SendsFrom::Browser, false),
+        SendsFrom::Transport
+    );
+    assert_eq!(
+        plan.sends_from(SendsFrom::Browser, true),
+        SendsFrom::Transport
+    );
 
     let resolve_run = |run_json: serde_json::Value| {
         let layers = Layers {

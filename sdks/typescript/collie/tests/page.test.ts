@@ -383,6 +383,103 @@ describe("a program's pages on an Attached engine", { tags: ["browser"] }, () =>
       );
     },
   );
+
+  test(
+    "exercises app-state waiters across live Proving ground pages",
+    {
+      tags: [
+        "client_case/waiters-on-proving-ground-pages",
+        "attached",
+        "story:11-44",
+        "story:11-45",
+        "story:11-46",
+      ],
+    },
+    async ({ env, provingGround, clientCase }) => {
+      const navigation1 = await taskStartUrl(provingGround, "navigation/1");
+      const action27 = await taskStartUrl(provingGround, "actionability/27");
+      const action34 = await taskStartUrl(provingGround, "actionability/34");
+      const live1 = await taskStartUrl(provingGround, "live/1");
+
+      await using collie = await Collie.connect({ env });
+      const run = await collie.start();
+      const page = await run.newPage();
+
+      // navigation/1: arm waitForResponse across #go click, then waitForURL on SPA pushState.
+      await page.goto(navigation1);
+      const effectsWait = page.waitForResponse("**/effects");
+      await page.locator("#go").click();
+      const effectsExchange = await effectsWait;
+      await page.waitForURL("**/detail");
+      const doneText = await page
+        .locator("#done")
+        .waitForFunction("(el) => (el.textContent === 'done' ? el.textContent : false)");
+
+      // actionability/27: 2x #target narrows to 1x after rerender.
+      await page.goto(action27);
+      const exactCount = await page.locator("#target").waitForCount(1);
+
+      // actionability/34: 4x #items li matches { min: 2, max: 5 }.
+      await page.goto(action34);
+      const rangeCount = await page.locator("#items li").waitForCount({ min: 2, max: 5 });
+
+      // live/1: arm waitForRequestFinished across goto to read JSON body, then networkidle settles with WS + SSE open.
+      const update1Wait = page.waitForRequestFinished("**/updates/1");
+      await page.goto(live1);
+      const update1 = await update1Wait;
+      const update1Bytes = await update1.response.body();
+      const update1Json = await update1.response.json();
+      await page.waitForLoadState("networkidle");
+      const boardState = await page.evaluate(
+        "() => ({ state: document.getElementById('state')?.textContent, updates: document.getElementById('updates')?.textContent, socket: document.getElementById('socket')?.textContent, events: document.getElementById('events')?.textContent })",
+      );
+
+      await run.finish();
+
+      await clientCase.check(
+        "navigation/1 catches POST /effects (204) via armed waitForResponse and resolves SPA waitForURL",
+        () => {
+          expect(effectsExchange.request.method).toBe("POST");
+          expect(effectsExchange.response.status()).toBe(204);
+          expect(doneText).toBe("done");
+        },
+      );
+      await clientCase.check(
+        "actionability/27 and actionability/34 resolve locator.waitForCount for exact and range counts",
+        () => {
+          expect(exactCount).toBe(1);
+          expect(rangeCount).toBe(4);
+        },
+      );
+      await clientCase.check(
+        "live/1 reads waitForRequestFinished body/json and resolves networkidle while WS and SSE stay open",
+        () => {
+          expect(update1.response.status()).toBe(200);
+          expect(update1Bytes.byteLength).toBeGreaterThan(0);
+          if (
+            typeof update1Json !== "object" ||
+            update1Json === null ||
+            Array.isArray(update1Json) ||
+            !("update" in update1Json) ||
+            !("reading" in update1Json)
+          ) {
+            throw new Error("expected update1 JSON object");
+          }
+          expect(update1Json.update).toBe(1);
+          expect(update1Json.reading).toMatch(/^R-/);
+          expect(boardState).toMatchObject({
+            state: "settled",
+            updates: "6",
+          });
+          if (typeof boardState !== "object" || boardState === null) {
+            throw new Error("expected board state object");
+          }
+          expect(boardState["socket"]).not.toBe("0");
+          expect(boardState["events"]).not.toBe("0");
+        },
+      );
+    },
+  );
 });
 
 /** Locates `trace/provenance.jsonl` for `runId` under a Goodfetch home's per-major folder. */
@@ -523,9 +620,7 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
       await page.goto(then);
 
       const [finished, went] = await Promise.all([
-        page.waitForRequestFinished({
-          url: { kind: "glob", pattern: "**/pages/undeclared-legacy" },
-        }),
+        page.waitForRequestFinished("**/pages/undeclared-legacy"),
         page.goto(undeclared),
       ]);
       if (went === null) {
@@ -538,9 +633,11 @@ describe("a page's responses on an Attached engine", { tags: ["browser"] }, () =
       expect(plainEncoding).toBe("Shift_JIS");
       expect(plainText).toContain("日本語");
       expect(wentEncoding).toBe("Shift_JIS");
-      expect([finished.request.url, finished.response.status, finished.response.requestId]).toEqual(
-        [undeclared, 200, went.requestId()],
-      );
+      expect([
+        finished.request.url,
+        finished.response.status(),
+        finished.response.requestId(),
+      ]).toEqual([undeclared, 200, went.requestId()]);
       expect(keptText).toContain("日本語");
       expect(keptText).toBe(plainText);
     },

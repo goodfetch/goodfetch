@@ -40,6 +40,7 @@ from goodfetch_collie_client.generated.handles import (
 )
 from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
+from goodfetch_collie_client.response import AsyncExchange, Exchange
 from goodfetch_collie_client.secrets import SecretPlaceholder, secret
 from goodfetch_collie_client.selection import (
     AsyncRunSelection,
@@ -61,6 +62,15 @@ from goodfetch_collie_client.selection import (
     new_planned_run_id,
     sort_needs_you_items,
     stop_runs,
+)
+from goodfetch_collie_client.waiters import (
+    AsyncExpectContext,
+    AsyncExpectInfo,
+    CountBounds,
+    CountInput,
+    ExpectContext,
+    ExpectInfo,
+    URLMatcherInput,
 )
 
 from goodfetch_foxhound.batch import (
@@ -134,6 +144,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import AriaRole, TextLocationMatch
 
     from goodfetch_foxhound.generated.models import (
+        AbortedDiscoveryRequest,
         AdmissionDecision,
         AdmissionIdentityProof,
         AttemptError,
@@ -165,6 +176,8 @@ if TYPE_CHECKING:
         DatasetRecordRef,
         DatasetSequence,
         DeliveryCursor,
+        DiscoveryClickRefusal,
+        EnqueuedLinksByClickingElements,
         ExportCompression,
         ExportFormat,
         ExportId,
@@ -208,6 +221,7 @@ if TYPE_CHECKING:
 _LAZY_COLLIE_MODELS = frozenset({"AriaRole", "TextLocationMatch"})
 _LAZY_FOXHOUND_MODELS = frozenset(
     {
+        "AbortedDiscoveryRequest",
         "AdmissionDecision",
         "AdmissionIdentityProof",
         "AttemptError",
@@ -239,6 +253,8 @@ _LAZY_FOXHOUND_MODELS = frozenset(
         "DatasetRecordRef",
         "DatasetSequence",
         "DeliveryCursor",
+        "DiscoveryClickRefusal",
+        "EnqueuedLinksByClickingElements",
         "ExportCompression",
         "ExportFormat",
         "ExportId",
@@ -302,6 +318,7 @@ if not TYPE_CHECKING:
 
 
 __all__ = [
+    "AbortedDiscoveryRequest",
     "AdmissionDecision",
     "AdmissionIdentityProof",
     "AfterResponseContext",
@@ -318,6 +335,9 @@ __all__ = [
     "AsyncCrawlRun",
     "AsyncCrawlRunView",
     "AsyncCrawlSelection",
+    "AsyncExchange",
+    "AsyncExpectContext",
+    "AsyncExpectInfo",
     "AsyncExport",
     "AsyncFetchBackendHandler",
     "AsyncFoxhound",
@@ -353,6 +373,8 @@ __all__ = [
     "CandidateSourceOccurrence",
     "CodeFreeCrawl",
     "Connecting",
+    "CountBounds",
+    "CountInput",
     "Crawl",
     "CrawlContext",
     "CrawlDeclaration",
@@ -376,7 +398,12 @@ __all__ = [
     "DatasetSequence",
     "DatasetSettings",
     "DeliveryCursor",
+    "DiscoveryClickRefusal",
     "DispatchDecision",
+    "EnqueuedLinksByClickingElements",
+    "Exchange",
+    "ExpectContext",
+    "ExpectInfo",
     "ExperimentalWarning",
     "Export",
     "ExportCompression",
@@ -446,6 +473,7 @@ __all__ = [
     "StopRunTarget",
     "TextLocationMatch",
     "TextMatch",
+    "URLMatcherInput",
     "UnsentReason",
     "YieldComparisonInput",
     "YieldEndingSnapshot",

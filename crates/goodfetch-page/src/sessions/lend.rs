@@ -331,6 +331,23 @@ pub(super) async fn drain_lend_state(
     gate.wait().await;
 }
 
+/// Waits (bounded by `timeout.close`) for live Run-owned lent-page download
+/// watchers on `run` to finish restoring `Browser.setDownloadBehavior` and
+/// cleaning up staging folders after Run cancellation, before `pool.stop()`
+/// disconnects Borrowed browsers (#806).
+pub(super) async fn drain_download_watchers(
+    run: &goodfetch_engine::run_identity::RunIdentity,
+    download_watchers: &LendTeardownGate,
+) -> Result<(), CallError> {
+    if !download_watchers.active() {
+        return Ok(());
+    }
+    let deadline = Deadline::of_resolved(run.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
+    deadline
+        .within(&run.clock(), WaitedFor::ANSWER, download_watchers.wait())
+        .await
+}
+
 impl Sessions {
     /// The driver of a Spare page can acquire a different lease. Check the
     /// original value and the Page ID it belonged to across every wait.

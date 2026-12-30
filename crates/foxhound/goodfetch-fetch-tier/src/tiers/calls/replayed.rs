@@ -25,8 +25,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_engine::CallError;
 use goodfetch_engine::response_limits::{JsonFailure, Limits, parse_json};
+use goodfetch_engine::{CallError, ReadParams};
 use goodfetch_page::BrowserRun;
 use goodfetch_page::page_value::{ObservedResponse, ResponseObserver};
 use goodfetch_page::url_pattern::UrlPattern;
@@ -34,9 +34,12 @@ use goodfetch_protocol::egress::EGRESS_REFUSED;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_REQUEST_KEPT_RESPONSE, CRAWL_REQUEST_KEPT_RESPONSES,
 };
-use goodfetch_protocol::page::events::{PageExchange, PageRequest};
+use goodfetch_protocol::page::events::{
+    PAGE_WAIT_FOR_REQUEST_FINISHED, PageExchange, PageRequest, WaitForRequestFinishedParams,
+};
 use goodfetch_protocol::page::request::PageRequestParams;
 use goodfetch_protocol::page::route::UrlMatcher;
+use goodfetch_protocol::page::waits::{PAGE_WAIT_FOR_REQUEST, WaitForExchangeParams};
 use goodfetch_protocol::page::{PageId, PageResponse};
 use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use tokio::sync::oneshot;
@@ -44,7 +47,7 @@ use url::Url;
 
 use super::super::provenance::page_response;
 use super::super::served::{CursorNext, ReplayCursor, Replayed, Served, ServedPage};
-use super::{encoded, ready, sent};
+use super::{Served as ServedFuture, encoded, read, ready, sent};
 use crate::kept_responses::KeptResponses;
 
 /// Which shape an armed `page.wait_for_*` call returns when answered.
@@ -71,6 +74,31 @@ enum Step {
     Failed(CallError),
     /// The served page closed while replaying.
     Closed,
+}
+
+/// Arms a `discovered_api` replayed-call wait (`page.wait_for_request`,
+/// `page.wait_for_response`, or `page.wait_for_request_finished`) from its
+/// raw RPC parameters.
+pub(super) fn arm_call(
+    tiers: &Arc<Served>,
+    page_id: &PageId,
+    page: &ServedPage,
+    operation: &'static str,
+    params: ReadParams<'_>,
+) -> Option<ServedFuture> {
+    let (kind, waited) = if operation == PAGE_WAIT_FOR_REQUEST_FINISHED.name {
+        let params: &WaitForRequestFinishedParams = read(params)?;
+        (WaitKind::Exchange, (params.url.as_ref(), params.timeout))
+    } else {
+        let params: &WaitForExchangeParams = read(params)?;
+        let kind = if operation == PAGE_WAIT_FOR_REQUEST.name {
+            WaitKind::Request
+        } else {
+            WaitKind::Exchange
+        };
+        (kind, (params.url.as_ref(), params.timeout))
+    };
+    Some(arm(tiers, page_id, page, (operation, kind), waited))
 }
 
 /// Arms `page.wait_for_request`, `page.wait_for_response` or

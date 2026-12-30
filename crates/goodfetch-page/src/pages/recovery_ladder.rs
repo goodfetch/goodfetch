@@ -706,14 +706,24 @@ impl Pages {
             })?;
         let arrived = match events {
             Some(events) => {
-                arrival::arrived(page.run.identity.id(), page_id, arrived, events).await
+                arrival::arrived(
+                    page.run.identity.id(),
+                    page_id,
+                    &page.driver,
+                    arrived,
+                    events,
+                )
+                .await
             }
             None => match arrived {
                 Arrived::Document(doc) => doc.map(|doc| *doc),
                 Arrived::Download { .. } => None,
             },
         };
-        let Some(ArrivedDocument { response, loader }) = arrived else {
+        let Some(ArrivedDocument {
+            response, loader, ..
+        }) = arrived
+        else {
             return Ok(Navigated { response: None });
         };
         page.owner.mark_document_judged(&response.request_id);

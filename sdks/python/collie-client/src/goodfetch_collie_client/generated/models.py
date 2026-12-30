@@ -730,6 +730,26 @@ class BorrowRequiresCdpDetails(BaseModel):
     """The browser family refused (for example `firefox` or `webkit`)."""
 
 
+class BoundingBox(BaseModel):
+    """
+    An element's viewport bounding box in CSS pixels (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    height: float
+    """Height of the element's border box, in CSS pixels."""
+    width: float
+    """Width of the element's border box, in CSS pixels."""
+    x: float
+    """Distance from the main viewport's left edge, in CSS pixels."""
+    y: float
+    """Distance from the main viewport's top edge, in CSS pixels."""
+
+
 class BrowserBackendUnavailableDetails(BaseModel):
     """What `browser_backend_unavailable` details."""
 
@@ -2200,14 +2220,10 @@ class Download(BaseModel):
 
 
 class DownloadId(RootModel[str]):
-    """Experimental: outside semver until it is promoted (ADR 0030)."""
-
     root: str
     """
     A Download of a Run, named by the engine when it keeps its file:
     `<run_id>.download-<position>`.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -2251,6 +2267,69 @@ class DownloadSaved(BaseModel):
     `$/chunk` notifications before this answer carried every byte, and
     the SDK writes the path.
     """
+
+
+class DownloadState(StrEnum):
+    """
+    The lifecycle state of a Run's Download (ADR 0085; #4760).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    active = "active"
+    """
+    The browser is still transferring the download into the Run's staging
+    folder; `size` and `sha256` remain absent until completion.
+    """
+    complete = "complete"
+    """
+    The complete file is kept content-addressed with the Run and ready for
+    `download.save_as`.
+    """
+    failed = "failed"
+    """
+    The browser download failed or was interrupted (for example by a
+    network error or Checkpoint restore while active).
+    """
+    cancelled = "cancelled"
+    """The download was explicitly cancelled before completion."""
+
+
+class DownloadSummary(BaseModel):
+    """
+    Summary of one Download tracked by a Run, returned by `run.downloads`
+    without copying the file's bytes (ADR 0085; #4760).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    download_id: DownloadId
+    """The Run-scoped Download handle ID (`<run_id>.download-<position>`)."""
+    failure: str | None = None
+    """
+    Why the download failed or was cancelled; absent while `active` or
+    `complete`.
+    """
+    page_id: str | None = None
+    """The page that started the download, when recorded."""
+    position: Annotated[int, Field(ge=0)]
+    """The Download's stable monotonic position in its Run, from 1."""
+    sha256: str | None = None
+    """
+    Lowercase hex SHA-256 of the kept file; absent until `state` is
+    `complete`.
+    """
+    size: Annotated[int | None, Field(ge=0)] = None
+    """Complete file size in bytes; absent until `state` is `complete`."""
+    state: DownloadState
+    """Current lifecycle state of this Download."""
+    suggested_filename: str
+    """The file name the browser suggested for it."""
+    url: str
+    """The file's URL."""
 
 
 class EdgeRuntime(StrEnum):
@@ -2483,6 +2562,11 @@ class ElementState(StrEnum):
     """
     hidden = "hidden"
     """No element matches, or the one that does is not visible."""
+    enabled = "enabled"
+    """
+    One element matches and is enabled (not `:disabled` or
+    `aria-disabled="true"`, following `<label>` to its control).
+    """
 
 
 class Email(BaseModel):
@@ -4338,6 +4422,25 @@ class LocatorBool(BaseModel):
     """The boolean answer."""
 
 
+class LocatorBoundingBox(BaseModel):
+    """
+    What `locator.bounding_box` answers: the element's bounding box, or `null`
+    when the matched element is not rendered or has no box (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    value: BoundingBox | None = None
+    """
+    The element's viewport bounding box, or `null` when not visible.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class LocatorFrame2(BaseModel):
     """
     Selector-less `frameLocator()` / `frame_locator(None)`: searches every
@@ -4351,6 +4454,49 @@ class LocatorFrame2(BaseModel):
         extra="forbid",
     )
     kind: Literal["any"]
+
+
+class LocatorHandlerEnded(BaseModel):
+    """
+    What `page.add_locator_handler` answers when its page closes or its
+    `times` limit is reached.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class LocatorHandlerHandled(BaseModel):
+    """
+    What the handler replies to `locator_handler.handle` once it ended; a
+    failure reply fails the interrupted action with `page_handler_failed`
+    while leaving the handler registered.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class LocatorOptionalString(BaseModel):
+    """
+    What a nullable single-element string getter (`locator.text_content`,
+    `locator.get_attribute`) answers: `null` when the attribute or text content
+    is absent (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    value: str | None = None
+    """The read string, or `null` when absent."""
 
 
 class LocatorRegex(BaseModel):
@@ -4409,6 +4555,37 @@ class LocatorStep6(BaseModel):
     index: int
     """Zero-based index into the current matches; negative counts from the end."""
     kind: Literal["nth"]
+
+
+class LocatorString(BaseModel):
+    """
+    What a single-element string getter (`locator.inner_text`,
+    `locator.inner_html`, `locator.input_value`) answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    value: str
+    """The read text value."""
+
+
+class LocatorStrings(BaseModel):
+    """
+    What a multi-element `all*` read (`locator.all_text_contents`,
+    `locator.all_inner_texts`) answers: one string per matched element in
+    document order, or an empty list when nothing matches.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    values: list[str]
+    """The read strings in document order."""
 
 
 class LocatorText(RootModel[str | LocatorRegex]):
@@ -5332,6 +5509,8 @@ class PageEventName(StrEnum):
     """`page.close`."""
     popup = "popup"
     """`page.popup`."""
+    download = "download"
+    """`page.download`."""
     file_chooser = "file_chooser"
     """`page.file_chooser`."""
 
@@ -5361,6 +5540,8 @@ class PageHandler(StrEnum):
     """A route's handler."""
     dialog = "dialog"
     """A dialog handler."""
+    locator = "locator"
+    """A locator handler registered with `page.add_locator_handler`."""
 
 
 class PageHandlerFailedDetails(BaseModel):
@@ -7097,6 +7278,19 @@ class PublicSigningKey(BaseModel):
     """The public key, in unpadded Base64url."""
 
 
+class Purpose(StrEnum):
+    """What a run declares its results are for (`site_preferences.purpose`, ADR 0016)."""
+
+    search = "search"
+    """The default, which no signal is judged against."""
+    ai_input = "ai-input"
+    """Input to an AI model."""
+    ai_train = "ai-train"
+    """Training an AI model."""
+    collect = "collect"
+    """Plain collection: text and data mining."""
+
+
 class RangeUnit(StrEnum):
     """
     Passage citation offset unit.
@@ -7860,6 +8054,26 @@ class RunDetails(BaseModel):
     )
     path: str | None = None
     """The Run's folder, when the engine knows it."""
+
+
+class RunDownloadsResult(BaseModel):
+    """
+    What `run.downloads` answers: one bounded page of Run-scoped Downloads.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    downloads: list[DownloadSummary]
+    """Downloads in ascending `position` order up to `upper_bound`."""
+    has_more: bool
+    """Whether additional Downloads exist within `upper_bound` past `next`."""
+    next: Annotated[int | None, Field(ge=0)] = None
+    """Cursor to pass as `after` for the next page, when `has_more` is true."""
+    upper_bound: Annotated[int, Field(ge=0)]
+    """The inclusive upper position bound this page scanned within."""
 
 
 class RunId(RootModel[str]):
@@ -9729,9 +9943,27 @@ class SettingDiff(BaseModel):
         extra="allow",
     )
     after: Any
-    """Its value after; `null` when the write removed it."""
+    """
+    Its value after; `null` when the write removed it (unless
+    `after_cleared` is `true`, in which case it is explicitly cleared to
+    `null`).
+    """
+    after_cleared: bool | None = None
+    """
+    `true` when the key is explicitly cleared to `null` (via `clear`) after
+    the write, distinguishing explicit `null` from a removed entry.
+    """
     before: Any
-    """Its value before; `null` when the file did not hold it."""
+    """
+    Its value before; `null` when the file did not hold it (unless
+    `before_cleared` is `true`, in which case it was explicitly cleared to
+    `null`).
+    """
+    before_cleared: bool | None = None
+    """
+    `true` when the key was explicitly cleared to `null` (via `clear`) before
+    the write, distinguishing explicit `null` from an absent entry.
+    """
     key: str
     """The key."""
     table: PolicyTable | None = None
@@ -11062,6 +11294,18 @@ class TargetUnsupportedDetails(BaseModel):
     """
 
 
+class TdmReservation(StrEnum):
+    """
+    What W3C `TDMRep`'s HTTP `tdm-reservation` header declares (`1` or `0`;
+    ADRs 0016 and 0086).
+    """
+
+    reserved = "reserved"
+    """Explicitly reserved (`tdm-reservation: 1`)."""
+    not_reserved = "not_reserved"
+    """Explicitly not reserved (`tdm-reservation: 0`)."""
+
+
 class TextPatternInvalidDetails(BaseModel):
     """Typed details for [`TEXT_PATTERN_INVALID`]."""
 
@@ -11699,8 +11943,19 @@ class UserChange(BaseModel):
     )
     key: str
     """The key."""
-    value: Any
-    """Its new value; `null` removes it from user configuration."""
+    remove: bool | None = None
+    """
+    When `true`, removes `key` from user configuration (and `clear`) so
+    this file no longer sets it, even for clearable settings where
+    `value: null` explicitly clears the setting to `null`.
+    """
+    value: Any | None = None
+    """
+    Its new value. For a clearable setting, `null` explicitly clears it to
+    `null` (via top-level `clear = [...]`); for a non-clearable setting,
+    `null` removes it from user configuration. Omit or leave `null` when
+    `remove` is `true`.
+    """
 
 
 class UserConfigurationWritten(BaseModel):
@@ -13419,6 +13674,18 @@ class DocumentOmission(BaseModel):
     """Original 1-based page number when tied to a page."""
     reason: DocumentOmissionReason
     """Typed reason for the omission."""
+
+
+class DownloadFailedDetails(BaseModel):
+    """What `download_failed` details (ADR 0085)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    download_id: DownloadId
+    """The Download that failed or was cancelled."""
+    reason: str
+    """Why the download failed, was cancelled, or was interrupted."""
 
 
 class DownloadProgress(BaseModel):
@@ -15633,8 +15900,9 @@ class PageContentParams(BaseModel):
 
 class PageDownload(BaseModel):
     """
-    What `page.download` reports: a navigation of a page that the browser
-    turned into a download.
+    What `page.download` reports: a download started by a navigation, action,
+    or Lent attach on a page, kept by the engine with its Run (ADRs 0085, 0089
+    and 0119).
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -15642,8 +15910,13 @@ class PageDownload(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    download_id: DownloadId
+    """
+    The Run-scoped Download handle ID (`<run_id>.download-<position>`),
+    passed to `download.save_as` and returned by `run.downloads`.
+    """
     page_id: PageId
-    """The page whose navigation it was."""
+    """The page whose navigation, action, or Lent attach started the download."""
     suggested_filename: str
     """The file name the browser suggests for it."""
     url: str
@@ -16479,10 +16752,21 @@ class PolicyChange(BaseModel):
     )
     key: str
     """The key it changes."""
+    remove: bool | None = None
+    """
+    When `true`, removes `key` from `table` (and `clear`) so the Operator
+    policy no longer sets it, even for clearable settings where
+    `value: null` explicitly clears the setting to `null`.
+    """
     table: PolicyTable
     """The table it changes."""
-    value: Any
-    """The key's new value; `null` removes it from the table."""
+    value: Any | None = None
+    """
+    The key's new value. For a clearable setting in `settings`, `null`
+    explicitly clears it to `null` (via top-level `clear = [...]`); for a
+    non-clearable setting, or in `lock` / `cap`, `null` removes the entry
+    from the table. Omit or leave `null` when `remove` is `true`.
+    """
 
 
 class PolicyEntry(BaseModel):
@@ -16819,6 +17103,27 @@ class ResponseOrigin(RootModel[ResponseOrigin1 | ResponseOrigin2]):
     """What answered a Record's request in place of the network."""
 
 
+class ResponseSitePreferences(BaseModel):
+    """
+    Response-header Site preferences read from an HTTP response
+    (`Content-Usage` and `tdm-reservation`; ADRs 0016 and 0086).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_usage: dict[str, bool] | None = None
+    """
+    Valid RFC 9651 lowercase `Content-Usage` dictionary preferences
+    (`true` for `y`, `false` for `n`), last valid value winning per key.
+    """
+    tdm_reservation: TdmReservation | None = None
+    """
+    Valid W3C `TDMRep` `tdm-reservation` header value (`1` -> `reserved`,
+    `0` -> `not_reserved`), last valid value winning.
+    """
+
+
 class Revocation(BaseModel):
     """
     One entry of the Plugin index's revocation list (ADR 0033): revokes a
@@ -17110,6 +17415,30 @@ class RunDiscarded(BaseModel):
     )
     run_id: RunId
     """The Run's ID."""
+
+
+class RunDownloadsParams(BaseModel):
+    """
+    What `run.downloads` takes: the Run, optional pagination cursor and fixed
+    upper position bound, and page size limit.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    after: Annotated[int | None, Field(ge=0)] = None
+    """Exclusive position cursor: return only Downloads with `position > after`."""
+    limit: Annotated[int | None, Field(ge=1, le=200)] = None
+    """Maximum entries returned in this page (default 50, max 200)."""
+    run_id: RunId
+    """The Run whose Downloads to list."""
+    upper_bound: Annotated[int | None, Field(ge=0)] = None
+    """
+    Inclusive upper position bound fixed at the start of a paged scan; when
+    absent, the engine snapshots the Run's current highest position.
+    """
 
 
 class RunFinishParams(BaseModel):
@@ -19718,6 +20047,8 @@ class RecordProvenance(BaseModel):
     The payment of a Paid fetch of its page; none where nothing was
     paid.
     """
+    purpose: Purpose | None = None
+    """The Run's declared `site_preferences.purpose` (ADR 0016)."""
     request_id: str
     """The ID of the crawl request whose attempt produced it."""
     robots_txt: RobotsTxtMark | None = None
@@ -19727,6 +20058,12 @@ class RecordProvenance(BaseModel):
     `site_preferences.mark_robots_txt_ignored` on, from a URL its
     origin's robots.txt disallows, so a result taken against a site's
     stated preferences can be found and removed; none otherwise.
+    """
+    site_preferences: ResponseSitePreferences | None = None
+    """
+    The HTTP response-header Site preferences (`Content-Usage` and
+    `tdm-reservation`) observed on its page's response; none where neither
+    header declared a valid preference (ADRs 0016 and 0086).
     """
     tier: TierProvenance | None = None
     """
@@ -20935,6 +21272,23 @@ class LocatorAriaSnapshotParams(BaseModel):
     """
 
 
+class LocatorAttributeParams(BaseModel):
+    """
+    What `locator.get_attribute` takes: the locator and the attribute name to
+    read (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: Locator
+    """The locator."""
+    name: str
+    """The attribute name, read as `Element.getAttribute(name)`."""
+
+
 class LocatorEvaluateAllParams(BaseModel):
     """
     What `locator.evaluate_all` takes: the locator, the function's source,
@@ -20963,6 +21317,34 @@ class LocatorEvaluateAllParams(BaseModel):
     """
 
 
+class LocatorEvaluateParams(BaseModel):
+    """
+    What `locator.evaluate` takes: the locator, the function's source,
+    its argument and its world (ADRs 0085 and 0121).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    arg: Any | None = None
+    """Its one argument, JSON; absent for none."""
+    function: str
+    """
+    The page function's JavaScript source: a function, called with the
+    matched element and `arg`, or an expression, which takes neither.
+    """
+    locator: Locator
+    """The locator, whose one matched element the function takes first."""
+    world: World | None = None
+    """
+    Where it runs; the main world when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class LocatorFrame1(BaseModel):
     """
     Enters the content frame of the `<iframe>` / `<frame>` matched by
@@ -20980,6 +21362,26 @@ class LocatorFrame1(BaseModel):
     Locator query matching the frame owner element (`<iframe>` or
     `<frame>`) in the enclosing frame.
     """
+
+
+class LocatorHandlerHandleParams(BaseModel):
+    """
+    What `locator_handler.handle` sends to the Client when a registered
+    locator handler's locator is visible before a guarded action attempt
+    (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    id: RequestId
+    """The id of the `page.add_locator_handler` call whose handler is asked."""
+    locator: Locator
+    """The locator that became visible."""
+    page_id: PageId
+    """The page whose guarded action triggered the handler."""
 
 
 class LocatorQuery(BaseModel):
@@ -21294,6 +21696,37 @@ class MicrodataItem(BaseModel):
     """Its properties, by name, each name's values in tree order."""
     type: list[str]
     """Its `itemtype` tokens; empty when it has none."""
+
+
+class PageAddLocatorHandlerParams(BaseModel):
+    """
+    What `page.add_locator_handler` takes: the page, the overlay locator whose
+    visibility triggers the handler before each attempt of a guarded action,
+    and optional `times` and `no_wait_after` switches (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    locator: Locator
+    """
+    The locator whose visibility triggers the handler before each attempt
+    of a guarded action; its `page_id` must match `page_id`.
+    """
+    no_wait_after: bool | None = None
+    """
+    When `true`, the guard does not wait for `locator` to become hidden
+    after the handler finishes before continuing the interrupted action.
+    """
+    page_id: PageId
+    """The page on which to register the locator handler."""
+    times: Annotated[int | None, Field(ge=0)] = None
+    """
+    Maximum number of successful runs before the handler is automatically
+    removed; unlimited when absent. Must be at least 1 when given.
+    """
 
 
 class PageFormats(BaseModel):

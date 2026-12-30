@@ -19,14 +19,17 @@ use goodfetch_protocol::page::waits::{
     WaitForLoadStateParams, WaitForUrlParams,
 };
 use goodfetch_protocol::page::{Locator, PageId};
+use serde_json::{Value, json};
 
 use super::{Pages, in_call, pattern_of};
-use crate::cdp::CdpPage;
+use crate::cdp::{CdpPage, SyncMode};
 use crate::guard::{self, Awaited, Wait, Waited, Window};
 use crate::locator::LocatorRef;
 use crate::page_events::WaitDeadline;
-use crate::page_functions::{self, Injection, Matches};
-use crate::sessions::PageEvent;
+use crate::page_functions::{self, Injection, Matches, Returned};
+use crate::page_reads::{MainEvalAll, Reads};
+use crate::sessions::{OpenPage, PageEvent};
+use crate::sync::{AtomicBool, Ordering};
 
 /// How long `page.wait_for_function` leaves between two checks when the
 /// call names no interval: about one frame's.
@@ -247,7 +250,12 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
                         )?;
                         let wait = FunctionWait {
                             page_id: &params.locator.page_id,
-                            locator: Some(locator_ref),
+                            locator: Some(LocatorWait {
+                                locator: locator_ref,
+                                function: &params.function,
+                                arg: params.arg.as_ref(),
+                                test_id_attribute: &test_id_attribute,
+                            }),
                             prepared: &prepared,
                             polling_interval: params.polling_interval,
                             timeout: params.timeout,
@@ -263,12 +271,22 @@ fn with_function_wait_handlers(contribution: Contribution, pages: &Pages) -> Con
         ))
 }
 
+/// Locator context carried for `locator.wait_for_function` so main-world waits
+/// bridge closed shadow roots through the guard's isolated world and pure XPath
+/// locators skip closed-root probing (ADR 0121).
+struct LocatorWait<'a> {
+    locator: LocatorRef<'a>,
+    function: &'a str,
+    arg: Option<&'a Value>,
+    test_id_attribute: &'a str,
+}
+
 /// A function wait: its page, its page function's call as
 /// `page_functions` built it, its interval and its deadline, as
 /// its call gave them, and the operation it is with its Provenance mark.
 struct FunctionWait<'a> {
     page_id: &'a PageId,
-    locator: Option<LocatorRef<'a>>,
+    locator: Option<LocatorWait<'a>>,
     prepared: &'a page_functions::Prepared,
     polling_interval: Option<u64>,
     #[expect(
@@ -277,6 +295,99 @@ struct FunctionWait<'a> {
     )]
     timeout: Option<Option<u64>>,
     by: (Injection, &'static str),
+}
+
+/// Evaluates one poll step of `wait_for_function`, bridging closed shadow roots
+/// through the guard world when waiting on a non-XPath locator in `World::Main`
+/// and reprobing after an initial miss when closed roots were cached `None`.
+async fn eval_wait_function_step(
+    page: &OpenPage,
+    cdp: &CdpPage,
+    reads: &Reads,
+    wait: &FunctionWait<'_>,
+    sync_locator: Option<&LocatorWait<'_>>,
+    reprobe_closed: &AtomicBool,
+) -> Result<Returned, CallError> {
+    let operation = wait.by.1;
+    if let Some(loc) = sync_locator {
+        if wait.prepared.world() == World::Main {
+            let was_reprobe = reprobe_closed.load(Ordering::Acquire);
+            let eval_single = || async {
+                let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
+                    &page.driver,
+                    reads,
+                    operation,
+                    loc.locator,
+                    loc.test_id_attribute,
+                ))
+                .await?
+                else {
+                    return Ok(Returned::Walked(json!({ "missing": 0 })));
+                };
+                Box::pin(reads.evaluate_captured_single_main(
+                    &captured,
+                    MainEvalAll {
+                        get_item_call: guard::CALL_GET_EVAL_ITEM,
+                        drop_call: guard::CALL_DROP_EVAL_TARGET,
+                        function: loc.function,
+                        arg: loc.arg,
+                        operation,
+                        scroll_collect: false,
+                    },
+                ))
+                .await
+            };
+            let mut probe = cdp
+                .probe_main_closed_shadow_roots(SyncMode::from_probed(was_reprobe))
+                .await;
+            if probe.failed_sync() {
+                return Ok(Returned::Walked(json!({ "missing": 0 })));
+            }
+            if !probe.present() && !probe.probed() {
+                cdp.note_main_guard_mutation_if_warm().await;
+                probe = cdp
+                    .probe_main_closed_shadow_roots(SyncMode::AfterMiss)
+                    .await;
+                if probe.failed_sync() {
+                    return Ok(Returned::Walked(json!({ "missing": 0 })));
+                }
+            }
+            if probe.present() {
+                return eval_single().await;
+            }
+            let returned = reads.evaluate(wait.prepared, operation).await?;
+            if returned.is_missing_target() {
+                reprobe_closed.store(true, Ordering::Release);
+                if !was_reprobe && !probe.probed() {
+                    let reprobed = cdp
+                        .probe_main_closed_shadow_roots(SyncMode::AfterMiss)
+                        .await;
+                    if reprobed.failed_sync() {
+                        return Ok(Returned::Walked(json!({ "missing": 0 })));
+                    }
+                    if reprobed.present() {
+                        return eval_single().await;
+                    }
+                }
+            }
+            return Ok(returned);
+        }
+        let was_reprobe = reprobe_closed.load(Ordering::Acquire);
+        let sync_mode = SyncMode::from_probed(was_reprobe);
+        let returned = reads
+            .evaluate_with_closed_roots(wait.prepared, operation, Some(sync_mode))
+            .await?;
+        if returned.is_missing_target() {
+            reprobe_closed.store(true, Ordering::Release);
+            if !was_reprobe && cdp.main_closed_roots_cached_none() {
+                return reads
+                    .evaluate_with_closed_roots(wait.prepared, operation, Some(SyncMode::AfterMiss))
+                    .await;
+            }
+        }
+        return Ok(returned);
+    }
+    reads.evaluate(wait.prepared, operation).await
 }
 
 /// `count`, or `invalid_params` when its least is above its most.
@@ -356,25 +467,39 @@ impl Pages {
             .call(PageEvent::read(context.acts_for_model()), async {
                 let cdp = CdpPage::of(&page.driver);
                 let reads = page.owner.reads().await?;
-                let frame_locator = wait.locator.filter(|locator| !locator.frames.is_empty());
-                let test_id_attribute = page.test_id_attribute.as_ref();
-                let probed = goodfetch_engine::sync::AtomicBool::new(false);
+                let frame_locator = wait
+                    .locator
+                    .as_ref()
+                    .filter(|loc| !loc.locator.frames.is_empty());
+                let sync_locator = wait
+                    .locator
+                    .as_ref()
+                    .filter(|loc| !crate::locator::is_pure_xpath(loc.locator));
+                let probed = AtomicBool::new(false);
+                let reprobe_closed = AtomicBool::new(false);
                 let truthy = Box::pin(page_functions::until_truthy(
                     || async {
-                        let Some(locator) = frame_locator else {
-                            return reads.evaluate(wait.prepared, operation).await;
+                        let Some(loc) = frame_locator else {
+                            return eval_wait_function_step(
+                                &page,
+                                &cdp,
+                                &reads,
+                                &wait,
+                                sync_locator,
+                                &reprobe_closed,
+                            )
+                            .await;
                         };
-                        let sync_mode = crate::cdp::SyncMode::from_probed(
-                            probed.swap(true, goodfetch_engine::sync::Ordering::AcqRel),
-                        );
+                        let sync_mode = SyncMode::from_probed(probed.swap(true, Ordering::AcqRel));
                         evaluate_function_in_frames(
+                            &page,
                             &cdp,
                             &reads,
-                            locator,
-                            test_id_attribute,
+                            loc,
                             wait.prepared,
                             operation,
                             sync_mode,
+                            sync_locator.is_some(),
                         )
                         .await
                     },
@@ -429,20 +554,75 @@ impl Pages {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "frame wait helper threads page, reads, locator wait config, prepared call, and closed-shadow sync flags"
+)]
 async fn evaluate_function_in_frames(
+    page: &OpenPage,
     cdp: &CdpPage,
-    reads: &crate::page_reads::Reads,
-    locator: LocatorRef<'_>,
-    test_id_attribute: &str,
+    reads: &Reads,
+    loc: &LocatorWait<'_>,
     prepared: &page_functions::Prepared,
     operation: &'static str,
-    sync_mode: crate::cdp::SyncMode,
-) -> Result<page_functions::Returned, CallError> {
+    sync_mode: SyncMode,
+    sync_closed: bool,
+) -> Result<Returned, CallError> {
+    let closed_sync = sync_closed.then_some(sync_mode);
+    let eval_in_target = |frame: &crate::cdp::ChildFrameTarget| {
+        let session = frame.session.clone();
+        let frame_id = frame.frame_id.clone();
+        async move {
+            if prepared.world() == World::Main && sync_closed {
+                match Box::pin(guard::frames::collect_for_evaluate_all_in_frame(
+                    &page.driver,
+                    reads,
+                    guard::frames::FrameEvalAllRequest {
+                        session: &session,
+                        frame_id: &frame_id,
+                        operation,
+                        locator: loc.locator,
+                        test_id_attribute: loc.test_id_attribute,
+                        sync_mode,
+                    },
+                ))
+                .await?
+                {
+                    guard::frames::FrameEvalAllCapture::Captured(captured) => {
+                        return Box::pin(reads.evaluate_captured_single_main(
+                            &captured,
+                            MainEvalAll {
+                                get_item_call: guard::CALL_GET_EVAL_ITEM,
+                                drop_call: guard::CALL_DROP_EVAL_TARGET,
+                                function: loc.function,
+                                arg: loc.arg,
+                                operation,
+                                scroll_collect: false,
+                            },
+                        ))
+                        .await;
+                    }
+                    guard::frames::FrameEvalAllCapture::FrameGone => {
+                        return Ok(Returned::Walked(json!({ "missing": 0 })));
+                    }
+                    guard::frames::FrameEvalAllCapture::NoClosedRoots => {}
+                }
+            }
+            reads
+                .evaluate_in_frame_with_closed_roots(
+                    (&session, &frame_id),
+                    prepared,
+                    operation,
+                    closed_sync,
+                )
+                .await
+        }
+    };
     match guard::frames::resolve(
         cdp,
         reads,
-        locator.frames,
-        test_id_attribute,
+        loc.locator.frames,
+        loc.test_id_attribute,
         operation,
         true,
         sync_mode,
@@ -452,36 +632,28 @@ async fn evaluate_function_in_frames(
         guard::frames::FrameTargets::Invalid { selector, message } => {
             Err(crate::locator::unparsed(selector.as_deref(), &message))
         }
-        guard::frames::FrameTargets::Empty(_) | guard::frames::FrameTargets::Ambiguous(_) => Ok(
-            page_functions::Returned::Walked(serde_json::json!({ "missing": 0 })),
-        ),
+        guard::frames::FrameTargets::Empty(_) | guard::frames::FrameTargets::Ambiguous(_) => {
+            Ok(Returned::Walked(json!({ "missing": 0 })))
+        }
         guard::frames::FrameTargets::Frames(frames) if frames.len() == 1 => {
-            let frame = &frames[0];
-            reads
-                .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
-                .await
+            eval_in_target(&frames[0]).await
         }
         guard::frames::FrameTargets::Frames(frames) => {
             let matched = guard::frames::matching_frames(
                 cdp,
                 reads,
                 &frames,
-                locator,
-                test_id_attribute,
+                loc.locator,
+                loc.test_id_attribute,
                 operation,
                 sync_mode,
             )
             .await?;
             let total: u64 = matched.iter().map(|(_, count)| *count).sum();
             if total != 1 {
-                return Ok(page_functions::Returned::Walked(
-                    serde_json::json!({ "missing": total }),
-                ));
+                return Ok(Returned::Walked(json!({ "missing": total })));
             }
-            let frame = &matched[0].0;
-            reads
-                .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
-                .await
+            eval_in_target(&matched[0].0).await
         }
     }
 }

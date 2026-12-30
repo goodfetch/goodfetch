@@ -28,6 +28,8 @@ mod installed_browser;
 mod lending;
 mod listener_arming;
 mod locator_fill;
+mod locator_handlers;
+mod locator_reads;
 mod navigation_gate;
 mod page_close;
 mod page_events_lost;

@@ -39,23 +39,31 @@ mod save;
 mod store;
 
 pub(crate) use carry::{CarryError, drop_chunks, pack, unpack};
-pub use live::{BodyEncodingHint, RunFiles, canonical_encoding};
-pub(crate) use save::save;
+pub(crate) use live::DownloadMirror;
+pub use live::{
+    ActiveDownloadOutcome, BodyEncodingHint, DOWNLOAD_STARTED_NOTIFICATION, RunFiles,
+    canonical_encoding,
+};
 pub use save::{SaveError, Saving};
-pub use store::{FileKind, KeepError, Kept, KeptExport, Record, export_file};
+pub(crate) use save::{save, save_verified};
+pub use store::{FileKind, KeepError, Kept, KeptExport, Record, export_file, io_error_fields};
 pub(crate) use store::{
-    file, find, forget, forget_exports, read, record, stage, store, store_export, store_trace,
-    trace_copy_file, unrecord,
+    begin_download, clear_downloads_staging, complete_download, fail_download, file, find,
+    find_download, forget, forget_exports, list_downloads, mark_active_downloads_interrupted, read,
+    record, remove_confined_staging_file, stage, store, store_export, store_trace, trace_copy_file,
+    unrecord, validate_staged_download_path,
 };
 
 use crate::run_state::RunStateTables;
 
 /// The tables of a Run's files, which every run file holds: what the Run
-/// keeps, and the chunks of their bytes, which only a Checkpoint holds.
+/// keeps, its Downloads ledger, and the chunks of their bytes, which only a
+/// Checkpoint holds.
 pub const TABLES: RunStateTables = RunStateTables {
     name: "run-files",
     statements: &[
         "CREATE TABLE IF NOT EXISTS run_files (position INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS run_downloads (position INTEGER NOT NULL PRIMARY KEY, page_id TEXT, url TEXT NOT NULL, suggested_filename TEXT NOT NULL, state TEXT NOT NULL, size INTEGER, sha256 TEXT, failure_code TEXT, failure_reason TEXT, failure_io_reason TEXT, failure_os_code TEXT) STRICT",
         "CREATE TABLE IF NOT EXISTS run_file_chunks (sha256 TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sha256, offset)) STRICT",
     ],
 };

@@ -946,6 +946,7 @@ impl HttpTier {
             egress: Arc::clone(&self.config.egress),
             reuse,
             run_trace: self.config.run_trace.clone(),
+            attempt: hand_over.attempt(),
         });
         // The browser decodes what it fetches, which the Response cache
         // never stores, and owns its own cookie jar and locale, so
@@ -956,6 +957,16 @@ impl HttpTier {
         tier.browser_fetch = Some(BrowserFetchDescriptor { transport });
         tier.reset_warc_tap_cache();
         tier
+    }
+
+    /// Whether this tier sends hops through a Session's browser context
+    /// (`FetchTier::BrowserFetch`), which handles HTTP 401 authentication
+    /// itself via CDP Fetch.authRequired (ADR 0092; #689).
+    pub(in crate::tiers) fn is_in_browser(&self) -> bool {
+        self.browser_fetch
+            .as_ref()
+            .map_or_else(|| self.base.site_transport.tier(), |bf| bf.transport.tier())
+            == FetchTier::BrowserFetch
     }
 
     /// Access guards for a Secret-bearing hop to `url` on this tier: refuses

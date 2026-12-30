@@ -1059,6 +1059,13 @@ export type ResponseOrigin =
       recordedAt: PointInTime;
     };
 /**
+ * What a run declares its results are for (`site_preferences.purpose`, ADR 0016).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "Purpose".
+ */
+export type Purpose = "search" | "ai-input" | "ai-train" | "collect";
+/**
  * What a Record's Provenance says of the robots.txt of its page's origin
  * (ADR 0086).
  *
@@ -1066,6 +1073,14 @@ export type ResponseOrigin =
  * via the `definition` "RobotsTxtMark".
  */
 export type RobotsTxtMark = "ignored";
+/**
+ * What W3C `TDMRep`'s HTTP `tdm-reservation` header declares (`1` or `0`;
+ * ADRs 0016 and 0086).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "TdmReservation".
+ */
+export type TdmReservation = "reserved" | "not_reserved";
 /**
  * How the tier of a Record's document was chosen (ADRs 0023 and 0093).
  *
@@ -5601,6 +5616,10 @@ export interface RecordProvenance {
    */
   payment?: PaymentMark | null;
   /**
+   * The Run's declared `site_preferences.purpose` (ADR 0016).
+   */
+  purpose?: Purpose | null;
+  /**
    * The ID of the crawl request whose attempt produced it.
    */
   requestId: string;
@@ -5612,6 +5631,12 @@ export interface RecordProvenance {
    * stated preferences can be found and removed; none otherwise.
    */
   robotsTxt?: RobotsTxtMark | null;
+  /**
+   * The HTTP response-header Site preferences (`Content-Usage` and
+   * `tdm-reservation`) observed on its page's response; none where neither
+   * header declared a valid preference (ADRs 0016 and 0086).
+   */
+  sitePreferences?: ResponseSitePreferences | null;
   /**
    * The tier that fetched that request's document, and how it was
    * chosen; none where no document was fetched.
@@ -5675,6 +5700,27 @@ export interface PaymentMark {
    * The payment scheme the site asked through.
    */
   scheme: string;
+}
+/**
+ * Response-header Site preferences read from an HTTP response
+ * (`Content-Usage` and `tdm-reservation`; ADRs 0016 and 0086).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "ResponseSitePreferences".
+ */
+export interface ResponseSitePreferences {
+  /**
+   * Valid RFC 9651 lowercase `Content-Usage` dictionary preferences
+   * (`true` for `y`, `false` for `n`), last valid value winning per key.
+   */
+  contentUsage?: {
+    [k: string]: boolean;
+  };
+  /**
+   * Valid W3C `TDMRep` `tdm-reservation` header value (`1` -> `reserved`,
+   * `0` -> `not_reserved`), last valid value winning.
+   */
+  tdmReservation?: TdmReservation | null;
 }
 /**
  * The tier that fetched a Record's document and how it was chosen.

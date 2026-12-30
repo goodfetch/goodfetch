@@ -27,6 +27,8 @@
 //! ground's own address hand a test, and the observations list each
 //! handshake that presented one.
 
+use hyper::StatusCode;
+
 use crate::exchange::{Reply, encode};
 
 /// The host that requires a client certificate.
@@ -115,6 +117,11 @@ pub(crate) const SET_COOKIE_PATH: &str = "/set-cookie";
 /// The cookie [`SET_COOKIE_PATH`] sets.
 pub(crate) const DOMAIN_COOKIE: &str = "session=c00k1e; Domain=certificates.test; Path=/";
 
+/// The path on any defect host that answers `401 Unauthorized` with a Basic
+/// challenge (`WWW-Authenticate: Basic realm="certs"`), for proving HTTP
+/// credentials refuse `tls.accept_invalid_certs` hosts (ADR 0042; #689).
+pub(crate) const AUTH_BASIC_PATH: &str = "/auth/basic";
+
 /// The page every path of a host of the family answers, for a client that
 /// accepted its certificate or presented its own, and the domain cookie at
 /// [`SET_COOKIE_PATH`]; `None` for any other host.
@@ -132,6 +139,13 @@ pub(crate) fn respond(name: &str, path: &str) -> Option<Reply> {
         ));
     }
     let defect = Defect::of(name)?;
+    if path == AUTH_BASIC_PATH {
+        let mut reply = Reply::error(StatusCode::UNAUTHORIZED, "basic_auth_required");
+        reply
+            .headers
+            .push(("www-authenticate", "Basic realm=\"certs\"".to_owned()));
+        return Some(reply);
+    }
     let described = encode(defect.describe());
     Some(Reply::html(format!(
         "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Reached past {described}</title></head>\n<body><main><h1>Reached past {described}</h1><p>This host serves {described}; a client reads this page only when an exception lets it through.</p></main></body>\n</html>\n"

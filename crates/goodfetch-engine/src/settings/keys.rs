@@ -199,3 +199,8 @@ fn distance(left: &str, right: &str) -> usize {
     }
     previous[right.len()]
 }
+
+/// The protocol version that added the setting `key`, when one has it.
+pub fn arrived_in(key: &str) -> Option<goodfetch_protocol::catalog::ProtocolVersion> {
+    find(key).map(|found| found.setting.arrived_in)
+}

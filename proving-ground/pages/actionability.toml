@@ -648,3 +648,126 @@ emailInput.addEventListener('blur', () => { focusLog.textContent += 'blur:'; });
 setTimeout(() => { document.querySelector('#delayed-cb').disabled = false; }, 120);
 document.body.dataset.ready = 'true';
 </script></body></html>'''
+
+# Virtualized list of 1,000 rows declaring its count (ADR 0121) and a 200-cell
+# table plus getter/redraw fixtures (ADR 0085; #3281): a read never scrolls the
+# list or the page and returns only rendered rows in one round trip.
+
+[[tasks]]
+name = "virtualized-list"
+kind = "act"
+description = "Click the confirm button after reading the rendered rows of the virtualized list without scrolling it."
+effects = [{ event = "click", target = "confirm-btn", trusted = true }]
+[tasks.pages]
+"/" = '''<!doctype html><html lang="en"><body style="margin:24px;font:16px/24px sans-serif"><output id="done"></output><button id="confirm-btn">Confirm</button><div id="scroller" role="grid" aria-rowcount="1000" style="height:300px;width:420px;overflow-y:auto;position:relative;border:1px solid #999"><div id="spacer" style="height:30000px;position:relative"><div id="rows"></div></div></div><div style="height:2000px"></div><div id="below-fold" style="width:120px;height:40px">Below Fold</div><script src="/effects.js"></script><script>
+const TOTAL = 1000;
+const ROW_H = 30;
+const VIEW_H = 300;
+const OVERSCAN = 2;
+const scroller = document.getElementById('scroller');
+const rows = document.getElementById('rows');
+window.__scrollEvents = 0;
+function renderRows() {
+  const start = Math.max(0, Math.floor(scroller.scrollTop / ROW_H) - OVERSCAN);
+  const end = Math.min(TOTAL, Math.ceil((scroller.scrollTop + VIEW_H) / ROW_H) + OVERSCAN);
+  const frag = document.createDocumentFragment();
+  for (let i = start; i < end; i++) {
+    const el = document.createElement('div');
+    el.className = 'vrow';
+    el.setAttribute('role', 'row');
+    el.setAttribute('aria-rowindex', String(i + 1));
+    el.dataset.row = String(i + 1);
+    el.style.cssText = `position:absolute;left:0;right:0;top:${i * ROW_H}px;height:${ROW_H}px;line-height:${ROW_H}px;`;
+    el.textContent = `Row ${i + 1}`;
+    frag.appendChild(el);
+  }
+  rows.replaceChildren(frag);
+}
+renderRows();
+scroller.addEventListener('scroll', () => { window.__scrollEvents += 1; renderRows(); });
+window.addEventListener('scroll', () => { window.__scrollEvents += 1; });
+document.getElementById('confirm-btn').addEventListener('click', async event => {
+  await post({ event: 'click', target: 'confirm-btn', trusted: event.isTrusted });
+  done();
+});
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+"/table" = '''<!doctype html><html lang="en"><body style="margin:24px;font:16px/24px sans-serif"><table id="grid-200"><tbody id="grid-body"></tbody></table><div id="text-sample">Visible <span style="display:none">SecretHidden</span> <b>Bold</b></div><div id="html-sample"><em>Hello</em> <span>World</span></div><a id="attr-el" href="/item" data-present="yes" data-empty="" disabled>Link</a><div id="box-target" style="width:120px;height:40px;background:#eee">Box</div><div id="hidden-box" style="display:none;width:100px;height:30px">NoBox</div><div id="plain">Plain Div</div><label id="name-label" for="user-name">User Name</label><input id="user-name" type="text" value="Alice"><textarea id="bio-field">Line 1</textarea><select id="role-select"><option value="reader">Reader</option><option value="editor" selected>Editor</option></select><input id="ro-input" type="text" value="fixed" readonly><label id="disabled-label" for="disabled-input">Locked Field</label><input id="disabled-input" type="text" value="locked" disabled><div id="editable-div" contenteditable="true">Editable</div><button id="enabled-btn">Enabled</button><button id="disabled-btn" disabled>Disabled</button><button id="aria-disabled-btn" aria-disabled="true">Aria Disabled</button><label id="cb-label" for="checked-cb">Agree</label><input id="checked-cb" type="checkbox" checked><input id="unchecked-cb" type="checkbox"><input id="radio-on" type="radio" name="grp" checked><input id="radio-off" type="radio" name="grp"><div id="aria-cb" role="checkbox" aria-checked="true">Aria Checked</div><div id="aria-switch-off" role="switch" aria-checked="false">Aria Switch</div><div class="dup-cell">First Dup</div><div class="dup-cell">Second Dup</div><div id="open-shadow-host"></div><div id="closed-shadow-host"></div><div id="redraw-stage">0</div><div id="delayed-host"></div><div style="height:2200px"></div><div id="below-fold" style="width:90px;height:30px">Far Below</div><script>
+const tbody = document.getElementById('grid-body');
+for (let r = 1; r <= 20; r++) {
+  const tr = document.createElement('tr');
+  for (let c = 1; c <= 10; c++) {
+    const td = document.createElement('td');
+    td.textContent = `R${r}C${c}`;
+    tr.appendChild(td);
+  }
+  tbody.appendChild(tr);
+}
+const openRoot = document.getElementById('open-shadow-host').attachShadow({ mode: 'open' });
+openRoot.innerHTML = '<span id="open-shadow-text" data-shadow="open">Open Shadow Text</span>';
+const closedRoot = document.getElementById('closed-shadow-host').attachShadow({ mode: 'closed' });
+closedRoot.innerHTML = '<span id="closed-shadow-text" data-shadow="closed">Closed Shadow Text</span>';
+window.__redrawTicks = 0;
+window.__startRedraw = () => {
+  const stage = document.getElementById('redraw-stage');
+  window.__redrawActive = true;
+  const step = () => {
+    if (!window.__redrawActive) return;
+    window.__redrawTicks += 1;
+    stage.textContent = String(window.__redrawTicks);
+    stage.setAttribute('data-tick', String(window.__redrawTicks));
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+};
+window.__scheduleDelayed = (ms) => {
+  setTimeout(() => {
+    const el = document.createElement('span');
+    el.id = 'delayed-target';
+    el.textContent = 'Arrived Late';
+    document.getElementById('delayed-host').appendChild(el);
+  }, ms);
+};
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+"/closed-shadow" = '''<!doctype html><html lang="en"><body><div id="decl-host"><template shadowrootmode="closed"><span id="decl-closed-target" class="closed-item">Declarative <span style="display:none">Hidden</span> One</span></template></div><div id="imp-host"></div><div id="dyn-host"></div><div id="dup-host"></div><iframe id="closed-iframe" src="/closed-shadow-iframe" width="320" height="120" style="border:1px solid #999"></iframe><script>
+const imp = document.getElementById('imp-host').attachShadow({ mode: 'closed' });
+imp.innerHTML = '<span id="imp-closed-target" class="closed-item">Imperative <span style="display:none">Secret</span> Two</span>';
+window.__scheduleDynamicClosed = (ms) => {
+  setTimeout(() => {
+    const root = document.getElementById('dyn-host').attachShadow({ mode: 'closed' });
+    root.innerHTML = '<span id="dyn-closed-target">Dynamic Closed Arrived</span>';
+  }, ms);
+};
+window.__scheduleDelayedDuplicates = (ms) => {
+  setTimeout(() => {
+    const host = document.getElementById('dup-host');
+    const a = document.createElement('span');
+    a.className = 'late-dup';
+    a.textContent = 'Dup A';
+    const b = document.createElement('span');
+    b.className = 'late-dup';
+    b.textContent = 'Dup B';
+    host.append(a, b);
+  }, ms);
+};
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+"/closed-shadow-iframe" = '''<!doctype html><html lang="en"><body><div id="iframe-decl-host"><template shadowrootmode="closed"><span id="iframe-decl-target" class="iframe-closed-item">Iframe Declarative</span></template></div><div id="iframe-imp-host"></div><script>
+const root = document.getElementById('iframe-imp-host').attachShadow({ mode: 'closed' });
+root.innerHTML = '<span id="iframe-closed-target" class="iframe-closed-item">Iframe Imperative</span><button id="iframe-closed-btn">Iframe Closed Button</button>';
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+"/wait-nav-start" = '''<!doctype html><html lang="en"><body><p id="nav-start">Before Nav</p><script>
+window.__scheduleNav = (ms) => {
+  setTimeout(() => { window.location.assign('/closed-shadow'); }, ms);
+};
+document.body.dataset.ready = 'true';
+</script></body></html>'''
+"/aria-states" = '''<!doctype html><html lang="en"><body><div id="open-dis-host" aria-disabled="true"></div><div id="closed-dis-host" aria-disabled="true"></div><div id="ancestor-dis" aria-disabled="true"><button id="inherited-dis-btn">Inherited Disabled</button><button id="override-enabled-btn" aria-disabled="false">Override Enabled</button><button id="override-upper-enabled-btn" aria-disabled="FALSE">Override Upper</button><input id="inherited-dis-input" type="text" value="blocked"><input id="override-enabled-input" type="text" aria-disabled="false" value="allowed"><input id="native-dis-override-false" type="text" disabled aria-disabled="false" value="still-disabled"></div><button id="upper-dis-btn" aria-disabled="TRUE">Upper True Disabled</button><input id="aria-ro-input" type="text" aria-readonly="true" value="ro"><input id="aria-ro-upper-input" type="text" aria-readonly="TRUE" value="ro-upper"><textarea id="aria-ro-textarea" aria-readonly="true">ro-ta</textarea><div id="aria-ro-ce" contenteditable="true" aria-readonly="true"><span id="aria-ro-ce-child">Inner CE</span></div><div id="aria-ro-ce-override" contenteditable="true" aria-readonly="true"><span id="aria-ro-ce-override-child" aria-readonly="false">Editable Child</span></div><script>
+const openHost = document.getElementById('open-dis-host').attachShadow({ mode: 'open' });
+openHost.innerHTML = '<button id="open-host-dis-btn">In Open Host</button><input id="open-host-dis-input" type="text"><button id="open-host-override-btn" aria-disabled="false">In Open Host Override</button>';
+const closedHost = document.getElementById('closed-dis-host').attachShadow({ mode: 'closed' });
+closedHost.innerHTML = '<button id="closed-host-dis-btn">In Closed Host</button><input id="closed-host-dis-input" type="text">';
+document.body.dataset.ready = 'true';
+</script></body></html>'''

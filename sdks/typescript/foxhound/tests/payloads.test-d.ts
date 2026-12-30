@@ -7,8 +7,11 @@ import {
   Crawl,
   seed,
   sitemap,
+  type AbortedDiscoveryRequest,
   type CrawlContext,
   type CrawlRun,
+  type DiscoveryClickRefusal,
+  type EnqueuedLinksByClickingElements,
   type FetchTier,
   type Label,
   type RequestSeed,
@@ -155,4 +158,41 @@ export function contextPageAndExclusions(ctx: CrawlContext): Promise<string> {
   // @ts-expect-error CrawlContext has no extendTimeout (use Label timeout.handler)
   void ctx.extendTimeout;
   return readColliePage(ctx.page);
+}
+
+// `enqueueLinksByClickingElements` types its single Payload by its Label and returns `EnqueuedLinksByClickingElements` (#1475; story:11-1028).
+export async function clickDiscoveryPayloads(
+  context: CrawlContext,
+): Promise<EnqueuedLinksByClickingElements> {
+  const buttons = context.page.locator("button.nav");
+  const plain = await context.enqueueLinksByClickingElements(buttons, page);
+  const withOptions = await context.enqueueLinksByClickingElements(buttons, page, {
+    include: ["/item/*"],
+    exclude: [/\/logout/],
+    limit: 5,
+    priority: 1,
+  });
+  const withPayload = await context.enqueueLinksByClickingElements(
+    buttons,
+    shelf,
+    { number: 1 },
+    { limit: 2 },
+  );
+  const withJson = await context.enqueueLinksByClickingElements(buttons, book, {
+    isbn: "9780000000001",
+  });
+  const aborted: readonly AbortedDiscoveryRequest[] | undefined = withPayload.aborted;
+  const refused: readonly DiscoveryClickRefusal[] | undefined = withJson.refused;
+  void plain;
+  void aborted;
+  void refused;
+  // @ts-expect-error a Label with a Payload needs one
+  await context.enqueueLinksByClickingElements(buttons, shelf);
+  // @ts-expect-error a Payload of another shape than its Label's
+  await context.enqueueLinksByClickingElements(buttons, shelf, { number: "one" });
+  // @ts-expect-error a Label without a Payload takes none
+  await context.enqueueLinksByClickingElements(buttons, page, { number: 1 });
+  // @ts-expect-error click discovery takes one Payload, not a per-link function
+  await context.enqueueLinksByClickingElements(buttons, shelf, () => ({ number: 1 }));
+  return withOptions;
 }

@@ -211,6 +211,9 @@ enum Refused {
     /// A setting's refusal, such as an unknown key or an Operator policy's
     /// lock.
     Settings(SettingsError),
+    /// Invalid request parameters (such as `remove: true` paired with a
+    /// non-null `value`).
+    InvalidParams(String),
     /// A Plugin's settings under `plugins.<name>.settings` failed its
     /// installed manifest's `settings_schema`.
     InvalidPluginSettings(InvalidSettings),
@@ -317,6 +320,9 @@ fn call_error(refused: Refused, context: &CallContext) -> CallError {
         Refused::Settings(error) => {
             settings_error(&engine.settings().files().named_in(error), context)
         }
+        Refused::InvalidParams(message) => {
+            CallError::protocol(ProtocolFailure::InvalidParams, message)
+        }
         Refused::InvalidPluginSettings(invalid) => invalid.into(),
         Refused::Conflict { read, current } => CallError::new(
             &POLICY_CONFLICT,
@@ -408,6 +414,37 @@ async fn policy_read(
     .await
 }
 
+fn apply_policy_changes(
+    draft: &mut settings_editor::Draft<'_>,
+    params: &PolicyWriteParams,
+    plugins_folder: &Path,
+) -> Result<(Policy, Policy), Refused> {
+    let layer = SettingsLayer::OperatorPolicy;
+    let before = draft.operator_policy()?;
+    for change in &params.changes {
+        if change.remove {
+            if !change.value.is_null() {
+                return Err(Refused::InvalidParams(format!(
+                    "policy change for `{}` sets `remove: true` with a non-null `value`",
+                    change.key
+                )));
+            }
+            draft.remove(layer, change.table.as_str(), &change.key)?;
+        } else {
+            draft.set(layer, change.table.as_str(), &change.key, &change.value)?;
+        }
+    }
+    let after = draft.operator_policy()?;
+    let touched_keys = params
+        .changes
+        .iter()
+        .filter(|change| change.table == PolicyTable::Settings)
+        .map(|change| change.key.as_str());
+    validate_plugin_settings(plugins_folder, &after.settings, layer, touched_keys)
+        .map_err(Refused::InvalidPluginSettings)?;
+    Ok((before, after))
+}
+
 async fn policy_write(
     params: PolicyWriteParams,
     context: CallContext,
@@ -419,23 +456,7 @@ async fn policy_write(
             let layer = SettingsLayer::OperatorPolicy;
             let current = policy_version(draft.found(layer)?.unwrap_or_default());
             let stale = current != params.digest;
-            let applied =
-                |draft: &mut settings_editor::Draft<'_>| -> Result<(Policy, Policy), Refused> {
-                    let before = draft.operator_policy()?;
-                    for change in &params.changes {
-                        draft.set(layer, change.table.as_str(), &change.key, &change.value)?;
-                    }
-                    let after = draft.operator_policy()?;
-                    let touched_keys = params
-                        .changes
-                        .iter()
-                        .filter(|change| change.table == PolicyTable::Settings)
-                        .map(|change| change.key.as_str());
-                    validate_plugin_settings(&plugins_folder, &after.settings, layer, touched_keys)
-                        .map_err(Refused::InvalidPluginSettings)?;
-                    Ok((before, after))
-                };
-            let (before, after) = match applied(draft) {
+            let (before, after) = match apply_policy_changes(draft, &params, &plugins_folder) {
                 Ok(applied) => applied,
                 Err(_) if stale => {
                     return Err(Refused::Conflict {
@@ -523,7 +544,17 @@ async fn user_write(
             draft.machine()?;
             let before = draft.user_configuration()?;
             for change in &params.changes {
-                draft.set(layer, "settings", &change.key, &change.value)?;
+                if change.remove {
+                    if !change.value.is_null() {
+                        return Err(Refused::InvalidParams(format!(
+                            "user configuration change for `{}` sets `remove: true` with a non-null `value`",
+                            change.key
+                        )));
+                    }
+                    draft.remove(layer, "settings", &change.key)?;
+                } else {
+                    draft.set(layer, "settings", &change.key, &change.value)?;
+                }
             }
             let after = draft.user_configuration()?;
             let touched_keys = params.changes.iter().map(|change| change.key.as_str());
@@ -686,11 +717,15 @@ fn diff<'a>(
         }
         let (before, after) = (before(table, key), after(table, key));
         if before != after {
+            let before_cleared = matches!(before, Some(Value::Null));
+            let after_cleared = matches!(after, Some(Value::Null));
             diff.push(SettingDiff {
                 table,
                 key: key.clone(),
                 before: before.map_or(Value::Null, |value| protect_setting_value(key, value)),
                 after: after.map_or(Value::Null, |value| protect_setting_value(key, value)),
+                before_cleared,
+                after_cleared,
             });
         }
     }

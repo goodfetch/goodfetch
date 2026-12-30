@@ -27,33 +27,44 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use goodfetch_collie::{Collie, Page as ColliePage};
+use goodfetch_collie::{
+    AriaRole, Collie, LocatorFilterOptions, Page as ColliePage, RoleOptions, TextOptions,
+};
 use goodfetch_foxhound::settings::crawl::handler;
 use goodfetch_foxhound::settings::{
-    Settings, crawl as crawl_settings, fetch, politeness, site_preferences, timeout,
+    Settings, consent, crawl as crawl_settings, egress, fetch, politeness, site_preferences,
+    timeout,
+};
+use goodfetch_foxhound::{
+    AbortedDiscoveryRequest, Crawl, CrawlContext, CrawlRequestOutcome, Dataset, DatasetDeclaration,
+    DiscoveryClickRefusal, EnqueuedLink, EnqueuedLinksByClickingElements, Error, ErrorCode,
+    FetchTier, FieldLocator, FieldTransform, Foxhound, Label, LabelDeclaration, LinkPattern,
+    OutcomeKind, PageField, RunId, Seed, SettingsLayer, SkipReason, ValueField, blocking,
+    error_code,
 };
 #[cfg(unix)]
 use goodfetch_foxhound::{ConnectOptions, EngineChoice};
-use goodfetch_foxhound::{
-    Crawl, CrawlContext, Dataset, DatasetDeclaration, Error, ErrorCode, FetchTier, Foxhound, Label,
-    LabelDeclaration, OutcomeKind, RunId, Seed, SettingsLayer, SkipReason, error_code,
-};
 #[cfg(unix)]
 use goodfetch_protocol::connection::DaemonEndpoint;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{AttemptEndedDetails, ResponsesNotKeptDetails};
-use goodfetch_protocol::foxhound::fetch::{KeptResponseUrl, ResponseNotDocumentDetails};
+use goodfetch_protocol::foxhound::fetch::{
+    BrowserRequiredDetails, KeptResponseUrl, ResponseNotDocumentDetails,
+};
 use goodfetch_protocol::foxhound::outcomes::{Ending, ResponseUnavailableDetails};
 use goodfetch_protocol::foxhound::progress::InFlightPhase;
 #[cfg(unix)]
 use goodfetch_protocol::home::DaemonFile;
 use goodfetch_protocol::page::route::UrlMatcher;
+use goodfetch_protocol::page::waits::ElementState;
 use goodfetch_protocol::page::{
     BlockedDetails, RedirectLimit, ResponseTruncatedDetails, SitePreference,
-    SitePreferencesRefusedDetails, TooManyRedirectsDetails,
+    SitePreferencesRefusedDetails, TARGET_NOT_UNIQUE, TargetNotUniqueDetails,
+    TooManyRedirectsDetails,
 };
 use goodfetch_protocol::run::Lifecycle;
 #[cfg(unix)]
@@ -5556,5 +5567,1555 @@ fn closed_loan_launcher_still_closes_orphan_popup_on_teardown() {
     assert!(
         cleanup_failures.is_empty(),
         "orphan popup teardown must record 0 lent_cleanup_failed: {cleanup_failures:?}"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct VisibilityPair {
+    visible: bool,
+    hidden: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BookLocatorRecord {
+    title: String,
+    heading_count: u64,
+    heading: VisibilityPair,
+    named_heading_count: u64,
+    text_visible: bool,
+    missing_count: u64,
+    missing: VisibilityPair,
+    depth: u32,
+    attempt: u32,
+}
+
+fn title_fields() -> BTreeMap<String, PageField> {
+    BTreeMap::from([(
+        "title".to_owned(),
+        PageField::Value(ValueField {
+            locator: FieldLocator::Css {
+                selector: "h1.title".to_owned(),
+            },
+            fallbacks: Vec::new(),
+            attribute: None,
+            matched: None,
+            transform: FieldTransform::default(),
+        }),
+    )])
+}
+
+/// Runs the shared book-locator handler on a Label forced to `tier`, returning
+/// its committed Records, Run Usage, and opened Run directory names.
+fn run_book_locator_crawl_on(
+    tier: fetch::Tier,
+    run_id: &str,
+) -> (
+    Vec<BookLocatorRecord>,
+    goodfetch_protocol::run::RunUsage,
+    Vec<String>,
+) {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&site.description().reaching());
+    let book_url = site.url("sitemap-seed.test", "/books/1");
+
+    let mut crawl = Crawl::new();
+    let book = crawl
+        .label(
+            LabelDeclaration::<BookPayload>::new("book")
+                .settings(Settings::new().set(fetch::TIER, tier)),
+        )
+        .unwrap();
+    let books = crawl
+        .dataset(DatasetDeclaration::<BookLocatorRecord>::new("books"))
+        .unwrap();
+    let books_out = books.clone();
+    crawl
+        .handle(&book, move |ctx: CrawlContext<BookPayload>| {
+            let books = books_out.clone();
+            async move {
+                let page = ctx.page()?;
+                let heading = page.get_by_role(AriaRole::Heading, RoleOptions::default().level(1));
+                let heading_count = heading.count().await?;
+                let heading_visible = heading.is_visible().await?;
+                let heading_hidden = heading.is_hidden().await?;
+                heading.wait_for().state(ElementState::Attached).await?;
+
+                let read = page.read(title_fields()).await?;
+                let title = read
+                    .values
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .expect("h1.title must be read")
+                    .to_owned();
+                let named_heading_count = page
+                    .get_by_role(
+                        AriaRole::Heading,
+                        RoleOptions::default().name(&title).exact(true),
+                    )
+                    .count()
+                    .await?;
+                let text_visible = page
+                    .locator("main")
+                    .get_by_text(&title, TextOptions::default().exact(true))
+                    .is_visible()
+                    .await?;
+                let missing = page.get_by_role(AriaRole::Heading, RoleOptions::default().level(2));
+                let missing_count = missing.count().await?;
+                let missing_visible = missing.is_visible().await?;
+                let missing_hidden = missing.is_hidden().await?;
+
+                ctx.push(
+                    &books,
+                    &BookLocatorRecord {
+                        title,
+                        heading_count,
+                        heading: VisibilityPair {
+                            visible: heading_visible,
+                            hidden: heading_hidden,
+                        },
+                        named_heading_count,
+                        text_visible,
+                        missing_count,
+                        missing: VisibilityPair {
+                            visible: missing_visible,
+                            hidden: missing_hidden,
+                        },
+                        depth: ctx.depth(),
+                        attempt: ctx.attempt(),
+                    },
+                )
+                .await?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let connect_settings = Settings::new()
+        .set(handler::CONCURRENCY, 1_u64)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO));
+    let parsed_run_id = RunId::parse(run_id).unwrap();
+
+    let (records, usage) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [Seed::new(
+                    &book_url,
+                    &book,
+                    BookPayload {
+                        tag: "catalog-book".to_owned(),
+                    },
+                )],
+            )
+            .run_id(&parsed_run_id)
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        assert_eq!(report.report.run_id, parsed_run_id);
+        let mut outcomes = Vec::new();
+        let mut outcome_stream = run.outcomes();
+        while let Some(item) = outcome_stream.next().await {
+            outcomes.push(item.unwrap());
+        }
+        assert_eq!(
+            report.requests.as_ref().map(|r| (r.succeeded, r.failed)),
+            Some((1, 0)),
+            "outcomes={outcomes:?}"
+        );
+        let mut collected = Vec::new();
+        let mut stream = run.records(&books);
+        while let Some(item) = stream.next().await {
+            collected.push(item.unwrap().value);
+        }
+        foxhound.close().await.unwrap();
+        (collected, report.report.usage)
+    });
+
+    let layout = HomeLayout::of(env.home());
+    let mut run_dirs: Vec<String> = std::fs::read_dir(layout.runs())
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            entry
+                .file_type()
+                .ok()?
+                .is_dir()
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    run_dirs.sort();
+    (records, usage, run_dirs)
+}
+
+/// The same handler uses `ctx.page().get_by_role(...)`, `get_by_text(...)`,
+/// `locator.count()`, `is_visible()`, `is_hidden()`, `wait_for(attached)`, and
+/// `page.read(...)` on a Label forced to `http` and on one forced to `browser`
+/// with identical Records, counted in the crawl's Run Usage without opening a
+/// second Run (ADR 0085, ADR 0093, ADR 0147; #1474).
+///
+/// Covers: `story:11-1026`, `story:11-1027`, `operation:locator.count`, `operation:locator.is_visible`, `operation:locator.is_hidden`, `operation:page.read`
+#[test]
+fn same_handler_reads_book_with_get_by_role_and_page_read_on_http_and_browser_in_one_run() {
+    let (http_records, http_usage, http_runs) =
+        run_book_locator_crawl_on(fetch::Tier::Http, "locators-http");
+    let (browser_records, browser_usage, browser_runs) =
+        run_book_locator_crawl_on(fetch::Tier::Browser, "locators-browser");
+
+    assert_eq!(http_records.len(), 1, "{http_records:?}");
+    assert_ne!(http_records[0].title, "");
+    assert_eq!(http_records, browser_records);
+    assert_eq!(
+        (
+            http_records[0].heading_count,
+            http_records[0].heading.visible,
+            http_records[0].heading.hidden,
+            http_records[0].named_heading_count,
+            http_records[0].text_visible,
+            http_records[0].missing_count,
+            http_records[0].missing.visible,
+            http_records[0].missing.hidden,
+        ),
+        (1, true, false, 1, true, 0, false, true)
+    );
+
+    assert!(http_usage.requests >= 1, "http usage: {http_usage:?}");
+    assert_eq!(http_usage.browser_time, Duration::ZERO);
+    assert!(
+        browser_usage.requests >= 1,
+        "browser usage: {browser_usage:?}"
+    );
+    assert_eq!(http_runs, vec!["locators-http".to_owned()]);
+    assert_eq!(browser_runs, vec!["locators-browser".to_owned()]);
+}
+
+/// On a styled page with multiple links and a hidden element, `is_visible()` /
+/// `is_hidden()` answer directly from markup on `http` without escalating
+/// (raising `target_not_unique` immediately when >1 elements match), and
+/// `enqueue_links` accepts composed `get_by_role(...).filter(...)` locators
+/// identically on `http` and `browser` (#1474).
+///
+/// Covers: `story:11-1026`, `story:11-1027`, `operation:locator.is_visible`, `operation:locator.is_hidden`, `operation:crawl_request.enqueue_links`
+#[test]
+fn doc_tier_locators_answer_visibility_target_not_unique_and_enqueue_links_like_browser() {
+    let html = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>h1 { color: navy; }</style><title>Styled</title></head>
+<body>
+  <h1>Styled Heading</h1>
+  <p hidden>Hidden note</p>
+  <a href="/keep">Keep Book</a>
+  <a href="/skip">Skip Book</a>
+</body>
+</html>"#;
+
+    let run_tier = |tier: fetch::Tier, run_id: &str| {
+        let env = TestEnv::new();
+        browser_cache_in_home(&env).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = html.to_owned();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0_u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let observed = Arc::new(Mutex::new(None));
+        let mut crawl = Crawl::new();
+        let home = crawl
+            .label(
+                LabelDeclaration::<()>::new("home")
+                    .settings(Settings::new().set(fetch::TIER, tier)),
+            )
+            .unwrap();
+        let found = crawl
+            .label(
+                LabelDeclaration::<()>::new("found")
+                    .settings(Settings::new().set(fetch::TIER, tier)),
+            )
+            .unwrap();
+        let obs = Arc::clone(&observed);
+        let found_in = found.clone();
+        crawl
+            .handle(&home, move |ctx: CrawlContext<()>| {
+                let obs = Arc::clone(&obs);
+                let found_in = found_in.clone();
+                async move {
+                    let page = ctx.page()?;
+                    let heading_visible = page
+                        .get_by_role(AriaRole::Heading, RoleOptions::default().level(1))
+                        .is_visible()
+                        .await?;
+                    let hidden_is_hidden = page.locator("p").is_hidden().await?;
+                    let links = page.get_by_role(AriaRole::Link, RoleOptions::default());
+                    let links_count = links.count().await?;
+                    let ambiguous_err = links.is_visible().await.unwrap_err();
+                    assert_eq!(ambiguous_err.code().as_str(), TARGET_NOT_UNIQUE.name);
+                    let details: TargetNotUniqueDetails = ambiguous_err.details().unwrap();
+                    assert_eq!(details.matches.len(), 2);
+                    assert_eq!(details.limit, None);
+
+                    let filtered = links.filter(LocatorFilterOptions::default().has_text("Keep"));
+                    let enqueued = ctx.enqueue_links(&filtered, &found_in, ()).await?;
+                    let added: Vec<String> = enqueued
+                        .links
+                        .into_iter()
+                        .filter_map(|link| match link {
+                            goodfetch_foxhound::EnqueuedLink::Added { url, .. } => Some(url),
+                            _ => None,
+                        })
+                        .collect();
+                    *obs.lock().unwrap() =
+                        Some((heading_visible, hidden_is_hidden, links_count, added));
+                    Ok(())
+                }
+            })
+            .unwrap();
+        crawl
+            .handle(&found, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+
+        let connect_settings = Settings::new()
+            .set(handler::CONCURRENCY, 1_u64)
+            .set(politeness::domain::DELAY, Some(Duration::ZERO))
+            .set(egress::PRIVATE_RANGES, vec!["127.0.0.1".to_owned()]);
+        let parsed_run_id = RunId::parse(run_id).unwrap();
+        let origin = format!("http://{addr}");
+        let start = format!("{origin}/");
+
+        real_time_runtime().block_on(async {
+            let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+                .await
+                .unwrap();
+            let run = foxhound
+                .start_crawl(&crawl, [Seed::new(&start, &home, ())])
+                .run_id(&parsed_run_id)
+                .await
+                .unwrap();
+            let report = crawl.serve(&run).await.unwrap();
+            assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+            foxhound.close().await.unwrap();
+        });
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+        let (heading_visible, hidden_is_hidden, links_count, added) =
+            observed.lock().unwrap().clone().unwrap();
+        (
+            heading_visible,
+            hidden_is_hidden,
+            links_count,
+            added
+                .into_iter()
+                .map(|url| url.trim_start_matches(&origin).to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let http = run_tier(fetch::Tier::Http, "styled-locators-http");
+    let browser = run_tier(fetch::Tier::Browser, "styled-locators-browser");
+    assert_eq!(http, (true, true, 2, vec!["/keep".to_owned()]));
+    assert_eq!(http, browser);
+}
+
+/// Reusable loopback HTTP server for `#1475` SDK escalation, encoding,
+/// `page.request`, and discovery-click integration tests.
+struct LoopbackSite {
+    origin: String,
+    received: Arc<Mutex<Vec<(String, String)>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackSite {
+    fn start(
+        respond: impl Fn(&str, &str) -> (&'static str, &'static str, Vec<u8>) + Send + 'static,
+    ) -> Self {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking loopback listener");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let received_bg = Arc::clone(&received);
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0_u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_owned();
+                        let target = parts.next().unwrap_or_default().to_owned();
+                        if !method.is_empty() {
+                            received_bg
+                                .lock()
+                                .unwrap()
+                                .push((method.clone(), target.clone()));
+                        }
+                        let (status, content_type, body) = respond(&method, &target);
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            origin: format!("http://127.0.0.1:{port}"),
+            received,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn received(&self) -> Vec<(String, String)> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LoopbackSite {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+async fn collect_outcomes(run: &goodfetch_foxhound::CrawlRun) -> Vec<CrawlRequestOutcome> {
+    let mut out = Vec::new();
+    let mut stream = run.outcomes();
+    while let Some(item) = stream.next().await {
+        out.push(item.unwrap());
+    }
+    out
+}
+
+fn loopback_connect_settings() -> Settings {
+    Settings::new()
+        .set(handler::CONCURRENCY, 1_u64)
+        .set(politeness::domain::DELAY, Some(Duration::ZERO))
+        .set(egress::PRIVATE_RANGES, vec!["127.0.0.1".to_owned()])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotRecord {
+    path: String,
+    tier: String,
+    attempt: u32,
+    snapshot: String,
+}
+
+type SeenByPath = BTreeMap<String, Vec<(FetchTier, u32)>>;
+
+struct AriaSnapshotRun {
+    seen_by_path: SeenByPath,
+    errors: Vec<(ErrorCode, Option<BrowserRequiredDetails>)>,
+    records: Vec<SnapshotRecord>,
+    discarded_visited: Vec<String>,
+    outcomes: Vec<CrawlRequestOutcome>,
+    requests: Option<(u64, u64)>,
+    browser_time: Duration,
+    tier_provenance: Vec<Value>,
+}
+
+fn run_aria_snapshot_crawl(
+    origin: &str,
+    tier: fetch::Tier,
+    label_name: &str,
+    run_id: &str,
+    disable_consent: bool,
+) -> AriaSnapshotRun {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let seen_by_path: Arc<Mutex<SeenByPath>> = Arc::default();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let discarded_visited = Arc::new(Mutex::new(Vec::new()));
+
+    let mut crawl = Crawl::new();
+    let page_label = crawl
+        .label(
+            LabelDeclaration::<()>::new(label_name)
+                .settings(Settings::new().set(fetch::TIER, tier)),
+        )
+        .unwrap();
+    let discarded_label = crawl
+        .label(
+            LabelDeclaration::<()>::new("discarded")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let snapshots = crawl
+        .dataset(DatasetDeclaration::<SnapshotRecord>::new("snapshots"))
+        .unwrap();
+
+    let seen_in = Arc::clone(&seen_by_path);
+    let errors_in = Arc::clone(&errors);
+    let snapshots_in = snapshots.clone();
+    let page_label_in = page_label.clone();
+    let discarded_label_in = discarded_label.clone();
+    let origin_owned = origin.to_owned();
+    let is_auto = tier == fetch::Tier::Auto;
+    crawl
+        .handle(&page_label, move |ctx: CrawlContext<()>| {
+            let seen_in = Arc::clone(&seen_in);
+            let errors_in = Arc::clone(&errors_in);
+            let snapshots_in = snapshots_in.clone();
+            let page_label_in = page_label_in.clone();
+            let discarded_label_in = discarded_label_in.clone();
+            let origin = origin_owned.clone();
+            async move {
+                let path = ctx.url().trim_start_matches(&origin).to_owned();
+                seen_in
+                    .lock()
+                    .unwrap()
+                    .entry(path.clone())
+                    .or_default()
+                    .push((ctx.tier().clone(), ctx.attempt()));
+                // Under `auto`, seed `/` learns `http` during `AttemptPlan::Sample`
+                // and enqueues `/needs-browser`, which then runs post-learning
+                // `AttemptPlan::On(Http) -> On::escalate -> SendsFrom::Transport`.
+                if is_auto && path == "/" {
+                    let _ = ctx
+                        .enqueue(format!("{origin}/needs-browser"), &page_label_in, ())
+                        .await?;
+                    return Ok(());
+                }
+                // Exercise `ctx.retry()` at attempt 1, then stage both a Record and
+                // an enqueue on `http` attempt 2 before triggering escalation so
+                // `restage()` must discard both and rerun on `browser` at attempt 2
+                // without consuming another retry (`crawl.retry.max = 1`).
+                if is_auto && ctx.tier().as_str() == "http" {
+                    if ctx.attempt() == 1 {
+                        return Err(ctx.retry("transient before escalation"));
+                    }
+                    ctx.push(
+                        &snapshots_in,
+                        &SnapshotRecord {
+                            path: path.clone(),
+                            tier: "http-staged".to_owned(),
+                            attempt: ctx.attempt(),
+                            snapshot: "discarded".to_owned(),
+                        },
+                    )
+                    .await?;
+                    let _ = ctx
+                        .enqueue(format!("{origin}/discarded"), &discarded_label_in, ())
+                        .await?;
+                }
+                let page = ctx.page()?;
+                match page.aria_snapshot().await {
+                    Ok(snapshot) => {
+                        ctx.push(
+                            &snapshots_in,
+                            &SnapshotRecord {
+                                path,
+                                tier: ctx.tier().as_str().to_owned(),
+                                attempt: ctx.attempt(),
+                                snapshot,
+                            },
+                        )
+                        .await?;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let details = err.details::<BrowserRequiredDetails>();
+                        errors_in.lock().unwrap().push((err.code(), details));
+                        Err(err.into())
+                    }
+                }
+            }
+        })
+        .unwrap();
+
+    let discarded_in = Arc::clone(&discarded_visited);
+    let origin_discarded = origin.to_owned();
+    crawl
+        .handle(&discarded_label, move |ctx: CrawlContext<()>| {
+            let discarded_in = Arc::clone(&discarded_in);
+            let origin = origin_discarded.clone();
+            async move {
+                discarded_in
+                    .lock()
+                    .unwrap()
+                    .push(ctx.url().trim_start_matches(&origin).to_owned());
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let mut connect_settings = loopback_connect_settings();
+    if is_auto {
+        connect_settings = connect_settings
+            .set(fetch::sample::COUNT, 1_u64)
+            .set(crawl_settings::retry::MAX, 1_u64);
+    }
+    if disable_consent {
+        connect_settings = connect_settings.set(consent::HANDLING, consent::Handling::Off);
+    }
+    let parsed_run_id = RunId::parse(run_id).unwrap();
+    let start = format!("{origin}/");
+
+    let (records, outcomes, requests, browser_time) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &page_label, ())])
+            .run_id(&parsed_run_id)
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let mut records = Vec::new();
+        let mut stream = run.records(&snapshots);
+        while let Some(item) = stream.next().await {
+            records.push(item.unwrap().value);
+        }
+        let outcomes = collect_outcomes(&run).await;
+        let requests = report.requests.as_ref().map(|r| (r.succeeded, r.failed));
+        let browser_time = report.report.usage.browser_time;
+        foxhound.close().await.unwrap();
+        (records, outcomes, requests, browser_time)
+    });
+
+    let tier_provenance = crate::fetch_tiers::tiers(&env, run_id);
+    AriaSnapshotRun {
+        seen_by_path: seen_by_path.lock().unwrap().clone(),
+        errors: errors.lock().unwrap().clone(),
+        records,
+        discarded_visited: discarded_visited.lock().unwrap().clone(),
+        outcomes,
+        requests,
+        browser_time,
+        tier_provenance,
+    }
+}
+
+/// Under `fetch.tier: auto`, once `http` is learned (`fetch.sample.count = 1`),
+/// a browser-only call (`page.aria_snapshot()`) escalates through
+/// `AttemptPlan::On(Http) -> On::escalate -> SendsFrom::Transport`, discards
+/// pre-escalation staged Records and enqueues (`restage()`), and reruns the
+/// handler on `browser` with `ctx.attempt()` unchanged (even after a prior
+/// `ctx.retry()` at `attempt == 2` with `crawl.retry.max = 1`) and zero extra
+/// retries counted; the same handler on a Label forced to `http` fails with
+/// `browser_required` naming `fetch.tier`, `tier: http`, and the Label (ADRs
+/// 0093, 0110; #1475).
+///
+/// Covers: `story:11-1028`, `setting:fetch.tier`, `error:browser_required`, `operation:page.aria_snapshot`
+#[test]
+fn browser_only_call_escalates_under_auto_without_retry_and_fails_browser_required_under_forced_http()
+ {
+    let warmup_html = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Warmup</title></head><body><h1>Warmup</h1></body></html>".to_vec();
+    let html = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Escalate</title></head><body><h1>Escalation Title</h1></body></html>".to_vec();
+    let site = LoopbackSite::start(move |_, target| match target {
+        "/" => ("200 OK", "text/html; charset=utf-8", warmup_html.clone()),
+        "/needs-browser" => ("200 OK", "text/html; charset=utf-8", html.clone()),
+        "/discarded" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><body><p>should never be crawled</p></body></html>".to_vec(),
+        ),
+        _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+    });
+
+    let auto = run_aria_snapshot_crawl(&site.origin, fetch::Tier::Auto, "page", "esc-auto", true);
+    assert_eq!(
+        auto.seen_by_path.get("/needs-browser"),
+        Some(&vec![
+            (FetchTier::Http, 1),
+            (FetchTier::Http, 2),
+            (FetchTier::Browser, 2),
+        ]),
+        "seen_by_path={:?}",
+        auto.seen_by_path
+    );
+    assert_eq!(auto.errors.len(), 1);
+    assert_eq!(auto.errors[0].0, error_code::ATTEMPT_ENDED);
+    assert_eq!(
+        auto.records.len(),
+        1,
+        "staged http record must be discarded: {:?}",
+        auto.records
+    );
+    assert_eq!(auto.records[0].path, "/needs-browser");
+    assert_eq!(auto.records[0].tier, "browser");
+    assert_eq!(auto.records[0].attempt, 2);
+    assert!(
+        auto.records[0].snapshot.contains("Escalation Title"),
+        "snapshot: {}",
+        auto.records[0].snapshot
+    );
+    assert_eq!(
+        auto.discarded_visited,
+        Vec::<String>::new(),
+        "staged enqueue before escalation must be discarded"
+    );
+    assert!(
+        !site
+            .received()
+            .iter()
+            .any(|(_, target)| target == "/discarded"),
+        "discarded enqueue must never be fetched: {:?}",
+        site.received()
+    );
+    assert_eq!(auto.requests, Some((2, 0)));
+    let escalated_outcome = auto
+        .outcomes
+        .iter()
+        .find(|o| o.request.url.ends_with("/needs-browser"))
+        .expect("/needs-browser outcome");
+    assert_eq!(escalated_outcome.ending.kind(), OutcomeKind::Succeeded);
+    assert_eq!(
+        escalated_outcome.attempts, 2,
+        "only the explicit retry counts; escalation consumes 0 retries: {escalated_outcome:?}"
+    );
+    assert_eq!(
+        escalated_outcome.errors.len(),
+        1,
+        "only the explicit retry_requested error is recorded: {escalated_outcome:?}"
+    );
+    assert_eq!(
+        escalated_outcome.errors[0].code,
+        error_code::RETRY_REQUESTED.as_str()
+    );
+    assert!(
+        auto.tier_provenance
+            .iter()
+            .any(|entry| entry[1] == "browser" && entry[4] == "page.aria_snapshot"),
+        "provenance={:?}",
+        auto.tier_provenance
+    );
+
+    let forced = run_aria_snapshot_crawl(
+        &site.origin,
+        fetch::Tier::Http,
+        "static_only",
+        "esc-forced-http",
+        true,
+    );
+    assert_eq!(
+        forced.seen_by_path.get("/"),
+        Some(&vec![(FetchTier::Http, 1)])
+    );
+    assert_eq!(forced.records, Vec::<SnapshotRecord>::new());
+    assert_eq!(forced.browser_time, Duration::ZERO);
+    assert_eq!(forced.errors.len(), 1);
+    assert_eq!(forced.errors[0].0, error_code::BROWSER_REQUIRED);
+    let details = forced.errors[0]
+        .1
+        .as_ref()
+        .expect("browser_required details");
+    assert_eq!(details.key, "fetch.tier");
+    assert_eq!(details.tier, FetchTier::Http);
+    assert_eq!(details.label.as_deref(), Some("static_only"));
+    assert_eq!(details.call, "page.aria_snapshot");
+    assert!(
+        details.fix.contains("fetch.tier"),
+        "fix must name fetch.tier: {}",
+        details.fix
+    );
+    assert_eq!(forced.requests, Some((0, 1)));
+    assert_eq!(forced.outcomes.len(), 1);
+    assert_eq!(forced.outcomes[0].attempts, 1);
+    match &forced.outcomes[0].ending {
+        Ending::Failed { error } => {
+            assert_eq!(error.code, error_code::BROWSER_REQUIRED.as_str());
+        }
+        other => panic!("expected Failed(browser_required), got {other:?}"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QuestionAndRequestRecord {
+    path: String,
+    heading_count: u64,
+    heading_visible: bool,
+    hidden: VisibilityPair,
+    missing_count: u64,
+    missing_visible: bool,
+    api_status: u16,
+    api_ok: bool,
+}
+
+struct QuestionsAndRequestRun {
+    tiers_by_path: BTreeMap<String, Vec<FetchTier>>,
+    records: Vec<QuestionAndRequestRecord>,
+    outcomes: Vec<CrawlRequestOutcome>,
+    browser_time: Duration,
+    provenance: Vec<Value>,
+}
+
+fn run_questions_and_request_crawl(
+    origin: &str,
+    tier: fetch::Tier,
+    run_id: &str,
+    sample_count: Option<u64>,
+    enqueue_next: bool,
+) -> QuestionsAndRequestRun {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let tiers_by_path: Arc<Mutex<BTreeMap<String, Vec<FetchTier>>>> = Arc::default();
+
+    let mut crawl = Crawl::new();
+    let page_label = crawl
+        .label(LabelDeclaration::<()>::new("page").settings(Settings::new().set(fetch::TIER, tier)))
+        .unwrap();
+    let rows = crawl
+        .dataset(DatasetDeclaration::<QuestionAndRequestRecord>::new("rows"))
+        .unwrap();
+
+    let tiers_in = Arc::clone(&tiers_by_path);
+    let rows_in = rows.clone();
+    let label_in = page_label.clone();
+    let origin_owned = origin.to_owned();
+    crawl
+        .handle(&page_label, move |ctx: CrawlContext<()>| {
+            let tiers_in = Arc::clone(&tiers_in);
+            let rows_in = rows_in.clone();
+            let label_in = label_in.clone();
+            let origin = origin_owned.clone();
+            async move {
+                let path = ctx.url().trim_start_matches(&origin).to_owned();
+                tiers_in
+                    .lock()
+                    .unwrap()
+                    .entry(path.clone())
+                    .or_default()
+                    .push(ctx.tier().clone());
+                let page = ctx.page()?;
+                let heading = page.get_by_role(AriaRole::Heading, RoleOptions::default().level(1));
+                let heading_count = heading.count().await?;
+                let heading_visible = heading.is_visible().await?;
+                let hidden_visible = page.locator("p").is_visible().await?;
+                let hidden_hidden = page.locator("p").is_hidden().await?;
+                let missing = page.locator(".does-not-exist");
+                let missing_count = missing.count().await?;
+                let missing_visible = missing.is_visible().await?;
+
+                let response = page.request(format!("{origin}/api/info")).await?;
+                let api_status = response.status();
+                let payload: Value = response.json().await?;
+                let api_ok = payload["ok"] == json!(true);
+
+                ctx.push(
+                    &rows_in,
+                    &QuestionAndRequestRecord {
+                        path: path.clone(),
+                        heading_count,
+                        heading_visible,
+                        hidden: VisibilityPair {
+                            visible: hidden_visible,
+                            hidden: hidden_hidden,
+                        },
+                        missing_count,
+                        missing_visible,
+                        api_status,
+                        api_ok,
+                    },
+                )
+                .await?;
+                if enqueue_next && path == "/" {
+                    let _ = ctx.enqueue(format!("{origin}/next"), &label_in, ()).await?;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let mut connect_settings =
+        loopback_connect_settings().set(consent::HANDLING, consent::Handling::Off);
+    if let Some(count) = sample_count {
+        connect_settings = connect_settings.set(fetch::sample::COUNT, count);
+    }
+    let parsed_run_id = RunId::parse(run_id).unwrap();
+    let start = format!("{origin}/");
+
+    let (records, outcomes, browser_time) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &page_label, ())])
+            .run_id(&parsed_run_id)
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let mut records = Vec::new();
+        let mut stream = run.records(&rows);
+        while let Some(item) = stream.next().await {
+            records.push(item.unwrap().value);
+        }
+        let outcomes = collect_outcomes(&run).await;
+        let browser_time = report.report.usage.browser_time;
+        foxhound.close().await.unwrap();
+        (records, outcomes, browser_time)
+    });
+
+    let provenance = crate::fetch_tiers::tiers(&env, run_id);
+    QuestionsAndRequestRun {
+        tiers_by_path: tiers_by_path.lock().unwrap().clone(),
+        records,
+        outcomes,
+        browser_time,
+        provenance,
+    }
+}
+
+/// Non-waiting questions (`count()`, `is_visible()`, `is_hidden()`) and
+/// `page.request(...)` answer directly on the document tier without
+/// escalating: on forced `http`, `browser_time` stays zero; under `auto`
+/// once the Label learns `http`, the follow-up request stays on `http` with
+/// zero escalation (ADR 0093; #1475).
+///
+/// Covers: `story:11-1028`, `setting:fetch.tier`, `operation:locator.count`, `operation:locator.is_visible`, `operation:locator.is_hidden`, `operation:page.request`
+#[test]
+fn questions_and_page_request_stay_on_http_without_escalating() {
+    let home_html = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Home</title></head><body><h1>Home Heading</h1><p hidden>Hidden</p></body></html>".to_vec();
+    let next_html = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Next</title></head><body><h1>Next Heading</h1><p hidden>Hidden</p></body></html>".to_vec();
+    let api_json = b"{\"ok\":true}".to_vec();
+    let site = LoopbackSite::start(move |_, target| match target {
+        "/" => ("200 OK", "text/html; charset=utf-8", home_html.clone()),
+        "/next" => ("200 OK", "text/html; charset=utf-8", next_html.clone()),
+        "/api/info" => (
+            "200 OK",
+            "application/json; charset=utf-8",
+            api_json.clone(),
+        ),
+        _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+    });
+
+    let http =
+        run_questions_and_request_crawl(&site.origin, fetch::Tier::Http, "q-req-http", None, false);
+    assert_eq!(http.browser_time, Duration::ZERO);
+    assert_eq!(http.tiers_by_path.get("/"), Some(&vec![FetchTier::Http]));
+    assert_eq!(http.outcomes.len(), 1);
+    assert_eq!(http.outcomes[0].ending.kind(), OutcomeKind::Succeeded);
+    assert_eq!(
+        http.records,
+        vec![QuestionAndRequestRecord {
+            path: "/".to_owned(),
+            heading_count: 1,
+            heading_visible: true,
+            hidden: VisibilityPair {
+                visible: false,
+                hidden: true,
+            },
+            missing_count: 0,
+            missing_visible: false,
+            api_status: 200,
+            api_ok: true,
+        }]
+    );
+
+    let auto = run_questions_and_request_crawl(
+        &site.origin,
+        fetch::Tier::Auto,
+        "q-req-auto",
+        Some(1),
+        true,
+    );
+    assert_eq!(auto.records.len(), 2, "{:?}", auto.records);
+    assert_eq!(
+        auto.tiers_by_path.get("/next"),
+        Some(&vec![FetchTier::Http])
+    );
+    assert!(
+        auto.outcomes
+            .iter()
+            .all(|o| o.ending.kind() == OutcomeKind::Succeeded
+                && o.attempts == 1
+                && o.errors.is_empty()),
+        "{:?}",
+        auto.outcomes
+    );
+    assert!(
+        auto.provenance.iter().all(|entry| entry[4].is_null()),
+        "questions and page.request must never escalate: {:?}",
+        auto.provenance
+    );
+}
+
+/// An undeclared legacy-encoded document (non-UTF-8 `Shift_JIS` bytes with no
+/// charset or `<meta>`) forced onto `http` fails before the handler runs with
+/// `browser_required` (`call == "fetch.encoding"`, `fix` naming
+/// `fetch.encoding` and `fetch.tier`), while declaring `fetch.encoding` reads
+/// it on `http` with zero browser time (ADR 0119; #1475).
+///
+/// Covers: `story:11-1028`, `setting:fetch.tier`, `setting:fetch.encoding`, `error:browser_required`
+#[test]
+fn undeclared_legacy_encoding_forced_on_http_fails_browser_required_naming_fetch_encoding() {
+    // "こんにちは" in Shift_JIS (invalid UTF-8) with no charset header or <meta>.
+    let shift_jis_doc = b"<!doctype html><html><head><title>Legacy</title></head><body><h1>\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd</h1></body></html>".to_vec();
+    let site = LoopbackSite::start(move |_, target| match target {
+        "/legacy" => ("200 OK", "text/html", shift_jis_doc.clone()),
+        _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+    });
+
+    let env = TestEnv::new();
+    let handler_calls = Arc::new(AtomicU32::new(0));
+    let decoded_text = Arc::new(Mutex::new(None::<String>));
+
+    let mut crawl = Crawl::new();
+    let undeclared = crawl
+        .label(
+            LabelDeclaration::<()>::new("legacy")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+    let declared = crawl
+        .label(
+            LabelDeclaration::<()>::new("legacy_declared").settings(
+                Settings::new()
+                    .set(fetch::TIER, fetch::Tier::Http)
+                    .set(fetch::ENCODING, Some("shift_jis".to_owned())),
+            ),
+        )
+        .unwrap();
+
+    let calls_in = Arc::clone(&handler_calls);
+    crawl
+        .handle(&undeclared, move |_ctx: CrawlContext<()>| {
+            let calls_in = Arc::clone(&calls_in);
+            async move {
+                calls_in.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })
+        .unwrap();
+    let decoded_in = Arc::clone(&decoded_text);
+    crawl
+        .handle(&declared, move |ctx: CrawlContext<()>| {
+            let decoded_in = Arc::clone(&decoded_in);
+            async move {
+                *decoded_in.lock().unwrap() = Some(ctx.response().text().await?);
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let connect_settings =
+        loopback_connect_settings().set(consent::HANDLING, consent::Handling::Off);
+    let url = format!("{}/legacy", site.origin);
+    let run_id = RunId::parse("legacy-encoding-http").unwrap();
+
+    let (outcomes, requests, browser_time) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(
+                &crawl,
+                [
+                    Seed::new(&url, &undeclared, ()).key("legacy-undeclared"),
+                    Seed::new(&url, &declared, ()).key("legacy-declared"),
+                ],
+            )
+            .run_id(&run_id)
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let outcomes = collect_outcomes(&run).await;
+        let requests = report.requests.as_ref().map(|r| (r.succeeded, r.failed));
+        let browser_time = report.report.usage.browser_time;
+        foxhound.close().await.unwrap();
+        (outcomes, requests, browser_time)
+    });
+
+    assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(browser_time, Duration::ZERO);
+    assert_eq!(requests, Some((1, 1)));
+    let failed = outcomes
+        .iter()
+        .find(|o| o.request.label == "legacy")
+        .expect("legacy outcome");
+    assert_eq!(failed.attempts, 1);
+    match &failed.ending {
+        Ending::Failed { error } => {
+            assert_eq!(error.code, error_code::BROWSER_REQUIRED.as_str());
+            let details: BrowserRequiredDetails =
+                serde_json::from_value(Value::Object(error.details.clone())).unwrap();
+            assert_eq!(details.key, "fetch.tier");
+            assert_eq!(details.tier, FetchTier::Http);
+            assert_eq!(details.label.as_deref(), Some("legacy"));
+            assert_eq!(details.call, "fetch.encoding");
+            assert!(
+                details.fix.contains("fetch.encoding") && details.fix.contains("fetch.tier"),
+                "fix={}",
+                details.fix
+            );
+        }
+        other => panic!("expected Failed(browser_required), got {other:?}"),
+    }
+    let decoded = decoded_text
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("declared label must decode Shift_JIS");
+    assert!(decoded.contains("こんにちは"), "decoded={decoded}");
+}
+
+const DISCOVERY_CLICKS_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Discovery</title></head>
+<body>
+  <button type="button" onclick="location.assign('/from-onclick')">Onclick</button>
+  <button type="button" onclick="window.open('/from-popup')">Popup</button>
+  <button type="button" onclick="history.pushState(null, '', '/from-pushstate')">PushState</button>
+  <button type="button" onclick="fetch('/place-order', { method: 'POST', body: 'product=1' })">Order</button>
+  <button type="button" disabled>Disabled</button>
+</body>
+</html>"#;
+
+fn start_discovery_clicks_site() -> LoopbackSite {
+    LoopbackSite::start(|method, target| {
+        match (method, target) {
+        (_, "/warmup") => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Warmup</title></head><body><p>warmup</p></body></html>".to_vec(),
+        ),
+        (_, "/") => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            DISCOVERY_CLICKS_HTML.as_bytes().to_vec(),
+        ),
+        (_, "/from-onclick" | "/from-popup" | "/from-pushstate" | "/after-discovery") => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><body><p>ok</p></body></html>".to_vec(),
+        ),
+        ("POST", "/after-post") => ("200 OK", "text/plain; charset=utf-8", b"posted".to_vec()),
+        _ => ("404 Not Found", "text/plain; charset=utf-8", Vec::new()),
+    }
+    })
+}
+
+fn added_paths(origin: &str, result: &EnqueuedLinksByClickingElements) -> Vec<String> {
+    result
+        .links
+        .iter()
+        .filter_map(|link| match link {
+            EnqueuedLink::Added { url, .. } => Some(url.trim_start_matches(origin).to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+struct AsyncDiscoveryRun {
+    home_tiers: Vec<(FetchTier, u32)>,
+    found_paths: Vec<String>,
+    answer: Option<EnqueuedLinksByClickingElements>,
+    post_discovery_status: Option<u64>,
+    errors: Vec<(ErrorCode, Option<BrowserRequiredDetails>)>,
+    outcomes: Vec<CrawlRequestOutcome>,
+    browser_time: Duration,
+}
+
+fn run_async_discovery_clicks(
+    origin: &str,
+    home_tier: fetch::Tier,
+    run_id: &str,
+    disable_consent: bool,
+    verify_disarmed: bool,
+) -> AsyncDiscoveryRun {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let home_tiers = Arc::new(Mutex::new(Vec::new()));
+    let found_paths = Arc::new(Mutex::new(Vec::new()));
+    let answer = Arc::new(Mutex::new(None));
+    let post_discovery_status = Arc::new(Mutex::new(None));
+    let errors = Arc::new(Mutex::new(Vec::new()));
+
+    let mut crawl = Crawl::new();
+    let home = crawl
+        .label(
+            LabelDeclaration::<()>::new("home")
+                .settings(Settings::new().set(fetch::TIER, home_tier)),
+        )
+        .unwrap();
+    let found = crawl
+        .label(
+            LabelDeclaration::<()>::new("found")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+
+    let home_tiers_in = Arc::clone(&home_tiers);
+    let answer_in = Arc::clone(&answer);
+    let post_status_in = Arc::clone(&post_discovery_status);
+    let errors_in = Arc::clone(&errors);
+    let home_label = home.clone();
+    let found_label = found.clone();
+    let origin_home = origin.to_owned();
+    let is_auto = home_tier == fetch::Tier::Auto;
+    crawl
+        .handle(&home, move |ctx: CrawlContext<()>| {
+            let home_tiers_in = Arc::clone(&home_tiers_in);
+            let answer_in = Arc::clone(&answer_in);
+            let post_status_in = Arc::clone(&post_status_in);
+            let errors_in = Arc::clone(&errors_in);
+            let home_label = home_label.clone();
+            let found_label = found_label.clone();
+            let origin = origin_home.clone();
+            async move {
+                let path = ctx.url().trim_start_matches(&origin).to_owned();
+                if is_auto && path == "/warmup" {
+                    let _ = ctx.enqueue(format!("{origin}/"), &home_label, ()).await?;
+                    return Ok(());
+                }
+                home_tiers_in
+                    .lock()
+                    .unwrap()
+                    .push((ctx.tier().clone(), ctx.attempt()));
+                let page = ctx.page()?;
+                let buttons = page.locator("button");
+                match ctx
+                    .enqueue_links_by_clicking_elements(&buttons, &found_label, ())
+                    .await
+                {
+                    Ok(enqueued) => {
+                        *answer_in.lock().unwrap() = Some(enqueued);
+                        if verify_disarmed {
+                            page.goto(format!("{origin}/after-discovery")).await?;
+                            let status = page
+                                .evaluate(
+                                    "() => fetch('/after-post', { method: 'POST', body: 'ok=1' }).then(r => r.status)",
+                                )
+                                .await?;
+                            *post_status_in.lock().unwrap() =
+                                status.as_ref().and_then(Value::as_u64);
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let details = err.details::<BrowserRequiredDetails>();
+                        errors_in.lock().unwrap().push((err.code(), details));
+                        Err(err.into())
+                    }
+                }
+            }
+        })
+        .unwrap();
+
+    let found_paths_in = Arc::clone(&found_paths);
+    let origin_owned = origin.to_owned();
+    crawl
+        .handle(&found, move |ctx: CrawlContext<()>| {
+            let found_paths_in = Arc::clone(&found_paths_in);
+            let origin = origin_owned.clone();
+            async move {
+                found_paths_in
+                    .lock()
+                    .unwrap()
+                    .push(ctx.url().trim_start_matches(&origin).to_owned());
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let mut connect_settings =
+        loopback_connect_settings().set(timeout::ACTION, Duration::from_millis(500));
+    if is_auto {
+        connect_settings = connect_settings.set(fetch::sample::COUNT, 1_u64);
+    }
+    if disable_consent {
+        connect_settings = connect_settings.set(consent::HANDLING, consent::Handling::Off);
+    }
+    let parsed_run_id = RunId::parse(run_id).unwrap();
+    let start = if is_auto {
+        format!("{origin}/warmup")
+    } else {
+        format!("{origin}/")
+    };
+
+    let (outcomes, browser_time) = real_time_runtime().block_on(async {
+        let foxhound = Foxhound::connect(super::options(&env).settings(connect_settings))
+            .await
+            .unwrap();
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&start, &home, ())])
+            .run_id(&parsed_run_id)
+            .await
+            .unwrap();
+        let report = crawl.serve(&run).await.unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let outcomes = collect_outcomes(&run).await;
+        let browser_time = report.report.usage.browser_time;
+        foxhound.close().await.unwrap();
+        (outcomes, browser_time)
+    });
+
+    let mut visited = found_paths.lock().unwrap().clone();
+    visited.sort();
+    AsyncDiscoveryRun {
+        home_tiers: home_tiers.lock().unwrap().clone(),
+        found_paths: visited,
+        answer: answer.lock().unwrap().clone(),
+        post_discovery_status: *post_discovery_status.lock().unwrap(),
+        errors: errors.lock().unwrap().clone(),
+        outcomes,
+        browser_time,
+    }
+}
+
+fn run_blocking_discovery_clicks(origin: &str) -> (EnqueuedLinksByClickingElements, Vec<String>) {
+    let env = TestEnv::new();
+    browser_cache_in_home(&env).unwrap();
+    let answer = Arc::new(Mutex::new(None));
+    let found_paths = Arc::new(Mutex::new(Vec::new()));
+
+    let connect_settings = loopback_connect_settings()
+        .set(timeout::ACTION, Duration::from_millis(500))
+        .set(consent::HANDLING, consent::Handling::Off);
+    let foxhound =
+        blocking::Foxhound::connect(super::options(&env).settings(connect_settings)).unwrap();
+
+    let mut crawl = blocking::Crawl::new();
+    let home = crawl
+        .label(
+            LabelDeclaration::<()>::new("home")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Browser)),
+        )
+        .unwrap();
+    let found = crawl
+        .label(
+            LabelDeclaration::<()>::new("found")
+                .settings(Settings::new().set(fetch::TIER, fetch::Tier::Http)),
+        )
+        .unwrap();
+
+    let answer_in = Arc::clone(&answer);
+    let found_label = found.clone();
+    crawl
+        .handle(&home, move |ctx: blocking::CrawlContext<()>| {
+            let buttons = ctx.page()?.locator("button");
+            let enqueued = ctx
+                .enqueue_links_by_clicking_elements(&buttons, &found_label, ())
+                .exclude([LinkPattern::glob("**/from-popup")])
+                .limit(2)
+                .priority(5)
+                .send()?;
+            *answer_in.lock().unwrap() = Some(enqueued);
+            Ok(())
+        })
+        .unwrap();
+
+    let found_paths_in = Arc::clone(&found_paths);
+    let origin_owned = origin.to_owned();
+    crawl
+        .handle(&found, move |ctx: blocking::CrawlContext<()>| {
+            found_paths_in
+                .lock()
+                .unwrap()
+                .push(ctx.url().trim_start_matches(&origin_owned).to_owned());
+            Ok(())
+        })
+        .unwrap();
+
+    let start = format!("{origin}/");
+    let run = foxhound
+        .start_crawl(&crawl, [Seed::new(&start, &home, ())])
+        .run_id(&RunId::parse("discovery-clicks-blocking").unwrap())
+        .send()
+        .unwrap();
+    let report = crawl.serve(&run).unwrap();
+    assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+    foxhound.close().unwrap();
+
+    let mut visited = found_paths.lock().unwrap().clone();
+    visited.sort();
+    (
+        answer.lock().unwrap().clone().expect("blocking answer"),
+        visited,
+    )
+}
+
+/// `CrawlContext::enqueue_links_by_clicking_elements` (async and `blocking`)
+/// discovers script-only links on `browser`, aborts unsafe `POST` requests
+/// unsent (`unsafe_request_aborted`), reports guard refusals, escalates from
+/// `http` under `fetch.tier: auto` without counting a retry, and fails with
+/// `browser_required` naming `fetch.tier` under a forced `http` Label (ADRs
+/// 0093, 0110, 0119; #1475).
+///
+/// Covers: `story:11-1028`, `operation:crawl_request.enqueue_links_by_clicking_elements`, `setting:fetch.tier`, `error:browser_required`
+#[test]
+fn enqueue_links_by_clicking_elements_discovers_links_aborts_unsafe_post_and_handles_tier_escalation()
+ {
+    let site = start_discovery_clicks_site();
+    let expected_aborted = vec![AbortedDiscoveryRequest::UnsafeRequestAborted {
+        method: "POST".to_owned(),
+        url: format!("{}/place-order", site.origin),
+    }];
+
+    // 1. Async on browser tier: discovers onclick/popup/pushState, aborts POST, reports disabled refusal,
+    //    and disarms discovery interception once returned so follow-up `goto` and `POST` reach the origin.
+    let browser = run_async_discovery_clicks(
+        &site.origin,
+        fetch::Tier::Browser,
+        "discovery-clicks-browser",
+        true,
+        true,
+    );
+    let browser_ans = browser.answer.as_ref().expect("browser answer");
+    assert_eq!(
+        added_paths(&site.origin, browser_ans),
+        vec!["/from-onclick", "/from-popup", "/from-pushstate"]
+    );
+    assert_eq!(browser_ans.aborted, expected_aborted);
+    assert_eq!(browser_ans.refused.len(), 1);
+    assert!(
+        matches!(
+            &browser_ans.refused[0],
+            DiscoveryClickRefusal { index: 4, code, .. } if code == "deadline_exceeded"
+        ),
+        "refused={:?}",
+        browser_ans.refused
+    );
+    assert_eq!(
+        browser.found_paths,
+        vec!["/from-onclick", "/from-popup", "/from-pushstate"]
+    );
+    assert_eq!(
+        browser.post_discovery_status,
+        Some(200),
+        "post-discovery POST must succeed once interception disarms"
+    );
+
+    // 2. Blocking twin on browser tier with exclude/limit/priority builder options.
+    let (blocking_ans, blocking_found) = run_blocking_discovery_clicks(&site.origin);
+    assert_eq!(
+        added_paths(&site.origin, &blocking_ans),
+        vec!["/from-onclick", "/from-pushstate"]
+    );
+    assert_eq!(blocking_ans.aborted, expected_aborted);
+    assert_eq!(blocking_ans.refused.len(), 1);
+    assert_eq!(
+        (
+            blocking_ans.refused[0].index,
+            blocking_ans.refused[0].code.as_str()
+        ),
+        (4, "deadline_exceeded")
+    );
+    assert_eq!(blocking_found, vec!["/from-onclick", "/from-pushstate"]);
+
+    // 3. Async under `auto`: after `/warmup` learns `http` (`fetch.sample.count = 1`),
+    //    `/` runs `AttemptPlan::On(Http) -> On::escalate -> SendsFrom::Transport` with attempt=1 and 0 retries.
+    let auto = run_async_discovery_clicks(
+        &site.origin,
+        fetch::Tier::Auto,
+        "discovery-clicks-auto",
+        true,
+        false,
+    );
+    assert_eq!(
+        auto.home_tiers,
+        vec![(FetchTier::Http, 1), (FetchTier::Browser, 1)]
+    );
+    assert_eq!(auto.errors.len(), 1);
+    assert_eq!(auto.errors[0].0, error_code::ATTEMPT_ENDED);
+    let auto_ans = auto.answer.as_ref().expect("auto answer");
+    assert_eq!(
+        added_paths(&site.origin, auto_ans),
+        vec!["/from-onclick", "/from-popup", "/from-pushstate"]
+    );
+    assert_eq!(auto_ans.aborted, expected_aborted);
+    let home_outcome = auto
+        .outcomes
+        .iter()
+        .find(|o| o.request.label == "home" && o.request.url.ends_with('/'))
+        .expect("home `/` outcome");
+    assert_eq!(home_outcome.ending.kind(), OutcomeKind::Succeeded);
+    assert_eq!(home_outcome.attempts, 1);
+    assert!(home_outcome.errors.is_empty(), "{home_outcome:?}");
+
+    // 4. Async on forced `http`: fails `browser_required` naming `fetch.tier` with zero browser time.
+    let forced = run_async_discovery_clicks(
+        &site.origin,
+        fetch::Tier::Http,
+        "discovery-clicks-http",
+        true,
+        false,
+    );
+    assert_eq!(forced.home_tiers, vec![(FetchTier::Http, 1)]);
+    assert!(forced.answer.is_none());
+    assert_eq!(forced.browser_time, Duration::ZERO);
+    assert_eq!(forced.errors.len(), 1);
+    assert_eq!(forced.errors[0].0, error_code::BROWSER_REQUIRED);
+    let details = forced.errors[0]
+        .1
+        .as_ref()
+        .expect("browser_required details");
+    assert_eq!(details.key, "fetch.tier");
+    assert_eq!(details.tier, FetchTier::Http);
+    assert_eq!(details.label.as_deref(), Some("home"));
+    assert_eq!(
+        details.call,
+        "crawl_request.enqueue_links_by_clicking_elements"
+    );
+    assert!(details.fix.contains("fetch.tier"), "fix={}", details.fix);
+    let forced_outcome = forced
+        .outcomes
+        .iter()
+        .find(|o| o.request.label == "home")
+        .expect("forced home outcome");
+    assert_eq!(forced_outcome.attempts, 1);
+    match &forced_outcome.ending {
+        Ending::Failed { error } => {
+            assert_eq!(error.code, error_code::BROWSER_REQUIRED.as_str());
+        }
+        other => panic!("expected Failed(browser_required), got {other:?}"),
+    }
+
+    // Disarmed interception lets post-discovery `goto` and `POST /after-post` reach the origin,
+    // while unsafe `POST /place-order` during discovery never reached the origin across all four runs.
+    let received = site.received();
+    assert!(
+        received
+            .iter()
+            .any(|(method, target)| method == "GET" && target == "/after-discovery"),
+        "post-discovery navigation must reach origin: {received:?}"
+    );
+    assert!(
+        received
+            .iter()
+            .any(|(method, target)| method == "POST" && target == "/after-post"),
+        "post-discovery POST must reach origin: {received:?}"
+    );
+    assert!(
+        !received.iter().any(|(_, target)| target == "/place-order"),
+        "unsafe POST leaked to origin: {received:?}"
     );
 }

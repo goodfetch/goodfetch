@@ -2762,6 +2762,19 @@ class ProxyTier(StrEnum):
     """A mobile proxy, the top of the ladder."""
 
 
+class Purpose(StrEnum):
+    """What a run declares its results are for (`site_preferences.purpose`, ADR 0016)."""
+
+    search = "search"
+    """The default, which no signal is judged against."""
+    ai_input = "ai-input"
+    """Input to an AI model."""
+    ai_train = "ai-train"
+    """Training an AI model."""
+    collect = "collect"
+    """Plain collection: text and data mining."""
+
+
 class PushedRecord(BaseModel):
     """
     One Record a handler pushed into a Dataset (ADR 0103).
@@ -4672,6 +4685,18 @@ class SyndicationSeed(BaseModel):
     """The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed."""
 
 
+class TdmReservation(StrEnum):
+    """
+    What W3C `TDMRep`'s HTTP `tdm-reservation` header declares (`1` or `0`;
+    ADRs 0016 and 0086).
+    """
+
+    reserved = "reserved"
+    """Explicitly reserved (`tdm-reservation: 1`)."""
+    not_reserved = "not_reserved"
+    """Explicitly not reserved (`tdm-reservation: 0`)."""
+
+
 class TierChosen(StrEnum):
     """How the tier of a Record's document was chosen (ADRs 0023 and 0093)."""
 
@@ -6570,68 +6595,6 @@ class RecordInvalidDetails(BaseModel):
     """Each Record that does not hold, in position order, at least one."""
 
 
-class RecordProvenance(BaseModel):
-    """How one committed Record was obtained."""
-
-    model_config = ConfigDict(
-        extra="allow",
-        arbitrary_types_allowed=True,
-    )
-    certificate_exception: CertificateExceptionMark | None = None
-    """
-    The exception of `tls.accept_invalid_certs` its document's host was
-    reached through; none where its certificate verified.
-    """
-    clean_up_rules: str | None = None
-    """
-    The digest, `sha256:<hex>`, of the Clean-up rules the Run holds to,
-    whose Run trace names their date and the release that applied them.
-    """
-    encoding: EncodingProvenance | None = None
-    """
-    The encoding the document was read in, and where it came from;
-    none for a request with no document.
-    """
-    origin: ResponseOrigin | None = None
-    """
-    The Response cache or Response recording that answered in place of
-    the network; none when the network did.
-    """
-    payment: PaymentMark | None = None
-    """
-    The payment of a Paid fetch of its page; none where nothing was
-    paid.
-    """
-    request_id: str
-    """The ID of the crawl request whose attempt produced it."""
-    robots_txt: RobotsTxtMark | None = None
-    """
-    `ignored` when its page was fetched while
-    `site_preferences.respect_robots_txt` was off and
-    `site_preferences.mark_robots_txt_ignored` on, from a URL its
-    origin's robots.txt disallows, so a result taken against a site's
-    stated preferences can be found and removed; none otherwise.
-    """
-    tier: TierProvenance | None = None
-    """
-    The tier that fetched that request's document, and how it was
-    chosen; none where no document was fetched.
-    """
-    unread_fields: list[UnreadField] | None = None
-    """
-    Each field of this Record's extract that the page did not give, null
-    in the Record, with why; absent where every field was read.
-    """
-    value_transforms: list[TransformProvenance] | None = []
-    """
-    Each Value transform attempted for the fields of this Record's
-    extract, in the order read; empty where the program parsed its own
-    values.
-    """
-    wall: WallMarker | None = None
-    """The Wall its page was read past; none where no Wall was met."""
-
-
 class RecordSort(BaseModel):
     """
     The order of a page's Records: by one top-level field, Records that
@@ -6647,6 +6610,27 @@ class RecordSort(BaseModel):
     """Its direction."""
     field: str
     """The field's name."""
+
+
+class ResponseSitePreferences(BaseModel):
+    """
+    Response-header Site preferences read from an HTTP response
+    (`Content-Usage` and `tdm-reservation`; ADRs 0016 and 0086).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_usage: dict[str, bool] | None = None
+    """
+    Valid RFC 9651 lowercase `Content-Usage` dictionary preferences
+    (`true` for `y`, `false` for `n`), last valid value winning per key.
+    """
+    tdm_reservation: TdmReservation | None = None
+    """
+    Valid W3C `TDMRep` `tdm-reservation` header value (`1` -> `reserved`,
+    `0` -> `not_reserved`), last valid value winning.
+    """
 
 
 class RunAddSeedsParams(BaseModel):
@@ -7774,43 +7758,6 @@ class DatasetPageParams(BaseModel):
     """
 
 
-class DatasetRecord(BaseModel):
-    """One committed Record of a Dataset, as a reader reads it (ADR 0103)."""
-
-    model_config = ConfigDict(
-        extra="allow",
-        arbitrary_types_allowed=True,
-    )
-    committed_at: PointInTime
-    """When it was committed."""
-    number: Annotated[int, Field(ge=0)]
-    """Its number in its Dataset, from 1, in commit order, with no gaps."""
-    provenance: RecordProvenance
-    """How it was obtained (ADR 0123's Provenance of a Record)."""
-    request_id: str
-    """The ID of the crawl request whose attempt committed it."""
-    url: str
-    """That crawl request's URL."""
-    value: Any
-    """The Record, as JSON; the program's schema parses it."""
-
-
-class DatasetSearchPage(BaseModel):
-    """
-    One page of `dataset.search`.
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    next: Annotated[int | None, Field(ge=0)] = None
-    """The next page's `after`; absent once no Record follows."""
-    records: list[DatasetRecord]
-    """The Records that hold every word, in number order."""
-
-
 class DeclaredLabel(BaseModel):
     """
     One Label of a [`CrawlDeclaration`]: as `crawl.start`'s `labels` declare
@@ -7844,6 +7791,76 @@ class DeclaredLabel(BaseModel):
     Its settings, nested by key, as a Label declared at the start takes
     them.
     """
+
+
+class RecordProvenance(BaseModel):
+    """How one committed Record was obtained."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    certificate_exception: CertificateExceptionMark | None = None
+    """
+    The exception of `tls.accept_invalid_certs` its document's host was
+    reached through; none where its certificate verified.
+    """
+    clean_up_rules: str | None = None
+    """
+    The digest, `sha256:<hex>`, of the Clean-up rules the Run holds to,
+    whose Run trace names their date and the release that applied them.
+    """
+    encoding: EncodingProvenance | None = None
+    """
+    The encoding the document was read in, and where it came from;
+    none for a request with no document.
+    """
+    origin: ResponseOrigin | None = None
+    """
+    The Response cache or Response recording that answered in place of
+    the network; none when the network did.
+    """
+    payment: PaymentMark | None = None
+    """
+    The payment of a Paid fetch of its page; none where nothing was
+    paid.
+    """
+    purpose: Purpose | None = None
+    """The Run's declared `site_preferences.purpose` (ADR 0016)."""
+    request_id: str
+    """The ID of the crawl request whose attempt produced it."""
+    robots_txt: RobotsTxtMark | None = None
+    """
+    `ignored` when its page was fetched while
+    `site_preferences.respect_robots_txt` was off and
+    `site_preferences.mark_robots_txt_ignored` on, from a URL its
+    origin's robots.txt disallows, so a result taken against a site's
+    stated preferences can be found and removed; none otherwise.
+    """
+    site_preferences: ResponseSitePreferences | None = None
+    """
+    The HTTP response-header Site preferences (`Content-Usage` and
+    `tdm-reservation`) observed on its page's response; none where neither
+    header declared a valid preference (ADRs 0016 and 0086).
+    """
+    tier: TierProvenance | None = None
+    """
+    The tier that fetched that request's document, and how it was
+    chosen; none where no document was fetched.
+    """
+    unread_fields: list[UnreadField] | None = None
+    """
+    Each field of this Record's extract that the page did not give, null
+    in the Record, with why; absent where every field was read.
+    """
+    value_transforms: list[TransformProvenance] | None = []
+    """
+    Each Value transform attempted for the fields of this Record's
+    extract, in the order read; empty where the program parsed its own
+    values.
+    """
+    wall: WallMarker | None = None
+    """The Wall its page was read past; none where no Wall was met."""
 
 
 class RunAddSeedParams(BaseModel):
@@ -8272,9 +8289,30 @@ class CrawlStartParams(BaseModel):
     """
 
 
-class DatasetPage(BaseModel):
+class DatasetRecord(BaseModel):
+    """One committed Record of a Dataset, as a reader reads it (ADR 0103)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    committed_at: PointInTime
+    """When it was committed."""
+    number: Annotated[int, Field(ge=0)]
+    """Its number in its Dataset, from 1, in commit order, with no gaps."""
+    provenance: RecordProvenance
+    """How it was obtained (ADR 0123's Provenance of a Record)."""
+    request_id: str
+    """The ID of the crawl request whose attempt committed it."""
+    url: str
+    """That crawl request's URL."""
+    value: Any
+    """The Record, as JSON; the program's schema parses it."""
+
+
+class DatasetSearchPage(BaseModel):
     """
-    One page of `dataset.page`.
+    One page of `dataset.search`.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -8285,12 +8323,7 @@ class DatasetPage(BaseModel):
     next: Annotated[int | None, Field(ge=0)] = None
     """The next page's `after`; absent once no Record follows."""
     records: list[DatasetRecord]
-    """The Records, in the page's order."""
-    through: Annotated[int, Field(ge=0)]
-    """
-    The number of the last Record committed when the first page was
-    read: the next page's `through`.
-    """
+    """The Records that hold every word, in number order."""
 
 
 class RunCompareQualityResult(BaseModel):
@@ -8330,3 +8363,24 @@ class RunCompareQualityResult(BaseModel):
     """Reasons conclusions were suppressed, empty when not suppressed."""
     window: Annotated[int, Field(ge=0)]
     """Effective bounded history window applied."""
+
+
+class DatasetPage(BaseModel):
+    """
+    One page of `dataset.page`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    next: Annotated[int | None, Field(ge=0)] = None
+    """The next page's `after`; absent once no Record follows."""
+    records: list[DatasetRecord]
+    """The Records, in the page's order."""
+    through: Annotated[int, Field(ge=0)]
+    """
+    The number of the last Record committed when the first page was
+    read: the next page's `through`.
+    """

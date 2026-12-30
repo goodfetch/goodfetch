@@ -1,9 +1,9 @@
 //! Demand-for-payment classification (`payment_required`, ADRs 0045 and 0088;
-//! ticket #712): classifies HTTP `402 Payment Required` (when no static rule
-//! in `rules` matched first) and paywall redirects (such as `TollBit`'s HTTP 3xx
-//! redirect to `tollbit.<domain>` or `*.tollbit.com`) purely from the
-//! `PageResponse` metadata, adding zero document reads and zero compilations on
-//! Shared path C4 (ADR 0140).
+//! ticket #712): classifies HTTP `402 Payment Required` and paywall redirects
+//! (such as `TollBit`'s HTTP 3xx redirect to `tollbit.<domain>` or
+//! `*.tollbit.com`) purely from the `PageResponse` metadata before generic
+//! status-200 Challenge/CAPTCHA rules, adding zero document reads and zero
+//! compilations on Shared path C4 (ADR 0140).
 
 use goodfetch_page::Party;
 use goodfetch_page::blocks::Block;
@@ -319,5 +319,29 @@ mod tests {
             .map(|block| (block.cause, block.rule));
         assert_eq!(got, expected);
         assert!(markers(302).is_empty(), "302 must read no document markers");
+    }
+
+    #[rstest]
+    #[case::captcha_widget_on_tollbit_landing(
+        "<!DOCTYPE html><html><head><title>Verify</title></head><body><h1>Verify you are human</h1><div class=\"cf-turnstile\" data-sitekey=\"test\"></div></body></html>"
+    )]
+    #[case::anubis_challenge_on_tollbit_landing(
+        "<!DOCTYPE html><html><head><title>Making sure you're not a bot!</title><script src=\"/.within.website/x/cmd/anubis/static/js/main.mjs\"></script></head><body><h1>Making sure you're not a bot!</h1><p>Solving proof-of-work challenge...</p></body></html>"
+    )]
+    fn paywall_redirect_beats_status_200_challenge_and_captcha_markers(#[case] markup: &str) {
+        let resp = response(
+            "https://tollbit.publisher.test/articles/1",
+            200,
+            &[],
+            vec![http_hop("https://publisher.test/articles/1", 302)],
+        );
+        let got = Detector
+            .classify(&resp, Party::Site, markup)
+            .map(|block| (block.cause, block.rule));
+        assert_eq!(
+            got,
+            Some((BlockCause::PaymentRequired, PAYWALL_REDIRECT_RULE)),
+            "302 -> tollbit.<domain> landing on a 200 Challenge/CAPTCHA page must classify as payment_required (ADR 0045)"
+        );
     }
 }

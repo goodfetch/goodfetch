@@ -79,7 +79,6 @@ async def excluded_async_calls_fail_typecheck(
     """Excluded shortcuts, query timeouts, bad roles, and keyboard secrets fail."""
     await page.click("#go")  # type: ignore[attr-defined]
     await page.fill("#email", "a@example.com")  # type: ignore[attr-defined]
-    await page.wait_for_timeout(100)  # type: ignore[attr-defined]
     page.get_by_role("not-a-role")  # type: ignore[arg-type]
 
     await locator.is_visible(timeout=1_000)  # type: ignore[call-arg]
@@ -89,13 +88,13 @@ async def excluded_async_calls_fail_typecheck(
 
     await page.keyboard.type(secret("password"))  # type: ignore[arg-type]
     await page.keyboard.insert_text(secret("password"))  # type: ignore[arg-type]
+    await page.wait_for_timeout(100)  # type: ignore[arg-type]
 
 
 def excluded_sync_calls_fail_typecheck(page: Page, locator: Locator) -> None:
     """Sync API enforces the same compile-time exclusions."""
     page.click("#go")  # type: ignore[attr-defined]
     page.fill("#email", "a@example.com")  # type: ignore[attr-defined]
-    page.wait_for_timeout(100)  # type: ignore[attr-defined]
     page.get_by_role("not-a-role")  # type: ignore[arg-type]
 
     locator.is_visible(timeout=1_000)  # type: ignore[call-arg]
@@ -105,3 +104,4 @@ def excluded_sync_calls_fail_typecheck(page: Page, locator: Locator) -> None:
 
     page.keyboard.type(secret("password"))  # type: ignore[arg-type]
     page.keyboard.insert_text(secret("password"))  # type: ignore[arg-type]
+    page.wait_for_timeout(100)  # type: ignore[arg-type]

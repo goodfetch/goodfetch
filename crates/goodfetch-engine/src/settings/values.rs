@@ -92,6 +92,38 @@ impl Values {
         Ok(values)
     }
 
+    /// Applies validated top-level `clear` keys as explicit `Value::Null`
+    /// entries after `[settings]` has been parsed, rejecting any key that is
+    /// already set in `[settings]` under any quoting or nesting form.
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when a cleared key is already set in `[settings]` or
+    /// is not clearable, and, outside configuration, `not_in_product` for a
+    /// key `engine` lacks.
+    pub(super) fn apply_clear(
+        &mut self,
+        layer: SettingsLayer,
+        cleared: &[Key],
+        engine: Product,
+        skip_other_product: bool,
+    ) -> Result<(), SettingsError> {
+        for &key in cleared {
+            let name = key.setting.name;
+            if self.value(name).is_some() {
+                return Err(SettingsError::Invalid {
+                    key: name.to_owned(),
+                    layer: Some(layer),
+                    reason: format!(
+                        "`{name}` cannot be both set in `[settings]` and listed in `clear`"
+                    ),
+                });
+            }
+            leaf(layer, key, &Value::Null, engine, skip_other_product, self)?;
+        }
+        Ok(())
+    }
+
     /// Reads `nested` at `layer` for `product`, setting aside any key or
     /// value part that only a wider Product honours instead of refusing it
     /// with `not_in_product`, while keeping `layer` on any `setting_unknown`
@@ -753,4 +785,15 @@ pub(crate) fn by_entry(setting: &Setting) -> bool {
     setting.name == SECRETS_PLACEHOLDERS.name
         || setting.name == CODE_SOURCES.name
         || setting.name == PLUGINS.name
+}
+
+/// The catalog's setting named `name`, for a name read from a layer's
+/// values or a request; code that knows its key names the constant.
+pub fn setting(name: &str) -> Option<&'static Setting> {
+    keys::find(name).map(|found| found.setting)
+}
+
+/// The smallest Product that honours the setting named `name`.
+pub(super) fn setting_product(name: &str) -> Product {
+    keys::find(name).map_or(Product::Collie, |found| found.product)
 }

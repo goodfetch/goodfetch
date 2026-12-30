@@ -19,6 +19,14 @@ use super::{CdpPage, TargetSession};
 /// CSS clipping ancestors and its owning viewport (ADR 0048; #4925).
 const FRAME_OWNER_RECT: &str = include_str!("frame_owner_rect.js");
 
+/// Whether measuring a frame owner element's viewport origin scrolls it into
+/// view first.
+#[derive(Clone, Copy)]
+enum OwnerScroll {
+    IntoView,
+    NoScroll,
+}
+
 /// Clipped rectangle projected from a nested child frame into its parent
 /// document's viewport coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,13 +189,6 @@ impl CdpPage {
             .map(|(context, _)| context)
     }
 
-    /// Forgets a stale guard world `context` kept for the page's main frame.
-    pub(crate) fn forget_main_guard_world(&self, context: i64) {
-        self.page
-            .worlds()
-            .forget_main_guard(self.page.main_frame(), context);
-    }
-
     /// Returns the guard's isolated world in the current document of `frame`
     /// on `session`, reusing the context kept in [`PageWorlds`] or coalescing
     /// with any in-flight creation so `consent::begin`, `recovery::detect`,
@@ -279,7 +280,31 @@ impl CdpPage {
     /// When the frame or its owner went.
     pub(crate) async fn frame_owner_origin(
         &self,
+        target: (&TargetSession, &str),
+    ) -> Result<(f64, f64), NotTaken> {
+        self.frame_owner_origin_with(target, OwnerScroll::IntoView)
+            .await
+    }
+
+    /// Where the content box of `frame`'s owner element, on `session`, its
+    /// parent's target, starts in the parent's viewport, without scrolling the
+    /// owner into view (ADR 0121: reads never scroll).
+    ///
+    /// # Errors
+    ///
+    /// When the frame or its owner went.
+    pub(crate) async fn frame_owner_origin_no_scroll(
+        &self,
+        target: (&TargetSession, &str),
+    ) -> Result<(f64, f64), NotTaken> {
+        self.frame_owner_origin_with(target, OwnerScroll::NoScroll)
+            .await
+    }
+
+    async fn frame_owner_origin_with(
+        &self,
         (session, frame): (&TargetSession, &str),
+        scroll: OwnerScroll,
     ) -> Result<(f64, f64), NotTaken> {
         let owner = self
             .page
@@ -290,18 +315,20 @@ impl CdpPage {
                 },
             )
             .await?;
-        let _ = self
-            .page
-            .command_on(
-                session,
-                &dom::ScrollIntoViewIfNeededParams {
-                    node_id: None,
-                    backend_node_id: Some(owner.backend_node_id),
-                    object_id: None,
-                    rect: None,
-                },
-            )
-            .await;
+        if matches!(scroll, OwnerScroll::IntoView) {
+            let _ = self
+                .page
+                .command_on(
+                    session,
+                    &dom::ScrollIntoViewIfNeededParams {
+                        node_id: None,
+                        backend_node_id: Some(owner.backend_node_id),
+                        object_id: None,
+                        rect: None,
+                    },
+                )
+                .await;
+        }
         let model = self
             .page
             .command_on(

@@ -50,6 +50,42 @@ pub enum UrlMatcher {
     },
 }
 
+impl UrlMatcher {
+    /// Matches URLs against the glob `pattern`.
+    #[must_use]
+    pub fn glob(pattern: impl Into<String>) -> Self {
+        Self::Glob {
+            pattern: pattern.into(),
+        }
+    }
+
+    /// Matches URLs containing the Rust regular expression `pattern`.
+    #[must_use]
+    pub fn regex(pattern: impl Into<String>) -> Self {
+        Self::Regex {
+            pattern: pattern.into(),
+        }
+    }
+}
+
+impl From<&str> for UrlMatcher {
+    fn from(pattern: &str) -> Self {
+        Self::glob(pattern)
+    }
+}
+
+impl From<String> for UrlMatcher {
+    fn from(pattern: String) -> Self {
+        Self::glob(pattern)
+    }
+}
+
+impl From<&String> for UrlMatcher {
+    fn from(pattern: &String) -> Self {
+        Self::glob(pattern)
+    }
+}
+
 /// What `page.route` takes: the page, and the URLs whose requests its
 /// handler answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -286,6 +322,8 @@ pub enum PageHandler {
     Route,
     /// A dialog handler.
     Dialog,
+    /// A locator handler registered with `page.add_locator_handler`.
+    Locator,
 }
 
 /// What `page_handler_failed` details.
@@ -295,7 +333,7 @@ pub struct PageHandlerFailedDetails {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub handler: PageHandler,
     /// The URL of the request it was answering, or of the document whose
-    /// dialog it was answering.
+    /// dialog or locator handler it was answering.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub url: String,
     /// What its failure said.
@@ -314,7 +352,7 @@ pub struct RouteAlreadyHandledDetails {
 /// A handler the program gave a page failed (ADRs 0081 and 0085).
 pub const PAGE_HANDLER_FAILED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "page_handler_failed",
-    description: "A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed. Raised by the call that waited on that request, such as the `goto` whose document it was, or by the call the dialog blocked, or else by the next call on its page. The details name the handler, the URL of the request or of the dialog's document, and what the failure said.",
+    description: "A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed; a locator handler failed the guarded action it interrupted and stayed registered. Raised by the call that waited on that request, such as the `goto` whose document it was, by the call the dialog blocked, by the guarded action the locator handler interrupted, or else by the next call on its page. The details name the handler, the URL of the request or of the page's document, and what the failure said.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,

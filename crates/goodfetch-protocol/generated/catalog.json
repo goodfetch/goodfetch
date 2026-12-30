@@ -862,6 +862,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The browser download failed, was cancelled, or was interrupted before completing, so no complete file is kept with the Run. `download.save_as` raises this without writing to the destination path.",
+      "details": {
+        "$ref": "#/$defs/DownloadFailedDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "download_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.",
       "details": {
         "$ref": "#/$defs/EdgeHandlersUnsupportedDetails"
@@ -1763,7 +1776,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed. Raised by the call that waited on that request, such as the `goto` whose document it was, or by the call the dialog blocked, or else by the next call on its page. The details name the handler, the URL of the request or of the dialog's document, and what the failure said.",
+      "description": "A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed; a locator handler failed the guarded action it interrupted and stayed registered. Raised by the call that waited on that request, such as the `goto` whose document it was, by the call the dialog blocked, by the guarded action the locator handler interrupted, or else by the next call on its page. The details name the handler, the URL of the request or of the page's document, and what the failure said.",
       "details": {
         "$ref": "#/$defs/PageHandlerFailedDetails"
       },
@@ -2383,6 +2396,16 @@
       "group": "refused",
       "json_rpc_class": -32002,
       "name": "remote_debugging_disabled_by_policy",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A call to a removed tombstone, such as `waitForTimeout` / `wait_for_timeout`: it does nothing and is never sent. Its `fix` names the app-state waits and the host's own timer.",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "removed",
       "product": "collie",
       "retryable": false
     },
@@ -3520,7 +3543,7 @@
       "arrived_in": "0.1",
       "class": "lossless",
       "deprecated": null,
-      "description": "A navigation of the page reached a file the browser downloads instead of showing, such as a PDF: the navigation answers no response and the page keeps its document. Names the page, the file's URL and the name the browser suggests.",
+      "description": "A navigation, action, or external library on a Lent page started a download the engine keeps with the Run: names the page, its Run-scoped Download ID, the file's URL and the name the browser suggests. Sent on each `page.on` call that listens to `download`, and published on the Run's event stream when a navigation turns into a download or a Lent page completes one.",
       "name": "page.download",
       "payload": {
         "$ref": "#/$defs/PageDownload"
@@ -3967,6 +3990,20 @@
     {
       "arrived_in": "0.1",
       "deprecated": null,
+      "description": "Asks a registered locator handler to clear its visible overlay before an attempt of a guarded action; the interrupted action yields the page's Gesture turn while this request runs so the handler's own clicks never deadlock. A failure reply fails the interrupted action with `page_handler_failed` while the handler stays registered.",
+      "name": "locator_handler.handle",
+      "params": {
+        "$ref": "#/$defs/LocatorHandlerHandleParams"
+      },
+      "product": "collie",
+      "result": {
+        "$ref": "#/$defs/LocatorHandlerHandled"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "deprecated": null,
       "description": "Asks a route's handler to answer one request its URL pattern matched, named by its `route_id`, with `route.continue`, `route.fulfill`, `route.abort`, `route.fallback`, or `route.fetch` then `route.fulfill`. The handler replies once it ends: a request it did not answer falls back. A failure reply aborts the request unless it was answered, removes the route and raises `page_handler_failed`.",
       "name": "route.handle",
       "params": {
@@ -4211,6 +4248,7 @@
             "charset_refetches",
             "check_commands",
             "click_commands",
+            "click_to_enqueue_commands",
             "commands",
             "compilations",
             "configuration_reads",
@@ -4244,6 +4282,7 @@
             "host_cache_bytes",
             "host_cache_entries",
             "human_input_commands",
+            "human_typing_commands",
             "in_flight_serializations",
             "invariant_reads",
             "locale_form_builds",
@@ -5644,7 +5683,7 @@
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
+      "description": "Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. A download that failed or was cancelled raises `download_failed` without writing to the path. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: \"uncertain\"`.",
       "events": [],
       "kind": "round_trip",
       "name": "download.save_as",
@@ -6204,6 +6243,44 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
+      "description": "Answers immediately, without waiting, with `HTMLElement.innerText` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).",
+      "events": [],
+      "kind": "query",
+      "name": "locator.all_inner_texts",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorStrings"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers immediately, without waiting, with `Node.textContent` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).",
+      "events": [],
+      "kind": "query",
+      "name": "locator.all_text_contents",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorStrings"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
       "description": "Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: \"default\"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).",
       "events": [],
       "kind": "round_trip",
@@ -6234,6 +6311,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the viewport bounding box (`x`, `y`, `width`, `height`) of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the element is not rendered or has no box (ADR 0085). A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.bounding_box",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorBoundingBox"
       },
       "stability": "experimental"
     },
@@ -6356,6 +6452,25 @@
       "cancellable": true,
       "class": "effect",
       "deprecated": null,
+      "description": "Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.evaluate",
+      "params": {
+        "$ref": "#/$defs/LocatorEvaluateParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/Evaluated"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
       "description": "Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.",
       "events": [],
       "kind": "round_trip",
@@ -6411,6 +6526,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads attribute `name` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the attribute is absent (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when no element matches. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.get_attribute",
+      "params": {
+        "$ref": "#/$defs/LocatorAttributeParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorOptionalString"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).",
@@ -6424,6 +6558,139 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/Acted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads `Element.innerHTML` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.inner_html",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorString"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads `HTMLElement.innerText` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.inner_text",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorString"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads the current `.value` of the `<input>`, `<textarea>`, or `<select>` element the locator matches (following a `<label>` to its control) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on any other element kind. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.input_value",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorString"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers whether the checkbox, radio input, or ARIA checkable element the locator matches (following a `<label>` to its control) is checked in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on a non-checkable element. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.is_checked",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorBool"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers whether the element the locator matches (following a `<label>` to its control) is disabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.is_disabled",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorBool"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers whether the element the locator matches (following a `<label>` to its control) is editable (enabled and non-read-only text/picked input, textarea, or contenteditable) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.is_editable",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorBool"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Answers whether the element the locator matches (following a `<label>` to its control) is enabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.is_enabled",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorBool"
       },
       "stability": "experimental"
     },
@@ -6639,6 +6906,25 @@
     {
       "arrived_in": "0.1",
       "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads `Node.textContent` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "locator.text_content",
+      "params": {
+        "$ref": "#/$defs/LocatorQueryParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorOptionalString"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
       "class": "effect",
       "deprecated": null,
       "description": "Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).",
@@ -6660,7 +6946,7 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
-      "description": "Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.",
+      "description": "Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.",
       "events": [],
       "kind": "waiter",
       "name": "locator.wait_for",
@@ -6890,6 +7176,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/InitScriptEnded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Registers a locator handler on the page, armed when the call arrives: Playwright's `page.addLocatorHandler`. The call stays in flight; before each attempt of a guarded action, when `locator` is visible, the guard yields the page's Gesture turn and sends `locator_handler.handle` to the program, then takes its turn again and waits for `locator` to become hidden unless `no_wait_after` is true. Handlers run one at a time, their own actions trigger none, and their time counts toward the action's deadline. A failure reply fails the interrupted action with `page_handler_failed` while keeping the handler registered. Cancelling the call removes the handler; when `times` is given, the handler removes itself after that many successful runs.",
+      "events": [],
+      "kind": "sequence",
+      "name": "page.add_locator_handler",
+      "params": {
+        "$ref": "#/$defs/PageAddLocatorHandlerParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LocatorHandlerEnded"
       },
       "stability": "experimental"
     },
@@ -8147,6 +8452,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/RunDiscarded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Lists a Run's Downloads in bounded pages by stable position, recovering Download IDs, states, known sizes and SHA-256 digests after missed events, Page closure or Checkpoint restoration without copying file bytes. Snapshots `upper_bound` on the first page so concurrent additions do not duplicate or shift later pages; rechecks caller authority on every page.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.downloads",
+      "params": {
+        "$ref": "#/$defs/RunDownloadsParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/RunDownloadsResult"
       },
       "stability": "experimental"
     },
@@ -22505,6 +22829,36 @@
             "type": "object"
           }
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": [],
+      "deprecated": null,
+      "description": "URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.",
+      "fixed_for_run": false,
+      "name": "session.warm_up.urls",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "items": {
+          "description": "An `http://` or `https://` URL browsed in order when a Session opens.",
+          "pattern": "^https?://(?:[^/?#\\s@\\\\]+@)?(?:\\[[0-9A-Fa-f:.]+\\]|[^/?#\\s:@\\[\\]\\\\]+)(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$",
+          "type": "string"
+        },
+        "type": "array"
       },
       "weakening": null,
       "weakens": false

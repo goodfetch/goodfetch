@@ -37,10 +37,11 @@ pub(crate) use crate::consent_walls::VerdictWait;
 use crate::consent_walls::Walls;
 use crate::dialogs::PageDialogs;
 use crate::errors::{page_closed, page_panicked};
-use crate::gesture_order::{GestureOrder, GestureTurn};
+use crate::gesture_order::{GestureOrder, GestureTurn, TurnPriority};
 use crate::hiding::Hiding;
 use crate::init_scripts::InitScripts;
 use crate::interception::PageInterception;
+use crate::locator_handlers::PageLocatorHandlers;
 use crate::page_events::PageEvents;
 use crate::page_reads::{Reads, Turn};
 use crate::page_worlds::PageWorlds;
@@ -139,6 +140,8 @@ struct RequestPart {
     events: PageEvents,
     /// Its dialog handlers, and the failure one left.
     dialogs: PageDialogs,
+    /// Its locator handlers (`page.add_locator_handler`, ADR 0085).
+    locator_handlers: PageLocatorHandlers,
     /// Its init scripts, with how many are on their way in or out.
     init_scripts: InitScripts,
     /// Its side of the interception: its Routes, its Filter lists' state,
@@ -372,6 +375,7 @@ impl RequestPart {
     fn replace_request(&self, next: PageId) {
         self.events.replace_request(&self.page_id, next);
         self.dialogs.replace_request();
+        self.locator_handlers.replace_request();
         self.init_scripts.replace_request();
         self.interception.replace_request();
         self.recovery.reset();
@@ -385,8 +389,8 @@ impl RequestPart {
 
 /// One thing asked of a Page's owner, with where its answer goes.
 enum Ask {
-    /// A Gesture's turn.
-    Turn(oneshot::Sender<GestureTurn>),
+    /// A Gesture's turn with its scheduling priority.
+    Turn(oneshot::Sender<GestureTurn>, TurnPriority),
     /// A call's reads, granted from the owner actor's held CDP handle.
     Read(oneshot::Sender<Reads>),
     /// Work that waits on the browser, such as a navigation, started as one
@@ -422,6 +426,9 @@ impl PageOwner {
     ) -> Self {
         let worlds = start.cdp.worlds().clone();
         let actor_cdp = start.cdp.clone();
+        let locator_handlers =
+            PageLocatorHandlers::new(start.page_id.subscribe(), start.tasks.owner().state_owner());
+        let order = order.with_handler_epoch(locator_handlers.epoch_watch());
         let parts = PageParts {
             browser: BrowserPagePart {
                 cdp: start.cdp,
@@ -433,6 +440,7 @@ impl PageOwner {
                 page_id: start.page_id,
                 events: start.events,
                 dialogs: start.dialogs,
+                locator_handlers,
                 init_scripts: start.init_scripts,
                 interception: start.interception,
                 recovery: PageRecovery::default(),
@@ -482,6 +490,7 @@ impl PageOwner {
         self.parts.browser.walls.new_document();
         self.parts.request.events.clear_for_release();
         self.parts.request.dialogs.replace_request();
+        self.parts.request.locator_handlers.replace_request();
         self.parts.request.interception.replace_request();
         self.parts.request.recovery.reset();
         self.parts.request.challenge.reset();
@@ -514,6 +523,7 @@ impl PageOwner {
         self.parts.browser.walls.close();
         self.parts.request.events.close();
         self.parts.request.dialogs.close();
+        self.parts.request.locator_handlers.close();
         self.parts.request.interception.close();
     }
 
@@ -620,7 +630,7 @@ impl PageOwner {
         }
     }
 
-    /// Waits for a Guard Gesture's turn on the Page, in arrival order, bundled
+    /// Waits for a Guard Gesture's turn on the Page with `priority`, bundled
     /// with the owner-held CDP handle and worlds (ADR 0085, ADR 0146). One
     /// round trip to the owner, counted on `C3.owner_round_trips`.
     ///
@@ -632,14 +642,41 @@ impl PageOwner {
     /// # Cancel safety
     ///
     /// Dropping the future gives up the place in the order.
-    pub(crate) async fn guard_turn(&self, operation: &'static str) -> Result<Turn, CallError> {
-        let turn_guard = self.turn().await?;
+    pub(crate) async fn guard_turn_with(
+        &self,
+        operation: &'static str,
+        priority: TurnPriority,
+    ) -> Result<Turn, CallError> {
+        let turn_guard = self.turn_with(priority).await?;
         Ok(Turn::granted(
             self.parts.browser.cdp.clone(),
             self.parts.browser.worlds.clone(),
             operation,
             turn_guard,
         ))
+    }
+
+    /// Waits for a Guard Gesture's turn on the Page, carrying the
+    /// locator-handler epoch sampled on wire arrival (ADR 0085).
+    pub(crate) async fn guard_turn_at(
+        &self,
+        operation: &'static str,
+        arrival_epoch: u64,
+    ) -> Result<Turn, CallError> {
+        self.guard_turn_with(operation, TurnPriority::Normal { arrival_epoch })
+            .await
+    }
+
+    /// Re-acquires a Guard Gesture's turn after its locator handler returns
+    /// while `active_epoch` is still active, prioritized ahead of normal
+    /// waiters in the same epoch (ADR 0085).
+    pub(crate) async fn resume_handler_turn(
+        &self,
+        operation: &'static str,
+        active_epoch: u64,
+    ) -> Result<Turn, CallError> {
+        self.guard_turn_with(operation, TurnPriority::HandlerResume { active_epoch })
+            .await
     }
 
     /// Runs `work`, one of the Page's navigations, as a task of the owner,
@@ -678,8 +715,8 @@ impl PageOwner {
         }
     }
 
-    /// Waits for a Gesture's turn on the Page, in arrival order. One round
-    /// trip to the owner, counted on `C3.owner_round_trips`.
+    /// Waits for a Gesture's turn on the Page with `priority`. One round trip
+    /// to the owner, counted on `C3.owner_round_trips`.
     ///
     /// # Errors
     ///
@@ -689,16 +726,22 @@ impl PageOwner {
     /// # Cancel safety
     ///
     /// Dropping the future gives up the place in the order.
-    pub(crate) async fn turn(&self) -> Result<GestureTurn, CallError> {
+    pub(crate) async fn turn_with(&self, priority: TurnPriority) -> Result<GestureTurn, CallError> {
         self.work.count(Row::ActionOwnerRoundTrips);
         let (answer, answered) = oneshot::channel();
-        if self.asks.send(Ask::Turn(answer)).await.is_err() {
+        if self.asks.send(Ask::Turn(answer, priority)).await.is_err() {
             return Err(self.gone().await);
         }
         match answered.await {
             Ok(turn) => Ok(turn),
             Err(_) => Err(self.gone().await),
         }
+    }
+
+    /// Waits for a Gesture's turn on the Page, carrying the locator-handler
+    /// epoch sampled on wire arrival (ADR 0085).
+    pub(crate) async fn turn_at(&self, arrival_epoch: u64) -> Result<GestureTurn, CallError> {
+        self.turn_with(TurnPriority::Normal { arrival_epoch }).await
     }
 
     /// Waits until a panic of one of its tasks closed it, and answers the
@@ -760,7 +803,7 @@ async fn serve(
             () = owner.cancelled() => break,
             () = order.changed() => {}
             ask = mailbox.recv() => match ask {
-                Some(Ask::Turn(answer)) => order.ask(answer),
+                Some(Ask::Turn(answer, priority)) => order.ask(answer, priority),
                 Some(Ask::Read(answer)) => {
                     // Its caller may have given up the ask.
                     let _ = answer.send(Reads::of(cdp.clone()));

@@ -731,3 +731,493 @@ fn borrowed_browser_closes_connection_before_releasing_provider_permit(#[case] p
         engine.await;
     });
 }
+
+/// `CdpPage::stop_subresources()` must still send `Page.stopLoading` and
+/// `Network.setBlockedURLs(["*"])` when the page's attempt lease has ended,
+/// and must time out at `timeout.navigation` rather than stalling indefinitely
+/// if the renderer wedges on `Network.setBlockedURLs` (#689, issue 1636).
+#[tokio::test(start_paused = true)]
+async fn stop_subresources_runs_when_lease_ended_and_bounds_wedged_renderer() {
+    use goodfetch_engine::CallError;
+    use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+    use goodfetch_protocol::connection::{CancelledBy, ClosedValue};
+    use goodfetch_protocol::settings::TIMEOUT_NAVIGATION;
+
+    use crate::page_value::{
+        Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, PageValue,
+        Permit, Sending,
+    };
+
+    #[derive(Debug)]
+    struct AllowGate;
+    impl NavigationGate for AllowGate {
+        fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+            Box::pin(std::future::ready(Ok(Permit::unlimited())))
+        }
+        fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+            Box::pin(std::future::ready(()))
+        }
+        fn judge_document<'a>(
+            &'a self,
+            _response: &'a DocumentResponse<'a>,
+        ) -> DocumentJudgment<'a> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn reads_document_body(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct ExpiredLease;
+    impl LeaseCheck for ExpiredLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Err(LeaseEnded::Lost)
+        }
+        fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+            crate::errors::cancelled(CancelledBy::Client, ClosedValue::Page)
+        }
+    }
+
+    // 1. Ended lease must NOT withhold Page.stopLoading or Network.setBlockedURLs.
+    {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let ((connection, driver), mut played) = replay::connected();
+        let page = PageDriver::played(connection)
+            .with_value(PageValue::new(AllowGate, ExpiredLease), clock);
+
+        let (_, (), (first, second)) = tokio::join!(
+            driver.run(),
+            async {
+                CdpPage::of(&page).stop_subresources().await;
+                drop(page);
+            },
+            async {
+                let first = tokio::time::timeout(Duration::from_secs(2), played.command())
+                    .await
+                    .expect("stop_subresources must send Page.stopLoading despite ended lease");
+                played.send(&[replay::answer(&first, json!({}))]).await;
+                let second = tokio::time::timeout(Duration::from_secs(2), played.command())
+                    .await
+                    .expect(
+                        "stop_subresources must send Network.setBlockedURLs despite ended lease",
+                    );
+                played.send(&[replay::answer(&second, json!({}))]).await;
+                drop(played);
+                (first, second)
+            },
+        );
+        assert_eq!(first["method"], json!("Page.stopLoading"));
+        assert_eq!(second["method"], json!("Network.setBlockedURLs"));
+        assert_eq!(second["params"]["urls"], json!(["*"]));
+    }
+
+    // 2. Wedged Network.setBlockedURLs must time out at timeout.navigation instead of hanging.
+    {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let ((connection, driver), mut played) = replay::connected();
+        let page = PageDriver::played(connection)
+            .with_value(PageValue::new(AllowGate, ExpiredLease), clock);
+        let started = tokio::time::Instant::now();
+        let expected_limit =
+            goodfetch_engine::deadline::Deadline::declared(&TIMEOUT_NAVIGATION).duration();
+
+        let server = async move {
+            let stop = played.command().await;
+            assert_eq!(stop["method"], json!("Page.stopLoading"));
+            played.send(&[replay::answer(&stop, json!({}))]).await;
+            let block = played.command().await;
+            assert_eq!(block["method"], json!("Network.setBlockedURLs"));
+            // Renderer wedges and never answers Network.setBlockedURLs.
+            played.hold().await;
+        };
+
+        let cdp_page = CdpPage::of(&page);
+        tokio::select! {
+            () = cdp_page.stop_subresources() => {}
+            _ = driver.run() => unreachable!("driver exits only when dropped"),
+            () = server => unreachable!("server holds open"),
+            () = tokio::time::sleep(expected_limit + Duration::from_secs(5)) => {
+                panic!("stop_subresources stalled past navigation deadline ({expected_limit:?})");
+            }
+        }
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= expected_limit && elapsed <= expected_limit + Duration::from_secs(1),
+            "expected stop_subresources to time out at navigation deadline {expected_limit:?}, elapsed {elapsed:?}"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct ExpiredLease;
+
+impl goodfetch_engine::lease::LeaseCheck for ExpiredLease {
+    fn check(&self) -> Result<(), goodfetch_engine::lease::LeaseEnded> {
+        Err(goodfetch_engine::lease::LeaseEnded::Lost)
+    }
+
+    fn withheld(
+        &self,
+        _ended: goodfetch_engine::lease::LeaseEnded,
+        method: &str,
+    ) -> goodfetch_engine::CallError {
+        goodfetch_engine::CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+            format!("lease lost before {method}"),
+        )
+    }
+}
+
+#[derive(Debug)]
+struct NoopGate;
+
+impl crate::page_value::NavigationGate for NoopGate {
+    fn admit<'a>(
+        &'a self,
+        _navigation: &'a crate::page_value::Navigation,
+    ) -> crate::page_value::Admission<'a> {
+        Box::pin(std::future::ready(Ok(
+            crate::page_value::Permit::unlimited(),
+        )))
+    }
+
+    fn sending<'a>(&'a self, _url: &'a str) -> crate::page_value::Sending<'a> {
+        Box::pin(std::future::ready(()))
+    }
+
+    fn judge_document<'a>(
+        &'a self,
+        _response: &'a crate::page_value::DocumentResponse<'a>,
+    ) -> crate::page_value::DocumentJudgment<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn reads_document_body(&self) -> bool {
+        false
+    }
+}
+
+/// Verifies `enable_lent_downloads` and `restore_lent_downloads` across
+/// `HeadlessShell`, `Full`, `Borrowed` default context, `Borrowed` incognito
+/// (`explicit_non_default_context == true`), and a popup attached from
+/// borrowed incognito (`attach_popup` propagates `explicit_non_default_context`).
+#[tokio::test]
+async fn enable_and_restore_lent_downloads_context_and_behavior_matrix() {
+    use std::path::Path;
+
+    use super::{AttachedTarget, BrowserBuild, SessionEgress, SessionKey};
+
+    enum ContextKind {
+        LaunchedIsolated,
+        BorrowedDefault,
+        BorrowedIncognito,
+    }
+
+    struct Case {
+        name: &'static str,
+        context_kind: ContextKind,
+        build: BrowserBuild,
+        via_popup: bool,
+        keep_events_enabled: bool,
+        expected_context: Option<&'static str>,
+        expected_restore_behavior: &'static str,
+        expected_restore_events: bool,
+    }
+
+    let cases = [
+        Case {
+            name: "headless-shell-isolated",
+            context_kind: ContextKind::LaunchedIsolated,
+            build: BrowserBuild::HeadlessShell,
+            via_popup: false,
+            keep_events_enabled: false,
+            expected_context: Some("ctx-1"),
+            expected_restore_behavior: "deny",
+            expected_restore_events: true,
+        },
+        Case {
+            name: "full-launched-isolated-quiet",
+            context_kind: ContextKind::LaunchedIsolated,
+            build: BrowserBuild::Full,
+            via_popup: false,
+            keep_events_enabled: false,
+            expected_context: Some("ctx-1"),
+            expected_restore_behavior: "default",
+            expected_restore_events: false,
+        },
+        Case {
+            name: "full-launched-isolated-in-flight",
+            context_kind: ContextKind::LaunchedIsolated,
+            build: BrowserBuild::Full,
+            via_popup: false,
+            keep_events_enabled: true,
+            expected_context: Some("ctx-1"),
+            expected_restore_behavior: "default",
+            expected_restore_events: true,
+        },
+        Case {
+            name: "borrowed-default-context",
+            context_kind: ContextKind::BorrowedDefault,
+            build: BrowserBuild::Full,
+            via_popup: false,
+            keep_events_enabled: false,
+            expected_context: None,
+            expected_restore_behavior: "default",
+            expected_restore_events: false,
+        },
+        Case {
+            name: "borrowed-incognito-context",
+            context_kind: ContextKind::BorrowedIncognito,
+            build: BrowserBuild::Full,
+            via_popup: false,
+            keep_events_enabled: false,
+            expected_context: Some("ctx-incognito"),
+            expected_restore_behavior: "default",
+            expected_restore_events: false,
+        },
+        Case {
+            name: "borrowed-incognito-popup",
+            context_kind: ContextKind::BorrowedIncognito,
+            build: BrowserBuild::Full,
+            via_popup: true,
+            keep_events_enabled: false,
+            expected_context: Some("ctx-incognito"),
+            expected_restore_behavior: "default",
+            expected_restore_events: false,
+        },
+    ];
+
+    for case in cases {
+        let (launched, default_context, explicit_non_default) = match case.context_kind {
+            ContextKind::LaunchedIsolated => (true, false, false),
+            ContextKind::BorrowedDefault => (false, true, false),
+            ContextKind::BorrowedIncognito => (false, true, true),
+        };
+        let ((connection, driver), mut played) = replay::connected();
+        let mut browser = Browser::played(connection);
+        {
+            let shared = Arc::get_mut(&mut browser.shared).unwrap();
+            shared.launched = launched;
+            shared.build = case.build;
+            shared.default_context = default_context;
+        }
+        let ctx_name = case.expected_context.unwrap_or("ctx-default").to_owned();
+        let browser_id = browser.id();
+        let base_page = PageDriver::new(
+            browser,
+            TargetSession(replay::SESSION.to_owned()),
+            SessionEgress::default(),
+            ctx_name.clone(),
+            replay::FRAME.to_owned(),
+            SessionKey(0),
+            explicit_non_default,
+        );
+        let page = if case.via_popup {
+            let popup = base_page.attach_popup(AttachedTarget::played(
+                browser_id,
+                TargetSession("popup-sid".to_owned()),
+                ctx_name.clone(),
+                "popup-tid".to_owned(),
+            ));
+            drop(base_page);
+            popup
+        } else {
+            base_page
+        };
+        let call = crate::errors::Call::Action {
+            operation: "page.lend",
+        };
+        let staging = Path::new("/tmp/staging-case");
+
+        let (_, enable_res, (enable_cmd, restore_cmd)) = tokio::join!(
+            driver.run(),
+            async {
+                let res = page.enable_lent_downloads(staging, &call).await;
+                page.restore_lent_downloads(case.keep_events_enabled, Duration::from_secs(5))
+                    .await;
+                drop(page);
+                res
+            },
+            async {
+                let enable_cmd = played.command().await;
+                played.send(&[replay::answer(&enable_cmd, json!({}))]).await;
+                let restore_cmd = played.command().await;
+                played
+                    .send(&[replay::answer(&restore_cmd, json!({}))])
+                    .await;
+                (enable_cmd, restore_cmd)
+            },
+        );
+
+        enable_res.unwrap_or_else(|e| panic!("case {} enable failed: {e}", case.name));
+        assert_eq!(enable_cmd["method"], json!("Browser.setDownloadBehavior"));
+        assert_eq!(enable_cmd["params"]["behavior"], json!("allowAndName"));
+        assert_eq!(
+            enable_cmd["params"]["downloadPath"],
+            json!(staging.display().to_string())
+        );
+        assert_eq!(enable_cmd["params"]["eventsEnabled"], json!(true));
+        assert_eq!(
+            enable_cmd["params"]
+                .get("browserContextId")
+                .and_then(|v| v.as_str()),
+            case.expected_context,
+            "case {} enable browserContextId mismatch: {enable_cmd}",
+            case.name
+        );
+
+        assert_eq!(restore_cmd["method"], json!("Browser.setDownloadBehavior"));
+        assert_eq!(
+            restore_cmd["params"]["behavior"],
+            json!(case.expected_restore_behavior),
+            "case {} restore behavior mismatch: {restore_cmd}",
+            case.name
+        );
+        assert_eq!(
+            restore_cmd["params"]["eventsEnabled"],
+            json!(case.expected_restore_events),
+            "case {} restore eventsEnabled mismatch: {restore_cmd}",
+            case.name
+        );
+        assert!(
+            restore_cmd["params"].get("downloadPath").is_none(),
+            "case {} restore must omit downloadPath: {restore_cmd}",
+            case.name
+        );
+        assert_eq!(
+            restore_cmd["params"]
+                .get("browserContextId")
+                .and_then(|v| v.as_str()),
+            case.expected_context,
+            "case {} restore browserContextId mismatch: {restore_cmd}",
+            case.name
+        );
+    }
+}
+
+/// `frame_tree_contains_any` bypasses an expired attempt lease (unleased) and
+/// stops promptly at `limit` when the browser stalls `Page.getFrameTree` (#806).
+#[tokio::test(start_paused = true)]
+async fn frame_tree_contains_any_is_bounded_and_unleased() {
+    use std::collections::BTreeSet;
+
+    // 1. With an expired lease installed, `frame_tree_contains_any` still
+    //    succeeds instead of failing with `Failure::Withheld`.
+    {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let ((connection, driver), mut played) = replay::connected();
+        let browser = Browser::played(connection).with_clock(clock);
+        let page = PageDriver::new(
+            browser,
+            TargetSession(replay::SESSION.to_owned()),
+            super::SessionEgress::default(),
+            "ctx-1".to_owned(),
+            replay::FRAME.to_owned(),
+            super::SessionKey(0),
+            false,
+        )
+        .with_value(
+            crate::page_value::PageValue::new(NoopGate, ExpiredLease),
+            clock,
+        );
+        let candidates = BTreeSet::from(["child-frame-1".to_owned()]);
+
+        let (_, (hit, discovered), ()) = tokio::join!(
+            driver.run(),
+            async {
+                let sessions = [page.main_document_key().0];
+                let res = page
+                    .probe_frame_trees(&sessions, &candidates, Duration::from_secs(2))
+                    .await;
+                drop(page);
+                res
+            },
+            async {
+                let cmd = played.command().await;
+                assert_eq!(cmd["method"], json!("Page.getFrameTree"));
+                played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({
+                            "frameTree": {
+                                "frame": {
+                                    "id": replay::FRAME,
+                                    "loaderId": "l1",
+                                    "url": "https://example.test/",
+                                    "domainAndRegistry": "example.test",
+                                    "securityOrigin": "https://example.test",
+                                    "mimeType": "text/html",
+                                    "secureContextType": "Secure",
+                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                    "gatedAPIFeatures": [],
+                                },
+                                "childFrames": [{
+                                    "frame": {
+                                        "id": "child-frame-1",
+                                        "parentId": replay::FRAME,
+                                        "loaderId": "l2",
+                                        "url": "https://example.test/sub",
+                                        "domainAndRegistry": "example.test",
+                                        "securityOrigin": "https://example.test",
+                                        "mimeType": "text/html",
+                                        "secureContextType": "Secure",
+                                        "crossOriginIsolatedContextType": "NotIsolated",
+                                        "gatedAPIFeatures": [],
+                                    }
+                                }]
+                            }
+                        }),
+                    )])
+                    .await;
+            },
+        );
+        assert!(
+            hit,
+            "expired lease must not withhold frame_tree_contains_any"
+        );
+        assert!(discovered.contains(&"child-frame-1".to_owned()));
+    }
+
+    // 2. When the browser withholds `Page.getFrameTree` forever, returns
+    //    `(false, [])` promptly at `limit` on the paused clock.
+    {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let ((connection, driver), mut played) = replay::connected();
+        let browser = Browser::played(connection).with_clock(clock);
+        let page = PageDriver::new(
+            browser,
+            TargetSession(replay::SESSION.to_owned()),
+            super::SessionEgress::default(),
+            "ctx-1".to_owned(),
+            replay::FRAME.to_owned(),
+            super::SessionKey(0),
+            false,
+        );
+        let candidates = BTreeSet::from(["missing-frame".to_owned()]);
+        let limit = Duration::from_secs(2);
+        let started = clock.now();
+
+        let server = async move {
+            let cmd = played.command().await;
+            assert_eq!(cmd["method"], json!("Page.getFrameTree"));
+            played.hold().await;
+        };
+
+        let sessions = [page.main_document_key().0];
+        let (hit, discovered) = tokio::select! {
+            res = page.probe_frame_trees(&sessions, &candidates, limit) => res,
+            _ = driver.run() => unreachable!("driver exits only when dropped"),
+            () = server => unreachable!("server holds open"),
+        };
+
+        let elapsed = clock.now().saturating_duration_since(started);
+        assert!(!hit);
+        assert_eq!(discovered, Vec::<String>::new());
+        assert!(
+            elapsed <= limit + Duration::from_millis(50),
+            "bounded lookup elapsed {elapsed:?} exceeded limit {limit:?}"
+        );
+    }
+}

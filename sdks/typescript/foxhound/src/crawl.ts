@@ -44,6 +44,7 @@ import type {
   DatasetRecord as WireDatasetRecord,
   Enqueued,
   EnqueuedLinks,
+  EnqueuedLinksByClickingElements,
   FetchTier,
   HttpBody,
   InvalidRecord,
@@ -640,6 +641,28 @@ export interface CrawlContext<P = undefined> {
     label: Label<Q>,
     ...rest: PayloadThen<LinksPayload<NoInfer<Q>>, EnqueueLinksOptions>
   ): Promise<EnqueuedLinks>;
+  /**
+   * Finds links that exist only in scripts by clicking each element a locator
+   * matches on the attempt's browser page in document order through the guard
+   * (a handler context's `enqueueLinksByClickingElements`). Main-frame
+   * navigations and popup first requests started by each click are recorded
+   * and aborted before leaving the browser, History API URL changes
+   * (`pushState`/`replaceState`) are recorded, and any request with a method
+   * other than `GET`, `HEAD` or `OPTIONS` is aborted unsent and reported as
+   * `unsafe_request_aborted` with its method and URL. Each recorded URL is
+   * admitted as an enqueue under `label`, `payload`, `include`, `exclude`,
+   * `limit` and `priority`; a guard refusal stops that click and is reported
+   * in `refused`. On a non-browser tier it escalates under `fetch.tier: auto`
+   * and fails with `browser_required` under a forced tier. Because clicks
+   * change the page's state, call it last in a handler.
+   *
+   * @experimental
+   */
+  enqueueLinksByClickingElements<Q extends object | undefined>(
+    locator: Locator,
+    label: Label<Q>,
+    ...rest: PayloadThen<NoInfer<Q>, EnqueueLinksOptions>
+  ): Promise<EnqueuedLinksByClickingElements>;
   /**
    * Pushes one Record or several, in one message, into a Dataset the crawl
    * declares from inside a handler's attempt, a handler context's `push`,

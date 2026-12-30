@@ -20,6 +20,7 @@ import { runEffect, type Effect, type EffectOptions, type EffectResult } from ".
 import {
   CallCancelledError,
   ClosedError,
+  DeadlineExceededError,
   ListenerFailedError,
   Run as RunMembers,
   collieOperations,
@@ -43,12 +44,20 @@ import {
   isGoodfetchError,
   runtimeMessage,
   spelledOperation,
+  type ErrorLimit,
   type OperationNames,
 } from "./goodfetch-error.ts";
 import { collieWire } from "./generated/wire.ts";
-import type { HandleHost, Listener, Opens, Subscription } from "./handle.ts";
+import {
+  timeoutOf,
+  type HandleHost,
+  type Listener,
+  type Opens,
+  type Subscription,
+  type WaitForEventOptions,
+} from "./handle.ts";
 import { KeyValueStore, keyValueStoreHost } from "./key-value-store.ts";
-import { subscribe, subscribePublished, type Listening } from "./listeners.ts";
+import { CREDITS, regranting, subscribe, subscribePublished, type Listening } from "./listeners.ts";
 import type { Logger } from "./logger.ts";
 import { Opened } from "./opened.ts";
 import type { RawSend } from "./raw-call.ts";
@@ -57,7 +66,13 @@ import { holdInRealm } from "./realm.ts";
 import type { ChannelOpenOptions } from "./rpc.ts";
 import { Sequence } from "./sequence.ts";
 import type { SharedSubscription } from "./shared-subscription.ts";
+import { batchOf, type StreamedEvent } from "./stream.ts";
 import { fromWire, toWire, type WirePath } from "./wire.ts";
+
+/** Built-in default for `timeout.wait` (30 s, ADR 0080) when `hello.timeouts` omits it. */
+const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
+/** Longest delay `setTimeout` accepts without overflowing to immediate execution. */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 /** What a Run reaches its engine through: its Connection. */
 export interface RunHost {
@@ -557,8 +572,321 @@ function hostIn<Id>(
         run.id,
       );
     },
+    waitEvent<Name extends keyof CollieOperationTypes, Payload>(
+      operation: Name,
+      params: CollieOperationTypes[Name]["params"],
+      event: string,
+      options: WaitForEventOptions<Payload> | undefined,
+      opens?: Opens<Payload>,
+    ): Promise<Payload> {
+      try {
+        if (opens !== undefined) {
+          ensureListenable(operation);
+        } else {
+          ensureCallable(operation);
+        }
+        timeoutOf(options?.timeout, "timeout.wait");
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const signal = options?.signal;
+      if (signal?.aborted === true) {
+        return Promise.reject(signal.reason);
+      }
+      const budget = waitEventBudget(
+        options?.timeout,
+        reach.connection.timeoutSetting("timeout.wait"),
+      );
+      const predicate = options?.predicate;
+      return new Promise<Payload>((resolve, reject) => {
+        const cancel = new AbortController();
+        const startedAt = Date.now();
+        const queue: StreamedEvent[] = [];
+        let settled = false;
+        let liveOpened = false;
+        let processing = false;
+        let streamEnded = false;
+        let hasStreamEndError = false;
+        let streamEndError: unknown;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const clearWaitGuards = (): void => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          if (signal !== undefined) {
+            signal.removeEventListener("abort", onAbort);
+          }
+        };
+
+        const stopStream = (): void => {
+          liveOpened = false;
+          if (!cancel.signal.aborted) {
+            cancel.abort();
+          }
+        };
+
+        const cleanup = (): void => {
+          clearWaitGuards();
+          stopStream();
+        };
+
+        const finishResolve = (payload: Payload): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (opened !== undefined) {
+            // Keep the `page.on` stream alive so the returned opened handle
+            // (such as a WebSocket) receives its own events until it closes.
+            liveOpened = true;
+            clearWaitGuards();
+          } else {
+            cleanup();
+          }
+          resolve(payload);
+        };
+
+        const finishReject = (error: unknown): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          cleanup();
+          reject(error);
+        };
+
+        const onAbort = (): void => {
+          finishReject(signal?.reason);
+        };
+
+        if (signal !== undefined) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        const armTimer = (): void => {
+          if (budget === undefined || settled) {
+            return;
+          }
+          const remaining = startedAt + budget.value - Date.now();
+          if (remaining <= 0) {
+            finishReject(
+              new DeadlineExceededError(
+                `\`${budget.key}\` (${budget.value} ms) passed while waiting for \`${event}\`.`,
+                {
+                  code: "deadline_exceeded",
+                  group: "deadline_exceeded",
+                  retryable: true,
+                  fix: "Raise `timeout` or `timeout.wait`, or wait for the event the page actually emits.",
+                  limit: budget,
+                  details: {
+                    elapsed: Math.max(0, Date.now() - startedAt),
+                    waited_for: event,
+                  },
+                },
+              ),
+            );
+            return;
+          }
+          timer = setTimeout(armTimer, Math.min(remaining, LONGEST_TIMER_MS));
+        };
+        armTimer();
+
+        const opened =
+          opens === undefined
+            ? undefined
+            : new Opened(opens, readOnWire, (cause, thrower) => {
+                failedListener(operation, thrower, cause);
+              });
+
+        const endIfDrained = (): void => {
+          if (!settled && streamEnded && !processing && queue.length === 0) {
+            finishReject(
+              hasStreamEndError
+                ? streamEndError
+                : closedIn(
+                    run,
+                    operation,
+                    `the page closed before \`${event}\` arrived`,
+                    "Open another page from its Session, or arm `waitForEvent` before the event happens.",
+                  ),
+            );
+          }
+        };
+
+        let regrant: (() => void) | undefined;
+
+        const drain = async (): Promise<void> => {
+          if (processing || (settled && !liveOpened)) {
+            return;
+          }
+          processing = true;
+          try {
+            while (queue.length > 0) {
+              if (settled && !liveOpened) {
+                return;
+              }
+              const item = queue.shift();
+              if (item === undefined) {
+                break;
+              }
+              if (liveOpened) {
+                if (opened !== undefined && opened.takes(item)) {
+                  await opened.deliver(item);
+                  regrant?.();
+                  if (opened.isEmpty) {
+                    stopStream();
+                    return;
+                  }
+                } else {
+                  regrant?.();
+                }
+                continue;
+              }
+              if (item.event !== event) {
+                regrant?.();
+                continue;
+              }
+              let payload: Payload;
+              let openedRaw: unknown;
+              if (opens !== undefined && opened !== undefined) {
+                openedRaw = readOnWire(event, item.data);
+                // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine payloads are not validated beyond `hello`'s protocol version (STYLE.md): the payload is the event's, which `opens` builds its value from.
+                payload = opens.build(openedRaw as never, opened.open(openedRaw));
+              } else {
+                // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine payloads are not validated beyond `hello`'s protocol version (STYLE.md): the payload is the event's as the catalog types it.
+                payload = readOnWire(event, item.data) as Payload;
+              }
+              let matched = true;
+              if (predicate !== undefined) {
+                try {
+                  matched = await predicate(payload);
+                } catch (error) {
+                  finishReject(error);
+                  return;
+                }
+              }
+              if (settled) {
+                return;
+              }
+              if (matched) {
+                finishResolve(payload);
+                if (liveOpened) {
+                  regrant?.();
+                  // Yield one microtask so an immediate `const ws = await page.waitForEvent("websocket"); ws.on(...)`
+                  // registers listeners before any same-batch events are delivered.
+                  await Promise.resolve();
+                  continue;
+                }
+                return;
+              }
+              if (opened !== undefined) {
+                opened.untrack(openedRaw);
+              }
+              regrant?.();
+            }
+          } catch (error) {
+            if (!settled) {
+              finishReject(error);
+            } else {
+              stopStream();
+              logError(reach.logger, `${operation}: the listener of \`${event}\` stopped`, {
+                event,
+                error,
+              });
+            }
+          } finally {
+            processing = false;
+            endIfDrained();
+          }
+        };
+
+        let call: Stream;
+        try {
+          call = reach.stream(operation, paramsOnWire(operation, params), {
+            signal: cancel.signal,
+            notified: (method, noteParams) => {
+              if (method !== "$/events" || (settled && !liveOpened)) {
+                return;
+              }
+              for (const item of batchOf(noteParams)) {
+                if (liveOpened) {
+                  if (opened?.takes(item) === true) {
+                    queue.push(item);
+                  } else {
+                    regrant?.();
+                  }
+                } else if (item.event === event || opened?.takes(item) === true) {
+                  queue.push(item);
+                } else {
+                  regrant?.();
+                }
+              }
+              void drain();
+            },
+          });
+        } catch (error) {
+          finishReject(error);
+          return;
+        }
+        regrant = regranting(call, cancel.signal);
+        call.grant(CREDITS);
+        void call.result.then(
+          () => {
+            streamEnded = true;
+            endIfDrained();
+            return undefined;
+          },
+          (error: unknown) => {
+            if (!settled && !cancel.signal.aborted) {
+              streamEnded = true;
+              hasStreamEndError = true;
+              streamEndError = error;
+              endIfDrained();
+            } else if (
+              liveOpened &&
+              !cancel.signal.aborted &&
+              !(error instanceof CallCancelledError || error instanceof ClosedError)
+            ) {
+              logError(reach.logger, `${operation}: the listener of \`${event}\` stopped`, {
+                event,
+                error,
+              });
+            }
+            return undefined;
+          },
+        );
+      });
+    },
   };
   return host;
+}
+
+/** The `timeout.wait` limit bounding one `waitForEvent` call, or `undefined` when no timeout applies. */
+function waitEventBudget(
+  given: number | null | undefined,
+  resolved: ErrorLimit | undefined,
+): (ErrorLimit & { readonly value: number }) | undefined {
+  if (given === null) {
+    return undefined;
+  }
+  if (typeof given === "number") {
+    return { key: "timeout.wait", value: given, layer: "run", origin: "argument" };
+  }
+  if (resolved !== undefined) {
+    if (resolved.value === null) {
+      return undefined;
+    }
+    if (
+      typeof resolved.value === "number" &&
+      Number.isSafeInteger(resolved.value) &&
+      resolved.value >= 1
+    ) {
+      return { ...resolved, value: resolved.value };
+    }
+  }
+  return { key: "timeout.wait", value: DEFAULT_WAIT_TIMEOUT_MS, layer: "default" };
 }
 
 /** `params` of `operation` as the engine takes them, each declared field in its spelling (ADR 0099). */

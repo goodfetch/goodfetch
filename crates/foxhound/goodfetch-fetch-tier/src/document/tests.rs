@@ -10,10 +10,22 @@ use goodfetch_protocol::page::read::{FieldLocator, PageField};
 use serde_json::json;
 
 use super::{
-    LocatorInvalid, Matched, SelectorInvalid, check_selector, check_xpath, findings,
-    first_elements_in, found, locating, matched, value_locators,
+    CONTROLS, LocatorInvalid, Matched, SelectorInvalid, check_selector, check_xpath, findings,
+    first_elements_in, found, locating, matched_in, matcher, value_locators,
 };
-use goodfetch_counted_work::Row;
+use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
+
+/// Every element of `document`, a served page's tree, that `selector`
+/// matches, in document order, as [`matched_in`] reads them.
+pub(crate) fn matched(
+    document: &ParsedHtml,
+    selector: &str,
+    work: &CountedWork,
+) -> Result<Vec<Matched>, SelectorInvalid> {
+    let matcher = matcher(selector, work)?;
+    let controls = work.literal_selector(Row::PageSelectorCompilations, CONTROLS);
+    Ok(matched_in(document, &matcher, &controls))
+}
 
 /// Counts no test of this file reads.
 fn no_counts() -> goodfetch_counted_work::CountedWork {

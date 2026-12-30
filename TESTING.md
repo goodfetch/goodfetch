@@ -267,7 +267,7 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `C2.document_worlds` | C2 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 | 0 | must not grow | 0 | — |
 | `C2.serialization_commands` | C2 | B2 | `marginal_slope` | `counts_fast` | 2 | 2 | must not grow | 0 | — |
 | `C2.owner_round_trips` | C2 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
-| `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 7, fill 4, human_input 10.667, press 6, scroll_collect 3; includes +2 post-action Timeline capture commands (`Page.captureScreenshot` + `DOMSnapshot.captureSnapshot`) when tracing is active (`5`/`2`/`4`/`1` under `trace.keep = "never"`); a separate human-like typing kind not run yet (#1022) | must not grow | 0 | — |
+| `C3.commands` | C3 | B2 | `marginal_slope` | `counts_fast` | no cap yet (ADR 0140, open question 2) | click 7, click_to_enqueue 7, fill 4, human_input 9.25, human_typing 2.639, press 6, scroll_collect 3; includes +2 post-action Timeline capture commands (`Page.captureScreenshot` + `DOMSnapshot.captureSnapshot`) when tracing is active (`5`/`5`/`2`/`7.25`/`2.639`/`4`/`1` under `trace.keep = "never"`) | must not grow | 0 | — |
 | `C3.owner_round_trips` | C3 | B2 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |
 | `C4.provenance_entries` | C4 | B2 | `marginal_slope` | `counts_fast` | ≤ 1 ordinary per navigation (+1 only when the Consent prompt runner actually acted; Filter-list retries separate; ADR 0140 Q4) | 1 | must not grow | 0 | — |
 | `C5.fetch_messages_no_rule` | C5 | B2 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |

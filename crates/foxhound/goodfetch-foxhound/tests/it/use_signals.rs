@@ -17,7 +17,9 @@ use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use crate::frontier::crawl_with;
+use crate::fetch_tiers::{provenance, settings as tier_settings};
+use crate::frontier::{crawl_from, crawl_with};
+use crate::provenance::{push, records};
 
 /// The Proving ground's seed.
 const SEED: u64 = 883;
@@ -263,5 +265,151 @@ fn every_page_is_handled_unless_the_signals_are_honoured_for_a_declared_purpose(
     assert_eq!(
         (crawled.handled, crawled.sent),
         (owned(paths), owned(paths))
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProvenanceRow {
+    path: String,
+    record_purpose: Value,
+    record_site_preferences: Option<Value>,
+    trace_purpose: Value,
+    trace_site_preferences: Option<Value>,
+}
+
+/// Against Proving Ground `5.access-policy.test` (`/catalog/1` with no
+/// preference headers vs `/catalog/2` with `tdm-reservation: 1`), Foxhound
+/// records `purpose` and response `site_preferences` in both per-Record
+/// `RecordProvenance` and `trace/provenance.jsonl` `fetch_tier` entries,
+/// including with `respect_use_signals: false`, the `search` default, absent
+/// headers omitting `site_preferences`, and skipped requests when honoured
+/// (#4063).
+///
+/// Covers: `setting:site_preferences.purpose`, `setting:site_preferences.respect_use_signals`, `setting:fetch.tier`, `operation:run.records`
+#[test]
+fn provenance_records_purpose_and_tdm_reservation_across_use_signal_settings() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+
+    let run_crawl = |run_id: &str, site_preferences: Value| -> Vec<ProvenanceRow> {
+        let mut engine = crate::site::engine_on(&env, &proving_ground);
+        let seeds = vec![
+            json!({ "url": proving_ground.url(TDMREP_HOST, "/catalog/1"), "label": "page" }),
+            json!({ "url": proving_ground.url(TDMREP_HOST, "/catalog/2"), "label": "page" }),
+        ];
+        let settings = tier_settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "politeness": { "domain": { "delay": 0 } },
+                "site_preferences": site_preferences,
+            }),
+        );
+        let finished = crawl_from(
+            &mut engine,
+            &json!({
+                "run_id": run_id,
+                "seeds": seeds,
+                "settings": settings,
+                "datasets": [{ "name": "pages" }],
+                "labels": { "page": {} },
+            }),
+            &mut |inside, handle| {
+                let path = path_of(&handle["crawl_request"]["url"]);
+                let pushed = push(inside, handle, "pages", &json!({ "path": path }));
+                assert!(pushed.get("result").is_some(), "{pushed}");
+                json!({ "result": {} })
+            },
+        );
+        assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+        let read = records(&mut engine, run_id, "pages");
+        assert!(engine.finished());
+
+        let fetch_tiers = provenance(&env, run_id, "fetch_tier");
+        let mut rows: Vec<_> = read
+            .into_iter()
+            .map(|record| {
+                let path = record["value"]["path"].as_str().unwrap().to_owned();
+                let req_id = record["provenance"]["request_id"].as_str().unwrap();
+                let trace = fetch_tiers
+                    .iter()
+                    .find(|entry| entry["crawl_request_id"] == json!(req_id))
+                    .unwrap_or_else(|| {
+                        panic!("missing fetch_tier trace for {req_id}: {fetch_tiers:?}")
+                    });
+                ProvenanceRow {
+                    path,
+                    record_purpose: record["provenance"]["purpose"].clone(),
+                    record_site_preferences: record["provenance"].get("site_preferences").cloned(),
+                    trace_purpose: trace["purpose"].clone(),
+                    trace_site_preferences: trace.get("site_preferences").cloned(),
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        rows
+    };
+
+    // 1. `respect_use_signals: false` with explicit `purpose: "ai-train"` handles both and records headers.
+    let unhonoured = run_crawl(
+        "prefs-http-unhonoured",
+        json!({ "respect_use_signals": false, "purpose": "ai-train" }),
+    );
+    assert_eq!(
+        unhonoured,
+        vec![
+            ProvenanceRow {
+                path: "/catalog/1".to_owned(),
+                record_purpose: json!("ai-train"),
+                record_site_preferences: None,
+                trace_purpose: json!("ai-train"),
+                trace_site_preferences: None,
+            },
+            ProvenanceRow {
+                path: "/catalog/2".to_owned(),
+                record_purpose: json!("ai-train"),
+                record_site_preferences: Some(json!({ "tdm_reservation": "reserved" })),
+                trace_purpose: json!("ai-train"),
+                trace_site_preferences: Some(json!({ "tdm_reservation": "reserved" })),
+            },
+        ]
+    );
+
+    // 2. `respect_use_signals: true` with default `purpose: "search"` handles both and still records headers.
+    let search_honoured = run_crawl("search-honoured", json!({ "respect_use_signals": true }));
+    assert_eq!(
+        search_honoured,
+        vec![
+            ProvenanceRow {
+                path: "/catalog/1".to_owned(),
+                record_purpose: json!("search"),
+                record_site_preferences: None,
+                trace_purpose: json!("search"),
+                trace_site_preferences: None,
+            },
+            ProvenanceRow {
+                path: "/catalog/2".to_owned(),
+                record_purpose: json!("search"),
+                record_site_preferences: Some(json!({ "tdm_reservation": "reserved" })),
+                trace_purpose: json!("search"),
+                trace_site_preferences: Some(json!({ "tdm_reservation": "reserved" })),
+            },
+        ]
+    );
+
+    // 3. `respect_use_signals: true` with `purpose: "ai-input"` skips `/catalog/2` and records `/catalog/1`.
+    let ai_input_honoured = run_crawl(
+        "ai-input-honoured",
+        json!({ "respect_use_signals": true, "purpose": "ai-input" }),
+    );
+    assert_eq!(
+        ai_input_honoured,
+        vec![ProvenanceRow {
+            path: "/catalog/1".to_owned(),
+            record_purpose: json!("ai-input"),
+            record_site_preferences: None,
+            trace_purpose: json!("ai-input"),
+            trace_site_preferences: None,
+        }]
     );
 }

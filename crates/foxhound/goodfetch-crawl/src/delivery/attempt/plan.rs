@@ -552,7 +552,7 @@ async fn forced_sample(
         })
         .map(|plan| Replay {
             plan,
-            from: crate::tier_choice::sends_from(&sample.choice),
+            from: crate::tier_choice::sends_from(&sample.choice, session.holds_login),
         });
     (
         browser,

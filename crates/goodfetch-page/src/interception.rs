@@ -79,6 +79,9 @@ mod answers;
 pub(crate) mod authentication;
 mod clean_up;
 pub(crate) use self::clean_up::ConsentHandling;
+mod document_list_blocks;
+pub(crate) use self::document_list_blocks::ListBlockedRequest;
+use self::document_list_blocks::{CancelOutcome, DocumentListBlocks, ListBlockOrigin};
 pub(crate) mod hop_steps;
 pub(crate) mod hops;
 mod hosts;
@@ -144,7 +147,8 @@ use crate::blocks::{BlockClassifier, NoBlocks};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{AttachedTarget, NavigationGuard, OnWorker, PageDriver, ServiceWorkers};
 use crate::cdp::{
-    CdpPage, ContinueRequest, Fulfill, Header, InitScriptId, PausedId, RequestHeaders,
+    CdpPage, ContinueRequest, FrameDetachReason, Fulfill, Header, InitScriptId, NetworkId,
+    PausedId, PausedRequest, RequestHeaders,
 };
 use crate::clean_up_versions::{ListsRun, Versions};
 use crate::page_children::{Child, ChildKind, OnChild};
@@ -465,6 +469,7 @@ impl Shared {
         learned.retain(|_, held| held.strong_count() > 0);
         let held = Arc::new(Learned {
             local: Mutex::default(),
+            has_local: AtomicBool::new(false),
             sync: run
                 .blocking_off
                 .as_ref()
@@ -481,10 +486,22 @@ impl Shared {
 #[derive(Default)]
 struct Learned {
     local: Mutex<BTreeSet<String>>,
+    /// Lock-free fast-path flag set when any domain is inserted into `local`.
+    has_local: AtomicBool,
     sync: Option<(RunId, goodfetch_engine::blocking_off::BlockingOffSync)>,
 }
 
 impl Learned {
+    /// Whether any domain has been learned off locally or via cross-host sync,
+    /// without locking `local` or parsing a URL when empty (ADR 0140 C4/C5).
+    fn has_any(&self) -> bool {
+        self.has_local.load(Ordering::Acquire)
+            || self
+                .sync
+                .as_ref()
+                .is_some_and(|(run_id, sync)| sync.any_learned(run_id))
+    }
+
     /// Whether blocking was learned off for the domain of `url`.
     fn holds(&self, url: &str) -> bool {
         self.domain_of(url).is_some()
@@ -494,19 +511,13 @@ impl Learned {
     /// off for it, without parsing the URL when no domain is learned off
     /// (ADR 0140's C4, case C4-5).
     fn domain_of(&self, url: &str) -> Option<String> {
-        let sync_has = self
-            .sync
-            .as_ref()
-            .is_some_and(|(run_id, sync)| sync.any_learned(run_id));
-        let learned = lock(&self.local);
-        if learned.is_empty() && !sync_has {
+        if !self.has_any() {
             return None;
         }
         let domain = domain_key(url)?;
-        if learned.contains(&domain) {
+        if self.has_local.load(Ordering::Acquire) && lock(&self.local).contains(&domain) {
             return Some(domain);
         }
-        drop(learned);
         self.sync
             .as_ref()
             .is_some_and(|(run_id, sync)| sync.is_learned(run_id, &domain))
@@ -594,6 +605,12 @@ pub(crate) struct SessionInterception {
     /// subresource probes in interception (headless, non-stealth,
     /// engine-launched Foxhound pool Sessions; #2100).
     suppress_favicon: bool,
+    /// Shared across every page and worker [`PageState`] of this Session:
+    /// number of active [`NoCacheStoreGuard`]s (e.g. while temporary
+    /// `PageRole::WarmUp` browsing and any abort teardown run, ADR 0046;
+    /// #1047). While non-zero, neither page nor worker requests are stored in
+    /// the Response cache.
+    no_cache_store: Arc<AtomicUsize>,
 }
 
 impl SessionInterception {
@@ -630,6 +647,19 @@ impl SessionInterception {
                 crate::page_value::PageValue::empty(),
             ),
             suppress_favicon: false,
+            no_cache_store: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Suppresses Response cache stores across every page and worker of this
+    /// Session until all returned [`NoCacheStoreGuard`]s drop (used around
+    /// temporary `PageRole::WarmUp` browsing and abort teardown so unjudged
+    /// documents, subresources, and worker requests never enter the Response
+    /// cache, ADR 0046; #1047).
+    pub(crate) fn suppress_cache_stores(&self) -> NoCacheStoreGuard {
+        self.no_cache_store.fetch_add(1, Ordering::AcqRel);
+        NoCacheStoreGuard {
+            count: Arc::clone(&self.no_cache_store),
         }
     }
 
@@ -779,6 +809,18 @@ pub(super) struct PageState {
     /// `lists_blocked` total captured when the previous main-frame document
     /// settled on this page (ADR 0047, #5213).
     lists_blocked_watermark: AtomicU64,
+    /// Document-scoped Filter-list-blocked requests and owning top-level
+    /// document tracking, bounded by `MAX_DOCUMENT_LIST_BLOCKS`. Read only when
+    /// `has_document_list_blocks` is true, so ordinary navigations with zero
+    /// blocked requests pay one acquire atomic load and zero locks (ADR 0140 C5).
+    document_list_blocks: Mutex<DocumentListBlocks>,
+    /// Lock-free fast-path flag for `document_list_blocks`, always updated
+    /// strictly inside `lock(&self.document_list_blocks)`.
+    has_document_list_blocks: AtomicBool,
+    /// Monotonic generation bumped in [`PageInterception::replace_request`] so
+    /// [`PageContext`]'s `in_flight` document URL from an earlier pooled
+    /// request is invalidated immediately on reuse (`SparePageMode::Live`, #1065).
+    reset_generation: AtomicU64,
     /// How many of those blocked requests were known Wall vendor scripts
     /// (ADR 0052, issue 1637).
     lists_blocked_wall: AtomicU64,
@@ -833,10 +875,10 @@ pub(super) struct PageState {
     /// (ADR 0123). Absence defaults to [`NavigationObservation::Live`].
     pub(super) navigation_observations:
         Mutex<std::collections::VecDeque<(String, NavigationObservation)>>,
-    /// When `Some(domain)`, this page is performing a Wall refetch without
-    /// site data on `domain`: Response cache reads are bypassed and any stored
-    /// entry is tagged `EntryScope::wall_refetch(&domain)` (ADR 0052:123).
-    wall_refetch_domain: Mutex<Option<String>>,
+    /// Active Wall refetch phase on this page: cache bypass during the single
+    /// refetch, stray reload suppression while classifying the reloaded page,
+    /// and local first-served document restoration on refusal (ADR 0052; #1071).
+    wall_refetch: Mutex<Option<WallRefetchPhase>>,
     /// Whether CDP `Fetch` is wanted on this page (set at start for any page
     /// with rules, or lazily when a route, hook block, discovery capture,
     /// response listener/waiter, or non-plain own fetch is armed on a clean
@@ -857,6 +899,11 @@ pub(super) struct PageState {
     /// Whether this page suppresses Chromium's implicit `/favicon.ico`
     /// subresource probes in interception (#2100); always false for workers.
     pub(super) suppress_favicon: bool,
+    /// Shared with the owning [`SessionInterception`]: number of active
+    /// [`NoCacheStoreGuard`]s (e.g. while temporary `PageRole::WarmUp`
+    /// browsing and abort teardown run, ADR 0046; #1047). While non-zero,
+    /// neither page nor worker requests are stored in the Response cache.
+    pub(super) no_cache_store: Arc<AtomicUsize>,
     /// Cancelled when this page closes (`PageInterception::close` or
     /// `clear_on_close`) so any in-flight `route.fetch` ends promptly with
     /// `closed`.
@@ -964,6 +1011,9 @@ fn worker_page_state(
         retrying: AtomicBool::new(false),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_watermark: AtomicU64::new(0),
+        document_list_blocks: Mutex::owned(DocumentListBlocks::new(), owner.clone()),
+        has_document_list_blocks: AtomicBool::new(false),
+        reset_generation: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: AtomicU16::new(0),
         learned: shared.learned(run),
@@ -984,7 +1034,7 @@ fn worker_page_state(
         discovery: Mutex::owned(None, owner.clone()),
         caching: session.caching.clone(),
         pending_cache: Mutex::owned(None, owner.clone()),
-        wall_refetch_domain: Mutex::owned(None, owner.clone()),
+        wall_refetch: Mutex::owned(None, owner.clone()),
         set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
         blocks: shared.blocks(),
         navigation_cache_hit: AtomicBool::new(false),
@@ -1000,6 +1050,7 @@ fn worker_page_state(
             owner,
         ),
         suppress_favicon: false,
+        no_cache_store: Arc::clone(&session.no_cache_store),
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
     })
@@ -1187,6 +1238,12 @@ struct OwnSent {
 }
 
 impl PageState {
+    /// Whether Response cache stores are currently suppressed on this page's
+    /// owning Session (ADR 0046; #1047).
+    pub(super) fn cache_store_suppressed(&self) -> bool {
+        self.no_cache_store.load(Ordering::Acquire) > 0
+    }
+
     /// Whether `url` matches a subresource block pattern added by a Hook on
     /// this page.
     pub(super) fn blocked_by_hook(&self, url: &str) -> bool {
@@ -1446,7 +1503,7 @@ impl PageState {
         let target_host = url::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
-        if self.lists_off(url) {
+        if self.lists_off(url, false) {
             let previous = lock(&scriptlets.installed).take();
             if let Some(previous) = previous {
                 cdp.remove_init_script(previous.id).await;
@@ -1537,9 +1594,95 @@ impl PageState {
         lock(&scriptlets.pending_record).take()
     }
 
-    /// The registrable domain of an active Wall refetch on this page, if any.
+    /// The registrable domain of an active Wall refetch on this page, if any
+    /// (bypassing cache reads and tagging cache stores as `wall_refetch`;
+    /// returns `None` while restoring the first-served document so restore
+    /// never touches the Response cache).
     pub(super) fn wall_refetch_domain(&self) -> Option<String> {
-        lock(&self.wall_refetch_domain).clone()
+        match lock(&self.wall_refetch).as_ref()? {
+            WallRefetchPhase::Refetching { domain, .. }
+            | WallRefetchPhase::SuppressingReloads { domain, .. } => Some(domain.clone()),
+            WallRefetchPhase::Restoring(_) => None,
+        }
+    }
+
+    /// Whether a Wall refetch is currently suppressing stray reloads or
+    /// restoring the first-served document, so scheduled disallowed-scheme
+    /// navigations from the refused page must not leave stale page failures
+    /// (ADR 0052; #1071).
+    pub(super) fn is_wall_refetch_suppressing_or_restoring(&self) -> bool {
+        matches!(
+            lock(&self.wall_refetch).as_ref(),
+            Some(WallRefetchPhase::SuppressingReloads { .. } | WallRefetchPhase::Restoring(_))
+        )
+    }
+
+    /// Captures the decoded main-frame response body read at Fetch Response
+    /// stage during an active Wall refetch so S6/S7 classification still has
+    /// the original HTTP body even if a non-HTTP replacement (`about:blank` /
+    /// `blob:` / `data:`) evicts `PageEvents::staged` and Chromium's
+    /// `Network.getResponseBody` buffer (ADR 0052; #1071).
+    pub(super) fn note_wall_refetch_body(&self, network_id: &str, bytes: &bytes::Bytes) {
+        if let Some(WallRefetchPhase::Refetching { body, .. }) = lock(&self.wall_refetch).as_mut() {
+            *body = Some((network_id.to_owned(), bytes.clone()));
+        }
+    }
+
+    /// Synchronously decides how `dispatch_paused` handles a main-frame
+    /// document request while a Wall refetch is active (ADR 0052; #1071):
+    /// - in `Refetching`, admits the first non-redirect request and any 3xx
+    ///   redirect hop chained from it (matching `network_id` or
+    ///   `last_paused_id`), suppressing every other main-frame navigation
+    ///   inline (`AbortReason::Aborted`, zero `C5.spawns`);
+    /// - in `SuppressingReloads`, suppresses every main-frame navigation;
+    /// - in `Restoring`, fulfills the first-served URL locally from memory
+    ///   and suppresses every other main-frame navigation.
+    pub(super) fn wall_refetch_action(&self, paused: &PausedRequest) -> Option<WallRefetchAction> {
+        let mut guard = lock(&self.wall_refetch);
+        let phase = guard.as_mut()?;
+        match phase {
+            WallRefetchPhase::Refetching { admitted, .. } => {
+                let network_id = paused.network_id().map(NetworkId::as_str);
+                let paused_id = paused.id().as_str();
+                match admitted {
+                    None if !paused.redirected() => {
+                        *admitted = Some(AdmittedRefetch {
+                            network_id: network_id.map(str::to_owned),
+                            last_paused_id: paused_id.to_owned(),
+                        });
+                        None
+                    }
+                    Some(prev)
+                        if paused.redirected()
+                            && (prev
+                                .network_id
+                                .as_deref()
+                                .is_some_and(|id| network_id == Some(id))
+                                || paused.redirected_from()
+                                    == Some(prev.last_paused_id.as_str())) =>
+                    {
+                        if prev.network_id.is_none() {
+                            prev.network_id = network_id.map(str::to_owned);
+                        }
+                        paused_id.clone_into(&mut prev.last_paused_id);
+                        None
+                    }
+                    _ => Some(WallRefetchAction::Suppress),
+                }
+            }
+            WallRefetchPhase::SuppressingReloads { .. } => Some(WallRefetchAction::Suppress),
+            WallRefetchPhase::Restoring(restore) => {
+                let matches = url::Url::parse(paused.url()).is_ok_and(|mut parsed| {
+                    parsed.set_fragment(None);
+                    parsed == restore.url
+                });
+                if matches {
+                    Some(WallRefetchAction::Restore(restore.clone()))
+                } else {
+                    Some(WallRefetchAction::Suppress)
+                }
+            }
+        }
     }
 
     /// Marks that CDP `Fetch` is wanted on this page.
@@ -1770,7 +1913,7 @@ impl EngineRequests {
         };
         match stepped {
             Ok(steps::Sent::Continue(command)) => Ok(command),
-            Ok(steps::Sent::StandIn(_)) | Err(steps::Stopped::Blocked { .. }) => {
+            Ok(steps::Sent::StandIn { .. }) | Err(steps::Stopped::Blocked { .. }) => {
                 Err(CallError::new(
                     &NAVIGATION_FAILED,
                     format!(
@@ -1874,17 +2017,142 @@ impl PageState {
     /// Whether step 4's Filter lists are off for a request sent from the
     /// document at `source`: disabled for this page, while the page loads
     /// once more with blocking off, or on a domain its Run learned blocking
-    /// off for.
-    fn lists_off(&self, source: &str) -> bool {
-        self.lists_on
-            && (self.filter_lists_off.load(Ordering::Acquire)
-                || self.retrying.load(Ordering::Acquire)
-                || self.learned.holds(source))
+    /// off for — checking both `source` and, for non-navigation requests
+    /// (`include_top_document`), the owning page's top-level document URL so
+    /// cross-origin frames stay unblocked on a learned-off page (ADR 0047
+    /// "document or frames").
+    fn lists_off(&self, source: &str, include_top_document: bool) -> bool {
+        if !self.lists_on {
+            return false;
+        }
+        if self.filter_lists_off.load(Ordering::Acquire) || self.retrying.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.learned.has_any() {
+            return false;
+        }
+        if self.learned.holds(source) {
+            return true;
+        }
+        if !include_top_document {
+            return false;
+        }
+        let top = lock(&self.document_list_blocks).top_document();
+        !top.is_empty() && self.learned.holds(&top)
     }
 
-    /// Counts a request the Filter lists blocked or redirected to a stand-in.
-    fn blocked_by_lists(&self) {
-        self.lists_blocked.fetch_add(1, Ordering::AcqRel);
+    /// Current request-replacement generation read by [`PageContext`] to
+    /// invalidate stale `in_flight.document` URLs after `replace_request()`.
+    fn reset_generation(&self) -> u64 {
+        self.reset_generation.load(Ordering::Acquire)
+    }
+
+    /// Current main-frame navigation epoch for attaching out-of-process frames.
+    fn navigation_epoch(&self) -> u64 {
+        lock(&self.document_list_blocks).navigation_epoch()
+    }
+
+    /// Counts a request the Filter lists blocked or redirected to a stand-in
+    /// and marks it in memory for the current document when `origin` belongs
+    /// to it (ADR 0047, ADR 0140 C5; ticket #1065).
+    fn blocked_by_lists_with_origin(
+        &self,
+        url: &str,
+        list: goodfetch_clean_up_rules::list::List,
+        origin: &ListBlockOrigin<'_>,
+    ) {
+        let seq = self.lists_blocked.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut blocks = lock(&self.document_list_blocks);
+        let _ = blocks.record(seq, url, list, origin);
+        self.has_document_list_blocks
+            .store(blocks.has_any(), Ordering::Release);
+    }
+
+    /// Begins tracking a pending main-frame navigation to `url` (with optional
+    /// CDP `loader_id`) without mutating committed document state.
+    fn begin_navigation_list_blocks(&self, url: &str, loader_id: Option<&str>) {
+        let mut blocks = lock(&self.document_list_blocks);
+        blocks.begin_navigation(url, loader_id);
+        self.has_document_list_blocks
+            .store(blocks.has_any(), Ordering::Release);
+    }
+
+    /// Cancels a pending main-frame navigation matching `loader_id` when it
+    /// ends without committing (`204`/`205`, abort, or load failure), returning
+    /// [`CancelOutcome`] so `in_flight.document` is restored even on
+    /// `FreshInitial` or `ParkedAfterReset`.
+    fn cancel_pending_navigation_list_blocks(&self, loader_id: Option<&str>) -> CancelOutcome {
+        let mut blocks = lock(&self.document_list_blocks);
+        let outcome = blocks.cancel_pending_navigation(loader_id);
+        self.has_document_list_blocks
+            .store(blocks.has_any(), Ordering::Release);
+        outcome
+    }
+
+    /// Cancels a pending main-frame navigation matching `url` when
+    /// `Page.downloadWillBegin` converts it into a download, returning
+    /// [`CancelOutcome`] so `in_flight.document` is restored.
+    fn cancel_pending_navigation_by_url(&self, url: &str) -> CancelOutcome {
+        let mut blocks = lock(&self.document_list_blocks);
+        let outcome = blocks.cancel_pending_navigation_by_url(url);
+        self.has_document_list_blocks
+            .store(blocks.has_any(), Ordering::Release);
+        outcome
+    }
+
+    /// Commits a main-frame document (`Page.frameNavigated`), promoting
+    /// matching pending blocks and advancing `navigation_epoch`.
+    fn commit_document_list_blocks(&self, loader_id: &str, url: &str) {
+        let mut blocks = lock(&self.document_list_blocks);
+        blocks.commit(loader_id, url);
+        self.has_document_list_blocks
+            .store(blocks.has_any(), Ordering::Release);
+    }
+
+    /// Updates the committed main-frame document URL after same-document
+    /// navigation (`history.pushState`/`replaceState`), returning `true` iff
+    /// `in_flight.document` should also be updated (`Committed && pending.is_none()`).
+    fn update_committed_url_within_document(&self, url: &str) -> bool {
+        lock(&self.document_list_blocks).update_committed_url_within_document(url)
+    }
+
+    /// Records a main-frame subrequest `networkId -> loaderId` association and
+    /// reconciles any buffered unconfirmed block strictly under the mutex.
+    fn observe_request_loader(&self, network_id: String, loader_id: &str) {
+        let mut blocks = lock(&self.document_list_blocks);
+        blocks.observe_request_loader(network_id, loader_id);
+        self.has_document_list_blocks
+            .store(blocks.has_any(), Ordering::Release);
+    }
+
+    /// Tracks a same-process subframe observed via `Page.frameAttached` or
+    /// `Page.frameNavigated` carrying authoritative `parent_id`.
+    fn observe_subframe(&self, frame_id: &str, parent_id: Option<&str>, loader_id: Option<&str>) {
+        lock(&self.document_list_blocks).observe_subframe(frame_id, parent_id, loader_id);
+    }
+
+    /// Detaches a subframe reported by `Page.frameDetached(frame_id, reason)`.
+    fn detach_subframe(&self, frame_id: &str, reason: FrameDetachReason) {
+        lock(&self.document_list_blocks).detach_subframe(frame_id, reason);
+    }
+
+    /// Resets per-document blocks and navigation scope on request replacement
+    /// (`PageInterception::replace_request`, ADR 0146).
+    fn reset_document_list_blocks(&self) {
+        let mut blocks = lock(&self.document_list_blocks);
+        blocks.reset();
+        self.has_document_list_blocks
+            .store(false, Ordering::Release);
+    }
+
+    /// Reads the in-memory Filter-list-blocked requests recorded for the
+    /// current document (optionally restricted to blocks strictly after
+    /// `since_seq`). Lock-free when nothing was blocked.
+    fn document_list_blocks(&self, since_seq: Option<u64>) -> Vec<ListBlockedRequest> {
+        if !self.has_document_list_blocks.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        lock(&self.document_list_blocks).snapshot(since_seq)
     }
 
     /// Counts a blocked request that matched a known Wall vendor script
@@ -2146,6 +2414,9 @@ impl Interception {
             retrying: AtomicBool::new(false),
             lists_blocked: AtomicU64::new(0),
             lists_blocked_watermark: AtomicU64::new(0),
+            document_list_blocks: Mutex::owned(DocumentListBlocks::new(), owner.clone()),
+            has_document_list_blocks: AtomicBool::new(false),
+            reset_generation: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
             removed_fields: AtomicU16::new(0),
             learned: self.shared.learned(run),
@@ -2166,7 +2437,7 @@ impl Interception {
             discovery: Mutex::owned(None, owner.clone()),
             caching: session.caching.clone(),
             pending_cache: Mutex::owned(None, owner.clone()),
-            wall_refetch_domain: Mutex::owned(None, owner.clone()),
+            wall_refetch: Mutex::owned(None, owner.clone()),
             set_cookie_headers: Mutex::owned(std::collections::BTreeMap::new(), owner.clone()),
             blocks: self.shared.blocks(),
             navigation_cache_hit: AtomicBool::new(false),
@@ -2182,6 +2453,7 @@ impl Interception {
                 owner,
             ),
             suppress_favicon: session.suppress_favicon,
+            no_cache_store: Arc::clone(&session.no_cache_store),
             closed: tokio_util::sync::CancellationToken::new(),
             routed: Arc::new(watch::Sender::new(0)),
         });
@@ -2219,6 +2491,8 @@ impl Interception {
         Arc::new(move |child: &Child| {
             let frame = (child.kind == ChildKind::Frame)
                 .then(|| (page.on_child(child.session.clone()), child.url.clone()));
+            let frame_epoch = frame.as_ref().map(|_| state.navigation_epoch());
+            let gone = child.gone.clone();
             let (page_id, state, answers, run) = (
                 page_id.clone(),
                 Arc::clone(&state),
@@ -2230,6 +2504,7 @@ impl Interception {
                 let Some((frame, url)) = frame else {
                     return true;
                 };
+                let frame_epoch = frame_epoch.unwrap_or(0);
                 let cdp = CdpPage::of(&frame);
                 let events = cdp.paused_events(false);
                 // Its WebSockets, which no interception sees, are judged as
@@ -2250,6 +2525,9 @@ impl Interception {
                     tracing::warn!(%failure, "an out-of-process frame's requests could not be paused, so it does not run");
                     return false;
                 }
+                if gone.is_cancelled() {
+                    return false;
+                }
                 let context = Arc::new(
                     PageContext::new(
                         frame,
@@ -2261,6 +2539,7 @@ impl Interception {
                         Refusals::default(),
                         run.clone(),
                     )
+                    .with_frame_origin(frame_epoch, gone)
                     .with_lookups(lookups)
                     .with_document(&url),
                 );
@@ -2632,6 +2911,14 @@ impl PageInterception {
         }
     }
 
+    /// The Filter-list-blocked requests recorded in memory for the current
+    /// document, optionally restricted to blocks strictly after `since_seq`
+    /// (ADR 0047, ADR 0140 C5; ticket #1065).
+    pub(crate) fn document_list_blocks(&self, since_seq: Option<u64>) -> Vec<ListBlockedRequest> {
+        self.held()
+            .map_or_else(Vec::new, |state| state.document_list_blocks(since_seq))
+    }
+
     /// The Clean-up rules version digest held by its page when Filter lists
     /// are on; `None` when no Filter list is on.
     pub(crate) fn blocking_version(&self) -> Option<String> {
@@ -2711,13 +2998,25 @@ impl PageInterception {
 
     /// Bypasses Response cache reads and tags stored responses as
     /// `EntryScope::wall_refetch(domain)` for the lifetime of the returned
-    /// guard (ADR 0052:123).
+    /// guard (ADR 0052:123). Starts in `SuppressingReloads` so pre-clear
+    /// timers cannot steal the single refetch admission slot before
+    /// [`WallRefetchGuard::begin_refetching`] arms the refetch navigation.
     pub(crate) fn wall_refetch(&self, domain: &str) -> WallRefetchGuard {
         let state = self.held().cloned();
+        let had_prior_failure = state
+            .as_ref()
+            .is_some_and(|state| lock(&state.failure).is_some());
         if let Some(state) = &state {
-            *lock(&state.wall_refetch_domain) = Some(domain.to_owned());
+            *lock(&state.wall_refetch) = Some(WallRefetchPhase::SuppressingReloads {
+                domain: domain.to_owned(),
+                body: None,
+            });
         }
-        WallRefetchGuard(state)
+        WallRefetchGuard {
+            state,
+            domain: domain.to_owned(),
+            had_prior_failure,
+        }
     }
 
     /// Drops any main-frame navigation response held in memory when Block
@@ -2746,6 +3045,7 @@ impl PageInterception {
         let domain = domain_key(url)?;
         let state = self.held()?;
         lock(&state.learned.local).insert(domain.clone());
+        state.learned.has_local.store(true, Ordering::Release);
         if let Some((run_id, sync)) = &state.learned.sync {
             sync.record_learned(run_id, &domain);
         }
@@ -2924,11 +3224,14 @@ impl PageInterception {
             state.filter_lists_off.store(false, Ordering::Release);
             state.lists_blocked.store(0, Ordering::Release);
             state.lists_blocked_watermark.store(0, Ordering::Release);
+            state.reset_document_list_blocks();
+            state.reset_generation.fetch_add(1, Ordering::AcqRel);
             state.lists_blocked_wall.store(0, Ordering::Release);
             state.removed_fields.store(0, Ordering::Release);
             lock(&state.hook_blocked).clear();
             state.has_hook_blocks.store(false, Ordering::Release);
             lock(&state.pending_cache).take();
+            lock(&state.wall_refetch).take();
             state.navigation_cache_hit.store(false, Ordering::Release);
             lock(&state.navigation_observations).clear();
             lock(&state.set_cookie_headers).clear();
@@ -2937,15 +3240,173 @@ impl PageInterception {
     }
 }
 
-/// Clears the page's active Wall refetch cache-bypass flag when dropped
-/// (ADR 0052:123).
-pub(crate) struct WallRefetchGuard(Option<Arc<PageState>>);
+/// The single admitted main-frame navigation (and its 3xx redirect chain)
+/// permitted during [`WallRefetchPhase::Refetching`] (ADR 0052; #1071).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AdmittedRefetch {
+    pub(super) network_id: Option<String>,
+    pub(super) last_paused_id: String,
+}
+
+/// Active Wall refetch phase on a page (ADR 0052; #1071).
+#[derive(Clone)]
+pub(super) enum WallRefetchPhase {
+    /// Performing the single uncached reload/navigation for `domain`,
+    /// admitting only the first non-redirect main-frame request and its
+    /// HTTP redirect hops.
+    Refetching {
+        domain: String,
+        admitted: Option<AdmittedRefetch>,
+        body: Option<(String, bytes::Bytes)>,
+    },
+    /// Holding main-frame reloads off during `Storage.clearDataForOrigin`,
+    /// post-refetch classification, consent waiting, or refusal teardown.
+    SuppressingReloads {
+        domain: String,
+        body: Option<(String, bytes::Bytes)>,
+    },
+    /// Refetch was refused; fulfilling the first-served URL locally from
+    /// memory and aborting any other main-frame navigation until restore settles.
+    Restoring(WallRestoreDocument),
+}
+
+/// First-served document bytes fulfilled locally during a refused Wall refetch
+/// restore (ADR 0052; #1071).
+#[derive(Clone)]
+pub(super) struct WallRestoreDocument {
+    pub(super) url: url::Url,
+    pub(super) status: u16,
+    pub(super) content_type: String,
+    pub(super) body: bytes::Bytes,
+}
+
+/// Interception action taken for a main-frame document request during a Wall
+/// refetch suppression or restore phase.
+pub(super) enum WallRefetchAction {
+    Suppress,
+    Restore(WallRestoreDocument),
+}
+
+/// Scopes a page's active Wall refetch phase (cache bypass, single-request
+/// refetch admission, reload suppression, and first-served document
+/// restoration) until dropped (ADR 0052; #1071).
+pub(crate) struct WallRefetchGuard {
+    state: Option<Arc<PageState>>,
+    domain: String,
+    had_prior_failure: bool,
+}
+
+impl WallRefetchGuard {
+    /// Opens the single-navigation admission slot right before sending the
+    /// Wall refetch's `Page.reload` / `Page.navigate` (after
+    /// `Storage.clearDataForOrigin` completes under `SuppressingReloads`).
+    pub(crate) fn begin_refetching(&self) {
+        if let Some(state) = &self.state {
+            *lock(&state.wall_refetch) = Some(WallRefetchPhase::Refetching {
+                domain: self.domain.clone(),
+                admitted: None,
+                body: None,
+            });
+        }
+    }
+
+    /// Suppresses any client-initiated main-frame reload while classifying the
+    /// reloaded document, awaiting Consent verdicts, or tearing down a refused
+    /// refetch, preserving any Fetch-staged refetch response body for S6/S7
+    /// classification.
+    pub(crate) fn suppress_reloads(&self) {
+        if let Some(state) = &self.state {
+            let mut guard = lock(&state.wall_refetch);
+            let body = match guard.as_mut() {
+                Some(
+                    WallRefetchPhase::Refetching { body, .. }
+                    | WallRefetchPhase::SuppressingReloads { body, .. },
+                ) => body.take(),
+                _ => None,
+            };
+            *guard = Some(WallRefetchPhase::SuppressingReloads {
+                domain: self.domain.clone(),
+                body,
+            });
+        }
+    }
+
+    /// Returns the Fetch-staged UTF-8 (lossy) response body captured for
+    /// `request_id` during this Wall refetch, if any, even after a non-HTTP
+    /// replacement (`about:blank`/`blob:`/`data:`) evicted `PageEvents::staged`
+    /// and Chromium's `Network.getResponseBody` buffer (ADR 0052; #1071).
+    pub(crate) fn response_body_text(&self, request_id: &str) -> Option<String> {
+        let base = request_id
+            .split_once('#')
+            .map_or(request_id, |(base, _)| base);
+        let state = self.state.as_ref()?;
+        let guard = lock(&state.wall_refetch);
+        let (stored_id, bytes) = match guard.as_ref()? {
+            WallRefetchPhase::Refetching { body, .. }
+            | WallRefetchPhase::SuppressingReloads { body, .. } => body.as_ref()?,
+            WallRefetchPhase::Restoring(_) => return None,
+        };
+        (stored_id == base).then(|| String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Clears any page-level interception failure (`PageState.failure`, e.g.
+    /// `egress_refused` from a refused refetch redirect or scheduled
+    /// disallowed scheme) accrued during this Wall refetch, preserving any
+    /// failure that already waited before the refetch began as well as
+    /// Session-level and dialog failures (ADR 0052; #1071).
+    pub(crate) fn clear_refetch_failure(&self) {
+        if !self.had_prior_failure
+            && let Some(state) = &self.state
+        {
+            lock(&state.failure).take();
+        }
+    }
+
+    /// Arms local fulfillment of `url` with the first-served document bytes
+    /// while aborting any other main-frame navigation until this guard drops.
+    pub(crate) fn begin_restore(
+        &self,
+        url: &str,
+        status: u16,
+        content_type: String,
+        body: &[u8],
+    ) -> bool {
+        let Some(state) = &self.state else {
+            return false;
+        };
+        let Ok(mut parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        parsed.set_fragment(None);
+        *lock(&state.wall_refetch) = Some(WallRefetchPhase::Restoring(WallRestoreDocument {
+            url: parsed,
+            status,
+            content_type,
+            body: bytes::Bytes::copy_from_slice(body),
+        }));
+        true
+    }
+}
 
 impl Drop for WallRefetchGuard {
     fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            *lock(&state.wall_refetch_domain) = None;
+        if let Some(state) = &self.state
+            && let Some(mut guard) = state.wall_refetch.lock_on_drop()
+        {
+            *guard = None;
         }
+    }
+}
+
+/// Releases one active Response cache store suppression guard on a Session
+/// when dropped (ADR 0046; #1047).
+pub(crate) struct NoCacheStoreGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for NoCacheStoreGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

@@ -36,7 +36,7 @@ use crate::composition::CallContext;
 use crate::durable;
 use crate::settings::{
     HostDefaults, Layers, MachineLayers, Policy, Settings, SettingsError, Values, arrived_in,
-    operator_policy, policy_version, resolve, set,
+    operator_policy, policy_version, remove, resolve, set,
 };
 use crate::tasks::TaskOwner;
 
@@ -653,6 +653,26 @@ impl Draft<'_> {
             &version,
             added_in,
         )?;
+        drafted.changed = true;
+        Ok(())
+    }
+
+    /// Removes `key` from `table` (and top-level `clear` when
+    /// `table == "settings"`) of `layer`'s file so this file no longer sets
+    /// `key`, even for clearable settings where `value: null` explicitly
+    /// clears to `null`.
+    ///
+    /// # Errors
+    ///
+    /// As [`remove`].
+    pub(crate) fn remove(
+        &mut self,
+        layer: SettingsLayer,
+        table: &str,
+        key: &str,
+    ) -> Result<(), Refused> {
+        let drafted = self.drafted(layer)?;
+        drafted.text = remove(&drafted.text, table, key)?;
         drafted.changed = true;
         Ok(())
     }

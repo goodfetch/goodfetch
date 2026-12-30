@@ -28,8 +28,8 @@ use crate::cdp::carried::Carried;
 use crate::trace;
 
 pub(super) use self::record::{
-    RecordedReimport, RecordedSettings, ReopenedSource, SessionRow, encode_session_source_blob,
-    opened_source, opened_state, recorded_sessions, recorded_settings,
+    RecordedReimport, RecordedSettings, ReopenedSource, SessionRow, delete_default_session,
+    encode_session_source_blob, opened_source, opened_state, recorded_sessions, recorded_settings,
 };
 pub(crate) use self::record::{insert_remote_session, mark_session_closed, max_session_position};
 

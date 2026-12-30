@@ -19,9 +19,7 @@ use goodfetch_protocol::checkpoint::{
     PATH_NOT_WRITABLE, PathNotWritableDetails, WriteSide,
 };
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
-use goodfetch_protocol::download::{
-    DOWNLOAD_SAVE_AS, DownloadId, DownloadSaveAsParams, DownloadSaved,
-};
+use goodfetch_protocol::download::{DOWNLOAD_SAVE_AS, RUN_DOWNLOADS};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
     RECORDING_REPORT_WRITE_FAILURE, RECORDING_SAVE_AS, RecordingReportWriteFailureParams,
@@ -45,11 +43,14 @@ use crate::run::{run_error, unwritten};
 use crate::run_files::{self, KeepError, SaveError, Saving};
 use crate::runs::RunError;
 
-/// The handlers of the calls on a Run's kept files, Checkpoints, trace copies,
-/// Timeline steps, and Response recordings.
-pub(crate) fn handlers() -> [Handler; 10] {
+mod downloads;
+
+/// The handlers of the calls on a Run's kept files, Downloads, Checkpoints,
+/// trace copies, Timeline steps, and Response recordings.
+pub(crate) fn handlers() -> [Handler; 11] {
     [
-        Handler::new(&DOWNLOAD_SAVE_AS, save_as).streaming(),
+        Handler::new(&DOWNLOAD_SAVE_AS, downloads::save_as).streaming(),
+        Handler::new(&RUN_DOWNLOADS, downloads::run_downloads),
         Handler::new(&RECORDING_SAVE_AS, recording_save_as).streaming(),
         Handler::new(
             &RECORDING_REPORT_WRITE_FAILURE,
@@ -62,6 +63,15 @@ pub(crate) fn handlers() -> [Handler; 10] {
         Handler::new(&TRACE_STREAM, trace_stream).streaming(),
         Handler::new(&RUN_TIMELINE, run_timeline),
         Handler::new(&TRACE_STEP_ARTIFACT, trace_step_artifact).streaming(),
+    ]
+}
+
+/// The download handlers a Browser host exposes so its driving engine can
+/// stream completed downloads back into the driving Run's own kept files.
+pub(crate) fn browser_host_handlers() -> [Handler; 2] {
+    [
+        Handler::new(&DOWNLOAD_SAVE_AS, downloads::save_as).streaming(),
+        Handler::new(&RUN_DOWNLOADS, downloads::run_downloads),
     ]
 }
 
@@ -95,52 +105,6 @@ pub fn keep_error(run_id: &RunId, folder: &Path, error: KeepError) -> CallError 
             },
         ),
     }
-}
-
-/// A Download ID no Run's state names.
-fn no_download(download_id: &DownloadId) -> CallError {
-    CallError::protocol(
-        ProtocolFailure::InvalidParams,
-        format!(
-            "no Run keeps a Download `{}`: a Download ID is the one the engine named",
-            download_id.0
-        ),
-    )
-}
-
-async fn save_as(
-    params: DownloadSaveAsParams,
-    context: CallContext,
-) -> Result<DownloadSaved, CallError> {
-    let download_id = params.download_id;
-    let Some((run_id, position)) = download_id.split() else {
-        return Err(no_download(&download_id));
-    };
-    let failed = |error: RunError| run_error(error, &context);
-    let mut reader = context
-        .runs()
-        .reader(run_id.clone())
-        .await
-        .map_err(failed)?;
-    let record = reader
-        .read(move |connection| run_files::find(connection, position))
-        .await
-        .map_err(failed)?
-        .filter(|record| record.kind == "download")
-        .ok_or_else(|| no_download(&download_id))?;
-    let folder = context.runs().folder(run_id).await.map_err(failed)?;
-    let source = run_files::file(&folder, &record.sha256).ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("the Run's state names the file `{}`", record.sha256),
-        )
-    })?;
-    let written = save_kept(&context, &folder, source, params.path).await?;
-    Ok(DownloadSaved {
-        size: record.size,
-        sha256: record.sha256,
-        written,
-    })
 }
 
 /// Whether the Run's committed `run` row names a `mode: "record"` Response
@@ -799,6 +763,15 @@ pub async fn send_kept(
     folder: &Path,
     source: &Path,
 ) -> Result<(), CallError> {
+    send_kept_inner(context, folder, source, None).await
+}
+
+async fn send_kept_inner(
+    context: &CallContext,
+    folder: &Path,
+    source: &Path,
+    expected: Option<(u64, &str)>,
+) -> Result<(), CallError> {
     context.check_authority()?;
     let unreadable = |error: std::io::Error| {
         save_error(
@@ -823,11 +796,38 @@ pub async fn send_kept(
         })
         .await
         .map_err(unreadable)?;
-    context
-        .stream()
-        .send_file_checked(file, owner, || context.check_authority())
-        .await?
-        .map_err(unreadable)?;
+    if let Some((expected_size, expected_sha256)) = expected {
+        let (sent, actual_sha256) = context
+            .stream()
+            .send_file_hashed_checked(file, owner, || context.check_authority())
+            .await?
+            .map_err(unreadable)?;
+        if context.is_cancelled() {
+            return Err(save_error(SaveError::Cancelled, "", folder));
+        }
+        if sent != expected_size || actual_sha256 != expected_sha256 {
+            return Err(save_error(
+                SaveError::Source {
+                    reason: "other",
+                    os_code: None,
+                    message: format!(
+                        "retained file integrity mismatch while streaming: sent {sent} bytes (expected {expected_size}) with SHA-256 `{actual_sha256}` (expected `{expected_sha256}`)"
+                    ),
+                },
+                "",
+                folder,
+            ));
+        }
+    } else {
+        context
+            .stream()
+            .send_file_checked(file, owner, || context.check_authority())
+            .await?
+            .map_err(unreadable)?;
+        if context.is_cancelled() {
+            return Err(save_error(SaveError::Cancelled, "", folder));
+        }
+    }
     context.check_authority()
 }
 

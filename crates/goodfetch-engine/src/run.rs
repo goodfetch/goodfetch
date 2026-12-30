@@ -1184,10 +1184,9 @@ pub fn source_requires_browser(source: &SessionSource) -> bool {
         SessionSource::ProfileDirectory { .. }
         | SessionSource::InstalledBrowser { .. }
         | SessionSource::RunningBrowser { .. }
-        | SessionSource::CdpUrl { .. } => true,
-        SessionSource::SavedIdentity { .. }
-        | SessionSource::StateFile { .. }
-        | SessionSource::CookieHeader { .. } => false,
+        | SessionSource::CdpUrl { .. }
+        | SessionSource::SavedIdentity { .. } => true,
+        SessionSource::StateFile { .. } | SessionSource::CookieHeader { .. } => false,
     }
 }
 

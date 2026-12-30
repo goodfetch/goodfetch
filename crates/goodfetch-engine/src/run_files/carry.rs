@@ -45,11 +45,20 @@ pub(crate) enum CarryError {
 ///
 /// When a recorded file cannot be read or the chunks cannot be written.
 pub(crate) fn pack(copy: &Connection, folder: &Path) -> Result<(), CarryError> {
-    if !has_table(copy, "run_files")? {
-        return Ok(());
-    }
+    let has_files = has_table(copy, "run_files")?;
+    let has_downloads = has_table(copy, "run_downloads")?;
+    let query = match (has_files, has_downloads) {
+        (true, true) => {
+            "SELECT DISTINCT sha256 FROM run_files UNION SELECT DISTINCT sha256 FROM run_downloads WHERE state = 'complete' AND sha256 IS NOT NULL ORDER BY sha256"
+        }
+        (true, false) => "SELECT DISTINCT sha256 FROM run_files ORDER BY sha256",
+        (false, true) => {
+            "SELECT DISTINCT sha256 FROM run_downloads WHERE state = 'complete' AND sha256 IS NOT NULL ORDER BY sha256"
+        }
+        (false, false) => return Ok(()),
+    };
     let digests: Vec<String> = copy
-        .prepare("SELECT DISTINCT sha256 FROM run_files ORDER BY sha256")?
+        .prepare(query)?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut insert =

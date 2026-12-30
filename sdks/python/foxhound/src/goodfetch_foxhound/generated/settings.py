@@ -3135,6 +3135,16 @@ class SessionSourceCDPURL(TypedDict):
     """The address."""
 
 
+class ConnectionSessionWarmUpSettings(TypedDict):
+    """The `session.warm_up` settings of `FoxhoundSettings`."""
+
+    urls: NotRequired[list[str]]
+    """URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+
+    `session.warm_up.urls`.
+    """
+
+
 class ConnectionSessionSettings(TypedDict):
     """The `session` settings of `FoxhoundSettings`."""
 
@@ -3159,6 +3169,8 @@ class ConnectionSessionSettings(TypedDict):
 
     `session.source`.
     """
+
+    warm_up: NotRequired[ConnectionSessionWarmUpSettings]
 
 
 class ConnectionSinkFilesSettings(TypedDict):
@@ -5774,6 +5786,16 @@ class RunSessionRecoverySettings(TypedDict):
     """
 
 
+class RunSessionWarmUpSettings(TypedDict):
+    """The `session.warm_up` settings of `CrawlSettings`."""
+
+    urls: NotRequired[list[str]]
+    """URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+
+    `session.warm_up.urls`.
+    """
+
+
 class RunSessionSettings(TypedDict):
     """The `session` settings of `CrawlSettings`."""
 
@@ -5798,6 +5820,8 @@ class RunSessionSettings(TypedDict):
 
     `session.source`.
     """
+
+    warm_up: NotRequired[RunSessionWarmUpSettings]
 
 
 class RunSinkFilesSettings(TypedDict):

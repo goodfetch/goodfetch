@@ -45,8 +45,8 @@ export async function excludedPlaywrightCallsFailTypecheck(
   await page.click("#go");
   // @ts-expect-error no `page.fill(selector, value)` shortcut (ADR 0085, S2)
   await page.fill("#email", "a@example.com");
-  // @ts-expect-error no `page.waitForTimeout(ms)` sleep helper (ADR 0085)
-  // oxlint-disable-next-line no-restricted-properties -- compile-fail proof that `page.waitForTimeout` does not exist on `Page` (ADR 0085).
+  // @ts-expect-error `page.waitForTimeout` is a `never` tombstone (ADR 0080)
+  // oxlint-disable-next-line no-restricted-properties, typescript/no-deprecated -- compile-fail proof that `page.waitForTimeout(ms)` fails typecheck (ADRs 0080 and 0085).
   await page.waitForTimeout(100);
   // @ts-expect-error ARIA roles come from the catalog's closed value list
   page.getByRole("not-a-role");

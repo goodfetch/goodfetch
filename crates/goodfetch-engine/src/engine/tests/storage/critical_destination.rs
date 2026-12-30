@@ -56,7 +56,7 @@ async fn keep_now(params: Value, context: CallContext) -> Result<Value, CallErro
     let kept = run
         .files
         .keep_file(
-            FileKind::Download,
+            FileKind::KeyValue,
             "output.bin".to_owned(),
             Cursor::new(b"engine-payload".to_vec()),
         )

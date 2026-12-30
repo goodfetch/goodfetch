@@ -207,7 +207,10 @@ pub(crate) fn install(
             }
         }
     }
-    run_files::drop_chunks(&to).map_err(failed)
+    run_files::drop_chunks(&to).map_err(failed)?;
+    run_files::mark_active_downloads_interrupted(&to, "interrupted_by_checkpoint")
+        .map_err(failed)?;
+    Ok(())
 }
 
 /// The failure `error` of carrying the kept files of the Checkpoint or run

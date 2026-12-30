@@ -98,9 +98,19 @@ pub struct PolicyChange {
     /// The key it changes.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub key: String,
-    /// The key's new value; `null` removes it from the table.
+    /// The key's new value. For a clearable setting in `settings`, `null`
+    /// explicitly clears it to `null` (via top-level `clear = [...]`); for a
+    /// non-clearable setting, or in `lock` / `cap`, `null` removes the entry
+    /// from the table. Omit or leave `null` when `remove` is `true`.
+    #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub value: Value,
+    /// When `true`, removes `key` from `table` (and `clear`) so the Operator
+    /// policy no longer sets it, even for clearable settings where
+    /// `value: null` explicitly clears the setting to `null`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub remove: bool,
 }
 
 /// What `config.policy_write` takes.
@@ -127,12 +137,26 @@ pub struct SettingDiff {
     /// The key.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub key: String,
-    /// Its value before; `null` when the file did not hold it.
+    /// Its value before; `null` when the file did not hold it (unless
+    /// `before_cleared` is `true`, in which case it was explicitly cleared to
+    /// `null`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub before: Value,
-    /// Its value after; `null` when the write removed it.
+    /// Its value after; `null` when the write removed it (unless
+    /// `after_cleared` is `true`, in which case it is explicitly cleared to
+    /// `null`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub after: Value,
+    /// `true` when the key was explicitly cleared to `null` (via `clear`) before
+    /// the write, distinguishing explicit `null` from an absent entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub before_cleared: bool,
+    /// `true` when the key is explicitly cleared to `null` (via `clear`) after
+    /// the write, distinguishing explicit `null` from a removed entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub after_cleared: bool,
 }
 
 /// Confirmation state of a settings edit and its Audit log entry.
@@ -175,9 +199,19 @@ pub struct UserChange {
     /// The key.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub key: String,
-    /// Its new value; `null` removes it from user configuration.
+    /// Its new value. For a clearable setting, `null` explicitly clears it to
+    /// `null` (via top-level `clear = [...]`); for a non-clearable setting,
+    /// `null` removes it from user configuration. Omit or leave `null` when
+    /// `remove` is `true`.
+    #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub value: Value,
+    /// When `true`, removes `key` from user configuration (and `clear`) so
+    /// this file no longer sets it, even for clearable settings where
+    /// `value: null` explicitly clears the setting to `null`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub remove: bool,
 }
 
 /// What `config.user_write` takes.

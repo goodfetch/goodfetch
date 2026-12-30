@@ -41,6 +41,7 @@ use goodfetch_protocol::foxhound::fetch::{
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
 use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
+use goodfetch_protocol::page::access_mode::BROWSER_ACCESS_MODE;
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
 use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::setting_scopes::LABEL_SETTINGS;
@@ -61,6 +62,12 @@ const SESSION_SOURCE_KEYS: &str = "session.source.";
 
 /// What every `proxy.*` key starts with: the Run's own, never a Label's.
 const PROXY_KEYS: &str = "proxy.";
+
+/// What every `stealth.*` key starts with: the Run's own, never a Label's.
+const STEALTH_KEYS: &str = "stealth.";
+
+/// What every `identified.*` key starts with: the Run's own, never a Label's.
+const IDENTIFIED_KEYS: &str = "identified.";
 
 /// The Labels a crawl declares, each with what it sets of its own: its
 /// `fetch.tier`, the `fetch.http_from`, the `fetch.encoding`, `crawl.content_types` (ADR 0119) and
@@ -203,8 +210,9 @@ impl LabelSettings {
     /// `session.page_check`, `crawl.keep_url_fragment`,
     /// `fetch.kept_responses.urls`, `content.extractor`, `timeout.hook`,
     /// `crawl.retry.handler_failed` and
-    /// `session.source`, which the Session pool reads; `fetch.tier_race` and every `proxy.*` key, the pools'
-    /// identity policy, are the Run's only), and
+    /// `session.source`, which the Session pool reads; `fetch.tier_race`,
+    /// `browser.access_mode`, and every `proxy.*`, `stealth.*`, and
+    /// `identified.*` key, the pools' identity policy, are the Run's only), and
     /// `setting_invalid` for a `fetch.tier` that names no tier, a
     /// `fetch.http_from` that names no sender, a `fetch.encoding` that is
     /// no WHATWG Encoding label, a
@@ -762,13 +770,22 @@ impl LabelSettings {
 }
 
 /// `setting_not_applicable` for the Label `name`'s `key`, which a Label
-/// does not take: a `proxy.*` key never, since a Run's proxy settings apply
-/// to every Session of its pools, so one crawl presents one identity policy
-/// (ADRs 0093 and 0117); `fetch.tier_race` is the Run's only; the others
-/// ADR 0093 gives a Label, not yet in this engine (issue 1472).
+/// does not take: `proxy.*`, `browser.access_mode`, `stealth.*`, and
+/// `identified.*` never, since a Run's proxy, Access mode and stealth
+/// settings apply to every Session of its pools, so one crawl presents one
+/// identity policy (ADRs 0093 and 0117); `fetch.tier_race` is the Run's
+/// only; the others ADR 0093 gives a Label, not yet in this engine
+/// (issue 1472).
 fn not_taken(name: &str, key: String) -> CallError {
-    let why = if key.starts_with(PROXY_KEYS) {
+    let why = if key == PROXY_KEYS.trim_end_matches('.') || key.starts_with(PROXY_KEYS) {
         "which a Label never takes: a Run's proxy settings apply to every Session of its Session pools, so one crawl presents one identity policy".to_owned()
+    } else if key == BROWSER_ACCESS_MODE.name
+        || key == STEALTH_KEYS.trim_end_matches('.')
+        || key.starts_with(STEALTH_KEYS)
+        || key == IDENTIFIED_KEYS.trim_end_matches('.')
+        || key.starts_with(IDENTIFIED_KEYS)
+    {
+        "which a Label never takes: a Run's Access mode and stealth settings apply to every Session of its Session pools, so one crawl presents one identity policy".to_owned()
     } else {
         let only = if key == FETCH_TIER_RACE.name {
             " is set for the Run only"
@@ -947,12 +964,16 @@ fn flatten(prefix: &str, settings: &Map<String, Value>, keys: &mut Vec<(String, 
             format!("{prefix}.{name}")
         };
         match value {
-            // A Page check, a Revisit policy, Secret placeholders and HTTP credentials are each one setting's value, read whole.
+            // A Page check, a Revisit policy, Secret placeholders, HTTP
+            // credentials, and `session.pool.sources` are each one setting's
+            // value, read whole (so a non-array object on `session.pool.sources`
+            // reaches `LabelPools::of` and fails with `setting_invalid`).
             Value::Object(nested)
                 if key != SESSION_PAGE_CHECK.name
                     && key != REVISIT_POLICY.name
                     && key != SECRETS_PLACEHOLDERS.name
-                    && key != SESSION_HTTP_CREDENTIALS.name =>
+                    && key != SESSION_HTTP_CREDENTIALS.name
+                    && key != SESSION_POOL_SOURCES.name =>
             {
                 flatten(&key, nested, keys);
             }

@@ -493,6 +493,14 @@
       "start_url": "http://35.actionability.test/"
     },
     {
+      "description": "Click the confirm button after reading the rendered rows of the virtualized list without scrolling it.",
+      "digest": "a8d71e29e7902a47cb7efd8539a2ee54ce0144a366fca47428ece38652a3d441",
+      "family": "actionability",
+      "id": "actionability/36",
+      "kind": "act",
+      "start_url": "http://36.actionability.test/"
+    },
+    {
       "description": "Click the link Detail, which changes the page's route without loading a new page.",
       "digest": "5ed39e416fa3db774aa67169844d8289e217871c496122522f5b0df3174928c3",
       "family": "navigation",

@@ -1829,7 +1829,7 @@ impl Subject {
             OrderStep::Gesture => {
                 let owner = (!self.closed).then(|| self.owner.clone());
                 self.gestures.push(Asking::of(async move {
-                    match owner?.turn().await {
+                    match owner?.turn_at(0).await {
                         Ok(turn) => Some(turn),
                         Err(error) => {
                             assert_eq!(error.code(), CLOSED.name, "{error:?}");
@@ -2345,6 +2345,23 @@ async fn send_cdp_event(writer: &mut tokio::io::DuplexStream, json: &str) {
         .expect("invariant: duplex flush succeeds");
 }
 
+fn record_guard(
+    cache: &super::ClosedShadowCache,
+    key: super::ClosedShadowKey,
+    pairs: std::collections::BTreeSet<(i64, i64)>,
+    resync: &super::ClosedShadowResync,
+    now: tokio::time::Instant,
+) {
+    cache.record_in_slot(
+        key,
+        super::ClosedShadowSlot::Guard,
+        true,
+        pairs,
+        resync,
+        now,
+    );
+}
+
 fn seed_closed_shadow(
     reader: &super::PageReader,
     key: &super::ClosedShadowKey,
@@ -2358,9 +2375,7 @@ fn seed_closed_shadow(
     else {
         panic!("expected Resync when seeding {key:?}");
     };
-    reader
-        .closed_shadow()
-        .record(key.clone(), pairs, &resync, at);
+    record_guard(reader.closed_shadow(), key.clone(), pairs, &resync, at);
 }
 
 #[test]
@@ -2384,7 +2399,13 @@ fn closed_shadow_cache_hits_within_same_generation_and_evicts_on_navigation() {
         else {
             panic!("expected initial Resync");
         };
-        cache.record(key_gen1.clone(), BTreeSet::from([(10, 20)]), &resync, now);
+        record_guard(
+            &cache,
+            key_gen1.clone(),
+            BTreeSet::from([(10, 20)]),
+            &resync,
+            now,
+        );
 
         assert!(matches!(
             cache.check(
@@ -2392,7 +2413,7 @@ fn closed_shadow_cache_hits_within_same_generation_and_evicts_on_navigation() {
                 super::SyncMode::Cached,
                 now + Duration::from_millis(50)
             ),
-            super::ClosedShadowDecision::Hit(true)
+            super::ClosedShadowDecision::Hit(true, _)
         ));
 
         let super::ClosedShadowDecision::Resync(resync) = cache.check(
@@ -2402,7 +2423,8 @@ fn closed_shadow_cache_hits_within_same_generation_and_evicts_on_navigation() {
         ) else {
             panic!("expected Resync for new generation");
         };
-        cache.record(
+        record_guard(
+            &cache,
             key_gen2,
             BTreeSet::new(),
             &resync,
@@ -2431,7 +2453,7 @@ fn closed_shadow_cache_bounds_post_miss_resyncs_with_exponential_backoff() {
         else {
             panic!("expected initial Resync");
         };
-        cache.record(key.clone(), BTreeSet::new(), &resync, t0);
+        record_guard(&cache, key.clone(), BTreeSet::new(), &resync, t0);
 
         assert!(matches!(
             cache.check(
@@ -2439,7 +2461,7 @@ fn closed_shadow_cache_bounds_post_miss_resyncs_with_exponential_backoff() {
                 super::SyncMode::AfterMiss,
                 t0 + Duration::from_millis(50)
             ),
-            super::ClosedShadowDecision::Hit(false)
+            super::ClosedShadowDecision::Hit(false, _)
         ));
         assert!(matches!(
             cache.check(
@@ -2447,7 +2469,7 @@ fn closed_shadow_cache_bounds_post_miss_resyncs_with_exponential_backoff() {
                 super::SyncMode::AfterMiss,
                 t0 + Duration::from_millis(100)
             ),
-            super::ClosedShadowDecision::Hit(false)
+            super::ClosedShadowDecision::Hit(false, _)
         ));
 
         let t1 = t0 + Duration::from_millis(150);
@@ -2457,7 +2479,7 @@ fn closed_shadow_cache_bounds_post_miss_resyncs_with_exponential_backoff() {
             panic!("expected first AfterMiss Resync");
         };
         assert_eq!(resync.prior_miss_resyncs, 1);
-        cache.record(key.clone(), BTreeSet::new(), &resync, t1);
+        record_guard(&cache, key.clone(), BTreeSet::new(), &resync, t1);
 
         assert!(matches!(
             cache.check(
@@ -2465,7 +2487,7 @@ fn closed_shadow_cache_bounds_post_miss_resyncs_with_exponential_backoff() {
                 super::SyncMode::AfterMiss,
                 t1 + Duration::from_millis(250)
             ),
-            super::ClosedShadowDecision::Hit(false)
+            super::ClosedShadowDecision::Hit(false, _)
         ));
         let super::ClosedShadowDecision::Resync(resync) = cache.check(
             &key,
@@ -2496,7 +2518,7 @@ fn closed_shadow_cache_backs_off_when_static_closed_root_already_exists() {
         else {
             panic!("expected initial Resync");
         };
-        cache.record(key.clone(), static_pairs.clone(), &resync, now);
+        record_guard(&cache, key.clone(), static_pairs.clone(), &resync, now);
 
         for (step, expected_delay_ms) in [(1u32, 150u64), (2, 300), (3, 600), (4, 1200), (5, 2400)]
         {
@@ -2506,7 +2528,7 @@ fn closed_shadow_cache_backs_off_when_static_closed_root_already_exists() {
                     super::SyncMode::AfterMiss,
                     now + Duration::from_millis(expected_delay_ms - 1),
                 ),
-                super::ClosedShadowDecision::Hit(true)
+                super::ClosedShadowDecision::Hit(true, _)
             ));
             now += Duration::from_millis(expected_delay_ms);
             let super::ClosedShadowDecision::Resync(resync) =
@@ -2515,7 +2537,7 @@ fn closed_shadow_cache_backs_off_when_static_closed_root_already_exists() {
                 panic!("expected Resync at step {step}");
             };
             assert_eq!(resync.prior_miss_resyncs, step);
-            cache.record(key.clone(), static_pairs.clone(), &resync, now);
+            record_guard(&cache, key.clone(), static_pairs.clone(), &resync, now);
         }
 
         assert!(matches!(
@@ -2524,7 +2546,7 @@ fn closed_shadow_cache_backs_off_when_static_closed_root_already_exists() {
                 super::SyncMode::AfterMiss,
                 now + Duration::from_millis(2399)
             ),
-            super::ClosedShadowDecision::Hit(true)
+            super::ClosedShadowDecision::Hit(true, _)
         ));
         now += Duration::from_millis(2400);
         let super::ClosedShadowDecision::Resync(resync) =
@@ -2534,14 +2556,14 @@ fn closed_shadow_cache_backs_off_when_static_closed_root_already_exists() {
         };
 
         let expanded_pairs = BTreeSet::from([(100, 101), (200, 201)]);
-        cache.record(key.clone(), expanded_pairs, &resync, now);
+        record_guard(&cache, key.clone(), expanded_pairs, &resync, now);
         assert!(matches!(
             cache.check(
                 &key,
                 super::SyncMode::AfterMiss,
                 now + Duration::from_millis(149)
             ),
-            super::ClosedShadowDecision::Hit(true)
+            super::ClosedShadowDecision::Hit(true, _)
         ));
         let super::ClosedShadowDecision::Resync(resync) = cache.check(
             &key,
@@ -2610,7 +2632,7 @@ fn closed_shadow_cache_invalidates_directly_from_page_reader_and_isolates_pages(
                     super::SyncMode::Cached,
                     t0 + Duration::from_millis(10)
                 ),
-                super::ClosedShadowDecision::Hit(true)
+                super::ClosedShadowDecision::Hit(true, _)
             ));
 
             seed_closed_shadow(&reader, &main_key, BTreeSet::new(), t0);
@@ -2653,7 +2675,8 @@ fn closed_shadow_cache_invalidates_directly_from_page_reader_and_isolates_pages(
                 .next()
                 .await
                 .expect("Page.frameNavigated delivered");
-            reader.closed_shadow().record(
+            record_guard(
+                reader.closed_shadow(),
                 main_key.clone(),
                 BTreeSet::from([(1, 2)]),
                 &resync,
@@ -2738,7 +2761,7 @@ fn closed_shadow_cache_invalidates_child_session_on_frame_and_target_detach() {
                     super::SyncMode::Cached,
                     t0 + Duration::from_millis(30)
                 ),
-                super::ClosedShadowDecision::Hit(true)
+                super::ClosedShadowDecision::Hit(true, _)
             ));
 
             seed_closed_shadow(&reader, &child_key, BTreeSet::from([(3, 4)]), t0);
@@ -2767,5 +2790,261 @@ fn closed_shadow_cache_invalidates_child_session_on_frame_and_target_detach() {
         };
 
         let _ = tokio::join!(driver.run(), reader.reading(None), work_fut);
+    });
+}
+
+#[test]
+fn closed_shadow_cache_dirty_from_main_script_forces_resync_on_cached_and_after_miss() {
+    use std::collections::BTreeSet;
+
+    runtime().block_on(async {
+        let cache = super::ClosedShadowCache::default();
+        let t0 = closed_shadow_paused_clock().now();
+        let guard_key = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 10,
+        };
+        let child_key = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 11,
+        };
+
+        let super::ClosedShadowDecision::Resync(r1) =
+            cache.check(&guard_key, super::SyncMode::Cached, t0)
+        else {
+            panic!("expected initial Guard Resync");
+        };
+        cache.record_in_slot(
+            guard_key.clone(),
+            super::ClosedShadowSlot::Guard,
+            true,
+            BTreeSet::new(),
+            &r1,
+            t0,
+        );
+
+        let super::ClosedShadowDecision::Resync(r2) =
+            cache.check(&child_key, super::SyncMode::Cached, t0)
+        else {
+            panic!("expected initial FrameGuard Resync");
+        };
+        cache.record_in_slot(
+            child_key.clone(),
+            super::ClosedShadowSlot::FrameGuard("child-1".to_owned()),
+            false,
+            BTreeSet::new(),
+            &r2,
+            t0,
+        );
+
+        // Mark S1 dirty without evicting entries.
+        cache
+            .state
+            .lock()
+            .dirty_from_main_script
+            .insert("S1".to_owned());
+
+        let t1 = t0 + Duration::from_millis(10);
+        assert!(matches!(
+            cache.check(&guard_key, super::SyncMode::Cached, t1),
+            super::ClosedShadowDecision::Resync(super::ClosedShadowResync {
+                prior_miss_resyncs: 0,
+                prior_pairs: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            cache.check(&guard_key, super::SyncMode::AfterMiss, t1),
+            super::ClosedShadowDecision::Resync(super::ClosedShadowResync {
+                prior_miss_resyncs: 0,
+                prior_pairs: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            cache.check(&child_key, super::SyncMode::Cached, t1),
+            super::ClosedShadowDecision::Hit(false, _)
+        ));
+    });
+}
+
+#[rstest::rstest]
+#[case::root_document(true)]
+#[case::child_frame(false)]
+fn closed_shadow_cache_fail_sync_evicts_same_document_slots_bumps_epoch_and_discards_stale_writes(
+    #[case] is_root: bool,
+) {
+    use std::collections::BTreeSet;
+
+    runtime().block_on(async {
+        let cache = super::ClosedShadowCache::default();
+        let t0 = closed_shadow_paused_clock().now();
+        let guard_key = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 10,
+        };
+        let probe_key = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 0,
+        };
+        let main_pf_key = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 12,
+        };
+        let child_guard_key = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 20,
+        };
+        let child_pf_key = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 21,
+        };
+
+        let seed = |key: &super::ClosedShadowKey,
+                    slot: super::ClosedShadowSlot,
+                    root: bool,
+                    pairs: BTreeSet<(i64, i64)>| {
+            let super::ClosedShadowDecision::Resync(resync) =
+                cache.check(key, super::SyncMode::Cached, t0)
+            else {
+                panic!("expected initial Resync for {key:?}");
+            };
+            cache.record_in_slot(key.clone(), slot, root, pairs, &resync, t0);
+        };
+        seed(
+            &guard_key,
+            super::ClosedShadowSlot::Guard,
+            true,
+            BTreeSet::from([(1, 2)]),
+        );
+        seed(
+            &probe_key,
+            super::ClosedShadowSlot::DocumentProbe,
+            true,
+            BTreeSet::from([(1, 2)]),
+        );
+        seed(
+            &main_pf_key,
+            super::ClosedShadowSlot::PageFunction("main".to_owned()),
+            true,
+            BTreeSet::from([(1, 2)]),
+        );
+        seed(
+            &child_guard_key,
+            super::ClosedShadowSlot::FrameGuard("child-1".to_owned()),
+            false,
+            BTreeSet::from([(3, 4)]),
+        );
+        seed(
+            &child_pf_key,
+            super::ClosedShadowSlot::PageFunction("child-1".to_owned()),
+            false,
+            BTreeSet::from([(3, 4)]),
+        );
+
+        let t1 = t0 + Duration::from_millis(200);
+        let stale_key = if is_root {
+            &guard_key
+        } else {
+            &child_guard_key
+        };
+        let super::ClosedShadowDecision::Resync(stale_resync) =
+            cache.check(stale_key, super::SyncMode::AfterMiss, t1)
+        else {
+            panic!("expected in-flight AfterMiss Resync token");
+        };
+        let epoch_before = cache.epoch("S1");
+
+        if is_root {
+            cache.fail_sync(&guard_key, &super::ClosedShadowSlot::Guard, true);
+        } else {
+            cache.fail_sync(
+                &child_guard_key,
+                &super::ClosedShadowSlot::FrameGuard("child-1".to_owned()),
+                false,
+            );
+        }
+
+        assert_ne!(
+            cache.epoch("S1"),
+            epoch_before,
+            "fail_sync must advance session epoch"
+        );
+        let t2 = t1 + Duration::from_millis(10);
+        if is_root {
+            assert!(cache.session_dirty_from_main_script("S1"));
+            assert!(matches!(
+                cache.check(&guard_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Resync(_)
+            ));
+            assert!(matches!(
+                cache.check(&probe_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Resync(_)
+            ));
+            assert!(matches!(
+                cache.check(&main_pf_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Resync(_)
+            ));
+            assert!(matches!(
+                cache.check(&child_guard_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Hit(true, _)
+            ));
+            assert!(matches!(
+                cache.check(&child_pf_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Hit(true, _)
+            ));
+
+            cache.record_in_slot(
+                guard_key.clone(),
+                super::ClosedShadowSlot::Guard,
+                true,
+                BTreeSet::from([(1, 2)]),
+                &stale_resync,
+                t2,
+            );
+            assert!(
+                cache.session_dirty_from_main_script("S1"),
+                "stale in-flight write must not clear dirty_from_main_script"
+            );
+            assert!(matches!(
+                cache.check(&guard_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Resync(_)
+            ));
+        } else {
+            assert!(!cache.session_dirty_from_main_script("S1"));
+            assert!(matches!(
+                cache.check(&child_guard_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Resync(_)
+            ));
+            assert!(matches!(
+                cache.check(&child_pf_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Resync(_)
+            ));
+            assert!(matches!(
+                cache.check(&guard_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Hit(true, _)
+            ));
+            assert!(matches!(
+                cache.check(&probe_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Hit(true, _)
+            ));
+            assert!(matches!(
+                cache.check(&main_pf_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Hit(true, _)
+            ));
+
+            cache.record_in_slot(
+                child_guard_key.clone(),
+                super::ClosedShadowSlot::FrameGuard("child-1".to_owned()),
+                false,
+                BTreeSet::from([(3, 4)]),
+                &stale_resync,
+                t2,
+            );
+            assert!(matches!(
+                cache.check(&child_guard_key, super::SyncMode::Cached, t2),
+                super::ClosedShadowDecision::Resync(_)
+            ));
+        }
     });
 }

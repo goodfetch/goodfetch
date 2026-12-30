@@ -50,8 +50,7 @@ use crate::document::{self, CONTROLS, Locating, LocatorInvalid, Matched, Selecto
 use crate::expected_page::{self, Verdict};
 use crate::refresh::{self, Refresh};
 use crate::use_signals::{
-    self, MarkupRead, SignalNames, SignalReaders, TdmReservation, UseSignals, names_license,
-    tdm_meta_reservation,
+    self, MarkupRead, SignalNames, SignalReaders, UseSignals, names_license, tdm_meta_reservation,
 };
 
 /// What a Run asks of its crawl requests' own documents, beyond what every
@@ -147,8 +146,7 @@ impl SignalStream {
             tdm_reservation: metas
                 .iter()
                 .filter_map(own)
-                .find_map(|meta| tdm_meta_reservation(meta.attr("name"), meta.attr("content")))
-                .unwrap_or(TdmReservation::Unset),
+                .find_map(|meta| tdm_meta_reservation(meta.attr("name"), meta.attr("content"))),
             base_href: bases
                 .iter()
                 .filter_map(own)

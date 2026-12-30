@@ -124,6 +124,7 @@ pub(super) struct LoadingFailedOutcome {
     pub(super) recorded_sequence: Option<u64>,
     pub(super) proxy_permit: Option<ProxyPermit>,
     pub(super) document: Arc<str>,
+    pub(super) document_reset_gen: u64,
     pub(super) released: ReleasedOnFailure,
 }
 
@@ -412,6 +413,7 @@ struct NetworkRequests {
 }
 
 struct ActiveHop {
+    document_reset_gen: u64,
     document: Arc<str>,
     permit: Option<(Option<NetworkId>, Permit)>,
     proxy_permit: Option<(Option<NetworkId>, ProxyPermit)>,
@@ -420,6 +422,7 @@ struct ActiveHop {
 impl ActiveHop {
     fn new() -> Self {
         Self {
+            document_reset_gen: 0,
             document: Arc::from(""),
             permit: None,
             proxy_permit: None,
@@ -775,8 +778,28 @@ impl InFlightState {
         Arc::clone(&self.lock().active_hop.document)
     }
 
+    pub(super) fn document_for_generation(&self, current_gen: u64) -> Arc<str> {
+        let guard = self.lock();
+        if guard.active_hop.document_reset_gen == current_gen {
+            Arc::clone(&guard.active_hop.document)
+        } else {
+            Arc::from("")
+        }
+    }
+
     pub(super) fn set_document(&self, url: &str) {
-        let previous = std::mem::replace(&mut self.lock().active_hop.document, Arc::from(url));
+        self.set_document_for_generation(url, 0);
+    }
+
+    pub(super) fn set_document_for_generation(&self, url: &str, reset_gen: u64) {
+        let previous = {
+            let mut guard = self.lock();
+            if reset_gen < guard.active_hop.document_reset_gen {
+                return;
+            }
+            guard.active_hop.document_reset_gen = reset_gen;
+            std::mem::replace(&mut guard.active_hop.document, Arc::from(url))
+        };
         drop(previous);
     }
 
@@ -905,10 +928,12 @@ impl InFlightState {
             .active_hop
             .take_proxy_permit_matching(Some(network_id));
         let document = Arc::clone(&guard.active_hop.document);
+        let document_reset_gen = guard.active_hop.document_reset_gen;
         LoadingFailedOutcome {
             recorded_sequence,
             proxy_permit,
             document,
+            document_reset_gen,
             released: ReleasedOnFailure {
                 _permit: permit,
                 _navigation_guards: navigation_guards,
@@ -961,11 +986,32 @@ impl InFlightState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::time::Duration;
+
+    pub(in super::super) fn storing_is_empty(state: &super::InFlightState) -> bool {
+        state
+            .lock()
+            .paused
+            .entries
+            .values()
+            .all(|entry| entry.storing.is_none())
+    }
+
+    pub(in super::super) fn has_storing(
+        state: &super::InFlightState,
+        id: &super::PausedId,
+    ) -> bool {
+        state
+            .lock()
+            .paused
+            .entries
+            .get(id)
+            .is_some_and(|entry| entry.storing.is_some())
+    }
 
     use bytes::Bytes;
     use goodfetch_engine::clock::Clock;
@@ -1028,6 +1074,7 @@ mod tests {
             stale: None,
             navigation: false,
             scope: EntryScope::default(),
+            no_cache_store: false,
         }
     }
 
@@ -1428,5 +1475,17 @@ mod tests {
             later_read.is_err(),
             "later reads must never read past an interrupted InFlightState lock (ADR 0148)"
         );
+    }
+
+    #[test]
+    fn set_document_for_generation_ignores_stale_generation_after_reuse() {
+        let (owner, _) = test_owner();
+        let state = InFlightState::owned(owner);
+
+        state.set_document_for_generation("https://req2.test/live", 1);
+        state.set_document_for_generation("https://req1.test/stale", 0);
+
+        assert_eq!(&*state.document_for_generation(1), "https://req2.test/live");
+        assert_eq!(&*state.document_for_generation(2), "");
     }
 }

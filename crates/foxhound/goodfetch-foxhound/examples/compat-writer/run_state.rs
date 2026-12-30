@@ -1107,20 +1107,82 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             .await
             .expect("the proxy bytes are counted");
         write_partitioned_crawl_membership(&run.state).await;
+        write_paused_challenge_learned_step(&run.state).await;
         write_paused_clean_up_switch(
             &run.state,
             std::time::SystemTime::from(context.engine().clock().timestamp()),
         )
         .await;
         write_paused_robots_txt(&run.own_robots_txt).await;
+        // Keep one `KeyValue` file in `run_files` so the `run_files` table
+        // remains covered without colliding with `run_downloads` position 1.
         run.files
             .keep_file(
-                FileKind::Download,
+                FileKind::KeyValue,
+                "large-kv-entry".to_owned(),
+                std::io::Cursor::new(b"key-value-kept-payload\n".to_vec()),
+            )
+            .await
+            .expect("the KeyValue file is kept");
+        // Seed `books.csv` as `run_downloads` position 1 (`paused.download-1`)
+        // alongside failed rows covering both `download_failed` and
+        // `file_write_failed` with `(failure_io_reason, failure_os_code)` so
+        // the run-state and checkpoint compatibility corpora cover every
+        // Download ledger column without a dual-table position-1 collision
+        // (ADRs 0066, 0085 and 0116; #3288).
+        let completed_dl = run
+            .files
+            .begin_download(
+                Some("paused.page-1".to_owned()),
+                "https://shop.test/books.csv".to_owned(),
                 "books.csv".to_owned(),
+            )
+            .await
+            .expect("completed download begins");
+        run.files
+            .complete_download_from_reader(
+                completed_dl,
                 std::io::Cursor::new(b"title,price\nDune,9.99\n".to_vec()),
             )
             .await
-            .expect("the Download's file is kept");
+            .expect("completed download is kept");
+        let failed_dl = run
+            .files
+            .begin_download(
+                Some("paused.page-1".to_owned()),
+                "https://shop.test/broken.bin".to_owned(),
+                "broken.bin".to_owned(),
+            )
+            .await
+            .expect("failed download begins");
+        run.files
+            .fail_download(
+                failed_dl,
+                "download_failed",
+                "the browser cancelled or failed the download".to_owned(),
+            )
+            .await
+            .expect("failed download is recorded");
+        let storage_failed_dl = run
+            .files
+            .begin_download(
+                Some("paused.page-1".to_owned()),
+                "https://shop.test/full.bin".to_owned(),
+                "full.bin".to_owned(),
+            )
+            .await
+            .expect("storage-failed download begins");
+        run.files
+            .fail_download_with_io(
+                storage_failed_dl,
+                "file_write_failed",
+                "could not keep the download in the Run's folder: No space left on device"
+                    .to_owned(),
+                Some("storage_full"),
+                Some("ENOSPC"),
+            )
+            .await
+            .expect("storage-failed download is recorded");
         // Fixed blobs of the sealed layout's shape (version, nonce, payload
         // and tag) on closed rows so no resume opens them.
         let sealed_source = sealed_fixture(90, 53);
@@ -1172,6 +1234,26 @@ async fn write_partitioned_crawl_membership(state: &RunState) {
         })
         .await
         .expect("partitioned_crawl_membership and partition_domain_state are recorded");
+}
+
+/// Records a per-domain learned Challenge step in the paused Run so the
+/// run-state and checkpoint compatibility corpora cover `challenge_learned_steps`
+/// (ADRs 0004, 0035 and 0066; #1071).
+async fn write_paused_challenge_learned_step(state: &RunState) {
+    state
+        .write(|connection| {
+            connection
+                .execute(
+                    "INSERT INTO challenge_learned_steps (domain_key, step) VALUES (?1, ?2)",
+                    rusqlite::params![
+                        "shop.test",
+                        goodfetch_protocol::page::challenge::ChallengeStep::TimedWait.as_str(),
+                    ],
+                )
+                .map(drop)
+        })
+        .await
+        .expect("challenge_learned_steps row is recorded");
 }
 
 /// Records a Clean-up rules switch on the paused Run (ADR 0139).

@@ -36,7 +36,13 @@ function collect(read) {
           `the page function answered ${described(row)} for match ${index}: answer \`{ key, value }\`, \`key\` a string, or \`null\` to skip the match`,
         );
       }
-      rows[rows.length] = { __proto__: null, key: row.key, value: row.value };
+      Object.defineProperty(rows, rows.length, {
+        __proto__: null,
+        value: { __proto__: null, key: row.key, value: row.value },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
     const INTEGER = /^\s*-?\d+\s*$/u;
     const declaredBy = (element, attribute) => {

@@ -781,6 +781,11 @@ export class Channel {
     this.#settingTimeouts = new Map(limits.map((limit) => [limit.key, limit]));
   }
 
+  /** The timeout setting `key` resolved by the engine's `hello` result, if any. */
+  timeoutSetting(key: string): ErrorLimit | undefined {
+    return this.#settingTimeouts.get(key);
+  }
+
   /** Sends the call `id`, which holds a place in flight until it is answered. */
   #dispatch(id: MessageId, request: Uint8Array): void {
     const waiting = this.#waiting.get(id);

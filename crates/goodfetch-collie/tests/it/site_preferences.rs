@@ -2,7 +2,8 @@
 //! pressing harder on Collie (ADRs 0016, 0086 and 0088; ticket 643).
 
 use goodfetch_protocol::catalog::Product;
-use goodfetch_test_client::{Attached, hello, robots_txt_read, robots_txt_readings};
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+use goodfetch_test_client::{Attached, HomeLayout, hello, robots_txt_read, robots_txt_readings};
 use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache, cli};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
@@ -13,11 +14,39 @@ use crate::page::{opened, started_with};
 /// Proving ground host whose `/robots.txt` declares `Content-Signal: … ai-train=no`.
 const CONTENT_SIGNAL_HOST: &str = "3.access-policy.test";
 
+/// Proving ground host whose `/catalog/1` carries no Site preference headers
+/// and whose `/catalog/2` serves `tdm-reservation: 1`.
+const TDMREP_HOST: &str = "5.access-policy.test";
+
 /// Proving ground host whose `/robots.txt` redirects six times, past RFC 9309's
 /// five-redirect limit.
 const REDIRECTING_ROBOTS_HOST: &str = "redirecting-robots.access-policy.test";
 
 const SEED: u64 = 643;
+
+/// Provenance entries of `run_id` whose `action` matches `action`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads the Run's trace/provenance.jsonl after the engine finished, on no async worker"
+)]
+fn provenance_entries(env: &TestEnv, run_id: &str, action: &str) -> Vec<Value> {
+    let path = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PROVENANCE);
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["action"] == json!(action))
+        .collect()
+}
+
+/// The `page_weakly_checked` Provenance entry in `entries` matching `url`.
+fn checked_for<'a>(entries: &'a [Value], url: &str) -> &'a Value {
+    entries
+        .iter()
+        .find(|entry| entry["url"] == json!(url))
+        .unwrap_or_else(|| panic!("missing page_weakly_checked for {url}: {entries:?}"))
+}
 
 /// A run with no Purpose records `search`, a run declaring `ai-train` records
 /// `ai-train`, and each page's `robots_txt` Provenance entry carries the
@@ -147,6 +176,109 @@ fn a_navigation_records_robots_txt_past_five_redirects_as_unavailable_in_provena
             &json!("still redirecting after the 5-redirect limit"),
         ),
         "{readings:?}"
+    );
+}
+
+/// Even with `site_preferences.read_robots_txt_for_navigation` off (the
+/// default), each navigation's ordinary `page_weakly_checked` Provenance
+/// entry carries the Run's `site_preferences.purpose` and any HTTP response
+/// Site preferences (`tdm_reservation: "reserved"` on `/catalog/2`, absent on
+/// `/catalog/1`), without fetching robots.txt or emitting extra C4 entries
+/// (#4063).
+///
+/// Covers: `story:4-77`, `setting:site_preferences.purpose`, `setting:site_preferences.read_robots_txt_for_navigation`
+#[test]
+fn a_navigation_records_purpose_and_response_site_preferences_without_reading_robots_txt() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let url_absent = proving_ground.url(TDMREP_HOST, "/catalog/1");
+    let url_reserved = proving_ground.url(TDMREP_HOST, "/catalog/2");
+
+    // Explicit purpose with `read_robots_txt_for_navigation: false`.
+    let explicit_run = "response-prefs-explicit";
+    let mut explicit_settings = Map::new();
+    explicit_settings.insert(
+        "site_preferences".to_owned(),
+        json!({ "purpose": "ai-train", "read_robots_txt_for_navigation": false }),
+    );
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        explicit_run,
+        &explicit_settings,
+        |_| {},
+    );
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": explicit_run })));
+    let goto1 = engine.ask(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id.0, "url": url_absent }),
+    );
+    assert!(goto1.get("result").is_some(), "{goto1}");
+    let goto2 = engine.ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": page.page_id.0, "url": url_reserved }),
+    );
+    assert!(goto2.get("result").is_some(), "{goto2}");
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": explicit_run }));
+    let _ = engine.finish();
+
+    assert!(
+        robots_txt_readings(&env, explicit_run).is_empty(),
+        "read_robots_txt_for_navigation: false must emit no robots_txt entries"
+    );
+    assert!(
+        provenance_entries(&env, explicit_run, "consent").is_empty(),
+        "plain navigations must emit zero extra consent C4 entries"
+    );
+    let explicit_checked = provenance_entries(&env, explicit_run, "page_weakly_checked");
+    assert_eq!(explicit_checked.len(), 2, "{explicit_checked:?}");
+    assert_eq!(
+        checked_for(&explicit_checked, &url_absent)["site_preferences"],
+        json!({ "purpose": "ai-train" }),
+        "{explicit_checked:?}"
+    );
+    assert_eq!(
+        checked_for(&explicit_checked, &url_reserved)["site_preferences"],
+        json!({ "purpose": "ai-train", "tdm_reservation": "reserved" }),
+        "{explicit_checked:?}"
+    );
+
+    // Default settings (`purpose: "search"`, `read_robots_txt_for_navigation: false`).
+    let default_run = "response-prefs-default";
+    let default_settings = Map::new();
+    let mut default_engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        default_run,
+        &default_settings,
+        |_| {},
+    );
+    let default_page =
+        opened(&default_engine.ask(2, "run.new_page", &json!({ "run_id": default_run })));
+    let goto_default = default_engine.ask(
+        3,
+        "page.goto",
+        &json!({ "page_id": default_page.page_id.0, "url": url_reserved }),
+    );
+    assert!(goto_default.get("result").is_some(), "{goto_default}");
+    let _ = default_engine.ask(4, "run.finish", &json!({ "run_id": default_run }));
+    let _ = default_engine.finish();
+
+    assert!(
+        robots_txt_readings(&env, default_run).is_empty(),
+        "default read_robots_txt_for_navigation (false) must emit no robots_txt entries"
+    );
+    let default_checked = provenance_entries(&env, default_run, "page_weakly_checked");
+    assert_eq!(default_checked.len(), 1, "{default_checked:?}");
+    assert_eq!(
+        default_checked[0]["site_preferences"],
+        json!({ "purpose": "search", "tdm_reservation": "reserved" }),
+        "{default_checked:?}"
     );
 }
 

@@ -70,6 +70,16 @@ fn error(answer: &Value) -> (Value, Value) {
 fn on_an_exposed_daemon_a_loopback_cdp_url_is_refused() {
     let env = TestEnv::new();
     let (url, accepted) = stand_in();
+    let policy = HomeLayout::of(env.home()).operator_policy();
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    // Daemons with accounts default `session.allowed_sources` to non-machine
+    // sources (#4431); allow `cdp_url` in Operator policy so this test reaches
+    // ADR 0056's loopback `cdp_url_not_allowed` check.
+    std::fs::write(
+        &policy,
+        "version = \"0.1\"\n\n[settings.session]\nallowed_sources = [\"saved_identity\", \"state_file\", \"cookie_header\", \"cdp_url\"]\n",
+    )
+    .unwrap();
     env.user_configuration(&format!(
         "daemon.address = \"{ANY_PORT}\"\ndaemon.tls.upstream = true\n"
     ));

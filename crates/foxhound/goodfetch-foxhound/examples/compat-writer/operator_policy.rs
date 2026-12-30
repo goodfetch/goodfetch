@@ -48,6 +48,11 @@ pub(crate) fn run(output_dir: std::path::PathBuf) {
     let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
         .expect("invariant: the crate's version is a Product version");
     let files = std::iter::once((OPERATOR_POLICY_FILE.to_owned(), text))
+        .chain(std::iter::once((
+            "clear.toml".to_owned(),
+            "version = \"0.1\"\nlowest_minor = 0\nclear = [\"saved_identity.max_unused_age\"]\n"
+                .to_owned(),
+        )))
         .chain(
             ["settings", "lock"]
                 .into_iter()

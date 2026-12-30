@@ -113,10 +113,11 @@ use goodfetch_protocol::page::events::{
 };
 use goodfetch_protocol::page::files::{FileChooserId, PAGE_FILE_CHOOSER, PageFileChooser};
 use goodfetch_protocol::page::{
-    BodyHandle, PageId, PageResponse, RESPONSE_TRUNCATED, ResponseRedirect,
-    ResponseTruncatedDetails,
+    BodyHandle, PAGE_DOWNLOAD, PageDownload, PageId, PageResponse, RESPONSE_TRUNCATED,
+    ResponseRedirect, ResponseTruncatedDetails,
 };
 use goodfetch_protocol::run_trace::TimelineKind;
+use goodfetch_protocol::site_preferences::Purpose;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -139,6 +140,7 @@ use crate::cdp::{
     SocketFrame, TargetSession, TraceCaptureStage,
 };
 use crate::errors::{Closed, closed, events_lost};
+use crate::navigation_provenance::{NavigationKey, NavigationProvenance, SitePreferencesNote};
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::page_value::{Kept, ObservedResponse, Observer};
 use crate::url_pattern::UrlPattern;
@@ -319,6 +321,8 @@ pub(crate) struct RunPowers {
     pub(crate) secrets: RunSecrets,
     pub(crate) trace: RunTrace,
     pub(crate) progress: Option<Progress>,
+    pub(crate) navigation_provenance: NavigationProvenance,
+    pub(crate) purpose: Purpose,
 }
 
 /// Typed cross-document main-frame navigation stream `(generation, url)`.
@@ -1115,6 +1119,27 @@ impl PageEvents {
             latest_frame,
             run,
         });
+        let emit_shared = Arc::downgrade(&shared);
+        let page_id_rx = shared.page_id.clone();
+        shared.driver.register_download_page(
+            page_id_rx,
+            Arc::new(move |download_id, url, suggested_filename| {
+                let Some(shared) = emit_shared.upgrade() else {
+                    return;
+                };
+                let mut state = lock(&shared.state);
+                state.download_started = true;
+                let page_id = shared.page_id();
+                emit_with(&mut state, PageEventName::Download, &PAGE_DOWNLOAD, || {
+                    PageDownload {
+                        page_id,
+                        download_id,
+                        url,
+                        suggested_filename,
+                    }
+                });
+            }),
+        );
         if let Some(task) = observer_task {
             shared.spawn(run_observer(Arc::clone(&shared), task));
         }
@@ -1356,6 +1381,7 @@ impl PageEvents {
     pub(crate) fn close(&self) {
         // Closed first, so a listener armed from now arms nothing.
         self.shared.closed.send_replace(true);
+        self.shared.driver.unregister_download_page();
         answer_every_waiter(&self.shared);
     }
 
@@ -2410,6 +2436,15 @@ fn emit_with<T: serde::Serialize>(
     }
 }
 
+/// Side effects returned by [`take_in_locked`] to apply after dropping
+/// `shared.state` so no lock is nested inside another.
+#[derive(Default)]
+struct TakenIn {
+    observer: Option<(Arc<Observing>, ObserveJob)>,
+    trace_record: Option<TimelineRecord>,
+    site_preferences: Option<(NavigationKey, SitePreferencesNote)>,
+}
+
 /// Takes in one event of the page's target, or of one of its
 /// out-of-process frames on `session`, as it changes the page's state and
 /// sends the page's events it makes.
@@ -2435,14 +2470,20 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
         return;
     }
     let FollowedEvent::LoadingFailed(failed) = event else {
-        let (job, trace_record) = {
+        let taken = {
             let mut guard = lock(&shared.state);
             take_in_locked(shared, &mut guard, event, session)
         };
-        if let Some(record) = trace_record {
+        if let Some(record) = taken.trace_record {
             shared.run.trace.timeline_enqueue(record).await;
         }
-        if let Some((observing, job)) = job {
+        if let Some((key, note)) = taken.site_preferences {
+            shared
+                .run
+                .navigation_provenance
+                .attach_site_preferences(&key, note);
+        }
+        if let Some((observing, job)) = taken.observer {
             enqueue_observer(shared, observing, job).await;
         }
         return;
@@ -2461,23 +2502,45 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
 
 /// Takes in an event other than a request's failure, under the page's
 /// state's lock, returning any matching response queued for the page's
-/// observer and any Timeline network record so both run after the lock drops.
+/// observer, any Timeline network record, and any main-frame response Site
+/// preferences note so all are delivered after the lock drops (zero nested locks).
 fn take_in_locked(
     shared: &Arc<Shared>,
     state: &mut State,
     event: FollowedEvent,
     session: Option<&TargetSession>,
-) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
+) -> TakenIn {
     match event {
         FollowedEvent::RequestSent(sent) => {
-            return (sent_request(shared, state, sent, session), None);
+            return TakenIn {
+                observer: sent_request(shared, state, sent, session),
+                trace_record: None,
+                site_preferences: None,
+            };
         }
         FollowedEvent::ResponseReceived(received) => {
             let Some(tracked) = state.requests.get_mut(received.network_id()) else {
-                return (None, None);
+                return TakenIn::default();
             };
             let mut response = received.response().of(&tracked.request.request_id);
             response.redirect_chain.clone_from(&tracked.redirect_hops);
+            let site_preferences = tracked.is_main_frame_document.then(|| {
+                let loader = received.loader_id();
+                let loader_id = if loader.is_empty() {
+                    received.network_id()
+                } else {
+                    loader
+                };
+                let key = NavigationKey::new(shared.page_id(), loader_id);
+                let note = SitePreferencesNote::from_response(
+                    shared.run.purpose,
+                    response
+                        .headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                );
+                (key, note)
+            });
             tracked.from_the_network = received.response().came_from_the_network();
             tracked.response = Some(response);
             tracked.answered_at = Some(shared.clock.wall());
@@ -2504,6 +2567,11 @@ fn take_in_locked(
                     send_encoded(state, permit, &PAGE_RESPONSE, &exchange);
                 }
             }
+            return TakenIn {
+                observer: None,
+                trace_record: None,
+                site_preferences,
+            };
         }
         FollowedEvent::DataReceived { network_id, length } => {
             if let Some(tracked) = state.requests.get_mut(&network_id) {
@@ -2514,7 +2582,13 @@ fn take_in_locked(
             network_id,
             encoded_length,
         } => {
-            return finished_request(shared, state, &network_id, encoded_length);
+            let (observer, trace_record) =
+                finished_request(shared, state, &network_id, encoded_length);
+            return TakenIn {
+                observer,
+                trace_record,
+                site_preferences: None,
+            };
         }
         FollowedEvent::DownloadWillBegin => {
             state.download_started = true;
@@ -2528,27 +2602,41 @@ fn take_in_locked(
         event @ (FollowedEvent::FrameNavigated(_)
         | FollowedEvent::NavigatedWithinDocument { .. }
         | FollowedEvent::Lifecycle { .. }) => {
-            // An out-of-process frame's own document is no page's document.
-            if session.is_none() {
-                if let FollowedEvent::FrameNavigated(navigated) = &event
-                    && navigated.main
-                {
-                    let loader = navigated.loader.clone();
-                    let requests = &state.requests;
-                    state.staged.retain(|id| {
-                        id == loader
-                            || requests
-                                .get(id)
-                                .is_some_and(|tracked| tracked.ended.is_none())
-                    });
-                    state.file_choosers = Latest::default();
-                }
-                document::take_in(shared, state, event);
-            }
+            take_in_navigation(shared, state, event, session);
         }
         event => take_in_other(shared, state, event),
     }
-    (None, None)
+    TakenIn::default()
+}
+
+fn take_in_navigation(
+    shared: &Arc<Shared>,
+    state: &mut State,
+    event: FollowedEvent,
+    session: Option<&TargetSession>,
+) {
+    if let FollowedEvent::FrameNavigated(navigated) = &event
+        && (!navigated.main || session.is_some())
+    {
+        shared.driver.register_download_subframe(&navigated.frame);
+    }
+    // An out-of-process frame's own document is no page's document.
+    if session.is_none() {
+        if let FollowedEvent::FrameNavigated(navigated) = &event
+            && navigated.main
+        {
+            let loader = navigated.loader.clone();
+            let requests = &state.requests;
+            state.staged.retain(|id| {
+                id == loader
+                    || requests
+                        .get(id)
+                        .is_some_and(|tracked| tracked.ended.is_none())
+            });
+            state.file_choosers = Latest::default();
+        }
+        document::take_in(shared, state, event);
+    }
 }
 
 /// Records and emits one `Page.fileChooserOpened` event under `state`'s lock.

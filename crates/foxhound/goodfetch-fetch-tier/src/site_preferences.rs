@@ -58,8 +58,8 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::use_signals::{
-    ParsedRsl, Purpose, SignalFiles, TdmRepOutcome, TdmReservation, UseSignals,
-    content_signals_refusing, rsl_location, tdmrep_location,
+    ParsedRsl, Purpose, SignalFiles, TdmRepOutcome, UseSignals, content_signals_refusing,
+    rsl_location, tdmrep_location,
 };
 
 /// What a request is, as a site's preferences judge it.
@@ -370,6 +370,10 @@ pub struct SitePreferences {
     /// `site_preferences.robots_txt_user_agent`, when it is a product
     /// token: a value that is none names no group.
     operator: Option<ProductToken>,
+    /// The Run's declared `site_preferences.purpose`, read once from resolved
+    /// settings even when `site_preferences.respect_use_signals` is off or
+    /// `search` (ADR 0016, ADR 0140).
+    declared_purpose: Purpose,
     /// The Purpose `site_preferences.purpose` declares, while
     /// `site_preferences.respect_use_signals` is on and it is not
     /// `search`, which is no declaration (ADR 0086).
@@ -392,10 +396,11 @@ pub struct SitePreferences {
 impl SitePreferences {
     /// The preferences a crawl under `settings` honours.
     pub fn of(settings: &Resolved) -> Self {
+        let declared_purpose =
+            Purpose::named(settings.get(&SITE_PREFERENCES_PURPOSE)).unwrap_or_default();
         let purpose = settings
             .get::<bool>(&SITE_PREFERENCES_RESPECT_USE_SIGNALS)
-            .then(|| Purpose::named(settings.get(&SITE_PREFERENCES_PURPOSE)))
-            .flatten()
+            .then_some(declared_purpose)
             .filter(|purpose| *purpose != Purpose::Search);
         Self {
             respect_robots_txt: settings.get(&SITE_PREFERENCES_RESPECT_ROBOTS_TXT),
@@ -404,6 +409,7 @@ impl SitePreferences {
             operator: settings
                 .get::<Option<&str>>(&SITE_PREFERENCES_ROBOTS_TXT_USER_AGENT)
                 .and_then(|token| ProductToken::new(token).ok()),
+            declared_purpose,
             purpose,
             signal_files: SignalFiles::default(),
             limits: Limits::of(settings),
@@ -444,6 +450,14 @@ impl SitePreferences {
     /// against robots.txt while `site_preferences.respect_robots_txt` is off.
     pub fn marks_robots_txt_ignored(&self) -> bool {
         !self.respect_robots_txt && self.mark_robots_txt_ignored
+    }
+
+    /// The Run's declared `site_preferences.purpose` (ADR 0016), read once at
+    /// crawl start even when `site_preferences.respect_use_signals` is off or
+    /// the Purpose is `search`.
+    #[must_use]
+    pub fn declared_purpose(&self) -> Purpose {
+        self.declared_purpose
     }
 
     /// Whether the AI-use signals are judged, against a Purpose: a
@@ -822,17 +836,17 @@ impl SitePreferences {
         };
         let parsed_url = Url::parse(url).ok();
         let origin_tdm = match (&parsed_url, signals.tdm_reservation_state()) {
-            (Some(parsed), TdmReservation::Unset) => {
+            (Some(parsed), None) => {
                 if let Some(location) = tdmrep_location(parsed) {
                     match self.tdmrep_file(&location, &mut fetch).await? {
                         Some(table) => table.reservation_for(parsed),
-                        None => TdmReservation::Unset,
+                        None => None,
                     }
                 } else {
-                    TdmReservation::Unset
+                    None
                 }
             }
-            _ => TdmReservation::Unset,
+            _ => None,
         };
         let robots_usage = match parsed_url.as_ref() {
             Some(parsed) => {

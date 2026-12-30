@@ -69,6 +69,9 @@ pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailur
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_watermark: AtomicU64::new(0),
+        document_list_blocks: Mutex::new(super::DocumentListBlocks::new()),
+        has_document_list_blocks: AtomicBool::new(false),
+        reset_generation: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
@@ -80,7 +83,7 @@ pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailur
         discovery: Mutex::new(None),
         caching: session.caching.clone(),
         pending_cache: Mutex::new(None),
-        wall_refetch_domain: Mutex::new(None),
+        wall_refetch: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
         fetch_wanted: AtomicBool::new(true),
@@ -91,9 +94,15 @@ pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailur
             frames: Vec::new(),
         }),
         suppress_favicon: false,
+        no_cache_store: Arc::clone(&session.no_cache_store),
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
     }
+}
+
+/// Whether Response cache stores are currently suppressed on `session`.
+pub(crate) fn cache_store_suppressed(session: &SessionInterception) -> bool {
+    session.no_cache_store.load(Ordering::Acquire) > 0
 }
 
 /// The side of the interception of the page `page` of the Session whose
@@ -122,6 +131,18 @@ pub(crate) fn hold_serving_with_state(
     let state = Arc::new(state_of(session, Some(LeftFailure::default())));
     let interception = PageInterception::joined(page, &session.pending, &state);
     (interception, state)
+}
+
+/// Like [`hold_serving`], also returning the page's [`LeftFailure`] slot so
+/// tests can inject interception-left page failures (e.g. `egress_refused`).
+pub(crate) fn hold_serving_with_failure(
+    page: &watch::Receiver<PageId>,
+    session: &SessionInterception,
+) -> (PageInterception, LeftFailure) {
+    let failure = LeftFailure::default();
+    let state = Arc::new(state_of(session, Some(Arc::clone(&failure))));
+    let interception = PageInterception::joined(page, &session.pending, &state);
+    (interception, failure)
 }
 
 /// Builds [`EngineRequests`] backed by `caching` for unit tests of
@@ -576,8 +597,15 @@ fn take_navigation_observation_is_destructive_and_resets_to_live() {
     );
 }
 
+/// Test helper recording a Filter-list block with default origin metadata.
+fn record_blocked(state: &PageState, url: &str, list: goodfetch_clean_up_rules::list::List) {
+    state.blocked_by_lists_with_origin(url, list, &super::ListBlockOrigin::default());
+}
+
 #[test]
 fn lists_blocked_watermark_tracks_settled_delta_and_resets_on_replace_request() {
+    use goodfetch_clean_up_rules::list::List;
+
     let (page_id, session) = page_and_session();
     let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
     let page = PageInterception::joined(
@@ -589,8 +617,8 @@ fn lists_blocked_watermark_tracks_settled_delta_and_resets_on_replace_request() 
     assert_eq!(page.lists_blocked(), 0);
     assert_eq!(page.lists_blocked_watermark(), 0);
 
-    state.blocked_by_lists();
-    state.blocked_by_lists();
+    record_blocked(&state, "https://tracker.test/a.js", List::Trackers);
+    record_blocked(&state, "https://tracker.test/b.js", List::Trackers);
     assert_eq!(page.lists_blocked(), 2);
     assert_eq!(
         page.lists_blocked()
@@ -608,7 +636,7 @@ fn lists_blocked_watermark_tracks_settled_delta_and_resets_on_replace_request() 
         0
     );
 
-    state.blocked_by_lists();
+    record_blocked(&state, "https://tracker.test/c.js", List::Trackers);
     assert_eq!(
         page.lists_blocked()
             .saturating_sub(page.lists_blocked_watermark()),
@@ -619,4 +647,381 @@ fn lists_blocked_watermark_tracks_settled_delta_and_resets_on_replace_request() 
     page.replace_request();
     assert_eq!(page.lists_blocked(), 0);
     assert_eq!(page.lists_blocked_watermark(), 0);
+}
+
+/// The interception pipeline marks Filter-list-blocked requests per document
+/// in memory with monotonic sequence numbers, updates `seq` on repeat hits so
+/// `since_seq` filters never miss a re-blocked script, caps distinct entries
+/// at [`super::MAX_DOCUMENT_LIST_BLOCKS`], and clears the document mark on a
+/// new main-frame navigation while keeping `lists_blocked` monotonic
+/// (ADR 0047, ADR 0140 C5, #1065).
+#[test]
+fn document_list_blocks_tracks_refused_requests_filters_by_seq_and_resets_on_navigation() {
+    use goodfetch_clean_up_rules::list::List;
+
+    use super::ListBlockedRequest;
+    use super::document_list_blocks::MAX_DOCUMENT_LIST_BLOCKS;
+
+    let (page_id, session) = page_and_session();
+    let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
+    let page = PageInterception::joined(
+        &watch::Sender::new(page_id).subscribe(),
+        &session.pending,
+        &state,
+    );
+
+    assert_eq!(
+        page.document_list_blocks(None),
+        Vec::<ListBlockedRequest>::new()
+    );
+    assert_eq!(page.lists_blocked(), 0);
+
+    record_blocked(&state, "https://cdn.vendor.test/sensor.js", List::Trackers);
+    assert_eq!(page.lists_blocked(), 1);
+    assert_eq!(
+        page.document_list_blocks(None),
+        vec![ListBlockedRequest {
+            seq: 1,
+            url: Arc::from("https://cdn.vendor.test/sensor.js"),
+            list: List::Trackers,
+        }]
+    );
+
+    // Repeating the same (url, list) updates its sequence number so a caller
+    // filtering with `since_seq` still sees the new block.
+    let mark = page.lists_blocked();
+    record_blocked(&state, "https://cdn.vendor.test/sensor.js", List::Trackers);
+    record_blocked(&state, "https://ads.example/a.js", List::Ads);
+    assert_eq!(page.lists_blocked(), 3);
+    assert_eq!(
+        page.document_list_blocks(Some(mark)),
+        vec![
+            ListBlockedRequest {
+                seq: 2,
+                url: Arc::from("https://cdn.vendor.test/sensor.js"),
+                list: List::Trackers,
+            },
+            ListBlockedRequest {
+                seq: 3,
+                url: Arc::from("https://ads.example/a.js"),
+                list: List::Ads,
+            },
+        ]
+    );
+
+    // A new main-frame navigation commit clears the per-document mark without
+    // resetting the page-lifetime blocked count.
+    state.commit_document_list_blocks("L-next", "https://site.test/next");
+    assert_eq!(
+        page.document_list_blocks(None),
+        Vec::<ListBlockedRequest>::new()
+    );
+    assert_eq!(page.lists_blocked(), 3);
+
+    // Distinct blocked entries are bounded in memory.
+    for idx in 0..=(MAX_DOCUMENT_LIST_BLOCKS + 5) {
+        record_blocked(
+            &state,
+            &format!("https://tracker.test/s-{idx}.js"),
+            List::Trackers,
+        );
+    }
+    assert_eq!(
+        page.document_list_blocks(None).len(),
+        MAX_DOCUMENT_LIST_BLOCKS
+    );
+}
+
+/// Replacing a page's request part (ADR 0146) clears both `document_list_blocks`
+/// and its lock-free fast-path flag `has_document_list_blocks`, resets
+/// `lists_blocked` to 0, and lets subsequent requests on the reused page record
+/// cleanly starting from sequence 1 (Blocker #4; ticket #1065).
+#[test]
+fn replace_request_clears_document_list_blocks_and_fast_path_flag() {
+    use goodfetch_clean_up_rules::list::List;
+
+    let (page_id, session) = page_and_session();
+    let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
+    let page = PageInterception::joined(
+        &watch::Sender::new(page_id).subscribe(),
+        &session.pending,
+        &state,
+    );
+
+    record_blocked(&state, "https://cdn.vendor.test/sensor.js", List::Trackers);
+    assert!(state.has_document_list_blocks.load(Ordering::Acquire));
+    assert_eq!(page.document_list_blocks(None).len(), 1);
+    assert_eq!(page.lists_blocked(), 1);
+
+    page.replace_request();
+
+    assert!(
+        !state.has_document_list_blocks.load(Ordering::Acquire),
+        "replace_request must reset has_document_list_blocks"
+    );
+    assert!(
+        page.document_list_blocks(None).is_empty(),
+        "replace_request must clear document_list_blocks"
+    );
+    assert_eq!(page.lists_blocked(), 0);
+
+    // Subsequent blocked requests on the reused page start fresh at seq 1.
+    record_blocked(&state, "https://cdn.vendor.test/next.js", List::Ads);
+    assert!(state.has_document_list_blocks.load(Ordering::Acquire));
+    let recorded = page.document_list_blocks(None);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].seq, 1);
+    assert_eq!(&*recorded[0].url, "https://cdn.vendor.test/next.js");
+    assert_eq!(recorded[0].list, List::Ads);
+
+    // Under `SparePageMode::Live`, committing a document + subframe and then
+    // calling `replace_request()` retires that live document/subframe and bumps
+    // `reset_generation` so departing beacons and stale `in_flight.document`
+    // cannot bleed into the reused request (B2, S7).
+    let gen_before = state.reset_generation();
+    state.commit_document_list_blocks("L-r1", "https://clean-up.test/doc1");
+    state.observe_subframe("sub-r1", Some("main"), None);
+    page.replace_request();
+    assert_eq!(state.reset_generation(), gen_before + 1);
+    assert!(!state.has_document_list_blocks.load(Ordering::Acquire));
+    state.commit_document_list_blocks("L-r2", "https://5.access.test/chal");
+    state.blocked_by_lists_with_origin(
+        "https://clean-up.test/js/departing-sub.js",
+        List::Trackers,
+        &super::ListBlockOrigin {
+            network_id: Some("net-r1-sub"),
+            frame_id: Some("sub-r1"),
+            is_main_frame: false,
+            ..super::ListBlockOrigin::default()
+        },
+    );
+    state.blocked_by_lists_with_origin(
+        "https://clean-up.test/js/departing-main.js",
+        List::Trackers,
+        &super::ListBlockOrigin {
+            network_id: Some("net-r1-main"),
+            referer: Some("https://clean-up.test/doc1"),
+            is_main_frame: true,
+            ..super::ListBlockOrigin::default()
+        },
+    );
+    assert_eq!(page.document_list_blocks(None), Vec::new());
+    assert!(!state.has_document_list_blocks.load(Ordering::Acquire));
+}
+
+/// Concurrent `blocked_by_lists` and `commit_document_list_blocks` calls keep
+/// `has_document_list_blocks` strictly synchronized with the underlying mutex
+/// state so no blocked entry survives a commit invisibly and no flag remains
+/// stuck `true` after committing (Blocker #6; ticket #1065).
+#[test]
+fn begin_document_list_blocks_and_blocked_by_lists_keep_flag_consistent() {
+    use goodfetch_clean_up_rules::list::List;
+    use tokio_util::task::TaskTracker;
+
+    let (_, session) = page_and_session();
+    let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(3)
+        .build()
+        .expect("multi-thread test runtime builds");
+
+    rt.block_on(async {
+        for round in 0..32_u32 {
+            let tracker = TaskTracker::new();
+            let s1 = Arc::clone(&state);
+            let s2 = Arc::clone(&state);
+            let s3 = Arc::clone(&state);
+            tracker.spawn(async move {
+                for idx in 0..200 {
+                    record_blocked(
+                        &s1,
+                        &format!("https://tracker.test/a-{}.js", idx % 8),
+                        List::Trackers,
+                    );
+                }
+            });
+            tracker.spawn(async move {
+                for idx in 0..200 {
+                    record_blocked(
+                        &s2,
+                        &format!("https://ads.test/b-{}.js", idx % 8),
+                        List::Ads,
+                    );
+                }
+            });
+            tracker.spawn(async move {
+                for idx in 0..200_u32 {
+                    s3.commit_document_list_blocks(
+                        &format!("L-{round}-{idx}"),
+                        &format!("https://site.test/nav-{round}-{idx}"),
+                    );
+                }
+            });
+            tracker.close();
+            tracker.wait().await;
+
+            let flag = state.has_document_list_blocks.load(Ordering::Acquire);
+            let non_empty = !state.document_list_blocks(None).is_empty();
+            assert_eq!(
+                flag, non_empty,
+                "has_document_list_blocks must equal !blocks.is_empty() once writers quiesce"
+            );
+        }
+    });
+
+    state.commit_document_list_blocks("L-final", "https://site.test/final");
+    assert!(!state.has_document_list_blocks.load(Ordering::Acquire));
+    assert_eq!(state.document_list_blocks(None), Vec::new());
+}
+
+/// Learning a top-level document's domain off disables Filter lists for
+/// subresources and cross-origin iframes owned by that document while keeping
+/// lists active for top-level navigations to other domains (Blocker #3;
+/// ADR 0047 "document or frames", ticket #1065).
+#[test]
+fn lists_off_checks_owning_top_level_document_for_cross_origin_frames() {
+    let (page_id, session) = page_and_session();
+    let mut raw = state_of(&session, Some(LeftFailure::default()));
+    raw.lists_on = true;
+    let state = Arc::new(raw);
+    let page = PageInterception::joined(
+        &watch::Sender::new(page_id).subscribe(),
+        &session.pending,
+        &state,
+    );
+
+    state.begin_navigation_list_blocks("http://clean-up.test:4000/framed-challenge", Some("L1"));
+    state.commit_document_list_blocks("L1", "http://clean-up.test:4000/framed-challenge");
+    assert!(
+        !state.lists_off("http://clean-up-frame.test:4000/challenge-frame", true),
+        "cross-origin iframe stays filtered before owning domain is learned off"
+    );
+
+    assert_eq!(
+        page.learn_off("http://clean-up.test:4000/framed-challenge")
+            .as_deref(),
+        Some("clean-up.test")
+    );
+    assert!(
+        state.lists_off("http://clean-up-frame.test:4000/challenge-frame", true),
+        "cross-origin iframe owned by learned-off clean-up.test must have lists off"
+    );
+    assert!(
+        !state.lists_off("http://other.test:4000/page", false),
+        "new top-level navigation to another domain must not inherit clean-up.test's learned-off state"
+    );
+
+    // Starting a pending non-committing navigation (e.g. 204 or download)
+    // preserves the committed top_document while pending AND after cancel.
+    state.begin_navigation_list_blocks("http://other.test:4000/204", Some("L2"));
+    assert!(
+        state.lists_off("http://clean-up-frame.test:4000/challenge-frame", true),
+        "pending uncommitted navigation must not clobber committed clean-up.test lists_off"
+    );
+    assert_eq!(
+        state.cancel_pending_navigation_list_blocks(Some("L2")),
+        super::CancelOutcome::Cancelled {
+            restored_url: Arc::from("http://clean-up.test:4000/framed-challenge"),
+        }
+    );
+    assert!(
+        state.lists_off("http://clean-up-frame.test:4000/challenge-frame", true),
+        "cancelled pending navigation must keep committed clean-up.test lists_off active"
+    );
+
+    // Committing a navigation to an unlearned domain turns lists back on for its frames.
+    state.begin_navigation_list_blocks("http://other.test:4000/page", Some("L3"));
+    state.commit_document_list_blocks("L3", "http://other.test:4000/page");
+    assert!(
+        !state.lists_off("http://clean-up-frame.test:4000/challenge-frame", true),
+        "once top-level document commits to unlearned domain, cross-origin iframe is filtered again"
+    );
+}
+
+/// Concurrent OOPIF `record`, `commit`, and `observe_request_loader` calls
+/// share one mutex so dying OOPIFs never bleed past a commit boundary (B4) and
+/// `observe_request_loader` never races `blocked_by_lists_with_origin` (S1).
+#[test]
+fn concurrent_oopif_record_commit_and_request_loader_have_no_toctou() {
+    use goodfetch_clean_up_rules::list::List;
+    use tokio_util::task::TaskTracker;
+
+    let (_, session) = page_and_session();
+    let state = Arc::new(state_of(&session, Some(LeftFailure::default())));
+    state.begin_navigation_list_blocks("http://clean-up.test:4000/doc-1", Some("L1"));
+    state.commit_document_list_blocks("L1", "http://clean-up.test:4000/doc-1");
+    let dying_oopif_epoch = state.navigation_epoch();
+    assert_eq!(dying_oopif_epoch, 1);
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(3)
+        .build()
+        .expect("multi-thread test runtime builds");
+
+    rt.block_on(async {
+        let tracker = TaskTracker::new();
+        let s_commit = Arc::clone(&state);
+        let s_oopif = Arc::clone(&state);
+        let s_loader = Arc::clone(&state);
+
+        // Task 1: commits L2 ..= L100 sequentially.
+        tracker.spawn(async move {
+            for nav in 2..=100_u32 {
+                let loader = format!("L{nav}");
+                let url = format!("http://clean-up.test:4000/doc-{nav}");
+                s_commit.begin_navigation_list_blocks(&url, Some(&loader));
+                s_commit.commit_document_list_blocks(&loader, &url);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Task 2: dying OOPIF captured at epoch 1 repeatedly attempts to record.
+        tracker.spawn(async move {
+            for idx in 0..400_u32 {
+                s_oopif.blocked_by_lists_with_origin(
+                    &format!("http://dying-oopif.test/js/t-{idx}.js"),
+                    List::Trackers,
+                    &super::ListBlockOrigin {
+                        frame_epoch: Some(dying_oopif_epoch),
+                        ..super::ListBlockOrigin::default()
+                    },
+                );
+            }
+        });
+
+        // Task 3: concurrently races observe_request_loader and blocked_by_lists_with_origin
+        // for retired L1 vs active L100.
+        tracker.spawn(async move {
+            for idx in 0..200_u32 {
+                let retired_net = format!("net-retired-{idx}");
+                s_loader.blocked_by_lists_with_origin(
+                    &format!("http://clean-up.test:4000/js/retired-{idx}.js"),
+                    List::Trackers,
+                    &super::ListBlockOrigin {
+                        network_id: Some(&retired_net),
+                        is_main_frame: true,
+                        ..super::ListBlockOrigin::default()
+                    },
+                );
+                s_loader.observe_request_loader(retired_net, "L1");
+            }
+        });
+
+        tracker.close();
+        tracker.wait().await;
+    });
+
+    let blocks = state.document_list_blocks(None);
+    assert!(
+        blocks
+            .iter()
+            .all(|entry| !entry.url.contains("dying-oopif.test") && !entry.url.contains("retired")),
+        "dying OOPIF or retired L1 blocks must never survive into final committed document: {blocks:?}"
+    );
+    let flag = state.has_document_list_blocks.load(Ordering::Acquire);
+    let has_any = super::lock(&state.document_list_blocks).has_any();
+    assert_eq!(
+        flag, has_any,
+        "has_document_list_blocks must equal blocks.has_any() once writers quiesce"
+    );
 }

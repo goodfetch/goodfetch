@@ -78,6 +78,7 @@ fn failure_ending(answer: &Answer, now: Instant, wall: SystemTime, asked_at: Sys
         | Why::Unavailable(_)
         | Why::PageCheckFailed { .. }
         | Why::LoggedOut
+        | Why::SourceUnavailable
         | Why::Proxy
         | Why::Handler
         | Why::Hook

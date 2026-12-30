@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::handles::{Overload, Parameters};
+use super::super::handles::{Overload, ParamInput, Parameters};
 use super::super::naming::{camel, pascal};
 use super::super::settings_tree::SETTINGS;
 use super::{FIELDS, TIMEOUT, TIMEOUT_OF, settings};
@@ -86,6 +86,123 @@ fn positional_name(name: &str) -> String {
 /// their wire spelling (ADR 0083). `overload` picks the signature
 /// declared: the implementation's, or an overload's, which narrows the
 /// types to its forms and has no default (ADR 0099).
+fn input_type(kind: ParamInput) -> &'static str {
+    match kind {
+        ParamInput::UrlMatcher => "URLMatcherInput",
+        ParamInput::Count => "CountInput",
+    }
+}
+
+fn input_converter(kind: ParamInput) -> &'static str {
+    match kind {
+        ParamInput::UrlMatcher => "urlMatcherOnWire",
+        ParamInput::Count => "countOnWire",
+    }
+}
+
+struct SignatureBuilder<'a> {
+    type_name: &'a str,
+    overload: Overload<'a>,
+    declared: Vec<String>,
+    entries: Vec<String>,
+}
+
+impl SignatureBuilder<'_> {
+    fn push_positional(
+        &mut self,
+        positional: &[String],
+        typed: Option<&str>,
+        secret_params: &BTreeMap<String, String>,
+        handle_params: &BTreeMap<String, &'static str>,
+        param_inputs: &BTreeMap<String, ParamInput>,
+    ) {
+        let type_name = self.type_name;
+        for name in positional {
+            let local = positional_name(name);
+            let field = camel(name);
+            if typed == Some(name.as_str()) {
+                self.declared.push(format!("{local}: {FIELDS}"));
+                self.entries.push(if local == field {
+                    local
+                } else {
+                    format!("{field}: {local}")
+                });
+            } else if let Some(secret_wire) = secret_params.get(name) {
+                let field_ty = format!("types.{type_name}[{field:?}]");
+                self.declared.push(format!(
+                    "{local}: {} | SecretPlaceholder",
+                    narrowed(&field_ty, name, self.overload)
+                ));
+                let secret_field = camel(secret_wire);
+                self.entries.push(format!(
+                    "{field}: {local} instanceof SecretPlaceholder ? \"\" : {local}"
+                ));
+                self.entries.push(format!(
+                    "{secret_field}: {local} instanceof SecretPlaceholder ? {local}.name : undefined"
+                ));
+            } else if let Some(&namespace) = handle_params.get(name) {
+                let class = pascal(namespace);
+                self.declared.push(format!("{local}: {class}"));
+                self.entries.push(format!("{field}: idOf{class}({local})"));
+            } else if let Some(&kind) = param_inputs.get(name) {
+                self.declared.push(format!("{local}: {}", input_type(kind)));
+                self.entries
+                    .push(format!("{field}: {}({local})", input_converter(kind)));
+            } else {
+                let field_ty = format!("types.{type_name}[{field:?}]");
+                self.declared.push(format!(
+                    "{local}: {}",
+                    narrowed(&field_ty, name, self.overload)
+                ));
+                self.entries.push(if local == field {
+                    local
+                } else {
+                    format!("{field}: {local}")
+                });
+            }
+        }
+    }
+
+    fn push_promoted_optional(
+        &mut self,
+        promoted: &str,
+        param_input: Option<ParamInput>,
+        required: bool,
+    ) {
+        let local = positional_name(promoted);
+        let field = camel(promoted);
+        let spelled = if let Some(kind) = param_input {
+            self.entries.push(format!(
+                "{field}: {local} === undefined ? undefined : {}({local})",
+                input_converter(kind)
+            ));
+            input_type(kind).to_owned()
+        } else {
+            self.entries.push(if local == field {
+                local.clone()
+            } else {
+                format!("{field}: {local}")
+            });
+            narrowed(
+                &format!("types.{}[{field:?}]", self.type_name),
+                promoted,
+                self.overload,
+            )
+        };
+        if !self.overload.leaves_out(promoted) {
+            if self.overload.chosen_by(promoted) {
+                self.declared.push(format!("{local}: {spelled}"));
+            } else if required {
+                self.declared
+                    .push(format!("{local}: {spelled} | undefined"));
+            } else {
+                self.declared
+                    .push(format!("{local}?: {spelled} | undefined"));
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one fact of the member the signature declares"
@@ -100,71 +217,62 @@ pub(super) fn signature(
     settings_type: Option<&str>,
     secret_params: &BTreeMap<String, String>,
     handle_params: &BTreeMap<String, &'static str>,
+    param_inputs: &BTreeMap<String, ParamInput>,
+    promoted_optional: Option<&str>,
     pause_until_params: &BTreeSet<String>,
     overload: Overload<'_>,
 ) -> (String, String) {
-    let mut declared = Vec::new();
-    let mut entries = vec![format!("{}: this.#host.id", camel(id))];
-    for name in &parameters.positional {
-        let local = positional_name(name);
-        let field = camel(name);
-        if typed == Some(name.as_str()) {
-            declared.push(format!("{local}: {FIELDS}"));
-            entries.push(if local == field {
-                local
-            } else {
-                format!("{field}: {local}")
-            });
-        } else if let Some(secret_wire) = secret_params.get(name) {
-            let field_ty = format!("types.{type_name}[{field:?}]");
-            declared.push(format!(
-                "{local}: {} | SecretPlaceholder",
-                narrowed(&field_ty, name, overload)
-            ));
-            let secret_field = camel(secret_wire);
-            entries.push(format!(
-                "{field}: {local} instanceof SecretPlaceholder ? \"\" : {local}"
-            ));
-            entries.push(format!(
-                "{secret_field}: {local} instanceof SecretPlaceholder ? {local}.name : undefined"
-            ));
-        } else if let Some(&namespace) = handle_params.get(name) {
-            let class = pascal(namespace);
-            declared.push(format!("{local}: {class}"));
-            entries.push(format!("{field}: idOf{class}({local})"));
-        } else {
-            let field_ty = format!("types.{type_name}[{field:?}]");
-            declared.push(format!("{local}: {}", narrowed(&field_ty, name, overload)));
-            entries.push(if local == field {
-                local
-            } else {
-                format!("{field}: {local}")
-            });
-        }
-    }
+    let mut builder = SignatureBuilder {
+        type_name,
+        overload,
+        declared: Vec::new(),
+        entries: vec![format!("{}: this.#host.id", camel(id))],
+    };
+    builder.push_positional(
+        &parameters.positional,
+        typed,
+        secret_params,
+        handle_params,
+        param_inputs,
+    );
     let mut options = Vec::new();
     for name in &parameters.named {
         let field = camel(name);
         let spelled = narrowed(&format!("types.{type_name}[{field:?}]"), name, overload);
         options.push(format!("readonly {field}: {spelled}"));
-        entries.push(format!("{field}: options.{field}"));
+        builder.entries.push(format!("{field}: options.{field}"));
     }
     // An overload's options are required when it requires one of them.
     let mut required = !parameters.named.is_empty();
     for name in &parameters.optional {
+        if promoted_optional == Some(name.as_str()) {
+            continue;
+        }
         let field = camel(name);
         let given = format!("options.{field}");
         let spelled = if let Some(settings) = settings_type.filter(|_| name == SETTINGS) {
-            entries.push(format!("{field}: {}({given})", settings::SETTINGS_ON_WIRE));
+            builder
+                .entries
+                .push(format!("{field}: {}({given})", settings::SETTINGS_ON_WIRE));
             settings.to_owned()
         } else if pause_until_params.contains(name) {
-            entries.push(format!("{field}: pauseUntilOnWire({given})"));
+            builder
+                .entries
+                .push(format!("{field}: pauseUntilOnWire({given})"));
             "PauseUntilInput | null".to_owned()
+        } else if let Some(&kind) = param_inputs.get(name) {
+            builder.entries.push(format!(
+                "{field}: {given} === undefined ? undefined : {}({given})",
+                input_converter(kind)
+            ));
+            input_type(kind).to_owned()
         } else {
-            entries.push(match timeout_setting.filter(|_| name == TIMEOUT) {
-                Some(setting) => format!("{field}: {TIMEOUT_OF}({given}, {setting:?})"),
-                None => format!("{field}: {given}"),
-            });
+            builder
+                .entries
+                .push(match timeout_setting.filter(|_| name == TIMEOUT) {
+                    Some(setting) => format!("{field}: {TIMEOUT_OF}({given}, {setting:?})"),
+                    None => format!("{field}: {given}"),
+                });
             narrowed(&format!("types.{type_name}[{field:?}]"), name, overload)
         };
         if overload.leaves_out(name) {
@@ -178,6 +286,9 @@ pub(super) fn signature(
             options.push(format!("readonly {field}?: {spelled} | undefined"));
         }
     }
+    if let Some(promoted) = promoted_optional {
+        builder.push_promoted_optional(promoted, param_inputs.get(promoted).copied(), required);
+    }
     if cancellable {
         options.push("readonly signal?: AbortSignal | undefined".to_owned());
     }
@@ -185,7 +296,7 @@ pub(super) fn signature(
         let options = options.join("; ");
         // Only the implementation has a default: an overload's options
         // are optional instead when it requires none of them.
-        declared.push(if required {
+        builder.declared.push(if required {
             format!("options: {{ {options} }}")
         } else if matches!(overload, Overload::Every) {
             format!("options: {{ {options} }} = {{}}")
@@ -193,7 +304,7 @@ pub(super) fn signature(
             format!("options?: {{ {options} }}")
         });
     }
-    let object = format!("{{ {} }}", entries.join(", "));
+    let object = format!("{{ {} }}", builder.entries.join(", "));
     // An optional parameter left out is left out of the object, never sent
     // as `undefined`.
     let object = if parameters.optional.is_empty() && secret_params.is_empty() {
@@ -201,7 +312,7 @@ pub(super) fn signature(
     } else {
         format!("defined({object})")
     };
-    (declared.join(", "), object)
+    (builder.declared.join(", "), object)
 }
 
 /// The type `overload` declares for the parameter `param`, whose full type

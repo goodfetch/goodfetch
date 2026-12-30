@@ -271,6 +271,11 @@ impl ResponseReceived {
         &self.0.request_id
     }
 
+    /// The browser's loader ID of the navigation this response belongs to.
+    pub(crate) fn loader_id(&self) -> &str {
+        &self.0.loader_id
+    }
+
     /// The response itself.
     pub(crate) fn response(&self) -> BrowserResponse<'_> {
         BrowserResponse(&self.0.response)

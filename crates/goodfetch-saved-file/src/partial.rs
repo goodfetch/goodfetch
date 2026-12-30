@@ -32,9 +32,18 @@ impl PartialSave {
     ///
     /// The OS's own, when the temporary file cannot be created.
     pub fn create(folder: &Path, name: &OsStr) -> io::Result<Self> {
-        let mut prefix = OsString::from(".");
-        prefix.push(name);
-        prefix.push(".");
+        // Bound the hidden sibling name to <= 255 bytes (`NAME_MAX`) so long
+        // destination filenames never fail with `ENAMETOOLONG` (#3288).
+        // Reserve 22 bytes for `.`, `.`, 6 random chars, `.partial`, and headroom.
+        const MAX_TEMP_NAME_BYTES: usize = 255;
+        let prefix = if name.as_encoded_bytes().len().saturating_add(22) <= MAX_TEMP_NAME_BYTES {
+            let mut prefix = OsString::from(".");
+            prefix.push(name);
+            prefix.push(".");
+            prefix
+        } else {
+            OsString::from(".gf.")
+        };
         let file = tempfile::Builder::new()
             .prefix(&prefix)
             .suffix(".partial")
@@ -395,6 +404,22 @@ mod tests {
     fn sync_folder_accepts_unsupported_special_file_as_platform_control() {
         sync_folder(Path::new("/dev/null"))
             .expect("/dev/null fsync returns EINVAL and must be treated as unsupported");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_near_name_max_bounds_its_partial_sibling_and_installs_whole() {
+        let folder = tempfile::tempdir().unwrap();
+        let long_name = format!("{}.bin", "a".repeat(245));
+        let name = OsStr::new(&long_name);
+        let mut partial = PartialSave::create(folder.path(), name).unwrap();
+        partial.write(b"long-name-bytes").unwrap();
+        partial.install(|error, _| error).unwrap();
+
+        assert_eq!(
+            std::fs::read(folder.path().join(name)).unwrap(),
+            b"long-name-bytes"
+        );
     }
 
     #[cfg(unix)]

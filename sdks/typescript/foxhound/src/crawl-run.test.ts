@@ -8,16 +8,23 @@ import { describe, expect, expectTypeOf } from "vitest";
 import { crawl, listing } from "../tests/programs/two-page-types.ts";
 import {
   AttemptEndedError,
+  BrowserRequiredError,
   Crawl,
+  LabelUnknownError,
+  PayloadInvalidError,
   ResponseNotDocumentError,
   ResponsesNotKeptError,
   RetryRequestedError,
   SitePreferencesRefusedError,
   seed,
+  type AbortedDiscoveryRequest,
   type CrawlContext,
   type CrawlRun,
   type CrawlRunProgress,
   type CrawlRunReport,
+  type DiscoveryClickRefusal,
+  type EnqueuedLinksByClickingElements,
+  type FetchTier,
   type ResponseUnavailableError,
 } from "./index.ts";
 import type { InFlightWait } from "./generated/types.ts";
@@ -1237,6 +1244,734 @@ describe("a crawl's Run", () => {
       expectTypeOf(
         new SitePreferencesRefusedError("refused"),
       ).toEqualTypeOf<SitePreferencesRefusedError>();
+    },
+  );
+
+  test(
+    "same handler reads a book through ctx.page.getByRole, getByText, and page.read on http and browser with identical Records in one Run",
+    { tags: ["story:11-1026", "story:11-1027"] },
+    async () => {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let emit: ((chunk: Uint8Array) => void) | undefined;
+      let closeReadable: (() => void) | undefined;
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          emit = (chunk) => controller.enqueue(chunk);
+          closeReadable = () => controller.close();
+        },
+      });
+      const send = (message: Record<string, unknown>): void => {
+        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
+      };
+
+      const seenCalls: { method: string; params: Record<string, unknown> }[] = [];
+      const pushedByTier = new Map<string, Record<string, unknown>[]>();
+      const replies = new Map<string, Record<string, unknown>>();
+      let resolveHandled: (() => void) | undefined;
+      const handled = new Promise<void>((resolve) => {
+        resolveHandled = resolve;
+      });
+      let buffer = "";
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline < 0) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            const parsed: unknown = JSON.parse(line);
+            if (!isRecord(parsed)) continue;
+            const method = parsed["method"];
+            const id = parsed["id"];
+            const params = isRecord(parsed["params"]) ? parsed["params"] : {};
+            if (typeof method === "string") {
+              seenCalls.push({ method, params });
+              if (method === "hello") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocol_version: "0.1",
+                    product: "foxhound",
+                    product_version: "0.0.0",
+                    engine_instance: "01J0000000000000000000000",
+                    resolved_settings: [],
+                  },
+                });
+              } else if (method === "crawl.start") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    run_id: "run-1474-ts",
+                    lifecycle: "running",
+                    needs: "foxhound",
+                    started_as: "new",
+                  },
+                });
+                for (const [reqId, tier, pageId] of [
+                  ["req-http", "http", "page-http"],
+                  ["req-browser", "browser", "page-browser"],
+                ] as const) {
+                  send({
+                    jsonrpc: "2.0",
+                    id: `srv-${reqId}`,
+                    method: "crawl_request.handle",
+                    params: {
+                      run_id: "run-1474-ts",
+                      crawl_request: {
+                        id: reqId,
+                        url: "https://sitemap-seed.test/books/1",
+                        label: "book",
+                        method: "GET",
+                        depth: 0,
+                      },
+                      attempt: 1,
+                      lease_epoch: 1,
+                      tier,
+                      page_id: pageId,
+                      session: { id: "s1", proxy_tier: "none", revalidate: false },
+                      response: {
+                        url: "https://sitemap-seed.test/books/1",
+                        status: 200,
+                        status_text: "OK",
+                        headers: { "content-type": "text/html" },
+                        encoding: "UTF-8",
+                        request_id: `doc-${reqId}`,
+                        from_service_worker: false,
+                        redirect_chain: [],
+                      },
+                    },
+                  });
+                }
+              } else if (method === "locator.count") {
+                send({ jsonrpc: "2.0", id, result: { count: 1 } });
+              } else if (method === "locator.is_visible") {
+                send({ jsonrpc: "2.0", id, result: { value: true } });
+              } else if (method === "locator.is_hidden") {
+                send({ jsonrpc: "2.0", id, result: { value: false } });
+              } else if (method === "page.read") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    values: { title: "The Monograph" },
+                    value_transforms: {},
+                    unread: [],
+                  },
+                });
+              } else if (method === "crawl_request.push") {
+                const reqId = String(params["crawl_request_id"]);
+                const tier = reqId === "req-http" ? "http" : "browser";
+                const records = Array.isArray(params["records"])
+                  ? params["records"].filter(isRecord)
+                  : [];
+                pushedByTier.set(tier, records);
+                send({ jsonrpc: "2.0", id, result: {} });
+              } else {
+                send({ jsonrpc: "2.0", id, result: {} });
+              }
+            } else if (typeof id === "string" && id.startsWith("srv-")) {
+              replies.set(id, parsed);
+              if (replies.size === 2) resolveHandled?.();
+            }
+          }
+        },
+        close() {
+          closeReadable?.();
+        },
+      });
+
+      const c = new Crawl();
+      const book = c.label("book");
+      const books = c.dataset("books", {
+        schema: z.object({
+          title: z.string(),
+          headingCount: z.number(),
+          headingVisible: z.boolean(),
+          headingHidden: z.boolean(),
+          textVisible: z.boolean(),
+        }),
+      });
+      c.handle(book, async (ctx) => {
+        const heading = ctx.page.getByRole("heading", { level: 1 });
+        const headingCount = await heading.count();
+        const headingVisible = await heading.isVisible();
+        const headingHidden = await heading.isHidden();
+        const read = await ctx.page.read({
+          title: { locator: { kind: "css", selector: "h1.title" } },
+        });
+        const title = String(read.values["title"]);
+        const textVisible = await ctx.page.getByText(title, { exact: true }).isVisible();
+        await ctx.push(books, {
+          title,
+          headingCount,
+          headingVisible,
+          headingHidden,
+          textVisible,
+        });
+      });
+
+      const foxhound = await connectOver({ readable, writable });
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://sitemap-seed.test/books/1", book)],
+        runId: "run-1474-ts",
+      });
+      await handled;
+      await run.close();
+      await foxhound.close();
+
+      expect(pushedByTier.get("http")).toEqual(pushedByTier.get("browser"));
+      expect(pushedByTier.get("http")).toEqual([
+        {
+          title: "The Monograph",
+          headingCount: 1,
+          headingVisible: true,
+          headingHidden: false,
+          textVisible: true,
+        },
+      ]);
+      // Locator calls bound to each attempt's page without opening a second Run.
+      expect(seenCalls.filter((entry) => entry.method === "run.start")).toHaveLength(0);
+      expect(seenCalls.filter((entry) => entry.method === "locator.count")).toEqual([
+        {
+          method: "locator.count",
+          params: {
+            locator: {
+              page_id: "page-http",
+              selector: "",
+              by: { kind: "role", role: "heading", level: 1 },
+            },
+          },
+        },
+        {
+          method: "locator.count",
+          params: {
+            locator: {
+              page_id: "page-browser",
+              selector: "",
+              by: { kind: "role", role: "heading", level: 1 },
+            },
+          },
+        },
+      ]);
+    },
+  );
+
+  test(
+    "enqueueLinksByClickingElements sends options/payload, returns links/aborted/refused, and validates label/payload",
+    {
+      tags: ["story:11-1028", "operation:crawl_request.enqueue_links_by_clicking_elements"],
+    },
+    async () => {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
+      let closeReadable: (() => void) | undefined;
+      const send = (message: Record<string, unknown>) => {
+        controllerRef?.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
+      };
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controllerRef = controller;
+          closeReadable = () => {
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          };
+        },
+      });
+
+      const seenCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      let resolveHandled: (() => void) | undefined;
+      const handled = new Promise<void>((resolve) => {
+        resolveHandled = resolve;
+      });
+      let buffer = "";
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline < 0) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (!line.trim()) continue;
+            const raw: unknown = JSON.parse(line);
+            if (!isRecord(raw)) continue;
+            const parsed = raw;
+            const id = parsed["id"];
+            const method = parsed["method"];
+            const params = isRecord(parsed["params"]) ? parsed["params"] : {};
+            if (typeof method === "string") {
+              seenCalls.push({ method, params });
+              if (method === "hello") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocol_version: "0.1",
+                    product: "foxhound",
+                    product_version: "0.0.0",
+                    engine_instance: "inst",
+                  },
+                });
+              } else if (method === "crawl.start") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    run_id: "run-1475-click-ts",
+                    lifecycle: "running",
+                    needs: "foxhound",
+                    started_as: "new",
+                  },
+                });
+                send({
+                  jsonrpc: "2.0",
+                  id: "srv-browser",
+                  method: "crawl_request.handle",
+                  params: {
+                    run_id: "run-1475-click-ts",
+                    crawl_request: {
+                      id: "req-browser",
+                      url: "https://shop.test/",
+                      label: "home",
+                      method: "GET",
+                      depth: 0,
+                    },
+                    attempt: 1,
+                    lease_epoch: 1,
+                    tier: "browser",
+                    page_id: "page-browser",
+                    session: { id: "s1", proxy_tier: "none", revalidate: false },
+                    response: {
+                      url: "https://shop.test/",
+                      status: 200,
+                      status_text: "OK",
+                      headers: { "content-type": "text/html" },
+                      encoding: "UTF-8",
+                      request_id: "doc-browser",
+                      from_service_worker: false,
+                      redirect_chain: [],
+                    },
+                  },
+                });
+              } else if (method === "crawl_request.enqueue_links_by_clicking_elements") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    links: [
+                      {
+                        kind: "added",
+                        id: "cr-1",
+                        url: "https://shop.test/item/1",
+                      },
+                    ],
+                    aborted: [
+                      {
+                        kind: "unsafe_request_aborted",
+                        method: "POST",
+                        url: "https://shop.test/place-order",
+                      },
+                    ],
+                    refused: [
+                      {
+                        index: 2,
+                        code: "deadline_exceeded",
+                        message: "element disabled",
+                      },
+                    ],
+                  },
+                });
+              } else {
+                send({ jsonrpc: "2.0", id, result: {} });
+              }
+            } else if (id === "srv-browser") {
+              resolveHandled?.();
+            }
+          }
+        },
+        close() {
+          closeReadable?.();
+        },
+      });
+
+      const otherCrawl = new Crawl();
+      const foreign = otherCrawl.label("foreign");
+
+      const c = new Crawl();
+      const home = c.label("home");
+      const item = c.label("item", { payload: z.object({ source: z.string() }) });
+      let clickResult: EnqueuedLinksByClickingElements | undefined;
+      let unknownError: unknown;
+      let invalidError: unknown;
+
+      c.handle(home, async (ctx) => {
+        const buttons = ctx.page.locator("button.nav");
+        try {
+          await ctx.enqueueLinksByClickingElements(buttons, foreign);
+        } catch (error) {
+          unknownError = error;
+        }
+        try {
+          // @ts-expect-error runtime payload schema refusal check
+          await ctx.enqueueLinksByClickingElements(buttons, item, { source: 42 });
+        } catch (error) {
+          invalidError = error;
+        }
+        clickResult = await ctx.enqueueLinksByClickingElements(
+          buttons,
+          item,
+          { source: "click" },
+          {
+            include: ["/item/*"],
+            exclude: ["/item/excluded"],
+            limit: 5,
+            priority: 3,
+          },
+        );
+      });
+      c.handle(item, async () => undefined);
+
+      const foxhound = await connectOver({ readable, writable });
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://shop.test/", home)],
+        runId: "run-1475-click-ts",
+      });
+      await handled;
+      await run.close();
+      await foxhound.close();
+
+      expect(unknownError).toBeInstanceOf(LabelUnknownError);
+      expect(invalidError).toBeInstanceOf(PayloadInvalidError);
+      expect(clickResult).toEqual({
+        links: [
+          {
+            kind: "added",
+            id: "cr-1",
+            url: "https://shop.test/item/1",
+          },
+        ],
+        aborted: [
+          {
+            kind: "unsafe_request_aborted",
+            method: "POST",
+            url: "https://shop.test/place-order",
+          },
+        ],
+        refused: [
+          {
+            index: 2,
+            code: "deadline_exceeded",
+            message: "element disabled",
+          },
+        ],
+      });
+      const aborted: AbortedDiscoveryRequest | undefined = clickResult?.aborted?.[0];
+      const refused: DiscoveryClickRefusal | undefined = clickResult?.refused?.[0];
+      expect(aborted?.kind).toBe("unsafe_request_aborted");
+      expect(refused?.index).toBe(2);
+
+      expect(
+        seenCalls.filter(
+          (entry) => entry.method === "crawl_request.enqueue_links_by_clicking_elements",
+        ),
+      ).toEqual([
+        {
+          method: "crawl_request.enqueue_links_by_clicking_elements",
+          params: {
+            run_id: "run-1475-click-ts",
+            crawl_request_id: "req-browser",
+            lease_epoch: 1,
+            locator: { page_id: "page-browser", selector: "button.nav" },
+            label: "item",
+            payload: { source: "click" },
+            include: ["/item/*"],
+            exclude: ["/item/excluded"],
+            limit: 5,
+            priority: 3,
+          },
+        },
+      ]);
+    },
+  );
+
+  test(
+    "escalates under auto with attempt unchanged, refuses forced http with browser_required, and keeps questions/page.request on http",
+    {
+      tags: ["story:11-1028", "operation:crawl_request.enqueue_links_by_clicking_elements"],
+    },
+    async () => {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
+      let closeReadable: (() => void) | undefined;
+      const send = (message: Record<string, unknown>) => {
+        controllerRef?.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
+      };
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controllerRef = controller;
+          closeReadable = () => {
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          };
+        },
+      });
+
+      const replies = new Map<string, Record<string, unknown>>();
+      let resolveHandled: (() => void) | undefined;
+      const handled = new Promise<void>((resolve) => {
+        resolveHandled = resolve;
+      });
+      let buffer = "";
+      const deliver = (
+        srvId: string,
+        reqId: string,
+        label: string,
+        tier: string,
+        pageId: string,
+        leaseEpoch: number,
+      ) => {
+        send({
+          jsonrpc: "2.0",
+          id: srvId,
+          method: "crawl_request.handle",
+          params: {
+            run_id: "run-1475-esc-ts",
+            crawl_request: {
+              id: reqId,
+              url: "https://shop.test/page",
+              label,
+              method: "GET",
+              depth: 0,
+            },
+            attempt: 1,
+            lease_epoch: leaseEpoch,
+            tier,
+            page_id: pageId,
+            session: { id: "s1", proxy_tier: "none", revalidate: false },
+            response: {
+              url: "https://shop.test/page",
+              status: 200,
+              status_text: "OK",
+              headers: { "content-type": "text/html" },
+              encoding: "UTF-8",
+              request_id: `doc-${srvId}`,
+              from_service_worker: false,
+              redirect_chain: [],
+            },
+          },
+        });
+      };
+
+      const writable = new WritableStream<Uint8Array>({
+        write(chunk) {
+          buffer += decoder.decode(chunk, { stream: true });
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline < 0) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (!line.trim()) continue;
+            const raw: unknown = JSON.parse(line);
+            if (!isRecord(raw)) continue;
+            const parsed = raw;
+            const id = parsed["id"];
+            const method = parsed["method"];
+            const params = isRecord(parsed["params"]) ? parsed["params"] : {};
+            if (typeof method === "string") {
+              if (method === "hello") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocol_version: "0.1",
+                    product: "foxhound",
+                    product_version: "0.0.0",
+                    engine_instance: "inst",
+                  },
+                });
+              } else if (method === "crawl.start") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    run_id: "run-1475-esc-ts",
+                    lifecycle: "running",
+                    needs: "foxhound",
+                    started_as: "new",
+                  },
+                });
+                deliver("srv-auto-http", "req-auto", "auto_label", "http", "page-auto-http", 1);
+                deliver(
+                  "srv-forced-http",
+                  "req-forced",
+                  "forced_label",
+                  "http",
+                  "page-forced-http",
+                  1,
+                );
+                deliver("srv-open-tier", "req-open", "open_label", "custom_tier", "page-open", 1);
+              } else if (method === "locator.count") {
+                send({ jsonrpc: "2.0", id, result: { count: 2 } });
+              } else if (method === "locator.is_visible") {
+                send({ jsonrpc: "2.0", id, result: { value: true } });
+              } else if (method === "page.request") {
+                send({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    url: "https://shop.test/api/status",
+                    status: 200,
+                    status_text: "OK",
+                    headers: { "content-type": "application/json" },
+                    encoding: "UTF-8",
+                    request_id: "sub-1",
+                    from_service_worker: false,
+                    redirect_chain: [],
+                  },
+                });
+              } else if (method === "crawl_request.enqueue_links_by_clicking_elements") {
+                const locator = isRecord(params["locator"]) ? params["locator"] : {};
+                const pageId = locator["page_id"];
+                if (pageId === "page-auto-http") {
+                  send({
+                    jsonrpc: "2.0",
+                    id,
+                    error: {
+                      code: -32000,
+                      message: "escalated to browser",
+                      data: {
+                        code: "attempt_ended",
+                        group: "program",
+                        retryable: false,
+                        reason: "escalated",
+                        call: "crawl_request.enqueue_links_by_clicking_elements",
+                        tier: "http",
+                      },
+                    },
+                  });
+                } else if (pageId === "page-forced-http") {
+                  send({
+                    jsonrpc: "2.0",
+                    id,
+                    error: {
+                      code: -32000,
+                      message: "browser required",
+                      data: {
+                        code: "browser_required",
+                        group: "program",
+                        retryable: false,
+                        key: "fetch.tier",
+                        tier: "http",
+                        label: "forced_label",
+                        call: "crawl_request.enqueue_links_by_clicking_elements",
+                        fix: "`fetch.tier: auto` or `fetch.tier: browser`",
+                      },
+                    },
+                  });
+                } else {
+                  send({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      links: [
+                        {
+                          kind: "added",
+                          id: "cr-esc",
+                          url: "https://shop.test/found",
+                        },
+                      ],
+                    },
+                  });
+                }
+              } else {
+                send({ jsonrpc: "2.0", id, result: {} });
+              }
+            } else if (typeof id === "string" && id.startsWith("srv-")) {
+              replies.set(id, parsed);
+              if (id === "srv-auto-http") {
+                deliver(
+                  "srv-auto-browser",
+                  "req-auto",
+                  "auto_label",
+                  "browser",
+                  "page-auto-browser",
+                  2,
+                );
+              }
+              if (replies.size === 4) resolveHandled?.();
+            }
+          }
+        },
+        close() {
+          closeReadable?.();
+        },
+      });
+
+      const autoSeen: Array<{ tier: FetchTier; attempt: number }> = [];
+      let forcedError: unknown;
+      let openTierSeen: FetchTier | undefined;
+      let questionAndRequestOnHttp: [number, boolean, number] | undefined;
+
+      const c = new Crawl();
+      const autoLabel = c.label("auto_label");
+      const forcedLabel = c.label("forced_label");
+      const openLabel = c.label("open_label");
+      const foundLabel = c.label("found");
+
+      c.handle(autoLabel, async (ctx) => {
+        autoSeen.push({ tier: ctx.tier(), attempt: ctx.request.attempt });
+        await ctx.enqueueLinksByClickingElements(ctx.page.locator("button"), foundLabel);
+      });
+      c.handle(forcedLabel, async (ctx) => {
+        const count = await ctx.page.locator("button").count();
+        const visible = await ctx.page.locator("button").isVisible();
+        const sub = await ctx.page.request("https://shop.test/api/status");
+        questionAndRequestOnHttp = [count, visible, sub.status()];
+        try {
+          await ctx.enqueueLinksByClickingElements(ctx.page.locator("button"), foundLabel);
+        } catch (error) {
+          forcedError = error;
+          throw error;
+        }
+      });
+      c.handle(openLabel, async (ctx) => {
+        openTierSeen = ctx.tier();
+      });
+      c.handle(foundLabel, async () => undefined);
+
+      const foxhound = await connectOver({ readable, writable });
+      const run = await foxhound.startCrawl(c, {
+        seeds: [seed("https://shop.test/page", autoLabel)],
+        runId: "run-1475-esc-ts",
+      });
+      await handled;
+      await run.close();
+      await foxhound.close();
+
+      expect(autoSeen).toEqual([
+        { tier: "http", attempt: 1 },
+        { tier: "browser", attempt: 1 },
+      ]);
+      expect(questionAndRequestOnHttp).toEqual([2, true, 200]);
+      expect(openTierSeen).toBe("custom_tier");
+      expect(forcedError).toBeInstanceOf(BrowserRequiredError);
+      const browserRequired = forcedError instanceof BrowserRequiredError ? forcedError : undefined;
+      expect(browserRequired?.typedDetails?.tier).toBe("http");
+      expect(browserRequired?.typedDetails?.label).toBe("forced_label");
+      expect(browserRequired?.typedDetails?.key).toBe("fetch.tier");
+      expect(browserRequired?.fix).toContain("fetch.tier");
     },
   );
 });

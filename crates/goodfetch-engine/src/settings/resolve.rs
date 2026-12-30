@@ -25,6 +25,7 @@ use goodfetch_protocol::entries::{
 };
 use goodfetch_protocol::governor::{SAMPLE_INTERVAL, THREAD_COUNT_SHAPE, ThreadCount};
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
+use goodfetch_protocol::page::identity::SAVED_IDENTITY_MAX_UNUSED_AGE;
 use goodfetch_protocol::plugin::hook::HOOKS;
 use goodfetch_protocol::plugin::settings::PLUGINS;
 use goodfetch_protocol::politeness::POLITENESS_DEGRADED_MAX;
@@ -546,6 +547,7 @@ impl Resolved {
             timeout_plugin: self.get(&TIMEOUT_PLUGIN),
             timeout_first_byte: self.get(&TIMEOUT_FIRST_BYTE),
             max_unused_age: self.get(&MAX_UNUSED_AGE),
+            saved_identity_max_unused_age: self.get(&SAVED_IDENTITY_MAX_UNUSED_AGE),
             audit_retention: self.get(&AUDIT_RETENTION),
             governor_sample_interval: self.get(&SAMPLE_INTERVAL),
             politeness_degraded_max: self.get(&POLITENESS_DEGRADED_MAX),

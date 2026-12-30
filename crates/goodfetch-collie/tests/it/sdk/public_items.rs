@@ -125,3 +125,20 @@ fn the_sdk_re_exports_human_pause_and_ending_types() {
     assert_exported::<UrlMatcher>();
     assert_exported::<WaitedFor>();
 }
+
+#[test]
+fn the_sdk_re_exports_blocked_and_challenge_unsolved_types() {
+    use goodfetch_collie::{
+        BlockCause, BlockedDetails, ChallengeStep, ChallengeStepOutcome, ChallengeStepRecord,
+        ChallengeUnsolvedDetails,
+    };
+
+    fn assert_exported<T>() {}
+
+    assert_exported::<BlockCause>();
+    assert_exported::<BlockedDetails>();
+    assert_exported::<ChallengeStep>();
+    assert_exported::<ChallengeStepOutcome>();
+    assert_exported::<ChallengeStepRecord>();
+    assert_exported::<ChallengeUnsolvedDetails>();
+}

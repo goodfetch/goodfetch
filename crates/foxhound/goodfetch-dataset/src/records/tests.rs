@@ -79,6 +79,8 @@ fn provenance() -> RecordProvenance {
         payment: None,
         certificate_exception: None,
         robots_txt: None,
+        purpose: None,
+        site_preferences: None,
         value_transforms: Vec::new(),
         unread_fields: Vec::new(),
     }

@@ -83,23 +83,34 @@ impl Turn {
         self.target_frame = Some((session, frame_id, context));
     }
 
+    /// Builds an [`ActiveGuardTarget`] for child frame `(session, frame_id, context)`
+    /// without mutating `self.target_frame`.
+    pub(crate) fn child_guard_target(
+        &self,
+        session: &TargetSession,
+        frame_id: &str,
+        context: i64,
+    ) -> ActiveGuardTarget {
+        let (_, bundle, _) = self.worlds.guard_bundle(&session.0, frame_id);
+        match bundle {
+            Some(object_id) => ActiveGuardTarget::Bundle {
+                session: Some(session.clone()),
+                object_id,
+            },
+            None => ActiveGuardTarget::Context {
+                session: session.clone(),
+                context,
+            },
+        }
+    }
+
     /// Returns the currently armed guard bundle handle (or child-frame context)
     /// for this turn's active target frame, so `guard::act` can disarm
     /// `hook.active` if a cross-document navigation that interrupted
     /// `during_epilogue` ends without replacing the document (#4783).
     pub(crate) fn active_guard_target(&self) -> Option<ActiveGuardTarget> {
         if let Some((session, frame_id, context)) = &self.target_frame {
-            let (_, bundle, _) = self.worlds.guard_bundle(&session.0, frame_id);
-            Some(match bundle {
-                Some(object_id) => ActiveGuardTarget::Bundle {
-                    session: Some(session.clone()),
-                    object_id,
-                },
-                None => ActiveGuardTarget::Context {
-                    session: session.clone(),
-                    context: *context,
-                },
-            })
+            Some(self.child_guard_target(session, frame_id, *context))
         } else {
             let (_, bundle, _) = self.worlds.main_guard_bundle(self.cdp.main_frame());
             bundle.map(|object_id| ActiveGuardTarget::Bundle {
@@ -109,38 +120,20 @@ impl Turn {
         }
     }
 
-    /// Returns the guard isolated world context of the page's main frame.
-    pub(crate) async fn main_guard_world(&self) -> Result<i64, Unanswered> {
-        self.guard_world().await
+    /// Ensures the guard isolated world and kept helper bundle (`installer`)
+    /// exist in the page's main frame and returns `(context, bundle)`.
+    pub(crate) async fn ensure_main_guard_bundle(
+        &self,
+        installer: &str,
+    ) -> Result<(i64, Arc<str>), Unanswered> {
+        self.guard_bundle(installer).await
     }
 
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the guard's isolated world of the active target frame (or the page's
     /// main frame), decoding its result straight into `R` from the CDP frame's
-    /// bytes (ADR 0140's C1).
-    pub(crate) async fn call_typed<A: Serialize + Sync, R: DeserializeOwned>(
-        &mut self,
-        function: &str,
-        argument: &A,
-    ) -> Result<Option<R>, Unanswered> {
-        if let Some((session, frame_id, context)) = self.target_frame.clone() {
-            return self
-                .called_typed_in(
-                    Some(&session),
-                    &frame_id,
-                    context,
-                    function,
-                    argument,
-                    false,
-                )
-                .await;
-        }
-        let context = self.guard_world().await?;
-        self.called_typed(function, argument, context, false).await
-    }
-
-    /// As [`call_typed`](Self::call_typed), answering `Ok(None)` when the
-    /// document answered a shape that does not decode as `R`.
+    /// bytes (ADR 0140's C1), and answering `Ok(None)` when the document
+    /// answered a shape that does not decode as `R`.
     pub(crate) async fn call_if_readable<A: Serialize + Sync, R: DeserializeOwned>(
         &mut self,
         function: &str,
@@ -148,11 +141,11 @@ impl Turn {
     ) -> Result<Option<R>, Unanswered> {
         if let Some((session, frame_id, context)) = self.target_frame.clone() {
             return self
-                .called_typed_in(Some(&session), &frame_id, context, function, argument, true)
+                .called_typed_in(Some(&session), &frame_id, context, function, argument)
                 .await;
         }
         let context = self.guard_world().await?;
-        self.called_typed(function, argument, context, true).await
+        self.called_typed(function, argument, context).await
     }
 
     /// Calls the guard's check on the kept guard helper bundle (`installer`)
@@ -544,17 +537,9 @@ impl Turn {
         function: &str,
         argument: &A,
         context: i64,
-        allow_unreadable: bool,
     ) -> Result<Option<R>, Unanswered> {
-        self.called_typed_in(
-            None,
-            self.cdp.main_frame(),
-            context,
-            function,
-            argument,
-            allow_unreadable,
-        )
-        .await
+        self.called_typed_in(None, self.cdp.main_frame(), context, function, argument)
+            .await
     }
 
     /// As [`called_typed`](Self::called_typed), targeting `(target, frame)`
@@ -566,7 +551,6 @@ impl Turn {
         context: i64,
         function: &str,
         argument: &A,
-        allow_unreadable: bool,
     ) -> Result<Option<R>, Unanswered> {
         let called = match target {
             Some(session) => {
@@ -586,7 +570,7 @@ impl Turn {
                 ProtocolFailure::InternalError,
                 format!("the guard's script threw in the page: {}", thrown.0),
             ))),
-            Err(not_taken) if allow_unreadable && not_taken.is_unreadable() => Ok(None),
+            Err(not_taken) if not_taken.is_unreadable() => Ok(None),
             Err(not_taken) => {
                 self.handle_not_taken(target, frame, &not_taken, context)
                     .await

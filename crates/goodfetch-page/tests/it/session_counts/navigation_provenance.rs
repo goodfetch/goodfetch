@@ -96,6 +96,9 @@ const URL_REUSED_PLAIN: &str = "http://192.0.2.1/reused-plain";
 const URL_APPROVED_WALL: &str = "http://approved-wall.test/wall";
 const URL_UNAPPROVED_WALL: &str = "http://unapproved-wall.test/wall";
 const URL_COINCIDENT_LATE_RETRY: &str = "http://192.0.2.1/coincident-late-retry";
+const URL_PREFS_HEADERS: &str = "http://192.0.2.1/prefs-headers";
+const URL_PREFS_ABSENT: &str = "http://192.0.2.1/prefs-absent";
+const URL_PREFS_PASSIVE_CONSENT: &str = "http://192.0.2.1/prefs-passive-consent";
 
 const START_FOXHOUND_RUN: Operation = Operation {
     name: "test.start_foxhound_run",
@@ -216,6 +219,32 @@ fn binding_event(session_id: &str, context_id: u64, payload: &Value) -> Value {
     })
 }
 
+fn extra_response_headers(url: &str) -> &'static [(&'static str, &'static str)] {
+    match url {
+        URL_PREFS_HEADERS => &[
+            ("Content-Usage", "ai-use=n, train-ai=n\ntrain-ai=y"),
+            ("TDM-Reservation", "1"),
+        ],
+        URL_PREFS_ABSENT => &[
+            ("Content-Usage", "Train-AI=n"),
+            ("tdm-reservation", "invalid"),
+        ],
+        URL_PREFS_PASSIVE_CONSENT => &[("Content-Usage", "ai-use=n"), ("tdm-reservation", "0")],
+        _ => &[],
+    }
+}
+
+fn subframe_conflicting_headers(url: &str) -> &'static [(&'static str, &'static str)] {
+    match url {
+        URL_PREFS_HEADERS => &[
+            ("Content-Usage", "ai-use=y, train-ai=n"),
+            ("tdm-reservation", "0"),
+        ],
+        URL_PREFS_PASSIVE_CONSENT => &[("Content-Usage", "ai-use=y"), ("tdm-reservation", "1")],
+        _ => &[],
+    }
+}
+
 fn doc_lifecycle_events(
     session_id: &str,
     frame_id: &str,
@@ -237,7 +266,12 @@ fn doc_lifecycle_events(
             },
         })
     };
-    vec![
+    let mut headers =
+        Map::from_iter([("Content-Type".to_owned(), json!("text/html; charset=utf-8"))]);
+    for &(name, value) in extra_response_headers(url) {
+        headers.insert(name.to_owned(), json!(value));
+    }
+    let mut events = vec![
         lifecycle("init"),
         json!({
             "method": "Network.requestWillBeSent",
@@ -273,7 +307,7 @@ fn doc_lifecycle_events(
                     "url": url,
                     "status": status,
                     "statusText": status_text,
-                    "headers": { "Content-Type": "text/html; charset=utf-8" },
+                    "headers": Value::Object(headers),
                     "mimeType": "text/html",
                     "charset": "utf-8",
                     "connectionReused": false,
@@ -304,6 +338,76 @@ fn doc_lifecycle_events(
                 "encodedDataLength": 100.0,
             },
         }),
+    ];
+    let sub_headers = subframe_conflicting_headers(url);
+    if !sub_headers.is_empty() {
+        let sub_req = format!("{request_id}-sub-doc");
+        let sub_url = format!("{url}#subframe");
+        let mut sub_map =
+            Map::from_iter([("Content-Type".to_owned(), json!("text/html; charset=utf-8"))]);
+        for &(name, value) in sub_headers {
+            sub_map.insert(name.to_owned(), json!(value));
+        }
+        // Intentionally reuse `loader` on the subframe document to prove
+        // `tracked.is_main_frame_document` prevents subframe responses from
+        // overwriting the main frame's attached `SitePreferencesNote`.
+        events.push(json!({
+            "method": "Network.requestWillBeSent",
+            "sessionId": session_id,
+            "params": {
+                "requestId": sub_req,
+                "loaderId": loader,
+                "documentURL": sub_url,
+                "request": {
+                    "url": sub_url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 0.0,
+                "wallTime": 0.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": SUBFRAME_ID,
+            },
+        }));
+        events.push(json!({
+            "method": "Network.responseReceived",
+            "sessionId": session_id,
+            "params": {
+                "requestId": sub_req,
+                "loaderId": loader,
+                "timestamp": 0.0,
+                "type": "Document",
+                "response": {
+                    "url": sub_url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": Value::Object(sub_map),
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 64.0,
+                    "securityState": "neutral",
+                },
+                "hasExtraInfo": false,
+                "frameId": SUBFRAME_ID,
+            },
+        }));
+        events.push(json!({
+            "method": "Network.loadingFinished",
+            "sessionId": session_id,
+            "params": {
+                "requestId": sub_req,
+                "timestamp": 0.0,
+                "encodedDataLength": 64.0,
+            },
+        }));
+    }
+    events.extend([
         json!({
             "method": "Page.frameNavigated",
             "sessionId": session_id,
@@ -336,7 +440,8 @@ fn doc_lifecycle_events(
             "sessionId": session_id,
             "params": { "timestamp": 0.0 },
         }),
-    ]
+    ]);
+    events
 }
 
 fn subframe_navigated_event(
@@ -372,7 +477,17 @@ fn is_challenge_retry_url(url: &str) -> bool {
 }
 
 fn has_subframe(url: &str) -> bool {
-    url == URL_MULTIFRAME_DETECT || url == URL_MULTIFRAME_ORDERED
+    matches!(
+        url,
+        URL_MULTIFRAME_DETECT
+            | URL_MULTIFRAME_ORDERED
+            | URL_PREFS_HEADERS
+            | URL_PREFS_PASSIVE_CONSENT
+    )
+}
+
+fn is_multiframe_detect_url(url: &str) -> bool {
+    matches!(url, URL_MULTIFRAME_DETECT | URL_PREFS_PASSIVE_CONSENT)
 }
 
 /// Independent fake-browser witness predicate for final-hide CSS (intentionally
@@ -665,8 +780,10 @@ async fn run_q4_browser(
                     };
                     let check_consent = arg0["check_consent"] == json!(true);
                     let stands = if check_consent
-                        && current_url != URL_PLAIN
-                        && current_url != URL_REUSED_PLAIN
+                        && !matches!(
+                            current_url.as_str(),
+                            URL_PLAIN | URL_REUSED_PLAIN | URL_PREFS_HEADERS | URL_PREFS_ABSENT
+                        )
                         && !is_challenge_retry_url(&current_url)
                     {
                         "detected"
@@ -723,7 +840,7 @@ async fn run_q4_browser(
                         {
                             pending_late_prompt = Some((sid.to_owned(), ctx, meta.url.clone()));
                         }
-                        if !answering && meta.url == URL_MULTIFRAME_DETECT {
+                        if !answering && is_multiframe_detect_url(&meta.url) {
                             let mut reports = Vec::new();
                             if meta.is_subframe {
                                 detect_subframe_started = true;
@@ -1003,6 +1120,13 @@ async fn run_q4_browser(
             && let Some(item) = paused.get(fetch_id)
         {
             if item.is_document {
+                let mut response_headers = vec![json!({
+                    "name": "Content-Type",
+                    "value": "text/html; charset=utf-8",
+                })];
+                for &(name, value) in extra_response_headers(&item.url) {
+                    response_headers.push(json!({ "name": name, "value": value }));
+                }
                 events.push(json!({
                     "method": "Fetch.requestPaused",
                     "sessionId": item.session_id,
@@ -1019,9 +1143,7 @@ async fn run_q4_browser(
                         "resourceType": "Document",
                         "responseStatusCode": item.status,
                         "responseStatusText": item.status_text,
-                        "responseHeaders": [
-                            { "name": "Content-Type", "value": "text/html; charset=utf-8" }
-                        ],
+                        "responseHeaders": response_headers,
                         "networkId": item.network_id,
                     },
                 }));
@@ -1120,7 +1242,7 @@ async fn run_q4_browser(
 /// Emits the initial runner binding messages when `START` executes in a frame.
 fn start_reports(sid: &str, ctx: u64, meta: &ContextMeta, answering: bool) -> Vec<Value> {
     if !answering {
-        if meta.url == URL_MULTIFRAME_DETECT {
+        if is_multiframe_detect_url(&meta.url) {
             let mut reports = Vec::new();
             if !meta.is_subframe {
                 reports.push(binding_event(sid, ctx, &json!({ "kind": "detected" })));
@@ -2491,4 +2613,387 @@ fn disabled_trace_late_prompt_coincident_retry_and_audit_needs_you_intact_over_c
     assert_eq!(work.read(Row::NavigationProvenanceEntries), 5);
     assert!(work.read(Row::NavigationDetectionReads) <= 2 * 4);
     assert_eq!(work.read(Row::NavigationCompilations), 0);
+}
+
+/// Proves `#4063` typed `site_preferences` (`purpose`, `content_usage`,
+/// `tdm_reservation`) end-to-end over `CertifiedFakeCdp`:
+/// - Ordinary `page_weakly_checked` carries typed `site_preferences`, ignores
+///   conflicting subframe response headers (even with the same `loaderId`),
+///   omits `content_usage`/`tdm_reservation` when absent/invalid (leaving only
+///   `purpose`), and emits zero extra C4 entries (Q4 holds).
+/// - Passive multi-frame `consent.handling: "detect"` attaches the main
+///   frame's typed `site_preferences` onto the single ordinary `consent` entry
+///   with zero extra C4 allowance and no subframe overwrite.
+/// - With `provenance.log: false`, `trace/provenance.jsonl` is absent and
+///   `E5.* == 0` while C4 bounds stay intact.
+#[test]
+fn site_preferences_on_ordinary_entries_subframe_isolation_and_log_off_over_cdp() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime starts");
+
+    // 1. Ordinary `page_weakly_checked`: headers present (+ conflicting subframe) vs absent/invalid.
+    let home_plain = tempfile::tempdir().expect("invariant: temporary home creates");
+    let metrics_plain = Metrics::none();
+    let witnesses_plain = Arc::new(Mutex::new(BrowserWitnesses::default()));
+    let plain_page_id = runtime.block_on(async {
+        let (listener, endpoint) = devtools_listener().await;
+        let bw = Arc::clone(&witnesses_plain);
+        let browser = async move {
+            if let Some(wire) = Wire::accept(&listener).await {
+                run_q4_browser(wire, bw, None).await;
+            }
+        };
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_page::contribution_with(
+                (Vec::new(), Launcher::cdp_endpoint(endpoint, None)),
+                RecordingGate::new(),
+                Arc::new(ChallengeMarkerClassifier),
+            ));
+        let engine = Engine::new(identity, &composition)
+            .expect("invariant: engine composes")
+            .with_metrics(metrics_plain.clone());
+        let (network, dialer) = transport::in_memory();
+        let serve =
+            engine.run_attached(Network::InMemory(network), dependencies(home_plain.path()));
+        let drive = async {
+            let mut settings = base_settings();
+            settings.insert(
+                "site_preferences".to_owned(),
+                json!({ "purpose": "ai-train" }),
+            );
+            let mut client = Client::connected(&dialer).await;
+            client.start_run(settings).await;
+            let opened = client.call("run.new_page", &json!({ "run_id": RUN })).await;
+            let pid = opened["page_id"].as_str().expect("page opened").to_owned();
+
+            let id1 = client
+                .start(
+                    "page.goto",
+                    &json!({ "page_id": pid, "url": URL_PREFS_HEADERS }),
+                )
+                .await;
+            let r1 = client.answer(id1).await;
+            assert_eq!(r1["result"]["response"]["status"], json!(200), "{r1}");
+
+            let id2 = client
+                .start(
+                    "page.goto",
+                    &json!({ "page_id": pid, "url": URL_PREFS_ABSENT }),
+                )
+                .await;
+            let r2 = client.answer(id2).await;
+            assert_eq!(r2["result"]["response"]["status"], json!(200), "{r2}");
+
+            let _ = client.call("run.finish", &json!({ "run_id": RUN })).await;
+            drop(client);
+            pid
+        };
+        let (_, pid, ()) = tokio::join!(serve, drive, browser);
+        pid
+    });
+
+    let entries_plain =
+        read_provenance_jsonl(home_plain.path()).expect("trace/provenance.jsonl written");
+    let summary_plain = parse_provenance_entries(&entries_plain);
+    let wp = witnesses_plain.lock().expect("invariant: witnesses lock");
+    assert!(wp.acted_loaders().is_empty());
+    verify_records_q4(&summary_plain.by_navigation, |_, _| false)
+        .expect("ordinary site_preferences navigations must satisfy Q4");
+
+    let l_headers = wp.loader_of(URL_PREFS_HEADERS);
+    let l_absent = wp.loader_of(URL_PREFS_ABSENT);
+    let k_headers = NavigationKey::new(PageId(plain_page_id.clone()), l_headers.clone());
+    let k_absent = NavigationKey::new(PageId(plain_page_id), l_absent.clone());
+    assert_eq!(
+        (
+            summary_plain.by_navigation[&k_headers].ordinary_entries,
+            summary_plain.by_navigation[&k_headers].consent_extra_entries,
+            summary_plain.by_navigation[&k_absent].ordinary_entries,
+            summary_plain.by_navigation[&k_absent].consent_extra_entries,
+        ),
+        (1, 0, 1, 0)
+    );
+    assert_eq!(summary_plain.total_c4_entries, 2);
+    assert_eq!(
+        metrics_plain
+            .counted_work()
+            .read(Row::NavigationProvenanceEntries),
+        2
+    );
+
+    let entry_headers = entries_plain
+        .iter()
+        .find(|e| {
+            e["action"] == json!("page_weakly_checked") && e["loader_id"] == json!(&l_headers)
+        })
+        .unwrap_or_else(|| {
+            panic!("missing page_weakly_checked for {l_headers}: {entries_plain:?}")
+        });
+    assert_eq!(
+        entry_headers["site_preferences"],
+        json!({
+            "purpose": "ai-train",
+            "content_usage": { "ai-use": false, "train-ai": true },
+            "tdm_reservation": "reserved",
+        }),
+        "main-frame response site_preferences must survive conflicting subframe headers: {entry_headers}"
+    );
+
+    let entry_absent = entries_plain
+        .iter()
+        .find(|e| e["action"] == json!("page_weakly_checked") && e["loader_id"] == json!(&l_absent))
+        .unwrap_or_else(|| panic!("missing page_weakly_checked for {l_absent}: {entries_plain:?}"));
+    assert_eq!(
+        entry_absent["site_preferences"],
+        json!({ "purpose": "ai-train" }),
+        "absent/invalid preference headers must omit content_usage and tdm_reservation: {entry_absent}"
+    );
+
+    // 2. Passive multi-frame `consent` claiming the single Ordinary slot carries typed site_preferences.
+    let home_passive = tempfile::tempdir().expect("invariant: passive temp home");
+    let metrics_passive = Metrics::none();
+    let witnesses_passive = Arc::new(Mutex::new(BrowserWitnesses::default()));
+    let passive_page_id = runtime.block_on(async {
+        let (listener, endpoint) = devtools_listener().await;
+        let bw = Arc::clone(&witnesses_passive);
+        let browser = async move {
+            if let Some(wire) = Wire::accept(&listener).await {
+                run_q4_browser(wire, bw, None).await;
+            }
+        };
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_page::contribution_with(
+                (Vec::new(), Launcher::cdp_endpoint(endpoint, None)),
+                RecordingGate::new(),
+                Arc::new(ChallengeMarkerClassifier),
+            ));
+        let engine = Engine::new(identity, &composition)
+            .expect("invariant: engine composes")
+            .with_metrics(metrics_passive.clone());
+        let (network, dialer) = transport::in_memory();
+        let serve = engine.run_attached(
+            Network::InMemory(network),
+            dependencies(home_passive.path()),
+        );
+        let drive = async {
+            let mut settings = base_settings();
+            settings.insert("consent".to_owned(), json!({ "handling": "detect" }));
+            settings.insert(
+                "site_preferences".to_owned(),
+                json!({ "purpose": "ai-input" }),
+            );
+            let mut client = Client::connected(&dialer).await;
+            client.start_run(settings).await;
+            let opened = client.call("run.new_page", &json!({ "run_id": RUN })).await;
+            let pid = opened["page_id"].as_str().expect("page opened").to_owned();
+
+            let id = client
+                .start(
+                    "page.goto",
+                    &json!({ "page_id": pid, "url": URL_PREFS_PASSIVE_CONSENT }),
+                )
+                .await;
+            let r = client.answer(id).await;
+            assert_eq!(r["result"]["response"]["status"], json!(200), "{r}");
+
+            let _ = client.call("run.finish", &json!({ "run_id": RUN })).await;
+            drop(client);
+            pid
+        };
+        let (_, pid, ()) = tokio::join!(serve, drive, browser);
+        pid
+    });
+
+    let entries_passive =
+        read_provenance_jsonl(home_passive.path()).expect("passive trace/provenance.jsonl written");
+    let summary_passive = parse_provenance_entries(&entries_passive);
+    let w_pass = witnesses_passive.lock().expect("invariant: witnesses lock");
+    assert!(w_pass.acted_loaders().is_empty());
+    assert!(w_pass.start_executions >= 2);
+    let l_passive = w_pass.loader_of(URL_PREFS_PASSIVE_CONSENT);
+    let k_passive = NavigationKey::new(PageId(passive_page_id), l_passive.clone());
+    assert_eq!(
+        summary_passive.by_navigation[&k_passive].ordinary_entries,
+        1
+    );
+    assert_eq!(
+        summary_passive.by_navigation[&k_passive].consent_extra_entries,
+        0
+    );
+    assert_eq!(summary_passive.total_c4_entries, 1);
+    verify_records_q4(&summary_passive.by_navigation, |_, _| false)
+        .expect("passive multi-frame consent with site_preferences must satisfy Q4");
+
+    let passive_entry = entries_passive
+        .iter()
+        .find(|e| e["action"] == json!("consent") && e["loader_id"] == json!(&l_passive))
+        .unwrap_or_else(|| {
+            panic!("missing passive consent entry for {l_passive}: {entries_passive:?}")
+        });
+    assert_eq!(passive_entry["slot"], json!("ordinary"));
+    assert_eq!(passive_entry["answer"], json!("left"));
+    assert_eq!(
+        passive_entry["site_preferences"],
+        json!({
+            "purpose": "ai-input",
+            "content_usage": { "ai-use": false },
+            "tdm_reservation": "not_reserved",
+        }),
+        "ordinary passive consent entry must carry main-frame site_preferences without subframe overwrite: {passive_entry}"
+    );
+
+    // 3. `provenance.log: false` with site_preferences headers keeps `trace/provenance.jsonl`
+    //    absent and `E5.* == 0` while keeping C4 counts intact.
+    let home_off = tempfile::tempdir().expect("invariant: log-off temp home");
+    let metrics_off = Metrics::none();
+    let witnesses_off = Arc::new(Mutex::new(BrowserWitnesses::default()));
+    runtime.block_on(async {
+        let (listener, endpoint) = devtools_listener().await;
+        let bw = Arc::clone(&witnesses_off);
+        let browser = async move {
+            if let Some(wire) = Wire::accept(&listener).await {
+                run_q4_browser(wire, bw, None).await;
+            }
+        };
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(
+                Contribution::new("test_site_prefs_log_off")
+                    .with_driver(
+                        RunKind::Crawl,
+                        Arc::new(|_, _, _| Box::pin(async {})),
+                        Driving {
+                            provenance_log: Some(
+                                goodfetch_engine::settings::setting("provenance.log")
+                                    .expect("invariant: provenance.log setting is registered"),
+                            ),
+                            ..Driving::default()
+                        },
+                    )
+                    .with_handler(Handler::new(
+                        &START_FOXHOUND_RUN,
+                        |params: Value, context: CallContext| async move {
+                            let settings_map =
+                                params["settings"].as_object().cloned().unwrap_or_default();
+                            let (resolved, _) = context
+                                .engine()
+                                .settings()
+                                .open(Opening {
+                                    run: Some(Product::Foxhound),
+                                    project: None,
+                                    recipe: None,
+                                    settings: settings_map,
+                                    origin: None,
+                                    registered: Map::new(),
+                                    acting_for_model: false,
+                                    connection_acting_for_model: false,
+                                    connection_settings: Map::new(),
+                                    exposed: false,
+                                })
+                                .await
+                                .expect("invariant: test Foxhound settings resolve");
+                            let run_id = params["run_id"]
+                                .as_str()
+                                .map(|id| RunId::parse(id).expect("invariant: valid test RunId"));
+                            let _ = context
+                                .runs()
+                                .start(Start {
+                                    run_id,
+                                    tags: Tags::default(),
+                                    kind: RunKind::Crawl,
+                                    needs: Product::Foxhound,
+                                    inputs: BTreeMap::new(),
+                                    ended_by: EndedBy::Finish,
+                                    initialize: None,
+                                    policy_version: None,
+                                    weakened: Vec::new(),
+                                    binding: None,
+                                    clean_up_digest: None,
+                                    checkpoint_interval: None,
+                                    timeout: None,
+                                    settings: Some(resolved),
+                                    detached: false,
+                                })
+                                .await
+                                .expect("invariant: test Foxhound Run starts");
+                            Ok::<Value, CallError>(json!({ "started": true }))
+                        },
+                    )),
+            )
+            .with(goodfetch_page::contribution_with(
+                (Vec::new(), Launcher::cdp_endpoint(endpoint, None)),
+                RecordingGate::new(),
+                Arc::new(ChallengeMarkerClassifier),
+            ));
+        let engine = Engine::new(identity, &composition)
+            .expect("invariant: engine composes")
+            .with_metrics(metrics_off.clone());
+        let (network, dialer) = transport::in_memory();
+        let serve = engine.run_attached(Network::InMemory(network), dependencies(home_off.path()));
+        let drive = async {
+            let mut client = Client::connected(&dialer).await;
+            client
+                .call(
+                    HELLO,
+                    &Hello::needing(Product::Foxhound)
+                        .surface(Surface::Cli)
+                        .params(),
+                )
+                .await;
+            let mut settings = base_settings();
+            settings.insert("provenance".to_owned(), json!({ "log": false }));
+            settings.insert(
+                "site_preferences".to_owned(),
+                json!({ "purpose": "ai-train" }),
+            );
+            client
+                .call(
+                    "test.start_foxhound_run",
+                    &json!({ "run_id": RUN, "settings": settings }),
+                )
+                .await;
+            let opened = client.call("run.new_page", &json!({ "run_id": RUN })).await;
+            let pid = opened["page_id"].as_str().expect("page opened").to_owned();
+            let id = client
+                .start(
+                    "page.goto",
+                    &json!({ "page_id": pid, "url": URL_PREFS_HEADERS }),
+                )
+                .await;
+            let r = client.answer(id).await;
+            assert_eq!(r["result"]["response"]["status"], json!(200), "{r}");
+            let _ = client.call("run.finish", &json!({ "run_id": RUN })).await;
+            drop(client);
+        };
+        let (_, (), ()) = tokio::join!(serve, drive, browser);
+    });
+
+    assert!(
+        read_provenance_jsonl(home_off.path()).is_none(),
+        "provenance.log: false must not write trace/provenance.jsonl"
+    );
+    let work_off = metrics_off.counted_work();
+    assert_eq!(work_off.read(Row::RunTraceFormattingOff), 0);
+    assert_eq!(work_off.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work_off.read(Row::RunTraceSpawns), 0);
+    assert_eq!(work_off.read(Row::NavigationProvenanceEntries), 1);
 }

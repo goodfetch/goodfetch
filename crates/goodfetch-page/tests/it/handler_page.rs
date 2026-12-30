@@ -255,6 +255,17 @@ impl Program {
             .await;
     }
 
+    /// Replies with a JSON-RPC error to the engine's request `request`, as a
+    /// handler that threw an exception.
+    pub(crate) async fn reply_error(&mut self, request: &Value, message: &str) {
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": { "code": -32000, "message": message },
+        }))
+        .await;
+    }
+
     /// Reads until an event `name` whose data `holds` arrived.
     #[expect(
         clippy::disallowed_methods,

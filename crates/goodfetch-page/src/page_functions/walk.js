@@ -102,8 +102,9 @@ async function walk(thunk, argument, given, targets, wrap) {
     };
     return undefined;
   };
-  // The objects the walk is inside, the outermost first.
-  const ancestors = [];
+  // The objects the walk is inside, the outermost first. Null-prototype map
+  // avoids invoking tampered `Array.prototype` numeric setters.
+  const ancestors = { __proto__: null };
   let depth = 0;
   const inside = (found) => {
     for (let index = 0; index < depth; index += 1) {
@@ -166,7 +167,13 @@ async function walk(thunk, argument, given, targets, wrap) {
       const length = found.length;
       for (let index = 0; index < length; index += 1) {
         const item = copy(found[index], { parent: at, key: index });
-        copied[index] = item === undefined ? null : item;
+        Object.defineProperty(copied, index, {
+          __proto__: null,
+          value: item === undefined ? null : item,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
     } else {
       // No prototype, so a `__proto__` key stays a key.

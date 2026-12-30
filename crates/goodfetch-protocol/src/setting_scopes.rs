@@ -41,8 +41,8 @@ use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
     CONSENT_GPC, FILTER_LISTS_ADS, FILTER_LISTS_ANNOYANCES, FILTER_LISTS_FIRST_PARTY_SCRIPTS,
     FILTER_LISTS_TRACKERS, SESSION_HTTP_CREDENTIALS, SESSION_PAGE_CHECK, SESSION_RECOVERY_AGENT,
-    SESSION_RECOVERY_HUMAN_PAUSE, SESSION_RECOVERY_REFRESH, SESSION_SOURCE, TIMEOUT_CHALLENGE,
-    TIMEOUT_CHALLENGE_WAIT, TIMEOUT_HOOK, TIMEOUT_RUN,
+    SESSION_RECOVERY_HUMAN_PAUSE, SESSION_RECOVERY_REFRESH, SESSION_SOURCE, SESSION_WARM_UP_URLS,
+    TIMEOUT_CHALLENGE, TIMEOUT_CHALLENGE_WAIT, TIMEOUT_HOOK, TIMEOUT_RUN,
 };
 use crate::tls::{TLS_CLIENT_CERTIFICATES, TLS_TRUSTED_CAS};
 
@@ -53,9 +53,10 @@ const PROXY_PREFIX: &str = "proxy.";
 /// what it keeps for its life ([`fixed_for_the_session`]): the Clean-up
 /// rules' choices, Global Privacy Control (`consent.gpc`, ADR 0048),
 /// whether its sites' service workers run, whether its Live
-/// view hides, its page check (ADR 0121) and its Secret placeholders'
-/// bindings, so that each Session logs in to its own account (ADR 0092).
-const SESSION_SETTINGS: [&Setting; 20] = [
+/// view hides, its page check (ADR 0121), its warm-up URLs (ADR 0035), and
+/// its Secret placeholders' bindings, so that each Session logs in to its
+/// own account (ADR 0092).
+const SESSION_SETTINGS: [&Setting; 21] = [
     &FILTER_LISTS_ADS,
     &FILTER_LISTS_TRACKERS,
     &FILTER_LISTS_ANNOYANCES,
@@ -72,6 +73,7 @@ const SESSION_SETTINGS: [&Setting; 20] = [
     &SESSION_RECOVERY_HUMAN_PAUSE,
     &SESSION_RECOVERY_REFRESH,
     &SESSION_RECOVERY_AGENT,
+    &SESSION_WARM_UP_URLS,
     &TIMEOUT_CHALLENGE_WAIT,
     &TIMEOUT_CHALLENGE,
     &SECRETS_PLACEHOLDERS,

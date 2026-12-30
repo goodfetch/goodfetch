@@ -3336,6 +3336,42 @@
       ],
       "type": "object"
     },
+    "BoundingBox": {
+      "description": "An element's viewport bounding box in CSS pixels (ADR 0085).",
+      "properties": {
+        "height": {
+          "arrived_in": "0.1",
+          "description": "Height of the element's border box, in CSS pixels.",
+          "format": "double",
+          "type": "number"
+        },
+        "width": {
+          "arrived_in": "0.1",
+          "description": "Width of the element's border box, in CSS pixels.",
+          "format": "double",
+          "type": "number"
+        },
+        "x": {
+          "arrived_in": "0.1",
+          "description": "Distance from the main viewport's left edge, in CSS pixels.",
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "arrived_in": "0.1",
+          "description": "Distance from the main viewport's top edge, in CSS pixels.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
     "BrowserBackendUnavailableDetails": {
       "description": "What `browser_backend_unavailable` details.",
       "properties": {
@@ -12778,6 +12814,26 @@
       ],
       "type": "object"
     },
+    "DownloadFailedDetails": {
+      "description": "What `download_failed` details (ADR 0085).",
+      "properties": {
+        "download_id": {
+          "$ref": "#/$defs/DownloadId",
+          "arrived_in": "0.1",
+          "description": "The Download that failed or was cancelled."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the download failed, was cancelled, or was interrupted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "download_id",
+        "reason"
+      ],
+      "type": "object"
+    },
     "DownloadId": {
       "description": "A Download of a Run, named by the engine when it keeps its file:\n`<run_id>.download-<position>`.",
       "type": "string"
@@ -12872,6 +12928,105 @@
         "size",
         "sha256",
         "written"
+      ],
+      "type": "object"
+    },
+    "DownloadState": {
+      "description": "The lifecycle state of a Run's Download (ADR 0085; #4760).",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "The browser is still transferring the download into the Run's staging\nfolder; `size` and `sha256` remain absent until completion.",
+          "type": "string"
+        },
+        {
+          "const": "complete",
+          "description": "The complete file is kept content-addressed with the Run and ready for\n`download.save_as`.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The browser download failed or was interrupted (for example by a\nnetwork error or Checkpoint restore while active).",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The download was explicitly cancelled before completion.",
+          "type": "string"
+        }
+      ]
+    },
+    "DownloadSummary": {
+      "description": "Summary of one Download tracked by a Run, returned by `run.downloads`\nwithout copying the file's bytes (ADR 0085; #4760).",
+      "properties": {
+        "download_id": {
+          "$ref": "#/$defs/DownloadId",
+          "arrived_in": "0.1",
+          "description": "The Run-scoped Download handle ID (`<run_id>.download-<position>`)."
+        },
+        "failure": {
+          "arrived_in": "0.1",
+          "description": "Why the download failed or was cancelled; absent while `active` or\n`complete`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_id": {
+          "arrived_in": "0.1",
+          "description": "The page that started the download, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position": {
+          "arrived_in": "0.1",
+          "description": "The Download's stable monotonic position in its Run, from 1.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of the kept file; absent until `state` is\n`complete`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Complete file size in bytes; absent until `state` is `complete`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/DownloadState",
+          "arrived_in": "0.1",
+          "description": "Current lifecycle state of this Download."
+        },
+        "suggested_filename": {
+          "arrived_in": "0.1",
+          "description": "The file name the browser suggested for it.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The file's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "download_id",
+        "position",
+        "url",
+        "suggested_filename",
+        "state"
       ],
       "type": "object"
     },
@@ -13351,6 +13506,11 @@
         {
           "const": "hidden",
           "description": "No element matches, or the one that does is not visible.",
+          "type": "string"
+        },
+        {
+          "const": "enabled",
+          "description": "One element matches and is enabled (not `:disabled` or\n`aria-disabled=\"true\"`, following `<label>` to its control).",
           "type": "string"
         }
       ]
@@ -23120,6 +23280,31 @@
       ],
       "type": "object"
     },
+    "LocatorAttributeParams": {
+      "additionalProperties": false,
+      "description": "What `locator.get_attribute` takes: the locator and the attribute name to\nread (ADR 0085).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The attribute name, read as `Element.getAttribute(name)`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "locator",
+        "name"
+      ],
+      "type": "object"
+    },
     "LocatorBool": {
       "description": "What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)\nanswers.",
       "properties": {
@@ -23132,6 +23317,25 @@
       "required": [
         "value"
       ],
+      "type": "object"
+    },
+    "LocatorBoundingBox": {
+      "description": "What `locator.bounding_box` answers: the element's bounding box, or `null`\nwhen the matched element is not rendered or has no box (ADR 0085).",
+      "properties": {
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoundingBox"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "default": null,
+          "description": "The element's viewport bounding box, or `null` when not visible."
+        }
+      },
       "type": "object"
     },
     "LocatorBy": {
@@ -23438,6 +23642,47 @@
       ],
       "type": "object"
     },
+    "LocatorEvaluateParams": {
+      "additionalProperties": false,
+      "description": "What `locator.evaluate` takes: the locator, the function's source,\nits argument and its world (ADRs 0085 and 0121).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "arg": {
+          "arrived_in": "0.1",
+          "description": "Its one argument, JSON; absent for none."
+        },
+        "function": {
+          "arrived_in": "0.1",
+          "description": "The page function's JavaScript source: a function, called with the\nmatched element and `arg`, or an expression, which takes neither.",
+          "type": "string"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator, whose one matched element the function takes first."
+        },
+        "world": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/World"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Where it runs; the main world when absent."
+        }
+      },
+      "required": [
+        "locator",
+        "function"
+      ],
+      "type": "object"
+    },
     "LocatorFrame": {
       "description": "One frame boundary crossed before resolving a locator (ADR 0085):\n`frameLocator(selector)`, `locator.contentFrame()`, or the selector-less\n`frameLocator()` / `frame_locator(None)` that searches every descendant\nframe (same-origin and out-of-process alike).",
       "oneOf": [
@@ -23476,6 +23721,59 @@
           "type": "object"
         }
       ]
+    },
+    "LocatorHandlerEnded": {
+      "description": "What `page.add_locator_handler` answers when its page closes or its\n`times` limit is reached.",
+      "type": "object"
+    },
+    "LocatorHandlerHandleParams": {
+      "description": "What `locator_handler.handle` sends to the Client when a registered\nlocator handler's locator is visible before a guarded action attempt\n(ADR 0085).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId",
+          "arrived_in": "0.1",
+          "description": "The id of the `page.add_locator_handler` call whose handler is asked."
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator that became visible."
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page whose guarded action triggered the handler."
+        }
+      },
+      "required": [
+        "id",
+        "page_id",
+        "locator"
+      ],
+      "type": "object"
+    },
+    "LocatorHandlerHandled": {
+      "description": "What the handler replies to `locator_handler.handle` once it ended; a\nfailure reply fails the interrupted action with `page_handler_failed`\nwhile leaving the handler registered.",
+      "type": "object"
+    },
+    "LocatorOptionalString": {
+      "description": "What a nullable single-element string getter (`locator.text_content`,\n`locator.get_attribute`) answers: `null` when the attribute or text content\nis absent (ADR 0085).",
+      "properties": {
+        "value": {
+          "arrived_in": "0.1",
+          "default": null,
+          "description": "The read string, or `null` when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "LocatorQuery": {
       "additionalProperties": false,
@@ -23816,6 +24114,37 @@
           "type": "object"
         }
       ]
+    },
+    "LocatorString": {
+      "description": "What a single-element string getter (`locator.inner_text`,\n`locator.inner_html`, `locator.input_value`) answers.",
+      "properties": {
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The read text value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "LocatorStrings": {
+      "description": "What a multi-element `all*` read (`locator.all_text_contents`,\n`locator.all_inner_texts`) answers: one string per matched element in\ndocument order, or an empty list when nothing matches.",
+      "properties": {
+        "values": {
+          "arrived_in": "0.1",
+          "description": "The read strings in document order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "values"
+      ],
+      "type": "object"
     },
     "LocatorText": {
       "anyOf": [
@@ -28190,6 +28519,49 @@
       ],
       "type": "object"
     },
+    "PageAddLocatorHandlerParams": {
+      "additionalProperties": false,
+      "description": "What `page.add_locator_handler` takes: the page, the overlay locator whose\nvisibility triggers the handler before each attempt of a guarded action,\nand optional `times` and `no_wait_after` switches (ADR 0085).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator whose visibility triggers the handler before each attempt\nof a guarded action; its `page_id` must match `page_id`."
+        },
+        "no_wait_after": {
+          "arrived_in": "0.1",
+          "description": "When `true`, the guard does not wait for `locator` to become hidden\nafter the handler finishes before continuing the interrupted action.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page on which to register the locator handler."
+        },
+        "times": {
+          "arrived_in": "0.1",
+          "description": "Maximum number of successful runs before the handler is automatically\nremoved; unlimited when absent. Must be at least 1 when given.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "page_id",
+        "locator"
+      ],
+      "type": "object"
+    },
     "PageAriaSnapshotParams": {
       "additionalProperties": false,
       "description": "What `page.aria_snapshot` takes: the page and optional snapshot options\n(ADR 0091).",
@@ -28416,12 +28788,17 @@
       "type": "object"
     },
     "PageDownload": {
-      "description": "What `page.download` reports: a navigation of a page that the browser\nturned into a download.",
+      "description": "What `page.download` reports: a download started by a navigation, action,\nor Lent attach on a page, kept by the engine with its Run (ADRs 0085, 0089\nand 0119).",
       "properties": {
+        "download_id": {
+          "$ref": "#/$defs/DownloadId",
+          "arrived_in": "0.1",
+          "description": "The Run-scoped Download handle ID (`<run_id>.download-<position>`),\npassed to `download.save_as` and returned by `run.downloads`."
+        },
         "page_id": {
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
-          "description": "The page whose navigation it was."
+          "description": "The page whose navigation, action, or Lent attach started the download."
         },
         "suggested_filename": {
           "arrived_in": "0.1",
@@ -28436,6 +28813,7 @@
       },
       "required": [
         "page_id",
+        "download_id",
         "url",
         "suggested_filename"
       ],
@@ -28502,6 +28880,11 @@
         {
           "const": "popup",
           "description": "`page.popup`.",
+          "type": "string"
+        },
+        {
+          "const": "download",
+          "description": "`page.download`.",
           "type": "string"
         },
         {
@@ -28751,6 +29134,11 @@
           "const": "dialog",
           "description": "A dialog handler.",
           "type": "string"
+        },
+        {
+          "const": "locator",
+          "description": "A locator handler registered with `page.add_locator_handler`.",
+          "type": "string"
         }
       ]
     },
@@ -28769,7 +29157,7 @@
         },
         "url": {
           "arrived_in": "0.1",
-          "description": "The URL of the request it was answering, or of the document whose\ndialog it was answering.",
+          "description": "The URL of the request it was answering, or of the document whose\ndialog or locator handler it was answering.",
           "type": "string"
         }
       },
@@ -33046,6 +33434,11 @@
           "description": "The key it changes.",
           "type": "string"
         },
+        "remove": {
+          "arrived_in": "0.1",
+          "description": "When `true`, removes `key` from `table` (and `clear`) so the Operator\npolicy no longer sets it, even for clearable settings where\n`value: null` explicitly clears the setting to `null`.",
+          "type": "boolean"
+        },
         "table": {
           "$ref": "#/$defs/PolicyTable",
           "arrived_in": "0.1",
@@ -33053,13 +33446,13 @@
         },
         "value": {
           "arrived_in": "0.1",
-          "description": "The key's new value; `null` removes it from the table."
+          "default": null,
+          "description": "The key's new value. For a clearable setting in `settings`, `null`\nexplicitly clears it to `null` (via top-level `clear = [...]`); for a\nnon-clearable setting, or in `lock` / `cap`, `null` removes the entry\nfrom the table. Omit or leave `null` when `remove` is `true`."
         }
       },
       "required": [
         "table",
-        "key",
-        "value"
+        "key"
       ],
       "type": "object"
     },
@@ -34173,6 +34566,31 @@
       ],
       "type": "object"
     },
+    "Purpose": {
+      "description": "What a run declares its results are for (`site_preferences.purpose`, ADR 0016).",
+      "oneOf": [
+        {
+          "const": "search",
+          "description": "The default, which no signal is judged against.",
+          "type": "string"
+        },
+        {
+          "const": "ai-input",
+          "description": "Input to an AI model.",
+          "type": "string"
+        },
+        {
+          "const": "ai-train",
+          "description": "Training an AI model.",
+          "type": "string"
+        },
+        {
+          "const": "collect",
+          "description": "Plain collection: text and data mining.",
+          "type": "string"
+        }
+      ]
+    },
     "PushedRecord": {
       "additionalProperties": false,
       "description": "One Record a handler pushed into a Dataset (ADR 0103).",
@@ -35097,6 +35515,18 @@
           "arrived_in": "0.1",
           "description": "The payment of a Paid fetch of its page; none where nothing was\npaid."
         },
+        "purpose": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Purpose"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Run's declared `site_preferences.purpose` (ADR 0016)."
+        },
         "request_id": {
           "arrived_in": "0.1",
           "description": "The ID of the crawl request whose attempt produced it.",
@@ -35113,6 +35543,18 @@
           ],
           "arrived_in": "0.1",
           "description": "`ignored` when its page was fetched while\n`site_preferences.respect_robots_txt` was off and\n`site_preferences.mark_robots_txt_ignored` on, from a URL its\norigin's robots.txt disallows, so a result taken against a site's\nstated preferences can be found and removed; none otherwise."
+        },
+        "site_preferences": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResponseSitePreferences"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The HTTP response-header Site preferences (`Content-Usage` and\n`tdm-reservation`) observed on its page's response; none where neither\nheader declared a valid preference (ADRs 0016 and 0086)."
         },
         "tier": {
           "anyOf": [
@@ -37078,6 +37520,32 @@
       ],
       "type": "object"
     },
+    "ResponseSitePreferences": {
+      "description": "Response-header Site preferences read from an HTTP response\n(`Content-Usage` and `tdm-reservation`; ADRs 0016 and 0086).",
+      "properties": {
+        "content_usage": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "arrived_in": "0.1",
+          "description": "Valid RFC 9651 lowercase `Content-Usage` dictionary preferences\n(`true` for `y`, `false` for `n`), last valid value winning per key.",
+          "type": "object"
+        },
+        "tdm_reservation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TdmReservation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Valid W3C `TDMRep` `tdm-reservation` header value (`1` -> `reserved`,\n`0` -> `not_reserved`), last valid value winning."
+        }
+      },
+      "type": "object"
+    },
     "ResponseTruncatedDetails": {
       "description": "What `response_truncated` details.",
       "properties": {
@@ -38217,6 +38685,97 @@
       },
       "required": [
         "run_id"
+      ],
+      "type": "object"
+    },
+    "RunDownloadsParams": {
+      "additionalProperties": false,
+      "description": "What `run.downloads` takes: the Run, optional pagination cursor and fixed\nupper position bound, and page size limit.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "arrived_in": "0.1",
+          "description": "Exclusive position cursor: return only Downloads with `position > after`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Maximum entries returned in this page (default 50, max 200).",
+          "format": "uint32",
+          "maximum": 200,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose Downloads to list."
+        },
+        "upper_bound": {
+          "arrived_in": "0.1",
+          "description": "Inclusive upper position bound fixed at the start of a paged scan; when\nabsent, the engine snapshots the Run's current highest position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunDownloadsResult": {
+      "description": "What `run.downloads` answers: one bounded page of Run-scoped Downloads.",
+      "properties": {
+        "downloads": {
+          "arrived_in": "0.1",
+          "description": "Downloads in ascending `position` order up to `upper_bound`.",
+          "items": {
+            "$ref": "#/$defs/DownloadSummary"
+          },
+          "type": "array"
+        },
+        "has_more": {
+          "arrived_in": "0.1",
+          "description": "Whether additional Downloads exist within `upper_bound` past `next`.",
+          "type": "boolean"
+        },
+        "next": {
+          "arrived_in": "0.1",
+          "description": "Cursor to pass as `after` for the next page, when `has_more` is true.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "upper_bound": {
+          "arrived_in": "0.1",
+          "description": "The inclusive upper position bound this page scanned within.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "downloads",
+        "upper_bound",
+        "has_more"
       ],
       "type": "object"
     },
@@ -44371,11 +44930,21 @@
       "properties": {
         "after": {
           "arrived_in": "0.1",
-          "description": "Its value after; `null` when the write removed it."
+          "description": "Its value after; `null` when the write removed it (unless\n`after_cleared` is `true`, in which case it is explicitly cleared to\n`null`)."
+        },
+        "after_cleared": {
+          "arrived_in": "0.1",
+          "description": "`true` when the key is explicitly cleared to `null` (via `clear`) after\nthe write, distinguishing explicit `null` from a removed entry.",
+          "type": "boolean"
         },
         "before": {
           "arrived_in": "0.1",
-          "description": "Its value before; `null` when the file did not hold it."
+          "description": "Its value before; `null` when the file did not hold it (unless\n`before_cleared` is `true`, in which case it was explicitly cleared to\n`null`)."
+        },
+        "before_cleared": {
+          "arrived_in": "0.1",
+          "description": "`true` when the key was explicitly cleared to `null` (via `clear`) before\nthe write, distinguishing explicit `null` from an absent entry.",
+          "type": "boolean"
         },
         "key": {
           "arrived_in": "0.1",
@@ -49836,6 +50405,21 @@
       ],
       "type": "object"
     },
+    "TdmReservation": {
+      "description": "What W3C `TDMRep`'s HTTP `tdm-reservation` header declares (`1` or `0`;\nADRs 0016 and 0086).",
+      "oneOf": [
+        {
+          "const": "reserved",
+          "description": "Explicitly reserved (`tdm-reservation: 1`).",
+          "type": "string"
+        },
+        {
+          "const": "not_reserved",
+          "description": "Explicitly not reserved (`tdm-reservation: 0`).",
+          "type": "string"
+        }
+      ]
+    },
     "TextLocationMatch": {
       "description": "One deepest matching element in document order.",
       "properties": {
@@ -51316,14 +51900,19 @@
           "description": "The key.",
           "type": "string"
         },
+        "remove": {
+          "arrived_in": "0.1",
+          "description": "When `true`, removes `key` from user configuration (and `clear`) so\nthis file no longer sets it, even for clearable settings where\n`value: null` explicitly clears the setting to `null`.",
+          "type": "boolean"
+        },
         "value": {
           "arrived_in": "0.1",
-          "description": "Its new value; `null` removes it from user configuration."
+          "default": null,
+          "description": "Its new value. For a clearable setting, `null` explicitly clears it to\n`null` (via top-level `clear = [...]`); for a non-clearable setting,\n`null` removes it from user configuration. Omit or leave `null` when\n`remove` is `true`."
         }
       },
       "required": [
-        "key",
-        "value"
+        "key"
       ],
       "type": "object"
     },
@@ -54453,6 +55042,140 @@
               }
             },
             "type": "object"
+          },
+          "clear": {
+            "arrived_in": "0.1",
+            "description": "Dotted keys of clearable settings explicitly cleared to `null` in `[settings]` (TOML has no `null` literal, so keys with non-null defaults such as `saved_identity.max_unused_age` are cleared here).",
+            "items": {
+              "enum": [
+                "accounts.enabled",
+                "admission.max_requests_per_minute",
+                "audit.retention",
+                "browser.backend",
+                "browser.executable_path",
+                "browser.geolocation",
+                "browser.host",
+                "browser.locale",
+                "browser.timezone_id",
+                "browser.viewport",
+                "browser_cache.max_unused_age",
+                "challenge.solver",
+                "checkpoint.interval",
+                "checkpoint.object_storage.az.account",
+                "checkpoint.object_storage.az.account_key",
+                "checkpoint.object_storage.az.endpoint",
+                "checkpoint.object_storage.az.sas_token",
+                "checkpoint.object_storage.gs.access_token",
+                "checkpoint.object_storage.gs.endpoint",
+                "checkpoint.object_storage.s3.access_key_id",
+                "checkpoint.object_storage.s3.endpoint",
+                "checkpoint.object_storage.s3.region",
+                "checkpoint.object_storage.s3.secret_access_key",
+                "checkpoint.object_storage.s3.session_token",
+                "clean_up.follow_latest",
+                "clean_up.version",
+                "crawl.analysis.max_pending_bytes",
+                "crawl.browser.spare_page_idle",
+                "crawl.continuous.forget_after",
+                "crawl.continuous.max_entry_age",
+                "crawl.feed_dataset",
+                "crawl.feed_node_selector",
+                "crawl.max_depth",
+                "crawl.max_path_segments",
+                "crawl.max_requests",
+                "crawl.max_segment_repeats",
+                "crawl.max_sitemap_nesting",
+                "crawl.max_url_length",
+                "crawl.min_sink_guarantee",
+                "crawl.syndication.discover",
+                "crawl.yield.min_documents",
+                "daemon.advertise_url",
+                "daemon.setup_token",
+                "daemon.tls.cert_file",
+                "daemon.tls.key_file",
+                "egress.local_addresses",
+                "escalation.proxy_kinds",
+                "escalation.trial_interval",
+                "export.xlsx.sheet",
+                "fetch.backend",
+                "fetch.encoding",
+                "fetch.refresh.max_delay",
+                "governor.browser.memory_cap",
+                "governor.browser.memory_growth",
+                "governor.browser.recycle_at_once",
+                "governor.browser.recycle_pages",
+                "governor.memory_allowance",
+                "group.backup.destination",
+                "group.kubernetes.api_url",
+                "group.kubernetes.namespace",
+                "group.kubernetes.pod_name",
+                "group.kubernetes.statefulset",
+                "http_listener.public_url",
+                "identified.contact",
+                "identified.signature_agent",
+                "identified.signing_key",
+                "log.format",
+                "log.output",
+                "mcp.continuation.max_concurrent_calls",
+                "mcp.continuation.max_read_bytes",
+                "mcp.continuation.max_retained_bytes",
+                "mcp.continuation.max_wait_ms",
+                "mcp.continuation.retention_ms",
+                "mcp.oauth.audience",
+                "mcp.oauth.issuer",
+                "network.throttle",
+                "ops.address",
+                "ops.attached_address",
+                "otlp.logs_endpoint",
+                "otlp.metrics_endpoint",
+                "otlp.traces_endpoint",
+                "paid_fetch.max_price_per_page",
+                "politeness.domain.concurrency",
+                "politeness.domain.delay",
+                "politeness.domain.rate",
+                "politeness.ip.concurrency",
+                "politeness.proxy.concurrency",
+                "politeness.proxy.rate",
+                "politeness.store",
+                "proxy.bypass",
+                "proxy.country",
+                "proxy.kind",
+                "proxy.password",
+                "proxy.provider",
+                "proxy.server",
+                "proxy.sticky_lifetime",
+                "proxy.username",
+                "run_state.key_reference",
+                "run_state.location",
+                "saved_identity.cookie_expiry_window",
+                "saved_identity.max_unused_age",
+                "schedule.limits_max",
+                "schedule.max_count",
+                "schedule.min_interval",
+                "schedule.pause_timeout",
+                "search.provider",
+                "secret_providers.aws_sm.endpoint",
+                "secret_providers.aws_sm.region",
+                "secret_providers.bw.command",
+                "secret_providers.op.command",
+                "secret_providers.vault.address",
+                "session.allowed_sources",
+                "session.page_check",
+                "session.pool.session_concurrency",
+                "session.pool.sources",
+                "session.recovery.refresh",
+                "session.source",
+                "site_preferences.robots_txt_user_agent",
+                "storage.critical_free",
+                "storage.low_free",
+                "timeout.human_pause",
+                "timeout.run",
+                "warc.folder"
+              ],
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
           },
           "group_member": {
             "additionalProperties": {
@@ -62525,6 +63248,21 @@
                       }
                     ],
                     "description": "Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users."
+                  },
+                  "warm_up": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "urls": {
+                        "description": "URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.",
+                        "items": {
+                          "description": "An `http://` or `https://` URL browsed in order when a Session opens.",
+                          "pattern": "^https?://(?:[^/?#\\s@\\\\]+@)?(?:\\[[0-9A-Fa-f:.]+\\]|[^/?#\\s:@\\[\\]\\\\]+)(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$",
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"
@@ -70873,6 +71611,21 @@
                       }
                     ],
                     "description": "Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users."
+                  },
+                  "warm_up": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "urls": {
+                        "description": "URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.",
+                        "items": {
+                          "description": "An `http://` or `https://` URL browsed in order when a Session opens.",
+                          "pattern": "^https?://(?:[^/?#\\s@\\\\]+@)?(?:\\[[0-9A-Fa-f:.]+\\]|[^/?#\\s:@\\[\\]\\\\]+)(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$",
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"
@@ -72176,6 +72929,140 @@
       "schema": {
         "additionalProperties": false,
         "properties": {
+          "clear": {
+            "arrived_in": "0.1",
+            "description": "Dotted keys of clearable settings explicitly cleared to `null` in `[settings]` (TOML has no `null` literal, so keys with non-null defaults such as `saved_identity.max_unused_age` are cleared here).",
+            "items": {
+              "enum": [
+                "accounts.enabled",
+                "admission.max_requests_per_minute",
+                "audit.retention",
+                "browser.backend",
+                "browser.executable_path",
+                "browser.geolocation",
+                "browser.host",
+                "browser.locale",
+                "browser.timezone_id",
+                "browser.viewport",
+                "browser_cache.max_unused_age",
+                "challenge.solver",
+                "checkpoint.interval",
+                "checkpoint.object_storage.az.account",
+                "checkpoint.object_storage.az.account_key",
+                "checkpoint.object_storage.az.endpoint",
+                "checkpoint.object_storage.az.sas_token",
+                "checkpoint.object_storage.gs.access_token",
+                "checkpoint.object_storage.gs.endpoint",
+                "checkpoint.object_storage.s3.access_key_id",
+                "checkpoint.object_storage.s3.endpoint",
+                "checkpoint.object_storage.s3.region",
+                "checkpoint.object_storage.s3.secret_access_key",
+                "checkpoint.object_storage.s3.session_token",
+                "clean_up.follow_latest",
+                "clean_up.version",
+                "crawl.analysis.max_pending_bytes",
+                "crawl.browser.spare_page_idle",
+                "crawl.continuous.forget_after",
+                "crawl.continuous.max_entry_age",
+                "crawl.feed_dataset",
+                "crawl.feed_node_selector",
+                "crawl.max_depth",
+                "crawl.max_path_segments",
+                "crawl.max_requests",
+                "crawl.max_segment_repeats",
+                "crawl.max_sitemap_nesting",
+                "crawl.max_url_length",
+                "crawl.min_sink_guarantee",
+                "crawl.syndication.discover",
+                "crawl.yield.min_documents",
+                "daemon.advertise_url",
+                "daemon.setup_token",
+                "daemon.tls.cert_file",
+                "daemon.tls.key_file",
+                "egress.local_addresses",
+                "escalation.proxy_kinds",
+                "escalation.trial_interval",
+                "export.xlsx.sheet",
+                "fetch.backend",
+                "fetch.encoding",
+                "fetch.refresh.max_delay",
+                "governor.browser.memory_cap",
+                "governor.browser.memory_growth",
+                "governor.browser.recycle_at_once",
+                "governor.browser.recycle_pages",
+                "governor.memory_allowance",
+                "group.backup.destination",
+                "group.kubernetes.api_url",
+                "group.kubernetes.namespace",
+                "group.kubernetes.pod_name",
+                "group.kubernetes.statefulset",
+                "http_listener.public_url",
+                "identified.contact",
+                "identified.signature_agent",
+                "identified.signing_key",
+                "log.format",
+                "log.output",
+                "mcp.continuation.max_concurrent_calls",
+                "mcp.continuation.max_read_bytes",
+                "mcp.continuation.max_retained_bytes",
+                "mcp.continuation.max_wait_ms",
+                "mcp.continuation.retention_ms",
+                "mcp.oauth.audience",
+                "mcp.oauth.issuer",
+                "network.throttle",
+                "ops.address",
+                "ops.attached_address",
+                "otlp.logs_endpoint",
+                "otlp.metrics_endpoint",
+                "otlp.traces_endpoint",
+                "paid_fetch.max_price_per_page",
+                "politeness.domain.concurrency",
+                "politeness.domain.delay",
+                "politeness.domain.rate",
+                "politeness.ip.concurrency",
+                "politeness.proxy.concurrency",
+                "politeness.proxy.rate",
+                "politeness.store",
+                "proxy.bypass",
+                "proxy.country",
+                "proxy.kind",
+                "proxy.password",
+                "proxy.provider",
+                "proxy.server",
+                "proxy.sticky_lifetime",
+                "proxy.username",
+                "run_state.key_reference",
+                "run_state.location",
+                "saved_identity.cookie_expiry_window",
+                "saved_identity.max_unused_age",
+                "schedule.limits_max",
+                "schedule.max_count",
+                "schedule.min_interval",
+                "schedule.pause_timeout",
+                "search.provider",
+                "secret_providers.aws_sm.endpoint",
+                "secret_providers.aws_sm.region",
+                "secret_providers.bw.command",
+                "secret_providers.op.command",
+                "secret_providers.vault.address",
+                "session.allowed_sources",
+                "session.page_check",
+                "session.pool.session_concurrency",
+                "session.pool.sources",
+                "session.recovery.refresh",
+                "session.source",
+                "site_preferences.robots_txt_user_agent",
+                "storage.critical_free",
+                "storage.low_free",
+                "timeout.human_pause",
+                "timeout.run",
+                "warc.folder"
+              ],
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
           "group_member": {
             "additionalProperties": {
               "additionalProperties": false,
@@ -80254,6 +81141,21 @@
                       }
                     ],
                     "description": "Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users."
+                  },
+                  "warm_up": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "urls": {
+                        "description": "URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.",
+                        "items": {
+                          "description": "An `http://` or `https://` URL browsed in order when a Session opens.",
+                          "pattern": "^https?://(?:[^/?#\\s@\\\\]+@)?(?:\\[[0-9A-Fa-f:.]+\\]|[^/?#\\s:@\\[\\]\\\\]+)(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$",
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"

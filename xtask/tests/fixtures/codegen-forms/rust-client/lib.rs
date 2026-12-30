@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+#[rustfmt::skip]
 mod generated {
     pub(crate) mod blocking;
     pub(crate) mod handles;
@@ -91,6 +92,44 @@ impl<T, P> Call<T, P> {
     }
 }
 
+/// A waiter that arms on the engine and yields its reply, `T`, with its params, `P`.
+#[must_use]
+pub struct Waiter<T, P = Value> {
+    params: P,
+    reply: PhantomData<fn() -> T>,
+}
+
+impl<T, P> Waiter<T, P> {
+    /// Fails the waiter if its reply has not come within `timeout`.
+    pub fn timeout(self, _timeout: Duration) -> Self {
+        self
+    }
+
+    /// Waits for the reply as long as the Connection lasts.
+    pub fn no_timeout(self) -> Self {
+        self
+    }
+
+    pub(crate) fn wire_timeout(self, _setting: &'static str) -> Self {
+        self
+    }
+
+    pub(crate) fn edit(mut self, edit: impl FnOnce(&mut P)) -> Self {
+        edit(&mut self.params);
+        self
+    }
+
+    pub(crate) fn map<U>(self, _map: impl FnOnce(T) -> U + Send + 'static) -> Waiter<U, P>
+    where
+        T: 'static,
+    {
+        Waiter {
+            params: self.params,
+            reply: PhantomData,
+        }
+    }
+}
+
 /// A whole result: its typed view and the JSON it came from.
 pub struct Answer<T>(PhantomData<fn() -> T>);
 
@@ -129,7 +168,9 @@ impl<T, P> Query<T, P> {
 }
 
 pub(crate) mod host {
-    use super::{Call, Connection, DeserializeOwned, PhantomData, Query, RawCall, Serialize};
+    use super::{
+        Call, Connection, DeserializeOwned, PhantomData, Query, RawCall, Serialize, Waiter,
+    };
 
     /// The handles a handle keeps of the answers that name them, each
     /// built by the first.
@@ -190,6 +231,17 @@ pub(crate) mod host {
             P: Serialize + Send + 'static,
         {
             Call {
+                params,
+                reply: PhantomData,
+            }
+        }
+
+        pub(crate) fn waiter<T, P>(&self, _method: &'static str, params: P) -> Waiter<T, P>
+        where
+            T: DeserializeOwned + Send + 'static,
+            P: Serialize + Send + 'static,
+        {
+            Waiter {
                 params,
                 reply: PhantomData,
             }
@@ -270,6 +322,43 @@ pub mod blocking {
         }
 
         /// Sends the call and blocks until its reply.
+        pub fn send(self) -> Result<T, Error> {
+            Err(Error)
+        }
+    }
+
+    /// A blocking waiter that arms on the engine and blocks until its reply.
+    #[must_use]
+    pub struct Waiter<T, P = Value> {
+        waiter: crate::Waiter<T, P>,
+    }
+
+    impl<T, P> Waiter<T, P> {
+        pub(crate) fn new(waiter: crate::Waiter<T, P>, _runtime: Connection) -> Self {
+            Self { waiter }
+        }
+
+        pub(crate) fn edit(self, edit: impl FnOnce(&mut P)) -> Self {
+            Self {
+                waiter: self.waiter.edit(edit),
+            }
+        }
+
+        /// Fails the waiter if its reply has not come within `timeout`.
+        pub fn timeout(self, timeout: Duration) -> Self {
+            Self {
+                waiter: self.waiter.timeout(timeout),
+            }
+        }
+
+        /// Waits for the reply as long as the Connection lasts.
+        pub fn no_timeout(self) -> Self {
+            Self {
+                waiter: self.waiter.no_timeout(),
+            }
+        }
+
+        /// Sends the waiter and blocks until its reply.
         pub fn send(self) -> Result<T, Error> {
             Err(Error)
         }

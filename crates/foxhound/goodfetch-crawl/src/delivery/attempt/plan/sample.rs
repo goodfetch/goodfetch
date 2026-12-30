@@ -488,7 +488,10 @@ async fn light_sampled(
     permit: &mut Option<Asking>,
     sticky: &mut StickyFlags,
 ) -> Result<Option<(TierOutcome, SoFar)>, Box<TierOutcome>> {
-    if !tiering.light || light_browser_unsent(&ctx.leased.crawl_request).is_some() {
+    if !tiering.light
+        || session.holds_login
+        || light_browser_unsent(&ctx.leased.crawl_request).is_some()
+    {
         return Ok(None);
     }
     match Box::pin(on_http(

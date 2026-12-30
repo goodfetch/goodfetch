@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use goodfetch_protocol::settings::TIMEOUT_CLOSE;
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::oneshot;
 use tokio::task::JoinError;
 use tokio_util::task::TaskTracker;
 
@@ -133,6 +135,49 @@ impl BlockingRuntime {
         );
         ended.recv().unwrap_or_else(|_| Err(Error::closed()))
     }
+
+    /// Runs `future` on the Connection's runtime, blocks until `armed` signals
+    /// the waiter is enqueued on the wire, then runs `action` on the calling
+    /// thread and returns both outcomes (ADR 0080). Dropping or failing
+    /// `action` cancels the waiter without waiting.
+    pub(crate) fn wait_during<T, R>(
+        &self,
+        armed: &std::sync::mpsc::Receiver<()>,
+        future: impl Future<Output = Result<T, Error>> + Send + 'static,
+        action: impl FnOnce() -> Result<R, Error>,
+    ) -> Result<(T, R), Error>
+    where
+        T: Send + 'static,
+    {
+        if !self.sender.in_opener() {
+            return Err(Error::connection_forked());
+        }
+        let (done, ended) = std::sync::mpsc::sync_channel(1);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let callers = self.sender.trace_context();
+        self.handed.spawn_on(
+            trace_context::as_callers(callers, async move {
+                let outcome = tokio::select! {
+                    biased;
+                    res = future => res,
+                    _ = cancel_rx => return,
+                };
+                let _gone = done.send(outcome);
+            }),
+            &self.handle,
+        );
+        if armed.recv().is_err() {
+            let early = ended.recv().unwrap_or_else(|_| Err(Error::closed()))?;
+            let acted = action()?;
+            return Ok((early, acted));
+        }
+        // Keep `cancel_tx` alive across `action()` so a panic or early `Err`
+        // drops it and cancels the spawned waiter task immediately.
+        let acted = action()?;
+        let waited = ended.recv().unwrap_or_else(|_| Err(Error::closed()))?;
+        drop(cancel_tx);
+        Ok((waited, acted))
+    }
 }
 
 /// Opens the transport on `handle` under `tasks`, bounding it by `expiry`.
@@ -177,4 +222,12 @@ pub(super) fn joined<T>(result: Result<T, JoinError>) -> Result<T, Error> {
         }
         Error::closed()
     })
+}
+
+/// How long a close waits: `timeout.close`'s default (ADR 0078).
+pub(crate) fn close_timeout() -> Duration {
+    let millis = (TIMEOUT_CLOSE.default)()
+        .as_u64()
+        .expect("invariant: `timeout.close` defaults to a duration in milliseconds");
+    Duration::from_millis(millis)
 }

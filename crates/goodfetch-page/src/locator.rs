@@ -26,6 +26,33 @@ const MAX_STEPS: usize = 256;
 /// `page_functions/targets.js`, `pages/discovery.rs`, and `trap_links/read.js`.
 pub(crate) const RESOLVE_JS: &str = include_str!("locator/resolve.js");
 
+/// Canonical per-world singleton `WeakSet`+`WeakRef` shadow-root
+/// `MutationObserver` factory shared by `GUARD_BUNDLE` (`guard/check.rs`),
+/// `aria_snapshot::locator_script`, and `page_functions::walker_installer`.
+///
+/// Tracks `document` plus every discovered open and registered closed
+/// `ShadowRoot` once per isolated world (`goodfetch.guard.shadowObserver`),
+/// exposing `observeRoot`, `onShadowRoot`, `consumeMutated`, and `peekMutated`,
+/// and flagging `d = 1` whenever `onRoot` discovers a previously untracked
+/// `ShadowRoot` created lazily after install/reset (ADR 0121).
+pub(crate) const SHADOW_OBSERVER_JS: &str = "() => { \
+    const g=globalThis,S=s=>Symbol.for('goodfetch.guard.'+s),k=S('shadowObserver');if(g[k])return g[k]; \
+    let d=0,w=0;const WS=WeakSet,O={childList:true,subtree:true},ts=new WS(),rs=new Set();let ws=new WS(); \
+    const D=()=>typeof document!=='undefined'&&document; \
+    const o=typeof MutationObserver==='function'&&new MutationObserver(()=>{d=1;w=0;ws=new WS();o.disconnect();}); \
+    const ob=r=>{if(!w||!o||ws.has(r))return;ws.add(r);try{o.observe(r,O);}catch(_){}}; \
+    const sc=n=>{if(!n||typeof n.querySelectorAll!=='function')return;const c=g[S('closedRoots')],q=[n];while(q.length){const x=q.pop(),el=x.querySelectorAll('*');for(let i=0;i<el.length;i+=1){const sr=el[i].shadowRoot??c?.get(el[i]);if(sr){tr(sr,1,0);q.push(sr);}}}}; \
+    const tr=(r,ns,md)=>{if(!r||typeof r!=='object')return;if(!ts.has(r)){ts.add(r);rs.add(new WeakRef(r));if(md)d=1;if(!ns)sc(r);}ob(r);}; \
+    const a=()=>{const doc=D();if(!w&&o&&doc){ws=new WS();o.observe(doc,O);for(const rf of rs){const r=rf.deref();if(!r||!r.host?.isConnected){if(r)ts.delete(r);rs.delete(rf);continue;}ws.add(r);try{o.observe(r,O);}catch(_){}}w=1;}}; \
+    const peek=()=>{if(o&&o.takeRecords().length>0)d=1;return d;}; \
+    const drain=()=>{const p=peek();d=0;a();return p;}; \
+    const onRoot=r=>tr(r,0,1); \
+    const reset=()=>{drain();const doc=D();if(doc)sc(doc);}; \
+    g[S('observeRoot')]=r=>tr(r,0,0);g[S('onShadowRoot')]=onRoot;g[S('consumeMutated')]=drain;g[S('peekMutated')]=peek; \
+    a();{const doc=D();if(doc)sc(doc);} \
+    return g[k]={drain,peek,onRoot,reset}; \
+}";
+
 /// Borrowed view of a locator's root (CSS/XPath selector or `getBy*`
 /// constructor), composed steps, and optional frame hops (no page ID),
 /// avoiding clones on the guard, wait, hiding, link, and page-function paths.
@@ -90,6 +117,37 @@ pub fn wrap_call_function(script: &str) -> String {
 pub fn is_xpath(selector: &str) -> bool {
     let trimmed = selector.trim();
     trimmed.starts_with("//") || trimmed.starts_with("..") || trimmed.starts_with("xpath=")
+}
+
+/// Whether `locator` and all nested sub-locators in its steps use only XPath
+/// (which never pierces open or closed shadow roots per ADR 0121).
+#[must_use]
+pub(crate) fn is_pure_xpath(locator: LocatorRef<'_>) -> bool {
+    if locator.by.is_some() || !is_xpath(locator.selector) {
+        return false;
+    }
+    locator.steps.iter().all(|step| match step {
+        LocatorStep::Filter {
+            has,
+            has_not,
+            has_text,
+            has_not_text,
+            visible: _,
+        } => {
+            has_text.is_none()
+                && has_not_text.is_none()
+                && has
+                    .as_deref()
+                    .is_none_or(|sub| is_pure_xpath(LocatorRef::of_query(sub)))
+                && has_not
+                    .as_deref()
+                    .is_none_or(|sub| is_pure_xpath(LocatorRef::of_query(sub)))
+        }
+        LocatorStep::And { locator: sub }
+        | LocatorStep::Or { locator: sub }
+        | LocatorStep::Locator { locator: sub } => is_pure_xpath(LocatorRef::of_query(sub)),
+        LocatorStep::First | LocatorStep::Last | LocatorStep::Nth { .. } => true,
+    })
 }
 
 /// `invalid_params` for an unparsed CSS selector, XPath expression, or invalid

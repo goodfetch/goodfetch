@@ -71,13 +71,13 @@ pub(crate) fn connect_lend(url: &str, auth_header: &str) -> Result<WebSocket<Tcp
     Ok(ws)
 }
 
-pub(crate) fn cdp_call(
+pub(crate) fn cdp_call_collecting(
     ws: &mut WebSocket<TcpStream>,
     id: u64,
     session_id: Option<&str>,
     method: &str,
     params: &Value,
-) -> Value {
+) -> (Value, Vec<Value>) {
     let mut frame = json!({
         "id": id,
         "method": method,
@@ -87,6 +87,7 @@ pub(crate) fn cdp_call(
         frame["sessionId"] = Value::String(sid.to_owned());
     }
     ws.send(Message::Text(frame.to_string().into())).unwrap();
+    let mut events = Vec::new();
     loop {
         let msg = ws.read().unwrap();
         let Message::Text(text) = msg else {
@@ -94,9 +95,20 @@ pub(crate) fn cdp_call(
         };
         let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
         if parsed.get("id").and_then(Value::as_u64) == Some(id) {
-            return parsed;
+            return (parsed, events);
         }
+        events.push(parsed);
     }
+}
+
+pub(crate) fn cdp_call(
+    ws: &mut WebSocket<TcpStream>,
+    id: u64,
+    session_id: Option<&str>,
+    method: &str,
+    params: &Value,
+) -> Value {
+    cdp_call_collecting(ws, id, session_id, method, params).0
 }
 
 pub(crate) fn attach_lent_page_session(ws: &mut WebSocket<TcpStream>, id_base: u64) -> String {
@@ -772,5 +784,776 @@ fn stealth_basic_lent_page_keeps_identity_and_records_reapply_in_provenance() {
     );
 
     let _ = engine.ask(7, "run.finish", &json!({ "run_id": run_id }));
+    engine.finish();
+}
+
+/// Real Collie + real Chromium end-to-end proof (ADR 0089; #806): an external
+/// library speaking Playwright's CDP attach sequence (`Browser.getVersion`,
+/// `Browser.setDownloadBehavior`, `Target.getTargets`, `Target.attachToTarget`,
+/// clicking `<a download>` on Proving ground `files.test/files/download`, and
+/// closing with `Browser.close`) leaves the Download with the Run; the program
+/// saves it whole via `download.save_as` after close, and `run.discard`
+/// deletes it with the Run.
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `operation:run.discard`, `event:page.download`
+#[cfg(unix)]
+#[test]
+fn lent_page_download_on_real_chromium_is_kept_saved_after_close_and_deleted_on_discard() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 806).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let run_id = "lend-download-run";
+    let saved_path = env.folder().join("collie-lent-export.csv");
+    let after_discard_path = env.folder().join("collie-lent-after-discard.csv");
+
+    let mut engine = started_with(&env, &cache, &proving_ground, run_id, &Map::new(), |_| {});
+
+    let page = opened(&engine.ask(1, "run.new_page", &json!({ "run_id": run_id })));
+    let download_page_url = proving_ground.url("files.test", "/files/download");
+    let nav = engine.ask(
+        2,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": download_page_url }),
+    );
+    assert!(nav["error"].is_null(), "goto /files/download failed: {nav}");
+
+    let lent = engine.ask(3, "page.lend", &json!({ "page_id": page.page_id }));
+    assert!(lent["error"].is_null(), "page.lend failed: {lent}");
+    let url = lent["result"]["url"].as_str().unwrap().to_owned();
+    let auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Subscribe to the Run's event stream before the library triggers the download.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "dl-sub",
+        "method": "events.subscribe",
+        "params": {},
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": "dl-sub", "credits": 64 },
+    }));
+
+    // Connect over WebSocket and run Playwright's connectOverCDP download sequence.
+    let mut ws = connect_lend(&url, &auth).expect("connect to lending endpoint");
+    let version = cdp_call(&mut ws, 1, None, "Browser.getVersion", &json!({}));
+    assert!(version["error"].is_null(), "Browser.getVersion: {version}");
+    let dl_noop = cdp_call(
+        &mut ws,
+        2,
+        None,
+        "Browser.setDownloadBehavior",
+        &json!({
+            "behavior": "allowAndName",
+            "downloadPath": "/tmp/playwright-hijack",
+            "eventsEnabled": true,
+        }),
+    );
+    assert!(dl_noop["error"].is_null(), "setDownloadBehavior: {dl_noop}");
+
+    let sid = attach_lent_page_session(&mut ws, 10);
+    let (clicked, events) = cdp_call_collecting(
+        &mut ws,
+        20,
+        Some(&sid),
+        "Runtime.evaluate",
+        &json!({
+            "expression": "(() => { const a = document.querySelector('a[download]'); if (!a) return false; a.click(); return true; })()",
+            "returnByValue": true,
+        }),
+    );
+    assert_eq!(
+        clicked["result"]["result"]["value"],
+        json!(true),
+        "click download link: {clicked}"
+    );
+
+    // Wait for Browser.downloadWillBegin on the lent WS and ensure filePath never leaks.
+    let assert_no_file_path = |parsed: &Value| {
+        if matches!(
+            parsed["method"].as_str(),
+            Some("Browser.downloadProgress" | "Page.downloadProgress")
+        ) {
+            assert!(
+                parsed["params"].get("filePath").is_none(),
+                "lent WS must never receive host filePath: {parsed}"
+            );
+        }
+    };
+    for evt in &events {
+        assert_no_file_path(evt);
+    }
+    let mut saw_begin = events
+        .iter()
+        .any(|evt| evt["method"] == json!("Browser.downloadWillBegin"));
+    while !saw_begin {
+        let msg = ws.read().expect("read lent WS event");
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_no_file_path(&parsed);
+        if parsed["method"] == json!("Browser.downloadWillBegin") {
+            saw_begin = true;
+        }
+    }
+
+    let (closed, close_events) =
+        cdp_call_collecting(&mut ws, 30, None, "Browser.close", &json!({}));
+    for evt in &close_events {
+        assert_no_file_path(evt);
+    }
+    assert!(closed["error"].is_null(), "Browser.close: {closed}");
+    drop(ws);
+
+    // Receive `page.download` carrying `download_id` on the Run's event stream.
+    let download_event = loop {
+        let msg = engine
+            .next()
+            .expect("engine closed before emitting page.download");
+        if msg["method"] == json!("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+            && let Some(found) = batch
+                .iter()
+                .find(|evt| evt["event"] == json!("page.download"))
+        {
+            break found["data"].clone();
+        }
+    };
+    assert_eq!(download_event["page_id"], json!(page.page_id));
+    let suggested = download_event["suggested_filename"]
+        .as_str()
+        .expect("suggested_filename")
+        .to_owned();
+    assert!(
+        suggested.ends_with("-export.csv"),
+        "unexpected suggested_filename: {suggested}"
+    );
+    let download_id = download_event["download_id"]
+        .as_str()
+        .expect("page.download must carry download_id")
+        .to_owned();
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": "dl-sub" },
+    }));
+    loop {
+        let msg = engine.next().expect("reply to cancelled events.subscribe");
+        if msg.get("id") == Some(&json!("dl-sub")) {
+            break;
+        }
+    }
+
+    // Save the lent page's Download whole AFTER the lent connection closed.
+    let saved = engine.ask(
+        4,
+        "download.save_as",
+        &json!({
+            "download_id": download_id,
+            "path": saved_path.display().to_string(),
+        }),
+    );
+    assert!(saved["error"].is_null(), "download.save_as: {saved}");
+    assert_eq!(saved["result"]["written"], json!(true));
+    let saved_bytes = std::fs::read(&saved_path).expect("saved download exists");
+    assert_eq!(
+        u64::try_from(saved_bytes.len()).unwrap(),
+        saved["result"]["size"].as_u64().unwrap()
+    );
+    let saved_text = String::from_utf8(saved_bytes).expect("export.csv is UTF-8");
+    assert!(
+        saved_text.starts_with("id,word\n1,"),
+        "unexpected CSV body: {saved_text:?}"
+    );
+
+    // Finish and discard the Run: the lent Download must be deleted with it.
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": run_id }));
+    let discarded = engine.ask(6, "run.discard", &json!({ "run_id": run_id }));
+    assert!(discarded["error"].is_null(), "run.discard: {discarded}");
+
+    let after_discard = engine.ask(
+        7,
+        "download.save_as",
+        &json!({
+            "download_id": download_id,
+            "path": after_discard_path.display().to_string(),
+        }),
+    );
+    assert_eq!(
+        after_discard["error"]["data"]["code"],
+        json!("run_not_found"),
+        "discarded Run's lent download must be gone: {after_discard}"
+    );
+    assert!(!after_discard_path.exists());
+
+    engine.finish();
+}
+
+/// Real Collie + real `chrome-headless-shell` end-to-end proof (ADR 0089; #806):
+/// 1. A download triggered from a same-origin `<iframe>` inside a Lent page is
+///    BOTH forwarded to the lent WS (without `filePath` leak) AND kept in the
+///    Run's files (`page.download` carries `download_id` and `download.save_as`
+///    matches `/files/export.csv` byte-for-byte).
+/// 2. Immediately after `Browser.close` (within the old 2s window), a Collie
+///    `page.goto` to `/files/report.pdf` answers `{ response: null }`, emits
+///    EXACTLY ONE `page.download` with `download_id: null` (proving
+///    `HeadlessShell` restored `Deny` + `eventsEnabled: true` with zero
+///    duplicates), and leaves zero files under `<run>/downloads/`.
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:page.goto`, `operation:download.save_as`, `event:page.download`
+#[cfg(unix)]
+#[test]
+fn lent_page_download_from_iframe_and_post_lend_pdf_goto_on_real_chromium() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 807).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let run_id = "lend-iframe-pdf-run";
+    let saved_path = env.folder().join("collie-iframe-export.csv");
+
+    let mut engine = started_with(&env, &cache, &proving_ground, run_id, &Map::new(), |_| {});
+
+    let page = opened(&engine.ask(1, "run.new_page", &json!({ "run_id": run_id })));
+    let download_page_url = proving_ground.url("files.test", "/files/download");
+    let pdf_url = proving_ground.url("files.test", "/files/report.pdf");
+    let nav = engine.ask(
+        2,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": download_page_url }),
+    );
+    assert!(nav["error"].is_null(), "goto /files/download failed: {nav}");
+
+    let lent = engine.ask(3, "page.lend", &json!({ "page_id": page.page_id }));
+    assert!(lent["error"].is_null(), "page.lend failed: {lent}");
+    let url = lent["result"]["url"].as_str().unwrap().to_owned();
+    let auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "dl-sub",
+        "method": "events.subscribe",
+        "params": {},
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": "dl-sub", "credits": 64 },
+    }));
+
+    let mut ws = connect_lend(&url, &auth).expect("connect to lending endpoint");
+    let sid = attach_lent_page_session(&mut ws, 10);
+
+    // Load a same-origin iframe pointing at `/files/download` and click its
+    // `<a download>` link so `Browser.downloadWillBegin.frameId` is the child
+    // iframe's frame ID rather than the main frame's ID.
+    let (clicked, events) = cdp_call_collecting(
+        &mut ws,
+        20,
+        Some(&sid),
+        "Runtime.evaluate",
+        &json!({
+            "expression": "new Promise((resolve, reject) => { const f = document.createElement('iframe'); f.src = '/files/download'; f.onload = () => { const a = f.contentDocument && f.contentDocument.querySelector('a[download]'); if (!a) { reject('missing link in iframe'); return; } a.click(); resolve(true); }; f.onerror = () => reject('iframe load failed'); document.body.appendChild(f); })",
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+    assert_eq!(
+        clicked["result"]["result"]["value"],
+        json!(true),
+        "iframe download click failed: {clicked}"
+    );
+
+    let assert_no_file_path = |parsed: &Value| {
+        if matches!(
+            parsed["method"].as_str(),
+            Some("Browser.downloadProgress" | "Page.downloadProgress")
+        ) {
+            assert!(
+                parsed["params"].get("filePath").is_none(),
+                "lent WS must never receive host filePath: {parsed}"
+            );
+        }
+    };
+    for evt in &events {
+        assert_no_file_path(evt);
+    }
+    let mut saw_begin = events
+        .iter()
+        .any(|evt| evt["method"] == json!("Browser.downloadWillBegin"));
+    while !saw_begin {
+        let msg = ws.read().expect("read lent WS event");
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_no_file_path(&parsed);
+        if parsed["method"] == json!("Browser.downloadWillBegin") {
+            saw_begin = true;
+        }
+    }
+
+    let (closed, close_events) =
+        cdp_call_collecting(&mut ws, 30, None, "Browser.close", &json!({}));
+    for evt in &close_events {
+        assert_no_file_path(evt);
+    }
+    assert!(closed["error"].is_null(), "Browser.close: {closed}");
+    drop(ws);
+
+    // Wait for the iframe's lent `page.download` event carrying `download_id`.
+    let iframe_download = loop {
+        let msg = engine
+            .next()
+            .expect("engine closed before iframe page.download");
+        if msg["method"] == json!("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+            && let Some(found) = batch
+                .iter()
+                .find(|evt| evt["event"] == json!("page.download"))
+        {
+            break found["data"].clone();
+        }
+    };
+    assert_eq!(iframe_download["page_id"], json!(page.page_id));
+    let download_id = iframe_download["download_id"]
+        .as_str()
+        .expect("iframe lent download must carry download_id")
+        .to_owned();
+
+    // IMMEDIATELY after Browser.close (inside the 2s window), run Collie
+    // `page.goto` to `/files/report.pdf`. Run-level download capture must be
+    // restored on the browser context (#806 + #3288), so `page.goto` answers
+    // `response: null` and emits EXACTLY ONE `page.download` carrying its own
+    // Run-scoped `download_id`.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 40,
+        "method": "page.goto",
+        "params": { "page_id": page.page_id, "url": pdf_url },
+    }));
+    let mut post_lend_downloads = Vec::new();
+    let pdf_goto_reply = loop {
+        let msg = engine.next().expect("engine closed before pdf page.goto");
+        if msg["method"] == json!("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+        {
+            for evt in batch {
+                if evt["event"] == json!("page.download") {
+                    post_lend_downloads.push(evt["data"].clone());
+                }
+            }
+            continue;
+        }
+        if msg.get("id") == Some(&json!(40)) {
+            break msg;
+        }
+    };
+    assert!(
+        pdf_goto_reply["error"].is_null(),
+        "post-lend PDF page.goto failed: {pdf_goto_reply}"
+    );
+    assert_eq!(
+        pdf_goto_reply["result"]["response"],
+        Value::Null,
+        "PDF navigation must answer response: null: {pdf_goto_reply}"
+    );
+
+    // Flush a round-trip evaluate + cancel subscription to collect any stray
+    // duplicate `page.download` events.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "page.evaluate",
+        "params": { "page_id": page.page_id, "function": "() => 1" },
+    }));
+    loop {
+        let msg = engine.next().expect("reply to evaluate");
+        if msg["method"] == json!("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+        {
+            for evt in batch {
+                if evt["event"] == json!("page.download") {
+                    post_lend_downloads.push(evt["data"].clone());
+                }
+            }
+            continue;
+        }
+        if msg.get("id") == Some(&json!(41)) {
+            assert!(msg["error"].is_null(), "evaluate failed: {msg}");
+            break;
+        }
+    }
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": "dl-sub" },
+    }));
+    loop {
+        let msg = engine.next().expect("reply to cancelled events.subscribe");
+        if msg["method"] == json!("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+        {
+            for evt in batch {
+                if evt["event"] == json!("page.download") {
+                    post_lend_downloads.push(evt["data"].clone());
+                }
+            }
+            continue;
+        }
+        if msg.get("id") == Some(&json!("dl-sub")) {
+            break;
+        }
+    }
+
+    assert_eq!(
+        post_lend_downloads.len(),
+        1,
+        "post-lend PDF navigation must emit EXACTLY ONE page.download (no duplicate): {post_lend_downloads:?}"
+    );
+    assert_eq!(post_lend_downloads[0]["page_id"], json!(page.page_id));
+    let post_lend_download_id = post_lend_downloads[0]["download_id"]
+        .as_str()
+        .expect("post-lend navigation download must carry its Run-scoped download_id");
+    assert_ne!(
+        post_lend_download_id, download_id,
+        "post-lend navigation download must have a distinct download_id from the lent download"
+    );
+
+    // Save the iframe's lent download whole and verify against `/files/export.csv`.
+    let saved = engine.ask(
+        42,
+        "download.save_as",
+        &json!({
+            "download_id": download_id,
+            "path": saved_path.display().to_string(),
+        }),
+    );
+    assert!(saved["error"].is_null(), "download.save_as: {saved}");
+    assert_eq!(saved["result"]["written"], json!(true));
+    let saved_bytes = std::fs::read(&saved_path).expect("saved iframe export exists");
+    assert_eq!(
+        u64::try_from(saved_bytes.len()).unwrap(),
+        saved["result"]["size"].as_u64().unwrap()
+    );
+    let saved_text = String::from_utf8(saved_bytes).expect("export.csv is UTF-8");
+    let expected_csv = engine.ask(
+        420,
+        "page.evaluate",
+        &json!({
+            "page_id": page.page_id,
+            "function": "async () => (await fetch('/files/export.csv')).text()",
+        }),
+    );
+    assert!(
+        expected_csv["error"].is_null(),
+        "fetch /files/export.csv failed: {expected_csv}"
+    );
+    assert_eq!(
+        saved_text,
+        expected_csv["result"]["value"].as_str().unwrap(),
+        "saved iframe download must match /files/export.csv byte-for-byte"
+    );
+
+    // Finish Run and confirm `<run>/downloads/` contains zero leftover files.
+    let _ = engine.ask(43, "run.finish", &json!({ "run_id": run_id }));
+    engine.finish();
+
+    let downloads_dir = HomeLayout::of(env.home())
+        .run_folder(run_id)
+        .join("downloads");
+    let leftovers: Vec<_> = if downloads_dir.exists() {
+        std::fs::read_dir(&downloads_dir)
+            .unwrap()
+            .flatten()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        leftovers.is_empty(),
+        "expected zero leftover files under {}: {leftovers:?}",
+        downloads_dir.display()
+    );
+}
+
+/// Real Collie + real Chromium proof for library-created tab downloads and
+/// sequential sibling-page lending within the same Session (#806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[cfg(unix)]
+#[test]
+fn lent_page_download_from_created_tab_and_sibling_lend_on_real_chromium() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 808).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let run_id = "lend-tab-sibling-run";
+    let saved_tab = env.folder().join("collie-tab-export.csv");
+    let saved_sibling = env.folder().join("collie-sibling-export.csv");
+
+    let mut engine = started_with(&env, &cache, &proving_ground, run_id, &Map::new(), |_| {});
+    let session_id =
+        engine.ask(1, "run.new_session", &json!({ "run_id": run_id }))["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let page1 = opened(&engine.ask(2, "session.new_page", &json!({ "session_id": session_id })));
+    let page2 = opened(&engine.ask(3, "session.new_page", &json!({ "session_id": session_id })));
+    let download_page_url = proving_ground.url("files.test", "/files/download");
+
+    let nav1 = engine.ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": page1.page_id, "url": download_page_url }),
+    );
+    assert!(nav1["error"].is_null(), "goto page1 failed: {nav1}");
+    let nav2 = engine.ask(
+        5,
+        "page.goto",
+        &json!({ "page_id": page2.page_id, "url": download_page_url }),
+    );
+    assert!(nav2["error"].is_null(), "goto page2 failed: {nav2}");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "dl-sub",
+        "method": "events.subscribe",
+        "params": {},
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": "dl-sub", "credits": 64 },
+    }));
+
+    let mut seen = Vec::new();
+    let mut ask_collecting_downloads =
+        |engine: &mut goodfetch_test_client::Attached, id: u64, method: &str, params: &Value| {
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }));
+            loop {
+                let msg = engine
+                    .next()
+                    .unwrap_or_else(|| panic!("engine closed before reply to {method} ({id})"));
+                if msg["method"] == json!("$/events")
+                    && let Some(batch) = msg["params"]["events"].as_array()
+                {
+                    for evt in batch {
+                        if evt["event"] == json!("page.download") {
+                            seen.push(evt["data"].clone());
+                        }
+                    }
+                    continue;
+                }
+                if msg.get("id") == Some(&json!(id)) {
+                    return msg;
+                }
+            }
+        };
+
+    // 1. Lend page1, create a tab via Target.createTarget pointing at
+    //    `/files/download`, trigger `<a download>` in that created tab, close.
+    let lent1 = ask_collecting_downloads(
+        &mut engine,
+        6,
+        "page.lend",
+        &json!({ "page_id": page1.page_id }),
+    );
+    assert!(lent1["error"].is_null(), "page1 lend failed: {lent1}");
+    let mut ws1 = connect_lend(
+        lent1["result"]["url"].as_str().unwrap(),
+        lent1["result"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("connect page1 lend");
+    let created = cdp_call(
+        &mut ws1,
+        1,
+        None,
+        "Target.createTarget",
+        &json!({ "url": download_page_url }),
+    );
+    assert!(created["error"].is_null(), "createTarget failed: {created}");
+    let created_tid = created["result"]["targetId"].as_str().unwrap().to_owned();
+    let attached = cdp_call(
+        &mut ws1,
+        2,
+        None,
+        "Target.attachToTarget",
+        &json!({ "targetId": created_tid, "flatten": true }),
+    );
+    assert!(
+        attached["error"].is_null(),
+        "attach created tab: {attached}"
+    );
+    let tab_sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+    let (clicked1, events1) = cdp_call_collecting(
+        &mut ws1,
+        3,
+        Some(&tab_sid),
+        "Runtime.evaluate",
+        &json!({
+            "expression": "new Promise((resolve) => { const go = () => { const a = document.querySelector('a[download]'); if (a) { a.click(); resolve(true); } else { setTimeout(go, 20); } }; go(); })",
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+    assert_eq!(clicked1["result"]["result"]["value"], json!(true));
+    let mut saw_begin1 = events1
+        .iter()
+        .any(|evt| evt["method"] == json!("Browser.downloadWillBegin"));
+    while !saw_begin1 {
+        let msg = ws1.read().expect("read ws1 event");
+        if let Message::Text(text) = msg {
+            let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+            if parsed["method"] == json!("Browser.downloadWillBegin") {
+                saw_begin1 = true;
+            }
+        }
+    }
+    let closed1 = cdp_call(&mut ws1, 4, None, "Browser.close", &json!({}));
+    assert!(closed1["error"].is_null(), "ws1 Browser.close: {closed1}");
+    drop(ws1);
+
+    // 2. Immediately lend sibling page2 in the SAME Session and trigger a
+    //    download there too.
+    let lent2 = ask_collecting_downloads(
+        &mut engine,
+        7,
+        "page.lend",
+        &json!({ "page_id": page2.page_id }),
+    );
+    assert!(lent2["error"].is_null(), "page2 lend failed: {lent2}");
+    let mut ws2 = connect_lend(
+        lent2["result"]["url"].as_str().unwrap(),
+        lent2["result"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("connect page2 lend");
+    let sid2 = attach_lent_page_session(&mut ws2, 10);
+    let (clicked2, events2) = cdp_call_collecting(
+        &mut ws2,
+        20,
+        Some(&sid2),
+        "Runtime.evaluate",
+        &json!({
+            "expression": "(() => { const a = document.querySelector('a[download]'); if (!a) return false; a.click(); return true; })()",
+            "returnByValue": true,
+        }),
+    );
+    assert_eq!(clicked2["result"]["result"]["value"], json!(true));
+    let mut saw_begin2 = events2
+        .iter()
+        .any(|evt| evt["method"] == json!("Browser.downloadWillBegin"));
+    while !saw_begin2 {
+        let msg = ws2.read().expect("read ws2 event");
+        if let Message::Text(text) = msg {
+            let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+            if parsed["method"] == json!("Browser.downloadWillBegin") {
+                saw_begin2 = true;
+            }
+        }
+    }
+    let closed2 = cdp_call(&mut ws2, 30, None, "Browser.close", &json!({}));
+    assert!(closed2["error"].is_null(), "ws2 Browser.close: {closed2}");
+    drop(ws2);
+
+    // Collect both `page.download` events (one for page1's created tab, one for page2).
+    while seen.len() < 2 {
+        let msg = engine.next().expect("engine closed before 2 downloads");
+        if msg["method"] == json!("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+        {
+            for evt in batch {
+                if evt["event"] == json!("page.download") {
+                    seen.push(evt["data"].clone());
+                }
+            }
+        }
+    }
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": "dl-sub" },
+    }));
+    loop {
+        let msg = engine.next().expect("reply to cancelled events.subscribe");
+        if msg["method"] == json!("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+        {
+            for evt in batch {
+                if evt["event"] == json!("page.download") {
+                    seen.push(evt["data"].clone());
+                }
+            }
+            continue;
+        }
+        if msg.get("id") == Some(&json!("dl-sub")) {
+            break;
+        }
+    }
+
+    let dl1 = seen
+        .iter()
+        .find(|d| d["page_id"] == json!(page1.page_id))
+        .expect("page1 created-tab download event")["download_id"]
+        .as_str()
+        .expect("page1 download_id")
+        .to_owned();
+    let dl2 = seen
+        .iter()
+        .find(|d| d["page_id"] == json!(page2.page_id))
+        .expect("page2 sibling-lend download event")["download_id"]
+        .as_str()
+        .expect("page2 download_id")
+        .to_owned();
+
+    let saved1 = engine.ask(
+        8,
+        "download.save_as",
+        &json!({
+            "download_id": dl1,
+            "path": saved_tab.display().to_string(),
+        }),
+    );
+    assert!(saved1["error"].is_null(), "download.save_as tab: {saved1}");
+    assert!(
+        String::from_utf8(std::fs::read(&saved_tab).expect("saved tab csv exists"))
+            .unwrap()
+            .starts_with("id,word\n1,")
+    );
+
+    let saved2 = engine.ask(
+        9,
+        "download.save_as",
+        &json!({
+            "download_id": dl2,
+            "path": saved_sibling.display().to_string(),
+        }),
+    );
+    assert!(
+        saved2["error"].is_null(),
+        "download.save_as sibling: {saved2}"
+    );
+    assert!(
+        String::from_utf8(std::fs::read(&saved_sibling).expect("saved sibling csv exists"))
+            .unwrap()
+            .starts_with("id,word\n1,")
+    );
+
+    let _ = engine.ask(10, "run.finish", &json!({ "run_id": run_id }));
     engine.finish();
 }

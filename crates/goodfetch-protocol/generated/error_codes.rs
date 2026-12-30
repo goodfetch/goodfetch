@@ -297,6 +297,11 @@ impl ErrorCode {
     /// A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).
     pub const DOMAIN_NOT_ALLOWED: Self = ErrorCode::from_static("domain_not_allowed");
 
+    /// `download_failed`, in the `unavailable` group, not retryable.
+    ///
+    /// The browser download failed, was cancelled, or was interrupted before completing, so no complete file is kept with the Run. `download.save_as` raises this without writing to the destination path.
+    pub const DOWNLOAD_FAILED: Self = ErrorCode::from_static("download_failed");
+
     /// `edge_handlers_unsupported`, in the `program` group, not retryable.
     ///
     /// The program runs on Cloudflare Workers, Vercel Functions (Edge or Node.js runtime) or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call while no call of the program is in flight: a crawl's handlers, an SDK handler, a Model provider, `resolveSecret`, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.
@@ -619,7 +624,7 @@ impl ErrorCode {
 
     /// `page_handler_failed`, in the `program` group, not retryable.
     ///
-    /// A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed. Raised by the call that waited on that request, such as the `goto` whose document it was, or by the call the dialog blocked, or else by the next call on its page. The details name the handler, the URL of the request or of the dialog's document, and what the failure said.
+    /// A handler the program gave a page failed, such as a route's handler that threw: its request was aborted unless it was answered already, never sent half-changed, and its route was removed; a dialog handler's dialog got its default and the handler was removed; a locator handler failed the guarded action it interrupted and stayed registered. Raised by the call that waited on that request, such as the `goto` whose document it was, by the call the dialog blocked, by the guarded action the locator handler interrupted, or else by the next call on its page. The details name the handler, the URL of the request or of the page's document, and what the failure said.
     pub const PAGE_HANDLER_FAILED: Self = ErrorCode::from_static("page_handler_failed");
 
     /// `page_memory_exceeded`, in the `unavailable` group, retryable.
@@ -839,6 +844,11 @@ impl ErrorCode {
     /// An administrator policy (such as `RemoteDebuggingAllowed = false` or `DeveloperToolsAvailability = 2`) has disabled consented remote debugging on the named running browser (ADR 0056).
     pub const REMOTE_DEBUGGING_DISABLED_BY_POLICY: Self =
         ErrorCode::from_static("remote_debugging_disabled_by_policy");
+
+    /// `removed`, in the `program` group, not retryable.
+    ///
+    /// A call to a removed tombstone, such as `waitForTimeout` / `wait_for_timeout`: it does nothing and is never sent. Its `fix` names the app-state waits and the host's own timer.
+    pub const REMOVED: Self = ErrorCode::from_static("removed");
 
     /// `replay_not_allowed`, in the `program` group, not retryable.
     ///
@@ -1223,6 +1233,7 @@ impl ErrorCode {
         Self::DETACH_UNSUPPORTED,
         Self::DIALOG_ALREADY_HANDLED,
         Self::DOMAIN_NOT_ALLOWED,
+        Self::DOWNLOAD_FAILED,
         Self::EDGE_HANDLERS_UNSUPPORTED,
         Self::EFFECT_KEY_INVALID,
         Self::EFFECT_KEY_REUSED,
@@ -1329,6 +1340,7 @@ impl ErrorCode {
         Self::RECIPE_INVALID,
         Self::RECORDING_INVALID,
         Self::REMOTE_DEBUGGING_DISABLED_BY_POLICY,
+        Self::REMOVED,
         Self::REPLAY_NOT_ALLOWED,
         Self::RESOURCES_EXHAUSTED,
         Self::RESPONSE_LIMIT_EXCEEDED,

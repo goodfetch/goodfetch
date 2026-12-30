@@ -1252,3 +1252,1067 @@ async fn flipping_a_bit_in_sealed_binding_refuses_to_open() {
         Err(KeyError::DoesNotOpen)
     ));
 }
+
+#[test]
+fn expiry_sweep_deletes_stale_identities_with_audit_record_on_clock_advance() {
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::settings::{Settings, SettingsFiles};
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::catalog::Product;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(start);
+        let settings = Settings::new(
+            SettingsFiles::of(&home, &version),
+            Product::Collie,
+            owner.child(),
+        );
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::new(owner.child())));
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&owner),
+        )
+        .with_settings(settings.clone());
+
+        store.start_expiry_sweep(Arc::clone(&audit), settings, clock, &owner);
+        clock.sleep(Duration::from_secs(1)).await;
+
+        store
+            .save(
+                sample_identity("stale", "tok-stale"),
+                "env:KEK".to_owned(),
+                kek("sweep-kek"),
+                clock.wall(),
+                Some(Duration::from_hours(30 * 24)),
+            )
+            .await
+            .unwrap();
+        // Advance 20 days and save a fresher identity so only the first expires at day 31.
+        clock.sleep(Duration::from_hours(20 * 24)).await;
+        store
+            .save(
+                sample_identity("fresh", "tok-fresh"),
+                "env:KEK".to_owned(),
+                kek("sweep-kek"),
+                clock.wall(),
+                Some(Duration::from_hours(30 * 24)),
+            )
+            .await
+            .unwrap();
+
+        // Advance 11 more days (31 days after `stale`, 11 days after `fresh`):
+        // the background sweep deletes `stale` on its own without `list()` being called.
+        clock.sleep(Duration::from_hours(11 * 24)).await;
+
+        assert!(!store.exists("stale").await.unwrap());
+        assert!(store.exists("fresh").await.unwrap());
+
+        let entries = audit.export().unwrap();
+        let expired: Vec<_> = entries
+            .iter()
+            .filter(|item| item.entry.kind == "saved_identity_deleted")
+            .collect();
+        assert_eq!(expired.len(), 1, "{entries:?}");
+        assert_eq!(expired[0].entry.actor, Actor::Engine);
+        assert_eq!(expired[0].entry.details["name"], "stale");
+        assert_eq!(expired[0].entry.details["reason"], "expired");
+
+        owner.stop().await;
+    });
+}
+
+#[rstest::rstest]
+#[case::null("version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n")]
+#[case::broken("this is not valid toml [[[")]
+fn expiry_sweep_keeps_identities_when_max_unused_age_is_null_or_config_broken(
+    #[case] config_toml: &str,
+) {
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::settings::{Settings, SettingsFiles};
+    use goodfetch_protocol::catalog::Product;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let files = SettingsFiles::of(&home, &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(files.user_configuration(), config_toml).unwrap();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(start);
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::new(owner.child())));
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&owner),
+        )
+        .with_settings(settings.clone());
+
+        store
+            .save(
+                sample_identity("kept", "tok-kept"),
+                "env:KEK".to_owned(),
+                kek("sweep-kek"),
+                clock.wall(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        store.start_expiry_sweep(Arc::clone(&audit), settings, clock, &owner);
+        clock.sleep(Duration::from_hours(60 * 24)).await;
+
+        assert!(
+            store.exists("kept").await.unwrap(),
+            "config must keep identity intact"
+        );
+        let entries = audit.export().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|item| item.entry.kind != "saved_identity_deleted"),
+            "config must write no saved_identity_deleted audit entry: {entries:?}"
+        );
+
+        owner.stop().await;
+    });
+}
+
+#[test]
+fn expiry_sweep_creates_no_store_file_when_unused_and_scales_short_cadence() {
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::settings::{Settings, SettingsFiles};
+    use goodfetch_protocol::catalog::Product;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let files = SettingsFiles::of(&home, &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.user_configuration(),
+        "version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 60000\n",
+    )
+    .unwrap();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(start);
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::new(owner.child())));
+        let store_path = home.saved_identities(&version);
+        let store = SavedIdentityStore::of(
+            store_path.clone(),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&owner),
+        )
+        .with_settings(settings.clone());
+
+        store.start_expiry_sweep(Arc::clone(&audit), settings, clock, &owner);
+        clock.sleep(Duration::from_secs(10)).await;
+        assert!(
+            !store_path.exists(),
+            "sweep must not create saved-identities.sqlite when no identity was saved"
+        );
+
+        store
+            .save(
+                sample_identity("short-lived", "tok"),
+                "env:KEK".to_owned(),
+                kek("sweep-kek"),
+                clock.wall(),
+                Some(Duration::from_secs(60)),
+            )
+            .await
+            .unwrap();
+
+        // Advance 130 s (< 24 h): shortened 60 s cadence still sweeps it.
+        clock.sleep(Duration::from_secs(130)).await;
+        assert!(!store.exists("short-lived").await.unwrap());
+        let entries = audit.export().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|item| item.entry.kind == "saved_identity_deleted"
+                    && item.entry.details["name"] == "short-lived"
+                    && item.entry.details["reason"] == "expired"),
+            "{entries:?}"
+        );
+
+        owner.stop().await;
+    });
+}
+
+/// Unified fail-safe and Operator-authority enforcement (B4 / B7):
+/// - Broken `configuration.toml` with no Operator policy lock/cap yields `None`
+///   from `MachineSettings::saved_identity_max_unused_age()`, so neither the
+///   background sweep nor on-demand `list()` expires identities.
+/// - Operator policy `[lock]` or `[cap]` on `saved_identity.max_unused_age` is
+///   still enforced by BOTH `MachineSettings::saved_identity_max_unused_age()`
+///   and the background expiry sweep even when user `configuration.toml` adds
+///   `clear = ["saved_identity.max_unused_age"]` or contains invalid TOML.
+#[rstest]
+#[case::operator_lock_vs_user_clear(
+    "version = \"0.1\"\n\n[lock.saved_identity]\nmax_unused_age = 60000\n",
+    "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+    Some(Duration::from_secs(60))
+)]
+#[case::operator_lock_vs_broken_user_toml(
+    "version = \"0.1\"\n\n[lock.saved_identity]\nmax_unused_age = 60000\n",
+    "this is broken toml [[[",
+    Some(Duration::from_secs(60))
+)]
+#[case::operator_cap_vs_user_clear(
+    "version = \"0.1\"\n\n[cap.saved_identity]\nmax_unused_age = 60000\n",
+    "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+    Some(Duration::from_secs(60))
+)]
+#[case::no_policy_broken_user_toml_fails_safe("", "this is broken toml [[[", None)]
+fn machine_settings_and_sweep_enforce_operator_bounds_and_fail_safe_on_broken_config(
+    #[case] policy_toml: &str,
+    #[case] user_toml: &str,
+    #[case] expected_age: Option<Duration>,
+) {
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::settings::{Settings, SettingsFiles};
+    use goodfetch_protocol::catalog::Product;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let files = SettingsFiles::of(&home, &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    if !policy_toml.is_empty() {
+        std::fs::write(files.operator_policy(), policy_toml).unwrap();
+    }
+    std::fs::write(files.user_configuration(), user_toml).unwrap();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(start);
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::new(owner.child())));
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&owner),
+        )
+        .with_settings(settings.clone());
+
+        let snapshot = settings.snapshot().await;
+        assert_eq!(snapshot.saved_identity_max_unused_age(), expected_age);
+
+        store
+            .save(
+                sample_identity("acct", "tok"),
+                "env:KEK".to_owned(),
+                kek("policy-kek"),
+                clock.wall(),
+                expected_age,
+            )
+            .await
+            .unwrap();
+
+        store.start_expiry_sweep(Arc::clone(&audit), settings, clock, &owner);
+        clock.sleep(Duration::from_secs(130)).await;
+
+        if expected_age.is_some() {
+            assert!(
+                !store.exists("acct").await.unwrap(),
+                "Operator lock/cap must still sweep expired identity despite user config error"
+            );
+            let entries = audit.export().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|item| item.entry.kind == "saved_identity_deleted"
+                        && item.entry.details["name"] == "acct"
+                        && item.entry.details["reason"] == "expired"),
+                "{entries:?}"
+            );
+        } else {
+            // Even past 60 days, neither background sweep nor on-demand `list` deletes.
+            clock.sleep(Duration::from_hours(60 * 24)).await;
+            let (rows, expired) = store.list(clock.wall(), expected_age).await.unwrap();
+            assert!(expired.is_empty(), "{expired:?}");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "acct");
+        }
+
+        owner.stop().await;
+    });
+}
+
+/// Active-use pins prevent background sweep and on-demand reads from expiring
+/// a Saved identity currently held by a live Session, and refreshing
+/// `last_used_at` on release restarts its inactivity window (disp B5).
+#[test]
+fn active_saved_identity_pin_prevents_expiry_and_refreshes_last_used_on_release() {
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::settings::{Settings, SettingsFiles};
+    use goodfetch_protocol::catalog::Product;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let files = SettingsFiles::of(&home, &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.user_configuration(),
+        "version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 60000\n",
+    )
+    .unwrap();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(start);
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::new(owner.child())));
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&owner),
+        )
+        .with_settings(settings.clone());
+
+        let max_age = Some(Duration::from_secs(60));
+        store
+            .save(
+                sample_identity("active", "tok-active"),
+                "env:KEK".to_owned(),
+                kek("pin-kek"),
+                clock.wall(),
+                max_age,
+            )
+            .await
+            .unwrap();
+        store
+            .save(
+                sample_identity("idle", "tok-idle"),
+                "env:KEK".to_owned(),
+                kek("pin-kek"),
+                clock.wall(),
+                max_age,
+            )
+            .await
+            .unwrap();
+
+        // Simulate a live Session opening with `active` (atomic pin).
+        let (loaded, expired) = store
+            .load_sealed_for_session("active".to_owned(), clock.wall(), max_age)
+            .await
+            .unwrap();
+        assert_eq!(expired, Vec::<String>::new());
+        let (_sealed, pin) = loaded.expect("active identity loads");
+
+        store.start_expiry_sweep(Arc::clone(&audit), settings, clock, &owner);
+
+        // Advance well past 60s while `active` is pinned: `idle` expires, `active` stays.
+        clock.sleep(Duration::from_secs(180)).await;
+        assert!(!store.exists("idle").await.unwrap());
+        assert!(store.exists("active").await.unwrap());
+        let (listed, list_expired) = store.list(clock.wall(), max_age).await.unwrap();
+        assert_eq!(list_expired, Vec::<String>::new());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "active");
+
+        // Release Session: refresh `last_used_at` BEFORE dropping the pin.
+        store
+            .touch_last_used("active".to_owned(), clock.wall())
+            .await
+            .unwrap();
+        drop(pin);
+
+        // 30s after release (< 60s), `active` is STILL alive (window restarted at release).
+        clock.sleep(Duration::from_secs(30)).await;
+        assert!(store.exists("active").await.unwrap());
+
+        // 90s more (120s total after release >= 60s): now `active` expires cleanly.
+        clock.sleep(Duration::from_secs(90)).await;
+        assert!(!store.exists("active").await.unwrap());
+        let entries = audit.export().unwrap();
+        let deleted: Vec<&str> = entries
+            .iter()
+            .filter(|item| item.entry.kind == "saved_identity_deleted")
+            .filter_map(|item| item.entry.details["name"].as_str())
+            .collect();
+        assert_eq!(deleted, vec!["idle", "active"], "{entries:?}");
+
+        owner.stop().await;
+    });
+}
+
+/// Group-member replicated `write_cached_file` wakes `sweep_periodically`
+/// immediately without waiting for the previous 24 h cadence (NB5.1), and
+/// shutting down the engine never drops Audit records for deleted identities
+/// (disp B6).
+#[test]
+fn expiry_sweep_wakes_on_replicated_write_and_drains_audit_on_shutdown() {
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::settings::{Settings, SettingsFiles};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let files = SettingsFiles::of(&home, &version);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(start);
+        let settings = Settings::new(files, Product::Collie, owner.child());
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::new(owner.child())));
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&owner),
+        )
+        .with_settings(settings.clone());
+
+        // Start sweep under default 30-day age (24h cadence).
+        store.start_expiry_sweep(Arc::clone(&audit), settings.clone(), clock, &owner);
+        clock.sleep(Duration::from_secs(1)).await;
+
+        store
+            .save(
+                sample_identity("replicated", "tok-rep"),
+                "env:KEK".to_owned(),
+                kek("rep-kek"),
+                clock.wall(),
+                Some(Duration::from_hours(30 * 24)),
+            )
+            .await
+            .unwrap();
+
+        // Advance 2 minutes (still well under 24h cadence), then replicate a 60s age
+        // via `write_cached_file` and immediately stop `owner` right after waking.
+        clock.sleep(Duration::from_secs(120)).await;
+        settings
+            .write_cached_file(
+                SettingsLayer::UserConfiguration,
+                Some("version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 60000\n".to_owned()),
+            )
+            .await
+            .unwrap();
+        // Let the woken sweep pass begin and immediately trigger shutdown:
+        // `sweep_expired` must finish recording its Audit entry before exiting.
+        tokio::task::yield_now().await;
+        owner.stop().await;
+
+        let still_exists = store.exists("replicated").await.unwrap();
+        let entries = audit.export().unwrap();
+        let expired_audits: Vec<_> = entries
+            .iter()
+            .filter(|item| {
+                item.entry.kind == "saved_identity_deleted"
+                    && item.entry.details["name"] == "replicated"
+                    && item.entry.details["reason"] == "expired"
+            })
+            .collect();
+        assert!(!still_exists, "replicated short age must wake sweep promptly");
+        assert_eq!(
+            expired_audits.len(),
+            1,
+            "deleted identity must always have its Audit record even on immediate shutdown: {entries:?}"
+        );
+    });
+}
+
+/// `touch_last_used` must not recreate `saved-identities.sqlite` if the store
+/// file disappears between the existence check and the write transaction (`S3`).
+#[test]
+fn touch_last_used_does_not_recreate_removed_store_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let store_path = home.saved_identities(&version);
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    goodfetch_test_support::runtime().block_on(async {
+        let setup_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let setup_store = SavedIdentityStore::of(
+            store_path.clone(),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&setup_owner),
+        );
+        setup_store
+            .save(
+                sample_identity("vanished", "tok"),
+                "env:KEK".to_owned(),
+                kek("touch-kek"),
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        setup_owner.stop().await;
+
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let store = SavedIdentityStore::of(
+            store_path.clone(),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&owner),
+        );
+        // Open and cache the reader connection before the file is unlinked,
+        // leaving the writer unstarted so `touch_last_used` reaches `store.write`.
+        assert!(store.exists("vanished").await.unwrap());
+        std::fs::remove_file(&store_path).unwrap();
+        assert!(!store_path.exists());
+
+        store
+            .touch_last_used("vanished".to_owned(), now + Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(
+            !store_path.exists(),
+            "touch_last_used must not create saved-identities.sqlite when absent on disk"
+        );
+        owner.stop().await;
+    });
+}
+
+/// Real `Engine::run_attached` shutdown waits for an in-flight expiry sweep to
+/// finish SQLite deletion, Response cache clearing, and Audit recording under
+/// `BlockingPolicy::Threads` even when `ResponseCache` and `AuditLog` actors
+/// start lazily during shutdown drain (`R2-2b`, `S2`).
+#[test]
+fn engine_attached_shutdown_drains_in_flight_expiry_sweep_cache_and_audit() {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_test_support::HeldVfs;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use crate::audit::AuditLog;
+    use crate::clock::Clock;
+    use crate::composition::Composition;
+    use crate::engine::{Dependencies, Engine};
+    use crate::engine_context::CALLER;
+    use crate::entropy::Entropy;
+    use crate::home::RunStateLocation;
+    use crate::product::{Channel, Identity};
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+    use crate::run_state::RunStateOptions;
+    use crate::settings::SettingsFiles;
+    use crate::transport::{self, Network};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = ProductVersion::parse("1.0.0").unwrap();
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let saved_at = start - Duration::from_secs(180);
+
+    let files = SettingsFiles::of(&home, &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.user_configuration(),
+        "version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 60000\n",
+    )
+    .unwrap();
+
+    let request = CacheRequest::new(
+        "GET",
+        &"https://shop.test/account".parse().unwrap(),
+        &[("cookie".to_owned(), "sid=1".to_owned())],
+        Bytes::new(),
+    );
+    let part = Partition {
+        person: CALLER.to_owned(),
+        keeper: Some(Keeper::SavedIdentity("engine-drain".to_owned())),
+        ..Partition::default()
+    };
+
+    // Populate SQLite + Response cache using a short-lived setup owner so the
+    // engine under test starts with completely lazy ResponseCache and AuditLog actors.
+    goodfetch_test_support::runtime().block_on(async {
+        let setup_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let cache = ResponseCache::of(
+            home.response_cache(&version),
+            None,
+            Arc::clone(&setup_owner),
+            CountedWork::default(),
+        );
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&setup_owner),
+        )
+        .with_response_cache(cache.clone(), CALLER);
+        store
+            .save(
+                sample_identity("engine-drain", "tok-drain"),
+                "env:KEK".to_owned(),
+                kek("drain-kek"),
+                saved_at,
+                None,
+            )
+            .await
+            .unwrap();
+        let head = ResponseHead {
+            status: 200,
+            headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+        };
+        assert!(
+            cache
+                .store(
+                    &part,
+                    &request,
+                    &head,
+                    Bytes::from_static(b"<html>secret</html>"),
+                    None,
+                    saved_at,
+                )
+                .await
+        );
+        setup_owner.stop().await;
+    });
+
+    // Hold `saved-identities.sqlite` through `HeldVfs` so startup's
+    // `sweep_expired` pauses deterministically inside `prune_expired`.
+    let vfs = HeldVfs::register();
+    let held = vfs.hold_next(&home.saved_identities(&version));
+
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let engine = Engine::new(identity, &Composition::default()).unwrap();
+        let clock = Clock::paused(start);
+        let deps = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: crate::secrets::Keychain::absent(),
+            home: home.clone(),
+            clock,
+            entropy: Entropy::seeded(0x1047),
+            blocking: BlockingPolicy::Threads,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions {
+                vfs: Some(vfs.name().to_owned()),
+                ..RunStateOptions::default()
+            },
+            politeness: crate::politeness::PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let serve = engine.run_attached(Network::InMemory(network), deps);
+        tokio::pin!(serve);
+
+        let connect_and_eof = async {
+            let (mut reader, mut writer) = dialer.connect().await.unwrap().split();
+            assert!(
+                held.reached().await,
+                "startup expiry sweep must reach saved-identities.sqlite"
+            );
+            writer.shutdown().await.unwrap();
+            drop(writer);
+            // Wait for `rpc::serve` to observe EOF and drop its side of the
+            // transport before `Engine::attached` enters `owner.stop()`.
+            let mut buf = [0u8; 1];
+            assert_eq!(
+                reader.read(&mut buf).await.unwrap(),
+                0,
+                "engine must close attached transport on EOF before shutdown drain"
+            );
+        };
+        tokio::select! {
+            outcome = &mut serve => panic!(
+                "Engine::run_attached must wait for in-flight expiry sweep before exiting: {outcome:?}"
+            ),
+            () = connect_and_eof => {}
+        }
+        // Pump the runtime while the VFS hold is active so `serve` enters
+        // `owner.stop()` and prove it stays parked until `held.let_go()`.
+        for _ in 0..8 {
+            tokio::select! {
+                biased;
+                outcome = &mut serve => panic!(
+                    "Engine::run_attached exited while HeldVfs still held expiry sweep: {outcome:?}"
+                ),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(
+            held.holding(),
+            "HeldVfs must still hold saved-identities.sqlite during shutdown drain"
+        );
+        held.let_go();
+        tokio::time::timeout(Duration::from_secs(10), serve)
+            .await
+            .expect("Engine::run_attached finishes once VFS hold releases")
+            .unwrap();
+    });
+
+    // Verify all three side effects committed cleanly during shutdown drain.
+    goodfetch_test_support::runtime().block_on(async {
+        let verify_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&verify_owner),
+        );
+        assert!(
+            !store.exists("engine-drain").await.unwrap(),
+            "expired identity must be deleted from SQLite"
+        );
+        let cache = ResponseCache::of(
+            home.response_cache(&version),
+            None,
+            Arc::clone(&verify_owner),
+            CountedWork::default(),
+        );
+        assert!(
+            matches!(cache.lookup(&part, &request, start).await, Lookup::Miss),
+            "expired identity Response cache partition must be cleared during shutdown drain"
+        );
+        let audit = AuditLog::of(&home, None, Arc::clone(&verify_owner));
+        let entries = audit.export().unwrap();
+        let expired: Vec<_> = entries
+            .iter()
+            .filter(|item| {
+                item.entry.kind == "saved_identity_deleted"
+                    && item.entry.actor == Actor::Engine
+                    && item.entry.details["name"] == "engine-drain"
+                    && item.entry.details["reason"] == "expired"
+            })
+            .collect();
+        assert_eq!(
+            expired.len(),
+            1,
+            "expired identity Audit entry must be recorded during shutdown drain: {entries:?}"
+        );
+        verify_owner.stop().await;
+    });
+}
+
+/// Ordered shutdown drain (`stop_parts_in_order`) lets an in-flight expiry
+/// sweep finish SQLite deletion, Response cache clearing, and Audit recording
+/// under `BlockingPolicy::Threads` for BOTH lazy (`prewarmed = false`) and
+/// pre-warmed (`prewarmed = true`) `ResponseCache` / `AuditLog` actors, and
+/// closes both actors once `owner.stop()` returns (`R2-2b`, `S2`).
+#[rstest]
+#[case::lazy(false)]
+#[case::prewarmed(true)]
+fn expiry_sweep_shutdown_drains_cache_and_audit_for_lazy_and_prewarmed_actors(
+    #[case] prewarmed: bool,
+) {
+    use bytes::Bytes;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::page::identity::SAVED_IDENTITY_DELETED;
+    use goodfetch_test_support::HeldVfs;
+    use serde_json::json;
+
+    use crate::audit::{AuditLog, Origin};
+    use crate::clock::Clock;
+    use crate::engine::stop_parts_in_order;
+    use crate::engine_context::CALLER;
+    use crate::response_cache::{
+        CacheRequest, Keeper, Lookup, Partition, ResponseCache, ResponseHead,
+    };
+    use crate::settings::{Settings, SettingsFiles};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let saved_at = start - Duration::from_secs(180);
+
+    let files = SettingsFiles::of(&home, &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.user_configuration(),
+        "version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 60000\n",
+    )
+    .unwrap();
+
+    let request = CacheRequest::new(
+        "GET",
+        &"https://shop.test/account".parse().unwrap(),
+        &[("cookie".to_owned(), "sid=1".to_owned())],
+        Bytes::new(),
+    );
+    let part = Partition {
+        person: CALLER.to_owned(),
+        keeper: Some(Keeper::SavedIdentity("drain-target".to_owned())),
+        ..Partition::default()
+    };
+    let head = ResponseHead {
+        status: 200,
+        headers: vec![("cache-control".to_owned(), "max-age=3600".to_owned())],
+    };
+
+    // Populate on-disk SQLite and ResponseCache with a setup owner that stops
+    // before the test's own actors are constructed.
+    goodfetch_test_support::runtime().block_on(async {
+        let setup_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let cache = ResponseCache::of(
+            home.response_cache(&version),
+            None,
+            Arc::clone(&setup_owner),
+            CountedWork::default(),
+        );
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&setup_owner),
+        )
+        .with_response_cache(cache.clone(), CALLER);
+        store
+            .save(
+                sample_identity("drain-target", "tok-drain"),
+                "env:KEK".to_owned(),
+                kek("drain-kek"),
+                saved_at,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            cache
+                .store(
+                    &part,
+                    &request,
+                    &head,
+                    Bytes::from_static(b"<html>secret</html>"),
+                    None,
+                    saved_at,
+                )
+                .await
+        );
+        setup_owner.stop().await;
+    });
+
+    // Hold `saved-identities.sqlite` through `HeldVfs` so `sweep_expired`
+    // pauses deterministically mid-pass while `owner.stop()` begins.
+    let vfs = HeldVfs::register();
+    let held = vfs.hold_next(&home.saved_identities(&version));
+
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
+        let clock = Clock::paused(start);
+        let settings = Settings::new(files, Product::Collie, owner.part("settings"));
+        let connections = Arc::new(owner.part("engine's store connections"));
+        let audit_owner = Arc::new(owner.part("Audit log"));
+        let maintenance = Arc::new(owner.part("store maintenance"));
+        let refusals_owner = Arc::new(owner.part("listener refusals"));
+
+        let cache = ResponseCache::of(
+            home.response_cache(&version),
+            None,
+            Arc::clone(&connections),
+            CountedWork::default(),
+        )
+        .with_settings(settings.clone());
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            Some(vfs.name().to_owned()),
+            Arc::clone(&connections),
+        )
+        .with_settings(settings.clone())
+        .with_response_cache(cache.clone(), CALLER);
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&audit_owner)));
+
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+        if prewarmed {
+            // Start both ResponseCache and AuditLog writer actors before sweep/shutdown.
+            let warmup_part = Partition {
+                person: CALLER.to_owned(),
+                keeper: None,
+                ..Partition::default()
+            };
+            let warmup_req = CacheRequest::new(
+                "GET",
+                &"https://shop.test/public".parse().unwrap(),
+                &[],
+                Bytes::new(),
+            );
+            assert!(
+                cache
+                    .store(
+                        &warmup_part,
+                        &warmup_req,
+                        &head,
+                        Bytes::from_static(b"ok"),
+                        None,
+                        saved_at,
+                    )
+                    .await
+            );
+            audit
+                .record(
+                    &origin,
+                    &SAVED_IDENTITY_DELETED,
+                    json!({ "name": "prewarm-probe", "reason": "manual" }),
+                    clock.timestamp(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Preload settings snapshot so startup sweep immediately enters `prune_expired`.
+        let _ = settings.snapshot().await;
+        stop_parts_in_order(
+            &owner,
+            [
+                Arc::clone(&maintenance),
+                refusals_owner,
+                Arc::clone(&connections),
+                Arc::clone(&audit_owner),
+            ],
+        );
+        store.start_expiry_sweep(Arc::clone(&audit), settings, clock, &maintenance);
+
+        assert!(
+            held.reached().await,
+            "expiry sweep must reach saved-identities.sqlite"
+        );
+
+        let stop = owner.stop();
+        tokio::pin!(stop);
+        let maintenance_cancelling = maintenance.token().cancelled();
+        let stopped_early = tokio::select! {
+            () = &mut stop => true,
+            () = maintenance_cancelling => false,
+        };
+        assert!(
+            !stopped_early,
+            "owner.stop() must wait for in-flight sweep_expired before closing actors"
+        );
+        assert!(
+            held.holding(),
+            "HeldVfs must still hold saved-identities.sqlite while owner.stop() waits"
+        );
+        assert!(
+            !connections.is_closing(),
+            "store connections must stay open while maintenance drains"
+        );
+        assert!(
+            !audit_owner.is_closing(),
+            "AuditLog must stay open while maintenance drains"
+        );
+        held.let_go();
+        tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .expect("owner.stop() completes once VFS hold releases");
+
+        // After `owner.stop()` returns, both AuditLog and ResponseCache actors must be closed.
+        assert!(
+            audit
+                .record(
+                    &origin,
+                    &SAVED_IDENTITY_DELETED,
+                    json!({ "name": "after-stop", "reason": "expired" }),
+                    clock.timestamp(),
+                )
+                .await
+                .is_err(),
+            "AuditLog actor must be closed after owner.stop()"
+        );
+        assert!(
+            cache
+                .forget_saved_identity("after-stop", Some(CALLER))
+                .await
+                .is_err(),
+            "ResponseCache actor must be closed after owner.stop()"
+        );
+    });
+
+    // Verify SQLite deletion, ResponseCache clearing, and Audit recording all committed.
+    goodfetch_test_support::runtime().block_on(async {
+        let verify_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let store = SavedIdentityStore::of(
+            home.saved_identities(&version),
+            home.saved_identities_lock(&version),
+            &version,
+            None,
+            Arc::clone(&verify_owner),
+        );
+        assert!(
+            !store.exists("drain-target").await.unwrap(),
+            "expired identity must be deleted from SQLite (prewarmed={prewarmed})"
+        );
+        let cache = ResponseCache::of(
+            home.response_cache(&version),
+            None,
+            Arc::clone(&verify_owner),
+            CountedWork::default(),
+        );
+        assert!(
+            matches!(cache.lookup(&part, &request, start).await, Lookup::Miss),
+            "Response cache partition must be cleared (prewarmed={prewarmed})"
+        );
+        let audit = AuditLog::of(&home, None, Arc::clone(&verify_owner));
+        let entries = audit.export().unwrap();
+        let expired: Vec<_> = entries
+            .iter()
+            .filter(|item| {
+                item.entry.kind == "saved_identity_deleted"
+                    && item.entry.actor == Actor::Engine
+                    && item.entry.details["name"] == "drain-target"
+                    && item.entry.details["reason"] == "expired"
+            })
+            .collect();
+        assert_eq!(
+            expired.len(),
+            1,
+            "Audit entry must be recorded (prewarmed={prewarmed}): {entries:?}"
+        );
+        verify_owner.stop().await;
+    });
+}

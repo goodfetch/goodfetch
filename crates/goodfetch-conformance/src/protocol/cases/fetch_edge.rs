@@ -403,9 +403,16 @@ fn file_navigation(
         download.is_some(),
     );
     let download = download.unwrap_or(Value::Null);
+    let download_id = download["download_id"].as_str().unwrap_or_default();
     checks.check(
-        "the download names the page, the file's URL and its suggested name",
-        download == json!({ "page_id": page, "url": file, "suggested_filename": "report.pdf" }),
+        "the download names the page, its Run-scoped download ID, the file's URL and its suggested name",
+        download["page_id"] == json!(page)
+            && download["url"] == json!(file)
+            && download["suggested_filename"] == json!("report.pdf")
+            && download_id.starts_with(&format!("{run_id}.download-"))
+            && download_id
+                .rsplit_once(".download-")
+                .is_some_and(|(_, pos)| !pos.is_empty() && pos.bytes().all(|b| b.is_ascii_digit())),
     );
     let reload = exchange.call(PAGE_RELOAD.name, &json!({ "page_id": page }))?;
     answered(

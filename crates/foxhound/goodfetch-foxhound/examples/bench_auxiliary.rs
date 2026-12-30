@@ -182,6 +182,8 @@ fn seed_sql_tab_run(db_path: &std::path::Path, record_count: usize) {
         payment: None,
         certificate_exception: None,
         robots_txt: None,
+        purpose: None,
+        site_preferences: None,
         value_transforms: Vec::new(),
         unread_fields: Vec::new(),
     };

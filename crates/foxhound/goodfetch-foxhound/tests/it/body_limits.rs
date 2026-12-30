@@ -397,6 +397,7 @@ fn a_download_is_not_counted_against_network_max_body_size() {
         downloads,
         [json!({
             "page_id": page_id,
+            "download_id": "download-uncapped.download-1",
             "url": url,
             "suggested_filename": "export.csv",
         })]

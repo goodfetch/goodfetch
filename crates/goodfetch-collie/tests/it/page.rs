@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 
 use goodfetch_test_client::{Attached, Hello};
 
+mod downloads;
 mod uploads;
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");

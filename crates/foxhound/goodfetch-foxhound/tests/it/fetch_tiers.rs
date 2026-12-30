@@ -1549,3 +1549,104 @@ fn a_response_one_tier_kept_is_served_to_the_other_where_its_key_matches() {
         "the handlers read {seen:?}"
     );
 }
+
+/// The `http` document tier and the `browser` tier record identical `purpose`
+/// and HTTP response-header `site_preferences` (`tdm_reservation: "reserved"`
+/// on `5.access-policy.test/catalog/2`, absent on `/catalog/1`) in both
+/// per-Record `RecordProvenance` and `trace/provenance.jsonl` `fetch_tier`
+/// entries (#4063).
+///
+/// Covers: `setting:site_preferences.purpose`, `setting:site_preferences.respect_use_signals`, `setting:fetch.tier`, `operation:run.records`
+#[test]
+fn document_and_browser_tiers_record_identical_site_preferences_provenance() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let host = "5.access-policy.test";
+
+    let run_tier = |run_id: &str, tier: &str| {
+        let mut engine = engine_on(&env, &cache);
+        let seeds = vec![
+            json!({ "url": proving_ground.url(host, "/catalog/1"), "label": "page" }),
+            json!({ "url": proving_ground.url(host, "/catalog/2"), "label": "page" }),
+        ];
+        let finished = crate::frontier::crawl_from(
+            &mut engine,
+            &json!({
+                "run_id": run_id,
+                "seeds": seeds,
+                "settings": settings(
+                    &proving_ground,
+                    &json!({
+                        "fetch": { "tier": tier },
+                        "consent": { "handling": "off" },
+                        "politeness": { "domain": { "delay": 0 } },
+                        "site_preferences": {
+                            "purpose": "ai-train",
+                            "respect_use_signals": false,
+                        },
+                    }),
+                ),
+                "datasets": [{ "name": "pages" }],
+                "labels": { "page": {} },
+            }),
+            &mut |inside, handle| {
+                let path = crate::site::path_of(&handle["crawl_request"]["url"]).to_owned();
+                let pushed =
+                    crate::provenance::push(inside, handle, "pages", &json!({ "path": path }));
+                assert!(pushed.get("result").is_some(), "{pushed}");
+                json!({ "result": {} })
+            },
+        );
+        assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+        let read = crate::provenance::records(&mut engine, run_id, "pages");
+        assert!(engine.finished());
+
+        let fetch_tiers = provenance(&env, run_id, "fetch_tier");
+        let mut rows: Vec<_> = read
+            .into_iter()
+            .map(|record| {
+                let path = record["value"]["path"].as_str().unwrap().to_owned();
+                let req_id = record["provenance"]["request_id"].as_str().unwrap();
+                let trace = fetch_tiers
+                    .iter()
+                    .find(|entry| entry["crawl_request_id"] == json!(req_id))
+                    .unwrap_or_else(|| {
+                        panic!("missing fetch_tier trace for {req_id}: {fetch_tiers:?}")
+                    });
+                (
+                    path,
+                    record["provenance"]["purpose"].clone(),
+                    record["provenance"].get("site_preferences").cloned(),
+                    trace["purpose"].clone(),
+                    trace.get("site_preferences").cloned(),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+
+    let http_rows = run_tier("site-prefs-parity-http", "http");
+    let browser_rows = run_tier("site-prefs-parity-browser", "browser");
+    assert_eq!(
+        http_rows,
+        vec![
+            (
+                "/catalog/1".to_owned(),
+                json!("ai-train"),
+                None,
+                json!("ai-train"),
+                None,
+            ),
+            (
+                "/catalog/2".to_owned(),
+                json!("ai-train"),
+                Some(json!({ "tdm_reservation": "reserved" })),
+                json!("ai-train"),
+                Some(json!({ "tdm_reservation": "reserved" })),
+            ),
+        ]
+    );
+    assert_eq!(browser_rows, http_rows);
+}

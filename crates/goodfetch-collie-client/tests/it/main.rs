@@ -4,6 +4,7 @@
 
 #[cfg(unix)]
 mod attached;
+mod blocked_and_challenge_unsolved;
 mod browser_setup;
 mod call_cancelled;
 mod caller_secret_resolution;
@@ -50,4 +51,5 @@ mod start;
 mod start_options;
 mod table_grids_and_selectors;
 mod unknown_values;
+mod waiters;
 mod web_socket;

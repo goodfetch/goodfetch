@@ -86,7 +86,8 @@ export {
   type SchedulePreviewOptions,
   type ScheduleWriteOptions,
 } from "./schedules.ts";
-export { Response } from "./response.ts";
+export { Exchange, Response } from "./response.ts";
+export type { CountInput, URLMatcherInput, WaitForEventOptions } from "./waiters.ts";
 export type { JSONObject, JSONValue } from "./json.ts";
 export type {
   JSONSchema,
@@ -125,6 +126,7 @@ export type {
   AmbiguityReason,
   AriaRole,
   BlockCause,
+  BlockedDetails,
   BrowserLaunchParams,
   BrowserLaunchResult,
   BudgetReport,
@@ -134,6 +136,10 @@ export type {
   CatalogTarget,
   ChallengeSolveParams,
   ChallengeSolveResult,
+  ChallengeStep,
+  ChallengeStepOutcome,
+  ChallengeStepRecord,
+  ChallengeUnsolvedDetails,
   CheckpointSaved,
   Claim,
   ClosedValue,

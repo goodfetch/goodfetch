@@ -191,13 +191,15 @@ impl AttemptPlan {
     /// The client the attempt's Session sends from, which its draw asks
     /// the pool for, its Label's HTTP sent `from` that client under
     /// `auto` (`fetch.http_from`): a source is read by an HTTP
-    /// client, never a browser; a forced tier as [`sends_from`] says; a
+    /// client, never a browser; a forced tier as [`sends_from`] says
+    /// (routing login / Saved-identity pools via the browser unless
+    /// `fetch.strict_http` prohibits browsers); a
     /// learned `http` or `discovered_api` from `from`; a replay from the
-    /// client its samples matched from; any
+    /// client its samples matched from (or the browser when `holds_login`); any
     /// other learned tier, a sample or a race from the browser, where the
     /// Session may move. A sample's `http` run sent from the transport
     /// takes a Session of its own beside it.
-    pub(crate) fn sends_from(&self, from: SendsFrom) -> SendsFrom {
+    pub(crate) fn sends_from(&self, from: SendsFrom, holds_login: bool) -> SendsFrom {
         match self {
             Self::Source(_) => SendsFrom::Transport,
             Self::On(
@@ -206,15 +208,28 @@ impl AttemptPlan {
                 },
             )
             | Self::OnNoWallTest(choice)
-            | Self::ForcedWalled(choice) => sends_from(choice),
+            | Self::ForcedWalled(choice) => sends_from(choice, holds_login),
             Self::On(TierChoice {
                 tier: FetchTier::Http | FetchTier::DiscoveredApi,
                 forced: None,
             }) => from,
-            Self::Replayed(replay) => replay.from,
-            Self::ForcedReplayed(choice, replay) => replay
-                .as_ref()
-                .map_or_else(|| sends_from(choice), |r| r.from),
+            Self::Replayed(replay) => {
+                if holds_login {
+                    SendsFrom::Browser
+                } else {
+                    replay.from
+                }
+            }
+            Self::ForcedReplayed(choice, replay) => replay.as_ref().map_or_else(
+                || sends_from(choice, holds_login),
+                |r| {
+                    if holds_login && !choice.forced.as_ref().is_some_and(|f| f.strict_http) {
+                        SendsFrom::Browser
+                    } else {
+                        r.from
+                    }
+                },
+            ),
             Self::On(TierChoice { forced: None, .. })
             | Self::ForcedProbe(_)
             | Self::ForcedSample(_)
@@ -272,12 +287,15 @@ pub(crate) enum ForcedOutcome {
 /// Session that may move to the browser sends its HTTP from inside its
 /// browser, so its fingerprint and cookies stay the Session's on both
 /// tiers (ADR 0020; pitfall H20), and so does one forced onto
-/// `browser_fetch` or `browser`; one forced onto any other tier sends from
-/// its own transport, keeping its cookies in a jar of its own there (ADR
-/// 0021).
-pub(crate) fn sends_from(choice: &TierChoice) -> SendsFrom {
+/// `browser_fetch` or `browser`, or a non-`strict_http` forced tier on a
+/// pool holding a login / Saved identity (`holds_login`, ADRs 0035 and 0056;
+/// #2418; forced `light_browser` on a login pool is refused at crawl start);
+/// any other forced tier sends from its own transport, keeping its cookies in
+/// a jar of its own there (ADR 0021).
+pub(crate) fn sends_from(choice: &TierChoice, holds_login: bool) -> SendsFrom {
     match (&choice.forced, &choice.tier) {
         (None, _) | (Some(_), FetchTier::BrowserFetch | FetchTier::Browser) => SendsFrom::Browser,
+        (Some(forced), _) if holds_login && !forced.strict_http => SendsFrom::Browser,
         (Some(_), _) => SendsFrom::Transport,
     }
 }
@@ -582,6 +600,14 @@ pub(crate) struct Segment {
     tier: Option<FetchTier>,
 }
 
+/// Per-request inputs for [`TierChoices::serve_attempt`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ServeAttempt {
+    pub(crate) http_from: HttpFrom,
+    pub(crate) holds_login: bool,
+    pub(crate) now: u64,
+}
+
 impl TierChoices {
     /// The same choices, sampled as `sampling` says.
     #[must_use]
@@ -591,10 +617,11 @@ impl TierChoices {
     }
 
     /// How an attempt of a request of `label` at `url` on `domain_key`,
-    /// its HTTP sent as `http_from` says, runs under `auto` at `now`
-    /// (milliseconds since the Unix epoch): a choice that served its
-    /// requests, outlived its time, was learned from another client or
-    /// holds `browser_fetch` where no sample runs on it is sampled again,
+    /// its HTTP sent as `attempt.http_from` says, runs under `auto` at
+    /// `attempt.now` (milliseconds since the Unix epoch): a choice that served
+    /// its requests, outlived its time, was learned from another client, holds
+    /// `browser_fetch` where no sample runs on it, or holds `light_browser`
+    /// while its pool holds a login (`attempt.holds_login`) is sampled again,
     /// and each request a choice serves counts toward its refresh. Answers
     /// the plan, and the unit whose count it moved, for the run file, so a
     /// resumed crawl goes on counting.
@@ -603,9 +630,13 @@ impl TierChoices {
         label: &str,
         domain_key: &str,
         url: &str,
-        http_from: HttpFrom,
-        now: u64,
+        attempt: ServeAttempt,
     ) -> (AttemptPlan, Option<&Unit>) {
+        let ServeAttempt {
+            http_from,
+            holds_login,
+            now,
+        } = attempt;
         let segment = segment(url);
         let id = (label.to_owned(), domain_key.to_owned());
         let from = if http_from.from_transport() {
@@ -618,6 +649,7 @@ impl TierChoices {
             unit.stale(now, self.sampling)
                 || unit.from().is_some_and(|kept| kept != from)
                 || (!browser_fetch && unit.holds(&FetchTier::BrowserFetch))
+                || (holds_login && unit.holds(&FetchTier::LightBrowser))
         }) {
             self.units.remove(&id);
         }

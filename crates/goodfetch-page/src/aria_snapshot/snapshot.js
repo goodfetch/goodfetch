@@ -6,7 +6,12 @@
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
 function ariaSnapshot(arg, resolveLocator) {
   const closedRoots = globalThis[Symbol.for("goodfetch.guard.closedRoots")];
-  const shadowOf = (node) => node.shadowRoot ?? closedRoots?.get(node) ?? null;
+  const onRoot = globalThis[Symbol.for("goodfetch.guard.onShadowRoot")];
+  const shadowOf = (node) => {
+    const sr = node.shadowRoot ?? closedRoots?.get(node) ?? null;
+    if (sr && onRoot) onRoot(sr);
+    return sr;
+  };
 
   const normalizeWhiteSpace = (text) =>
     text
@@ -906,6 +911,11 @@ function ariaSnapshot(arg, resolveLocator) {
   };
 
   if (arg?.locator && typeof resolveLocator === "function") {
+    const readMutated = arg.preserve_mutated
+      ? globalThis[Symbol.for("goodfetch.guard.peekMutated")]
+      : globalThis[Symbol.for("goodfetch.guard.consumeMutated")];
+    let domMutated = Boolean(readMutated && readMutated());
+    const withMut = (out) => (domMutated ? { ...out, dom_mutated: true } : out);
     let matches;
     try {
       matches = resolveLocator(
@@ -915,26 +925,39 @@ function ariaSnapshot(arg, resolveLocator) {
         undefined,
         arg.locator.by,
         arg.test_id_attribute,
+        onRoot,
       );
     } catch (error) {
-      return {
+      if (readMutated && readMutated()) {
+        domMutated = true;
+      }
+      return withMut({
         status: "invalid",
         selector: error?.goodfetchSelector ?? arg.locator.selector ?? null,
         message: String(error?.message ?? error),
-      };
+      });
+    }
+    if (readMutated && readMutated()) {
+      domMutated = true;
     }
     if (matches.length === 0) {
-      return { status: "missing" };
+      return withMut({ status: "missing" });
     }
     if (matches.length > 1) {
-      return { status: "ambiguous", matches: matches.map(describeElement) };
+      return withMut({ status: "ambiguous", matches: matches.map(describeElement) });
     }
-    return { status: "ok", tree: buildTree(matches[0]) };
+    const tree = buildTree(matches[0]);
+    if (readMutated && readMutated()) {
+      domMutated = true;
+    }
+    return withMut({ status: "ok", tree });
   }
 
   const rootElement = document.body || document.documentElement;
-  if (!rootElement) {
-    return { status: "ok", tree: { r: "fragment" } };
+  const peekMutated = globalThis[Symbol.for("goodfetch.guard.peekMutated")];
+  const tree = rootElement ? buildTree(rootElement) : { r: "fragment" };
+  if (peekMutated && peekMutated()) {
+    return { status: "ok", tree, dom_mutated: true };
   }
-  return { status: "ok", tree: buildTree(rootElement) };
+  return { status: "ok", tree };
 }

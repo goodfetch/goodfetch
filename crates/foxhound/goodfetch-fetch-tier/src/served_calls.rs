@@ -53,7 +53,8 @@ use goodfetch_protocol::page::dialog::{DIALOG_ACCEPT, DIALOG_DISMISS, PAGE_ON_DI
 use goodfetch_protocol::page::events::{PAGE_ON, PAGE_WAIT_FOR_REQUEST_FINISHED, RESPONSE_BODY};
 use goodfetch_protocol::page::files::{FILE_CHOOSER_SET_FILES, RUN_UPLOAD_FILE};
 use goodfetch_protocol::page::functions::{
-    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE,
+    LOCATOR_EVALUATE, LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT,
+    PAGE_EVALUATE,
 };
 use goodfetch_protocol::page::input::{
     PAGE_KEYBOARD_DOWN, PAGE_KEYBOARD_INSERT_TEXT, PAGE_KEYBOARD_PRESS, PAGE_KEYBOARD_TYPE,
@@ -61,6 +62,13 @@ use goodfetch_protocol::page::input::{
     PAGE_MOUSE_UP, PAGE_MOUSE_WHEEL, PAGE_TOUCHSCREEN_TAP,
 };
 use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
+use goodfetch_protocol::page::locator_handler::PAGE_ADD_LOCATOR_HANDLER;
+use goodfetch_protocol::page::locator_reads::{
+    LOCATOR_ALL_INNER_TEXTS, LOCATOR_ALL_TEXT_CONTENTS, LOCATOR_BOUNDING_BOX,
+    LOCATOR_GET_ATTRIBUTE, LOCATOR_INNER_HTML, LOCATOR_INNER_TEXT, LOCATOR_INPUT_VALUE,
+    LOCATOR_IS_CHECKED, LOCATOR_IS_DISABLED, LOCATOR_IS_EDITABLE, LOCATOR_IS_ENABLED,
+    LOCATOR_TEXT_CONTENT,
+};
 use goodfetch_protocol::page::pause::{
     HUMAN_PAUSE_ANSWER, NEEDS_YOU_ANSWER_APPROVAL, PAGE_PAUSE, PAGE_PAUSE_ANSWER,
 };
@@ -91,15 +99,24 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 101] = [
+const ROWS: [(&Operation, Row); 115] = [
     (&PAGE_CONTENT, Row::Read),
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
     (&PAGE_LOCATE_TEXT, Row::Read),
     (&PAGE_SUGGEST_RELATED, Row::Read),
+    (&LOCATOR_TEXT_CONTENT, Row::Read),
+    (&LOCATOR_INNER_HTML, Row::Read),
+    (&LOCATOR_INPUT_VALUE, Row::Read),
+    (&LOCATOR_GET_ATTRIBUTE, Row::Read),
+    (&LOCATOR_ALL_TEXT_CONTENTS, Row::Read),
     (&LOCATOR_IS_VISIBLE, Row::Question),
     (&LOCATOR_IS_HIDDEN, Row::Question),
     (&LOCATOR_COUNT, Row::Question),
+    (&LOCATOR_IS_ENABLED, Row::Question),
+    (&LOCATOR_IS_DISABLED, Row::Question),
+    (&LOCATOR_IS_CHECKED, Row::Question),
+    (&LOCATOR_IS_EDITABLE, Row::Question),
     (&LOCATOR_WAIT_FOR, Row::StateWait),
     (&LOCATOR_WAIT_FOR_COUNT, Row::StateWait),
     (&PAGE_WAIT_FOR_URL, Row::StateWait),
@@ -120,10 +137,14 @@ const ROWS: [(&Operation, Row); 101] = [
     (&ROUTE_FETCH, Row::NetworkWait),
     (&PAGE_EVALUATE, Row::Script),
     (&PAGE_WAIT_FOR_FUNCTION, Row::Script),
+    (&LOCATOR_EVALUATE, Row::Script),
     (&LOCATOR_EVALUATE_ALL, Row::Script),
     (&LOCATOR_WAIT_FOR_FUNCTION, Row::Script),
     (&PAGE_ADD_INIT_SCRIPT, Row::Script),
     (&LOCATOR_SCROLL_COLLECT, Row::Layout),
+    (&LOCATOR_INNER_TEXT, Row::Layout),
+    (&LOCATOR_ALL_INNER_TEXTS, Row::Layout),
+    (&LOCATOR_BOUNDING_BOX, Row::Layout),
     (&PAGE_ARIA_SNAPSHOT, Row::Layout),
     (&LOCATOR_ARIA_SNAPSHOT, Row::Layout),
     (&LOCATOR_CLICK, Row::Gesture),
@@ -146,6 +167,7 @@ const ROWS: [(&Operation, Row); 101] = [
     (&LOCATOR_BLUR, Row::Gesture),
     (&LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED, Row::Gesture),
     (&PAGE_ON_DIALOG, Row::Gesture),
+    (&PAGE_ADD_LOCATOR_HANDLER, Row::Gesture),
     (&DIALOG_ACCEPT, Row::Gesture),
     (&DIALOG_DISMISS, Row::Gesture),
     (&PAGE_KEYBOARD_DOWN, Row::Gesture),

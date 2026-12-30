@@ -6,12 +6,13 @@
 use goodfetch_cdp::generated::page;
 use goodfetch_cdp::{Failure, Subscription};
 use goodfetch_engine::CallError;
+use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::WaitUntil;
 
 use super::CdpPage;
 use super::driver::detached;
 use super::driver::navigation::{
-    Arrived, Ended, Expected, Followed, Navigation, abandoned, navigated,
+    Arrived, ArrivedDocument, Ended, Expected, Followed, Navigation, abandoned, navigated,
 };
 
 use crate::errors::Call;
@@ -148,59 +149,154 @@ impl CdpPage {
             .await
     }
 
-    /// Clears stored site data for `origin` and performs a tracked reload
-    /// bypassing the browser cache (`Storage.clearDataForOrigin` + `Page.reload`
-    /// with `ignore_cache: true`), returning the reloaded document's
-    /// [`PageResponse`] so the caller can observe HTTP 401/403, Block causes,
-    /// and login pages without escalating or recovering (ADR 0052).
+    /// Clears stored site data for `origin` and performs a tracked uncached
+    /// reload (when `use_reload` is `true`, `Page.reload { ignore_cache: true }`)
+    /// or navigation (when `use_reload` is `false`, `Page.navigate(url)` after
+    /// cache clearance, e.g. when the first-served page mutated its URL with
+    /// `history.replaceState`), invoking `before_navigation` right before the
+    /// navigation command so `SuppressingReloads` stays active throughout
+    /// `Storage.clearDataForOrigin` and transitions to `Refetching` only when
+    /// the single refetch navigation starts. Bounded by `action_deadline` so
+    /// hung subresources or `window.stop()+reload` never hang indefinitely
+    /// (ADR 0052; #1071).
     pub(crate) async fn clear_site_data_and_reload_uncached(
         &self,
         origin: &str,
         url: &str,
-    ) -> Result<Option<goodfetch_protocol::page::PageResponse>, CallError> {
+        use_reload: bool,
+        before_navigation: impl FnOnce(),
+    ) -> Result<Option<ArrivedDocument>, CallError> {
+        let call = Call::Navigation {
+            url: url.to_owned(),
+        };
+        if !origin.is_empty() {
+            self.page
+                .within(
+                    Some(self.page.action_deadline()),
+                    WaitedFor::LOAD,
+                    self.page.command_for(
+                        &goodfetch_cdp::generated::storage::ClearDataForOriginParams {
+                            origin: origin.to_owned(),
+                            storage_types: "all".to_owned(),
+                        },
+                        &call,
+                    ),
+                )
+                .await??;
+        }
+        self.navigate_or_reload_uncached(url, use_reload, "reload", before_navigation)
+            .await
+    }
+
+    /// Restores a refused Wall refetch back to `url` through a full
+    /// cross-document navigation (`Page.reload` when the frame still sits on
+    /// the same base URL, else `Page.navigate`) so the browser destroys the
+    /// refused page's `LocalDOMWindow` and any scheduled reload timers while
+    /// Interception fulfills `url` locally with the first-served document
+    /// (ADR 0052; #1071).
+    pub(crate) async fn restore_document_via_navigation(
+        &self,
+        same_base_url: bool,
+        url: &str,
+    ) -> Result<Option<ArrivedDocument>, CallError> {
+        self.navigate_or_reload_uncached(url, same_base_url, "restore", || {})
+            .await
+    }
+
+    /// Starts an uncached `Page.reload` (when `use_reload` is `true`) or
+    /// `Page.navigate(url)` and follows it until `WaitUntil::Load` or
+    /// `Page.frameStoppedLoading`, bounded by `action_deadline` (ADR 0052; #1071).
+    async fn navigate_or_reload_uncached(
+        &self,
+        url: &str,
+        use_reload: bool,
+        kind: &str,
+        before_navigation: impl FnOnce(),
+    ) -> Result<Option<ArrivedDocument>, CallError> {
         let call = Call::Navigation {
             url: url.to_owned(),
         };
         let mut events = self.navigation_events();
-        if !origin.is_empty() {
-            self.page
-                .command_for(
-                    &goodfetch_cdp::generated::storage::ClearDataForOriginParams {
-                        origin: origin.to_owned(),
-                        storage_types: "all".to_owned(),
-                    },
-                    &call,
-                )
-                .await?;
-        }
+        before_navigation();
         let command = async {
-            self.page
-                .command_for(
-                    &page::ReloadParams {
-                        ignore_cache: Some(true),
-                        script_to_evaluate_on_load: None,
-                        loader_id: None,
-                    },
-                    &call,
-                )
-                .await?;
-            Ok(Ok(Some(Expected::FirstStarted)))
+            if use_reload {
+                self.page
+                    .command_for(
+                        &page::ReloadParams {
+                            ignore_cache: Some(true),
+                            script_to_evaluate_on_load: None,
+                            loader_id: None,
+                        },
+                        &call,
+                    )
+                    .await?;
+                self.page.cross_document_navigation_started();
+                Ok(Ok(Some(Expected::FirstStarted)))
+            } else {
+                let answer = self
+                    .page
+                    .command_for(
+                        &page::NavigateParams {
+                            url: url.to_owned(),
+                            referrer: None,
+                            transition_type: None,
+                            frame_id: None,
+                            referrer_policy: None,
+                        },
+                        &call,
+                    )
+                    .await?;
+                let outcome = navigated(url, answer, false);
+                if matches!(outcome, Ok(Some(_))) {
+                    self.page.cross_document_navigation_started();
+                }
+                Ok(outcome)
+            }
         };
-        match self
-            .follow(command, &mut events.0, &call, WaitUntil::Load, &|| false)
-            .await?
+        match Box::pin(self.page.within(
+            Some(self.page.action_deadline()),
+            WaitedFor::LOAD,
+            self.follow_with(
+                Navigation::of(self.page.main_frame().clone()).finish_on_stopped(),
+                command,
+                &mut events.0,
+                &call,
+                WaitUntil::Load,
+                &|| false,
+            ),
+        ))
+        .await??
         {
-            Ok(Arrived::Document(doc)) => Ok(doc.map(|doc| doc.response)),
+            Ok(Arrived::Document(doc)) => Ok(doc.map(|doc| *doc)),
             Ok(Arrived::Download { .. }) => Ok(None),
             Err(ended) => Err(CallError::new(
                 &goodfetch_protocol::page::NAVIGATION_FAILED,
-                format!("wall refetch reload of `{url}` did not finish ({ended:?})"),
+                format!("wall refetch {kind} of `{url}` did not finish ({ended:?})"),
                 &goodfetch_protocol::page::NavigationFailedDetails {
                     url: Some(url.to_owned()),
                     error: Some(format!("{ended:?}")),
                 },
             )),
         }
+    }
+
+    /// Replaces the main frame's document HTML directly via
+    /// `Page.setDocumentContent`, used as a fallback if navigation-backed
+    /// restore of a refused Wall refetch cannot run (ADR 0052; #1071).
+    pub(crate) async fn set_document_content(&self, html: &str) -> Result<(), CallError> {
+        let call = Call::Navigation {
+            url: "about:blank".to_owned(),
+        };
+        self.page
+            .command_for(
+                &page::SetDocumentContentParams {
+                    frame_id: self.page.main_frame().clone(),
+                    html: html.to_owned(),
+                },
+                &call,
+            )
+            .await
+            .map(drop)
     }
 
     /// Follows the navigation `command` starts through the page's `events`,
@@ -214,7 +310,26 @@ impl CdpPage {
         wait_until: WaitUntil,
         superseded: impl Fn() -> bool,
     ) -> Result<Result<Arrived, Ended>, CallError> {
-        let mut navigation = Navigation::of(self.page.main_frame().clone());
+        self.follow_with(
+            Navigation::of(self.page.main_frame().clone()),
+            command,
+            events,
+            call,
+            wait_until,
+            superseded,
+        )
+        .await
+    }
+
+    async fn follow_with(
+        &self,
+        mut navigation: Navigation,
+        command: impl Future<Output = Result<Result<Option<Expected>, Ended>, CallError>>,
+        events: &mut Subscription,
+        call: &Call,
+        wait_until: WaitUntil,
+        superseded: impl Fn() -> bool,
+    ) -> Result<Result<Arrived, Ended>, CallError> {
         let command = self.page.after_events(command);
         let (outcome, expected) = match navigation
             .follow(command, events, wait_until, &superseded)

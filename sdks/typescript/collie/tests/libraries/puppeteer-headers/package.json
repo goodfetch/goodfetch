@@ -1,0 +1,21 @@
+{
+  "name": "@goodfetch/collie-lending-puppeteer-headers-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned Puppeteer (top-level headers) test package for lendToPuppeteer conformance tests (ADR 0089; issue 1325).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@goodfetch/collie": "workspace:*",
+    "@goodfetch/test-support": "workspace:*",
+    "@types/node": "catalog:",
+    "puppeteer-core": "25.9.0",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

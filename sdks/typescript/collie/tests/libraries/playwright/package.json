@@ -1,0 +1,21 @@
+{
+  "name": "@goodfetch/collie-lending-playwright-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned Playwright test package for lendToPlaywright conformance tests (ADR 0089; issue 1325).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@goodfetch/collie": "workspace:*",
+    "@goodfetch/test-support": "workspace:*",
+    "@types/node": "catalog:",
+    "playwright": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

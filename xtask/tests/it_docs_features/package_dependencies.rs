@@ -108,3 +108,42 @@ fn the_smoke_scripts_package_is_of_no_product_and_passes() {
     assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
     assert_eq!(outcome.code, 0);
 }
+
+/// Covers: story:11-139
+#[rstest]
+#[case::client_on_playwright(
+    "sdks/typescript/collie-client/package.json",
+    "@goodfetch/collie-client",
+    "playwright"
+)]
+#[case::collie_on_puppeteer(
+    "sdks/typescript/collie/package.json",
+    "@goodfetch/collie",
+    "puppeteer-core"
+)]
+#[case::foxhound_on_puppeteer(
+    "sdks/typescript/foxhound/package.json",
+    "@goodfetch/foxhound",
+    "puppeteer"
+)]
+fn sdk_depending_on_playwright_or_puppeteer_fails(
+    #[case] relative: &str,
+    #[case] package: &str,
+    #[case] forbidden: &str,
+) {
+    let workspace = Workspace::from_fixture("package-dependencies");
+    let manifest = format!(
+        "{{\n  \"name\": \"{package}\",\n  \"version\": \"0.0.0\",\n  \"dependencies\": {{\n    \"{forbidden}\": \"1.0.0\"\n  }}\n}}\n"
+    );
+    workspace.write(relative, manifest.as_bytes());
+
+    let outcome = workspace.xtask(&["package-dependencies"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("sdk-depends-on-automation-library", package)],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}

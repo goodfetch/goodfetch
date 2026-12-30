@@ -2457,16 +2457,20 @@ where
                     ));
                 }
             } else if session_id.is_none() {
-                record_refused(
-                    page,
-                    page_id,
-                    method,
-                    "Target.getTargetInfo at browser level requires a visible targetId",
-                )
-                .await;
-                return Ok(CommandReply::refused(
-                    "Target.getTargetInfo at browser level requires a visible targetId",
-                ));
+                // Playwright's `connectOverCDP` sends browser-level `Target.getTargetInfo`
+                // without `targetId` as a sync barrier right after `Target.setAutoAttach`.
+                // Answer with a scoped synthetic browser TargetInfo so the real browser
+                // target ID and other Sessions are never exposed (ADR 0089).
+                return Ok(CommandReply::Result(json!({
+                    "targetInfo": {
+                        "targetId": format!("lent-browser:{}", page_id.0),
+                        "type": "browser",
+                        "title": "",
+                        "url": "",
+                        "attached": true,
+                        "canAccessOpener": false,
+                    }
+                })));
             }
             Ok(call_raw_cdp(driver, session_id, method, params).await)
         }

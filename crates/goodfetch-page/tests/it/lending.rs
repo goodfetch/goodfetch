@@ -3865,3 +3865,111 @@ fn lending_stalled_tcp_reader_does_not_hang_teardown_or_lease_cut() {
     });
     fake.shutdown();
 }
+
+/// Playwright's `connectOverCDP` sends browser-level `Target.getTargetInfo`
+/// without a `targetId` as a sync barrier right after `Target.setAutoAttach`.
+/// The lending endpoint answers with a scoped synthetic `type: "browser"`
+/// `TargetInfo` (never exposing the real browser target ID or other Sessions),
+/// refuses attaching to that synthetic ID, and still refuses outside target IDs
+/// (ADR 0089; issue #1325).
+///
+/// Covers: story:11-139
+#[test]
+fn lending_browser_level_get_target_info_returns_scoped_browser_info_for_playwright() {
+    const RUN: &str = "run-lend-browser-target-info";
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().expect("temp home");
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let eid = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut ws = ws_connect(&url, Some(&auth), None)
+                .await
+                .expect("authenticated lending connection succeeds");
+
+            // Browser-level Target.getTargetInfo with no targetId succeeds with a scoped synthetic browser info.
+            let (browser_info, _) =
+                ws_send_and_recv(&mut ws, 200, "Target.getTargetInfo", None, json!({})).await;
+            assert_eq!(
+                browser_info["result"]["targetInfo"]["type"],
+                json!("browser"),
+                "expected scoped browser TargetInfo: {browser_info}"
+            );
+            let synthetic_tid = browser_info["result"]["targetInfo"]["targetId"]
+                .as_str()
+                .expect("synthetic browser targetId")
+                .to_owned();
+            assert_eq!(synthetic_tid, format!("lent-browser:{page1_id}"));
+
+            // Attaching to that synthetic browser targetId is still refused.
+            let (attach_refused, _) = ws_send_and_recv(
+                &mut ws,
+                201,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": synthetic_tid, "flatten": true }),
+            )
+            .await;
+            assert!(
+                attach_refused["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cdp_command_refused"),
+                "attaching to synthetic browser targetId must be refused: {attach_refused}"
+            );
+
+            // Querying an outside targetId is still refused.
+            let (outside_refused, _) = ws_send_and_recv(
+                &mut ws,
+                202,
+                "Target.getTargetInfo",
+                None,
+                json!({ "targetId": "outside-target-999" }),
+            )
+            .await;
+            assert!(
+                outside_refused["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cdp_command_refused"),
+                "outside targetId must be refused: {outside_refused}"
+            );
+
+            let _ = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid }))
+                .await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let (ended, ()) = tokio::join!(
+            eng.run_attached(Network::InMemory(network), dependencies(home.path())),
+            driver
+        );
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}

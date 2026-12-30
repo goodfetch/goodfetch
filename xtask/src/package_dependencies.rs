@@ -30,6 +30,18 @@ use crate::tree;
 /// The folders whose packages the rule covers.
 const ROOTS: [&str; 3] = ["sdks", "adapters", "integrations"];
 
+/// Third-party automation libraries that no SDK package may depend on (ADR 0089;
+/// G7): callers pass their own library object to the lending helpers instead.
+const FORBIDDEN_SDK_AUTOMATION_NPM: [&str; 5] = [
+    "playwright",
+    "playwright-core",
+    "@playwright/test",
+    "puppeteer",
+    "puppeteer-core",
+];
+
+const FORBIDDEN_SDK_AUTOMATION_PYPI: [&str; 2] = ["playwright", "browser-use"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     /// The Collie client package both Products' SDKs build on.
@@ -157,7 +169,19 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         .map(|package| (&package.declared.name, package.side))
         .collect();
     for package in &packages {
+        let is_sdk = package.manifest.starts_with("sdks/");
         for dependency in &package.declared.dependencies {
+            if is_sdk && is_forbidden_sdk_automation(dependency) {
+                findings.push(Finding::new(
+                    "sdk-depends-on-automation-library",
+                    &package.declared.name.text,
+                    format!(
+                        "{} depends on `{}`, against ADR 0089's rule that no SDK depends on Playwright, Puppeteer or Browser Use",
+                        package.manifest, dependency.text
+                    ),
+                ));
+                continue;
+            }
             let Some(&target) = sides.get(dependency) else {
                 continue;
             };
@@ -227,6 +251,15 @@ fn requirement_name(requirement: &str) -> &str {
         .find(|character: char| !(character.is_ascii_alphanumeric() || "-_.".contains(character)))
         .unwrap_or(requirement.len());
     requirement[..end].trim()
+}
+
+/// Whether `dependency` is a third-party browser automation library that no
+/// SDK package may carry in its shipped dependencies (ADR 0089).
+fn is_forbidden_sdk_automation(dependency: &Name) -> bool {
+    match dependency.registry {
+        Registry::Npm => FORBIDDEN_SDK_AUTOMATION_NPM.contains(&dependency.text.as_str()),
+        Registry::PyPi => FORBIDDEN_SDK_AUTOMATION_PYPI.contains(&dependency.text.as_str()),
+    }
 }
 
 /// The Product a manifest's folder gives it.

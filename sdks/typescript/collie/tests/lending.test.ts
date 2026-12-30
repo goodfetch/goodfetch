@@ -11,6 +11,9 @@
 //   attaches with the header token (never in the URL), sees only the lent
 //   page's Session, drives a Proving ground page, verifies `session_reserved`,
 //   and observes `closed`, `page_closed`, and `run_ended` close reasons.
+import { readFileSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import {
   AttachEndedError,
@@ -20,6 +23,8 @@ import {
   RefusedError,
   SessionReservedError,
   UnavailableError,
+  lendToPlaywright,
+  lendToPuppeteer,
 } from "@goodfetch/collie";
 import {
   type ClientCaseRecord,
@@ -313,6 +318,69 @@ describe("Page lending (`page.lend()`) conformance", { tags: ["hermetic"] }, () 
       await clientCase.check("the Exposed Daemon played the identical script through", () =>
         expect(exposedExit).toMatchObject({ code: 0 }),
       );
+    },
+  );
+
+  test(
+    "neither SDK package depends on Playwright or Puppeteer, conformance lists both helpers, and the release-notes template states their ranges",
+    { tags: ["story:11-139"] },
+    () => {
+      const repoRoot = resolvePath(fileURLToPath(new URL("../../../..", import.meta.url)));
+      const sdkManifests = [
+        "sdks/typescript/collie-client/package.json",
+        "sdks/typescript/collie/package.json",
+        "sdks/typescript/foxhound/package.json",
+      ];
+      const forbiddenDeps = [
+        "playwright",
+        "playwright-core",
+        "@playwright/test",
+        "puppeteer",
+        "puppeteer-core",
+      ];
+      const depSections = [
+        "dependencies",
+        "peerDependencies",
+        "optionalDependencies",
+        "devDependencies",
+      ];
+
+      expect(typeof lendToPlaywright).toBe("function");
+      expect(typeof lendToPuppeteer).toBe("function");
+
+      for (const relativePath of sdkManifests) {
+        const parsed: unknown = JSON.parse(readFileSync(join(repoRoot, relativePath), "utf8"));
+        expect(typeof parsed === "object" && parsed !== null).toBe(true);
+        for (const section of depSections) {
+          const table: unknown =
+            typeof parsed === "object" && parsed !== null
+              ? Reflect.get(parsed, section)
+              : undefined;
+          if (typeof table !== "object" || table === null) continue;
+          const keys = Object.keys(table);
+          for (const dep of forbiddenDeps) {
+            expect(keys, `${relativePath} ${section} must not depend on ${dep}`).not.toContain(dep);
+          }
+        }
+      }
+
+      const casesToml = readFileSync(
+        join(repoRoot, "conformance", "clients", "cases.toml"),
+        "utf8",
+      );
+      expect(casesToml).toContain('name = "lending"');
+      expect(casesToml).toContain('id = "lend-to-playwright"');
+      expect(casesToml).toContain('id = "lend-to-puppeteer"');
+
+      const releaseNotesTemplate = readFileSync(
+        join(repoRoot, "docs", "release-notes-template.md"),
+        "utf8",
+      );
+      expect(releaseNotesTemplate).toContain("lendToPlaywright");
+      expect(releaseNotesTemplate).toContain("lendToPuppeteer");
+      expect(releaseNotesTemplate).toContain("1.60.0");
+      expect(releaseNotesTemplate).toContain("noDefaults: true");
+      expect(releaseNotesTemplate).toContain("defaultViewport: null");
     },
   );
 });

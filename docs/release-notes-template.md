@@ -35,3 +35,12 @@ Each framework adapter declares the framework's current major at its first publi
 | Foxhound | `goodfetch-foxhound-langchain` | PyPI | `langchain-core` | `>=1.0.0,<2` |
 | Foxhound | `@goodfetch/foxhound-mastra` | npm | `@mastra/core` | `^1.0.0` |
 | Foxhound | `goodfetch-foxhound-llamaindex` | PyPI | `llama-index-core` | `>=0.12.0,<1` |
+
+## Supported lending library ranges
+
+Each lending helper takes the caller's own automation library object, so no SDK package depends on Playwright or Puppeteer (ADR 0089). Each range's floor is the oldest release carrying the options the helper sets (`noDefaults` arrived in Playwright `1.60.0`; Puppeteer's helper sends the attach token via `wsOptions.headers` from `25.10.0` and falls back to top-level `headers` on earlier versions).
+
+| Library | Ecosystem | Helper | Supported range | Safe connect options |
+| --- | --- | --- | --- | --- |
+| Playwright | npm | `lendToPlaywright` | `>=1.60.0` | `noDefaults: true` |
+| Puppeteer | npm | `lendToPuppeteer` | `>=25.0.0` | `defaultViewport: null` |

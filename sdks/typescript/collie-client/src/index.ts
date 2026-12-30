@@ -88,6 +88,19 @@ export {
 } from "./schedules.ts";
 export { Response } from "./response.ts";
 export { CDPEndpoint } from "./cdp-endpoint.ts";
+export {
+  lendToPlaywright,
+  lendToPuppeteer,
+  type LendHelperOptions,
+  type PlaywrightBrowser,
+  type PlaywrightBrowserContext,
+  type PlaywrightChromium,
+  type PuppeteerBrowser,
+  type PuppeteerConnectOptions,
+  type PuppeteerLauncher,
+  type PuppeteerLegacyConnectOptions,
+  type PuppeteerWsConnectOptions,
+} from "./lending.ts";
 export type { JSONObject, JSONValue } from "./json.ts";
 export type {
   JSONSchema,

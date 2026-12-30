@@ -1412,7 +1412,7 @@ covers = ["story:11-133", "error:run_moved", "error:lead_unreachable"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-typescript = ["daemon"], sdk-python = ["daemon"], sdk-rust = ["daemon"] }
 
-# Page lending (`page.lend()`, ADR 0089; issue 1323):
+# Page lending (`page.lend()`, `lendToPlaywright`, `lendToPuppeteer`, ADR 0089; issues 1323, 1325):
 # - `page-lend-endpoint`: played by the Scripted engine in TypeScript and Python
 #   (asyncio, Trio and sync), attached and through a local socket Daemon and an
 #   Exposed WebSocket Daemon, and in Rust's client crate over both Daemons (async
@@ -1428,6 +1428,16 @@ modes = { sdk-typescript = ["daemon"], sdk-python = ["daemon"], sdk-rust = ["dae
 #   the raw client drives a Proving ground form and Collie observes the change,
 #   `Browser.close` releases the Session, and `closed` / `page_closed` /
 #   `run_ended` cut the WebSocket with Policy (1008).
+# - `lend-to-playwright`: connects a pinned Playwright `chromium` via
+#   `lendToPlaywright(page, chromium)` with `noDefaults: true`, drives a lent
+#   Proving ground page, and verifies closing ends the attach without closing
+#   the browser or Collie's page.
+# - `lend-to-puppeteer`: connects pinned Puppeteer launchers via
+#   `lendToPuppeteer(page, puppeteer)` with `defaultViewport: null`, sending
+#   the attach token via `wsOptions.headers` when accepted and top-level
+#   `headers` otherwise (two pinned versions), drives a lent Proving ground
+#   page, and verifies closing ends the attach without closing the browser or
+#   Collie's page.
 [[capability]]
 name = "lending"
 
@@ -1462,3 +1472,23 @@ covers = [
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = ["linked"] }
+
+[[capability.case]]
+id = "lend-to-playwright"
+covers = [
+  "story:11-139",
+  "operation:page.lend",
+  "operation:cdp_endpoint.close",
+]
+surfaces = ["sdk-typescript"]
+modes = { sdk-typescript = ["attached"] }
+
+[[capability.case]]
+id = "lend-to-puppeteer"
+covers = [
+  "story:11-139",
+  "operation:page.lend",
+  "operation:cdp_endpoint.close",
+]
+surfaces = ["sdk-typescript"]
+modes = { sdk-typescript = ["attached"] }

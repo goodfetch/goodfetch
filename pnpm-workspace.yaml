@@ -12,6 +12,10 @@ packages:
   # The library Foxhound's tests use (story 11-180), a package of its own so
   # that pnpm reads its peer dependency on the Collie client package.
   - sdks/typescript/foxhound/tests/libraries/*
+  # Pinned third-party automation libraries (Playwright, Puppeteer) for Collie's
+  # lending helper conformance tests so no SDK package depends on them (ADR 0089;
+  # story 11-139).
+  - sdks/typescript/collie/tests/libraries/*
 
 overrides:
   # The Allure report (`allure`, its `@allurereport/core` and `ci`) takes

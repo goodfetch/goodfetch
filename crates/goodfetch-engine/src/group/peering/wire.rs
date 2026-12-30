@@ -239,43 +239,91 @@ async fn connect_tls(
         .map_err(|error| unreachable(target, peer_address, &error))
 }
 
-async fn ask_target<T: DeserializeOwned>(
-    dial: &PeerDial<'_>,
-    method: &str,
-    params: &impl Serialize,
-) -> Result<T, CallError> {
-    let asked = async {
-        let mut stream = connect_tls(
-            dial.target,
-            dial.kept,
-            dial.peer_name,
-            dial.peer_address,
-            dial.clock,
+/// Which phases of a single-request peer exchange [`PeerDial::timeout`] bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeoutScope {
+    /// Bounds dialing, request write, reply read, and clean shutdown (control RPCs).
+    FullExchange,
+    /// Bounds only dialing and request write; reply awaits remote completion,
+    /// peer EOF, or caller cancellation (`group.rpc.forward`).
+    OpeningOnly,
+}
+
+impl PeerDial<'_> {
+    async fn connect(&self) -> Result<tokio_rustls::client::TlsStream<PeerStream>, CallError> {
+        connect_tls(
+            self.target,
+            self.kept,
+            self.peer_name,
+            self.peer_address,
+            self.clock,
         )
-        .await?;
-        let answered = match dial.target {
-            DialTarget::LeadDaemon => {
-                ask_on(
-                    DialTarget::LeadDaemon,
-                    &mut stream,
-                    dial.peer_address,
-                    method,
-                    params,
-                )
-                .await?
+        .await
+    }
+
+    async fn with_timeout<T>(
+        &self,
+        work: impl Future<Output = Result<T, CallError>>,
+    ) -> Result<T, CallError> {
+        tokio::select! {
+            result = work => result,
+            () = self.clock.sleep(self.timeout) => {
+                Err(unreachable(self.target, self.peer_address, "it gave no answer in time"))
             }
-            DialTarget::GroupMember => ask(&mut stream, dial.peer_address, method, params).await?,
-        };
-        if let Err(error) = stream.shutdown().await {
-            tracing::debug!(%error, "a peer link did not close cleanly");
         }
-        Ok(answered)
-    };
-    tokio::select! {
-        asked = asked => asked,
-        () = dial.clock.sleep(dial.timeout) => {
-            Err(unreachable(dial.target, dial.peer_address, "it gave no answer in time"))
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        scope: TimeoutScope,
+        method: &str,
+        params: &impl Serialize,
+    ) -> Result<T, CallError> {
+        match scope {
+            TimeoutScope::FullExchange => {
+                self.with_timeout(async {
+                    let mut stream = self.connect().await?;
+                    let answered = match self.target {
+                        DialTarget::LeadDaemon => {
+                            ask_on(
+                                DialTarget::LeadDaemon,
+                                &mut stream,
+                                self.peer_address,
+                                method,
+                                params,
+                            )
+                            .await?
+                        }
+                        DialTarget::GroupMember => {
+                            ask(&mut stream, self.peer_address, method, params).await?
+                        }
+                    };
+                    shutdown_peer(&mut stream).await;
+                    Ok(answered)
+                })
+                .await
+            }
+            TimeoutScope::OpeningOnly => {
+                let mut stream = self
+                    .with_timeout(async {
+                        let mut stream = self.connect().await?;
+                        send_request(self.target, &mut stream, self.peer_address, method, params)
+                            .await?;
+                        Ok(stream)
+                    })
+                    .await?;
+                let answered =
+                    read_reply(self.target, &mut stream, self.peer_address, method).await?;
+                shutdown_peer(&mut stream).await;
+                Ok(answered)
+            }
         }
+    }
+}
+
+async fn shutdown_peer(stream: &mut tokio_rustls::client::TlsStream<PeerStream>) {
+    if let Err(error) = stream.shutdown().await {
+        tracing::debug!(%error, "a peer link did not close cleanly");
     }
 }
 
@@ -297,15 +345,16 @@ pub(super) async fn ask_peer<T: DeserializeOwned>(
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
-    let dial = PeerDial {
+    PeerDial {
         target: DialTarget::GroupMember,
         kept,
         peer_name,
         peer_address,
         clock,
         timeout,
-    };
-    ask_target(&dial, method, params).await
+    }
+    .exchange(TimeoutScope::FullExchange, method, params)
+    .await
 }
 
 /// Forwards a unary request `method` with `params` to the Group member
@@ -330,40 +379,16 @@ pub(super) async fn forward_peer<T: DeserializeOwned>(
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
-    let opened = async {
-        let mut stream = connect_tls(
-            DialTarget::GroupMember,
-            kept,
-            peer_name,
-            peer_address,
-            clock,
-        )
-        .await?;
-        send_request(
-            DialTarget::GroupMember,
-            &mut stream,
-            peer_address,
-            method,
-            params,
-        )
-        .await?;
-        Ok::<_, CallError>(stream)
-    };
-    let mut stream = tokio::select! {
-        opened = opened => opened?,
-        () = clock.sleep(opening_timeout) => {
-            return Err(unreachable(
-                DialTarget::GroupMember,
-                peer_address,
-                "it gave no answer in time",
-            ));
-        }
-    };
-    let answered = read_reply(DialTarget::GroupMember, &mut stream, peer_address, method).await?;
-    if let Err(error) = stream.shutdown().await {
-        tracing::debug!(%error, "a peer link did not close cleanly");
+    PeerDial {
+        target: DialTarget::GroupMember,
+        kept,
+        peer_name,
+        peer_address,
+        clock,
+        timeout: opening_timeout,
     }
-    Ok(answered)
+    .exchange(TimeoutScope::OpeningOnly, method, params)
+    .await
 }
 
 /// Sends the Lead Daemon of the Group member `kept` the one request
@@ -382,15 +407,16 @@ pub(super) async fn ask_lead<T: DeserializeOwned>(
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
-    let dial = PeerDial {
+    PeerDial {
         target: DialTarget::LeadDaemon,
         kept,
         peer_name: &kept.lead_name,
         peer_address: &kept.lead_address,
         clock,
         timeout,
-    };
-    ask_target(&dial, method, params).await
+    }
+    .exchange(TimeoutScope::FullExchange, method, params)
+    .await
 }
 
 /// Resolves the peer opening timeout from `home`'s machine settings for

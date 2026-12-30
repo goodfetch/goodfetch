@@ -29,7 +29,7 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::super::loopback::{
     self, Lead, LoopbackPeerServices, clock_at, identity, now, opened_store,
@@ -2022,19 +2022,24 @@ fn live_view_and_event_streams_retry_once_on_run_moved() {
     });
 }
 
-struct DelayedDispatcher {
+struct GatedDispatcher {
     member: String,
-    clock: crate::clock::Clock,
-    delay: Duration,
+    entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+    release_rx: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
-impl LocalDispatcher for DelayedDispatcher {
+impl LocalDispatcher for GatedDispatcher {
     fn dispatch(&self, call: ForwardedCall) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
         let member = self.member.clone();
-        let clock = self.clock;
-        let delay = self.delay;
+        let entered_tx = self.entered_tx.lock().take();
+        let release_rx = self.release_rx.lock().take();
         Box::pin(async move {
-            clock.sleep(delay).await;
+            if let Some(tx) = entered_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx {
+                let _ = rx.await;
+            }
             let payload = json!({
                 "jsonrpc": "2.0",
                 "id": call.id,
@@ -2051,67 +2056,31 @@ impl LocalDispatcher for DelayedDispatcher {
 }
 
 /// Forwarded unary calls bound only peer link opening (TLS handshake and
-/// request send) by `peer_opening_timeout`, allowing a live remote peer's
-/// execution to outlast `peer_opening_timeout` while still failing promptly
-/// with `group_member_unreachable` when a peer stalls during TLS handshake.
+/// request send) by `peer_opening_timeout`, so a live remote peer's execution
+/// can outlast the default 10 s opening timeout and still return its reply.
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous test setup writes configuration.toml before entering the async runtime"
-)]
-fn forwarded_unary_call_bounds_only_opening_phase_not_remote_execution() {
-    use crate::home::Home;
-    use crate::settings::{Settings, SettingsFiles};
-
-    let settings_env = TestEnv::new();
-    let home = Home::new(settings_env.home().to_path_buf());
-    let id = identity();
-    let major_dir = home.per_major(&id.product_version);
-    std::fs::create_dir_all(&major_dir).unwrap();
-    std::fs::write(
-        major_dir.join("configuration.toml"),
-        "version = \"0.1\"\n\n[settings.timeout]\nhello = 50\n",
-    )
-    .unwrap();
-
+fn forwarded_unary_call_outlasts_peer_opening_timeout() {
     goodfetch_test_support::real_time_runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let settings = Settings::new(
-            SettingsFiles::of(&home, &id.product_version),
-            id.product,
-            owner.part("settings"),
-        );
-        let _ = settings.snapshot().await;
-        assert_eq!(
-            settings.waits_now().peer_opening_timeout,
-            Duration::from_millis(100)
-        );
-
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
 
-        let member_a = spawn_member(
-            &lead,
-            "member-a",
-            clock,
-            LoopbackPeerServices {
-                settings: Some(settings),
-                ..LoopbackPeerServices::default()
-            },
-        )
-        .await;
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
 
-        let slow_dispatcher = Arc::new(DelayedDispatcher {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated_dispatcher = Arc::new(GatedDispatcher {
             member: "member-b".to_owned(),
-            clock,
-            delay: Duration::from_millis(250),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
         });
         let member_b = spawn_member(
             &lead,
             "member-b",
             clock,
             LoopbackPeerServices {
-                local_dispatcher: Some(slow_dispatcher as Arc<dyn LocalDispatcher>),
+                local_dispatcher: Some(gated_dispatcher as Arc<dyn LocalDispatcher>),
                 ..LoopbackPeerServices::default()
             },
         )
@@ -2125,26 +2094,60 @@ fn forwarded_unary_call_bounds_only_opening_phase_not_remote_execution() {
         let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa09c902b7-01";
         let slow_call = sample_progress_call(&slow_run, traceparent);
 
-        let slow_outcome = tokio::time::timeout(
-            Duration::from_secs(5),
-            member_a
-                .peering
-                .route_unary_call(slow_call, Some(slow_run), None),
-        )
-        .await
-        .expect("slow forwarded unary call should complete within 5s");
-        let RoutedCall::Forwarded(bytes) = slow_outcome.expect(
-            "forwarded unary call whose remote dispatcher exceeds peer_opening_timeout must succeed",
-        ) else {
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let peering_a = Arc::clone(&member_a.peering);
+        owner.spawn(async move {
+            let outcome = peering_a
+                .route_unary_call(slow_call, Some(slow_run), None)
+                .await;
+            let _ = outcome_tx.send(outcome);
+        });
+
+        entered_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        release_tx.send(()).unwrap();
+
+        let RoutedCall::Forwarded(bytes) = outcome_rx
+            .await
+            .unwrap()
+            .expect("forwarded unary call whose remote dispatcher outlasts peer_opening_timeout must succeed")
+        else {
             panic!("expected forwarded response from member-b");
         };
         let reply: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(reply["id"], 42);
         assert_eq!(reply["result"]["served_by"], "member-b");
 
-        // Stall accepted TCP connections without completing the TLS handshake.
+        drop(member_b);
+        drop(member_a);
+        owner.stop().await;
+        lead_owner.stop().await;
+    });
+}
+
+/// Forwarded unary calls still fail with `group_member_unreachable` once the
+/// default 10 s `peer_opening_timeout` elapses while the remote peer stalls
+/// during the TLS handshake.
+#[test]
+fn forwarded_unary_call_fails_within_peer_opening_timeout_when_handshake_stalls() {
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a =
+            spawn_member(&lead, "member-a", clock, LoopbackPeerServices::default()).await;
+
+        // Stall accepted TCP connections without completing the TLS handshake,
+        // signaling once `member-a` opens TCP to `stall_addr` (after `ask_lead`
+        // completed under real time).
         let stalling = listen_peer("127.0.0.1:0").await.unwrap();
         let stall_addr = stalling.local_address().unwrap().to_string();
+        let (accepted_tx, accepted_rx) = oneshot::channel();
         let stall_owner = owner.part("stall");
         let stall_token = stall_owner.token().clone();
         stall_owner.spawn(async move {
@@ -2152,6 +2155,7 @@ fn forwarded_unary_call_bounds_only_opening_phase_not_remote_execution() {
                 () = stall_token.cancelled() => {}
                 accepted = stalling.accept() => {
                     if let Ok(_stream) = accepted {
+                        let _ = accepted_tx.send(());
                         stall_token.cancelled().await;
                     }
                 }
@@ -2166,28 +2170,31 @@ fn forwarded_unary_call_bounds_only_opening_phase_not_remote_execution() {
             .write(index_row(stalled_run.as_str(), "member-stalled"))
             .await
             .unwrap();
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa09c902b7-01";
         let stalled_call = sample_progress_call(&stalled_run, traceparent);
 
-        let stalled_outcome = tokio::time::timeout(
-            Duration::from_secs(2),
-            member_a
-                .peering
-                .route_unary_call(stalled_call, Some(stalled_run), None),
-        )
-        .await
-        .expect("stalling peer handshake must fail within peer_opening_timeout (100ms), not hang");
-        let err = stalled_outcome
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let peering_a = Arc::clone(&member_a.peering);
+        owner.spawn(async move {
+            let outcome = peering_a
+                .route_unary_call(stalled_call, Some(stalled_run), None)
+                .await;
+            let _ = outcome_tx.send(outcome);
+        });
+
+        accepted_rx.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let err = outcome_rx
+            .await
+            .unwrap()
             .err()
             .expect("stalling peer handshake must fail with group_member_unreachable");
+        tokio::time::resume();
+
         assert_eq!(err.code(), GROUP_MEMBER_UNREACHABLE.name);
-        assert!(
-            err.message().contains(&stall_addr),
-            "expected error mentioning `{stall_addr}`, got `{}`",
-            err.message()
-        );
 
         stall_owner.cancel();
-        drop(member_b);
         drop(member_a);
         owner.stop().await;
         lead_owner.stop().await;

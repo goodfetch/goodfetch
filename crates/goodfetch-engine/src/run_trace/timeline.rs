@@ -331,9 +331,7 @@ pub(crate) fn normalize_gaps(mut gaps: Vec<TraceGap>) -> Vec<TraceGap> {
                 if gap.to_seq <= prev.to_seq {
                     prev.dropped_entries = max_opt(prev.dropped_entries, gap.dropped_entries);
                     prev.evicted_bytes = max_opt(prev.evicted_bytes, gap.evicted_bytes);
-                    if gap.recorded_at.is_some() {
-                        prev.recorded_at = gap.recorded_at;
-                    }
+                    prev.recorded_at = prev.recorded_at.take().or(gap.recorded_at);
                     continue;
                 }
                 if gap.from_seq == prev.to_seq.saturating_add(1) {

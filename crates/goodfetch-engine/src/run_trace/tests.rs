@@ -3658,3 +3658,894 @@ fn resumed_unstarted_run_enforces_tighter_max_size_on_finalize() {
     );
     assert_eq!(work2.read(Row::RunTraceRunSpawns), 0);
 }
+
+/// R3-B1 (Repro 1A): Same-batch `[Append(Requests, seq=1, written=Some(tx)),
+/// TimelineAppend(seq=2), FlushSegments]` where both hit `/dev/full` must drain
+/// `flush_touched` + `discard_failed` before `stop_on_write_failure_now()` so
+/// `tx` gets `Err` (never a false `Ok(())`) and `WriteFailed(1..=1)` is recorded.
+#[cfg(target_os = "linux")]
+#[test]
+fn flush_segments_entry_drains_failing_ancillary_writes_before_stop() {
+    use goodfetch_protocol::run_trace::TraceGapReason;
+    use std::os::unix::fs::symlink;
+
+    let env = TestEnv::new();
+    let trace_dir = env.folder().join("trace");
+    std::fs::create_dir_all(&trace_dir).unwrap();
+    symlink("/dev/full", env.folder().join(RUN_TRACE_REQUESTS)).unwrap();
+    symlink("/dev/full", trace_dir.join("segment-000001.jsonl")).unwrap();
+
+    let stop_gate = super::StopGate::active();
+    let gap_state = Arc::new(crate::sync::Mutex::new(super::GapState::default()));
+    let mut files = super::Files::new_shared(super::FilesParts {
+        run_folder: env.folder(),
+        work: CountedWork::default(),
+        stop_gate: stop_gate.clone(),
+        gap_state: Arc::clone(&gap_state),
+        max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+        runtime: None,
+        resume: None,
+    });
+    let (req_tx, mut req_rx) = tokio::sync::oneshot::channel();
+    let (seg_tx, mut seg_rx) = tokio::sync::oneshot::channel();
+    let (flush_tx, mut flush_rx) = tokio::sync::oneshot::channel();
+    files.write(vec![
+        super::Entry::Append {
+            log: super::Log::Requests,
+            seq: Some(1),
+            line: b"{\"event\":\"page.request_failed\",\"seq\":1,\"data\":{}}\n".to_vec(),
+            written: Some(req_tx),
+        },
+        super::Entry::TimelineAppend {
+            seq: 2,
+            line: b"{\"seq\":2,\"kind\":\"action\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n"
+                .to_vec(),
+            has_frames: false,
+            written: Some(seg_tx),
+        },
+        super::Entry::FlushSegments { done: flush_tx },
+    ]);
+
+    assert!(
+        req_rx.try_recv().unwrap().is_err(),
+        "Requests append to /dev/full must fail instead of returning false Ok(())"
+    );
+    assert!(seg_rx.try_recv().unwrap().is_err());
+    assert!(flush_rx.try_recv().unwrap().is_err());
+    assert_eq!(stop_gate.info().unwrap().reason, "write_failed");
+    let gaps = gap_state.lock().snapshot();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].reason, TraceGapReason::WriteFailed);
+    assert_eq!((gaps[0].from_seq, gaps[0].to_seq), (1, 1));
+}
+
+/// R3-B1 (Repro 1B): Same-batch `[Append(Requests, seq=1), failing
+/// TimelineAppend(seq=2), FlushSegments]` with a healthy `requests.jsonl` must
+/// flush `seq=1` BEFORE `stop_on_write_failure_now()` so `stopped.json`
+/// counts `requests.jsonl: 1` and `WriteFailed(2..=2)` never collides with step 1.
+#[test]
+fn flush_segments_entry_flushes_healthy_requests_before_write_failed_stop_gap() {
+    use goodfetch_protocol::run_trace::TraceGapReason;
+
+    // Case 1: TimelineAppend fails immediately on open (EISDIR) -> hits `batch.segments_failed` arm.
+    let env = TestEnv::new();
+    let trace_dir = env.folder().join("trace");
+    std::fs::create_dir_all(trace_dir.join("segment-000001.jsonl")).unwrap();
+
+    let stop_gate = super::StopGate::active();
+    let gap_state = Arc::new(crate::sync::Mutex::new(super::GapState::default()));
+    let mut files = super::Files::new_shared(super::FilesParts {
+        run_folder: env.folder(),
+        work: CountedWork::default(),
+        stop_gate: stop_gate.clone(),
+        gap_state: Arc::clone(&gap_state),
+        max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+        runtime: None,
+        resume: None,
+    });
+    let (req_tx, mut req_rx) = tokio::sync::oneshot::channel();
+    let (seg_tx, mut seg_rx) = tokio::sync::oneshot::channel();
+    let (flush_tx, mut flush_rx) = tokio::sync::oneshot::channel();
+    files.write(vec![
+        super::Entry::Append {
+            log: super::Log::Requests,
+            seq: Some(1),
+            line: b"{\"event\":\"page.request_failed\",\"seq\":1,\"data\":{}}\n".to_vec(),
+            written: Some(req_tx),
+        },
+        super::Entry::TimelineAppend {
+            seq: 2,
+            line: b"{\"seq\":2,\"kind\":\"action\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n"
+                .to_vec(),
+            has_frames: false,
+            written: Some(seg_tx),
+        },
+        super::Entry::FlushSegments { done: flush_tx },
+    ]);
+
+    assert!(req_rx.try_recv().unwrap().is_ok());
+    assert!(seg_rx.try_recv().unwrap().is_err());
+    assert!(flush_rx.try_recv().unwrap().is_err());
+    let stopped = stop_gate.info().unwrap();
+    assert_eq!(stopped.reason, "write_failed");
+    assert_eq!(
+        stopped.files.get(RUN_TRACE_REQUESTS),
+        Some(&1),
+        "healthy flushed requests.jsonl must be accounted in stopped.json: {stopped:?}"
+    );
+    let gaps = gap_state.lock().snapshot();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].reason, TraceGapReason::WriteFailed);
+    assert_eq!(
+        (gaps[0].from_seq, gaps[0].to_seq),
+        (2, 2),
+        "WriteFailed stop gap must start at seq 2 (not collide with flushed seq 1): {gaps:?}"
+    );
+
+    // Case 2 (Linux): TimelineAppend buffers into /dev/full and fails during `snapshot_metas()`.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::symlink;
+
+        let env2 = TestEnv::new();
+        let trace_dir2 = env2.folder().join("trace");
+        std::fs::create_dir_all(&trace_dir2).unwrap();
+        symlink("/dev/full", trace_dir2.join("segment-000001.jsonl")).unwrap();
+
+        let stop_gate2 = super::StopGate::active();
+        let gap_state2 = Arc::new(crate::sync::Mutex::new(super::GapState::default()));
+        let mut files2 = super::Files::new_shared(super::FilesParts {
+            run_folder: env2.folder(),
+            work: CountedWork::default(),
+            stop_gate: stop_gate2.clone(),
+            gap_state: Arc::clone(&gap_state2),
+            max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+            clock: crate::clock::Clock::system(),
+            on_stopped: None,
+            on_segment_closed: None,
+            runtime: None,
+            resume: None,
+        });
+        let (req_send, mut req_recv) = tokio::sync::oneshot::channel();
+        let (flush_send, mut flush_recv) = tokio::sync::oneshot::channel();
+        files2.write(vec![
+            super::Entry::Append {
+                log: super::Log::Requests,
+                seq: Some(1),
+                line: b"{\"event\":\"page.request_failed\",\"seq\":1,\"data\":{}}\n".to_vec(),
+                written: Some(req_send),
+            },
+            super::Entry::TimelineAppend {
+                seq: 2,
+                line: b"{\"seq\":2,\"kind\":\"action\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n"
+                    .to_vec(),
+                has_frames: false,
+                written: None,
+            },
+            super::Entry::FlushSegments { done: flush_send },
+        ]);
+
+        assert!(req_recv.try_recv().unwrap().is_ok());
+        assert!(flush_recv.try_recv().unwrap().is_err());
+        let stopped2 = stop_gate2.info().unwrap();
+        assert_eq!(stopped2.reason, "write_failed");
+        assert_eq!(stopped2.files.get(RUN_TRACE_REQUESTS), Some(&1));
+        let gaps2 = gap_state2.lock().snapshot();
+        assert_eq!(gaps2.len(), 1, "{gaps2:?}");
+        assert_eq!(gaps2[0].reason, TraceGapReason::WriteFailed);
+        assert_eq!((gaps2[0].from_seq, gaps2[0].to_seq), (2, 2));
+    }
+}
+
+/// R3-B2: `merge_unreadable_indexed_segments` must reject tampered SQLite
+/// `SegmentMeta.filename` rows (such as `"trace/plan.json"`, path traversal,
+/// mismatched segment IDs, or `segment_id == 0`) so `enforce_cap_on_segments`
+/// never deletes `trace/plan.json`, while canonicalizing valid IDs and
+/// preserving indexed `EISDIR` fail-closed behavior.
+#[test]
+fn merge_unreadable_indexed_segments_rejects_tampered_filenames_and_canonicalizes() {
+    use goodfetch_protocol::home::RUN_TRACE_PLAN;
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let trace_dir = env.folder().join("trace");
+    std::fs::create_dir_all(&trace_dir).unwrap();
+
+    let plan_bytes = b"{\"plan\":\"must-survive\"}\n";
+    std::fs::write(env.folder().join(RUN_TRACE_PLAN), plan_bytes).unwrap();
+    std::fs::write(env.folder().join("run.sqlite"), b"sqlite-placeholder").unwrap();
+
+    let mut rec = super::TimelineRecord::new(TimelineKind::Action);
+    rec.seq = 1;
+    rec.timestamp = "2026-01-01T00:00:00Z".to_owned();
+    rec.name = Some("valid-step".to_owned());
+    let mut seg1_bytes = serde_json::to_vec(&rec).unwrap();
+    seg1_bytes.push(b'\n');
+    std::fs::write(trace_dir.join("segment-000001.jsonl"), &seg1_bytes).unwrap();
+
+    // Inject an indexed EISDIR fault at segment 3 and a decoy file at segment 0.
+    std::fs::create_dir_all(trace_dir.join("segment-000003.jsonl")).unwrap();
+    std::fs::write(trace_dir.join("segment-000000.jsonl"), b"zero-id").unwrap();
+
+    let make_meta = |segment_id: u64, filename: &str| super::SegmentMeta {
+        segment_id,
+        filename: filename.to_owned(),
+        first_seq: 1,
+        last_seq: 1,
+        entry_count: 1,
+        bytes: 4_096,
+        closed: true,
+        has_frames: false,
+    };
+
+    let mut disk = super::segments::scan_disk_segments(env.folder()).segments;
+    super::segments::merge_unreadable_indexed_segments(
+        env.folder(),
+        &mut disk,
+        vec![
+            make_meta(99, RUN_TRACE_PLAN),
+            make_meta(98, "run.sqlite"),
+            make_meta(97, "../run.sqlite"),
+            make_meta(2, "trace/segment-000003.jsonl"),
+            make_meta(0, "trace/segment-000000.jsonl"),
+            make_meta(3, "segment-3.jsonl"),
+        ],
+    );
+
+    let ids: Vec<u64> = disk.iter().map(|s| s.segment_id).collect();
+    assert_eq!(
+        ids,
+        vec![1, 3],
+        "tampered/mismatched/zero-id rows must be rejected: {disk:?}"
+    );
+    assert_eq!(
+        disk[1].filename, "trace/segment-000003.jsonl",
+        "valid unpadded/bare segment filename must be canonicalized: {:?}",
+        disk[1]
+    );
+
+    // Enforce a tiny cap over the merged list: `trace/plan.json` MUST NOT be
+    // deleted, while indexed EISDIR segment 3 STILL fails closed.
+    let mut writer = super::segments::SegmentWriter::new(
+        super::SEGMENT_MAX_BYTES,
+        super::segments::SegmentResumeMode::Preloaded {
+            completed: disk,
+            min_next_segment_id: 4,
+            last_written_seq: 1,
+        },
+    );
+    let cap_result = super::cap::enforce_cap_on_segments(
+        env.folder(),
+        &mut writer,
+        0,
+        1,
+        "2026-01-01T00:00:01Z",
+    );
+    assert_eq!(
+        std::fs::read(env.folder().join(RUN_TRACE_PLAN)).unwrap(),
+        plan_bytes,
+        "trace/plan.json must never be deleted or modified by cap enforcement"
+    );
+    assert!(
+        cap_result.error.is_some(),
+        "indexed EISDIR segment 3 must still fail closed"
+    );
+}
+
+/// R3-B3: Crash-truncated non-zero-byte `segment-*.jsonl` (`entry_count == 0`)
+/// must be counted and reclaimed by `enforce_cap_on_segments` under
+/// `trace.max_size` before evicting valid non-video segments, while preserving
+/// `max_segment_id` monotonicity and indexed `EISDIR` fail-closed faults.
+#[test]
+fn enforce_cap_reclaims_unindexed_truncated_segment_and_preserves_monotonicity() {
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceKeep};
+
+    let truncated_payload = || {
+        let mut bytes =
+            b"{\"seq\":2,\"kind\":\"frame\",\"frame\":{\"content_type\":\"image/jpeg\",\"data_base64\":\""
+                .to_vec();
+        bytes.extend(std::iter::repeat_n(b'A', 10 * 1024));
+        bytes
+    };
+    let make_valid_seg1 = |trace_dir: &std::path::Path| {
+        let mut rec = super::TimelineRecord::new(TimelineKind::Action);
+        rec.seq = 1;
+        rec.timestamp = "2026-01-01T00:00:00Z".to_owned();
+        rec.name = Some("valid-step".to_owned());
+        rec.dom_snapshot = Some(super::StoredArtifact::from_bytes(
+            "application/json",
+            &vec![b'x'; 512],
+        ));
+        let mut bytes = serde_json::to_vec(&rec).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(trace_dir.join("segment-000001.jsonl"), &bytes).unwrap();
+    };
+
+    // Part A: valid seg1 (~1 KiB) + 10 KiB crash-truncated seg2 under max_size = 4096.
+    let env = TestEnv::new();
+    let trace_dir = env.folder().join("trace");
+    std::fs::create_dir_all(&trace_dir).unwrap();
+    make_valid_seg1(&trace_dir);
+    std::fs::write(trace_dir.join("segment-000002.jsonl"), truncated_payload()).unwrap();
+    assert!(super::total_diagnostic_trace_bytes(env.folder()) > 10 * 1024);
+
+    let disk = super::scan_disk_resume_state(env.folder());
+    assert_eq!(disk.segments.len(), 1);
+    assert_eq!(disk.max_segment_id, 2);
+
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: CountedWork::default(),
+        logs_provenance: false,
+        trace_keep: TraceKeep::Always,
+        max_size: 4_096,
+        frame_interval: std::time::Duration::ZERO,
+        initial_seq: disk.max_seq + 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+        on_takeover: None,
+        resume: Some(super::TraceResumeInit {
+            segments: Some(disk.segments),
+            min_next_segment_id: disk.max_segment_id + 1,
+            last_written_seq: disk.max_seq,
+            ancillary_bytes: Some(disk.ancillary_bytes),
+            prior_gaps: Vec::new(),
+            prior_stopped: None,
+            had_takeover: false,
+            had_effect: false,
+        }),
+    });
+    let (snapshot, err) = goodfetch_test_support::runtime().block_on(async {
+        let res = trace.finalize_for_end_with_partial().await;
+        owner.stop().await;
+        res
+    });
+    assert!(err.is_none(), "unexpected error: {err:?}");
+    assert!(
+        !trace_dir.join("segment-000002.jsonl").exists(),
+        "truncated 10 KiB segment-000002.jsonl must be reclaimed under max_size=4096"
+    );
+    assert!(
+        trace_dir.join("segment-000001.jsonl").exists(),
+        "valid segment-000001.jsonl must survive once truncated tail is reclaimed"
+    );
+    assert_eq!(snapshot.segments.len(), 1);
+    assert_eq!(snapshot.segments[0].segment_id, 1);
+    assert!(
+        super::total_diagnostic_trace_bytes(env.folder()) <= 4_096,
+        "total diagnostic bytes must be <= 4096, got {}",
+        super::total_diagnostic_trace_bytes(env.folder())
+    );
+
+    // Part B: sole 10 KiB truncated segment-000002.jsonl (`completed` empty) under max_size = 4096.
+    let env_sole = TestEnv::new();
+    let trace_dir_sole = env_sole.folder().join("trace");
+    std::fs::create_dir_all(&trace_dir_sole).unwrap();
+    std::fs::write(
+        trace_dir_sole.join("segment-000002.jsonl"),
+        truncated_payload(),
+    )
+    .unwrap();
+    let disk_sole = super::scan_disk_resume_state(env_sole.folder());
+    assert_eq!(disk_sole.segments, Vec::new());
+    assert_eq!(disk_sole.max_segment_id, 2);
+    let owner_sole = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let trace_sole = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner_sole),
+        run_folder: env_sole.folder(),
+        mask: joined(Redaction::On),
+        work: CountedWork::default(),
+        logs_provenance: false,
+        trace_keep: TraceKeep::Always,
+        max_size: 4_096,
+        frame_interval: std::time::Duration::ZERO,
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: None,
+        on_segment_closed: None,
+        on_takeover: None,
+        resume: Some(super::TraceResumeInit {
+            segments: Some(disk_sole.segments),
+            min_next_segment_id: disk_sole.max_segment_id + 1,
+            last_written_seq: disk_sole.max_seq,
+            ancillary_bytes: Some(disk_sole.ancillary_bytes),
+            prior_gaps: Vec::new(),
+            prior_stopped: None,
+            had_takeover: false,
+            had_effect: false,
+        }),
+    });
+    let (_, err_sole) = goodfetch_test_support::runtime().block_on(async {
+        let res = trace_sole.finalize_for_end_with_partial().await;
+        owner_sole.stop().await;
+        res
+    });
+    assert!(err_sole.is_none());
+    assert!(!trace_dir_sole.join("segment-000002.jsonl").exists());
+    assert_eq!(super::total_diagnostic_trace_bytes(env_sole.folder()), 0);
+
+    // Part C: reclaiming truncated segment-000002.jsonl preserves next_segment_id >= 3,
+    // AND indexed EISDIR segment in `completed` still fails closed.
+    let env_mono = TestEnv::new();
+    let trace_dir_mono = env_mono.folder().join("trace");
+    std::fs::create_dir_all(&trace_dir_mono).unwrap();
+    make_valid_seg1(&trace_dir_mono);
+    std::fs::write(
+        trace_dir_mono.join("segment-000002.jsonl"),
+        truncated_payload(),
+    )
+    .unwrap();
+    let disk_mono = super::segments::scan_disk_segments(env_mono.folder());
+    let mut writer = super::segments::SegmentWriter::new(
+        super::SEGMENT_MAX_BYTES,
+        super::segments::SegmentResumeMode::Preloaded {
+            completed: disk_mono.segments,
+            min_next_segment_id: 2,
+            last_written_seq: disk_mono.max_seq,
+        },
+    );
+    let cap_mono = super::cap::enforce_cap_on_segments(
+        env_mono.folder(),
+        &mut writer,
+        0,
+        4_096,
+        "2026-01-01T00:00:00Z",
+    );
+    assert!(cap_mono.error.is_none());
+    assert!(!trace_dir_mono.join("segment-000002.jsonl").exists());
+    let mut made = false;
+    let mut tried = false;
+    writer
+        .append(
+            env_mono.folder(),
+            &CountedWork::default(),
+            &mut made,
+            &mut tried,
+            2,
+            b"{\"seq\":2,\"kind\":\"action\",\"timestamp\":\"2026-01-01T00:00:01Z\"}\n",
+            false,
+        )
+        .unwrap();
+    let metas = writer.snapshot_metas().unwrap();
+    assert_eq!(
+        metas.last().unwrap().segment_id,
+        3,
+        "reclaiming segment-000002.jsonl must preserve max_segment_id monotonicity: {metas:?}"
+    );
+
+    let env_dir = TestEnv::new();
+    let trace_dir_err = env_dir.folder().join("trace");
+    std::fs::create_dir_all(&trace_dir_err).unwrap();
+    make_valid_seg1(&trace_dir_err);
+    std::fs::create_dir_all(trace_dir_err.join("segment-000002.jsonl")).unwrap();
+    let mut completed_dir = super::segments::scan_disk_segments(env_dir.folder()).segments;
+    super::segments::merge_unreadable_indexed_segments(
+        env_dir.folder(),
+        &mut completed_dir,
+        vec![super::SegmentMeta {
+            segment_id: 2,
+            filename: "trace/segment-000002.jsonl".to_owned(),
+            first_seq: 2,
+            last_seq: 2,
+            entry_count: 1,
+            bytes: 10 * 1024,
+            closed: true,
+            has_frames: false,
+        }],
+    );
+    let mut writer_dir = super::segments::SegmentWriter::new(
+        super::SEGMENT_MAX_BYTES,
+        super::segments::SegmentResumeMode::Preloaded {
+            completed: completed_dir,
+            min_next_segment_id: 3,
+            last_written_seq: 2,
+        },
+    );
+    let cap_dir = super::cap::enforce_cap_on_segments(
+        env_dir.folder(),
+        &mut writer_dir,
+        0,
+        4_096,
+        "2026-01-01T00:00:00Z",
+    );
+    assert!(
+        cap_dir.error.is_some(),
+        "indexed EISDIR segment must still fail closed"
+    );
+}
+
+/// R3-N1: Lazy resume (`TraceResumeInit { segments: None, last_written_seq: 0 }`)
+/// must scan/preserve prior disk segments and place stop gaps at `max_seq + 1`
+/// (never `1..=1`) across `finalize_unstarted_for_end`, `StoppingForStorage`,
+/// `finalize_active_for_end` (`batch.any_failed()`), and `stop_entry`.
+#[test]
+fn lazy_resume_initializes_prior_disk_segments_on_all_stop_and_end_paths() {
+    use goodfetch_protocol::run_trace::{TimelineKind, TraceGapReason, TraceKeep};
+
+    let seed_prior_segment = |folder: &std::path::Path| {
+        let trace_dir = folder.join("trace");
+        std::fs::create_dir_all(&trace_dir).unwrap();
+        let mut content = String::new();
+        for seq in 1..=5_u64 {
+            let mut rec = super::TimelineRecord::new(TimelineKind::Action);
+            rec.seq = seq;
+            rec.timestamp = "2026-01-01T00:00:00Z".to_owned();
+            rec.name = Some(format!("step-{seq}"));
+            content.push_str(&serde_json::to_string(&rec).unwrap());
+            content.push('\n');
+        }
+        std::fs::write(trace_dir.join("segment-000001.jsonl"), content).unwrap();
+    };
+    let lazy_trace_init = || super::TraceResumeInit {
+        segments: None,
+        min_next_segment_id: 1,
+        last_written_seq: 0,
+        ancillary_bytes: None,
+        prior_gaps: Vec::new(),
+        prior_stopped: None,
+        had_takeover: false,
+        had_effect: false,
+    };
+
+    // Path 1a: unstarted `finalize_unstarted_for_end` via `StoppingForStorage`.
+    {
+        let env = TestEnv::new();
+        seed_prior_segment(env.folder());
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let trace = RunTrace::new_for_run(super::RunTraceParts {
+            owner: Arc::clone(&owner),
+            run_folder: env.folder(),
+            mask: joined(Redaction::On),
+            work: CountedWork::default(),
+            logs_provenance: false,
+            trace_keep: TraceKeep::Always,
+            max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+            frame_interval: std::time::Duration::ZERO,
+            initial_seq: 1,
+            mirror: None,
+            clock: crate::clock::Clock::system(),
+            on_stopped: None,
+            on_segment_closed: None,
+            on_takeover: None,
+            resume: Some(lazy_trace_init()),
+        });
+        assert!(
+            trace
+                .mark_stopped_for_storage(
+                    &env.folder().join("trace"),
+                    std::time::SystemTime::UNIX_EPOCH,
+                )
+                .is_some()
+        );
+        let (snap, err) = goodfetch_test_support::runtime().block_on(async {
+            let res = trace.finalize_for_end_with_partial().await;
+            owner.stop().await;
+            res
+        });
+        assert!(err.is_none());
+        assert_eq!(
+            snap.segments.len(),
+            1,
+            "unstarted StoppingForStorage must preserve prior segments: {snap:?}"
+        );
+        assert_eq!(snap.segments[0].segment_id, 1);
+        assert!(
+            snap.gaps.iter().any(|g| {
+                g.reason == TraceGapReason::CriticalStorage && g.from_seq == 6 && g.to_seq == 6
+            }),
+            "expected CriticalStorage(6..=6), got {:?}",
+            snap.gaps
+        );
+    }
+
+    // Path 1b: unstarted `finalize_unstarted_for_end` after `stop_for_storage` (`Stopped`).
+    {
+        let env = TestEnv::new();
+        seed_prior_segment(env.folder());
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let trace = RunTrace::new_for_run(super::RunTraceParts {
+            owner: Arc::clone(&owner),
+            run_folder: env.folder(),
+            mask: joined(Redaction::On),
+            work: CountedWork::default(),
+            logs_provenance: false,
+            trace_keep: TraceKeep::Always,
+            max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+            frame_interval: std::time::Duration::ZERO,
+            initial_seq: 1,
+            mirror: None,
+            clock: crate::clock::Clock::system(),
+            on_stopped: None,
+            on_segment_closed: None,
+            on_takeover: None,
+            resume: Some(lazy_trace_init()),
+        });
+        let (snap, err) = goodfetch_test_support::runtime().block_on(async {
+            trace
+                .stop_for_storage(
+                    env.folder().join("trace"),
+                    std::time::SystemTime::UNIX_EPOCH,
+                )
+                .await;
+            let res = trace.finalize_for_end_with_partial().await;
+            owner.stop().await;
+            res
+        });
+        assert!(err.is_none());
+        assert_eq!(
+            snap.segments.len(),
+            1,
+            "unstarted Stopped must preserve prior segments: {snap:?}"
+        );
+        assert!(
+            snap.gaps.iter().any(|g| {
+                g.reason == TraceGapReason::CriticalStorage && g.from_seq == 6 && g.to_seq == 6
+            }),
+            "expected CriticalStorage(6..=6), got {:?}",
+            snap.gaps
+        );
+    }
+
+    // Path 2: started lazy actor `finalize_for_end_entry` under `StoppingForStorage`.
+    {
+        let env = TestEnv::new();
+        seed_prior_segment(env.folder());
+        let stop_gate = super::StopGate::active();
+        assert!(stop_gate.begin_storage_stop(
+            env.folder().join("trace"),
+            "2026-01-01T00:00:01Z".to_owned()
+        ));
+        let gap_state = Arc::new(crate::sync::Mutex::new(super::GapState::default()));
+        let mut files = super::Files::new_shared(super::FilesParts {
+            run_folder: env.folder(),
+            work: CountedWork::default(),
+            stop_gate: stop_gate.clone(),
+            gap_state: Arc::clone(&gap_state),
+            max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+            clock: crate::clock::Clock::system(),
+            on_stopped: None,
+            on_segment_closed: None,
+            runtime: None,
+            resume: Some(super::ActorResumeInit {
+                segments: None,
+                min_next_segment_id: 1,
+                last_written_seq: 0,
+                ancillary_bytes: None,
+            }),
+        });
+        let (done, mut rx) = tokio::sync::oneshot::channel();
+        files.write(vec![super::Entry::FinalizeForEnd { done }]);
+        let (snap, err) = rx.try_recv().unwrap();
+        assert!(err.is_none());
+        assert_eq!(
+            snap.segments.len(),
+            1,
+            "actor StoppingForStorage must preserve prior segments: {snap:?}"
+        );
+        assert!(
+            snap.gaps.iter().any(|g| {
+                g.reason == TraceGapReason::CriticalStorage && g.from_seq == 6 && g.to_seq == 6
+            }),
+            "expected CriticalStorage(6..=6), got {:?}",
+            snap.gaps
+        );
+    }
+
+    // Path 3: started lazy actor `finalize_active_for_end` with `batch.any_failed()`.
+    {
+        let env = TestEnv::new();
+        seed_prior_segment(env.folder());
+        std::fs::create_dir_all(env.folder().join(RUN_TRACE_REQUESTS)).unwrap();
+        let stop_gate = super::StopGate::active();
+        let gap_state = Arc::new(crate::sync::Mutex::new(super::GapState::default()));
+        let mut files = super::Files::new_shared(super::FilesParts {
+            run_folder: env.folder(),
+            work: CountedWork::default(),
+            stop_gate: stop_gate.clone(),
+            gap_state: Arc::clone(&gap_state),
+            max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+            clock: crate::clock::Clock::system(),
+            on_stopped: None,
+            on_segment_closed: None,
+            runtime: None,
+            resume: Some(super::ActorResumeInit {
+                segments: None,
+                min_next_segment_id: 1,
+                last_written_seq: 0,
+                ancillary_bytes: None,
+            }),
+        });
+        let (done, mut rx) = tokio::sync::oneshot::channel();
+        files.write(vec![
+            super::Entry::Append {
+                log: super::Log::Requests,
+                seq: Some(6),
+                line: b"{\"event\":\"page.request_failed\",\"seq\":6,\"data\":{}}\n".to_vec(),
+                written: None,
+            },
+            super::Entry::FinalizeForEnd { done },
+        ]);
+        let (snap, err) = rx.try_recv().unwrap();
+        assert!(err.is_some());
+        assert_eq!(
+            snap.segments.len(),
+            1,
+            "actor finalize_active_for_end(any_failed) must preserve prior segments: {snap:?}"
+        );
+        assert!(
+            snap.gaps.iter().any(|g| {
+                g.reason == TraceGapReason::WriteFailed && g.from_seq == 6 && g.to_seq == 6
+            }),
+            "expected WriteFailed(6..=6), got {:?}",
+            snap.gaps
+        );
+    }
+
+    // Path 4: started lazy actor `stop_entry`.
+    {
+        let env = TestEnv::new();
+        seed_prior_segment(env.folder());
+        let stop_gate = super::StopGate::active();
+        let gap_state = Arc::new(crate::sync::Mutex::new(super::GapState::default()));
+        let mut files = super::Files::new_shared(super::FilesParts {
+            run_folder: env.folder(),
+            work: CountedWork::default(),
+            stop_gate: stop_gate.clone(),
+            gap_state: Arc::clone(&gap_state),
+            max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+            clock: crate::clock::Clock::system(),
+            on_stopped: None,
+            on_segment_closed: None,
+            runtime: None,
+            resume: Some(super::ActorResumeInit {
+                segments: None,
+                min_next_segment_id: 1,
+                last_written_seq: 0,
+                ancillary_bytes: None,
+            }),
+        });
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let (end_tx, mut end_rx) = tokio::sync::oneshot::channel();
+        files.write(vec![
+            super::Entry::Stop {
+                folder: env.folder().join("trace"),
+                stopped_at: "2026-01-01T00:00:01Z".to_owned(),
+                done: stop_tx,
+            },
+            super::Entry::FinalizeForEnd { done: end_tx },
+        ]);
+        let (info, stop_gap) = stop_rx.try_recv().unwrap();
+        assert_eq!(info.reason, "storage_critical");
+        let gap = stop_gap.expect("stop_entry must emit CriticalStorage gap");
+        assert_eq!(
+            (gap.from_seq, gap.to_seq),
+            (6, 6),
+            "stop_entry on lazy resume must use max_seq + 1: {gap:?}"
+        );
+        let (snap, err) = end_rx.try_recv().unwrap();
+        assert!(err.is_none());
+        assert_eq!(snap.segments.len(), 1);
+    }
+}
+
+/// R3-N2: `stop_unstarted_write_failure` must check/claim `StopGate` BEFORE
+/// mutating `gap_state` or writing `trace/stopped.json` so losing a stop race
+/// never overwrites `stopped.json` or duplicates a stop gap.
+#[test]
+fn stop_unstarted_write_failure_does_not_overwrite_existing_stop_or_duplicate_gap() {
+    use crate::sync::{AtomicU64, Ordering};
+    use goodfetch_protocol::run_trace::{TraceGapReason, TraceKeep};
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let on_stopped_calls = Arc::new(AtomicU64::new(0));
+    let calls_cb = Arc::clone(&on_stopped_calls);
+    let trace = RunTrace::new_for_run(super::RunTraceParts {
+        owner: Arc::clone(&owner),
+        run_folder: env.folder(),
+        mask: joined(Redaction::On),
+        work: CountedWork::default(),
+        logs_provenance: false,
+        trace_keep: TraceKeep::Always,
+        max_size: goodfetch_protocol::run_trace::DEFAULT_TRACE_MAX_SIZE,
+        frame_interval: std::time::Duration::ZERO,
+        initial_seq: 1,
+        mirror: None,
+        clock: crate::clock::Clock::system(),
+        on_stopped: Some(super::OnTraceStopped::new(move |_, _| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+        on_segment_closed: None,
+        on_takeover: None,
+        resume: None,
+    });
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace
+            .stop_for_storage(
+                env.folder().join("trace"),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+            .await;
+        // Simulate losing a race: `stop_unstarted_write_failure` runs after
+        // `storage_critical` already finalized `StopGate::Stopped`.
+        trace.stop_unstarted_write_failure(5).await;
+        owner.stop().await;
+    });
+
+    let disk_stopped = super::timeline::read_stopped_file(env.folder())
+        .expect("trace/stopped.json must still exist");
+    assert_eq!(
+        disk_stopped.reason, "storage_critical",
+        "losing stop_unstarted_write_failure must NOT overwrite trace/stopped.json: {disk_stopped:?}"
+    );
+    assert_eq!(trace.stopped_info().unwrap().reason, "storage_critical");
+    let gaps = trace.gaps_snapshot();
+    assert_eq!(
+        gaps.len(),
+        1,
+        "losing stop_unstarted_write_failure must NOT add a duplicate WriteFailed gap: {gaps:?}"
+    );
+    assert_eq!(gaps[0].reason, TraceGapReason::CriticalStorage);
+    assert_eq!(on_stopped_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Nit (`timeline.rs:334-336`): Contained-range gap folding in `normalize_gaps`
+/// must preserve the outer gap's `recorded_at` when present and fall back to
+/// the contained gap's `recorded_at` when absent.
+#[test]
+fn normalize_gaps_preserves_outer_recorded_at_on_contained_range_fold() {
+    use goodfetch_protocol::run_trace::{TraceGap, TraceGapReason};
+
+    let outer = TraceGap {
+        from_seq: 1,
+        to_seq: 10,
+        reason: TraceGapReason::FramesEvicted,
+        dropped_entries: Some(5),
+        evicted_bytes: Some(500),
+        recorded_at: Some("2026-01-01T00:00:10Z".to_owned()),
+    };
+    let inner = TraceGap {
+        from_seq: 2,
+        to_seq: 5,
+        reason: TraceGapReason::FramesEvicted,
+        dropped_entries: Some(2),
+        evicted_bytes: Some(200),
+        recorded_at: Some("2026-01-01T00:00:01Z".to_owned()),
+    };
+    let folded = super::normalize_gaps(vec![inner.clone(), outer]);
+    assert_eq!(folded.len(), 1, "{folded:?}");
+    assert_eq!(
+        folded[0].recorded_at.as_deref(),
+        Some("2026-01-01T00:00:10Z"),
+        "contained-range fold must preserve outer prev.recorded_at: {folded:?}"
+    );
+
+    let outer_none = TraceGap {
+        from_seq: 1,
+        to_seq: 10,
+        reason: TraceGapReason::FramesEvicted,
+        dropped_entries: Some(5),
+        evicted_bytes: Some(500),
+        recorded_at: None,
+    };
+    let folded_fallback = super::normalize_gaps(vec![outer_none, inner]);
+    assert_eq!(folded_fallback.len(), 1, "{folded_fallback:?}");
+    assert_eq!(
+        folded_fallback[0].recorded_at.as_deref(),
+        Some("2026-01-01T00:00:01Z"),
+        "contained-range fold must fill recorded_at when outer is None: {folded_fallback:?}"
+    );
+}

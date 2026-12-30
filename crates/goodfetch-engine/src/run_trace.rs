@@ -301,14 +301,24 @@ impl StopGate {
     }
 
     fn complete_stop(&self, info: TraceStopped) -> (TraceStopped, bool) {
+        let (final_info, won) = self.complete_stop_with(info, || ());
+        (final_info, won.is_some())
+    }
+
+    fn complete_stop_with<R>(
+        &self,
+        info: TraceStopped,
+        on_win: impl FnOnce() -> R,
+    ) -> (TraceStopped, Option<R>) {
         let mut guard = self.state.lock();
         if let DiagnosticState::Stopped(existing) = &*guard {
-            return (existing.clone(), false);
+            return (existing.clone(), None);
         }
+        let result = on_win();
         let _ = self.stop_info.set(info.clone());
         *guard = DiagnosticState::Stopped(info.clone());
         self.stopped.store(true, Ordering::Release);
-        (info, true)
+        (info, Some(result))
     }
 
     fn is_stopped(&self) -> bool {
@@ -1351,7 +1361,7 @@ impl RunTrace {
                 let _ = self
                     .complete_unstarted_storage_stop(&folder, stopped_at)
                     .await;
-                let segments = self.prior_resume_segments();
+                let (segments, _) = self.resolve_prior_resume_state().await;
                 return (
                     EndTraceSnapshot {
                         segments,
@@ -1365,7 +1375,7 @@ impl RunTrace {
                 let segments = if info.reason == "never" {
                     Vec::new()
                 } else {
-                    self.prior_resume_segments()
+                    self.resolve_prior_resume_state().await.0
                 };
                 return (
                     EndTraceSnapshot {
@@ -1391,7 +1401,10 @@ impl RunTrace {
             );
         };
 
-        if init.segments.as_ref().is_some_and(Vec::is_empty) && self.0.max_size > 0 {
+        if init.segments.as_ref().is_some_and(Vec::is_empty)
+            && init.min_next_segment_id <= 1
+            && self.0.max_size > 0
+        {
             return (
                 EndTraceSnapshot {
                     segments: Vec::new(),
@@ -1436,41 +1449,69 @@ impl RunTrace {
         )
     }
 
-    fn prior_resume_segments(&self) -> Vec<SegmentMeta> {
-        self.0
-            .actor_resume
-            .lock()
-            .as_ref()
-            .and_then(|init| init.segments.clone())
-            .unwrap_or_default()
+    /// Resolves prior-epoch segments and `last_written_seq` for an unstarted
+    /// resumed Run, performing a single cached disk scan when lazily resumed
+    /// (`segments: None`) and zero I/O for fresh or preloaded Runs (`E5`).
+    async fn resolve_prior_resume_state(&self) -> (Vec<SegmentMeta>, u64) {
+        {
+            let guard = self.0.actor_resume.lock();
+            let Some(init) = guard.as_ref() else {
+                return (Vec::new(), 0);
+            };
+            if let Some(segments) = &init.segments {
+                return (segments.clone(), init.last_written_seq);
+            }
+        }
+        let folder = self.0.folder.clone();
+        let disk = self
+            .0
+            .owner
+            .blocking(move || scan_disk_resume_state(&folder))
+            .await;
+        let mut guard = self.0.actor_resume.lock();
+        if let Some(init) = guard.as_mut() {
+            if let Some(segments) = &init.segments {
+                return (segments.clone(), init.last_written_seq);
+            }
+            init.segments = Some(disk.segments.clone());
+            init.min_next_segment_id = init
+                .min_next_segment_id
+                .max(disk.max_segment_id.saturating_add(1));
+            init.last_written_seq = init.last_written_seq.max(disk.max_seq);
+            init.ancillary_bytes.get_or_insert(disk.ancillary_bytes);
+            return (disk.segments, init.last_written_seq);
+        }
+        (disk.segments, disk.max_seq)
     }
 
     async fn stop_unstarted_write_failure(&self, last_seq: u64) {
         let stopped_at = self.timestamp_now();
-        let stop_gap = {
-            let mut gap_state = self.0.gap_state.lock();
-            let at = last_seq
-                .max(gap_state.max_non_stop_to_seq())
-                .saturating_add(1);
-            Some(gap_state.record_stop_gap(at, TraceGapReason::WriteFailed, stopped_at.clone()))
-        };
         let trace_folder = self.0.folder.join("trace");
         let info = TraceStopped {
             mark: "no_trace".to_owned(),
             reason: "write_failed".to_owned(),
             folder: trace_folder.display().to_string(),
-            stopped_at,
+            stopped_at: stopped_at.clone(),
             files: BTreeMap::new(),
         };
+        let (final_info, stop_gap) = self.0.stop_gate.complete_stop_with(info, || {
+            let mut gap_state = self.0.gap_state.lock();
+            let at = last_seq
+                .max(gap_state.max_non_stop_to_seq())
+                .saturating_add(1);
+            gap_state.record_stop_gap(at, TraceGapReason::WriteFailed, stopped_at)
+        });
+        let Some(stop_gap) = stop_gap else {
+            return;
+        };
         let run_folder = self.0.folder.clone();
-        let written = info.clone();
+        let written = final_info.clone();
         self.0
             .owner
             .blocking(move || write_stopped_marker(&run_folder, &written))
             .await;
-        let (final_info, won) = self.0.stop_gate.complete_stop(info);
-        if won && let Some(on_stopped) = &self.0.on_stopped {
-            on_stopped.call(final_info, stop_gap);
+        if let Some(on_stopped) = &self.0.on_stopped {
+            on_stopped.call(final_info, Some(stop_gap));
         }
     }
 
@@ -1637,32 +1678,31 @@ impl RunTrace {
             DiagnosticState::StoppingForStorage { folder, stopped_at } => (folder, stopped_at),
             DiagnosticState::Active => (fallback_folder.to_owned(), fallback_stopped_at),
         };
-        let stop_gap = {
+        let (_, disk_last_seq) = self.resolve_prior_resume_state().await;
+        let info = TraceStopped::storage_critical(&folder, stopped_at.clone());
+        let (final_info, won_gap) = self.0.stop_gate.complete_stop_with(info, || {
             let mut gap_state = self.0.gap_state.lock();
             let at_seq = self
                 .0
                 .next_seq
                 .load(Ordering::Acquire)
+                .max(disk_last_seq.saturating_add(1))
                 .max(gap_state.max_non_stop_to_seq().saturating_add(1))
                 .max(1);
-            Some(gap_state.record_stop_gap(
-                at_seq,
-                TraceGapReason::CriticalStorage,
-                stopped_at.clone(),
-            ))
+            gap_state.record_stop_gap(at_seq, TraceGapReason::CriticalStorage, stopped_at)
+        });
+        let Some(stop_gap) = won_gap else {
+            let final_gap = stop_gap_reason(&final_info.reason)
+                .and_then(|reason| self.0.gap_state.lock().find_by_reason(&reason));
+            return (final_info, final_gap);
         };
-        let info = TraceStopped::storage_critical(&folder, stopped_at);
         let run_folder = self.0.folder.clone();
-        let written = info.clone();
+        let written = final_info.clone();
         self.0
             .owner
             .blocking(move || write_stopped_marker(&run_folder, &written))
             .await;
-        let (final_info, _) = self.0.stop_gate.complete_stop(info);
-        let final_gap = stop_gap_reason(&final_info.reason)
-            .and_then(|reason| self.0.gap_state.lock().find_by_reason(&reason))
-            .or(stop_gap);
-        (final_info, final_gap)
+        (final_info, Some(stop_gap))
     }
 
     /// Stops this Run's trace at the `critical` storage level (ADRs 0031 and
@@ -2622,20 +2662,21 @@ fn enforce_unstarted_resumed_cap(
     let ancillary = init
         .ancillary_bytes
         .unwrap_or_else(|| cap::ancillary_trace_bytes_on_disk(run_folder));
-    let cap_result = if seg_writer.completed().is_empty() && max_size > 0 {
-        cap::CapRunResult {
-            outcome: cap::CapOutcome::default(),
-            error: None,
-        }
-    } else {
-        cap::enforce_cap_on_segments(
-            run_folder,
-            &mut seg_writer,
-            ancillary,
-            max_size,
-            recorded_at,
-        )
-    };
+    let cap_result =
+        if seg_writer.completed().is_empty() && seg_writer.next_segment_id() <= 1 && max_size > 0 {
+            cap::CapRunResult {
+                outcome: cap::CapOutcome::default(),
+                error: None,
+            }
+        } else {
+            cap::enforce_cap_on_segments(
+                run_folder,
+                &mut seg_writer,
+                ancillary,
+                max_size,
+                recorded_at,
+            )
+        };
     let last_seq = seg_writer.last_seq();
     (seg_writer.completed().to_vec(), last_seq, cap_result)
 }
@@ -2938,6 +2979,14 @@ impl Files {
     }
 
     fn flush_segments_entry(&mut self, batch: &mut WriteBatch) -> io::Result<Vec<SegmentMeta>> {
+        self.flush_touched(
+            batch.touched,
+            &mut batch.pending_lines,
+            &mut batch.failed,
+            &mut batch.pending_request_seq,
+        );
+        batch.touched = [false; Log::COUNT];
+        self.discard_failed(&batch.failed);
         if let Some(kind) = batch.segments_failed {
             batch.segments_touched = false;
             self.segments.discard_current();
@@ -2955,9 +3004,9 @@ impl Files {
             tracing::warn!(%error, "the Run trace Timeline segment cannot be flushed");
             batch.segments_failed.get_or_insert(error.kind());
             self.segments.discard_current();
-            if !self.stop_gate.is_finalized() {
-                let _ = self.stop_on_write_failure_now();
-            }
+        }
+        if batch.any_failed() && !self.stop_gate.is_finalized() {
+            let _ = self.stop_on_write_failure_now();
         }
         res
     }
@@ -3093,6 +3142,7 @@ impl Files {
                 None
             }
             DiagnosticState::StoppingForStorage { folder, stopped_at } => {
+                self.segments.ensure_initialized(&self.folder);
                 if batch.segments_touched
                     && batch.segments_failed.is_none()
                     && let Err(error) = self.segments.flush()
@@ -3136,6 +3186,7 @@ impl Files {
     }
 
     fn finalize_active_for_end(&mut self, batch: &mut WriteBatch) -> Option<io::Error> {
+        self.segments.ensure_initialized(&self.folder);
         if batch.any_failed() {
             if batch.segments_failed.is_some() {
                 self.segments.discard_current();
@@ -3147,14 +3198,16 @@ impl Files {
                 "the Run trace cannot be written",
             ));
         }
-        self.segments.ensure_initialized(&self.folder);
         let ancillary_bytes = self
             .ancillary_bytes
             .ensure_seeded(&self.folder, self.buffered_ancillary_bytes());
         match self.segments.close_active_for_end() {
             Ok(_) => {
                 batch.segments_touched = false;
-                if self.segments.completed().is_empty() && self.max_size > 0 {
+                if self.segments.completed().is_empty()
+                    && self.segments.next_segment_id() <= 1
+                    && self.max_size > 0
+                {
                     return None;
                 }
                 let recorded_at = self.clock.timestamp().to_string();
@@ -3379,6 +3432,7 @@ impl Files {
                 .and_then(|r| self.gap_state.lock().find_by_reason(&r));
             return (existing, stop_gap, false);
         }
+        self.segments.ensure_initialized(&self.folder);
         let mut files = BTreeMap::new();
         for log in Log::ALL {
             let at = log.at();

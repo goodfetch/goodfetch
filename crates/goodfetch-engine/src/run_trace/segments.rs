@@ -352,6 +352,18 @@ impl SegmentWriter {
         self.current.as_ref().map_or(0, |open| open.meta.bytes)
     }
 
+    pub(super) fn active_segment_id(&self) -> Option<u64> {
+        self.current.as_ref().map(|open| open.meta.segment_id)
+    }
+
+    pub(super) fn next_segment_id(&self) -> u64 {
+        self.next_segment_id
+    }
+
+    pub(super) fn observe_disk_segment_id(&mut self, segment_id: u64) {
+        self.next_segment_id = self.next_segment_id.max(segment_id.saturating_add(1));
+    }
+
     pub(super) fn active_has_frames(&self) -> bool {
         self.current
             .as_ref()
@@ -626,14 +638,17 @@ pub(crate) fn merge_unreadable_indexed_segments(
     sqlite_segments: Vec<SegmentMeta>,
 ) {
     let mut added = false;
-    for seg in sqlite_segments {
+    for mut seg in sqlite_segments {
         if seg.entry_count == 0
+            || seg.segment_id == 0
+            || parse_segment_id(&seg.filename) != Some(seg.segment_id)
             || disk_segments
                 .iter()
                 .any(|existing| existing.segment_id == seg.segment_id)
         {
             continue;
         }
+        seg.filename = segment_filename(seg.segment_id);
         if std::fs::symlink_metadata(run_folder.join(&seg.filename)).is_ok() {
             disk_segments.push(seg);
             added = true;
@@ -642,6 +657,31 @@ pub(crate) fn merge_unreadable_indexed_segments(
     if added {
         disk_segments.sort_by_key(|seg| seg.segment_id);
     }
+}
+
+/// Returns whether regular segment file `path` decodes zero valid
+/// [`TimelineRecord`] entries (for example a crash-truncated partial line).
+/// Returns `false` if `path` cannot be opened so unreadable files are never
+/// mistaken for empty tails.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the RunTrace blocking actor thread during cap enforcement"
+)]
+pub(super) fn segment_has_zero_entries(path: &Path) -> bool {
+    use std::io::{BufRead as _, BufReader};
+
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<TimelineRecord>(&line).is_ok() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Scans an existing closed segment file discovered on Run resume so cap

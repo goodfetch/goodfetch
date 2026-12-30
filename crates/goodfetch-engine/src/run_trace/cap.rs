@@ -317,6 +317,65 @@ fn evict_non_video_segments(
     Ok(())
 }
 
+/// Collects unindexed regular `trace/segment-*.jsonl` files with non-zero byte
+/// length and `entry_count == 0` (such as crash-truncated partial lines),
+/// excluding all `segments.completed()` IDs (including
+/// `merge_unreadable_indexed_segments` entries) and the active segment ID.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the RunTrace blocking actor thread during cap enforcement"
+)]
+fn collect_unindexed_empty_segments(
+    run_folder: &Path,
+    segments: &SegmentWriter,
+) -> Vec<(u64, PathBuf, u64)> {
+    let trace_dir = run_folder.join("trace");
+    let Ok(entries) = fs::read_dir(&trace_dir) else {
+        return Vec::new();
+    };
+    let active_id = segments.active_segment_id();
+    let mut unindexed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(id) = parse_segment_id(name_str) else {
+            continue;
+        };
+        if active_id == Some(id) || segments.completed().iter().any(|seg| seg.segment_id == id) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() == 0 {
+            continue;
+        }
+        if super::segments::segment_has_zero_entries(&path) {
+            unindexed.push((id, path, meta.len()));
+        }
+    }
+    unindexed.sort_by_key(|(id, _, _)| *id);
+    unindexed
+}
+
+fn reclaim_unindexed_empty_segments(
+    unindexed_empty: Vec<(u64, PathBuf, u64)>,
+    max_size: u64,
+    total: &mut u64,
+) -> io::Result<()> {
+    for (_, path, bytes) in unindexed_empty {
+        if *total <= max_size {
+            break;
+        }
+        remove_if_exists(&path)?;
+        *total = total.saturating_sub(bytes);
+    }
+    Ok(())
+}
+
 /// Enforces `max_size` across all diagnostic representations in `run_folder`
 /// (closed `segment-*.jsonl`, active segment bytes, ancillary diagnostic logs
 /// excluding `trace/plan.json` and `trace/stopped.json`, and `trace-copies/`).
@@ -342,12 +401,30 @@ pub(super) fn enforce_cap_on_segments(
     let closed_bytes: u64 = segments.completed().iter().map(|s| s.bytes).sum();
     let mut active_bytes = segments.active_bytes();
     let copies_bytes = trace_copies_total_bytes(run_folder);
+    let unindexed_empty = collect_unindexed_empty_segments(run_folder, segments);
+    let mut unindexed_empty_bytes = 0_u64;
+    for &(id, _, bytes) in &unindexed_empty {
+        segments.observe_disk_segment_id(id);
+        unindexed_empty_bytes = unindexed_empty_bytes.saturating_add(bytes);
+    }
     let mut total = closed_bytes
         .saturating_add(active_bytes)
         .saturating_add(ancillary_bytes)
-        .saturating_add(copies_bytes);
+        .saturating_add(copies_bytes)
+        .saturating_add(unindexed_empty_bytes);
 
     let finish = |outcome: CapOutcome, error: Option<io::Error>| CapRunResult { outcome, error };
+    if total <= max_size {
+        return finish(outcome, None);
+    }
+
+    // Phase 0: Reclaim unindexed `entry_count == 0` crash-truncated regular
+    // `segment-*.jsonl` files before stripping valid frames or evicting valid
+    // segments (`next_segment_id` was already observed above for monotonicity).
+    if let Err(error) = reclaim_unindexed_empty_segments(unindexed_empty, max_size, &mut total) {
+        return finish(outcome, Some(error));
+    }
+
     if total <= max_size {
         return finish(outcome, None);
     }

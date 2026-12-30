@@ -4356,7 +4356,7 @@ async fn spawn_counted_relayed_browser(
 ) -> Result<
     (
         Arc<crate::cdp::driver::BorrowedBrowser>,
-        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<crate::sync::AtomicUsize>,
     ),
     CallError,
 > {
@@ -4365,7 +4365,7 @@ async fn spawn_counted_relayed_browser(
     let (conn, mut out, mut incoming) =
         crate::cdp::borrowed::connect_relayed((browser_run, &on), "client_browser").await?;
     let pump_stop = owner.child_token();
-    let close_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let close_count = Arc::new(crate::sync::AtomicUsize::new(0));
     let close_count_task = Arc::clone(&close_count);
     on.spawn(async move {
         let mut fake = goodfetch_test_support::CertifiedFakeCdp::new();
@@ -4382,7 +4382,7 @@ async fn spawn_counted_relayed_browser(
                 .and_then(|v| v["method"].as_str().map(|m| m == "Target.closeTarget"))
                 .unwrap_or(false);
             if is_close_target {
-                close_count_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                close_count_task.fetch_add(1, crate::sync::Ordering::SeqCst);
                 match behavior {
                     CloseTargetBehavior::Answer => {}
                     CloseTargetBehavior::DisconnectOnFirst => {
@@ -4420,7 +4420,7 @@ async fn borrowed_close_fallback_and_drain(
     params: Value,
     context: CallContext,
 ) -> Result<Value, CallError> {
-    use std::sync::atomic::Ordering;
+    use crate::sync::Ordering;
 
     let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
     let run = started(&run_id, &context).await?;

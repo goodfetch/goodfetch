@@ -68,7 +68,7 @@ use crate::sync::{Mutex as StdMutex, Ordering};
 pub(crate) use link::BrowserHostLink;
 pub(crate) use remote_sessions::RemoteSessions;
 
-use calls::EnqueuedCall;
+use calls::{EnqueuedCall, ForwardMeta};
 use remote_sessions::DefaultSession;
 use translation::{GuardFuture, RouteKey, session_position};
 
@@ -718,7 +718,7 @@ pub(crate) async fn maybe_open_remote(
             operation.name,
             params_value,
             context.child_cancellation(),
-            Some(context.form()),
+            Some(ForwardMeta::from_context(context)),
             Some(context),
         )
         .await

@@ -195,12 +195,29 @@ impl LinkCalls {
     }
 }
 
+/// Per-call metadata forwarded from the driving engine's [`CallContext`]
+/// into outbound Browser host `params._meta`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ForwardMeta {
+    pub(super) form: Form,
+    pub(super) acting_for_model: bool,
+}
+
+impl ForwardMeta {
+    pub(super) fn from_context(context: &CallContext) -> Self {
+        Self {
+            form: context.form(),
+            acting_for_model: context.acts_for_model(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum EnqueueMode {
     /// Ordinary program call: requires a ready transport on an online, open Session.
     Program {
         expected_generation: Option<TransportGeneration>,
-        client_form: Option<Form>,
+        forward_meta: Option<ForwardMeta>,
     },
     /// Connection setup RPC (`hello`, `run.start`): pinned to `generation` even
     /// while `!ready` or `tracker.is_offline()`, rejecting once `tracker.is_closed()`.
@@ -286,14 +303,14 @@ pub(super) struct EnqueuedCall {
 }
 
 impl BrowserHostLink {
-    /// Synchronously assigns an ID, attaches `_meta` Trace context and caller
-    /// `client_form`, and queues one outbound JSON-RPC call in strict arrival
+    /// Synchronously assigns an ID, attaches `_meta` Trace context and forwarded
+    /// caller metadata, and queues one outbound JSON-RPC call in strict arrival
     /// order, optionally pinning enqueue atomically to `expected_generation`
     /// under `self.calls.lock()` so a stale lend close never crosses onto a
     /// reconnected transport generation.
     #[expect(
         clippy::too_many_arguments,
-        reason = "forwards method, params, trace flag, handler registration, stream flag, transport generation pin, and caller form"
+        reason = "forwards method, params, trace flag, handler registration, stream flag, transport generation pin, and forwarded caller metadata"
     )]
     pub(super) fn enqueue_call_for_generation(
         self: &Arc<Self>,
@@ -303,7 +320,7 @@ impl BrowserHostLink {
         handler: Option<(RequestId, Client)>,
         streaming: bool,
         expected_generation: Option<TransportGeneration>,
-        client_form: Option<Form>,
+        forward_meta: Option<ForwardMeta>,
     ) -> Result<EnqueuedCall, CallError> {
         self.enqueue_call_with_mode(
             method,
@@ -313,7 +330,7 @@ impl BrowserHostLink {
             streaming,
             EnqueueMode::Program {
                 expected_generation,
-                client_form,
+                forward_meta,
             },
         )
     }
@@ -370,15 +387,15 @@ impl BrowserHostLink {
             tracing::Span::none()
         };
         let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed).cast_signed());
-        let client_form = match mode {
-            EnqueueMode::Program { client_form, .. } => client_form,
+        let forward_meta = match mode {
+            EnqueueMode::Program { forward_meta, .. } => forward_meta,
             EnqueueMode::Setup { .. } | EnqueueMode::Teardown => None,
         };
         if with_trace {
             trace::record_id(&span, &id);
         }
-        if with_trace || client_form.is_some() {
-            inject_meta(&span, &mut params, client_form);
+        if with_trace || forward_meta.is_some() {
+            inject_meta(&span, &mut params, forward_meta);
         }
         let bytes = wire::request_line(&id, method, &params).map_err(|error| {
             CallError::protocol(ProtocolFailure::InternalError, error.to_string())
@@ -578,17 +595,17 @@ impl BrowserHostLink {
     }
 
     /// Sends one JSON-RPC request to the Browser host under a `CLIENT` span
-    /// (ADR 0132), injecting `params._meta` with caller `client_form` and
+    /// (ADR 0132), injecting `params._meta` with forwarded caller metadata and
     /// marking `timeline_context` recorded whenever the Browser host replies.
-    pub(crate) async fn call(
+    pub(super) async fn call(
         self: &Arc<Self>,
         method: &'static str,
         params: Value,
         cancel: CancellationToken,
-        client_form: Option<Form>,
+        forward_meta: Option<ForwardMeta>,
         timeline_context: Option<&CallContext>,
     ) -> Result<Value, CallError> {
-        self.call_raw(method, params, cancel, true, client_form, timeline_context)
+        self.call_raw(method, params, cancel, true, forward_meta, timeline_context)
             .await
     }
 
@@ -598,7 +615,7 @@ impl BrowserHostLink {
         params: Value,
         cancel: CancellationToken,
         with_trace: bool,
-        client_form: Option<Form>,
+        forward_meta: Option<ForwardMeta>,
         timeline_context: Option<&CallContext>,
     ) -> Result<Value, CallError> {
         let enqueued = self.enqueue_call_for_generation(
@@ -608,7 +625,7 @@ impl BrowserHostLink {
             None,
             false,
             None,
-            client_form,
+            forward_meta,
         )?;
         self.await_call(enqueued, cancel, with_trace, timeline_context)
             .await
@@ -686,22 +703,32 @@ impl BrowserHostLink {
     }
 }
 
-fn inject_meta(span: &tracing::Span, params: &mut Value, client_form: Option<Form>) {
+fn inject_meta(span: &tracing::Span, params: &mut Value, forward_meta: Option<ForwardMeta>) {
+    let Value::Object(members) = params else {
+        return;
+    };
+    let existing = members
+        .get(META)
+        .and_then(|value| serde_json::from_value::<RequestMeta>(value.clone()).ok())
+        .unwrap_or_default();
     let sent = trace::sent(span);
-    let raw = trace::in_raw_call();
-    let acting_for_model = trace::in_model_call();
-    if (raw || acting_for_model || client_form.is_some() || sent.is_some())
-        && let Value::Object(members) = params
-    {
-        let TraceContext {
-            traceparent,
-            tracestate,
-        } = sent.unwrap_or_default();
+    let raw = trace::in_raw_call() || existing.raw;
+    let acting_for_model = trace::in_model_call()
+        || existing.acting_for_model
+        || forward_meta.is_some_and(|meta| meta.acting_for_model);
+    let form = forward_meta.map(|meta| meta.form).or(existing.form);
+    let TraceContext {
+        traceparent,
+        tracestate,
+    } = sent.unwrap_or_default();
+    let traceparent = traceparent.or(existing.traceparent);
+    let tracestate = tracestate.or(existing.tracestate);
+    if raw || acting_for_model || form.is_some() || traceparent.is_some() || tracestate.is_some() {
         let meta = RequestMeta {
             traceparent,
             tracestate,
             raw,
-            form: client_form,
+            form,
             acting_for_model,
         };
         members.insert(

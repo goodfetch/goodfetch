@@ -41,7 +41,7 @@ use serde_json::{Map, Value, json};
 use crate::page_value::PageOpening;
 use crate::sync::{Mutex as StdMutex, MutexGuard};
 
-use super::calls::{Outbound, TransportGeneration};
+use super::calls::{ForwardMeta, Outbound, TransportGeneration};
 use super::offline::HostKind;
 use super::personal::PersonalHostRegistry;
 use super::translation::{RouteKey, default_session_closed_error};
@@ -641,7 +641,7 @@ impl RemoteSessions {
                 handler,
                 is_streaming,
                 lend_generation,
-                Some(context.form()),
+                Some(ForwardMeta::from_context(context)),
             );
             let remote = Arc::clone(&remote);
             let context = context.clone();
@@ -721,7 +721,7 @@ impl RemoteSessions {
             handler,
             is_streaming,
             pending_grant.as_ref().map(PendingAttachGrant::generation),
-            Some(context.form()),
+            Some(ForwardMeta::from_context(&context)),
         ) {
             Ok(enqueued) => enqueued,
             Err(error) => {

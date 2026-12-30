@@ -479,7 +479,7 @@ fn daemon_pause_cancellations_distinguish_program_cancel_client_disconnect_and_d
                 .as_str()
                 .expect("page_b")
                 .to_owned();
-            let _ = client_b
+            let pause_b_id = client_b
                 .send_request(
                     "page.pause",
                     &json!({ "page_id": page_b, "reason": "daemon-stop" }),
@@ -489,6 +489,17 @@ fn daemon_pause_cancellations_distinguish_program_cancel_client_disconnect_and_d
 
             let stopped = operator.call("daemon.stop", &json!({})).await;
             assert!(stopped.get("result").is_some(), "{stopped}");
+            let stop_reply = client_b.wait_reply(pause_b_id).await;
+            assert_eq!(
+                stop_reply["error"]["data"]["code"],
+                json!("call_cancelled"),
+                "{stop_reply}"
+            );
+            assert_eq!(
+                stop_reply["error"]["data"]["by"],
+                json!("person"),
+                "{stop_reply}"
+            );
             operator.close().await;
             client_b.close().await;
         };

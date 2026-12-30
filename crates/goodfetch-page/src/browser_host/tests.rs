@@ -5591,3 +5591,402 @@ fn forwarded_calls_propagate_client_form_and_avoid_duplicate_timeline_steps() {
         "{goto_steps:?}"
     );
 }
+
+/// Forwarded Browser host calls preserve incoming `params._meta` fields
+/// (`acting_for_model`, `raw`, `traceparent`, `tracestate`) alongside the
+/// caller's `form`, and propagate `acting_for_model: true` for `Surface::Mcp`
+/// even when the client sends no `_meta` and OTLP tracing is off.
+#[test]
+fn forwarded_calls_preserve_request_meta_and_surface_model_flag() {
+    use goodfetch_engine::Handler;
+    use goodfetch_engine::transport::{self, Connection, Network};
+    use goodfetch_protocol::catalog::{Operation, PROTOCOL_VERSION};
+    use goodfetch_protocol::connection::Surface;
+    use goodfetch_protocol::page::PAGE_GOTO;
+    use goodfetch_protocol::page::session::SESSION_NEW_PAGE;
+    use goodfetch_protocol::run::{RUN_START, RunId};
+    use goodfetch_test_support::TestEnv;
+    use serde_json::Map;
+
+    use super::calls::ForwardMeta;
+    use crate::sync::Mutex as StdMutex;
+
+    const TRACEPARENT_A: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const TRACESTATE_A: &str = "congo=t61rcWkgMzE";
+    const TRACEPARENT_B: &str = "00-11111111111111111111111111111111-2222222222222222-01";
+    const TRACESTATE_B: &str = "rojo=00f067aa0ba902b7";
+
+    const SETUP_OP: Operation = Operation {
+        name: "test.bh_meta_preserve_setup",
+        description: "Registers a fake remote BrowserHostLink for _meta forwarding tests.",
+        ..RUN_START
+    };
+    const LINK_CALL_OP: Operation = Operation {
+        name: "test.bh_meta_link_call",
+        description: "Exercises BrowserHostLink::call with ForwardMeta::from_context.",
+        ..RUN_START
+    };
+
+    let capture_forwarded_meta = |surface: Surface,
+                                  calls: Vec<(&'static str, Value)>|
+     -> Vec<Value> {
+        let env = TestEnv::new();
+        let run_id = RunId::parse("bh-meta-run").unwrap();
+        let remote = Arc::new(RemoteSessions::default());
+        let link_holder: Arc<StdMutex<Option<Arc<BrowserHostLink>>>> =
+            Arc::new(StdMutex::new(None));
+        let peer_holder: Arc<StdMutex<Option<Connection>>> = Arc::new(StdMutex::new(None));
+
+        let remote_setup = Arc::clone(&remote);
+        let link_setup = Arc::clone(&link_holder);
+        let peer_setup = Arc::clone(&peer_holder);
+        let setup_run_id = run_id.clone();
+        let setup_handler =
+            Handler::new::<Value, Value, _, _>(&SETUP_OP, move |_params, context| {
+                let remote = Arc::clone(&remote_setup);
+                let link_holder = Arc::clone(&link_setup);
+                let peer_holder = Arc::clone(&peer_setup);
+                let run_id = setup_run_id.clone();
+                async move {
+                    let run = context.runs().live(run_id).await.expect("live run");
+                    let link = BrowserHostLink::construct(
+                        1,
+                        HostKind::Hosted,
+                        &run,
+                        Map::new(),
+                        context.events().clone(),
+                        context.engine().clone(),
+                        Arc::downgrade(&remote),
+                        None,
+                    );
+                    let (peer_conn, link_conn) = in_memory_pair().await;
+                    if let (Some(generation), _) =
+                        link.attach_connection(link_conn, Arc::clone(&remote))
+                    {
+                        let _ = link.mark_generation_ready(generation);
+                    }
+                    link.tracker.mark_opened().await;
+                    {
+                        let mut state = remote.lock_state();
+                        state.pages.insert(
+                            PageId("bh-page-meta".to_owned()),
+                            (Arc::clone(&link), PageId("remote-page-meta".to_owned())),
+                        );
+                        state.sessions.insert(
+                            SessionId("bh-session-meta".to_owned()),
+                            (
+                                Arc::clone(&link),
+                                SessionId("remote-session-meta".to_owned()),
+                            ),
+                        );
+                    }
+                    *link_holder.lock() = Some(link);
+                    *peer_holder.lock() = Some(peer_conn);
+                    Ok(json!({}))
+                }
+            });
+
+        let dummy_goto =
+            Handler::new::<Value, Value, _, _>(&PAGE_GOTO, |_params, _context| async {
+                panic!("guard must intercept remote page.goto")
+            });
+        let dummy_new_page =
+            Handler::new::<Value, Value, _, _>(&SESSION_NEW_PAGE, |_params, _context| async {
+                panic!("guard must intercept remote session.new_page")
+            });
+        let link_for_call = Arc::clone(&link_holder);
+        let call_run_id = run_id.clone();
+        let link_call_handler =
+            Handler::new::<Value, Value, _, _>(&LINK_CALL_OP, move |_params, context| {
+                let link_holder = Arc::clone(&link_for_call);
+                let run_id = call_run_id.clone();
+                async move {
+                    let link = link_holder.lock().clone().expect("link");
+                    link.call(
+                        goodfetch_protocol::page::RUN_NEW_PAGE.name,
+                        json!({ "run_id": run_id.as_str() }),
+                        context.child_cancellation(),
+                        Some(ForwardMeta::from_context(&context)),
+                        Some(&context),
+                    )
+                    .await
+                }
+            });
+        let guard = remote.guard();
+        let engine = unit_test_engine(
+            goodfetch_engine::Contribution::new("test-bh-meta")
+                .with_handler(setup_handler)
+                .with_handler(dummy_goto)
+                .with_handler(dummy_new_page)
+                .with_handler(link_call_handler)
+                .guarded_settling_cancellation(&guard),
+        );
+
+        let observed_meta = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let observed_meta_bg = Arc::clone(&observed_meta);
+        let expected_count = calls.len();
+
+        goodfetch_test_support::runtime().block_on(async {
+            let deps = unit_test_deps(&env);
+            let (network, dialer) = transport::in_memory();
+            let client_run_id = run_id.clone();
+
+            let client_fut = async move {
+                let (reader, mut writer) = dialer.connect().await.unwrap().split();
+                let mut lines = BufReader::new(reader).lines();
+                let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+                    let mut bytes = serde_json::to_vec(&msg).unwrap();
+                    bytes.push(b'\n');
+                    writer.write_all(&bytes).await.unwrap();
+                    writer.flush().await.unwrap();
+                };
+                let call =
+                    async |writer: &mut transport::ConnectionWriter,
+                           lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+                           id: i64,
+                           method: &str,
+                           params: Value|
+                           -> Value {
+                        send(
+                        writer,
+                        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+                    )
+                    .await;
+                        let line = lines.next_line().await.unwrap().unwrap();
+                        serde_json::from_str(&line).unwrap()
+                    };
+
+                let hello = call(
+                    &mut writer,
+                    &mut lines,
+                    0,
+                    "hello",
+                    json!({
+                        "protocol_version": PROTOCOL_VERSION.to_string(),
+                        "surface": surface.as_str(),
+                        "needs": "collie",
+                        "product_version": "1.4.0",
+                    }),
+                )
+                .await;
+                assert!(hello.get("result").is_some(), "{hello}");
+
+                let started = call(
+                    &mut writer,
+                    &mut lines,
+                    1,
+                    "run.start",
+                    json!({ "run_id": client_run_id.as_str() }),
+                )
+                .await;
+                assert!(started.get("result").is_some(), "{started}");
+
+                let setup = call(&mut writer, &mut lines, 2, SETUP_OP.name, json!({})).await;
+                assert!(setup.get("result").is_some(), "{setup}");
+
+                let link = link_holder.lock().clone().expect("link");
+                let peer = peer_holder.lock().take().expect("peer");
+
+                let peer_tasks = tokio_util::task::TaskTracker::new();
+                peer_tasks.spawn(async move {
+                    let (peer_reader, mut peer_writer) = peer.split();
+                    let mut peer_lines = BufReader::new(peer_reader).lines();
+                    for idx in 0..expected_count {
+                        let raw = peer_lines
+                            .next_line()
+                            .await
+                            .unwrap()
+                            .unwrap_or_else(|| panic!("expected forwarded request #{idx}"));
+                        let msg: Value = serde_json::from_str(&raw).unwrap();
+                        observed_meta_bg.lock().push(msg["params"]["_meta"].clone());
+                        let result = if msg["method"] == json!(SESSION_NEW_PAGE.name) {
+                            json!({ "page_id": format!("remote-page-new-{idx}") })
+                        } else {
+                            json!({ "url": "https://example.test/ok" })
+                        };
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": result,
+                        });
+                        peer_writer
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        peer_writer.flush().await.unwrap();
+                    }
+                });
+                peer_tasks.close();
+
+                for (idx, (method, params)) in calls.into_iter().enumerate() {
+                    let reply = call(
+                        &mut writer,
+                        &mut lines,
+                        3 + i64::try_from(idx).unwrap(),
+                        method,
+                        params,
+                    )
+                    .await;
+                    assert!(reply.get("result").is_some(), "call #{idx} failed: {reply}");
+                }
+
+                peer_tasks.wait().await;
+                let _ = link_holder.lock().take();
+                link.shutdown().await;
+
+                let finished = call(
+                    &mut writer,
+                    &mut lines,
+                    100,
+                    "run.finish",
+                    json!({ "run_id": client_run_id.as_str() }),
+                )
+                .await;
+                assert!(finished.get("result").is_some(), "{finished}");
+                let _ = writer.shutdown().await;
+            };
+
+            let (served, ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), deps),
+                client_fut
+            );
+            served.unwrap();
+        });
+
+        std::mem::take(&mut *observed_meta.lock())
+    };
+
+    // 1. SDK TypeScript caller sending per-call `_meta` flags and W3C Trace Context.
+    let sdk_metas = capture_forwarded_meta(
+        Surface::SdkTypescript,
+        vec![
+            (
+                PAGE_GOTO.name,
+                json!({
+                    "page_id": "bh-page-meta",
+                    "url": "https://example.test/model-only",
+                    "_meta": { "acting_for_model": true },
+                }),
+            ),
+            (
+                PAGE_GOTO.name,
+                json!({
+                    "page_id": "bh-page-meta",
+                    "url": "https://example.test/raw-trace",
+                    "_meta": {
+                        "raw": true,
+                        "traceparent": TRACEPARENT_A,
+                        "tracestate": TRACESTATE_A,
+                    },
+                }),
+            ),
+            (
+                SESSION_NEW_PAGE.name,
+                json!({
+                    "session_id": "bh-session-meta",
+                    "_meta": {
+                        "acting_for_model": true,
+                        "raw": true,
+                        "form": "tool",
+                        "traceparent": TRACEPARENT_B,
+                        "tracestate": TRACESTATE_B,
+                    },
+                }),
+            ),
+            (
+                LINK_CALL_OP.name,
+                json!({
+                    "_meta": {
+                        "acting_for_model": true,
+                        "raw": true,
+                    },
+                }),
+            ),
+        ],
+    );
+    assert_eq!(
+        sdk_metas[0],
+        json!({
+            "form": "typescript",
+            "acting_for_model": true,
+        }),
+        "sync guard must preserve _meta.acting_for_model: true alongside caller form"
+    );
+    assert_eq!(
+        sdk_metas[1],
+        json!({
+            "form": "typescript",
+            "raw": true,
+            "traceparent": TRACEPARENT_A,
+            "tracestate": TRACESTATE_A,
+        }),
+        "sync guard must preserve _meta.raw, traceparent, and tracestate alongside caller form"
+    );
+    assert_eq!(
+        sdk_metas[2],
+        json!({
+            "form": "tool",
+            "acting_for_model": true,
+            "raw": true,
+            "traceparent": TRACEPARENT_B,
+            "tracestate": TRACESTATE_B,
+        }),
+        "deferred_forward must preserve all _meta fields and honor per-call _meta.form"
+    );
+    assert_eq!(
+        sdk_metas[3],
+        json!({
+            "form": "typescript",
+            "acting_for_model": true,
+            "raw": true,
+        }),
+        "BrowserHostLink::call must propagate ForwardMeta and in_raw_call"
+    );
+
+    // 2. `Surface::Mcp` caller sending no `_meta` at all must propagate
+    //    `form: "tool"` and `acting_for_model: true` on sync, deferred, and
+    //    `BrowserHostLink::call` paths.
+    let mcp_metas = capture_forwarded_meta(
+        Surface::Mcp,
+        vec![
+            (
+                PAGE_GOTO.name,
+                json!({
+                    "page_id": "bh-page-meta",
+                    "url": "https://example.test/mcp-sync",
+                }),
+            ),
+            (
+                SESSION_NEW_PAGE.name,
+                json!({
+                    "session_id": "bh-session-meta",
+                }),
+            ),
+            (LINK_CALL_OP.name, json!({})),
+        ],
+    );
+    assert_eq!(
+        mcp_metas[0],
+        json!({
+            "form": "tool",
+            "acting_for_model": true,
+        }),
+        "Surface::Mcp sync guard call must propagate acting_for_model: true"
+    );
+    assert_eq!(
+        mcp_metas[1],
+        json!({
+            "form": "tool",
+            "acting_for_model": true,
+        }),
+        "Surface::Mcp deferred_forward call must propagate acting_for_model: true"
+    );
+    assert_eq!(
+        mcp_metas[2],
+        json!({
+            "form": "tool",
+            "acting_for_model": true,
+        }),
+        "Surface::Mcp BrowserHostLink::call must propagate acting_for_model: true"
+    );
+}

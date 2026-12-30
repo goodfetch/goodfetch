@@ -96,14 +96,12 @@ impl PageDriver {
                 CallError::protocol(ProtocolFailure::InternalError, failure.to_string())
             })
     }
-}
 
-impl ScreencastPage for PageDriver {
-    fn events(&self) -> Subscription {
-        PageDriver::events(self)
-    }
-
-    fn send(&self, command: ScreencastCommand) -> Watching<'_, Result<(), Failure>> {
+    /// Sends one screencast lifecycle command on the page.
+    pub(crate) fn send_screencast(
+        &self,
+        command: ScreencastCommand,
+    ) -> Watching<'_, Result<(), Failure>> {
         Box::pin(async move {
             match command {
                 ScreencastCommand::Start(params) => self.command(&params).await.map(drop),
@@ -118,7 +116,14 @@ impl ScreencastPage for PageDriver {
         })
     }
 
-    fn dispatch_input(&self, input: LiveViewInput) -> Watching<'_, Result<(), Failure>> {
+    /// Dispatches one Live view holder input event as an ordinary CDP command
+    /// (C1) while holding the page's [`GestureOrder`](crate::gesture_order::GestureOrder)
+    /// turn (ADR 0151, #1960).
+    pub(crate) fn dispatch_input_in_turn<'a>(
+        &'a self,
+        _turn: &'a crate::gesture_order::GestureTurn,
+        input: LiveViewInput,
+    ) -> Watching<'a, Result<(), Failure>> {
         Box::pin(async move {
             match InputCdpCommand::from_input(input) {
                 InputCdpCommand::Mouse(params) => self.command(&params).await.map(drop),
@@ -127,6 +132,70 @@ impl ScreencastPage for PageDriver {
                 InputCdpCommand::ImeSetComposition(params) => self.command(&params).await.map(drop),
                 InputCdpCommand::Touch(params) => self.command(&params).await.map(drop),
             }
+        })
+    }
+}
+
+type HolderTurnFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<crate::gesture_order::GestureTurn>> + Send>,
+>;
+type HolderTurnFn = Arc<dyn Fn() -> HolderTurnFuture + Send + Sync>;
+
+/// Acquires a page's [`GestureTurn`](crate::gesture_order::GestureTurn) for
+/// Live view holder input, waiting for any stopping Automation Gesture to
+/// drain first (ADR 0151, #1960).
+pub(crate) struct HolderTurnAcquirer(HolderTurnFn);
+
+impl HolderTurnAcquirer {
+    /// Wraps an async closure that waits for stopping calls to drain and then
+    /// acquires the page's [`GestureTurn`](crate::gesture_order::GestureTurn).
+    pub(crate) fn new<F, Fut>(acquire: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<crate::gesture_order::GestureTurn>>
+            + Send
+            + 'static,
+    {
+        Self(Arc::new(move || Box::pin(acquire())))
+    }
+
+    async fn acquire(&self) -> Option<crate::gesture_order::GestureTurn> {
+        (self.0)().await
+    }
+}
+
+/// A [`ScreencastPage`] backed by a [`PageDriver`] whose Live view input
+/// events always acquire the page's [`GestureOrder`](crate::gesture_order::GestureOrder)
+/// turn via [`HolderTurnAcquirer`] before sending any `Input.*` CDP command
+/// (ADR 0151, #1960).
+pub(crate) struct OrderedScreencastPage {
+    driver: PageDriver,
+    order: HolderTurnAcquirer,
+}
+
+impl OrderedScreencastPage {
+    /// Pairs `driver` with `order` so holder input cannot interleave with an
+    /// Automation Gesture.
+    pub(crate) fn new(driver: PageDriver, order: HolderTurnAcquirer) -> Self {
+        Self { driver, order }
+    }
+}
+
+impl ScreencastPage for OrderedScreencastPage {
+    fn events(&self) -> Subscription {
+        self.driver.events()
+    }
+
+    fn send(&self, command: ScreencastCommand) -> Watching<'_, Result<(), Failure>> {
+        self.driver.send_screencast(command)
+    }
+
+    fn dispatch_input(&self, input: LiveViewInput) -> Watching<'_, Result<(), Failure>> {
+        Box::pin(async move {
+            let Some(turn) = self.order.acquire().await else {
+                return Ok(());
+            };
+            self.driver.dispatch_input_in_turn(&turn, input).await
         })
     }
 }

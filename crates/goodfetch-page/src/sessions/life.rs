@@ -20,6 +20,7 @@
 mod ending;
 
 pub(crate) use ending::Ending;
+use ending::{Admitted, InFlight, ending, kept_end};
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -27,9 +28,7 @@ use std::time::Duration;
 use goodfetch_engine::CallError;
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::transition::{InvalidTransition, Refusal};
-use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue, ENGINE_PANICKED};
-use goodfetch_protocol::governor::PAGE_MEMORY_EXCEEDED;
-use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
+use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue};
 use goodfetch_protocol::page::{BrowserExit, PAGE_CRASHED, PageId, SessionId};
 use tokio::sync::watch;
 
@@ -42,8 +41,9 @@ use crate::cdp::driver::ENDING_KNOWN_WITHIN;
 pub(super) use crate::errors::session_closed;
 use crate::errors::{
     browser_crashed, cancelled, events_lost, invalid_transition, page_closed, page_memory_exceeded,
-    renderer_crashed,
+    renderer_crashed, stopped_by_person,
 };
+use crate::gesture_order::GestureStop;
 
 /// How long a call that failed as its page went waits for the page's end
 /// to be known, so it raises what ended the page rather than its own
@@ -335,25 +335,60 @@ impl PageLife {
     ///
     /// Dropping the future drops `work` and releases any acquired automation
     /// turn slot.
-    pub(crate) async fn call_for<T>(
+    pub(crate) fn call_for<'a, T: 'a>(
+        &'a self,
+        event: PageEvent,
+        acts_for_model: bool,
+        work: impl Future<Output = Result<T, CallError>> + 'a,
+    ) -> impl Future<Output = Result<T, CallError>> + 'a {
+        self.run_call(event, acts_for_model, move |_| work)
+    }
+
+    /// Runs a [`PageEvent::Gesture`] call, handing it the Attended Session's
+    /// [`GestureStop`] handle so it stops cleanly at its next Safe point when
+    /// a person takes control (ADR 0151, #1960).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future drops `work` and releases the automation turn slot.
+    pub(crate) fn call_gesture<'a, T: 'a, F>(
+        &'a self,
+        acts_for_model: bool,
+        work: impl FnOnce(GestureStop) -> F + 'a,
+    ) -> impl Future<Output = Result<T, CallError>> + 'a
+    where
+        F: Future<Output = Result<T, CallError>> + 'a,
+    {
+        self.run_call(PageEvent::Gesture, acts_for_model, work)
+    }
+
+    async fn run_call<T, F>(
         &self,
         event: PageEvent,
         acts_for_model: bool,
-        work: impl Future<Output = Result<T, CallError>>,
-    ) -> Result<T, CallError> {
-        let _turn = if matches!(event, PageEvent::Gesture | PageEvent::Goto)
+        work: impl FnOnce(GestureStop) -> F,
+    ) -> Result<T, CallError>
+    where
+        F: Future<Output = Result<T, CallError>>,
+    {
+        let (_turn, stop) = if matches!(event, PageEvent::Gesture | PageEvent::Goto)
             && let Some(turn) = &self.shared.turn
             && !matches!(
                 *self.shared.state.borrow(),
                 PageState::Closing | PageState::Closed | PageState::Crashed
             ) {
-            Some(turn.enter_automation(acts_for_model)?)
+            let (guard, stop) = turn.enter_automation(acts_for_model)?;
+            (Some(guard), stop)
         } else {
-            None
+            (None, GestureStop::none())
         };
         let _in_flight = InFlight::new(&self.shared.calls);
         let mut request = self.shared.request.subscribe();
-        let admitted = self.admit(event).await?;
+        let admitted = if event == PageEvent::Gesture && stop.is_active() {
+            Box::pin(self.admit_gesture(&stop)).await?
+        } else {
+            self.admit(event).await?
+        };
         let mut navigated = match admitted {
             Admitted::Navigation(number) => Some(Navigated {
                 life: self,
@@ -364,7 +399,7 @@ impl PageLife {
         };
         let _paused = matches!(admitted, Admitted::Paused).then(|| Paused { life: self });
         let mut ended = self.shared.ended.subscribe();
-        let mut work = std::pin::pin!(work);
+        let mut work = std::pin::pin!(work(stop));
         tokio::select! {
             biased;
             answered = &mut work => match answered {
@@ -377,6 +412,14 @@ impl PageLife {
                 Err(error) => Err(self.settled(error, &mut request).await),
             },
             Some(error) = ending(&mut ended) => Err(error),
+        }
+    }
+
+    async fn admit_gesture(&self, stop: &GestureStop) -> Result<Admitted, CallError> {
+        tokio::select! {
+            biased;
+            person = stop.stopped() => Err(stopped_by_person(person)),
+            admitted = self.admit(PageEvent::Gesture) => admitted,
         }
     }
 
@@ -653,22 +696,6 @@ impl PageLife {
     }
 }
 
-/// A call on a page in flight, counted until the value drops.
-struct InFlight<'a>(&'a watch::Sender<usize>);
-
-impl<'a> InFlight<'a> {
-    fn new(calls: &'a watch::Sender<usize>) -> Self {
-        calls.send_modify(|calls| *calls += 1);
-        Self(calls)
-    }
-}
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        self.0.send_modify(|calls| *calls -= 1);
-    }
-}
-
 /// A navigation call on a page, which leaves the page's `Navigating` state
 /// once it ends, its future dropped included.
 struct Navigated<'a> {
@@ -684,16 +711,6 @@ impl Drop for Navigated<'_> {
     }
 }
 
-/// What [`PageLife::admit`] returned for the admitted call.
-enum Admitted {
-    /// A navigation call with its sequence number.
-    Navigation(u64),
-    /// A Human pause call that moved the page into `Paused`.
-    Paused,
-    /// Any other admitted call.
-    Other,
-}
-
 /// A Human pause on a page, which leaves `Paused` for `Open` once it ends,
 /// its future dropped included.
 struct Paused<'a> {
@@ -704,28 +721,6 @@ impl Drop for Paused<'_> {
     fn drop(&mut self) {
         self.life.pause_ended();
     }
-}
-
-/// What its page's end raises, once `ended` holds it; none when the page's
-/// state went first.
-async fn ending(ended: &mut watch::Receiver<Option<CallError>>) -> Option<CallError> {
-    ended
-        .wait_for(Option::is_some)
-        .await
-        .ok()
-        .and_then(|raised| raised.clone())
-}
-
-/// Whether `ended`, what ended a page that closed, is what its later calls
-/// raise in place of `closed`: `page_memory_exceeded`, `engine_panicked` or
-/// `page_events_lost`.
-fn kept_end(ended: &CallError) -> bool {
-    [
-        PAGE_MEMORY_EXCEEDED.name,
-        ENGINE_PANICKED.name,
-        PAGE_EVENTS_LOST.name,
-    ]
-    .contains(&ended.code())
 }
 
 /// One Session's state. Clones share it.

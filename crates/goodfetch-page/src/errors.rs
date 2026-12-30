@@ -303,6 +303,30 @@ pub(crate) fn cancelled(by: CancelledBy, closed: ClosedValue) -> CallError {
     cancelled_for(by, closed, None)
 }
 
+/// `call_cancelled` for an Automation call stopped at its next safe point
+/// when a person took control of an Attended Session (ADRs 0113 and 0151):
+/// `by: person`, naming `person`, with `closed` absent since nothing closed.
+pub(crate) fn stopped_by_person(person: Option<String>) -> CallError {
+    let message = match &person {
+        Some(name) => format!(
+            "the call was stopped at its next safe point because `{name}` took control of the Attended Session"
+        ),
+        None => {
+            "the call was stopped at its next safe point because a person took control of the Attended Session"
+                .to_owned()
+        }
+    };
+    CallError::new(
+        &CALL_CANCELLED,
+        message,
+        &CallCancelledDetails {
+            by: CancelledBy::Person,
+            closed: None,
+            person,
+        },
+    )
+}
+
 /// As [`cancelled`], naming `person`, whom the stopping Client acts for
 /// (ADR 0031), when known.
 fn cancelled_for(by: CancelledBy, closed: ClosedValue, person: Option<String>) -> CallError {

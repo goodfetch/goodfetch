@@ -417,6 +417,7 @@ impl Sessions {
         // The runner clicks on the page while it is taken in, before its
         // owner starts and lends it the pointer.
         let (order, pointer) = GestureOrder::new();
+        driver.bind_gesture_order(order.hold());
         let (routed, fingerprint_script) = self
             .hold(
                 HoldPage {

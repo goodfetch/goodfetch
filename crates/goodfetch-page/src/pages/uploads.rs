@@ -13,9 +13,8 @@ use goodfetch_protocol::page::{Acted, TARGET_UNSUPPORTED, TargetUnsupportedDetai
 
 use super::{Pages, in_call};
 use crate::cdp::CdpPage;
-use crate::errors::Call;
+use crate::errors::{Call, stopped_by_person};
 use crate::guard::{Action, SentMark};
-use crate::sessions::lifecycle::PageEvent;
 use crate::uploads;
 
 /// Unread `$/upload_chunk` notifications allowed per `run.upload_file` call:
@@ -170,30 +169,14 @@ impl Pages {
         .await?;
         let set = page
             .life
-            .call_for(PageEvent::Gesture, context.acts_for_model(), async {
-                let _turn = page.owner.turn().await?;
-                let Some(chooser) = page.owner.take_file_chooser(&params.file_chooser_id) else {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!("unknown file chooser `{}`", params.file_chooser_id.0),
-                    ));
-                };
-                SentMark {
-                    window: &page.run.send_window,
-                    lease: page.lease(),
-                }
-                .mark(FILE_CHOOSER_SET_FILES.name)
-                .await?;
-                CdpPage::of(&page.driver)
-                    .set_file_input_files_by_backend_node(
-                        chooser.session.as_ref(),
-                        backend_node_id,
-                        staged.paths(),
-                        &Call::Action {
-                            operation: FILE_CHOOSER_SET_FILES.name,
-                        },
-                    )
-                    .await
+            .call_gesture(context.acts_for_model(), |stop| {
+                set_chooser_files_in_turn(
+                    &page,
+                    &params.file_chooser_id,
+                    backend_node_id,
+                    staged.paths(),
+                    stop,
+                )
             })
             .await;
         if let Some(failure) = page.owner.take_dialog_failure() {
@@ -213,6 +196,54 @@ impl Pages {
             .await?;
         Ok(Acted {})
     }
+}
+
+async fn set_chooser_files_in_turn(
+    page: &crate::sessions::OpenPage,
+    file_chooser_id: &goodfetch_protocol::page::files::FileChooserId,
+    backend_node_id: i64,
+    staged_paths: &[String],
+    stop: crate::gesture_order::GestureStop,
+) -> Result<(), CallError> {
+    if let Some(stopped) = stop.stopped_person() {
+        return Err(stopped_by_person(stopped.0));
+    }
+    let mut turn = if stop.is_active() {
+        tokio::select! {
+            biased;
+            person = stop.stopped() => return Err(stopped_by_person(person)),
+            turn = page.owner.turn() => turn?,
+        }
+    } else {
+        page.owner.turn().await?
+    };
+    let cdp = CdpPage::of(&page.driver);
+    let call = Call::Action {
+        operation: FILE_CHOOSER_SET_FILES.name,
+    };
+    if let Some(stopped) = stop.stopped_person() {
+        let _ = cdp.release_held_devices(turn.devices(), &call).await;
+        return Err(stopped_by_person(stopped.0));
+    }
+    let Some(chooser) = page.owner.take_file_chooser(file_chooser_id) else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("unknown file chooser `{}`", file_chooser_id.0),
+        ));
+    };
+    SentMark {
+        window: &page.run.send_window,
+        lease: page.lease(),
+    }
+    .mark(FILE_CHOOSER_SET_FILES.name)
+    .await?;
+    cdp.set_file_input_files_by_backend_node(
+        chooser.session.as_ref(),
+        backend_node_id,
+        staged_paths,
+        &call,
+    )
+    .await
 }
 
 fn file_chooser_unsupported(message: String, accepts: &str, found: &str) -> CallError {

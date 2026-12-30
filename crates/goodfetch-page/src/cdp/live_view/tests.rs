@@ -718,3 +718,126 @@ fn live_view_inputs_dispatch_one_cdp_command_each_for_layouts_composition_and_to
         assert_eq!(work.read(Row::CdpFileOpens), 0);
     });
 }
+
+/// Holder input dispatched through [`OrderedScreencastPage`] waits until any
+/// stopping Automation Gesture finishes and releases `GestureOrder`, then
+/// reaches the browser strictly in order after the stopped call's commands
+/// with nothing dropped or interleaved (ADR 0151, #1960).
+#[test]
+fn ordered_screencast_page_waits_for_gesture_order_and_preserves_holder_input_order() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (driver, mut played, connection) = crate::live_run::played_page();
+        let (mut order, _pointer) = crate::gesture_order::GestureOrder::new();
+        driver.bind_gesture_order(order.hold());
+
+        // Acquire an initial GestureTurn simulating a running automation call.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        order.ask(tx);
+        let automation_turn = rx.await.expect("automation turn granted");
+
+        // Drive GestureOrder inside a concurrent future (no raw tokio::spawn)
+        // so `ask` never contends with `changed().await`.
+        let (ask_tx, mut ask_rx) = tokio::sync::mpsc::channel::<
+            tokio::sync::oneshot::Sender<crate::gesture_order::GestureTurn>,
+        >(8);
+        let stop_pump = tokio_util::sync::CancellationToken::new();
+        let stop_pump_bg = stop_pump.clone();
+        let pump = async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop_pump_bg.cancelled() => break,
+                    () = order.changed() => {}
+                    Some(reply) = ask_rx.recv() => order.ask(reply),
+                }
+            }
+        };
+
+        let (drained_tx, drained_rx) = tokio::sync::watch::channel(false);
+        let acquirer = super::HolderTurnAcquirer::new(move || {
+            let ask_tx = ask_tx.clone();
+            let mut drained_rx = drained_rx.clone();
+            async move {
+                let _ = drained_rx.wait_for(|done| *done).await;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                ask_tx.send(tx).await.ok()?;
+                rx.await.ok()
+            }
+        });
+        let screencast = super::OrderedScreencastPage::new(driver.clone(), acquirer);
+
+        let browser = async {
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let cmd = played.command().await;
+                let text = cmd["params"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                seen.push((cmd["method"].as_str().unwrap_or_default().to_owned(), text));
+                played
+                    .send(&[crate::cdp::driver::replay::answer(&cmd, json!({}))])
+                    .await;
+            }
+            seen
+        };
+
+        let (holder_started_tx, holder_started_rx) = tokio::sync::oneshot::channel();
+        let (holder_done_tx, holder_done_rx) = tokio::sync::oneshot::channel();
+        let holder = async move {
+            let _ = holder_started_rx.await;
+            let send_text = |text: &str| LiveViewInput::Composition {
+                text: text.to_owned(),
+                ended: true,
+            };
+            screencast
+                .dispatch_input(send_text("h1"))
+                .await
+                .expect("holder input h1 dispatches");
+            screencast
+                .dispatch_input(send_text("h2"))
+                .await
+                .expect("holder input h2 dispatches");
+            screencast
+                .dispatch_input(send_text("h3"))
+                .await
+                .expect("holder input h3 dispatches");
+            let _ = holder_done_tx.send(());
+        };
+
+        let actor = async {
+            let cdp = crate::cdp::CdpPage::of(&driver);
+            let call = crate::errors::Call::Action {
+                operation: "locator.press_sequentially",
+            };
+            // Automation sends its last command before stopping.
+            cdp.insert_text("auto-last", &call)
+                .await
+                .expect("automation command inside turn");
+
+            // Start holder input while automation still holds GestureTurn and is draining.
+            let _ = holder_started_tx.send(());
+            tokio::task::yield_now().await;
+
+            // Drop automation's GestureTurn and signal drain complete.
+            drop(automation_turn);
+            drained_tx.send_replace(true);
+
+            holder_done_rx.await.expect("holder task completes");
+            stop_pump.cancel();
+            drop(driver);
+            drop(cdp);
+        };
+
+        let ((), seen, (), (), ()) = tokio::join!(pump, browser, holder, actor, connection);
+        assert_eq!(
+            seen,
+            vec![
+                ("Input.insertText".to_owned(), "auto-last".to_owned()),
+                ("Input.insertText".to_owned(), "h1".to_owned()),
+                ("Input.insertText".to_owned(), "h2".to_owned()),
+                ("Input.insertText".to_owned(), "h3".to_owned()),
+            ]
+        );
+    });
+}

@@ -195,45 +195,44 @@ async fn click_one(
         return ClickOutcome::Refused(error);
     }
     let (limit, duration) = page.action_timeout.clone();
-    let request = Request {
-        operation: OPERATION,
-        locator: LocatorRef::of(locator),
-        handle: Some(handle),
-        action: Action::Click(crate::guard::ClickOptions::default()),
-        force: false,
-        window: Window {
-            limit,
-            duration,
-            spent: Duration::ZERO,
-            progress: Some(page.run.progress.clone()),
-        },
-        form: context.form(),
-        hiding: page
-            .owner
-            .hidden(&page.run.trace, (&locator.page_id, &page.session)),
-        owner: &page.owner,
-        sent: SentMark {
-            window: &page.run.send_window,
-            lease: page.lease(),
-        },
-        human_input: None,
-        test_id_attribute: &page.test_id_attribute,
-        trace: page
-            .trace_capture
-            .as_ref()
-            .map(|stage| crate::guard::TraceAction {
-                stage,
-                page_id: &locator.page_id,
-                latest_frame: &page.latest_frame,
-            }),
-    };
     let acted = page
         .life
-        .call_for(
-            PageEvent::Gesture,
-            context.acts_for_model(),
-            guard::act(&page.driver, request, &page.clock),
-        )
+        .call_gesture(context.acts_for_model(), |stop| {
+            let request = Request {
+                operation: OPERATION,
+                locator: LocatorRef::of(locator),
+                handle: Some(handle),
+                action: Action::Click(crate::guard::ClickOptions::default()),
+                force: false,
+                window: Window {
+                    limit,
+                    duration,
+                    spent: Duration::ZERO,
+                    progress: Some(page.run.progress.clone()),
+                },
+                form: context.form(),
+                hiding: page
+                    .owner
+                    .hidden(&page.run.trace, (&locator.page_id, &page.session)),
+                owner: &page.owner,
+                sent: SentMark {
+                    window: &page.run.send_window,
+                    lease: page.lease(),
+                },
+                human_input: None,
+                test_id_attribute: &page.test_id_attribute,
+                trace: page
+                    .trace_capture
+                    .as_ref()
+                    .map(|stage| crate::guard::TraceAction {
+                        stage,
+                        page_id: &locator.page_id,
+                        latest_frame: &page.latest_frame,
+                    }),
+                stop,
+            };
+            guard::act(&page.driver, request, &page.clock)
+        })
         .await;
     if let Err(error) = acted {
         drop(armed);

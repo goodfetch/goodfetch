@@ -1,9 +1,12 @@
 //! Page end reasons mapped onto the ADR 0128 `lifecycle` page events.
 
 use goodfetch_engine::CallError;
-use goodfetch_protocol::connection::ClosedValue;
+use goodfetch_protocol::connection::{ClosedValue, ENGINE_PANICKED};
+use goodfetch_protocol::governor::PAGE_MEMORY_EXCEEDED;
 use goodfetch_protocol::page::BrowserExit;
+use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
 use goodfetch_protocol::settings::SettingLimit;
+use tokio::sync::watch;
 
 use super::super::lifecycle::PageEvent;
 
@@ -58,4 +61,52 @@ impl Ending {
             Self::LeaseEnded(_) => PageEvent::LeaseEnded,
         }
     }
+}
+
+/// A call on a page in flight, counted until the value drops.
+pub(super) struct InFlight<'a>(&'a watch::Sender<usize>);
+
+impl<'a> InFlight<'a> {
+    pub(super) fn new(calls: &'a watch::Sender<usize>) -> Self {
+        calls.send_modify(|calls| *calls += 1);
+        Self(calls)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|calls| *calls -= 1);
+    }
+}
+
+/// What [`super::PageLife::admit`] returned for the admitted call.
+pub(super) enum Admitted {
+    /// A navigation call with its sequence number.
+    Navigation(u64),
+    /// A Human pause call that moved the page into `Paused`.
+    Paused,
+    /// Any other admitted call.
+    Other,
+}
+
+/// What its page's end raises, once `ended` holds it; none when the page's
+/// state went first.
+pub(super) async fn ending(ended: &mut watch::Receiver<Option<CallError>>) -> Option<CallError> {
+    ended
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|raised| raised.clone())
+}
+
+/// Whether `ended`, what ended a page that closed, is what its later calls
+/// raise in place of `closed`: `page_memory_exceeded`, `engine_panicked` or
+/// `page_events_lost`.
+pub(super) fn kept_end(ended: &CallError) -> bool {
+    [
+        PAGE_MEMORY_EXCEEDED.name,
+        ENGINE_PANICKED.name,
+        PAGE_EVENTS_LOST.name,
+    ]
+    .contains(&ended.code())
 }

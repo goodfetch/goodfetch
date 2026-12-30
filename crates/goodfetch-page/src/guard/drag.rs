@@ -6,15 +6,16 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
+use goodfetch_protocol::connection::CALL_CANCELLED;
 use goodfetch_protocol::page::Locator;
 
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
     Acted, ActionBudget, Asked, CheckOutcome, CheckTiming, DisarmOutcome, DispatchTracker,
     HeldPointer, PendingDisarm, PendingSettle, Request, ResolvedOutcome, SLICE, asked_of,
-    at_deadline, check_once, check_slice, deadline_error, landed, lift_hiding, lift_hiding_for,
-    mismatched, post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
-    yield_if_routed,
+    at_deadline, check_once, check_slice, check_stop, deadline_error, landed, lift_hiding,
+    lift_hiding_for, mismatched, post_dispatch_error, release_held_before_stop, resolve_landed,
+    settled, stop_turn, uncertain_at, uncertain_error, yield_if_routed,
 };
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
@@ -31,10 +32,15 @@ const DRAG_STEPS: u32 = 5;
 /// Executes `locator.drag_to` from `request.locator` onto `target` inside the
 /// guard's already-granted `turn`, sharing `budget`.
 #[expect(
+    clippy::too_many_arguments,
+    reason = "two-phase drag state machine passes uncounted/counted drivers, request, target, turn, budget, clock, and dispatch tracker"
+)]
+#[expect(
     clippy::too_many_lines,
     reason = "two-phase drag state machine (source check/down, target check/move/up) with guaranteed pointer release"
 )]
 pub(super) async fn run(
+    uncounted: &PageDriver,
     page: &PageDriver,
     request: &Request<'_>,
     target: &Locator,
@@ -56,8 +62,12 @@ pub(super) async fn run(
     let mut answered_source = false;
     let mut isolated_probed_source = false;
     let (sx, sy, mut held) = loop {
+        if let Some(err) = check_stop(&request.stop) {
+            return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+        }
         if should_yield {
             turn = yield_if_routed(
+                uncounted,
                 request,
                 turn,
                 &mut routed,
@@ -74,6 +84,9 @@ pub(super) async fn run(
             .is_none()
         {
             return Err(deadline_error(request, last_source, budget.spent()));
+        }
+        if let Some(err) = check_stop(&request.stop) {
+            return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
         }
         let remaining = budget.remaining();
         if remaining.is_zero() {
@@ -145,6 +158,12 @@ pub(super) async fn run(
                 return Err(deadline_error(request, last_source, budget.spent()));
             }
         };
+        if let Some(err) = check_stop(&request.stop) {
+            let disarm_armed = matches!(seen, Seen::Armed { forced: false, .. });
+            return Err(
+                stop_turn(uncounted, &mut turn, request.operation, disarm_armed, err).await,
+            );
+        }
         match seen {
             Seen::Armed { x, y, forced, .. } => {
                 request.sent.mark(request.operation).await?;
@@ -277,6 +296,9 @@ pub(super) async fn run(
         let mut answered_target = false;
         let mut isolated_probed_target = false;
         let (tx, ty) = loop {
+            if let Some(err) = check_stop(&request.stop) {
+                return Err(err);
+            }
             let remaining = budget.remaining();
             if remaining.is_zero() {
                 return Err(target_deadline(request, target_ref, last_target, budget));
@@ -342,6 +364,9 @@ pub(super) async fn run(
                     return Err(target_deadline(request, target_ref, last_target, budget));
                 }
             };
+            if let Some(err) = check_stop(&request.stop) {
+                return Err(err);
+            }
             match seen {
                 Seen::Armed { x, y, .. } => break (x, y),
                 Seen::Invalid { selector, message } => {
@@ -372,6 +397,9 @@ pub(super) async fn run(
         let mut watch = page.watch_gesture();
         Box::pin(watch.during(async {
             for (mx, my) in crate::cdp::pointer_moves((sx, sy), (tx, ty), DRAG_STEPS) {
+                if let Some(err) = check_stop(&request.stop) {
+                    return Err(err);
+                }
                 cdp.pointer_drag_to(mx, my, &call).await?;
                 held.move_to(Point { x: mx, y: my });
             }
@@ -404,6 +432,10 @@ pub(super) async fn run(
                 if cdp.pointer_up(at.x, at.y, &call).await.is_ok() {
                     held.disarm();
                 }
+            }
+            if error.code() == CALL_CANCELLED.name {
+                release_held_before_stop(uncounted, turn.devices(), request.operation).await;
+                return Err(error);
             }
             let target_asked = Asked {
                 locator: target_ref,

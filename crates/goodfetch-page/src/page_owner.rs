@@ -351,6 +351,7 @@ impl PageOwner {
         closed: CallError,
         metrics: &Metrics,
     ) -> Self {
+        start.cdp.bind_gesture_order(order.hold());
         let worlds = start.cdp.worlds().clone();
         let actor_cdp = start.cdp.clone();
         let parts = PageParts {
@@ -618,6 +619,26 @@ impl PageOwner {
     /// Dropping the future gives up the place in the order.
     pub(crate) async fn turn(&self) -> Result<GestureTurn, CallError> {
         self.work.count(Row::ActionOwnerRoundTrips);
+        self.request_turn().await
+    }
+
+    /// Waits for a Live view holder input event's turn in the Page's Gesture
+    /// order without counting an Automation `C3.owner_round_trips` round trip
+    /// (ADR 0151, #1960).
+    ///
+    /// # Errors
+    ///
+    /// Once the owner has gone, `closed`, or `engine_panicked` when a panic
+    /// of one of its tasks closed it.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future gives up the place in the order.
+    pub(crate) async fn holder_turn(&self) -> Result<GestureTurn, CallError> {
+        self.request_turn().await
+    }
+
+    async fn request_turn(&self) -> Result<GestureTurn, CallError> {
         let (answer, answered) = oneshot::channel();
         if self.asks.send(Ask::Turn(answer)).await.is_err() {
             return Err(self.gone().await);

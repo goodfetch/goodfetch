@@ -510,7 +510,8 @@ impl CdpPage {
 
     /// Clicks at (`x`, `y`) in the page's viewport with the left button, as
     /// trusted input, wherever in the page's frames that point lies, with
-    /// no deadline: one burst, as [`Self::pointer_click`]'s.
+    /// no deadline: one burst, as [`Self::pointer_click`]'s. Requires holding
+    /// the page's [`LentPointer`](crate::gesture_order::LentPointer) (#1960).
     ///
     /// # Errors
     ///
@@ -519,17 +520,28 @@ impl CdpPage {
     /// # Cancel safety
     ///
     /// As [`Self::pointer_click`]'s.
-    pub(crate) async fn pointer_press(&self, x: f64, y: f64) -> Result<(), NotTaken> {
+    pub(crate) async fn pointer_press(
+        &self,
+        _pointer: &crate::gesture_order::LentPointer,
+        x: f64,
+        y: f64,
+    ) -> Result<(), NotTaken> {
         self.page.press(x, y).await.map_err(NotTaken)
     }
 
     /// Moves the pointer to (`x`, `y`) in the page's viewport, as trusted
-    /// input, pressing nothing.
+    /// input, pressing nothing. Requires holding the page's
+    /// [`LentPointer`](crate::gesture_order::LentPointer) (#1960).
     ///
     /// # Errors
     ///
     /// When the page went.
-    pub(crate) async fn pointer_move(&self, x: f64, y: f64) -> Result<(), NotTaken> {
+    pub(crate) async fn pointer_move(
+        &self,
+        _pointer: &crate::gesture_order::LentPointer,
+        x: f64,
+        y: f64,
+    ) -> Result<(), NotTaken> {
         self.page.move_pointer(x, y).await.map_err(NotTaken)
     }
 }

@@ -56,7 +56,7 @@ pub(crate) mod world;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
@@ -71,7 +71,7 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
-use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::tasks::{self, TaskOwner, TaskStarter};
@@ -527,6 +527,10 @@ pub(crate) struct Browser {
     /// attempt, by its kind (ADR 0140's C3), or a guard's check; none on
     /// every other handle.
     counting: Option<Row>,
+    /// Page-scoped `GestureOrder` hold tracker bound once the page's order
+    /// exists; enforces that every `Input.*` command is sent while holding the
+    /// order (#1960, ADR 0151).
+    gesture_order: Option<Arc<OnceLock<crate::gesture_order::OrderHold>>>,
 }
 
 impl std::ops::Deref for Browser {
@@ -767,6 +771,7 @@ impl Browser {
             shared,
             request: None,
             counting: None,
+            gesture_order: None,
         }
     }
 
@@ -793,6 +798,7 @@ impl Browser {
             shared: self.shared,
             request: Some(request),
             counting: self.counting,
+            gesture_order: self.gesture_order,
         }
     }
 
@@ -802,7 +808,41 @@ impl Browser {
             shared: self.shared,
             request: self.request,
             counting: Some(row),
+            gesture_order: self.gesture_order,
         }
+    }
+
+    /// Returns this browser handle bound to one page's `GestureOrder` hold
+    /// cell so every `Input.*` command verifies the order is held (#1960).
+    fn with_gesture_order(
+        self,
+        gesture_order: Arc<OnceLock<crate::gesture_order::OrderHold>>,
+    ) -> Self {
+        Self {
+            shared: self.shared,
+            request: self.request,
+            counting: self.counting,
+            gesture_order: Some(gesture_order),
+        }
+    }
+
+    /// Refuses any `Input.*` CDP command sent on a page whose `GestureOrder`
+    /// is bound when neither `GestureTurn` nor `LentPointer` is held (#1960).
+    /// Zero overhead for non-`Input.*` commands (evaluated at compile time).
+    fn require_gesture_order<C: Command>(&self) -> Result<(), Failure> {
+        if const { is_input_method(C::METHOD) }
+            && let Some(hold) = self.gesture_order.as_ref().and_then(|cell| cell.get())
+            && !hold.is_held()
+        {
+            tracing::error!(
+                method = C::METHOD,
+                "invariant violation: CDP input command sent outside the page's GestureOrder"
+            );
+            return Err(Failure::Withheld {
+                method: Cow::Borrowed(C::METHOD),
+            });
+        }
+        Ok(())
     }
 
     /// Sets the headless window identity during connect, before the browser
@@ -921,6 +961,7 @@ impl Browser {
         params: &C,
         limit: Duration,
     ) -> Result<C::Returns, Failure> {
+        self.require_gesture_order::<C>()?;
         self.leased::<C>()?;
         self.counted();
         let started = self.clock.now();
@@ -1037,6 +1078,9 @@ impl Browser {
         C: Command,
         C::Returns: Send + 'static,
     {
+        if let Err(failure) = self.require_gesture_order::<C>() {
+            return Err(self.failed(call, &failure).await);
+        }
         if let Err(failure) = self.leased::<C>() {
             return Err(self.failed(call, &failure).await);
         }
@@ -1113,6 +1157,7 @@ impl Browser {
         commands: &[C],
         limit: Duration,
     ) -> Result<(), Failure> {
+        self.require_gesture_order::<C>()?;
         self.leased::<C>()?;
         for _ in commands {
             self.counted();
@@ -1125,6 +1170,9 @@ impl Browser {
     /// or key when an action future is dropped mid-dwell). Unleased so an
     /// ended lease or cancellation never leaves browser input stuck down.
     fn send_best_effort<C: Command>(&self, session: Option<&TargetSession>, params: &C) -> bool {
+        if self.require_gesture_order::<C>().is_err() {
+            return false;
+        }
         let queued = self.connection.send_best_effort(session, params);
         if queued {
             self.counted();
@@ -1233,8 +1281,8 @@ impl Browser {
     async fn failed(&self, call: &Call, failure: &Failure) -> CallError {
         if let Failure::Withheld { method } = failure
             && let Some(lease) = self.request.as_ref().and_then(RequestValue::lease)
+            && let Err(ended) = lease.check()
         {
-            let ended = lease.check().err().unwrap_or(LeaseEnded::Released);
             return lease.withheld(ended, method);
         }
         let mut exit = self.exit.clone();
@@ -3956,6 +4004,9 @@ pub(crate) struct PageShared {
     /// so [`PageDriver::begin_lent_targets`] routes `LentTab` directly to this
     /// page's Session even when multiple Sessions share a `RunningBrowser`.
     popup_handler: Arc<SyncMutex<Option<OnPopup>>>,
+    /// Page-scoped `GestureOrder` hold cell shared with `self.browser`
+    /// (#1960, ADR 0151).
+    gesture_order: Arc<OnceLock<crate::gesture_order::OrderHold>>,
 }
 
 /// One page's target, driven over its CDP session.
@@ -3991,6 +4042,8 @@ impl PageDriver {
         session_key: SessionKey,
     ) -> Self {
         let page_reader = PageReader::new(&browser.connection, &session);
+        let gesture_order = Arc::new(OnceLock::new());
+        let browser = browser.with_gesture_order(Arc::clone(&gesture_order));
         Self {
             browser,
             session,
@@ -4010,9 +4063,29 @@ impl PageDriver {
                 reader: Arc::new(watch::Sender::new(None)),
                 session_key,
                 popup_handler: Arc::new(SyncMutex::new(None)),
+                gesture_order,
             }),
         }
     }
+
+    /// Binds this page's [`GestureOrder`](crate::gesture_order::GestureOrder)
+    /// hold tracker so every `Input.*` CDP command sent through this driver
+    /// verifies the page's order is currently held (ADR 0151, #1960).
+    pub(crate) fn bind_gesture_order(&self, hold: crate::gesture_order::OrderHold) {
+        let _ = self.shared.gesture_order.set(hold);
+    }
+}
+
+/// Compile-time check whether a CDP method belongs to the `Input` domain.
+const fn is_input_method(method: &str) -> bool {
+    let bytes = method.as_bytes();
+    bytes.len() >= 6
+        && bytes[0] == b'I'
+        && bytes[1] == b'n'
+        && bytes[2] == b'p'
+        && bytes[3] == b'u'
+        && bytes[4] == b't'
+        && bytes[5] == b'.'
 }
 
 /// What a page carries for Foxhound for the request it serves now, which

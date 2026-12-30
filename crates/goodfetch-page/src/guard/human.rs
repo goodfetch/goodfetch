@@ -10,9 +10,10 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::HeldPointer;
+use super::{HeldPointer, check_stop, sleep_or_stop};
 use crate::cdp::{CdpPage, KeyPress, keys};
 use crate::errors::Unanswered;
+use crate::gesture_order::GestureStop;
 use crate::human_input::{KeyKind, Keystroke, PageHumanInput, Point, Viewport};
 use crate::page_reads::Turn;
 
@@ -59,12 +60,22 @@ impl Drop for HeldKey {
     }
 }
 
-/// Sleeps `delay` bounded by `end` on `clock`.
-async fn pace(clock: &Clock, end: tokio::time::Instant, delay: Duration) {
-    let wait = delay.min(end.saturating_duration_since(clock.now()));
-    if !wait.is_zero() {
-        clock.sleep(wait).await;
+/// Sleeps `delay` bounded by `end` on `clock`, waking early with
+/// `Some(call_cancelled)` if `stop` fires (ADR 0151, #1960).
+async fn pace_or_stop(
+    clock: &Clock,
+    end: tokio::time::Instant,
+    delay: Duration,
+    stop: &GestureStop,
+) -> Option<CallError> {
+    if let Some(err) = check_stop(stop) {
+        return Some(err);
     }
+    let wait = delay.min(end.saturating_duration_since(clock.now()));
+    if wait.is_zero() {
+        return None;
+    }
+    sleep_or_stop(clock, wait, stop).await
 }
 
 /// Moves the pointer along a human-like curve onto `target`, pauses briefly to
@@ -75,21 +86,30 @@ pub(super) async fn click(
     input: &PageHumanInput,
     (target, viewport): (Point, Viewport),
     (clock, end): (&Clock, tokio::time::Instant),
+    stop: &GestureStop,
 ) -> Result<(), CallError> {
     let budget = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
     let plan = input.click_plan(target, viewport, budget).await;
     for step in plan.approach {
-        pace(clock, end, step.after).await;
+        if let Some(err) = pace_or_stop(clock, end, step.after, stop).await {
+            return Err(err);
+        }
         turn.pointer_move_to(step.to.x, step.to.y).await?;
     }
-    pace(clock, end, plan.hover_settle).await;
+    if let Some(err) = pace_or_stop(clock, end, plan.hover_settle, stop).await {
+        return Err(err);
+    }
     let mut held = HeldPointer::arm(turn.cdp(), target);
     turn.pointer_down(target.x, target.y).await?;
-    pace(clock, end, plan.press_dwell).await;
+    let stopped = pace_or_stop(clock, end, plan.press_dwell, stop).await;
+    // Always finish press and release as a matched pair (ADR 0151, #1960).
     turn.pointer_up(target.x, target.y).await?;
     held.disarm();
+    if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -124,6 +144,7 @@ pub(super) async fn scroll(
     input: &PageHumanInput,
     spec: ScrollSpec,
     deadline: PaceDeadline<'_>,
+    stop: &GestureStop,
 ) -> Result<(), CallError> {
     let budget = deadline
         .end
@@ -134,7 +155,9 @@ pub(super) async fn scroll(
         .anchor_override
         .unwrap_or((plan.anchor.x, plan.anchor.y));
     for notch in plan.notches {
-        pace(deadline.clock, deadline.end, notch.after).await;
+        if let Some(err) = pace_or_stop(deadline.clock, deadline.end, notch.after, stop).await {
+            return Err(err);
+        }
         turn.pointer_wheel(anchor, notch.delta).await?;
     }
     Ok(())
@@ -148,6 +171,7 @@ pub(super) async fn press_and_hold(
     input: Option<&PageHumanInput>,
     spec: HoldSpec,
     deadline: PaceDeadline<'_>,
+    stop: &GestureStop,
 ) -> Result<(), CallError> {
     let remaining = deadline
         .end
@@ -158,14 +182,24 @@ pub(super) async fn press_and_hold(
             .press_and_hold(spec.target, spec.hold, spec.viewport, remaining)
             .await;
         for step in plan.approach {
-            pace(deadline.clock, deadline.end, step.after).await;
+            if let Some(err) = pace_or_stop(deadline.clock, deadline.end, step.after, stop).await {
+                return Err(err);
+            }
             turn.pointer_move_to(step.to.x, step.to.y).await?;
+        }
+        if let Some(err) = check_stop(stop) {
+            return Err(err);
         }
         let mut current = spec.target;
         let mut pointer_guard = HeldPointer::arm(turn.cdp(), current);
         turn.pointer_down(current.x, current.y).await?;
+        let mut stopped = None;
         for tremor in plan.hold_moves {
-            pace(deadline.clock, deadline.end, tremor.after).await;
+            if let Some(err) = pace_or_stop(deadline.clock, deadline.end, tremor.after, stop).await
+            {
+                stopped = Some(err);
+                break;
+            }
             match turn.pointer_drag_to(tremor.to.x, tremor.to.y).await {
                 Ok(()) => {
                     current = tremor.to;
@@ -179,16 +213,32 @@ pub(super) async fn press_and_hold(
                 }
             }
         }
-        pace(deadline.clock, deadline.end, plan.release_after).await;
+        if stopped.is_none() {
+            stopped = pace_or_stop(deadline.clock, deadline.end, plan.release_after, stop).await;
+        }
+        // Always release the button as a matched pair with `pointer_down`.
         turn.pointer_up(current.x, current.y).await?;
         pointer_guard.disarm();
+        if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+            return Err(err);
+        }
     } else {
+        if let Some(err) = check_stop(stop) {
+            return Err(err);
+        }
         turn.pointer_move_to(spec.target.x, spec.target.y).await?;
+        if let Some(err) = check_stop(stop) {
+            return Err(err);
+        }
         let mut pointer_guard = HeldPointer::arm(turn.cdp(), spec.target);
         turn.pointer_down(spec.target.x, spec.target.y).await?;
-        pace(deadline.clock, deadline.end, spec.hold.min(remaining)).await;
+        let stopped =
+            pace_or_stop(deadline.clock, deadline.end, spec.hold.min(remaining), stop).await;
         turn.pointer_up(spec.target.x, spec.target.y).await?;
         pointer_guard.disarm();
+        if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -226,9 +276,17 @@ async fn dispatch_strokes(
     strokes: Vec<Keystroke>,
     enter_as_key: bool,
     (clock, end): (&Clock, tokio::time::Instant),
+    stop: &GestureStop,
 ) -> Result<(), CallError> {
     let mut pending_up: Option<(HeldKey, Duration)> = None;
     for index in 0..strokes.len() {
+        if let Some(err) = check_stop(stop) {
+            if let Some((mut prev_held, _)) = pending_up.take() {
+                turn.key_up(&prev_held.key).await?;
+                prev_held.disarm();
+            }
+            return Err(err);
+        }
         let stroke = strokes[index];
         let next_overlap = strokes
             .get(index + 1)
@@ -237,11 +295,16 @@ async fn dispatch_strokes(
         let key = resolve_key(stroke.kind, enter_as_key)?;
         let Some(key) = key else {
             if let Some((mut prev_held, rem)) = pending_up.take() {
-                pace(clock, end, rem).await;
+                let stopped = pace_or_stop(clock, end, rem, stop).await;
                 turn.key_up(&prev_held.key).await?;
                 prev_held.disarm();
+                if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+                    return Err(err);
+                }
             }
-            pace(clock, end, stroke.after).await;
+            if let Some(err) = pace_or_stop(clock, end, stroke.after, stop).await {
+                return Err(err);
+            }
             if let KeyKind::Character(ch) = stroke.kind {
                 turn.insert_text(&ch.to_string()).await?;
             }
@@ -252,31 +315,55 @@ async fn dispatch_strokes(
             if let Some((mut prev_held, overlap_rem)) = pending_up.take() {
                 // Bounded digraph overlap: press the next key down while the
                 // previous key is still held, with both keys guarded by `HeldKey`.
-                let held = HeldKey::arm(turn.cdp(), key);
+                let mut held = HeldKey::arm(turn.cdp(), key);
                 turn.key_down(&held.key).await?;
-                pace(clock, end, overlap_rem).await;
+                let stopped = pace_or_stop(clock, end, overlap_rem, stop).await;
                 turn.key_up(&prev_held.key).await?;
                 prev_held.disarm();
+                if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+                    turn.key_up(&held.key).await?;
+                    held.disarm();
+                    return Err(err);
+                }
                 (held, stroke.dwell.saturating_sub(overlap_rem))
             } else {
-                pace(clock, end, stroke.after).await;
+                if let Some(err) = pace_or_stop(clock, end, stroke.after, stop).await {
+                    return Err(err);
+                }
                 let held = HeldKey::arm(turn.cdp(), key);
                 turn.key_down(&held.key).await?;
                 (held, stroke.dwell)
             };
         if !next_overlap.is_zero() && next_overlap < remaining_dwell {
-            pace(clock, end, remaining_dwell.saturating_sub(next_overlap)).await;
+            if let Some(err) = pace_or_stop(
+                clock,
+                end,
+                remaining_dwell.saturating_sub(next_overlap),
+                stop,
+            )
+            .await
+            {
+                turn.key_up(&held.key).await?;
+                held.disarm();
+                return Err(err);
+            }
             pending_up = Some((held, next_overlap));
         } else {
-            pace(clock, end, remaining_dwell).await;
+            let stopped = pace_or_stop(clock, end, remaining_dwell, stop).await;
             turn.key_up(&held.key).await?;
             held.disarm();
+            if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+                return Err(err);
+            }
         }
     }
     if let Some((mut prev_held, rem)) = pending_up.take() {
-        pace(clock, end, rem).await;
+        let stopped = pace_or_stop(clock, end, rem, stop).await;
         turn.key_up(&prev_held.key).await?;
         prev_held.disarm();
+        if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -289,10 +376,14 @@ pub(super) async fn fill(
     input: &PageHumanInput,
     value: &str,
     (clock, end): (&Clock, tokio::time::Instant),
+    stop: &GestureStop,
 ) -> Result<(), CallError> {
     let budget = end.saturating_duration_since(clock.now());
     let strokes = input.typing(value, budget).await;
-    dispatch_strokes(turn, strokes, false, (clock, end)).await?;
+    dispatch_strokes(turn, strokes, false, (clock, end), stop).await?;
+    if let Some(err) = check_stop(stop) {
+        return Err(err);
+    }
     match turn.call_if_readable::<_, bool>(VERIFY_FILL, &value).await {
         Ok(Some(false)) => turn.insert_text(value).await,
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
@@ -307,8 +398,9 @@ pub(super) async fn press_sequentially(
     input: &PageHumanInput,
     text: &str,
     (clock, end): (&Clock, tokio::time::Instant),
+    stop: &GestureStop,
 ) -> Result<(), CallError> {
     let budget = end.saturating_duration_since(clock.now());
     let strokes = input.typing(text, budget).await;
-    dispatch_strokes(turn, strokes, true, (clock, end)).await
+    dispatch_strokes(turn, strokes, true, (clock, end), stop).await
 }

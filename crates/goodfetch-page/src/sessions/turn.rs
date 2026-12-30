@@ -28,6 +28,7 @@ pub(crate) use self::table::{
     TurnEffect, TurnEvent, TurnRelease, TurnState, TurnWhenHeld, transition,
 };
 use crate::errors::{invalid_transition, session_closed};
+use crate::gesture_order::{GestureStop, StopEpoch};
 
 /// Snapshot of the Control lock's observable metadata pushed into
 /// [`SessionTurn`] whenever the Control lock or watcher set changes.
@@ -88,6 +89,7 @@ impl TurnSnapshot {
 pub(crate) struct SessionTurn {
     session_id: SessionId,
     state: Arc<watch::Sender<TurnSnapshot>>,
+    stop: Arc<watch::Sender<StopEpoch>>,
     work: CountedWork,
 }
 
@@ -125,9 +127,11 @@ impl SessionTurn {
             let id = session_id.clone();
             tasks.spawn(publish_control_events(run_id, id, rx, events, stopping));
         }
+        let (stop_tx, _) = watch::channel(StopEpoch::default());
         Self {
             session_id,
             state: Arc::new(tx),
+            stop: Arc::new(stop_tx),
             work,
         }
     }
@@ -170,7 +174,9 @@ impl SessionTurn {
         }
     }
 
-    /// Attempts to admit one Automation call (`Gesture` or `Goto`).
+    /// Attempts to admit one Automation call (`Gesture` or `Goto`), returning
+    /// its RAII turn guard alongside a [`GestureStop`] handle linearised with
+    /// [`Self::on_lock_taken`] (ADR 0151, #1960).
     ///
     /// # Errors
     ///
@@ -180,19 +186,24 @@ impl SessionTurn {
     pub(crate) fn enter_automation(
         &self,
         acts_for_model: bool,
-    ) -> Result<AutomationTurnGuard, CallError> {
+    ) -> Result<(AutomationTurnGuard, GestureStop), CallError> {
         self.work.count(Row::ActionTurnReadsOff);
         let event = TurnEvent::AutomationCall {
             when_held: TurnWhenHeld::Fail,
         };
-        let mut outcome: Result<TurnEffect, (TurnState, Option<String>, &'static str)> =
-            Ok(TurnEffect::Nothing);
+        let mut outcome: Result<
+            (TurnEffect, GestureStop),
+            (TurnState, Option<String>, &'static str),
+        > = Ok((TurnEffect::Nothing, GestureStop::none()));
         self.state
             .send_if_modified(|snap| match transition(snap.state, event) {
                 Ok((next, effect)) => {
                     let acting_changed = acting_kind(snap.state) != acting_kind(next);
                     snap.state = next;
-                    outcome = Ok(effect);
+                    let entered_epoch = self.stop.borrow().epoch;
+                    let stop =
+                        GestureStop::watch(self.stop.subscribe(), entered_epoch, acts_for_model);
+                    outcome = Ok((effect, stop));
                     if acting_changed {
                         snap.position += 1;
                         true
@@ -210,8 +221,8 @@ impl SessionTurn {
                 }
             });
         match outcome {
-            Ok(TurnEffect::Serve) => Ok(AutomationTurnGuard { turn: self.clone() }),
-            Ok(other) => Err(invalid_transition(
+            Ok((TurnEffect::Serve, stop)) => Ok((AutomationTurnGuard { turn: self.clone() }, stop)),
+            Ok((other, _)) => Err(invalid_transition(
                 "session_turn",
                 "enter_automation",
                 &format!("unexpected effect {other:?}"),
@@ -266,7 +277,13 @@ impl SessionTurn {
                 }
             };
             match transition(snap.state, event) {
-                Ok((next, _)) => {
+                Ok((next, effect)) => {
+                    if effect == TurnEffect::StopAutomation {
+                        self.stop.send_modify(|stop| {
+                            stop.epoch += 1;
+                            stop.person.clone_from(&lock.holder);
+                        });
+                    }
                     let changed = snap.state != next || snap.lock != lock;
                     snap.state = next;
                     snap.lock = lock;
@@ -283,6 +300,21 @@ impl SessionTurn {
                 }
             }
         });
+    }
+
+    /// Waits until no stopping Automation call remains in flight (`stopping == 0`)
+    /// so holder input never interleaves with a Gesture stopping at its next
+    /// Safe point (ADR 0151, #1960).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting with no side effects.
+    pub(crate) async fn wait_stopping_drained(&self) {
+        if stopping_count(self.state.borrow().state) == 0 {
+            return;
+        }
+        let mut rx = self.state.subscribe();
+        let _ = rx.wait_for(|snap| stopping_count(snap.state) == 0).await;
     }
 
     /// Notifies the turn that the Control lock left `Held`.

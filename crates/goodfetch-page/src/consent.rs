@@ -2409,6 +2409,7 @@ async fn deliver_ready_click(
     shared: &Shared,
     frame: &Frame,
     element: &Element<'_>,
+    pointer: &crate::gesture_order::LentPointer,
     (x, y): (f64, f64),
     end: tokio::time::Instant,
 ) -> ReadyClickOutcome {
@@ -2452,12 +2453,12 @@ async fn deliver_ready_click(
     } else if chain.is_empty() {
         ReachOutcome::Reached
     } else {
-        reach(shared, element, (x + dx, y + dy), end).await
+        reach(shared, element, pointer, (x + dx, y + dy), end).await
     };
     let paused_before_press =
         reach_outcome == ReachOutcome::Paused || shared.control_holder.borrow().is_some();
     let pressed = if reach_outcome == ReachOutcome::Reached && !paused_before_press {
-        shared.cdp.pointer_press(x + dx, y + dy).await
+        shared.cdp.pointer_press(pointer, x + dx, y + dy).await
     } else {
         Ok(())
     };
@@ -2541,7 +2542,8 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> ClickOutcome {
                 .unwrap_or(Readiness::Gone);
         match checked {
             Readiness::Ready { x, y } => {
-                let outcome = deliver_ready_click(shared, frame, &element, (x, y), end).await;
+                let outcome =
+                    deliver_ready_click(shared, frame, &element, &pointer, (x, y), end).await;
                 drop(pointer);
                 match outcome {
                     ReadyClickOutcome::Landed => return ClickOutcome::Landed,
@@ -2575,6 +2577,7 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> ClickOutcome {
 async fn reach(
     shared: &Shared,
     element: &Element<'_>,
+    pointer: &crate::gesture_order::LentPointer,
     (x, y): (f64, f64),
     end: tokio::time::Instant,
 ) -> ReachOutcome {
@@ -2607,7 +2610,7 @@ async fn reach(
         if remaining.is_zero() {
             return ReachOutcome::NotReached;
         }
-        if shared.cdp.pointer_move(x, y).await.is_err() {
+        if shared.cdp.pointer_move(pointer, x, y).await.is_err() {
             return if shared.control_holder.borrow().is_some() {
                 ReachOutcome::Paused
             } else {

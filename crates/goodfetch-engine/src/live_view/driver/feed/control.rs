@@ -250,6 +250,49 @@ impl Feed {
             return (Some(permission_denied("current control holder")), None);
         }
 
+        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
+        let requester_changed = prev_requester.as_ref() != self.control_lock.requester();
+        if holder_changed {
+            if let Some(new_holder) = self.control_lock.holder() {
+                self.holder_since = Some(self.kept.inner.clock.timestamp().into());
+                self.holder_surface = if prev_requester.as_ref() == Some(new_holder) {
+                    prev_requester_surface
+                } else {
+                    surface
+                };
+            } else {
+                self.holder_since = None;
+                self.holder_surface = None;
+            }
+        }
+        if requester_changed {
+            if self.control_lock.requester().is_some() {
+                self.requester_surface = surface;
+            } else {
+                self.requester_surface = None;
+            }
+        }
+        let release = if is_idle_release {
+            ControlLockRelease::Idle
+        } else if is_viewer_left {
+            ControlLockRelease::Lost
+        } else {
+            ControlLockRelease::Explicit
+        };
+        // Notify the turn coordinator immediately on take before replying or
+        // awaiting Audit/Run trace I/O so running Automation calls are
+        // signalled to stop and `stopping` is visible before `Granted` arrives
+        // (ADR 0151, #1960).
+        let notified_taken_early = holder_changed && self.control_lock.holder().is_some();
+        if notified_taken_early {
+            self.notify_lock_observer(
+                prev_holder.is_some(),
+                holder_changed,
+                requester_changed,
+                release,
+            );
+        }
+
         let effect_ctx = EffectContext {
             prev_holder: prev_holder.as_ref(),
             prev_surface,
@@ -281,41 +324,14 @@ impl Feed {
                 .await;
         }
 
-        let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
-        let requester_changed = prev_requester.as_ref() != self.control_lock.requester();
-        if holder_changed {
-            if let Some(new_holder) = self.control_lock.holder() {
-                self.holder_since = Some(self.kept.inner.clock.timestamp().into());
-                self.holder_surface = if prev_requester.as_ref() == Some(new_holder) {
-                    prev_requester_surface
-                } else {
-                    surface
-                };
-            } else {
-                self.holder_since = None;
-                self.holder_surface = None;
-            }
+        if !notified_taken_early {
+            self.notify_lock_observer(
+                prev_holder.is_some(),
+                holder_changed,
+                requester_changed,
+                release,
+            );
         }
-        if requester_changed {
-            if self.control_lock.requester().is_some() {
-                self.requester_surface = surface;
-            } else {
-                self.requester_surface = None;
-            }
-        }
-        let release = if is_idle_release {
-            ControlLockRelease::Idle
-        } else if is_viewer_left {
-            ControlLockRelease::Lost
-        } else {
-            ControlLockRelease::Explicit
-        };
-        self.notify_lock_observer(
-            prev_holder.is_some(),
-            holder_changed,
-            requester_changed,
-            release,
-        );
         self.update_lock_timers(holder_changed, was_contested);
         if holder_changed || was_waiting != self.waiting_after_release {
             self.broadcast_control();

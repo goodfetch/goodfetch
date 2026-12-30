@@ -24,7 +24,6 @@ use crate::cdp::Press;
 use crate::cdp::keys::{self, UnknownKey};
 use crate::guard::SentMark;
 use crate::input::{self, Input};
-use crate::sessions::PageEvent;
 use crate::trace;
 
 /// The Provenance entry's action for input with no target, which no guard
@@ -241,17 +240,19 @@ impl Pages {
                     ..
                 }
         );
-        let input = input::send(input::SendInputArgs {
-            page: &page.driver,
-            owner: &page.owner,
-            sent,
-            operation,
-            input,
-            clock: &page.clock,
-        });
         let sent = tokio::select! {
             biased;
-            result = page.life.call_for(PageEvent::Gesture, context.acts_for_model(), input) => result,
+            result = page.life.call_gesture(context.acts_for_model(), |stop| {
+                input::send(input::SendInputArgs {
+                    page: &page.driver,
+                    owner: &page.owner,
+                    sent,
+                    operation,
+                    input,
+                    clock: &page.clock,
+                    stop,
+                })
+            }) => result,
             () = page.run.progress.sleep_unpaused(&page.clock, remaining) => {
                 Err(deadline.exceeded(WaitedFor::BROWSER_ANSWER, deadline.duration()))
             }

@@ -16,7 +16,8 @@ use goodfetch_protocol::page::input::MouseButton;
 use crate::cdp::driver::PageDriver;
 use crate::cdp::keys::{self, Key};
 use crate::cdp::{CdpPage, Devices, MouseButtonAction, MouseClick, MouseMove, Press};
-use crate::errors::Call;
+use crate::errors::{Call, stopped_by_person};
+use crate::gesture_order::GestureStop;
 use crate::guard::SentMark;
 use crate::page_owner::PageOwner;
 
@@ -64,6 +65,42 @@ pub(crate) struct SendInputArgs<'a> {
     pub(crate) operation: &'static str,
     pub(crate) input: Input,
     pub(crate) clock: &'a Clock,
+    pub(crate) stop: GestureStop,
+}
+
+fn check_stop(stop: &GestureStop) -> Option<CallError> {
+    stop.stopped_person()
+        .map(|stopped| stopped_by_person(stopped.0))
+}
+
+async fn sleep_or_stop(clock: &Clock, duration: Duration, stop: &GestureStop) -> Option<CallError> {
+    if let Some(err) = check_stop(stop) {
+        return Some(err);
+    }
+    if duration.is_zero() {
+        return None;
+    }
+    if !stop.is_active() {
+        clock.sleep(duration).await;
+        return None;
+    }
+    tokio::select! {
+        biased;
+        person = stop.stopped() => Some(stopped_by_person(person)),
+        () = clock.sleep(duration) => None,
+    }
+}
+
+async fn stop_with_release(
+    cdp: &CdpPage,
+    devices: &mut Devices,
+    call: &Call,
+    error: CallError,
+) -> CallError {
+    if devices.buttons != 0 || !devices.keys.is_empty() {
+        let _ = cdp.release_held_devices(devices, call).await;
+    }
+    error
 }
 
 /// Sends `args.input` to `args.page` on its turn in `args.owner`, marking its
@@ -71,14 +108,19 @@ pub(crate) struct SendInputArgs<'a> {
 ///
 /// # Errors
 ///
-/// The page's owner's failure while it waits its turn, a failed mark, or
-/// the browser's failure as the call's code.
+/// The page's owner's failure while it waits its turn, a failed mark,
+/// `call_cancelled` if a person takes control of an Attended Session before
+/// the gesture finishes, or the browser's failure as the call's code.
 ///
 /// # Cancel safety
 ///
 /// Dropping the future between two of a delayed input's sends leaves what
 /// went out so: a key or a button pressed down stays down, as the page's
 /// keyboard and mouse record.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches every unguarded keyboard, mouse, and touch variant with matched press/release safe-point stops"
+)]
 pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
     let SendInputArgs {
         page,
@@ -87,25 +129,72 @@ pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
         operation,
         input,
         clock,
+        stop,
     } = args;
-    let mut turn = owner.turn().await?;
-    sent.mark(operation).await?;
+    if let Some(err) = check_stop(&stop) {
+        return Err(err);
+    }
+    let mut turn = if stop.is_active() {
+        tokio::select! {
+            biased;
+            person = stop.stopped() => return Err(stopped_by_person(person)),
+            turn = owner.turn() => turn?,
+        }
+    } else {
+        owner.turn().await?
+    };
     let cdp = CdpPage::of(page);
     let call = Call::Action { operation };
     let devices = turn.devices();
+    // ADR 0151: check the turn stop immediately after acquiring GestureOrder.
+    if let Some(err) = check_stop(&stop) {
+        return Err(stop_with_release(&cdp, devices, &call, err).await);
+    }
+    sent.mark(operation).await?;
     match input {
-        Input::Key(press, key) => cdp.keys_going((press, &[key]), devices, &call).await,
+        Input::Key(press, key) => {
+            cdp.keys_going((press, &[key]), devices, &call).await?;
+            if press == Press::Down
+                && let Some(err) = check_stop(&stop)
+            {
+                return Err(stop_with_release(&cdp, devices, &call, err).await);
+            }
+            Ok(())
+        }
         Input::Press { keys, delay } if delay.is_zero() => {
             cdp.press_held(&keys, devices, &call).await
         }
         Input::Press { mut keys, delay } => {
             cdp.keys_going((Press::Down, &keys), devices, &call).await?;
-            clock.sleep(delay).await;
+            let stopped = sleep_or_stop(clock, delay, &stop).await;
             keys.reverse();
-            cdp.keys_going((Press::Up, &keys), devices, &call).await
+            cdp.keys_going((Press::Up, &keys), devices, &call).await?;
+            if let Some(err) = stopped.or_else(|| check_stop(&stop)) {
+                return Err(stop_with_release(&cdp, devices, &call, err).await);
+            }
+            Ok(())
         }
-        Input::Type { text, delay } => send_typed(&cdp, &text, delay, devices, clock, &call).await,
+        Input::Type { text, delay } => {
+            send_typed(&cdp, &text, delay, devices, clock, &stop, &call).await
+        }
         Input::InsertText(text) => cdp.insert_text(&text, &call).await,
+        Input::Move { to, steps } if steps > 1 && stop.is_active() => {
+            for point in crate::cdp::pointer_moves(devices.mouse, to, steps) {
+                if let Some(err) = check_stop(&stop) {
+                    return Err(stop_with_release(&cdp, devices, &call, err).await);
+                }
+                cdp.mouse_move(
+                    MouseMove {
+                        to: point,
+                        steps: 1,
+                    },
+                    devices,
+                    &call,
+                )
+                .await?;
+            }
+            Ok(())
+        }
         Input::Move { to, steps } => {
             cdp.mouse_move(MouseMove { to, steps }, devices, &call)
                 .await
@@ -124,14 +213,20 @@ pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
                 devices,
                 &call,
             )
-            .await
+            .await?;
+            if press == Press::Down
+                && let Some(err) = check_stop(&stop)
+            {
+                return Err(stop_with_release(&cdp, devices, &call, err).await);
+            }
+            Ok(())
         }
         Input::Click {
             at,
             button,
             click_count,
             delay,
-        } if delay.is_zero() => {
+        } if delay.is_zero() && (click_count <= 1 || !stop.is_active()) => {
             cdp.mouse_click(
                 MouseClick {
                     to: at,
@@ -149,7 +244,7 @@ pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
             click_count,
             delay,
         } => {
-            send_delayed_click(
+            send_click_steps(
                 &cdp,
                 DelayedClick {
                     at,
@@ -159,6 +254,7 @@ pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
                 },
                 devices,
                 clock,
+                &stop,
                 &call,
             )
             .await
@@ -168,7 +264,7 @@ pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
     }
 }
 
-/// Parameters for a multi-click sequence with non-zero inter-event delay.
+/// Parameters for a multi-click sequence with optional inter-event delay.
 struct DelayedClick {
     at: (f64, f64),
     button: MouseButton,
@@ -182,9 +278,10 @@ async fn send_typed(
     delay: Duration,
     devices: &mut Devices,
     clock: &Clock,
+    stop: &GestureStop,
     call: &Call,
 ) -> Result<(), CallError> {
-    if delay.is_zero() {
+    if delay.is_zero() && !stop.is_active() {
         // The keys of each run of characters a key types go out as
         // one burst; any other character is inserted between two.
         let mut run = Vec::new();
@@ -205,15 +302,37 @@ async fn send_typed(
         } else {
             cdp.press_each(&run, devices, call).await
         }
+    } else if delay.is_zero() {
+        for character in text.chars() {
+            if let Some(err) = check_stop(stop) {
+                return Err(stop_with_release(cdp, devices, call, err).await);
+            }
+            if let Some(key) = keys::typed(character) {
+                cdp.press_held(std::slice::from_ref(&key), devices, call)
+                    .await?;
+            } else {
+                cdp.insert_text(character.encode_utf8(&mut [0; 4]), call)
+                    .await?;
+            }
+        }
+        Ok(())
     } else {
         for character in text.chars() {
+            if let Some(err) = check_stop(stop) {
+                return Err(stop_with_release(cdp, devices, call, err).await);
+            }
             if let Some(key) = keys::typed(character) {
                 let key = std::slice::from_ref(&key);
                 cdp.keys_going((Press::Down, key), devices, call).await?;
-                clock.sleep(delay).await;
+                let stopped = sleep_or_stop(clock, delay, stop).await;
                 cdp.keys_going((Press::Up, key), devices, call).await?;
+                if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+                    return Err(stop_with_release(cdp, devices, call, err).await);
+                }
             } else {
-                clock.sleep(delay).await;
+                if let Some(err) = sleep_or_stop(clock, delay, stop).await {
+                    return Err(stop_with_release(cdp, devices, call, err).await);
+                }
                 cdp.insert_text(character.encode_utf8(&mut [0; 4]), call)
                     .await?;
             }
@@ -222,11 +341,12 @@ async fn send_typed(
     }
 }
 
-async fn send_delayed_click(
+async fn send_click_steps(
     cdp: &CdpPage,
     action: DelayedClick,
     devices: &mut Devices,
     clock: &Clock,
+    stop: &GestureStop,
     call: &Call,
 ) -> Result<(), CallError> {
     cdp.mouse_move(
@@ -239,8 +359,12 @@ async fn send_delayed_click(
     )
     .await?;
     for count in 1..=action.click_count {
-        if count > 1 {
-            clock.sleep(action.delay).await;
+        if count > 1 && !action.delay.is_zero() {
+            if let Some(err) = sleep_or_stop(clock, action.delay, stop).await {
+                return Err(stop_with_release(cdp, devices, call, err).await);
+            }
+        } else if let Some(err) = check_stop(stop) {
+            return Err(stop_with_release(cdp, devices, call, err).await);
         }
         cdp.mouse_button(
             MouseButtonAction {
@@ -252,7 +376,12 @@ async fn send_delayed_click(
             call,
         )
         .await?;
-        clock.sleep(action.delay).await;
+        let stopped = if action.delay.is_zero() {
+            None
+        } else {
+            sleep_or_stop(clock, action.delay, stop).await
+        };
+        // Always finish press and release as a matched pair (ADR 0151, #1960).
         cdp.mouse_button(
             MouseButtonAction {
                 press: Press::Up,
@@ -263,6 +392,9 @@ async fn send_delayed_click(
             call,
         )
         .await?;
+        if let Some(err) = stopped.or_else(|| check_stop(stop)) {
+            return Err(stop_with_release(cdp, devices, call, err).await);
+        }
     }
     Ok(())
 }

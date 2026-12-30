@@ -301,6 +301,45 @@ impl CdpPage {
         ];
         self.page.burst(&tap, call).await
     }
+
+    /// Releases every mouse button and keyboard key currently recorded as held
+    /// in `devices` (buttons first, then keys in LIFO order), sending zero CDP
+    /// commands when nothing is held (ADR 0151, #1960).
+    ///
+    /// # Errors
+    ///
+    /// The code of `call` when the browser refuses a release event.
+    pub(crate) async fn release_held_devices(
+        &self,
+        devices: &mut Devices,
+        call: &Call,
+    ) -> Result<(), CallError> {
+        if devices.buttons != 0 {
+            let mut button_events = Vec::new();
+            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                if devices.buttons & bit(button) != 0 {
+                    button_events.push(pressing(Press::Up, button, 1, devices));
+                }
+            }
+            if !button_events.is_empty() {
+                self.page.burst(&button_events, call).await?;
+            }
+        }
+        if !devices.keys.is_empty() {
+            let held_names: Vec<String> = devices.keys.iter().rev().cloned().collect();
+            let mut key_events = Vec::with_capacity(held_names.len());
+            for name in &held_names {
+                if let Ok(key) = keys::key(name) {
+                    key_events.push(keys::up(&key, &mut devices.keys));
+                }
+            }
+            devices.keys.clear();
+            if !key_events.is_empty() {
+                self.page.burst(&key_events, call).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The points of a move from `from` to `to` in `steps` moves, evenly

@@ -731,3 +731,174 @@ fn borrowed_browser_closes_connection_before_releasing_provider_permit(#[case] p
         engine.await;
     });
 }
+
+/// Every `Input.*` CDP command sent on a page whose `GestureOrder` is bound
+/// must fail and send zero commands when neither `GestureTurn` nor
+/// `LentPointer` is held, and succeed once the order is held (#1960, ADR 0151).
+#[test]
+fn input_commands_sent_outside_gesture_order_are_refused() {
+    goodfetch_test_support::runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, engine) = LiveRun::start(&env).await;
+        let (driver, mut played, connection) = crate::live_run::played_page();
+        let page_id = goodfetch_protocol::page::PageId("p-order-guard".to_owned());
+        let page_id_cell = Arc::new(tokio::sync::watch::Sender::new(page_id.clone()));
+        let (order, pointer) = crate::gesture_order::GestureOrder::new();
+        let parts = crate::page_owner::tests::parts(
+            (&page_id_cell, &driver, &live),
+            &crate::dialogs::Dialogs::default(),
+            (
+                crate::page_events::tests::started(page_id_cell.subscribe(), &driver, &live),
+                crate::interception::tests::hold_serving(
+                    &page_id_cell.subscribe(),
+                    &crate::interception::tests::session_side(),
+                ),
+            ),
+        );
+        let session_tasks = goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Inline,
+        );
+        let owner = crate::page_owner::PageOwner::start(
+            (&session_tasks, session_tasks.child()),
+            &tracing::Span::none(),
+            (parts, order),
+            crate::errors::page_closed(&page_id),
+            &goodfetch_engine::metrics::Metrics::default(),
+        );
+
+        let cdp = CdpPage::of(&driver);
+        let call = crate::errors::Call::Action {
+            operation: "test.input",
+        };
+        let keys_down = crate::cdp::keys::events("a").expect("valid key");
+        let browser_commands = Arc::new(crate::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&browser_commands);
+        let browser_task = async move {
+            loop {
+                let cmd = played.command().await;
+                let method = cmd["method"].as_str().unwrap_or_default().to_owned();
+                recorded.lock().push(method);
+                if !played.send(&[replay::answer(&cmd, json!({}))]).await {
+                    break;
+                }
+            }
+        };
+
+        let check = async {
+            // Outside GestureOrder: EVERY Input.* path must be refused and send 0 CDP commands.
+            assert!(
+                cdp.pointer_click(10.0, 20.0, &call).await.is_err(),
+                "pointer_click outside GestureOrder must fail"
+            );
+            assert!(
+                cdp.pointer_move_to(10.0, 20.0, &call).await.is_err(),
+                "pointer_move_to outside GestureOrder must fail"
+            );
+            assert!(
+                cdp.press_keys(&keys_down, &call).await.is_err(),
+                "press_keys outside GestureOrder must fail"
+            );
+            assert!(
+                cdp.insert_text("hi", &call).await.is_err(),
+                "insert_text outside GestureOrder must fail"
+            );
+            assert!(
+                driver.press(10.0, 20.0).await.is_err(),
+                "PageDriver::press outside GestureOrder must fail"
+            );
+            assert!(
+                driver.move_pointer(10.0, 20.0).await.is_err(),
+                "PageDriver::move_pointer outside GestureOrder must fail"
+            );
+            assert!(
+                !driver.send_best_effort(&goodfetch_cdp::generated::input::InsertTextParams {
+                    text: "x".to_owned(),
+                }),
+                "send_best_effort Input.* outside GestureOrder must refuse to queue"
+            );
+            assert!(
+                browser_commands.lock().is_empty(),
+                "refused Input.* commands must send zero CDP frames, saw: {:?}",
+                *browser_commands.lock()
+            );
+
+            // Non-input command outside GestureOrder still succeeds cleanly.
+            driver
+                .bring_to_front()
+                .await
+                .expect("non-input command allowed");
+            assert_eq!(
+                *browser_commands.lock(),
+                vec!["Page.bringToFront".to_owned()]
+            );
+            browser_commands.lock().clear();
+
+            // Holding GestureTurn allows Input.* commands through.
+            {
+                let mut turn = owner.turn().await.expect("turn granted");
+                cdp.pointer_click(10.0, 20.0, &call)
+                    .await
+                    .expect("pointer_click inside GestureTurn succeeds");
+                cdp.press_keys(&keys_down, &call)
+                    .await
+                    .expect("press_keys inside GestureTurn succeeds");
+                cdp.insert_text("ok", &call)
+                    .await
+                    .expect("insert_text inside GestureTurn succeeds");
+                let _ = turn.devices();
+            }
+            assert!(
+                browser_commands
+                    .lock()
+                    .iter()
+                    .any(|m| m == "Input.dispatchMouseEvent"),
+                "expected Input.dispatchMouseEvent while GestureTurn held"
+            );
+            browser_commands.lock().clear();
+
+            // After GestureTurn drops, Input.* is refused again.
+            assert!(
+                cdp.pointer_click(10.0, 20.0, &call).await.is_err(),
+                "pointer_click after GestureTurn dropped must fail"
+            );
+            assert!(browser_commands.lock().is_empty());
+
+            // Holding LentPointer (Consent prompt runner) allows Input.* through.
+            {
+                let _lent = pointer.lent().await.expect("pointer lent");
+                driver
+                    .press(15.0, 25.0)
+                    .await
+                    .expect("press inside LentPointer succeeds");
+            }
+            assert!(
+                browser_commands
+                    .lock()
+                    .iter()
+                    .any(|m| m == "Input.dispatchMouseEvent"),
+                "expected Input.dispatchMouseEvent while LentPointer held"
+            );
+            browser_commands.lock().clear();
+
+            // After LentPointer drops, Input.* is refused again.
+            assert!(
+                driver.press(15.0, 25.0).await.is_err(),
+                "press after LentPointer dropped must fail"
+            );
+            assert!(browser_commands.lock().is_empty());
+
+            owner.close_parts();
+            drop(owner);
+            drop(driver);
+            drop(cdp);
+        };
+
+        tokio::select! {
+            () = check => {}
+            () = browser_task => panic!("browser task ended early"),
+            () = connection => panic!("cdp connection ended early"),
+        }
+        drop(live);
+        engine.await;
+    });
+}

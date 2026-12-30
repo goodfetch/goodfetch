@@ -212,6 +212,12 @@ impl CdpPage {
         Self { page: page.clone() }
     }
 
+    /// Binds this page's [`GestureOrder`](crate::gesture_order::GestureOrder)
+    /// hold tracker to its underlying driver (ADR 0151, #1960).
+    pub(crate) fn bind_gesture_order(&self, hold: crate::gesture_order::OrderHold) {
+        self.page.bind_gesture_order(hold);
+    }
+
     /// What the page's browser reports as its product, such as
     /// `HeadlessChrome/131.0.6778.85`.
     pub(crate) fn browser_product(&self) -> Option<&str> {

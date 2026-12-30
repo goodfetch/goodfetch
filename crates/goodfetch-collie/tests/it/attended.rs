@@ -1194,3 +1194,497 @@ fn cli_session_control_and_attached_engine_attended_session() {
         let _ = engine.finish();
     }
 }
+
+/// Safe-point Gesture stop on an Attended Session (#1960; ADR 0151) on Collie
+/// Daemon against a real browser and Proving ground `1.keys.test/type`:
+/// - Taking control mid-`pressSequentially` stops between keys with no key
+///   left down (releasing any held modifier key first), raises
+///   `call_cancelled` (`by: person`, person named, no `closed`), and delivers
+///   holder input sent during the stop strictly in order afterwards with
+///   nothing dropped or interleaved.
+/// - Taking control mid-dwell on a delayed click finishes `mousedown` and
+///   `mouseup` as a matched pair and disarms `hook.active`.
+/// - Taking control while a Gesture retries on an unready target reports
+///   `session.control` `stopping: 1` until the call ends (`stopping: 0`) and
+///   stops before the next attempt.
+/// - A Client's own `$/cancel` on a running Gesture in an Attended Session
+///   still raises `call_cancelled` with `by: client`, no `person`, no `closed`.
+///
+/// Covers: `error:call_cancelled`, `operation:session.control`, `operation:session.take_control`, `operation:session.hand_back`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Daemon + Chromium + Proving ground lifecycle covering all #1960 safe-point stop and holder-input ordering criteria"
+)]
+fn attended_take_stops_running_gestures_at_safe_point_and_orders_holder_input() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 1960).unwrap();
+    env.user_configuration(&format!(
+        "daemon.address = \"{ANY_PORT}\"\n{}",
+        proving_ground.description().reaching()
+    ));
+    let cache = browser_cache(&env).unwrap();
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("`daemon run` listens on TCP");
+    };
+    let daemon_tok = token(&env);
+
+    let mut c1 = opened(&env, &endpoint);
+    let mut c2 = opened(&env, &endpoint);
+
+    let run_id = "attended-stop-1960";
+    let started = c1.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": run_id,
+            "settings": { "session": { "attended": { "enabled": true } } }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let session =
+        c1.call(2, "run.new_session", &json!({ "run_id": run_id }))["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let page =
+        c1.call(3, "session.new_page", &json!({ "session_id": session }))["result"]["page_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let keys_url = proving_ground.url("1.keys.test", "/type");
+    assert!(
+        c1.call(4, "page.goto", &json!({ "page_id": page, "url": keys_url }))
+            .get("result")
+            .is_some()
+    );
+
+    // Prepare click target & mouse logger alongside Proving ground's #field and #log.
+    let prepared = c1.call(
+        5,
+        "page.evaluate",
+        &json!({
+            "page_id": page,
+            "function": "() => { const b = document.createElement('button'); b.id = 'click-target'; b.textContent = 'Press'; b.style.cssText = 'position:fixed;left:20px;top:20px;width:120px;height:40px;'; window.__mouseLog = []; for (const ev of ['mousedown', 'mouseup', 'click']) { b.addEventListener(ev, () => window.__mouseLog.push(ev)); } document.body.appendChild(b); document.getElementById('field').focus(); return true; }"
+        }),
+    );
+    assert_eq!(prepared["result"]["value"], json!(true), "{prepared}");
+
+    // Open a Live view viewer channel before starting Gestures so `showing.shown` is wired.
+    let mut viewer = open_channel(address, &daemon_tok, &session);
+    assert_eq!(await_kind(&mut viewer, "opened")["session"], json!(session));
+    let _ = await_kind(&mut viewer, "frame");
+
+    // ── Scenario A: `pressSequentially` + held Shift stopped mid-typing;
+    //    holder input sent immediately during stop arrives strictly in order after. ──
+    assert!(
+        c1.call(
+            10,
+            "page.keyboard.down",
+            &json!({ "page_id": page, "key": "Shift" })
+        )
+        .get("result")
+        .is_some()
+    );
+    // Start slow pressSequentially ("abcdefghij", 150 ms per key) asynchronously on c1.
+    c1.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "locator.press_sequentially",
+        "params": {
+            "locator": { "page_id": page, "selector": "#field" },
+            "text": "abcdefghij",
+            "delay": 150
+        }
+    }));
+
+    // Wait until the page has recorded at least the first automated keydown ('a').
+    let deadline = Instant::now() + MESSAGE_DEADLINE;
+    let mut eval_id = 200;
+    loop {
+        eval_id += 1;
+        let eval = c2.call(
+            eval_id,
+            "page.evaluate",
+            &json!({
+                "page_id": page,
+                "function": "() => Array.from(document.querySelectorAll('#log li'), (li) => li.textContent)"
+            }),
+        );
+        let log: Vec<String> = eval["result"]["value"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if log
+            .iter()
+            .any(|entry| entry.starts_with("keydown key=a ") || entry.starts_with("keydown key=A "))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pressSequentially to start typing: {log:?}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Take control over Live view AND immediately send holder keys "xyz" during the stop!
+    send_json(&mut viewer, &json!({ "kind": "control", "act": "take" }));
+    send_text_keys(&mut viewer, "xyz");
+    let granted = await_kind(&mut viewer, "control_result");
+    assert_eq!(granted["outcome"]["status"], json!("granted"), "{granted}");
+
+    let stopped_typing = wait_for_id(&mut c1, 100);
+    assert_eq!(
+        stopped_typing["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "expected call_cancelled when person took control: {stopped_typing}"
+    );
+    assert_eq!(
+        stopped_typing["error"]["data"]["by"],
+        json!("person"),
+        "{stopped_typing}"
+    );
+    let holder_name = stopped_typing["error"]["data"]["person"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected person on call_cancelled: {stopped_typing}"))
+        .to_owned();
+    assert!(!holder_name.is_empty(), "{stopped_typing}");
+    assert!(
+        stopped_typing["error"]["data"].get("closed").is_none(),
+        "person stop must not set `closed`: {stopped_typing}"
+    );
+
+    // Wait until all 3 holder keys ("xyz") have been recorded on the Proving ground page.
+    let deadline = Instant::now() + MESSAGE_DEADLINE;
+    let snapshot = loop {
+        eval_id += 1;
+        let eval = c2.call(
+            eval_id,
+            "page.evaluate",
+            &json!({
+                "page_id": page,
+                "function": "() => ({ value: document.getElementById('field').value, log: Array.from(document.querySelectorAll('#log li'), (li) => li.textContent) })"
+            }),
+        );
+        let value = eval["result"]["value"].clone();
+        let field_val = value["value"].as_str().unwrap_or("");
+        if field_val.ends_with("xyz") {
+            break value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for holder keys xyz: {value}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let field_val = snapshot["value"].as_str().unwrap();
+    assert!(
+        (field_val.starts_with('a') || field_val.starts_with('A')) && field_val.ends_with("xyz"),
+        "field must have automated prefix followed by lowercase holder suffix xyz: {field_val:?}"
+    );
+    let auto_prefix = field_val.strip_suffix("xyz").unwrap();
+    assert!(
+        auto_prefix.len() < "abcdefghij".len(),
+        "pressSequentially must stop early before typing all 10 chars, got {auto_prefix:?}"
+    );
+
+    // Verify keydown/keyup pairing, Shift released before holder input, and zero interleaving!
+    let log: Vec<&str> = snapshot["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let first_holder_idx = log
+        .iter()
+        .position(|entry| entry.starts_with("keydown key=x "))
+        .unwrap_or_else(|| panic!("holder key x missing from log: {log:?}"));
+    let auto_slice = &log[..first_holder_idx];
+    let holder_slice = &log[first_holder_idx..];
+
+    // Every keydown in auto_slice (including Shift) must have a matching keyup before holder input.
+    let mut held_keys: Vec<String> = Vec::new();
+    for entry in auto_slice {
+        if let Some(rest) = entry.strip_prefix("keydown key=") {
+            let k = rest.split_whitespace().next().unwrap().to_owned();
+            held_keys.push(k);
+        } else if let Some(rest) = entry.strip_prefix("keyup key=") {
+            let k = rest.split_whitespace().next().unwrap();
+            if let Some(pos) = held_keys.iter().rposition(|h| h == k) {
+                held_keys.remove(pos);
+            }
+        }
+    }
+    assert!(
+        held_keys.is_empty(),
+        "no automated key (including Shift) may remain down before holder input; still held: {held_keys:?}; auto_slice={auto_slice:?}"
+    );
+
+    // Holder slice must contain x, y, z strictly in order with ZERO automated keys interleaved!
+    let holder_keys: Vec<(&str, &str)> = holder_slice
+        .iter()
+        .filter_map(|entry| {
+            if let Some(rest) = entry.strip_prefix("keydown key=") {
+                Some(("down", rest.split_whitespace().next().unwrap()))
+            } else if let Some(rest) = entry.strip_prefix("keyup key=") {
+                Some(("up", rest.split_whitespace().next().unwrap()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        holder_keys,
+        vec![
+            ("down", "x"),
+            ("up", "x"),
+            ("down", "y"),
+            ("up", "y"),
+            ("down", "z"),
+            ("up", "z"),
+        ],
+        "holder keys must arrive in exact order after stopped call with nothing dropped or interleaved: {holder_slice:?}"
+    );
+
+    // Hand back control so Scenario B can run.
+    send_json(
+        &mut viewer,
+        &json!({ "kind": "control", "act": "hand_back" }),
+    );
+    let _ = await_control_not_you(&mut viewer);
+
+    // ── Scenario B: delayed click stopped mid-dwell finishes mousedown+mouseup as a pair
+    //    and disarms `hook.active` so holder clicks land cleanly. ──
+    c1.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 300,
+        "method": "locator.click",
+        "params": {
+            "locator": { "page_id": page, "selector": "#click-target" },
+            "delay": 5000
+        }
+    }));
+
+    // Wait until `mousedown` lands on #click-target.
+    let deadline = Instant::now() + MESSAGE_DEADLINE;
+    loop {
+        eval_id += 1;
+        let eval = c2.call(
+            eval_id,
+            "page.evaluate",
+            &json!({ "page_id": page, "function": "() => window.__mouseLog" }),
+        );
+        let events: Vec<String> = eval["result"]["value"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if events.iter().any(|e| e == "mousedown") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for delayed click mousedown: {events:?}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let taken_click = c2.call(
+        301,
+        "session.take_control",
+        &json!({ "session_id": session }),
+    );
+    assert_eq!(
+        taken_click["result"],
+        json!({ "status": "granted" }),
+        "{taken_click}"
+    );
+    let rpc_holder = c2.call(3015, "session.control", &json!({ "session_id": session }))["result"]
+        ["holder"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rpc_holder, "");
+
+    let click_reply = wait_for_id(&mut c1, 300);
+    assert_eq!(
+        click_reply["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{click_reply}"
+    );
+    assert_eq!(click_reply["error"]["data"]["by"], json!("person"));
+    assert_eq!(
+        click_reply["error"]["data"]["person"],
+        json!(rpc_holder),
+        "{click_reply}"
+    );
+    assert!(click_reply["error"]["data"].get("closed").is_none());
+
+    eval_id += 1;
+    let mouse_log = c2.call(
+        eval_id,
+        "page.evaluate",
+        &json!({ "page_id": page, "function": "() => window.__mouseLog" }),
+    )["result"]["value"]
+        .clone();
+    let mouse_events: Vec<&str> = mouse_log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        mouse_events.contains(&"mousedown") && mouse_events.contains(&"mouseup"),
+        "delayed click press and release must finish as a matched pair: {mouse_events:?}"
+    );
+
+    let hb_b = c2.call(302, "session.hand_back", &json!({ "session_id": session }));
+    assert!(hb_b.get("result").is_some(), "{hb_b}");
+
+    // ── Scenario C: retrying Gesture on an unready target reports `stopping: 1`
+    //    until it stops before its next attempt (`stopping: 0`). ──
+    let pos_before_retry =
+        c2.call(400, "session.control", &json!({ "session_id": session }))["result"]["position"]
+            .as_u64()
+            .unwrap();
+    c1.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 401,
+        "method": "locator.click",
+        "params": { "locator": { "page_id": page, "selector": "#never-ready" } }
+    }));
+
+    let auto_ctrl = c2.call(
+        402,
+        "session.control",
+        &json!({ "session_id": session, "after": pos_before_retry }),
+    );
+    assert_eq!(
+        auto_ctrl["result"]["acting"],
+        json!("automation"),
+        "{auto_ctrl}"
+    );
+
+    let take_started = Instant::now();
+    let taken_retry = c2.call(
+        403,
+        "session.take_control",
+        &json!({ "session_id": session }),
+    );
+    assert_eq!(
+        taken_retry["result"],
+        json!({ "status": "granted" }),
+        "{taken_retry}"
+    );
+    let while_stopping = c2.call(404, "session.control", &json!({ "session_id": session }));
+    assert_eq!(
+        while_stopping["result"]["acting"],
+        json!("person"),
+        "{while_stopping}"
+    );
+    assert_eq!(
+        while_stopping["result"]["stopping"],
+        json!(1),
+        "session.control must report stopping=1 while retrying Gesture is stopping: {while_stopping}"
+    );
+
+    let retry_reply = wait_for_id(&mut c1, 401);
+    assert!(
+        take_started.elapsed() < Duration::from_secs(5),
+        "retrying Gesture must stop before next attempt (not wait out 30s timeout): elapsed={:?}",
+        take_started.elapsed()
+    );
+    assert_eq!(
+        retry_reply["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{retry_reply}"
+    );
+    assert_eq!(retry_reply["error"]["data"]["by"], json!("person"));
+    assert_eq!(retry_reply["error"]["data"]["person"], json!(rpc_holder));
+    assert!(retry_reply["error"]["data"].get("closed").is_none());
+
+    let after_stopped = c2.call(405, "session.control", &json!({ "session_id": session }));
+    assert_eq!(after_stopped["result"]["acting"], json!("person"));
+    assert_eq!(
+        after_stopped["result"]["stopping"],
+        json!(0),
+        "stopping must return to 0 once stopped call ends: {after_stopped}"
+    );
+
+    let hb_c = c2.call(406, "session.hand_back", &json!({ "session_id": session }));
+    assert!(hb_c.get("result").is_some(), "{hb_c}");
+
+    // ── Scenario D: Client's own `$/cancel` still reads as `by: client`, no person, no closed. ──
+    let pos_before_cancel =
+        c2.call(500, "session.control", &json!({ "session_id": session }))["result"]["position"]
+            .as_u64()
+            .unwrap();
+    c1.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 501,
+        "method": "locator.click",
+        "params": { "locator": { "page_id": page, "selector": "#never-ready" } }
+    }));
+    let auto_cancel = c2.call(
+        502,
+        "session.control",
+        &json!({ "session_id": session, "after": pos_before_cancel }),
+    );
+    assert_eq!(
+        auto_cancel["result"]["acting"],
+        json!("automation"),
+        "{auto_cancel}"
+    );
+    c1.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancel",
+        "params": { "id": 501 }
+    }));
+    let client_cancel = wait_for_id(&mut c1, 501);
+    assert_eq!(
+        client_cancel["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{client_cancel}"
+    );
+    assert_eq!(
+        client_cancel["error"]["data"]["by"],
+        json!("client"),
+        "Client's own $/cancel must still read as by=client: {client_cancel}"
+    );
+    assert!(
+        client_cancel["error"]["data"].get("person").is_none(),
+        "Client $/cancel must carry no person: {client_cancel}"
+    );
+    assert!(
+        client_cancel["error"]["data"].get("closed").is_none(),
+        "Client $/cancel must carry no closed: {client_cancel}"
+    );
+    let after_client_cancel = c2.call(503, "session.control", &json!({ "session_id": session }));
+    assert_eq!(
+        after_client_cancel["result"]["acting"],
+        json!("waiting"),
+        "{after_client_cancel}"
+    );
+    assert_eq!(after_client_cancel["result"]["stopping"], json!(0));
+
+    drop(viewer);
+    let _ = c1.call(999, "run.finish", &json!({ "run_id": run_id }));
+    drop((c1, c2));
+    let _ = daemon.process.stop();
+}

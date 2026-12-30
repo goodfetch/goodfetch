@@ -236,8 +236,8 @@ fn concurrent_automation_calls_transition_waiting_automation_waiting_and_follow_
         assert_eq!(initial.position, 1);
         assert!(!initial.last);
 
-        let g1 = turn.enter_automation(false).expect("first call runs");
-        let g2 = turn
+        let (g1, _) = turn.enter_automation(false).expect("first call runs");
+        let (g2, _) = turn
             .enter_automation(false)
             .expect("second concurrent call runs");
         let running = turn.read(None, false).await;
@@ -311,7 +311,7 @@ fn held_control_refuses_automation_and_redacts_for_model() {
                 watchers: vec!["alice".to_owned()],
             },
         );
-        let _guard = turn
+        let (_guard, _) = turn
             .enter_automation(false)
             .expect("hand back allows automation again");
     });
@@ -380,5 +380,109 @@ fn check_automation_allowed_refuses_when_held_without_entering_automation() {
                 .get("holder")
                 .is_none()
         );
+    });
+}
+
+#[test]
+fn lock_taken_signals_running_gestures_tracks_stopping_and_blocks_drain_until_zero() {
+    runtime().block_on(async {
+        let turn = SessionTurn::new(
+            SessionId("s-turn-stop".to_owned()),
+            CountedWork::default(),
+            None,
+        );
+
+        let (g1, stop1) = turn.enter_automation(false).expect("first gesture enters");
+        let (g2, stop2) = turn
+            .enter_automation(true)
+            .expect("second model gesture enters");
+        assert_eq!(stop1.stopped_person(), None);
+        assert_eq!(stop2.stopped_person(), None);
+
+        // Person takes control while 2 calls run -> Held(2), both signalled.
+        turn.on_lock_taken(ControlLockSnapshot {
+            holder: Some("alice".to_owned()),
+            since: None,
+            pending_request: None,
+            watchers: vec!["alice".to_owned()],
+        });
+
+        let during_stop = turn.read(None, false).await;
+        assert_eq!(during_stop.acting, SessionActing::Person);
+        assert_eq!(during_stop.stopping, 2);
+        assert_eq!(
+            stop1.stopped_person(),
+            Some(crate::gesture_order::StoppedByPerson(Some(
+                "alice".to_owned()
+            )))
+        );
+        assert_eq!(
+            stop2.stopped_person(),
+            Some(crate::gesture_order::StoppedByPerson(None))
+        );
+        assert_eq!(stop1.stopped().await, Some("alice".to_owned()));
+        assert_eq!(stop2.stopped().await, None);
+
+        // wait_stopping_drained must stay pending while stopping > 0.
+        let mut drained = std::pin::pin!(turn.wait_stopping_drained());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut drained)
+                .await
+                .is_err(),
+            "drain must wait while stopping == 2"
+        );
+
+        drop(g1);
+        let one_left = turn.read(None, false).await;
+        assert_eq!(one_left.acting, SessionActing::Person);
+        assert_eq!(one_left.stopping, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut drained)
+                .await
+                .is_err(),
+            "drain must wait while stopping == 1"
+        );
+
+        drop(g2);
+        drained.await;
+        let zero = turn.read(None, false).await;
+        assert_eq!(zero.acting, SessionActing::Person);
+        assert_eq!(zero.stopping, 0);
+    });
+}
+
+#[test]
+fn stop_signal_survives_immediate_hand_back_and_does_not_affect_later_calls_or_close() {
+    runtime().block_on(async {
+        let turn = SessionTurn::new(
+            SessionId("s-turn-epoch".to_owned()),
+            CountedWork::default(),
+            None,
+        );
+
+        let (g1, stop1) = turn.enter_automation(false).expect("gesture 1 enters");
+        turn.on_lock_taken(ControlLockSnapshot {
+            holder: Some("alice".to_owned()),
+            since: None,
+            pending_request: None,
+            watchers: Vec::new(),
+        });
+        // Immediate hand-back before g1 finishes draining: g1 must stay stopped.
+        turn.on_lock_released(TurnRelease::Explicit, ControlLockSnapshot::default());
+        assert_eq!(
+            stop1.stopped_person(),
+            Some(crate::gesture_order::StoppedByPerson(Some(
+                "alice".to_owned()
+            )))
+        );
+
+        // A fresh call after hand-back starts at the new epoch and is NOT stopped.
+        let (g2, stop2) = turn.enter_automation(false).expect("gesture 2 enters");
+        assert_eq!(stop2.stopped_person(), None);
+
+        // Session end must not fabricate a person stop on stop2.
+        turn.on_session_ended();
+        assert_eq!(stop2.stopped_person(), None);
+        drop((g1, g2));
     });
 }

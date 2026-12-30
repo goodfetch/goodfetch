@@ -807,45 +807,44 @@ async fn gesture(
     caller: GestureCaller,
 ) -> Result<guard::Acted, CallError> {
     let (limit, duration) = page.action_timeout.clone();
-    let request = Request {
-        operation,
-        locator: crate::locator::LocatorRef::of(locator),
-        handle: None,
-        action,
-        force,
-        window: Window {
-            limit,
-            duration,
-            spent,
-            progress: Some(page.run.progress.clone()),
-        },
-        form: caller.form,
-        hiding: page
-            .owner
-            .hidden(&page.run.trace, (&locator.page_id, &page.session)),
-        owner: &page.owner,
-        sent: SentMark {
-            window: &page.run.send_window,
-            lease: page.lease(),
-        },
-        human_input: page.human_input.clone(),
-        test_id_attribute: &page.test_id_attribute,
-        trace: page
-            .trace_capture
-            .as_ref()
-            .map(|stage| crate::guard::TraceAction {
-                stage,
-                page_id: &locator.page_id,
-                latest_frame: &page.latest_frame,
-            }),
-    };
     let acted = page
         .life
-        .call_for(
-            PageEvent::Gesture,
-            caller.acts_for_model,
-            guard::act(&page.driver, request, &page.clock),
-        )
+        .call_gesture(caller.acts_for_model, |stop| {
+            let request = Request {
+                operation,
+                locator: crate::locator::LocatorRef::of(locator),
+                handle: None,
+                action,
+                force,
+                window: Window {
+                    limit,
+                    duration,
+                    spent,
+                    progress: Some(page.run.progress.clone()),
+                },
+                form: caller.form,
+                hiding: page
+                    .owner
+                    .hidden(&page.run.trace, (&locator.page_id, &page.session)),
+                owner: &page.owner,
+                sent: SentMark {
+                    window: &page.run.send_window,
+                    lease: page.lease(),
+                },
+                human_input: page.human_input.clone(),
+                test_id_attribute: &page.test_id_attribute,
+                trace: page
+                    .trace_capture
+                    .as_ref()
+                    .map(|stage| crate::guard::TraceAction {
+                        stage,
+                        page_id: &locator.page_id,
+                        latest_frame: &page.latest_frame,
+                    }),
+                stop,
+            };
+            guard::act(&page.driver, request, &page.clock)
+        })
         .await;
     if let Some(failure) = page.owner.take_dialog_failure() {
         return Err(failure);

@@ -32,7 +32,9 @@ use super::{Acted, Action, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
 use crate::cdp::driver::replay;
 use crate::dialogs::Dialogs;
-use crate::gesture_order::GestureOrder;
+use crate::gesture_order::{GestureOrder, GestureStop};
+
+static NO_STOP: GestureStop = GestureStop::none();
 use crate::human_input::{InputStyle, PageHumanInput, Point, ScrollStyle, Shapes, Viewport};
 use crate::interception::tests::{hold_serving, hold_serving_with_state, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
@@ -137,6 +139,7 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<(), String>, Vec<(String
                 hold: Duration::from_millis(350),
             },
             human::PaceDeadline { clock: &clock, end },
+            &NO_STOP,
         );
         tokio::pin!(action);
 
@@ -324,6 +327,7 @@ fn press_and_hold_releases_pointer_best_effort_when_lease_ends_mid_hold() {
                     hold: Duration::from_secs(2),
                 },
                 human::PaceDeadline { clock: &clock, end },
+                &NO_STOP,
             );
             tokio::pin!(action);
             loop {
@@ -438,6 +442,7 @@ fn click_request<'a>(
         human_input: None,
         test_id_attribute: goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
         trace: None,
+        stop: crate::gesture_order::GestureStop::none(),
     }
 }
 
@@ -1193,7 +1198,13 @@ fn human_click_emits_hover_settle_and_press_dwell_using_clock() {
 
         let mut events: Vec<(String, tokio::time::Instant, f64, f64)> = Vec::new();
         let outcome = {
-            let action = human::click(&mut turn, &input, (target, viewport), (&clock, end));
+            let action = human::click(
+                &mut turn,
+                &input,
+                (target, viewport),
+                (&clock, end),
+                &NO_STOP,
+            );
             tokio::pin!(action);
             loop {
                 tokio::select! {
@@ -1280,6 +1291,7 @@ fn human_click_dropped_mid_dwell_releases_pointer_without_pending_orphans() {
                 &input,
                 (target, viewport),
                 (&clock, end),
+                &NO_STOP,
             )));
             let mut cancel_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
             loop {
@@ -1355,7 +1367,13 @@ fn human_fill_emits_split_key_dwell_and_verifies_value() {
         let mut key_events: Vec<(String, String, tokio::time::Instant)> = Vec::new();
         let mut saw_verify = false;
         let outcome = {
-            let action = human::fill(&mut turn, &input, "ab", (&clock, end));
+            let action = human::fill(
+                &mut turn,
+                &input,
+                "ab",
+                (&clock, end),
+                &NO_STOP,
+            );
             tokio::pin!(action);
             loop {
                 tokio::select! {
@@ -1443,6 +1461,7 @@ fn human_press_sequentially_dropped_mid_dwell_releases_key_without_pending_orpha
                 &input,
                 "xy\n",
                 (&clock, end),
+                &NO_STOP,
             )));
             let mut cancel_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
             loop {
@@ -1528,6 +1547,7 @@ fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() 
                     hold: Duration::from_secs(2),
                 },
                 human::PaceDeadline { clock: &clock, end },
+                &NO_STOP,
             );
             tokio::pin!(action);
             loop {
@@ -1637,6 +1657,7 @@ fn human_scroll_anchors_near_tracked_pointer_instead_of_viewport_center() {
                     anchor_override: None,
                 },
                 human::PaceDeadline { clock: &clock, end },
+                &NO_STOP,
             );
             tokio::pin!(action);
             loop {
@@ -1718,6 +1739,7 @@ fn human_scroll_honors_child_frame_anchor_override() {
                     anchor_override: Some(child_anchor),
                 },
                 human::PaceDeadline { clock: &clock, end },
+                &NO_STOP,
             );
             tokio::pin!(action);
             loop {
@@ -1871,6 +1893,7 @@ fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
                     hold: opts.delay,
                 },
                 human::PaceDeadline { clock: &clock, end },
+                &NO_STOP,
             );
             tokio::pin!(action);
             loop {
@@ -5516,6 +5539,571 @@ fn fallback_child_frame_scroll_sets_visible_frame_center_anchor() {
                 "fallback child-frame scroll must anchor over child frame center (550, 400), got ({ax}, {ay})"
             );
         }
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+fn assert_stopped_by_person(error: &CallError, expected_person: &str) {
+    assert_eq!(error.code(), "call_cancelled", "unexpected error: {error}");
+    let details = error.details().expect("call_cancelled must carry details");
+    assert_eq!(details.get("by"), Some(&json!("person")), "{details:?}");
+    assert_eq!(
+        details.get("person"),
+        Some(&json!(expected_person)),
+        "{details:?}"
+    );
+    assert!(
+        details.get("closed").is_none(),
+        "person stop must not set `closed`: {details:?}"
+    );
+}
+
+/// Criterion 1 (first test): a scripted browser holds a running Gesture
+/// (`pressSequentially`, zero delay) between two of its commands, a person
+/// take arrives while held, and zero further input commands are sent; every
+/// key pressed down has a matching release, and the call raises
+/// `call_cancelled` with `by: person`, the person, and no `closed`.
+///
+/// Covers: `error:call_cancelled`
+#[test]
+fn attended_take_between_two_commands_sends_no_further_input() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("s-1".to_owned());
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let parts = page_owner_tests::parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+        let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session_tasks, session_tasks.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            CallError::new(&CLOSED, "closed", &json!({ "page_id": page_id })),
+            &Metrics::default(),
+        );
+        let (stop_tx, stop_rx) = watch::channel(crate::gesture_order::StopEpoch::default());
+        let stop = crate::gesture_order::GestureStop::watch(stop_rx, 0, false);
+
+        let mut request = click_request(
+            Duration::from_secs(5),
+            &live,
+            &owner,
+            &page_id,
+            &session_id,
+        );
+        request.operation = "locator.press_sequentially";
+        request.action = Action::PressSequentially {
+            text: "abcde".to_owned(),
+            delay: Duration::ZERO,
+        };
+        request.stop = stop;
+
+        let mut key_events: Vec<(String, String)> = Vec::new();
+        let mut took = false;
+
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("cdp connection ended early"),
+                    cmd = played.command() => {
+                        match cmd["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => {
+                                played.send(&[replay::answer(&cmd, json!({ "executionContextId": 1 }))]).await;
+                            }
+                            "Runtime.evaluate" => {
+                                played.send(&[replay::answer(&cmd, json!({ "result": { "type": "object", "objectId": "guard-1" } }))]).await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                played.send(&[replay::answer(&cmd, json!({
+                                    "result": {
+                                        "type": "object",
+                                        "value": { "state": "focused", "set_value": false, "password": false, "frame_url": "https://site.test/" }
+                                    }
+                                }))]).await;
+                            }
+                            "Input.dispatchKeyEvent" => {
+                                let kind = cmd["params"]["type"].as_str().unwrap_or_default().to_owned();
+                                let key = cmd["params"]["key"].as_str().unwrap_or_default().to_owned();
+                                key_events.push((kind.clone(), key.clone()));
+                                // Hold right after 'b' down/up (between 'b' and 'c') and deliver take!
+                                if key == "b" && kind == "keyUp" && !took {
+                                    took = true;
+                                    stop_tx.send_modify(|s| {
+                                        s.epoch += 1;
+                                        s.person = Some("alice".to_owned());
+                                    });
+                                }
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let err = outcome.expect_err("expected person stop");
+        assert_stopped_by_person(&err, "alice");
+        assert_eq!(
+            key_events,
+            vec![
+                ("keyDown".to_owned(), "a".to_owned()),
+                ("keyUp".to_owned(), "a".to_owned()),
+                ("keyDown".to_owned(), "b".to_owned()),
+                ("keyUp".to_owned(), "b".to_owned()),
+            ],
+            "no key after 'b' may be sent once take arrived, and no key may remain down"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Criteria 2 & 8: a Gesture retrying on a target that is not ready stops
+/// before its next attempt and counts zero extra `C3.check_commands` or
+/// `C3.commands`.
+///
+/// Covers: `error:call_cancelled`
+#[test]
+fn attended_retrying_gesture_on_unready_target_stops_before_next_attempt_with_zero_extra_commands()
+{
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("s-1".to_owned());
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let parts = page_owner_tests::parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+        let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session_tasks, session_tasks.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            CallError::new(&CLOSED, "closed", &json!({ "page_id": page_id })),
+            &Metrics::default(),
+        );
+        let (stop_tx, stop_rx) = watch::channel(crate::gesture_order::StopEpoch::default());
+        let mut request = click_request(
+            Duration::from_secs(5),
+            &live,
+            &owner,
+            &page_id,
+            &session_id,
+        );
+        request.stop = crate::gesture_order::GestureStop::watch(stop_rx, 0, false);
+
+        let mut check_calls = 0usize;
+        let mut input_calls = 0usize;
+
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("cdp connection ended early"),
+                    cmd = played.command() => {
+                        match cmd["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => {
+                                played.send(&[replay::answer(&cmd, json!({ "executionContextId": 1 }))]).await;
+                            }
+                            "Runtime.evaluate" => {
+                                played.send(&[replay::answer(&cmd, json!({ "result": { "type": "object", "objectId": "guard-1" } }))]).await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                check_calls += 1;
+                                // Take arrives while attempt 1 is in flight on an unready target.
+                                stop_tx.send_modify(|s| {
+                                    s.epoch += 1;
+                                    s.person = Some("alice".to_owned());
+                                });
+                                played.send(&[replay::answer(&cmd, json!({
+                                    "result": {
+                                        "type": "object",
+                                        "value": { "state": "waiting", "step": "receives_events", "observed": "covered" }
+                                    }
+                                }))]).await;
+                            }
+                            method if method.starts_with("Input.") => {
+                                input_calls += 1;
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let err = outcome.expect_err("expected person stop before attempt 2");
+        assert_stopped_by_person(&err, "alice");
+        assert_eq!(check_calls, 1, "must stop before attempt 2");
+        assert_eq!(input_calls, 0, "must send zero input commands");
+        let work = driver.work().clone();
+        assert_eq!(work.read(Row::ActionCheckCommands), 1);
+        // Only the 3 setup+check commands of attempt 1 (createIsolatedWorld,
+        // bundle install, check) ran; stopping adds 0 extra C3.commands.
+        assert_eq!(work.read(Row::ActionClickCommands), 3);
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Criterion 3 & 8:
+/// - Delayed `pressSequentially` stopped mid-dwell finishes its in-flight key
+///   release, releases any pre-held modifier key in `Devices`, and sends no
+///   later keys.
+/// - Delayed `locator.click` stopped mid-dwell finishes `mousePressed` and
+///   `mouseReleased` as a matched pair and disarms `hook.active` without
+///   counting any extra `C3.commands`.
+/// - `locator.click` stopped right after `Seen::Armed { forced: false }` sends
+///   zero `Input.*` commands and disarms `hook.active` with zero extra
+///   `C3.commands`.
+///
+/// Covers: `error:call_cancelled`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies paired key release + held-modifier cleanup, delayed-click press/release pairing, and armed-then-stopped disarm with zero extra C3 commands"
+)]
+fn attended_delayed_click_and_press_sequentially_finish_pairs_and_release_held_keys() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("s-1".to_owned());
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let parts = page_owner_tests::parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+        let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session_tasks, session_tasks.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            CallError::new(&CLOSED, "closed", &json!({ "page_id": page_id })),
+            &Metrics::default(),
+        );
+
+        // Pre-hold Shift in page Devices (simulating an earlier `page.keyboard.down("Shift")`).
+        {
+            let mut turn = owner.turn().await.expect("seed turn");
+            turn.devices().keys.push("Shift".to_owned());
+        }
+
+        // Case A: delayed `pressSequentially("abcd", delay: 50ms)` stopped mid-dwell on 'a'.
+        {
+            let (stop_tx, stop_rx) = watch::channel(crate::gesture_order::StopEpoch::default());
+            let mut request = click_request(
+                Duration::from_secs(5),
+                &live,
+                &owner,
+                &page_id,
+                &session_id,
+            );
+            request.operation = "locator.press_sequentially";
+            request.action = Action::PressSequentially {
+                text: "abcd".to_owned(),
+                delay: Duration::from_millis(50),
+            };
+            request.stop = crate::gesture_order::GestureStop::watch(stop_rx, 0, false);
+
+            let mut key_events: Vec<(String, String)> = Vec::new();
+            let mut take_at: Option<tokio::time::Instant> = None;
+
+            let outcome = {
+                let action = act(&driver, request, &clock);
+                tokio::pin!(action);
+                loop {
+                    let trigger = async {
+                        match take_at {
+                            Some(at) => clock.sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        res = &mut action => break res,
+                        () = &mut engine => panic!("engine ended early"),
+                        () = &mut connection => panic!("cdp connection ended early"),
+                        () = trigger => {
+                            take_at = None;
+                            stop_tx.send_modify(|s| {
+                                s.epoch += 1;
+                                s.person = Some("alice".to_owned());
+                            });
+                        }
+                        cmd = played.command() => {
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Page.createIsolatedWorld" => {
+                                    played.send(&[replay::answer(&cmd, json!({ "executionContextId": 1 }))]).await;
+                                }
+                                "Runtime.evaluate" => {
+                                    played.send(&[replay::answer(&cmd, json!({ "result": { "type": "object", "objectId": "guard-1" } }))]).await;
+                                }
+                                "Runtime.callFunctionOn" => {
+                                    played.send(&[replay::answer(&cmd, json!({
+                                        "result": {
+                                            "type": "object",
+                                            "value": { "state": "focused", "set_value": false, "password": false, "frame_url": "https://site.test/" }
+                                        }
+                                    }))]).await;
+                                }
+                                "Input.dispatchKeyEvent" => {
+                                    let kind = cmd["params"]["type"].as_str().unwrap_or_default().to_owned();
+                                    let key = cmd["params"]["key"].as_str().unwrap_or_default().to_owned();
+                                    if kind == "keyDown" && key == "a" {
+                                        take_at = Some(clock.now() + Duration::from_millis(10));
+                                    }
+                                    key_events.push((kind, key));
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let err = outcome.expect_err("expected person stop");
+            assert_stopped_by_person(&err, "alice");
+            assert_eq!(
+                key_events,
+                vec![
+                    ("keyDown".to_owned(), "a".to_owned()),
+                    ("keyUp".to_owned(), "a".to_owned()),
+                    ("keyUp".to_owned(), "Shift".to_owned()),
+                ],
+                "delayed pressSequentially must finish 'a' up, release held Shift, and send no 'b'/'c'/'d'"
+            );
+            let mut turn = owner.turn().await.expect("check devices after stop");
+            assert!(
+                turn.devices().keys.is_empty(),
+                "held keys must be cleared after stop"
+            );
+        }
+
+        // Case B: delayed `locator.click` stopped mid-dwell finishes mousePressed + mouseReleased as a pair
+        // and disarms `hook.active` without adding extra C3.commands.
+        {
+            let before_pointer_cmds = driver.work().read(Row::ActionClickCommands);
+            let (stop_tx, stop_rx) = watch::channel(crate::gesture_order::StopEpoch::default());
+            let mut request = click_request(
+                Duration::from_secs(5),
+                &live,
+                &owner,
+                &page_id,
+                &session_id,
+            );
+            request.action = Action::Click(super::ClickOptions {
+                button: super::MouseButton::Left,
+                click_count: 1,
+                delay: Duration::from_millis(80),
+            });
+            request.stop = crate::gesture_order::GestureStop::watch(stop_rx, 0, false);
+
+            let mut mouse_events: Vec<String> = Vec::new();
+            let mut disarm_calls = 0usize;
+            let mut take_at: Option<tokio::time::Instant> = None;
+
+            let outcome = {
+                let action = act(&driver, request, &clock);
+                tokio::pin!(action);
+                loop {
+                    let trigger = async {
+                        match take_at {
+                            Some(at) => clock.sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        res = &mut action => break res,
+                        () = &mut engine => panic!("engine ended early"),
+                        () = &mut connection => panic!("cdp connection ended early"),
+                        () = trigger => {
+                            take_at = None;
+                            stop_tx.send_modify(|s| {
+                                s.epoch += 1;
+                                s.person = Some("bob".to_owned());
+                            });
+                        }
+                        cmd = played.command() => {
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Runtime.callFunctionOn" => {
+                                    let func = cmd["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                    if func.contains("this.disarm()") {
+                                        disarm_calls += 1;
+                                        played.send(&[replay::answer(&cmd, json!({ "result": { "type": "object", "value": { "state": "landed" } } }))]).await;
+                                    } else {
+                                        played.send(&[replay::answer(&cmd, json!({
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "state": "armed", "x": 40.0, "y": 50.0, "width": 800.0, "height": 600.0, "forced": false }
+                                            }
+                                        }))]).await;
+                                    }
+                                }
+                                "Input.dispatchMouseEvent" => {
+                                    let kind = cmd["params"]["type"].as_str().unwrap_or_default().to_owned();
+                                    if kind == "mousePressed" {
+                                        take_at = Some(clock.now() + Duration::from_millis(10));
+                                    }
+                                    mouse_events.push(kind);
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let err = outcome.expect_err("expected person stop on delayed click");
+            assert_stopped_by_person(&err, "bob");
+            assert_eq!(
+                mouse_events,
+                vec![
+                    "mouseMoved".to_owned(),
+                    "mousePressed".to_owned(),
+                    "mouseReleased".to_owned(),
+                ],
+                "click press and release must finish as a matched pair"
+            );
+            assert_eq!(
+                disarm_calls, 1,
+                "armed guard listener must be disarmed before returning control to holder"
+            );
+            let delta_cmds = driver.work().read(Row::ActionClickCommands) - before_pointer_cmds;
+            assert_eq!(
+                delta_cmds, 4,
+                "only 1 check + 3 move/down/up counted; uncounted disarm must add 0 extra C3.commands"
+            );
+        }
+
+        // Case C: `locator.click` stopped right after `Seen::Armed { forced: false }`
+        // sends 0 input events, disarms `hook.active`, and counts 0 C3.commands.
+        {
+            let before_pointer_cmds = driver.work().read(Row::ActionClickCommands);
+            let (stop_tx, stop_rx) = watch::channel(crate::gesture_order::StopEpoch::default());
+            let mut request = click_request(
+                Duration::from_secs(5),
+                &live,
+                &owner,
+                &page_id,
+                &session_id,
+            );
+            request.stop = crate::gesture_order::GestureStop::watch(stop_rx, 0, false);
+
+            let mut input_events = 0usize;
+            let mut disarm_calls = 0usize;
+
+            let outcome = {
+                let action = act(&driver, request, &clock);
+                tokio::pin!(action);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut action => break res,
+                        () = &mut engine => panic!("engine ended early"),
+                        () = &mut connection => panic!("cdp connection ended early"),
+                        cmd = played.command() => {
+                            match cmd["method"].as_str().unwrap_or_default() {
+                                "Runtime.callFunctionOn" => {
+                                    let func = cmd["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                    if func.contains("this.disarm()") {
+                                        disarm_calls += 1;
+                                        played.send(&[replay::answer(&cmd, json!({ "result": { "type": "object", "value": { "state": "landed" } } }))]).await;
+                                    } else {
+                                        stop_tx.send_modify(|s| {
+                                            s.epoch += 1;
+                                            s.person = Some("carol".to_owned());
+                                        });
+                                        played.send(&[replay::answer(&cmd, json!({
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "state": "armed", "x": 40.0, "y": 50.0, "width": 800.0, "height": 600.0, "forced": false }
+                                            }
+                                        }))]).await;
+                                    }
+                                }
+                                method if method.starts_with("Input.") => {
+                                    input_events += 1;
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let err = outcome.expect_err("expected person stop after Armed");
+            assert_stopped_by_person(&err, "carol");
+            assert_eq!(input_events, 0, "must send zero input commands after take");
+            assert_eq!(disarm_calls, 1, "must disarm armed hook.active");
+            assert_eq!(
+                driver.work().read(Row::ActionClickCommands) - before_pointer_cmds,
+                1,
+                "stopped attempt after Armed counts only its 1 check command (0 input + 0 uncounted disarm)"
+            );
+        }
+
         let work = driver.work().clone();
         session_tasks.cancel();
         session_tasks.stop().await;

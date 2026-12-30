@@ -14,6 +14,7 @@
 
 mod ended_turns;
 mod held_pages;
+mod watched_page;
 
 use ended_turns::EndedTurns;
 pub(super) use held_pages::HeldPages;
@@ -740,7 +741,7 @@ impl Index {
             self.watched.page_opened(
                 session,
                 page,
-                Arc::new(held.driver.clone()),
+                watched_page::watched_page(&held.driver, &held.owner, open.turn.as_ref()),
                 held.latest_frame.clone(),
             );
         }

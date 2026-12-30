@@ -141,6 +141,54 @@ fn cookie_header_missing_equals_redacts_raw_cookie_material() {
 }
 
 #[test]
+fn parse_storage_state_error_redacts_raw_json_values() {
+    let canary = "CANARY-STORAGE-STATE-LEAK-4939";
+    let data_err =
+        parse_storage_state(format!(r#"{{"cookies": "sid={canary}"}}"#).as_bytes()).unwrap_err();
+    let data_msg = data_err.to_string();
+    assert!(
+        !data_msg.contains(canary) && !data_msg.contains("sid="),
+        "parse_storage_state data error must never echo raw JSON strings: {data_msg}"
+    );
+    assert!(
+        data_msg.starts_with("invalid Playwright storageState JSON: ")
+            && data_msg.contains("line 1 column "),
+        "parse_storage_state error should keep safe category and location: {data_msg}"
+    );
+
+    let syntax_err =
+        parse_storage_state(format!(r#"{{"cookies": "sid={canary}""#).as_bytes()).unwrap_err();
+    let syntax_msg = syntax_err.to_string();
+    assert!(
+        !syntax_msg.contains(canary) && !syntax_msg.contains("sid="),
+        "parse_storage_state syntax/eof error must never echo raw JSON strings: {syntax_msg}"
+    );
+}
+
+#[test]
+fn parse_cdp_cookies_error_redacts_raw_json_values() {
+    let canary = "CANARY-CDP-COOKIES-LEAK-4939";
+    let data_err = parse_cdp_cookies(format!(r#"["sid={canary}"]"#).as_bytes()).unwrap_err();
+    let data_msg = data_err.to_string();
+    assert!(
+        !data_msg.contains(canary) && !data_msg.contains("sid="),
+        "parse_cdp_cookies data error must never echo raw JSON strings: {data_msg}"
+    );
+    assert!(
+        data_msg.starts_with("invalid CDP Network.Cookie array: ")
+            && data_msg.contains("line 1 column "),
+        "parse_cdp_cookies error should keep safe category and location: {data_msg}"
+    );
+
+    let syntax_err = parse_cdp_cookies(format!(r#"["sid={canary}""#).as_bytes()).unwrap_err();
+    let syntax_msg = syntax_err.to_string();
+    assert!(
+        !syntax_msg.contains(canary) && !syntax_msg.contains("sid="),
+        "parse_cdp_cookies syntax/eof error must never echo raw JSON strings: {syntax_msg}"
+    );
+}
+
+#[test]
 fn session_export_preserves_post_2106_cookie_expiry() {
     use goodfetch_protocol::formats::SESSION_EXPORT;
     use goodfetch_protocol::session_export::{ExportedCookie, SessionExport, SessionValue};

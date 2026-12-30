@@ -493,11 +493,18 @@ impl SessionSource {
                     .to_owned(),
             );
         }
+        if let Self::CookieHeader { domain, .. } = self
+            && !is_valid_host_token(domain, true)
+        {
+            return Err(format!(
+                "`{domain}` is not a valid host for `cookie_header.domain`: give a single host or domain such as `example.com` without whitespace or wildcards"
+            ));
+        }
         for domain in self.domains() {
             if domain == "*" {
                 continue;
             }
-            if domain.trim().is_empty() || domain.contains('*') {
+            if !is_valid_host_token(domain, false) {
                 return Err(format!(
                     "`{domain}` is not a registrable domain: list registrable domains such as `example.com`, or write `*` explicitly to allow all domains"
                 ));
@@ -505,6 +512,61 @@ impl SessionSource {
         }
         Ok(())
     }
+}
+
+/// Whether `domain` is structurally plausible as a host or domain entry: no
+/// whitespace, control characters, wildcards, URL/path delimiters, or empty
+/// labels, and any `:` / `[` / `]` form must parse as an IPv6 address.
+fn is_valid_host_token(domain: &str, allow_leading_dot: bool) -> bool {
+    if domain.is_empty()
+        || domain.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '*' | '/'
+                        | '\\'
+                        | '@'
+                        | '?'
+                        | '#'
+                        | '%'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '^'
+                        | '`'
+                )
+        })
+    {
+        return false;
+    }
+    let candidate = if allow_leading_dot {
+        domain.strip_prefix('.').unwrap_or(domain)
+    } else {
+        domain
+    };
+    if candidate.is_empty() {
+        return false;
+    }
+    if candidate.contains(':') || candidate.contains('[') || candidate.contains(']') {
+        if allow_leading_dot && domain.starts_with('.') {
+            return false;
+        }
+        let inner = candidate
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(candidate);
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if candidate.starts_with('.') || candidate.contains("..") {
+        return false;
+    }
+    let without_trailing_dot = candidate.strip_suffix('.').unwrap_or(candidate);
+    !without_trailing_dot.is_empty()
 }
 
 /// Validates a `SessionSource`'s structural invariants (ADR 0056).
@@ -674,5 +736,41 @@ mod tests {
                 .iter()
                 .all(|source| !source.is_exempt_from_pool_rotation())
         );
+    }
+
+    #[rstest]
+    #[case::cookie_header_surrounding_spaces(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: " evil.test ".to_owned() })]
+    #[case::cookie_header_tab_newline(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "\tevil.test\n".to_owned() })]
+    #[case::cookie_header_internal_space(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "exa mple.test".to_owned() })]
+    #[case::cookie_header_empty(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: String::new() })]
+    #[case::cookie_header_wildcard(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "*".to_owned() })]
+    #[case::cookie_header_partial_wildcard(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "*.evil.test".to_owned() })]
+    #[case::cookie_header_path_slash(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil.test/login".to_owned() })]
+    #[case::cookie_header_port(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil.test:8080".to_owned() })]
+    #[case::cookie_header_double_dot(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "..evil.test".to_owned() })]
+    #[case::cookie_header_root_dot(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: ".".to_owned() })]
+    #[case::state_file_padded_subdomain(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec![" sub.evil.test ".to_owned()]) })]
+    #[case::state_file_tab_newline(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["\tevil.test\n".to_owned()]) })]
+    #[case::state_file_leading_dot(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec![".evil.test".to_owned()]) })]
+    #[case::running_browser_padded_star(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec![" * ".to_owned()], path: None })]
+    #[case::running_browser_host_with_port(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec!["evil.test:443".to_owned()], path: None })]
+    fn validate_shape_rejects_whitespace_and_invalid_host_strings(#[case] source: SessionSource) {
+        assert!(
+            source.validate_shape().is_err(),
+            "expected validate_shape to reject {source:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::cookie_header_domain(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil.test".to_owned() })]
+    #[case::cookie_header_subdomain(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "sub.evil.test".to_owned() })]
+    #[case::cookie_header_leading_dot(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: ".evil.test".to_owned() })]
+    #[case::cookie_header_ipv4(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "127.0.0.1".to_owned() })]
+    #[case::cookie_header_ipv6(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "::1".to_owned() })]
+    #[case::cookie_header_bracketed_ipv6(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "[::1]".to_owned() })]
+    #[case::state_file_valid_domains(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["example.com".to_owned(), "127.0.0.1".to_owned(), "localhost".to_owned(), "::1".to_owned(), "[::1]".to_owned()]) })]
+    #[case::running_browser_explicit_star(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec!["*".to_owned()], path: None })]
+    fn validate_shape_accepts_valid_host_strings(#[case] source: SessionSource) {
+        assert_eq!(source.validate_shape(), Ok(()), "source: {source:?}");
     }
 }

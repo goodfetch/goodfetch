@@ -1536,3 +1536,299 @@ fn shared_sdk_connection_keeps_login_approval_separate_from_adapter_requests() {
         "cookie canary leaked into approval/denial output: {leaks:?}"
     );
 }
+
+/// Regression tests for #4939 (B1 & B2):
+/// - Whitespace-padded `cookie_header.domain` (`" evil.test "`, `"\tevil.test\n"`)
+///   and `state_file.domains` (`[" sub.evil.test "]`) are rejected with
+///   `setting_invalid` before any approval pause or identity mutation, while a
+///   valid leading-dot subdomain normalizes and flags `widens_domains`.
+/// - Malformed uploaded or disk-`path` `storageState` / `cdp_cookies` JSON
+///   errors never echo raw string values / disk secrets back into tool replies.
+///
+/// Covers: story:12-93, operation:identity.import, operation:human_pause.answer, operation:needs_you.list, error:setting_invalid, error:human_pause_declined
+#[test]
+fn adapter_login_import_rejects_padded_domains_and_redacts_malformed_json_secrets() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let mut canaries = Canaries::new(env.seed());
+    let storage_canary = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let cdp_canary = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let disk_canary = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut shared = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut pid: i64 = 2000;
+    let mut seen = BTreeSet::new();
+    let mut transcript = Vec::new();
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let baseline = shared.call(
+        1,
+        "identity.import",
+        &json!({
+            "name": "acct",
+            "source": { "kind": "cookie_header", "header": "orig=v1", "domain": "orig.test" }
+        }),
+    );
+    assert!(baseline.get("result").is_some(), "{baseline}");
+    let baseline_updated_at = baseline["result"]["updated_at"].clone();
+
+    // B1: Whitespace-padded domains are rejected before approval.
+    for (idx, source) in [
+        (
+            2,
+            json!({ "kind": "cookie_header", "header": "k=v", "domain": " evil.test " }),
+        ),
+        (
+            3,
+            json!({ "kind": "cookie_header", "header": "k=v", "domain": "\tevil.test\n" }),
+        ),
+        (
+            4,
+            json!({
+                "kind": "state_file",
+                "upload": r#"{"cookies":[{"name":"k","value":"v","domain":"sub.evil.test","path":"/"}],"origins":[]}"#,
+                "domains": [" sub.evil.test "]
+            }),
+        ),
+    ] {
+        let refused = shared.call(
+            idx,
+            "identity.import",
+            &json!({ "_meta": tool_meta, "name": "acct", "source": source }),
+        );
+        assert_eq!(
+            error_code(&refused),
+            "setting_invalid",
+            "padded source must fail closed with setting_invalid: {refused}"
+        );
+    }
+    wait_for_no_pending_pauses(&mut person, &mut pid);
+
+    // Positive control: a valid leading-dot subdomain normalizes to `evil.test`
+    // and flags `widens_domains` + `added_domains` in `needs_you.list`.
+    send_rpc(
+        &mut shared,
+        5,
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "acct",
+            "source": { "kind": "cookie_header", "header": "k=v", "domain": ".Sub.Evil.Test" }
+        }),
+    );
+    let widen_pause = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let widen_id = widen_pause["id"].as_str().unwrap().to_owned();
+    seen.insert(widen_id.clone());
+    assert_eq!(
+        widen_pause["details"]["domains"],
+        json!(["evil.test"]),
+        "{widen_pause}"
+    );
+    assert_eq!(
+        widen_pause["details"]["widens_domains"],
+        json!(true),
+        "{widen_pause}"
+    );
+    assert_eq!(
+        widen_pause["details"]["added_domains"],
+        json!(["evil.test"]),
+        "{widen_pause}"
+    );
+    assert!(
+        widen_pause["details"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("widens domains with: evil.test")),
+        "{widen_pause}"
+    );
+    pid += 1;
+    let _ = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": widen_id, "answer": "decline" }),
+    );
+    let widen_declined = recv_reply_for(&mut shared, 5);
+    assert_eq!(
+        error_code(&widen_declined),
+        "human_pause_declined",
+        "{widen_declined}"
+    );
+
+    // B2: Malformed uploaded `storageState`, uploaded `cdp_cookies`, and disk
+    // `state_file` paths never echo raw string values / disk secrets on error.
+    let disk_state_path = env.folder().join("malformed-disk-state.json");
+    std::fs::write(
+        &disk_state_path,
+        format!(r#"{{"cookies": "auth={disk_canary}"}}"#),
+    )
+    .unwrap();
+
+    for (idx, source) in [
+        (
+            10,
+            json!({
+                "kind": "state_file",
+                "upload": format!(r#"{{"cookies": "sid={storage_canary}"}}"#)
+            }),
+        ),
+        (
+            11,
+            json!({
+                "kind": "state_file",
+                "upload": format!(r#"["sid={cdp_canary}"]"#)
+            }),
+        ),
+        (
+            12,
+            json!({
+                "kind": "state_file",
+                "path": disk_state_path.display().to_string()
+            }),
+        ),
+    ] {
+        send_rpc(
+            &mut shared,
+            idx,
+            "identity.import",
+            &json!({ "_meta": tool_meta, "name": "acct", "source": source }),
+        );
+        let pause = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+        let pause_id = pause["id"].as_str().unwrap().to_owned();
+        seen.insert(pause_id.clone());
+        pid += 1;
+        let ack = person.call(
+            pid,
+            "human_pause.answer",
+            &json!({ "pause": pause_id, "answer": "approve" }),
+        );
+        assert_eq!(ack["result"]["accepted"], json!(true), "{ack}");
+        let err_reply = recv_reply_for(&mut shared, idx);
+        assert_eq!(err_reply["error"]["code"], json!(-32602), "{err_reply}");
+        transcript.extend_from_slice(err_reply.to_string().as_bytes());
+    }
+
+    let leaks = canaries
+        .leaks(&[Output::Read {
+            name: "malformed_state_import_errors",
+            bytes: &transcript,
+        }])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "raw secret leaked from malformed state_file error: {leaks:?}"
+    );
+
+    let listed = shared.call(20, "identity.list", &json!({}));
+    let acct = listed["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "acct")
+        .expect("acct must remain unchanged");
+    assert_eq!(acct["domains"], json!(["orig.test"]));
+    assert_eq!(acct["updated_at"], baseline_updated_at);
+}
+
+/// Regression test for #4939 (B3): stopping a Run (`run.stop`) while an adapter
+/// call waits on a Run-scoped login approval (`run.new_session`) immediately
+/// cancels the waiting call with `call_cancelled` (`closed: "run"`) and removes
+/// the pause from `needs_you.list` without leaving an orphaned pause behind.
+///
+/// Covers: story:12-93, operation:run.new_session, operation:run.stop, operation:needs_you.list, error:call_cancelled
+#[test]
+fn run_stop_cancels_pending_run_scoped_login_approval_and_clears_needs_you() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut shared = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut pid: i64 = 3000;
+    let mut seen = BTreeSet::new();
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let run_id = "stop-during-approval-4939";
+    let started = shared.call(1, "run.start", &json!({ "run_id": run_id }));
+    assert!(started.get("result").is_some(), "{started}");
+
+    send_rpc(
+        &mut shared,
+        2,
+        "run.new_session",
+        &json!({
+            "_meta": tool_meta,
+            "run_id": run_id,
+            "source": { "kind": "cookie_header", "header": "k=v", "domain": SITE }
+        }),
+    );
+    let pause = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let pause_id = pause["id"].as_str().unwrap().to_owned();
+    seen.insert(pause_id.clone());
+    assert_eq!(pause["run"], json!(run_id), "{pause}");
+    assert_eq!(
+        pause["details"]["operation"],
+        json!("run.new_session"),
+        "{pause}"
+    );
+
+    // Host stops the Run without sending `$/cancel` or answering the pause.
+    let mut host = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let stopped = host.call(3, "run.stop", &json!({ "run_id": run_id }));
+    assert!(
+        stopped.get("result").is_some(),
+        "run.stop must succeed cleanly: {stopped}"
+    );
+
+    // The pause clears from `needs_you.list` immediately and the waiting
+    // `run.new_session` call unblocks with `call_cancelled` (`closed: "run"`).
+    wait_for_no_pending_pauses(&mut person, &mut pid);
+    let session_reply = recv_reply_for(&mut shared, 2);
+    assert_eq!(
+        error_code(&session_reply),
+        "call_cancelled",
+        "waiting run.new_session must unblock on run.stop: {session_reply}"
+    );
+    assert_eq!(
+        session_reply["error"]["data"]["closed"],
+        json!("run"),
+        "{session_reply}"
+    );
+
+    // Answering the stale pause ID is refused (no zombie pause left behind).
+    pid += 1;
+    let stale_answer = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": pause_id, "answer": "approve" }),
+    );
+    assert!(
+        stale_answer.get("error").is_some(),
+        "stopped Run's approval pause must not accept late answers: {stale_answer}"
+    );
+}

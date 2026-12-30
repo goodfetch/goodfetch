@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use crate::sync::{AtomicU64, Ordering};
 
-use futures_util::FutureExt as _;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
@@ -229,7 +228,8 @@ impl SourceDomains {
 
 /// Normalizes a domain string to its lowercase registrable domain (ADR 0117).
 fn normalize_domain(domain: &str) -> Option<String> {
-    let key = host_name::key(domain)?;
+    let trimmed = domain.trim().trim_start_matches('.');
+    let key = host_name::key(trimmed)?;
     Some(host_name::registrable(&key).unwrap_or(&key).to_owned())
 }
 
@@ -289,6 +289,49 @@ impl Approvals {
         NeedsYouSource::new(ApprovalNeedsYou(Arc::clone(&self.0)))
     }
 
+    fn register_pending(
+        &self,
+        action: &ApprovalAction,
+        operation: &'static str,
+        actor: &str,
+        run_id: Option<RunId>,
+        since: std::time::SystemTime,
+        deadline_at: Option<std::time::SystemTime>,
+    ) -> (ApprovalGuard, oneshot::Receiver<ApprovalDecision>, String) {
+        let seq = self.0.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("approval-{seq}");
+        let summary = action.summary();
+        let item = NeedsYouItem {
+            id: id.clone(),
+            kind: HUMAN_PAUSE_KIND.to_owned(),
+            since,
+            run: run_id,
+            schedule: None,
+            summary: summary.clone(),
+            actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
+            details: action.details(operation, actor, since, deadline_at),
+        };
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.0.pending.lock();
+            pending.insert(
+                id.clone(),
+                PendingApproval {
+                    item,
+                    page_id: action.page_id(),
+                    expected: action.expected_answer(),
+                    tx: Some(tx),
+                },
+            );
+        }
+        self.notify_changed();
+        let guard = ApprovalGuard {
+            shared: Arc::clone(&self.0),
+            id,
+        };
+        (guard, rx, summary)
+    }
+
     /// Waits for a person to approve or decline `params.action` under
     /// `timeout.human_pause`, never skipped by `session.recovery.human_pause: false`.
     pub(crate) async fn wait_for_approval(
@@ -303,51 +346,28 @@ impl Approvals {
             engine,
             cancellation,
         } = params;
+        if let Some(run) = run
+            && is_run_stopping(run)
+        {
+            return Err(crate::errors::run_stopped(&run.identity));
+        }
         let clock = engine.clock();
         let since = clock.point_in_time();
         let started = clock.now();
         let deadline = approval_deadline(run, engine).await;
         let deadline_at = deadline.as_ref().map(|limit| since + limit.duration());
-
-        let seq = self.0.next_id.fetch_add(1, Ordering::Relaxed);
-        let id = format!("approval-{seq}");
-        let summary = action.summary();
-        let page_id = action.page_id();
-        let expected = action.expected_answer();
-        let raised_by = action.pause_origin();
-        let (session_name, page_name) = action.session_and_page();
         let run_id = run.map(|r| r.identity.id().clone());
 
-        let item = NeedsYouItem {
-            id: id.clone(),
-            kind: HUMAN_PAUSE_KIND.to_owned(),
+        let (_guard, rx, summary) = self.register_pending(
+            &action,
+            operation,
+            &actor,
+            run_id.clone(),
             since,
-            run: run_id.clone(),
-            schedule: None,
-            summary: summary.clone(),
-            actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
-            details: action.details(operation, &actor, since, deadline_at),
-        };
-
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.0.pending.lock();
-            pending.insert(
-                id.clone(),
-                PendingApproval {
-                    item,
-                    page_id,
-                    expected,
-                    tx: Some(tx),
-                },
-            );
-        }
-        self.notify_changed();
-
-        let _guard = ApprovalGuard {
-            shared: Arc::clone(&self.0),
-            id: id.clone(),
-        };
+            deadline_at,
+        );
+        let (session_name, page_name) = action.session_and_page();
+        let raised_by = action.pause_origin();
         let _progress_held = run.map(|r| {
             r.progress.pause(HumanPause {
                 session: session_name,
@@ -371,6 +391,12 @@ impl Approvals {
         let decision = tokio::select! {
             biased;
             res = rx => res.map_err(|_| approval_cancelled(run))?,
+            () = run_stopping(run) => {
+                return Err(crate::errors::run_stopped(
+                    &run.expect("invariant: run_stopping resolves only when run is Some")
+                        .identity,
+                ));
+            }
             () = cancellation.cancelled() => {
                 return Err(approval_cancelled(run));
             }
@@ -603,9 +629,24 @@ async fn approval_deadline(run: Option<&BrowserRun>, engine: &EngineContext) -> 
     Some(Deadline::declared(&TIMEOUT_HUMAN_PAUSE))
 }
 
+fn is_run_stopping(run: &BrowserRun) -> bool {
+    run.identity.stop_reason().is_some() || run.identity.owner().is_cancelled()
+}
+
+async fn run_stopping(run: Option<&BrowserRun>) {
+    let Some(run) = run else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::select! {
+        _ = run.identity.stopping() => {}
+        () = run.identity.owner().cancelled() => {}
+    }
+}
+
 fn approval_cancelled(run: Option<&BrowserRun>) -> CallError {
     if let Some(run) = run
-        && run.identity.stopping().now_or_never().is_some()
+        && is_run_stopping(run)
     {
         return crate::errors::run_stopped(&run.identity);
     }
@@ -795,7 +836,9 @@ pub(crate) fn caller_actor_label(context: &CallContext, is_recipe_run: bool) -> 
 /// inspects the in-memory upload alone.
 pub(crate) fn source_approval_domains(source: &SessionSource) -> Vec<String> {
     match source {
-        SessionSource::CookieHeader { domain, .. } => vec![domain.clone()],
+        SessionSource::CookieHeader { domain, .. } => {
+            normalize_approval_domain(domain).into_iter().collect()
+        }
         SessionSource::StateFile {
             upload,
             format,
@@ -803,7 +846,7 @@ pub(crate) fn source_approval_domains(source: &SessionSource) -> Vec<String> {
             ..
         } => {
             if let Some(explicit) = domains.as_ref().filter(|d| !d.is_empty()) {
-                return explicit.clone();
+                return normalize_approval_domains(explicit);
             }
             let Some(body) = upload.as_deref() else {
                 return Vec::new();
@@ -826,8 +869,32 @@ pub(crate) fn source_approval_domains(source: &SessionSource) -> Vec<String> {
             };
             imported_state_domains(&state)
         }
-        other => other.domains().to_vec(),
+        other => normalize_approval_domains(other.domains()),
     }
+}
+
+fn normalize_approval_domain(domain: &str) -> Option<String> {
+    let trimmed = domain.trim();
+    if trimmed == "*" {
+        return Some("*".to_owned());
+    }
+    let host = trimmed.trim_start_matches('.');
+    if let Some(normalized) = normalize_domain(host) {
+        Some(normalized)
+    } else if !host.is_empty() {
+        Some(host.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn normalize_approval_domains(domains: &[String]) -> Vec<String> {
+    domains
+        .iter()
+        .filter_map(|domain| normalize_approval_domain(domain))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn imported_state_domains(state: &crate::state_import::ImportedState) -> Vec<String> {
@@ -1180,6 +1247,44 @@ mod tests {
                 domain: "site.test".to_owned(),
             }),
             vec!["site.test".to_owned()]
+        );
+
+        // Whitespace-padded, leading-dot, and uppercase domains are normalized so
+        // approval scope and widening detection always match post-approval parsing.
+        assert_eq!(
+            source_approval_domains(&SessionSource::CookieHeader {
+                header: "k=v".to_owned(),
+                domain: " evil.test ".to_owned(),
+            }),
+            vec!["evil.test".to_owned()]
+        );
+        assert_eq!(
+            source_approval_domains(&SessionSource::CookieHeader {
+                header: "k=v".to_owned(),
+                domain: "\t.Sub.Evil.Test\n".to_owned(),
+            }),
+            vec!["evil.test".to_owned()]
+        );
+        assert_eq!(
+            source_approval_domains(&SessionSource::StateFile {
+                path: None,
+                upload: Some("{}".to_owned()),
+                format: None,
+                key: None,
+                domains: Some(vec![
+                    " sub.evil.test ".to_owned(),
+                    "\tevil.test\n".to_owned()
+                ]),
+            }),
+            vec!["evil.test".to_owned()]
+        );
+        assert_eq!(
+            widened_identity_domains(&["orig.test".to_owned()], &[" evil.test ".to_owned()]),
+            vec!["evil.test".to_owned()]
+        );
+        assert_eq!(
+            widened_identity_domains(&["orig.test".to_owned()], &["\tevil.test\n".to_owned()]),
+            vec!["evil.test".to_owned()]
         );
     }
 

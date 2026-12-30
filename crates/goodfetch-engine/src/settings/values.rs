@@ -440,12 +440,34 @@ pub fn check_session_source_for_key(
             layer,
             reason,
         })?;
+    if let SessionSource::CookieHeader { domain, .. } = source {
+        let candidate = domain.strip_prefix('.').unwrap_or(domain);
+        if domain
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+            || host_name::key(candidate).is_none()
+        {
+            return Err(SettingsError::Invalid {
+                key: key.to_owned(),
+                layer,
+                reason: format!(
+                    "`{domain}` is not a valid host for `cookie_header.domain`: give a single host or domain such as `example.com` without whitespace or wildcards"
+                ),
+            });
+        }
+    }
     source.domains().iter().try_for_each(|domain| {
         if domain == "*" {
             return Ok(());
         }
         let Some(host_key) = host_name::key(domain) else {
-            return Ok(());
+            return Err(SettingsError::Invalid {
+                key: key.to_owned(),
+                layer,
+                reason: format!(
+                    "`{domain}` is not a valid host or registrable domain: list registrable domains such as `example.com`, or write `*` explicitly to allow all domains"
+                ),
+            });
         };
         match host_name::registrable(&host_key) {
             Some(registrable) if registrable != host_key => Err(SettingsError::NotRegistrable {
@@ -625,10 +647,11 @@ fn normalize_domain_set(domains: &[String]) -> BTreeSet<String> {
     domains
         .iter()
         .filter_map(|domain| {
-            if domain == "*" {
+            let trimmed = domain.trim();
+            if trimmed == "*" {
                 return Some("*".to_owned());
             }
-            let key = host_name::key(domain)?;
+            let key = host_name::key(trimmed.trim_start_matches('.'))?;
             Some(host_name::registrable(&key).unwrap_or(&key).to_owned())
         })
         .collect()

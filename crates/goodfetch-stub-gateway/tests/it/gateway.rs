@@ -1941,6 +1941,115 @@ fn shared_sdk_connection_over_gateway_keeps_login_approval_separate_from_adapter
     );
 }
 
+/// Regression test for #4939 (B1) over the Stub gateway: whitespace-padded
+/// `cookie_header.domain` (`" evil.test "`, `"\tevil.test\n"`) and
+/// `state_file.domains` (`[" sub.evil.test "]`) are rejected with
+/// `setting_invalid` even when `evil.test` is verified in Cloud policy, while a
+/// valid leading-dot subdomain normalizes and reports `widens_domains` +
+/// `added_domains` in `needs_you.list`.
+///
+/// Covers: `story:12-232`, `story:12-93`, `operation:identity.import`, `operation:identity.list`, `operation:human_pause.answer`, `operation:needs_you.list`, `error:setting_invalid`, `error:human_pause_declined`
+#[test]
+fn shared_sdk_connection_over_gateway_rejects_padded_domains_and_flags_widening() {
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit-b1.jsonl");
+    let policy = json!({ "verified_domains": ["orig.test", "evil.test"] });
+    let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
+
+    let mut conn = gateway.connection_as("collie", "sdk_typescript", None);
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let baseline = conn.call(
+        "identity.import",
+        &json!({
+            "name": "gw-acct",
+            "source": { "kind": "cookie_header", "header": "orig=v1", "domain": "orig.test" }
+        }),
+    );
+    assert!(baseline.get("result").is_some(), "{baseline}");
+    let baseline_updated_at = baseline["result"]["updated_at"].clone();
+
+    let mut person = LocalPersonClient::open(
+        &gateway
+            .folder
+            .join("gateway/engine-1/private-endpoint.json"),
+        gateway.folder.clone(),
+    );
+    let mut seen = std::collections::BTreeSet::new();
+
+    for source in [
+        json!({ "kind": "cookie_header", "header": "k=v", "domain": " evil.test " }),
+        json!({ "kind": "cookie_header", "header": "k=v", "domain": "\tevil.test\n" }),
+        json!({
+            "kind": "state_file",
+            "upload": r#"{"cookies":[{"name":"k","value":"v","domain":"sub.evil.test","path":"/"}],"origins":[]}"#,
+            "domains": [" sub.evil.test "]
+        }),
+    ] {
+        let refused = conn.call(
+            "identity.import",
+            &json!({ "_meta": tool_meta, "name": "gw-acct", "source": source }),
+        );
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            json!("setting_invalid"),
+            "padded domain over gateway must fail closed with setting_invalid: {refused}"
+        );
+    }
+    person.wait_for_no_pauses();
+
+    // Positive control: valid leading-dot subdomain normalizes and flags domain widening.
+    let id_widen = conn.send(
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "gw-acct",
+            "source": { "kind": "cookie_header", "header": "k=v", "domain": ".Sub.Evil.Test" }
+        }),
+    );
+    let pause = person.wait_for_pause("import_login", &seen);
+    let pause_id = pause["id"].as_str().unwrap().to_owned();
+    seen.insert(pause_id.clone());
+    assert_eq!(pause["details"]["domains"], json!(["evil.test"]), "{pause}");
+    assert_eq!(pause["details"]["widens_domains"], json!(true), "{pause}");
+    assert_eq!(
+        pause["details"]["added_domains"],
+        json!(["evil.test"]),
+        "{pause}"
+    );
+    assert!(
+        pause["details"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("widens domains with: evil.test")),
+        "{pause}"
+    );
+    let decline_ack = person.call(
+        "human_pause.answer",
+        &json!({ "pause": pause_id, "answer": "decline" }),
+    );
+    assert_eq!(
+        decline_ack["result"]["accepted"],
+        json!(true),
+        "{decline_ack}"
+    );
+    let declined = conn.reply(id_widen);
+    assert_eq!(
+        declined["error"]["data"]["code"],
+        json!("human_pause_declined"),
+        "{declined}"
+    );
+
+    let listed = conn.call("identity.list", &json!({}));
+    let acct = listed["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "gw-acct")
+        .expect("gw-acct must remain intact");
+    assert_eq!(acct["domains"], json!(["orig.test"]));
+    assert_eq!(acct["updated_at"], baseline_updated_at);
+}
+
 /// Interrupted, the gateway kills each engine it started and exits only
 /// once it has reaped them, so no engine outlives it holding the test's
 /// stderr.

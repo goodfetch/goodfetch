@@ -200,10 +200,24 @@ fn into_imported_cookie(cookie: JsonCookie) -> Option<ImportedCookie> {
     })
 }
 
+fn json_parse_error(label: &str, error: &serde_json::Error) -> ImportError {
+    let category = match error.classify() {
+        serde_json::error::Category::Io => "I/O error",
+        serde_json::error::Category::Syntax => "syntax error",
+        serde_json::error::Category::Data => "data error",
+        serde_json::error::Category::Eof => "unexpected end of input",
+    };
+    ImportError(format!(
+        "{label}: {category} at line {} column {}",
+        error.line(),
+        error.column(),
+    ))
+}
+
 /// Parses a Playwright 1.64 `storageState` JSON document.
 pub(crate) fn parse_storage_state(bytes: &[u8]) -> Result<ImportedState, ImportError> {
     let parsed: StorageStateFile = serde_json::from_slice(bytes)
-        .map_err(|error| ImportError(format!("invalid Playwright storageState JSON: {error}")))?;
+        .map_err(|error| json_parse_error("invalid Playwright storageState JSON", &error))?;
     let cookies = parsed
         .cookies
         .into_iter()
@@ -234,7 +248,7 @@ pub(crate) fn parse_storage_state(bytes: &[u8]) -> Result<ImportedState, ImportE
 /// Parses a CDP `Network.Cookie` JSON array.
 pub(crate) fn parse_cdp_cookies(bytes: &[u8]) -> Result<ImportedState, ImportError> {
     let list: Vec<JsonCookie> = serde_json::from_slice(bytes)
-        .map_err(|error| ImportError(format!("invalid CDP Network.Cookie array: {error}")))?;
+        .map_err(|error| json_parse_error("invalid CDP Network.Cookie array", &error))?;
     let cookies = list.into_iter().filter_map(into_imported_cookie).collect();
     Ok(ImportedState {
         cookies,

@@ -2967,6 +2967,12 @@ fn a_state_file_key_given_as_a_secret_reference_is_taken() {
 #[case::cdp_url_empty_domains(json!({ "kind": "cdp_url", "url": "ws://127.0.0.1:9222/devtools/browser/a", "domains": [] }))]
 #[case::partial_wildcard(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["*.example.com"] }))]
 #[case::blank_domain(json!({ "kind": "running_browser", "browser": "chrome", "domains": ["  "] }))]
+#[case::padded_cookie_header_domain(json!({ "kind": "cookie_header", "header": "k=v", "domain": " evil.test " }))]
+#[case::tab_newline_cookie_header_domain(json!({ "kind": "cookie_header", "header": "k=v", "domain": "\tevil.test\n" }))]
+#[case::invalid_idna_cookie_header_domain(json!({ "kind": "cookie_header", "header": "k=v", "domain": "xn--" }))]
+#[case::padded_state_file_subdomain(json!({ "kind": "state_file", "path": "state.json", "domains": [" sub.evil.test "] }))]
+#[case::tab_newline_state_file_domain(json!({ "kind": "state_file", "path": "state.json", "domains": ["\tevil.test\n"] }))]
+#[case::invalid_idna_state_file_domain(json!({ "kind": "state_file", "path": "state.json", "domains": ["xn--"] }))]
 #[case::state_file_neither_path_nor_upload(json!({ "kind": "state_file" }))]
 #[case::state_file_both_path_and_upload(json!({ "kind": "state_file", "path": "a.json", "upload": "{}" }))]
 fn session_source_structural_and_domain_refusals(#[case] source: Value) {

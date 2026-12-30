@@ -33,7 +33,7 @@ impl ApprovalAnswerKind {
 /// Computes newly added domains when overwriting an existing Saved identity
 /// with a wider domain set (ADR 0056; #745/#1079).
 pub(crate) fn widened_identity_domains(existing: &[String], next: &[String]) -> Vec<String> {
-    if existing.is_empty() || existing.iter().any(|d| d == "*") {
+    if existing.is_empty() || existing.iter().any(|d| d.trim() == "*") {
         return Vec::new();
     }
     let existing_set: BTreeSet<String> = existing
@@ -42,7 +42,7 @@ pub(crate) fn widened_identity_domains(existing: &[String], next: &[String]) -> 
         .collect();
     let mut added = BTreeSet::new();
     for domain in next {
-        if domain == "*" {
+        if domain.trim() == "*" {
             added.insert("*".to_owned());
         } else if let Some(normalized) = normalize_domain(domain)
             && !existing_set.contains(&normalized)

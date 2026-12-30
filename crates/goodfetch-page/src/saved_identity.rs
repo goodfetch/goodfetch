@@ -454,6 +454,7 @@ async fn approve_model_action(
             operation: context.operation().name,
             actor: caller_actor_label(context, false),
             run: None,
+            session: None,
             engine: context.engine(),
             cancellation: context.child_cancellation(),
         })

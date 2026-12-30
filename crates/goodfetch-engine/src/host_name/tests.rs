@@ -3,7 +3,7 @@
 
 use rstest::rstest;
 
-use super::{ListedDomains, NoHost, explicit_key, key, lookup_key};
+use super::{ListedDomains, NoHost, explicit_key, is_valid_host_key, key, lookup_key, valid_key};
 
 #[rstest]
 #[case::lower_case("Example.TEST", Some("example.test"))]
@@ -112,4 +112,38 @@ fn explicit_key_accepts_explicit_hosts_and_rejects_numeric_shorthands(
     #[case] expected: Option<&str>,
 ) {
     assert_eq!(explicit_key(text).as_deref(), expected);
+}
+
+#[rstest]
+#[case::domain("Example.TEST", Some("example.test"))]
+#[case::fqdn("example.test.", Some("example.test"))]
+#[case::unicode("Bücher.Test.", Some("xn--bcher-kva.test"))]
+#[case::ipv4("127.0.0.1", Some("127.0.0.1"))]
+#[case::ipv6("::1", Some("::1"))]
+#[case::ipv6_bracketed("[::1]", Some("::1"))]
+#[case::star("*", None)]
+#[case::fullwidth_star("＊", None)]
+#[case::fullwidth_star_dot("＊.", None)]
+#[case::zwsp_fullwidth_star("\u{200B}＊", None)]
+#[case::semicolon("evil.test;foo=bar", None)]
+#[case::bang("evil.test!foo", None)]
+#[case::underscore("evil_test.com", None)]
+#[case::leading_hyphen("-evil.test", None)]
+#[case::trailing_hyphen("evil-.test", None)]
+#[case::double_trailing_dot("sub.evil.test..", None)]
+#[case::ideographic_trailing_dot("sub.evil.test.。", None)]
+#[case::leading_dot(".evil.test", None)]
+fn valid_key_enforces_post_idna_ldh_or_ip(#[case] host: &str, #[case] expected: Option<&str>) {
+    assert_eq!(valid_key(host).as_deref(), expected);
+}
+
+#[test]
+fn is_valid_host_key_enforces_label_length_bounds() {
+    let label_63 = "a".repeat(63);
+    let label_64 = "a".repeat(64);
+    assert!(is_valid_host_key(&format!("{label_63}.test")));
+    assert!(!is_valid_host_key(&format!("{label_64}.test")));
+    assert!(!is_valid_host_key(""));
+    assert!(!is_valid_host_key("*"));
+    assert!(!is_valid_host_key("Example.test"));
 }

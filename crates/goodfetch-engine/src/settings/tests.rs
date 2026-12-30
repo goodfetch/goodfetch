@@ -4835,6 +4835,73 @@ fn check_session_source_rejects_invalid_state_file_key() {
     );
 }
 
+#[rstest]
+#[case::fullwidth_star("＊")]
+#[case::fullwidth_star_dot("＊.")]
+#[case::zwsp_fullwidth_star("\u{200B}＊")]
+#[case::semicolon_injection("evil.test;foo=bar")]
+#[case::bang("evil.test!foo")]
+#[case::trailing_fullwidth_star("evil.＊")]
+#[case::leading_fullwidth_star("＊.evil.test")]
+#[case::zwsp_prefix("\u{200B}evil.test")]
+#[case::bom_prefix("\u{FEFF}evil.test")]
+#[case::soft_hyphen("evil\u{00AD}test.com")]
+#[case::ideographic_leading_dot("。sub.evil.test")]
+#[case::ideographic_trailing_dot("sub.evil.test.。")]
+#[case::double_trailing_dot("sub.evil.test..")]
+fn check_session_source_for_key_rejects_post_idna_and_confusable_hosts(#[case] bad: &str) {
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let cookie = SessionSource::CookieHeader {
+        header: "k=v".to_owned(),
+        domain: bad.to_owned(),
+    };
+    let cookie_err =
+        super::check_session_source_for_key("session.source", &cookie, Some(SettingsLayer::Run))
+            .expect_err("invalid cookie_header.domain must be refused");
+    assert_eq!(cookie_err.code(), "setting_invalid", "{cookie_err}");
+
+    let listed = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec![bad.to_owned()],
+        path: None,
+    };
+    let listed_err =
+        super::check_session_source_for_key("session.source", &listed, Some(SettingsLayer::Run))
+            .expect_err("invalid domains entry must be refused");
+    assert_eq!(listed_err.code(), "setting_invalid", "{listed_err}");
+}
+
+#[test]
+fn check_session_source_for_key_keeps_fqdn_not_registrable_and_accepts_idn() {
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let idn = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["Bücher.Test".to_owned()],
+        path: None,
+    };
+    assert_eq!(
+        super::check_session_source_for_key("session.source", &idn, Some(SettingsLayer::Run)),
+        Ok(())
+    );
+
+    let fqdn_sub = SessionSource::RunningBrowser {
+        browser: BrowserName::Chrome,
+        domains: vec!["Account.Example.CO.UK.".to_owned()],
+        path: None,
+    };
+    assert_eq!(
+        super::check_session_source_for_key("session.source", &fqdn_sub, Some(SettingsLayer::Run)),
+        Err(SettingsError::NotRegistrable {
+            key: "session.source".to_owned(),
+            layer: Some(SettingsLayer::Run),
+            domain: "Account.Example.CO.UK.".to_owned(),
+            registrable: "example.co.uk".to_owned(),
+        })
+    );
+}
+
 /// Spec #4875 / #4936 (ADR 0092): an inline Recipe supplied by a Client acting
 /// for a model (`Recipe::for_model`) cannot bypass `NotByModel`,
 /// `NotWeakenedByModel`, or `NotByModelRecipeAllowedBy` rules even when the

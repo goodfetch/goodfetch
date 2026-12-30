@@ -31,6 +31,35 @@ pub fn key(host: &str) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
+/// Whether `key`, as produced by [`key`], is a valid IP address or DNS LDH
+/// host name: every `.`-separated label has `1..=63` bytes, has no leading or
+/// trailing `-`, and holds only ASCII lowercase letters, ASCII digits, or `-`
+/// (rejecting `*`, non-LDH punctuation, and empty or trailing labels left
+/// behind by IDNA).
+pub fn is_valid_host_key(key: &str) -> bool {
+    if key.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if key.is_empty() {
+        return false;
+    }
+    key.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && !bytes.starts_with(b"-")
+            && !bytes.ends_with(b"-")
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    })
+}
+
+/// Like [`key`], returning `None` when the post-IDNA host key fails
+/// [`is_valid_host_key`].
+pub fn valid_key(host: &str) -> Option<String> {
+    key(host).filter(|k| is_valid_host_key(k))
+}
+
 /// Like [`key`], but only for strings that explicitly name a multi-label
 /// domain, a canonical 4-octet decimal IPv4 address, or an IPv6 address.
 /// Rejects single-label words and WHATWG IPv4 numeric shorthands (`2130706433`,

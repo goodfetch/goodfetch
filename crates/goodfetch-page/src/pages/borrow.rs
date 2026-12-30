@@ -187,6 +187,7 @@ impl Pages {
                 operation: context.operation().name,
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
+                session: None,
                 engine: context.engine(),
                 cancellation: context.child_cancellation(),
             })

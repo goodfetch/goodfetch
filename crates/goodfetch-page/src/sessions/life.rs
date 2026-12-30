@@ -736,6 +736,8 @@ struct SessionShared {
     session: SessionId,
     attributes: Attributes,
     state: watch::Sender<SessionState>,
+    /// True once the Session enters `Closing`, `Closed`, or `Crashed`.
+    stopping: watch::Sender<bool>,
     /// What its later calls raise once its browser crashed.
     crashed: OnceLock<CallError>,
     /// What the calls that waited on its open raise once the open failed.
@@ -748,16 +750,27 @@ struct SessionShared {
 impl SessionLife {
     /// The Session `session` of `attributes`, in `state`.
     pub(crate) fn new(session: SessionId, attributes: Attributes, state: SessionState) -> Self {
+        let already_stopping = matches!(
+            state,
+            SessionState::Closing | SessionState::Closed | SessionState::Crashed
+        );
         Self {
             shared: Arc::new(SessionShared {
                 session,
                 attributes,
                 state: watch::Sender::new(state),
+                stopping: watch::Sender::new(already_stopping),
                 crashed: OnceLock::new(),
                 failed: OnceLock::new(),
                 panicked: OnceLock::new(),
             }),
         }
+    }
+
+    /// Subscribes to whether this Session has entered `Closing`, `Closed`, or
+    /// `Crashed`.
+    pub(crate) fn stopping_watch(&self) -> watch::Receiver<bool> {
+        self.shared.stopping.subscribe()
     }
 
     /// A panic of one of its owner's tasks closes the Session: its later
@@ -959,6 +972,12 @@ impl SessionLife {
                         "a Session changed state"
                     );
                     *state = next;
+                    if matches!(
+                        next,
+                        SessionState::Closing | SessionState::Closed | SessionState::Crashed
+                    ) {
+                        self.shared.stopping.send_replace(true);
+                    }
                     true
                 }
                 Ok(_) | Err(_) => false,

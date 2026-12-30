@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::point_in_time;
-use goodfetch_protocol::run::{EngineStep, PauseOrigin};
+use goodfetch_protocol::run::{EngineStep, PauseOrigin, RunId};
+use goodfetch_protocol::settings::SettingsLayer;
+use goodfetch_protocol::settings::session_source::{SessionSource, StateFileFormat};
 use serde_json::{Map, Value, json};
 
 use super::normalize_domain;
@@ -378,5 +380,134 @@ fn format_domains(domains: &[String]) -> String {
         "none specified".to_owned()
     } else {
         domains.join(", ")
+    }
+}
+
+/// Extracts the affected domains to show a person before approving `source`
+/// (ADR 0056). Never reads files from disk and never resolves or decrypts
+/// Secrets: for an uploaded clear-text `state_file` without explicit `domains`,
+/// inspects the in-memory upload alone.
+pub(crate) fn source_approval_domains(source: &SessionSource) -> Vec<String> {
+    match source {
+        SessionSource::CookieHeader { domain, .. } => {
+            normalize_domain(domain).into_iter().collect()
+        }
+        SessionSource::StateFile {
+            upload,
+            format,
+            domains,
+            ..
+        } => {
+            if let Some(explicit) = domains.as_ref().filter(|d| !d.is_empty()) {
+                return normalize_approval_domains(explicit);
+            }
+            let Some(body) = upload.as_deref() else {
+                return Vec::new();
+            };
+            if body.len() > crate::state_import::MAX_STATE_FILE_BYTES {
+                return Vec::new();
+            }
+            let bytes = body.as_bytes();
+            let effective = format.unwrap_or_else(|| crate::state_import::detect_format(bytes));
+            let parsed = match effective {
+                StateFileFormat::StorageState => {
+                    crate::state_import::parse_storage_state(bytes).ok()
+                }
+                StateFileFormat::CookiesTxt => crate::state_import::parse_cookies_txt(bytes).ok(),
+                StateFileFormat::CdpCookies => crate::state_import::parse_cdp_cookies(bytes).ok(),
+                StateFileFormat::SessionExport => None,
+            };
+            let Some(state) = parsed else {
+                return Vec::new();
+            };
+            imported_state_domains(&state)
+        }
+        other => normalize_approval_domains(other.domains()),
+    }
+}
+
+fn normalize_approval_domain(domain: &str) -> Option<String> {
+    let trimmed = domain.trim();
+    if trimmed == "*" {
+        return Some("*".to_owned());
+    }
+    normalize_domain(trimmed)
+}
+
+fn normalize_approval_domains(domains: &[String]) -> Vec<String> {
+    domains
+        .iter()
+        .filter_map(|domain| normalize_approval_domain(domain))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn imported_state_domains(state: &crate::state_import::ImportedState) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for cookie in &state.cookies {
+        if let Some(normalized) = normalize_domain(&cookie.domain) {
+            set.insert(normalized);
+        }
+    }
+    for origin in &state.origins {
+        if let Ok(url) = url::Url::parse(&origin.origin)
+            && let Some(host) = url.host_str()
+            && let Some(normalized) = normalize_domain(host)
+        {
+            set.insert(normalized);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Whether `source` requires a person's approval when opened by a Client
+/// acting for a model or a Recipe run (ADR 0056): imports and borrows set by
+/// the Run, Recipe, or a model's project configuration wait; sources already
+/// pre-configured in Operator policy or user configuration do not.
+pub(crate) fn source_requires_approval(
+    source: &SessionSource,
+    layer: SettingsLayer,
+    acting_for_model: bool,
+    is_recipe_run: bool,
+) -> bool {
+    if !(acting_for_model || is_recipe_run) {
+        return false;
+    }
+    if matches!(
+        layer,
+        SettingsLayer::OperatorPolicy | SettingsLayer::UserConfiguration
+    ) {
+        return false;
+    }
+    matches!(
+        source,
+        SessionSource::StateFile { .. }
+            | SessionSource::CookieHeader { .. }
+            | SessionSource::InstalledBrowser { .. }
+            | SessionSource::ProfileDirectory { .. }
+            | SessionSource::RunningBrowser { .. }
+            | SessionSource::CdpUrl { .. }
+    )
+}
+
+/// Builds the [`ApprovalAction`] for opening a Session from `source`.
+pub(crate) fn approval_action_for_source(source: &SessionSource, run_id: &RunId) -> ApprovalAction {
+    let target = format!("Run `{}`", run_id.as_str());
+    let domains = source_approval_domains(source);
+    match source {
+        SessionSource::RunningBrowser { .. } | SessionSource::CdpUrl { .. } => {
+            ApprovalAction::BorrowLogin {
+                source_kind: source.kind(),
+                domains,
+                target,
+            }
+        }
+        _ => ApprovalAction::ImportLogin {
+            source_kind: source.kind(),
+            domains,
+            target,
+            added_domains: Vec::new(),
+        },
     }
 }

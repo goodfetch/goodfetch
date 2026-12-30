@@ -145,9 +145,10 @@ use crate::access_mode::{
     self, BrowserFamily, Refusal, SessionIdentityPlan, SessionSettings, SigningPlan,
 };
 use crate::approvals::{
-    ApprovalAction, ApprovalWait, Approvals, SourceDomains, approval_action_for_source,
-    caller_actor_label, record_login_audit, record_saved_identity_domains_widened,
-    source_approval_domains, source_requires_approval, widened_identity_domains,
+    ApprovalAction, ApprovalWait, Approvals, SessionScope, SourceDomains,
+    approval_action_for_source, caller_actor_label, record_login_audit,
+    record_saved_identity_domains_widened, source_approval_domains, source_requires_approval,
+    widened_identity_domains,
 };
 use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
@@ -565,6 +566,28 @@ impl SessionLiveViewControl {
         let drained = std::mem::take(&mut *self.holds.lock());
         drop(drained);
     }
+}
+
+/// Returns `call_cancelled` if `open`'s Run or Session began stopping (for
+/// example while an approval pause recorded its Audit entry), so post-approval
+/// capture/restore never surfaces a spurious `session_persistence_failed`.
+fn ensure_session_not_stopping(open: &Session) -> Result<(), CallError> {
+    if open.owner.is_cancelled()
+        || matches!(
+            open.life.state(),
+            SessionState::Closing | SessionState::Closed | SessionState::Crashed
+        )
+    {
+        return Err(
+            if open.run.identity.stop_reason().is_some() || open.run.identity.owner().is_cancelled()
+            {
+                run_stopped(&open.run.identity)
+            } else {
+                cancelled(CancelledBy::Program, ClosedValue::Session)
+            },
+        );
+    }
+    Ok(())
 }
 
 impl Session {
@@ -3491,6 +3514,10 @@ impl Sessions {
                     operation: context.operation().name,
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
+                    session: Some(SessionScope {
+                        owner: open.owner.child_token(),
+                        ended: open.life.stopping_watch(),
+                    }),
                     engine: context.engine(),
                     cancellation: context.child_cancellation(),
                 })
@@ -3546,6 +3573,7 @@ impl Sessions {
         let (approved_by, existing_domains) = self
             .check_savable_and_approve(&open, session_id, &name, context)
             .await?;
+        ensure_session_not_stopping(&open)?;
         let now = std::time::SystemTime::from(context.engine().clock().timestamp());
         let max_unused_age = context.runs().saved_identity_max_unused_age().await;
         let Ok(mut carried) = capture_session_carried(&open).await else {
@@ -3889,10 +3917,15 @@ impl Sessions {
                     operation: context.operation().name,
                     actor: caller_actor_label(context, is_recipe_run),
                     run: Some(&open.run),
+                    session: Some(SessionScope {
+                        owner: open.owner.child_token(),
+                        ended: open.life.stopping_watch(),
+                    }),
                     engine: context.engine(),
                     cancellation: context.child_cancellation(),
                 })
                 .await?;
+            ensure_session_not_stopping(&open)?;
         }
         let opened = open_validated_source(
             &open.run,
@@ -8082,6 +8115,7 @@ async fn opening_source(
                 operation: context.operation().name,
                 actor: caller_actor_label(context, is_recipe_run),
                 run: Some(run),
+                session: None,
                 engine: context.engine(),
                 cancellation: context.child_cancellation(),
             })

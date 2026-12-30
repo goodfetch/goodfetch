@@ -131,6 +131,65 @@ fn parses_cookie_header_for_one_domain_only() {
 }
 
 #[test]
+fn cookie_header_and_filter_domains_normalize_idn_and_reject_confusable_wildcards() {
+    let idn = parse_cookie_header("sid=1", "Bücher.Test").unwrap();
+    assert_eq!(idn.cookies[0].domain, "xn--bcher-kva.test");
+    let idn_dot = parse_cookie_header("sid=1", ".Bücher.Test").unwrap();
+    assert_eq!(idn_dot.cookies[0].domain, "xn--bcher-kva.test");
+
+    let assert_rejected = |bad: &str| {
+        assert!(
+            parse_cookie_header("sid=1", bad).is_err(),
+            "parse_cookie_header must reject `{bad}`"
+        );
+    };
+    assert_rejected("＊");
+    assert_rejected("evil.test;foo=bar");
+    assert_rejected(" evil.test ");
+    assert_rejected("..evil.test");
+    assert_rejected("*");
+
+    let raw = serde_json::to_vec(&json!({
+        "cookies": [
+            { "name": "u", "value": "1", "domain": ".Bücher.Test", "path": "/" },
+            { "name": "p", "value": "2", "domain": "sub.xn--bcher-kva.test.", "path": "/" },
+            { "name": "o", "value": "3", "domain": "other.test", "path": "/" }
+        ],
+        "origins": [
+            { "origin": "https://sub.Bücher.Test.", "localStorage": [{ "name": "k", "value": "v" }] },
+            { "origin": "https://other.test", "localStorage": [] }
+        ]
+    }))
+    .unwrap();
+    let imported = parse_storage_state(&raw).unwrap();
+
+    // Unicode domain matches punycode + trailing-dot subdomain cookies and origins.
+    let by_unicode = filter_domains(imported.clone(), &["Bücher.Test.".to_owned()]);
+    let cookie_names: Vec<&str> = by_unicode.cookies.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(cookie_names, vec!["u", "p"]);
+    assert_eq!(by_unicode.origins.len(), 1);
+
+    // Punycode domain matches Unicode cookies and origins.
+    let by_punycode = filter_domains(imported.clone(), &["xn--bcher-kva.test".to_owned()]);
+    let puny_names: Vec<&str> = by_punycode
+        .cookies
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(puny_names, vec!["u", "p"]);
+    assert_eq!(by_punycode.origins.len(), 1);
+
+    // Fullwidth star (`＊`) never acts as a wildcard; literal `*` does.
+    let by_confusable = filter_domains(imported.clone(), &["＊".to_owned()]);
+    assert_eq!(by_confusable.cookies, []);
+    assert_eq!(by_confusable.origins, []);
+
+    let by_star = filter_domains(imported, &["*".to_owned()]);
+    assert_eq!(by_star.cookies.len(), 3);
+    assert_eq!(by_star.origins.len(), 2);
+}
+
+#[test]
 fn cookie_header_missing_equals_redacts_raw_cookie_material() {
     let canary = "goodfetch-secret-cookie-token-never-echo";
     let error = parse_cookie_header(canary, "shop.test").unwrap_err();

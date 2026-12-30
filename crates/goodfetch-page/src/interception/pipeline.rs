@@ -1522,6 +1522,7 @@ impl PageContext {
                 operation: "navigation",
                 actor: actor.clone(),
                 run: Some(browser_run),
+                session: None,
                 engine: &browser_run.engine,
                 cancellation: self.run.identity().owner().child_token(),
             })

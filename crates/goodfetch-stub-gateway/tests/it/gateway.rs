@@ -2050,6 +2050,134 @@ fn shared_sdk_connection_over_gateway_rejects_padded_domains_and_flags_widening(
     assert_eq!(acct["updated_at"], baseline_updated_at);
 }
 
+/// Regression test for #4939 (B3-2): dropping a client's WebSocket to the Stub
+/// gateway while an adapter `identity.import` or `session.save_identity` waits
+/// on approval immediately cancels the gateway's spawned task and closes the
+/// client's engine link, clearing `needs_you.list` on the engine, refusing a
+/// late approve, and leaving Saved identities unchanged.
+///
+/// Covers: `story:12-232`, `story:12-93`, `operation:identity.import`, `operation:identity.list`, `operation:human_pause.answer`, `operation:needs_you.list`
+#[test]
+fn shared_sdk_connection_over_gateway_websocket_drop_cancels_pending_approvals() {
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit-b3-2.jsonl");
+    let policy = json!({ "verified_domains": ["orig.test", "site.test"] });
+    let gateway = Gateway::start_with_policy_and_browsers(&env, Some(&policy), &audit_log);
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let mut conn0 = gateway.connection_as("collie", "sdk_typescript", None);
+
+    // Seed baseline Saved identity on default engine (`engine-1`).
+    let baseline = conn0.call(
+        "identity.import",
+        &json!({
+            "name": "gw-drop-acct",
+            "source": { "kind": "cookie_header", "header": "orig=v1", "domain": "orig.test" }
+        }),
+    );
+    assert!(baseline.get("result").is_some(), "{baseline}");
+    let baseline_updated_at = baseline["result"]["updated_at"].clone();
+
+    let mut person1 = LocalPersonClient::open(
+        &gateway
+            .folder
+            .join("gateway/engine-1/private-endpoint.json"),
+        gateway.folder.clone(),
+    );
+    let mut seen1 = std::collections::BTreeSet::new();
+
+    // Case 1: pause adapter `identity.import` through gateway, then drop client WebSocket.
+    let mut ws1 = gateway.connection_as("collie", "sdk_typescript", None);
+    let _ = ws1.send(
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "gw-drop-acct",
+            "source": { "kind": "cookie_header", "header": "new=v2", "domain": "site.test" }
+        }),
+    );
+    let pause1 = person1.wait_for_pause("import_login", &seen1);
+    let pause1_id = pause1["id"].as_str().unwrap().to_owned();
+    seen1.insert(pause1_id.clone());
+
+    drop(ws1);
+    person1.wait_for_no_pauses();
+
+    let late1 = person1.call(
+        "human_pause.answer",
+        &json!({ "pause": pause1_id, "answer": "approve" }),
+    );
+    assert!(
+        late1.get("error").is_some(),
+        "late approve after WS drop on identity.import must fail: {late1}"
+    );
+    let listed1 = conn0.call("identity.list", &json!({}));
+    let acct = listed1["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "gw-drop-acct")
+        .expect("gw-drop-acct must remain intact");
+    assert_eq!(acct["domains"], json!(["orig.test"]));
+    assert_eq!(acct["updated_at"], baseline_updated_at);
+
+    // Case 2: pause adapter `session.save_identity` through gateway, then drop client WebSocket.
+    let run_id = conn0.start("run.start", &json!({}));
+    let session = conn0.call(
+        "run.new_session",
+        &json!({
+            "run_id": run_id,
+            "source": { "kind": "cookie_header", "header": "sid=live", "domain": "site.test" }
+        }),
+    );
+    assert!(session.get("result").is_some(), "{session}");
+    let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+
+    let mut person2 = LocalPersonClient::open(
+        &gateway
+            .folder
+            .join("gateway/engine-2/private-endpoint.json"),
+        gateway.folder.clone(),
+    );
+    let mut seen2 = std::collections::BTreeSet::new();
+
+    let mut ws2 = gateway.connection_as("collie", "sdk_typescript", None);
+    let _ = ws2.send(
+        "session.save_identity",
+        &json!({
+            "_meta": tool_meta,
+            "session_id": session_id,
+            "name": "gw-drop-save"
+        }),
+    );
+    let pause2 = person2.wait_for_pause("save_identity", &seen2);
+    let pause2_id = pause2["id"].as_str().unwrap().to_owned();
+    seen2.insert(pause2_id.clone());
+
+    drop(ws2);
+    person2.wait_for_no_pauses();
+
+    let late2 = person2.call(
+        "human_pause.answer",
+        &json!({ "pause": pause2_id, "answer": "approve" }),
+    );
+    assert!(
+        late2.get("error").is_some(),
+        "late approve after WS drop on session.save_identity must fail: {late2}"
+    );
+    let listed2 = person2.call("identity.list", &json!({}));
+    assert!(
+        listed2["result"]["identities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["name"] != json!("gw-drop-save")),
+        "dropped session.save_identity must not persist a Saved identity: {listed2}"
+    );
+
+    let _ = conn0.call("run.finish", &json!({ "run_id": run_id }));
+}
+
 /// Interrupted, the gateway kills each engine it started and exits only
 /// once it has reaped them, so no engine outlives it holding the test's
 /// stderr.

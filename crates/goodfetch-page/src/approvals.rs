@@ -31,7 +31,7 @@ use goodfetch_engine::{CallContext, CallError, EngineContext, host_name};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::connection::{
-    CALL_CANCELLED, CallCancelledDetails, CancelledBy, WaitedFor,
+    CALL_CANCELLED, CallCancelledDetails, CancelledBy, ClosedValue, WaitedFor,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::needs_you::NeedsYouItem;
@@ -45,7 +45,7 @@ use goodfetch_protocol::page::session::{
 };
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{HumanPause, RunId};
-use goodfetch_protocol::settings::session_source::{SessionSource, StateFileFormat};
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -183,7 +183,9 @@ impl SourceDomains {
     ) -> Self {
         let mut normalized = BTreeSet::new();
         for domain in allowed {
-            if let Some(entry) = normalize_domain(&domain) {
+            if domain == "*" {
+                normalized.insert("*".to_owned());
+            } else if let Some(entry) = normalize_domain(&domain) {
                 normalized.insert(entry);
             }
         }
@@ -229,13 +231,25 @@ impl SourceDomains {
 /// Normalizes a domain string to its lowercase registrable domain (ADR 0117).
 fn normalize_domain(domain: &str) -> Option<String> {
     let trimmed = domain.trim().trim_start_matches('.');
-    let key = host_name::key(trimmed)?;
+    let key = host_name::valid_key(trimmed)?;
     Some(host_name::registrable(&key).unwrap_or(&key).to_owned())
 }
 
 /// Which positive `human_pause.answer` choice resolves a pending approval pause
 mod action;
-pub(crate) use action::{ApprovalAction, ApprovalAnswerKind, widened_identity_domains};
+pub(crate) use action::{
+    ApprovalAction, ApprovalAnswerKind, approval_action_for_source, source_approval_domains,
+    source_requires_approval, widened_identity_domains,
+};
+
+/// Live Session scope for an approval pause tied to an existing Session
+/// (`session.save_identity`, `reimport_source`): closing or ending the Session
+/// unblocks the waiting approval with `call_cancelled` (`closed: "session"`)
+/// and clears `needs_you.list`.
+pub(crate) struct SessionScope {
+    pub(crate) owner: CancellationToken,
+    pub(crate) ended: watch::Receiver<bool>,
+}
 
 /// Parameters for waiting on a person's approval.
 pub(crate) struct ApprovalWait<'a> {
@@ -243,6 +257,7 @@ pub(crate) struct ApprovalWait<'a> {
     pub(crate) operation: &'static str,
     pub(crate) actor: String,
     pub(crate) run: Option<&'a BrowserRun>,
+    pub(crate) session: Option<SessionScope>,
     pub(crate) engine: &'a EngineContext,
     pub(crate) cancellation: CancellationToken,
 }
@@ -343,14 +358,11 @@ impl Approvals {
             operation,
             actor,
             run,
+            session,
             engine,
             cancellation,
         } = params;
-        if let Some(run) = run
-            && is_run_stopping(run)
-        {
-            return Err(crate::errors::run_stopped(&run.identity));
-        }
+        check_approval_pre_entry(run, session.as_ref(), &cancellation)?;
         let clock = engine.clock();
         let since = clock.point_in_time();
         let started = clock.now();
@@ -380,34 +392,16 @@ impl Approvals {
             })
         });
 
-        let mut timer = std::pin::pin!(async {
-            if let Some(limit) = &deadline {
-                clock.sleep(limit.duration()).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        });
-
-        let decision = tokio::select! {
-            biased;
-            res = rx => res.map_err(|_| approval_cancelled(run))?,
-            () = run_stopping(run) => {
-                return Err(crate::errors::run_stopped(
-                    &run.expect("invariant: run_stopping resolves only when run is Some")
-                        .identity,
-                ));
-            }
-            () = cancellation.cancelled() => {
-                return Err(approval_cancelled(run));
-            }
-            () = &mut timer => {
-                let elapsed = clock.now() - started;
-                let limit = deadline
-                    .as_ref()
-                    .expect("invariant: timer fired only when deadline is Some");
-                return Err(limit.exceeded(WaitedFor::ANSWER, elapsed));
-            }
-        };
+        let decision = await_approval_decision(
+            rx,
+            run,
+            session.as_ref(),
+            &cancellation,
+            &clock,
+            started,
+            deadline.as_ref(),
+        )
+        .await?;
 
         record_approval_audit(
             engine,
@@ -644,11 +638,93 @@ async fn run_stopping(run: Option<&BrowserRun>) {
     }
 }
 
-fn approval_cancelled(run: Option<&BrowserRun>) -> CallError {
+fn check_approval_pre_entry(
+    run: Option<&BrowserRun>,
+    session: Option<&SessionScope>,
+    cancellation: &CancellationToken,
+) -> Result<(), CallError> {
+    if let Some(run) = run
+        && is_run_stopping(run)
+    {
+        return Err(crate::errors::run_stopped(&run.identity));
+    }
+    if is_session_stopping(session) {
+        return Err(crate::errors::cancelled(
+            CancelledBy::Program,
+            ClosedValue::Session,
+        ));
+    }
+    if cancellation.is_cancelled() {
+        return Err(approval_cancelled(run, session));
+    }
+    Ok(())
+}
+
+async fn await_approval_decision(
+    rx: oneshot::Receiver<ApprovalDecision>,
+    run: Option<&BrowserRun>,
+    session: Option<&SessionScope>,
+    cancellation: &CancellationToken,
+    clock: &goodfetch_engine::clock::Clock,
+    started: tokio::time::Instant,
+    deadline: Option<&Deadline>,
+) -> Result<ApprovalDecision, CallError> {
+    let mut timer = std::pin::pin!(async {
+        if let Some(limit) = deadline {
+            clock.sleep(limit.duration()).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    });
+
+    tokio::select! {
+        biased;
+        () = run_stopping(run) => Err(crate::errors::run_stopped(
+            &run.expect("invariant: run_stopping resolves only when run is Some")
+                .identity,
+        )),
+        () = session_stopping(session) => Err(if let Some(run) = run
+            && is_run_stopping(run)
+        {
+            crate::errors::run_stopped(&run.identity)
+        } else {
+            crate::errors::cancelled(CancelledBy::Program, ClosedValue::Session)
+        }),
+        () = cancellation.cancelled() => Err(approval_cancelled(run, session)),
+        res = rx => res.map_err(|_| approval_cancelled(run, session)),
+        () = &mut timer => {
+            let elapsed = clock.now() - started;
+            let limit = deadline
+                .expect("invariant: timer fired only when deadline is Some");
+            Err(limit.exceeded(WaitedFor::ANSWER, elapsed))
+        }
+    }
+}
+
+fn is_session_stopping(session: Option<&SessionScope>) -> bool {
+    session.is_some_and(|scope| scope.owner.is_cancelled() || *scope.ended.borrow())
+}
+
+async fn session_stopping(session: Option<&SessionScope>) {
+    let Some(scope) = session else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut ended = scope.ended.clone();
+    tokio::select! {
+        () = scope.owner.cancelled() => {}
+        _ = ended.wait_for(|ended| *ended) => {}
+    }
+}
+
+fn approval_cancelled(run: Option<&BrowserRun>, session: Option<&SessionScope>) -> CallError {
     if let Some(run) = run
         && is_run_stopping(run)
     {
         return crate::errors::run_stopped(&run.identity);
+    }
+    if is_session_stopping(session) {
+        return crate::errors::cancelled(CancelledBy::Program, ClosedValue::Session);
     }
     CallError::new(
         &CALL_CANCELLED,
@@ -830,472 +906,5 @@ pub(crate) fn caller_actor_label(context: &CallContext, is_recipe_run: bool) -> 
     }
 }
 
-/// Extracts the affected domains to show a person before approving `source`
-/// (ADR 0056). Never reads files from disk and never resolves or decrypts
-/// Secrets: for an uploaded clear-text `state_file` without explicit `domains`,
-/// inspects the in-memory upload alone.
-pub(crate) fn source_approval_domains(source: &SessionSource) -> Vec<String> {
-    match source {
-        SessionSource::CookieHeader { domain, .. } => {
-            normalize_approval_domain(domain).into_iter().collect()
-        }
-        SessionSource::StateFile {
-            upload,
-            format,
-            domains,
-            ..
-        } => {
-            if let Some(explicit) = domains.as_ref().filter(|d| !d.is_empty()) {
-                return normalize_approval_domains(explicit);
-            }
-            let Some(body) = upload.as_deref() else {
-                return Vec::new();
-            };
-            if body.len() > crate::state_import::MAX_STATE_FILE_BYTES {
-                return Vec::new();
-            }
-            let bytes = body.as_bytes();
-            let effective = format.unwrap_or_else(|| crate::state_import::detect_format(bytes));
-            let parsed = match effective {
-                StateFileFormat::StorageState => {
-                    crate::state_import::parse_storage_state(bytes).ok()
-                }
-                StateFileFormat::CookiesTxt => crate::state_import::parse_cookies_txt(bytes).ok(),
-                StateFileFormat::CdpCookies => crate::state_import::parse_cdp_cookies(bytes).ok(),
-                StateFileFormat::SessionExport => None,
-            };
-            let Some(state) = parsed else {
-                return Vec::new();
-            };
-            imported_state_domains(&state)
-        }
-        other => normalize_approval_domains(other.domains()),
-    }
-}
-
-fn normalize_approval_domain(domain: &str) -> Option<String> {
-    let trimmed = domain.trim();
-    if trimmed == "*" {
-        return Some("*".to_owned());
-    }
-    let host = trimmed.trim_start_matches('.');
-    if let Some(normalized) = normalize_domain(host) {
-        Some(normalized)
-    } else if !host.is_empty() {
-        Some(host.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
-fn normalize_approval_domains(domains: &[String]) -> Vec<String> {
-    domains
-        .iter()
-        .filter_map(|domain| normalize_approval_domain(domain))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-fn imported_state_domains(state: &crate::state_import::ImportedState) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for cookie in &state.cookies {
-        let trimmed = cookie.domain.trim().trim_start_matches('.');
-        if let Some(normalized) = normalize_domain(trimmed) {
-            set.insert(normalized);
-        } else if !trimmed.is_empty() {
-            set.insert(trimmed.to_ascii_lowercase());
-        }
-    }
-    for origin in &state.origins {
-        if let Ok(url) = url::Url::parse(&origin.origin)
-            && let Some(host) = url.host_str()
-        {
-            if let Some(normalized) = normalize_domain(host) {
-                set.insert(normalized);
-            } else {
-                set.insert(host.to_ascii_lowercase());
-            }
-        }
-    }
-    set.into_iter().collect()
-}
-
-/// Whether `source` requires a person's approval when opened by a Client
-/// acting for a model or a Recipe run (ADR 0056): imports and borrows set by
-/// the Run, Recipe, or a model's project configuration wait; sources already
-/// pre-configured in Operator policy or user configuration do not.
-pub(crate) fn source_requires_approval(
-    source: &SessionSource,
-    layer: SettingsLayer,
-    acting_for_model: bool,
-    is_recipe_run: bool,
-) -> bool {
-    if !(acting_for_model || is_recipe_run) {
-        return false;
-    }
-    if matches!(
-        layer,
-        SettingsLayer::OperatorPolicy | SettingsLayer::UserConfiguration
-    ) {
-        return false;
-    }
-    matches!(
-        source,
-        SessionSource::StateFile { .. }
-            | SessionSource::CookieHeader { .. }
-            | SessionSource::InstalledBrowser { .. }
-            | SessionSource::ProfileDirectory { .. }
-            | SessionSource::RunningBrowser { .. }
-            | SessionSource::CdpUrl { .. }
-    )
-}
-
-/// Builds the [`ApprovalAction`] for opening a Session from `source`.
-pub(crate) fn approval_action_for_source(source: &SessionSource, run_id: &RunId) -> ApprovalAction {
-    let target = format!("Run `{}`", run_id.as_str());
-    let domains = source_approval_domains(source);
-    match source {
-        SessionSource::RunningBrowser { .. } | SessionSource::CdpUrl { .. } => {
-            ApprovalAction::BorrowLogin {
-                source_kind: source.kind(),
-                domains,
-                target,
-            }
-        }
-        _ => ApprovalAction::ImportLogin {
-            source_kind: source.kind(),
-            domains,
-            target,
-            added_domains: Vec::new(),
-        },
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use goodfetch_protocol::page::pause::{
-        HUMAN_PAUSE_ANSWER, HUMAN_PAUSE_KIND, HumanPauseAnswerChoice,
-    };
-    use goodfetch_protocol::page::{PageId, SessionId};
-    use goodfetch_protocol::settings::session_source::{
-        BrowserName, SessionSource, StateFileFormat,
-    };
-    use serde_json::json;
-    use tokio::sync::oneshot;
-
-    use super::{
-        ApprovalAction, ApprovalAnswerKind, Approvals, PendingApproval, SourceDomains,
-        approval_cancelled, source_approval_domains, widened_identity_domains,
-    };
-
-    /// `*` in `session.source.domains` allows any domain only when written
-    /// explicitly (ADR 0056).
-    /// Covers: story:12-91, setting:session.source
-    #[test]
-    fn source_domains_star_allows_all_only_when_explicitly_written() {
-        let narrow = SourceDomains::for_navigation(
-            &SessionSource::RunningBrowser {
-                browser: BrowserName::Chrome,
-                domains: vec!["example.com".to_owned()],
-                path: None,
-            },
-            false,
-        )
-        .expect("bound source");
-        assert!(narrow.check_url("https://app.example.com/home").is_ok());
-        assert_eq!(
-            narrow.check_url("https://other.test/page"),
-            Err("other.test".to_owned())
-        );
-
-        let star = SourceDomains::for_navigation(
-            &SessionSource::RunningBrowser {
-                browser: BrowserName::Chrome,
-                domains: vec!["*".to_owned()],
-                path: None,
-            },
-            false,
-        )
-        .expect("star source");
-        assert!(star.check_url("https://other.test/page").is_ok());
-        assert!(star.check_domain(".other.test").is_ok());
-    }
-
-    /// Overwriting an existing Saved identity with extra domains detects the
-    /// exact widened registrable domains (ADR 0056; #745/#1079).
-    #[test]
-    fn widened_identity_domains_detects_added_domains_only() {
-        assert_eq!(
-            widened_identity_domains(&["example.com".to_owned()], &["example.com".to_owned()]),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            widened_identity_domains(
-                &["example.com".to_owned()],
-                &["sub.example.com".to_owned(), "other.test".to_owned()],
-            ),
-            vec!["other.test".to_owned()]
-        );
-        assert_eq!(
-            widened_identity_domains(&["*".to_owned()], &["other.test".to_owned()]),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            widened_identity_domains(&[], &["example.com".to_owned()]),
-            Vec::<String>::new()
-        );
-    }
-
-    /// Every approval pause publishes `domains` and its expected answer kind,
-    /// and `answer_human_pause` enforces the matching answer kind without
-    /// dropping the waiting pause on a mismatched choice (ADR 0056; #1079).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "table-driven test checking all five approval action variants"
-    )]
-    #[test]
-    fn approval_human_pause_validates_answer_kind_and_preserves_waiting_pause() {
-        let approvals = Approvals::default();
-        let now = std::time::SystemTime::UNIX_EPOCH;
-
-        for (id, action, valid_choice, wrong_choice) in [
-            (
-                "approval-import",
-                ApprovalAction::ImportLogin {
-                    source_kind: "cookie_header",
-                    domains: vec!["site.test".to_owned()],
-                    target: "Saved identity `acct`".to_owned(),
-                    added_domains: vec!["other.test".to_owned()],
-                },
-                HumanPauseAnswerChoice::Approve,
-                HumanPauseAnswerChoice::AddDomain,
-            ),
-            (
-                "approval-add",
-                ApprovalAction::NavigateUnlistedDomain {
-                    session_id: SessionId("r.session-1".to_owned()),
-                    page_id: PageId("r.page-1".to_owned()),
-                    source_kind: "running_browser",
-                    domain: "other.test".to_owned(),
-                    url: "https://other.test/login".to_owned(),
-                    allowed: vec!["site.test".to_owned()],
-                },
-                HumanPauseAnswerChoice::AddDomain,
-                HumanPauseAnswerChoice::Approve,
-            ),
-            (
-                "approval-reimport",
-                ApprovalAction::ReimportLogin {
-                    session_id: SessionId("r.session-1".to_owned()),
-                    page_id: Some(PageId("r.page-1".to_owned())),
-                    source_kind: "state_file",
-                    domains: vec!["site.test".to_owned()],
-                    target: "Session `r.session-1`".to_owned(),
-                },
-                HumanPauseAnswerChoice::ApproveReimport,
-                HumanPauseAnswerChoice::Done,
-            ),
-            (
-                "approval-delete",
-                ApprovalAction::DeleteIdentity {
-                    name: "acct".to_owned(),
-                    domains: vec!["site.test".to_owned()],
-                },
-                HumanPauseAnswerChoice::Approve,
-                HumanPauseAnswerChoice::ApproveReimport,
-            ),
-            (
-                "approval-export",
-                ApprovalAction::ExportIdentity {
-                    name: "acct".to_owned(),
-                    domains: vec!["site.test".to_owned()],
-                },
-                HumanPauseAnswerChoice::Approve,
-                HumanPauseAnswerChoice::ThisRun,
-            ),
-        ] {
-            let details = action.details("identity.import", "mcp", now, None);
-            assert_eq!(
-                details.get("operation"),
-                Some(&json!("identity.import")),
-                "approval {id} must include actual operation: {details:?}"
-            );
-            assert!(
-                details.get("domains").is_some(),
-                "approval {id} must include domains: {details:?}"
-            );
-            assert!(
-                details.get("reason").is_some(),
-                "approval {id} must include reason: {details:?}"
-            );
-            let (tx, mut rx) = oneshot::channel();
-            let item = goodfetch_protocol::needs_you::NeedsYouItem {
-                id: id.to_owned(),
-                kind: HUMAN_PAUSE_KIND.to_owned(),
-                since: now,
-                run: None,
-                schedule: None,
-                summary: action.summary(),
-                actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
-                details,
-            };
-            approvals.0.pending.lock().insert(
-                id.to_owned(),
-                PendingApproval {
-                    item,
-                    page_id: action.page_id(),
-                    expected: action.expected_answer(),
-                    tx: Some(tx),
-                },
-            );
-            let mismatched = approvals
-                .answer_human_pause(id, wrong_choice, "alice".to_owned(), None)
-                .expect("pending approval exists");
-            assert!(
-                mismatched.is_err(),
-                "mismatched choice {wrong_choice:?} must fail for {id}"
-            );
-            assert!(
-                rx.try_recv().is_err(),
-                "mismatched choice must not resolve {id}"
-            );
-
-            let ok = approvals
-                .answer_human_pause(id, valid_choice, "alice".to_owned(), None)
-                .expect("approval still waiting after mismatch")
-                .expect("matching choice succeeds");
-            assert!(ok.accepted);
-            let decision = rx.try_recv().expect("decision delivered");
-            assert!(decision.approved);
-            assert_eq!(decision.person, "alice");
-            assert_eq!(
-                action.expected_answer() == ApprovalAnswerKind::AddDomain,
-                matches!(action, ApprovalAction::NavigateUnlistedDomain { .. })
-            );
-        }
-    }
-
-    /// `source_approval_domains` extracts domains from uploaded clear-text
-    /// `state_file` payloads in memory without reading disk paths or touching
-    /// encrypted `session_export` keys, and respects explicit `domains` (ADR 0056).
-    #[test]
-    fn source_approval_domains_inspects_uploaded_plaintext_without_decrypting_or_reading_disk() {
-        let storage_state = json!({
-            "cookies": [
-                { "name": "sid", "value": "secret-val", "domain": ".app.alpha.test", "path": "/" }
-            ],
-            "origins": [
-                { "origin": "https://portal.beta.test", "localStorage": [{ "name": "k", "value": "v" }] }
-            ]
-        })
-        .to_string();
-        assert_eq!(
-            source_approval_domains(&SessionSource::StateFile {
-                path: None,
-                upload: Some(storage_state.clone()),
-                format: None,
-                key: None,
-                domains: None,
-            }),
-            vec!["alpha.test".to_owned(), "beta.test".to_owned()]
-        );
-
-        // Explicit `domains` scopes the approval prompt directly.
-        assert_eq!(
-            source_approval_domains(&SessionSource::StateFile {
-                path: None,
-                upload: Some(storage_state),
-                format: Some(StateFileFormat::StorageState),
-                key: None,
-                domains: Some(vec!["alpha.test".to_owned()]),
-            }),
-            vec!["alpha.test".to_owned()]
-        );
-
-        // Encrypted `session_export` never decrypts or resolves `key` pre-approval.
-        assert_eq!(
-            source_approval_domains(&SessionSource::StateFile {
-                path: None,
-                upload: Some(
-                    "-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n"
-                        .to_owned()
-                ),
-                format: None,
-                key: Some("env:MUST_NOT_RESOLVE".to_owned()),
-                domains: None,
-            }),
-            Vec::<String>::new()
-        );
-
-        // Disk `path` without explicit `domains` performs zero filesystem I/O.
-        assert_eq!(
-            source_approval_domains(&SessionSource::StateFile {
-                path: Some("/nonexistent/path/must-not-be-read.json".to_owned()),
-                upload: None,
-                format: None,
-                key: None,
-                domains: None,
-            }),
-            Vec::<String>::new()
-        );
-
-        // Cookie header carries its domain without exposing cookie material.
-        assert_eq!(
-            source_approval_domains(&SessionSource::CookieHeader {
-                header: "session=top-secret-canary".to_owned(),
-                domain: "site.test".to_owned(),
-            }),
-            vec!["site.test".to_owned()]
-        );
-
-        // Whitespace-padded, leading-dot, and uppercase domains are normalized so
-        // approval scope and widening detection always match post-approval parsing.
-        assert_eq!(
-            source_approval_domains(&SessionSource::CookieHeader {
-                header: "k=v".to_owned(),
-                domain: " evil.test ".to_owned(),
-            }),
-            vec!["evil.test".to_owned()]
-        );
-        assert_eq!(
-            source_approval_domains(&SessionSource::CookieHeader {
-                header: "k=v".to_owned(),
-                domain: "\t.Sub.Evil.Test\n".to_owned(),
-            }),
-            vec!["evil.test".to_owned()]
-        );
-        assert_eq!(
-            source_approval_domains(&SessionSource::StateFile {
-                path: None,
-                upload: Some("{}".to_owned()),
-                format: None,
-                key: None,
-                domains: Some(vec![
-                    " sub.evil.test ".to_owned(),
-                    "\tevil.test\n".to_owned()
-                ]),
-            }),
-            vec!["evil.test".to_owned()]
-        );
-        assert_eq!(
-            widened_identity_domains(&["orig.test".to_owned()], &[" evil.test ".to_owned()]),
-            vec!["evil.test".to_owned()]
-        );
-        assert_eq!(
-            widened_identity_domains(&["orig.test".to_owned()], &["\tevil.test\n".to_owned()]),
-            vec!["evil.test".to_owned()]
-        );
-    }
-
-    /// Client-initiated cancellation of an approval pause outside a Run returns
-    /// `call_cancelled` with `by: "client"` and no fabricated closed Session.
-    #[test]
-    fn client_approval_cancellation_reports_client_by_without_closed_session() {
-        let err = approval_cancelled(None);
-        assert_eq!(err.code(), "call_cancelled");
-        let details = err.details().expect("call_cancelled details");
-        assert_eq!(details["by"], json!("client"));
-        assert!(details.get("closed").is_none(), "{details:?}");
-    }
-}
+mod tests;

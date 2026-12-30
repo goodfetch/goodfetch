@@ -1832,3 +1832,306 @@ fn run_stop_cancels_pending_run_scoped_login_approval_and_clears_needs_you() {
         "stopped Run's approval pause must not accept late answers: {stale_answer}"
     );
 }
+
+/// Regression test for #4939 (B3-1): closing a Session (`session.close`) while
+/// an adapter `session.save_identity` or `reimport_source` recovery call waits
+/// for approval immediately clears `needs_you.list`, unblocks the paused call
+/// with `call_cancelled` (`closed: "session"`) rather than
+/// `session_persistence_failed`, and refuses late `human_pause.answer`.
+///
+/// Covers: story:12-93, operation:session.save_identity, operation:session.close, operation:human_pause.answer, operation:needs_you.list, error:call_cancelled
+#[test]
+fn session_close_cancels_pending_session_scoped_login_approvals_and_clears_needs_you() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let site = TestSite::start();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut shared = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut host = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut pid: i64 = 4000;
+    let mut seen = BTreeSet::new();
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let run_id = "session-close-during-approval-4939";
+    let started = shared.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": run_id,
+            "settings": {
+                "network": { "resolve": { SITE: [LOCALHOST] } },
+                "session": {
+                    "page_check": {
+                        "login_page": { "kind": "glob", "pattern": "**/login*" }
+                    },
+                    "recovery": {
+                        "agent": false,
+                        "human_pause": false
+                    }
+                }
+            }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    // Part 1: adapter `session.save_identity` paused -> `session.close`.
+    let s1 = shared.call(2, "run.new_session", &json!({ "run_id": run_id }));
+    let sid1 = s1["result"]["session_id"].as_str().unwrap().to_owned();
+    let p1 = opened(&shared.call(3, "session.new_page", &json!({ "session_id": sid1 })))
+        .page_id
+        .0;
+    let set_cookie = shared.call(
+        4,
+        "page.goto",
+        &json!({ "page_id": p1, "url": site.url(SITE, "/set-cookie") }),
+    );
+    assert_eq!(
+        set_cookie["result"]["response"]["status"],
+        json!(200),
+        "{set_cookie}"
+    );
+
+    send_rpc(
+        &mut shared,
+        5,
+        "session.save_identity",
+        &json!({
+            "_meta": tool_meta,
+            "session_id": sid1,
+            "name": "closed-during-save-4939"
+        }),
+    );
+    let save_pause = wait_for_pause(&mut person, &mut pid, &seen, "save_identity");
+    let save_pause_id = save_pause["id"].as_str().unwrap().to_owned();
+    seen.insert(save_pause_id.clone());
+
+    let closed1 = host.call(100, "session.close", &json!({ "session_id": sid1 }));
+    assert!(closed1.get("result").is_some(), "{closed1}");
+
+    wait_for_no_pending_pauses(&mut person, &mut pid);
+    let save_reply = recv_reply_for(&mut shared, 5);
+    assert_eq!(
+        error_code(&save_reply),
+        "call_cancelled",
+        "session.close must cancel paused save_identity (never session_persistence_failed): {save_reply}"
+    );
+    assert_eq!(
+        save_reply["error"]["data"]["closed"],
+        json!("session"),
+        "{save_reply}"
+    );
+
+    pid += 1;
+    let late_save_answer = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": save_pause_id, "answer": "approve" }),
+    );
+    assert!(
+        late_save_answer.get("error").is_some(),
+        "closed Session's save_identity pause must reject late answers: {late_save_answer}"
+    );
+    let identities = shared.call(6, "identity.list", &json!({}));
+    assert!(
+        identities["result"]["identities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["name"] != json!("closed-during-save-4939")),
+        "cancelled save_identity must not persist a Saved identity: {identities}"
+    );
+
+    // Part 2: adapter `reimport_source` recovery paused -> `session.close`.
+    let state_file = env.folder().join("reimport-close-4939.json");
+    std::fs::write(
+        &state_file,
+        json!({
+            "cookies": [{
+                "name": "session",
+                "value": "stale",
+                "domain": SITE,
+                "path": "/",
+                "expires": 2_000_000_000,
+                "httpOnly": false,
+                "secure": false,
+                "sameSite": "Lax"
+            }],
+            "origins": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let s2 = shared.call(
+        7,
+        "run.new_session",
+        &json!({
+            "run_id": run_id,
+            "source": {
+                "kind": "state_file",
+                "path": state_file.display().to_string(),
+                "domains": [SITE]
+            }
+        }),
+    );
+    assert!(s2.get("result").is_some(), "{s2}");
+    let sid2 = s2["result"]["session_id"].as_str().unwrap().to_owned();
+    let p2 = opened(&shared.call(8, "session.new_page", &json!({ "session_id": sid2 })))
+        .page_id
+        .0;
+
+    send_rpc(
+        &mut shared,
+        9,
+        "page.goto",
+        &json!({
+            "_meta": tool_meta,
+            "page_id": p2,
+            "url": site.url(SITE, "/account")
+        }),
+    );
+    let reimp_pause = wait_for_pause(&mut person, &mut pid, &seen, "reimport_login");
+    let reimp_pause_id = reimp_pause["id"].as_str().unwrap().to_owned();
+    seen.insert(reimp_pause_id.clone());
+
+    let closed2 = host.call(101, "session.close", &json!({ "session_id": sid2 }));
+    assert!(closed2.get("result").is_some(), "{closed2}");
+
+    wait_for_no_pending_pauses(&mut person, &mut pid);
+    let goto_reply = recv_reply_for(&mut shared, 9);
+    assert_eq!(
+        error_code(&goto_reply),
+        "call_cancelled",
+        "session.close must cancel paused reimport_source: {goto_reply}"
+    );
+    assert_eq!(
+        goto_reply["error"]["data"]["closed"],
+        json!("session"),
+        "{goto_reply}"
+    );
+
+    pid += 1;
+    let late_reimp_answer = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": reimp_pause_id, "answer": "approve_reimport" }),
+    );
+    assert!(
+        late_reimp_answer.get("error").is_some(),
+        "closed Session's reimport pause must reject late answers: {late_reimp_answer}"
+    );
+
+    let _ = shared.call(10, "run.finish", &json!({ "run_id": run_id }));
+}
+
+/// Regression test for #4939 (B3-3): when a person CLI stops the Daemon
+/// (`daemon.stop`) while both a raw adapter call (`_meta.raw: true`) and a
+/// generated call (`Surface::Mcp`) wait in `wait_for_approval`, both receive
+/// `call_cancelled` preserving `Closing::error()` (`closed: "connection"`,
+/// `by: "person"`, and a non-empty `person`).
+///
+/// Covers: story:12-93, operation:identity.import, operation:daemon.stop, operation:needs_you.list, error:call_cancelled
+#[test]
+fn daemon_stop_cancels_pending_approvals_with_person_connection_closed() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut adapter = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut mcp = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Mcp),
+    );
+    let mut pid: i64 = 5000;
+    let mut seen = BTreeSet::new();
+
+    // 1. Raw adapter call (`RawCall::recorded` path).
+    send_rpc(
+        &mut adapter,
+        1,
+        "identity.import",
+        &json!({
+            "_meta": { "raw": true, "form": "tool", "acting_for_model": true },
+            "name": "stop-raw-4939",
+            "source": { "kind": "cookie_header", "header": "a=1", "domain": SITE }
+        }),
+    );
+    let pause_raw = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    seen.insert(pause_raw["id"].as_str().unwrap().to_owned());
+
+    // 2. Generated call (`Dispatched::into_line` path).
+    send_rpc(
+        &mut mcp,
+        2,
+        "identity.import",
+        &json!({
+            "name": "stop-gen-4939",
+            "source": { "kind": "cookie_header", "header": "b=2", "domain": OTHER }
+        }),
+    );
+    let pause_gen = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    seen.insert(pause_gen["id"].as_str().unwrap().to_owned());
+
+    // Person CLI stops the Daemon.
+    pid += 1;
+    let stopped = person.call(pid, "daemon.stop", &json!({}));
+    assert!(
+        stopped.get("result").is_some(),
+        "daemon.stop must succeed cleanly: {stopped}"
+    );
+
+    let assert_person_connection_cancelled = |label: &str, reply: Value| {
+        assert_eq!(
+            error_code(&reply),
+            "call_cancelled",
+            "{label} must return call_cancelled on daemon.stop: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["data"]["closed"],
+            json!("connection"),
+            "{label} must preserve closed: connection: {reply}"
+        );
+        assert_eq!(
+            reply["error"]["data"]["by"],
+            json!("person"),
+            "{label} must preserve by: person: {reply}"
+        );
+        assert!(
+            reply["error"]["data"]["person"]
+                .as_str()
+                .is_some_and(|p| !p.is_empty()),
+            "{label} must include non-empty person: {reply}"
+        );
+    };
+    assert_person_connection_cancelled("raw adapter call", recv_reply_for(&mut adapter, 1));
+    assert_person_connection_cancelled("generated call", recv_reply_for(&mut mcp, 2));
+}

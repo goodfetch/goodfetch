@@ -445,7 +445,7 @@ pub fn check_session_source_for_key(
         if domain
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
-            || host_name::key(candidate).is_none()
+            || host_name::valid_key(candidate).is_none()
         {
             return Err(SettingsError::Invalid {
                 key: key.to_owned(),
@@ -460,7 +460,7 @@ pub fn check_session_source_for_key(
         if domain == "*" {
             return Ok(());
         }
-        let Some(host_key) = host_name::key(domain) else {
+        let Some(host_key) = host_name::valid_key(domain) else {
             return Err(SettingsError::Invalid {
                 key: key.to_owned(),
                 layer,
@@ -651,7 +651,7 @@ fn normalize_domain_set(domains: &[String]) -> BTreeSet<String> {
             if trimmed == "*" {
                 return Some("*".to_owned());
             }
-            let key = host_name::key(trimmed.trim_start_matches('.'))?;
+            let key = host_name::valid_key(trimmed.trim_start_matches('.'))?;
             Some(host_name::registrable(&key).unwrap_or(&key).to_owned())
         })
         .collect()

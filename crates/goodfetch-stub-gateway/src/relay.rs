@@ -54,6 +54,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OnceCell, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 
 use self::wire::{
     extract_cookie_domains, extract_saved_identity_domains, failure, named_run, no_foxhound,
@@ -248,19 +249,39 @@ impl Gateway {
     {
         let (mut sink, mut stream) = socket.split();
         let (outgoing, mut sending) = mpsc::channel::<String>(OUTGOING);
+        let sink_cancel = owner.child_token();
         owner.spawn(async move {
-            while let Some(text) = sending.recv().await {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = sink_cancel.cancelled() => return,
+                    next = sending.recv() => next,
+                };
+                let Some(text) = next else { break };
                 if sink.send(Message::text(text)).await.is_err() {
                     return;
                 }
             }
             let _ = sink.close().await;
         });
-        let Some(client) = self.opened(&mut stream, &outgoing).await else {
+        let Some(client) = (tokio::select! {
+            biased;
+            () = owner.cancelled() => None,
+            client = self.opened(&mut stream, &outgoing) => client,
+        }) else {
+            drop(outgoing);
+            owner.wait().await;
+            owner.stop().await;
             return;
         };
         let links: Links = Arc::new(Mutex::new(BTreeMap::new()));
-        while let Some(Ok(message)) = stream.next().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = owner.cancelled() => break,
+                msg = stream.next() => msg,
+            };
+            let Some(Ok(message)) = next else { break };
             let text = match message {
                 Message::Text(text) => text.to_string(),
                 Message::Close(_) => break,
@@ -269,6 +290,9 @@ impl Gateway {
             self.dispatch_message(text, &client, &links, &outgoing, &owner)
                 .await;
         }
+        drop(links);
+        drop(outgoing);
+        owner.stop().await;
     }
 
     /// Routes one JSON-RPC text frame from `client` through the gateway.
@@ -284,42 +308,23 @@ impl Gateway {
             return;
         };
         let id = request.get("id").cloned();
+        let owned_peer = || OwnedPeer {
+            client: client.clone(),
+            links: Arc::clone(links),
+            outgoing: outgoing.clone(),
+        };
         match (request["method"].as_str(), id) {
             (Some(method), Some(id)) if method == RUN_LIST.name => {
-                let (gateway, outgoing, links, client) = (
-                    Arc::clone(self),
-                    outgoing.clone(),
-                    Arc::clone(links),
-                    client.clone(),
-                );
-                owner.spawn(async move {
-                    let answer = gateway
-                        .run_list(request["params"].clone(), &client, &links, &outgoing)
-                        .await;
-                    let _ = outgoing.send(replied(answer, &id)).await;
-                });
+                self.spawn_run_list(request["params"].clone(), id, owned_peer(), owner);
             }
             (Some(method), Some(id)) if STARTS.contains(&method) => {
-                let (gateway, outgoing, links, client) = (
-                    Arc::clone(self),
-                    outgoing.clone(),
-                    Arc::clone(links),
-                    client.clone(),
+                self.spawn_start(
+                    method.to_owned(),
+                    request["params"].clone(),
+                    id,
+                    owned_peer(),
+                    owner,
                 );
-                let method = method.to_owned();
-                owner.spawn(async move {
-                    let answer = gateway
-                        .start(
-                            &method,
-                            request["params"].clone(),
-                            &id,
-                            &client,
-                            &links,
-                            &outgoing,
-                        )
-                        .await;
-                    let _ = outgoing.send(replied(answer, &id)).await;
-                });
             }
             (Some(CANCEL), _) => {
                 let active_links: Vec<Arc<Line>> = links
@@ -333,28 +338,13 @@ impl Gateway {
                 }
             }
             (Some(method), Some(id)) if is_cookie_replay_guarded(method) => {
-                let (gateway, outgoing, links, client) = (
-                    Arc::clone(self),
-                    outgoing.clone(),
-                    Arc::clone(links),
-                    client.clone(),
+                self.spawn_guarded_call(
+                    method.to_owned(),
+                    request["params"].clone(),
+                    id,
+                    owned_peer(),
+                    owner,
                 );
-                let method = method.to_owned();
-                let params = request["params"].clone();
-                owner.spawn(async move {
-                    if let Err(error) = gateway
-                        .guarded_call(&method, &params, &id, &client, &links, &outgoing)
-                        .await
-                    {
-                        let _ = outgoing
-                            .send(failure(
-                                &id,
-                                ProtocolFailure::InternalError,
-                                &error.to_string(),
-                            ))
-                            .await;
-                    }
-                });
             }
             (_, id) => {
                 let forwarded = self.forward(&request, &text, client, links, outgoing).await;
@@ -369,6 +359,66 @@ impl Gateway {
                 }
             }
         }
+    }
+
+    fn spawn_run_list(
+        self: &Arc<Self>,
+        params: Value,
+        id: Value,
+        peer: OwnedPeer,
+        owner: &TaskOwner,
+    ) {
+        let gateway = Arc::clone(self);
+        let cancel = owner.child_token();
+        owner.spawn(async move {
+            let answer = gateway.run_list(params, &peer.as_ref(), &cancel).await;
+            let _ = peer.outgoing.send(replied(answer, &id)).await;
+        });
+    }
+
+    fn spawn_start(
+        self: &Arc<Self>,
+        method: String,
+        params: Value,
+        id: Value,
+        peer: OwnedPeer,
+        owner: &TaskOwner,
+    ) {
+        let gateway = Arc::clone(self);
+        let cancel = owner.child_token();
+        owner.spawn(async move {
+            let answer = gateway
+                .start(&method, params, &id, &peer.as_ref(), &cancel)
+                .await;
+            let _ = peer.outgoing.send(replied(answer, &id)).await;
+        });
+    }
+
+    fn spawn_guarded_call(
+        self: &Arc<Self>,
+        method: String,
+        params: Value,
+        id: Value,
+        peer: OwnedPeer,
+        owner: &TaskOwner,
+    ) {
+        let gateway = Arc::clone(self);
+        let cancel = owner.child_token();
+        owner.spawn(async move {
+            if let Err(error) = gateway
+                .guarded_call(&method, &params, &id, &peer.as_ref(), &cancel)
+                .await
+            {
+                let _ = peer
+                    .outgoing
+                    .send(failure(
+                        &id,
+                        ProtocolFailure::InternalError,
+                        &error.to_string(),
+                    ))
+                    .await;
+            }
+        });
     }
 
     /// The Client's `hello`, answered; `None` when the Connection did not
@@ -515,14 +565,11 @@ impl Gateway {
         method: &str,
         params: &Value,
         id: &Value,
-        client: &Client,
-        links: &Links,
-        outgoing: &mpsc::Sender<String>,
+        peer: &RelayPeer<'_>,
+        cancel: &CancellationToken,
     ) -> io::Result<()> {
         if method == SESSION_SAVE_IDENTITY.name {
-            return self
-                .handle_save_identity(params, id, client, links, outgoing)
-                .await;
+            return self.handle_save_identity(params, id, peer, cancel).await;
         }
         let state_file_domains = self.read_state_file_domains(method, params).await;
         let (run_id_for_audit, outcome) = self
@@ -535,7 +582,7 @@ impl Gateway {
                     method,
                     run_id_for_audit.as_deref(),
                     id,
-                    outgoing,
+                    peer.outgoing,
                     &policy_refusal,
                 )
                 .await;
@@ -543,11 +590,27 @@ impl Gateway {
             }
         };
 
-        let engine = self.engine_for_params(params, client).await?;
-        let link = link_for(&engine, client, links, outgoing).await?;
-        let answered = link
-            .call_with_id(id.clone(), method, params.clone())
-            .await?;
+        let Some(engine) = race_cancel(cancel, self.engine_for_params(params, peer.client)).await?
+        else {
+            return Ok(());
+        };
+        let Some(link) = race_cancel(
+            cancel,
+            link_for(&engine, peer.client, peer.links, peer.outgoing),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let answered = race_cancel(
+            cancel,
+            link.call_with_id(id.clone(), method, params.clone()),
+        )
+        .await?;
+        drop(link);
+        let Some(answered) = answered else {
+            return Ok(());
+        };
         if answered.get("result").is_some()
             && let Err(policy_refusal) = self.commit_guarded_call(&engine, action, &answered).await
         {
@@ -555,13 +618,13 @@ impl Gateway {
                 method,
                 run_id_for_audit.as_deref(),
                 id,
-                outgoing,
+                peer.outgoing,
                 &policy_refusal,
             )
             .await;
             return Ok(());
         }
-        let _ = outgoing.send(replied(Ok(answered), id)).await;
+        let _ = peer.outgoing.send(replied(Ok(answered), id)).await;
         Ok(())
     }
 
@@ -645,9 +708,8 @@ impl Gateway {
         &self,
         params: &Value,
         id: &Value,
-        client: &Client,
-        links: &Links,
-        outgoing: &mpsc::Sender<String>,
+        peer: &RelayPeer<'_>,
+        cancel: &CancellationToken,
     ) -> io::Result<()> {
         let session_id = params["session_id"].as_str().unwrap_or_default();
         let requested_name = params["name"].as_str().unwrap_or_default();
@@ -662,35 +724,56 @@ impl Gateway {
                 SESSION_SAVE_IDENTITY.name,
                 run_id_for_audit.as_deref(),
                 id,
-                outgoing,
+                peer.outgoing,
                 &policy_refusal,
             )
             .await;
             return Ok(());
         }
 
-        let engine = self.engine_for_params(params, client).await?;
-        if let Err(policy_refusal) = self
-            .precheck_save_identity_cookies(&engine, session_id)
-            .await?
-        {
+        let Some(engine) = race_cancel(cancel, self.engine_for_params(params, peer.client)).await?
+        else {
+            return Ok(());
+        };
+        let Some(cookies_precheck) = race_cancel(
+            cancel,
+            self.precheck_save_identity_cookies(&engine, session_id),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if let Err(policy_refusal) = cookies_precheck {
             self.send_policy_refusal(
                 SESSION_SAVE_IDENTITY.name,
                 run_id_for_audit.as_deref(),
                 id,
-                outgoing,
+                peer.outgoing,
                 &policy_refusal,
             )
             .await;
             return Ok(());
         }
 
-        let link = link_for(&engine, client, links, outgoing).await?;
-        let answered = link
-            .call_with_id(id.clone(), SESSION_SAVE_IDENTITY.name, params.clone())
-            .await?;
+        let Some(link) = race_cancel(
+            cancel,
+            link_for(&engine, peer.client, peer.links, peer.outgoing),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let answered = race_cancel(
+            cancel,
+            link.call_with_id(id.clone(), SESSION_SAVE_IDENTITY.name, params.clone()),
+        )
+        .await?;
+        drop(link);
+        let Some(answered) = answered else {
+            return Ok(());
+        };
         if answered.get("result").is_none() {
-            let _ = outgoing.send(replied(Ok(answered), id)).await;
+            let _ = peer.outgoing.send(replied(Ok(answered), id)).await;
             return Ok(());
         }
 
@@ -706,13 +789,13 @@ impl Gateway {
                 SESSION_SAVE_IDENTITY.name,
                 run_id_for_audit.as_deref(),
                 id,
-                outgoing,
+                peer.outgoing,
                 &policy_refusal,
             )
             .await;
             return Ok(());
         }
-        let _ = outgoing.send(replied(Ok(answered), id)).await;
+        let _ = peer.outgoing.send(replied(Ok(answered), id)).await;
         Ok(())
     }
 
@@ -1101,9 +1184,8 @@ impl Gateway {
         method: &str,
         params: Value,
         id: &Value,
-        client: &Client,
-        links: &Links,
-        outgoing: &mpsc::Sender<String>,
+        peer: &RelayPeer<'_>,
+        cancel: &CancellationToken,
     ) -> io::Result<Value> {
         let named = params["run_id"].as_str().map(ToOwned::to_owned);
         let state_file_domains = self.read_state_file_domains(method, &params).await;
@@ -1130,7 +1212,7 @@ impl Gateway {
                 .and_then(|slot| slot.get())
                 .map(|engine| engine.product()),
             starter: Starter::Client {
-                needs: client.needs,
+                needs: peer.client.needs,
             },
             recipe: recipe_product(&params),
             target: Target::default(),
@@ -1147,11 +1229,19 @@ impl Gateway {
             None => start().await,
         };
         let answered = match engine {
-            Ok(engine) => match link_for(&engine, client, links, outgoing).await {
-                Ok(link) => link
-                    .call_with_id(id.clone(), method, params)
-                    .await
-                    .map(|answered| (engine, answered)),
+            Ok(engine) => match race_cancel_err(
+                cancel,
+                link_for(&engine, peer.client, peer.links, peer.outgoing),
+            )
+            .await
+            {
+                Ok(link) => {
+                    let reply =
+                        race_cancel_err(cancel, link.call_with_id(id.clone(), method, params))
+                            .await;
+                    drop(link);
+                    reply.map(|answered| (engine, answered))
+                }
                 Err(error) => Err(error),
             },
             Err(error) => Err(error),
@@ -1171,38 +1261,51 @@ impl Gateway {
             (None, _, _) => {}
         }
         drop(index);
-        if let Some((engine, run_id)) = started_run {
-            let commit_err = {
-                let mut policy = self.policy.lock().await;
-                match policy.check_run_commit(&run_id, "run_start", &tracked) {
-                    Ok(()) => {
-                        policy.record_run(run_id.clone(), tracked);
-                        None
-                    }
-                    Err(policy_refusal) => {
-                        policy.record_revoked_run(
-                            run_id.clone(),
-                            tracked,
-                            policy_refusal.domain.clone(),
-                        );
-                        Some(policy_refusal)
-                    }
-                }
-            };
-            if let Some(policy_refusal) = commit_err {
-                teardown_call(
-                    &engine,
-                    RUN_STOP.name,
-                    json!({ "run_id": run_id }),
-                    "TOCTOU Run teardown",
-                )
-                .await;
-                self.record_audit(&policy_refusal.audit_entry(method, Some(&run_id)))
-                    .await;
-                return Ok(policy_refusal_value(&policy_refusal));
-            }
+        if let Some((engine, run_id)) = started_run
+            && let Some(refusal) = self
+                .commit_started_run(&engine, method, &run_id, tracked)
+                .await
+        {
+            return Ok(refusal);
         }
         answered.map(|(_, answered)| answered)
+    }
+
+    async fn commit_started_run(
+        &self,
+        engine: &Engine,
+        method: &str,
+        run_id: &str,
+        tracked: TrackedRun,
+    ) -> Option<Value> {
+        let commit_err = {
+            let mut policy = self.policy.lock().await;
+            match policy.check_run_commit(run_id, "run_start", &tracked) {
+                Ok(()) => {
+                    policy.record_run(run_id.to_owned(), tracked);
+                    None
+                }
+                Err(policy_refusal) => {
+                    policy.record_revoked_run(
+                        run_id.to_owned(),
+                        tracked,
+                        policy_refusal.domain.clone(),
+                    );
+                    Some(policy_refusal)
+                }
+            }
+        };
+        let policy_refusal = commit_err?;
+        teardown_call(
+            engine,
+            RUN_STOP.name,
+            json!({ "run_id": run_id }),
+            "TOCTOU Run teardown",
+        )
+        .await;
+        self.record_audit(&policy_refusal.audit_entry(method, Some(run_id)))
+            .await;
+        Some(policy_refusal_value(&policy_refusal))
     }
 
     /// `run.list`: the rows of every run the index holds, from the engines
@@ -1210,15 +1313,20 @@ impl Gateway {
     async fn run_list(
         &self,
         params: Value,
-        client: &Client,
-        links: &Links,
-        outgoing: &mpsc::Sender<String>,
+        peer: &RelayPeer<'_>,
+        cancel: &CancellationToken,
     ) -> io::Result<Value> {
         let engines = self.index.lock().await.engines();
         let mut rows = Vec::new();
         for engine in engines {
-            let link = link_for(&engine, client, links, outgoing).await?;
-            let answered = link.call(RUN_LIST.name, params.clone()).await?;
+            let link = race_cancel_err(
+                cancel,
+                link_for(&engine, peer.client, peer.links, peer.outgoing),
+            )
+            .await?;
+            let answered =
+                race_cancel_err(cancel, link.call(RUN_LIST.name, params.clone())).await?;
+            drop(link);
             if answered.get("error").is_some() {
                 return Ok(answered);
             }
@@ -1234,6 +1342,53 @@ impl Gateway {
         }
         Ok(json!({"jsonrpc": "2.0", "result": {"runs": rows}}))
     }
+}
+
+/// Owned handles for a single Client WebSocket passed into spawned tasks.
+struct OwnedPeer {
+    client: Client,
+    links: Links,
+    outgoing: mpsc::Sender<String>,
+}
+
+impl OwnedPeer {
+    fn as_ref(&self) -> RelayPeer<'_> {
+        RelayPeer {
+            client: &self.client,
+            links: &self.links,
+            outgoing: &self.outgoing,
+        }
+    }
+}
+
+/// Shared handles for a single Client WebSocket being relayed.
+struct RelayPeer<'a> {
+    client: &'a Client,
+    links: &'a Links,
+    outgoing: &'a mpsc::Sender<String>,
+}
+
+/// Awaits `fut`, returning `Ok(None)` immediately when `cancel` triggers first.
+async fn race_cancel<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<Option<T>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(None),
+        res = fut => res.map(Some),
+    }
+}
+
+/// Like [`race_cancel`], mapping cancellation to `ConnectionAborted` so
+/// callers that reserve state (such as `start`'s run-index slot) unwind.
+async fn race_cancel_err<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    race_cancel(cancel, fut)
+        .await?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "client WebSocket closed"))
 }
 
 /// Methods whose params are checked by Goodfetch Cloud's cookie-replay boundary

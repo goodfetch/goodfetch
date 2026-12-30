@@ -6,9 +6,10 @@
 //! that Sessions run (ADR 0067), and `cdp::driver::carry` converts
 //! [`ImportedState`] into a browser context's `Carried` state.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-use goodfetch_engine::secrets;
+use goodfetch_engine::host_name;
 use goodfetch_protocol::session_export::{SameSite, SessionExport};
 use goodfetch_protocol::settings::session_source::StateFileFormat;
 use serde::Deserialize;
@@ -380,12 +381,20 @@ pub(crate) fn parse_cookie_header(
     header: &str,
     domain: &str,
 ) -> Result<ImportedState, ImportError> {
-    let domain = domain.trim().trim_start_matches('.');
-    if domain.is_empty() || domain.contains('/') || domain.contains(char::is_whitespace) {
+    if domain
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return Err(ImportError(format!(
             "cookie_header domain `{domain}` is not a valid host"
         )));
     }
+    let candidate = domain.strip_prefix('.').unwrap_or(domain);
+    let Some(normalized_domain) = host_name::valid_key(candidate) else {
+        return Err(ImportError(format!(
+            "cookie_header domain `{domain}` is not a valid host"
+        )));
+    };
     let body = header
         .trim()
         .strip_prefix("Cookie:")
@@ -411,7 +420,7 @@ pub(crate) fn parse_cookie_header(
         cookies.push(ImportedCookie {
             name: name.to_owned(),
             value: value.trim().to_owned(),
-            domain: domain.to_owned(),
+            domain: normalized_domain.clone(),
             path: "/".to_owned(),
             expires: None,
             http_only: false,
@@ -432,17 +441,21 @@ pub(crate) fn parse_cookie_header(
 }
 
 /// Filters `state` to cookies and origins whose host is allowed by `domains`.
-/// An empty `domains` slice keeps everything.
+/// An empty `domains` slice or an explicit `"*"` keeps everything.
 pub(crate) fn filter_domains(state: ImportedState, domains: &[String]) -> ImportedState {
-    if domains.is_empty() {
+    if domains.is_empty() || domains.iter().any(|d| d == "*") {
         return state;
     }
+    let allowed: BTreeSet<String> = domains
+        .iter()
+        .filter_map(|d| host_name::valid_key(d.trim().trim_start_matches('.')))
+        .collect();
     let cookies = state
         .cookies
         .into_iter()
         .filter(|cookie| {
-            let host = cookie.domain.trim_start_matches('.');
-            secrets::allowed(host, domains)
+            host_name::valid_key(cookie.domain.trim().trim_start_matches('.'))
+                .is_some_and(|k| host_name::covering(&k).any(|d| allowed.contains(d)))
         })
         .collect();
     let origins = state
@@ -451,8 +464,8 @@ pub(crate) fn filter_domains(state: ImportedState, domains: &[String]) -> Import
         .filter(|origin| {
             url::Url::parse(&origin.origin)
                 .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .is_some_and(|host| secrets::allowed(&host, domains))
+                .and_then(|url| url.host_str().and_then(host_name::valid_key))
+                .is_some_and(|k| host_name::covering(&k).any(|d| allowed.contains(d)))
         })
         .collect();
     ImportedState {

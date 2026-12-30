@@ -94,7 +94,9 @@ impl RawCall {
                 }
                 Some(token) => tokio::select! {
                     biased;
-                    answered = handler => answered,
+                    answered = handler => {
+                        resolve_settled_cancel(answered, token, self.closing.as_ref())
+                    }
                     () = token.cancelled() => Err(self
                         .closing
                         .as_ref()

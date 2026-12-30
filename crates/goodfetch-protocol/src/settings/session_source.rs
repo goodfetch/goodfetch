@@ -514,38 +514,19 @@ impl SessionSource {
     }
 }
 
-/// Whether `domain` is structurally plausible as a host or domain entry: no
-/// whitespace, control characters, wildcards, URL/path delimiters, or empty
-/// labels, and any `:` / `[` / `]` form must parse as an IPv6 address.
+/// Whether `domain` is a structurally valid host or domain entry under a strict
+/// allowlist: non-empty, at most one leading `.` when `allow_leading_dot` is
+/// true, IPv6 addresses parsed strictly (never with a leading `.`), and
+/// otherwise at most one trailing ASCII `.` with non-empty `.`-separated labels
+/// that neither start nor end with `-` and contain only ASCII alphanumeric/`-`
+/// or Unicode alphanumeric characters.
 fn is_valid_host_token(domain: &str, allow_leading_dot: bool) -> bool {
-    if domain.is_empty()
-        || domain.chars().any(|ch| {
-            ch.is_whitespace()
-                || ch.is_control()
-                || matches!(
-                    ch,
-                    '*' | '/'
-                        | '\\'
-                        | '@'
-                        | '?'
-                        | '#'
-                        | '%'
-                        | '"'
-                        | '\''
-                        | '<'
-                        | '>'
-                        | '{'
-                        | '}'
-                        | '|'
-                        | '^'
-                        | '`'
-                )
-        })
-    {
+    if domain.is_empty() {
         return false;
     }
-    let candidate = if allow_leading_dot {
-        domain.strip_prefix('.').unwrap_or(domain)
+    let had_leading_dot = allow_leading_dot && domain.starts_with('.');
+    let candidate = if had_leading_dot {
+        &domain[1..]
     } else {
         domain
     };
@@ -553,7 +534,7 @@ fn is_valid_host_token(domain: &str, allow_leading_dot: bool) -> bool {
         return false;
     }
     if candidate.contains(':') || candidate.contains('[') || candidate.contains(']') {
-        if allow_leading_dot && domain.starts_with('.') {
+        if had_leading_dot {
             return false;
         }
         let inner = candidate
@@ -562,11 +543,22 @@ fn is_valid_host_token(domain: &str, allow_leading_dot: bool) -> bool {
             .unwrap_or(candidate);
         return inner.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    if candidate.starts_with('.') || candidate.contains("..") {
+    let without_trailing_dot = candidate.strip_suffix('.').unwrap_or(candidate);
+    if without_trailing_dot.is_empty() {
         return false;
     }
-    let without_trailing_dot = candidate.strip_suffix('.').unwrap_or(candidate);
-    !without_trailing_dot.is_empty()
+    without_trailing_dot.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|ch| {
+                if ch.is_ascii() {
+                    ch.is_ascii_alphanumeric() || ch == '-'
+                } else {
+                    ch.is_alphanumeric()
+                }
+            })
+    })
 }
 
 /// Validates a `SessionSource`'s structural invariants (ADR 0056).
@@ -754,6 +746,27 @@ mod tests {
     #[case::state_file_leading_dot(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec![".evil.test".to_owned()]) })]
     #[case::running_browser_padded_star(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec![" * ".to_owned()], path: None })]
     #[case::running_browser_host_with_port(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec!["evil.test:443".to_owned()], path: None })]
+    #[case::cookie_header_fullwidth_star(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "＊".to_owned() })]
+    #[case::cookie_header_fullwidth_star_dot(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "＊.".to_owned() })]
+    #[case::cookie_header_zwsp_fullwidth_star(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "\u{200B}＊".to_owned() })]
+    #[case::cookie_header_semicolon_injection(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil.test;foo=bar".to_owned() })]
+    #[case::cookie_header_bang(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil.test!foo".to_owned() })]
+    #[case::cookie_header_trailing_fullwidth_star(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil.＊".to_owned() })]
+    #[case::cookie_header_leading_fullwidth_star(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "＊.evil.test".to_owned() })]
+    #[case::cookie_header_zwsp_prefix(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "\u{200B}evil.test".to_owned() })]
+    #[case::cookie_header_bom_prefix(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "\u{FEFF}evil.test".to_owned() })]
+    #[case::cookie_header_soft_hyphen(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil\u{00AD}test.com".to_owned() })]
+    #[case::cookie_header_word_joiner(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil\u{2060}test.com".to_owned() })]
+    #[case::cookie_header_ideographic_leading_dot(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "。sub.evil.test".to_owned() })]
+    #[case::cookie_header_ideographic_trailing_dot(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "sub.evil.test.。".to_owned() })]
+    #[case::cookie_header_double_trailing_dot(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "sub.evil.test..".to_owned() })]
+    #[case::cookie_header_underscore(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil_test.com".to_owned() })]
+    #[case::cookie_header_leading_hyphen(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "-evil.test".to_owned() })]
+    #[case::cookie_header_trailing_hyphen(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "evil-.test".to_owned() })]
+    #[case::running_browser_fullwidth_star(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec!["＊".to_owned()], path: None })]
+    #[case::running_browser_zwsp_fullwidth_star(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec!["\u{200B}＊".to_owned()], path: None })]
+    #[case::state_file_semicolon_injection(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["evil.test;foo=bar".to_owned()]) })]
+    #[case::state_file_double_trailing_dot(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["sub.evil.test..".to_owned()]) })]
     fn validate_shape_rejects_whitespace_and_invalid_host_strings(#[case] source: SessionSource) {
         assert!(
             source.validate_shape().is_err(),
@@ -770,6 +783,8 @@ mod tests {
     #[case::cookie_header_bracketed_ipv6(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "[::1]".to_owned() })]
     #[case::state_file_valid_domains(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["example.com".to_owned(), "127.0.0.1".to_owned(), "localhost".to_owned(), "::1".to_owned(), "[::1]".to_owned()]) })]
     #[case::running_browser_explicit_star(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec!["*".to_owned()], path: None })]
+    #[case::cookie_header_idn(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "Bücher.Test".to_owned() })]
+    #[case::state_file_idn_and_fqdn(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["Bücher.Test".to_owned(), "Account.Example.CO.UK.".to_owned()]) })]
     fn validate_shape_accepts_valid_host_strings(#[case] source: SessionSource) {
         assert_eq!(source.validate_shape(), Ok(()), "source: {source:?}");
     }

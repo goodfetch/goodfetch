@@ -3331,7 +3331,7 @@ impl Dispatched {
             CancelMode::None => answer.await,
             CancelMode::Abort => tokio::select! {
                 biased;
-                answered = answer => answered,
+                answered = answer => resolve_settled_cancel(answered, token, closing),
                 () = token.cancelled() => Err(closing
                     .and_then(Closing::error)
                     .unwrap_or_else(cancelled_by_client)),

@@ -63,6 +63,7 @@ pub(crate) struct SendInputArgs<'a> {
     pub(crate) sent: SentMark<'a>,
     pub(crate) operation: &'static str,
     pub(crate) input: Input,
+    pub(crate) arrival_epoch: u64,
     pub(crate) clock: &'a Clock,
 }
 
@@ -86,9 +87,10 @@ pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
         sent,
         operation,
         input,
+        arrival_epoch,
         clock,
     } = args;
-    let mut turn = owner.turn().await?;
+    let mut turn = owner.turn_at(arrival_epoch).await?;
     sent.mark(operation).await?;
     let cdp = CdpPage::of(page);
     let call = Call::Action { operation };

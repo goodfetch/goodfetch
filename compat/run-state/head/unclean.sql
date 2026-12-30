@@ -65,6 +65,7 @@ CREATE TABLE bounds_refusals (
             setting TEXT NOT NULL PRIMARY KEY,
             count INTEGER NOT NULL
         ) STRICT, WITHOUT ROWID;
+CREATE TABLE challenge_learned_steps (domain_key TEXT NOT NULL PRIMARY KEY, step TEXT NOT NULL CHECK (step IN ('filter_retry', 'timed_wait', 'replace_session', 'challenge_solver', 'ask_model', 'human_pause'))) STRICT;
 CREATE TABLE clean_up_switches (
         position INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
         from_version TEXT NOT NULL,
@@ -436,6 +437,7 @@ CREATE TABLE run (
         live_epoch INTEGER NOT NULL DEFAULT 1
     ) STRICT;
 INSERT INTO "run" VALUES('unclean','collie','collie','os_user',1,'{}','stopped','{"kind":"abort","by":"client"}','verified','incomplete','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[{"key":"run_state.batch.sync","value":"off","layer":"run","origin":"settings","preset":{"key":"run_state.durability","value":"off"}},{"key":"run_state.durability","value":"off","layer":"run","origin":"settings"}]',3,NULL,'sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca','2026-10-22T23:42:37Z','{"plugins":{}}','{"run_state.batch.sync":"9f3becba6e4b1583b3e19441dde4d59622537d9bd54a94d22262785e485384d0","run_state.durability":"9f3becba6e4b1583b3e19441dde4d59622537d9bd54a94d22262785e485384d0"}',0,NULL,NULL,NULL,'{"run_id":"unclean","lifecycle":"stopped","stop_reason":{"kind":"abort","by":"client"},"verdict":"verified","completeness":"incomplete","completeness_reasons":[{"code":"stopped","message":"It stopped early: aborted by its Client."}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"weakened":[{"key":"run_state.batch.sync","value":"off","layer":"run","origin":"settings","preset":{"key":"run_state.durability","value":"off"}},{"key":"run_state.durability","value":"off","layer":"run","origin":"settings"}],"policy_version":"sha256:0227dc879fda140d","clean_up_rules":{"version":"sha256:2b7bfe856b15b1e787a33e34c456e4cc96231510bcbe64e4de121ae177f11aca","published_at":"2026-10-22T23:42:37Z"}}','unsynced',X'4A60AC3863D631D414726695B73DAC36',1);
+CREATE TABLE run_downloads (position INTEGER NOT NULL PRIMARY KEY, page_id TEXT, url TEXT NOT NULL, suggested_filename TEXT NOT NULL, state TEXT NOT NULL, size INTEGER, sha256 TEXT, failure_code TEXT, failure_reason TEXT, failure_io_reason TEXT, failure_os_code TEXT) STRICT;
 CREATE TABLE run_file_chunks (sha256 TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sha256, offset)) STRICT;
 CREATE TABLE run_files (position INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
 CREATE TABLE run_key (

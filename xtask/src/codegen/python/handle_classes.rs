@@ -71,7 +71,8 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
 use super::super::handles::{
-    Builder, DEPRECATION, Form, Handle, HandleId, Member, Overload, Parameters, Read,
+    Builder, DEPRECATION, Form, Handle, HandleId, Member, Overload, ParamInput, Parameters, Read,
+    has_page_waiters,
 };
 use super::super::layer::{Layer, Stability};
 use super::super::naming::{pascal, snake};
@@ -103,6 +104,7 @@ const RESPONSE_MODULE: &str = "goodfetch_collie_client.response";
 const RUN_COPIES_MODULE: &str = "goodfetch_collie_client.run_copies";
 const SECRETS_MODULE: &str = "goodfetch_collie_client.secrets";
 const LOCATOR_MODULE: &str = "goodfetch_collie_client.locator";
+const WAITERS_MODULE: &str = "goodfetch_collie_client.waiters";
 
 /// The markers module's function a listener warns of its event's markers
 /// with, read from the events module's registries.
@@ -195,6 +197,7 @@ struct Imports {
     run_copies: BTreeSet<&'static str>,
     secrets: BTreeSet<&'static str>,
     locator_bases: BTreeSet<&'static str>,
+    waiters: BTreeSet<&'static str>,
 }
 
 impl Imports {
@@ -496,6 +499,109 @@ fn spell_parameter(
     Ok((spelled, name.to_owned()))
 }
 
+fn is_nullable(schema: &Value) -> bool {
+    schema["anyOf"]
+        .as_array()
+        .is_some_and(|variants| variants.iter().any(|variant| variant["type"] == "null"))
+        || schema["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "null"))
+}
+
+fn spell_param_input(
+    schema: &Value,
+    name: &str,
+    kind: ParamInput,
+    imports: &mut Imports,
+) -> (String, String) {
+    let (ty, converter) = match kind {
+        ParamInput::UrlMatcher => ("URLMatcherInput", "url_matcher_on_wire"),
+        ParamInput::Count => ("CountInput", "count_on_wire"),
+    };
+    imports.waiters.extend([ty, converter]);
+    if is_nullable(&schema["properties"][name]) {
+        (
+            format!("{ty} | None"),
+            format!("None if {name} is None else {converter}({name})"),
+        )
+    } else {
+        (ty.to_owned(), format!("{converter}({name})"))
+    }
+}
+
+struct SpelledOptional {
+    spelled: String,
+    passed: String,
+    first: Option<String>,
+}
+
+fn spell_optional_parameter(
+    typed: CatalogTyped<'_>,
+    mode: Mode,
+    name: &str,
+    pause_until: bool,
+    imports: &mut Imports,
+    spell: impl FnOnce(&mut Imports) -> Result<(String, String)>,
+) -> Result<SpelledOptional> {
+    let mut first = None;
+    let (spelled, passed) = match (
+        typed.timeout_setting.filter(|_| name == TIMEOUT),
+        typed.settings_type.filter(|_| name == SETTINGS),
+        pause_until,
+    ) {
+        (Some(setting), _, _) => {
+            imports.handle.insert(TIMEOUT_OF);
+            (
+                "timedelta | None".to_owned(),
+                format!("{TIMEOUT_OF}({name}, {setting:?})"),
+            )
+        }
+        (None, Some(settings), _) => {
+            imports.settings.insert(settings);
+            imports.markers.insert(WARN_DEPRECATED_SETTINGS);
+            first = Some(format!(
+                "{WARN_DEPRECATED_SETTINGS}({name}, {DEPRECATED_SETTINGS})"
+            ));
+            (settings.to_owned(), format!("{SETTINGS_ON_WIRE}({name})"))
+        }
+        (None, None, true) => {
+            imports.stdlib.insert("re");
+            imports.locator_bases.insert("pause_until_on_wire");
+            let locator_class = format!("{}Locator", mode.prefix);
+            let url_matcher = imports.model("UrlMatcher");
+            let pause_until = imports.model("PauseUntil");
+            (
+                format!(
+                    "{locator_class} | {url_matcher} | {pause_until} | str | re.Pattern[str] | None"
+                ),
+                format!("pause_until_on_wire({name})"),
+            )
+        }
+        (None, None, false) => spell(imports)?,
+    };
+    Ok(SpelledOptional {
+        spelled,
+        passed,
+        first,
+    })
+}
+
+fn push_optional_declaration(
+    declared: &mut Vec<String>,
+    name: &str,
+    spelled: &str,
+    overload: Overload<'_>,
+    imports: &mut Imports,
+) {
+    // A deprecated form's overload is chosen by passing it.
+    if overload.chosen_by(name) {
+        declared.push(format!("{name}: {spelled}"));
+    } else {
+        imports.handle.extend(["NotGiven", "not_given"]);
+        declared.push(format!("{name}: {spelled} | NotGiven = not_given"));
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one input of the one signature, which a struct would only rename"
@@ -510,6 +616,8 @@ fn signature(
     mode: Mode,
     secret_params: &BTreeMap<String, String>,
     handle_params: &BTreeMap<String, &'static str>,
+    param_inputs: &BTreeMap<String, ParamInput>,
+    promoted_optional: Option<&str>,
     pause_until_params: &BTreeSet<String>,
     overload: Overload<'_>,
     imports: &mut Imports,
@@ -519,6 +627,9 @@ fn signature(
         .get(model)
         .with_context(|| format!("operation `{owner}`: the bundle has no type `{model}`"))?;
     let spell = |name: &str, imports: &mut Imports| {
+        if let Some(&kind) = param_inputs.get(name) {
+            return Ok(spell_param_input(schema, name, kind, imports));
+        }
         spell_parameter(layer, owner, schema, overload, name, imports)
     };
     let mut declared = Vec::new();
@@ -542,7 +653,24 @@ fn signature(
             entries.push(format!("{name}={passed}"));
         }
     }
-    if !(parameters.named.is_empty() && parameters.optional.is_empty()) {
+    let mut optional = Vec::new();
+    if let Some(promoted) = promoted_optional
+        && !overload.leaves_out(promoted)
+    {
+        let (spelled, passed) = spell(promoted, imports)?;
+        push_optional_declaration(&mut declared, promoted, &spelled, overload, imports);
+        optional.push(Optional {
+            name: promoted.to_owned(),
+            passed,
+            first: None,
+        });
+    }
+    let has_keyword_only = !parameters.named.is_empty()
+        || parameters
+            .optional
+            .iter()
+            .any(|name| promoted_optional != Some(name.as_str()) && !overload.leaves_out(name));
+    if has_keyword_only {
         declared.push("*".to_owned());
     }
     for name in &parameters.named {
@@ -550,58 +678,23 @@ fn signature(
         declared.push(format!("{name}: {spelled}"));
         entries.push(format!("{name}={passed}"));
     }
-    let mut optional = Vec::new();
     for name in &parameters.optional {
-        if overload.leaves_out(name) {
+        if promoted_optional == Some(name.as_str()) || overload.leaves_out(name) {
             continue;
         }
-        let mut first = None;
-        let (spelled, passed) = match (
-            typed.timeout_setting.filter(|_| name == TIMEOUT),
-            typed.settings_type.filter(|_| name == SETTINGS),
+        let item = spell_optional_parameter(
+            typed,
+            mode,
+            name,
             pause_until_params.contains(name),
-        ) {
-            (Some(setting), _, _) => {
-                imports.handle.insert(TIMEOUT_OF);
-                (
-                    "timedelta | None".to_owned(),
-                    format!("{TIMEOUT_OF}({name}, {setting:?})"),
-                )
-            }
-            (None, Some(settings), _) => {
-                imports.settings.insert(settings);
-                imports.markers.insert(WARN_DEPRECATED_SETTINGS);
-                first = Some(format!(
-                    "{WARN_DEPRECATED_SETTINGS}({name}, {DEPRECATED_SETTINGS})"
-                ));
-                (settings.to_owned(), format!("{SETTINGS_ON_WIRE}({name})"))
-            }
-            (None, None, true) => {
-                imports.stdlib.insert("re");
-                imports.locator_bases.insert("pause_until_on_wire");
-                let locator_class = format!("{}Locator", mode.prefix);
-                let url_matcher = imports.model("UrlMatcher");
-                let pause_until = imports.model("PauseUntil");
-                (
-                    format!(
-                        "{locator_class} | {url_matcher} | {pause_until} | str | re.Pattern[str] | None"
-                    ),
-                    format!("pause_until_on_wire({name})"),
-                )
-            }
-            (None, None, false) => spell(name, imports)?,
-        };
-        // A deprecated form's overload is chosen by passing it.
-        if overload.chosen_by(name) {
-            declared.push(format!("{name}: {spelled}"));
-        } else {
-            imports.handle.extend(["NotGiven", "not_given"]);
-            declared.push(format!("{name}: {spelled} | NotGiven = not_given"));
-        }
+            imports,
+            |imports| spell(name, imports),
+        )?;
+        push_optional_declaration(&mut declared, name, &item.spelled, overload, imports);
         optional.push(Optional {
             name: name.clone(),
-            passed,
-            first,
+            passed: item.passed,
+            first: item.first,
         });
     }
     let model = imports.model(model);
@@ -697,6 +790,10 @@ fn responded(
             imports.response.extend(["AsyncResponse", "Response"]);
             format!("{prefix}Response")
         }
+        super::super::handles::Wrapped::Exchange => {
+            imports.response.extend(["AsyncExchange", "Exchange"]);
+            format!("{prefix}Exchange")
+        }
         super::super::handles::Wrapped::Checkpoint => {
             imports.run_copies.extend(["AsyncCheckpoint", "Checkpoint"]);
             format!("{prefix}Checkpoint")
@@ -737,6 +834,8 @@ fn member(
             mode,
             &member.secret_params,
             &member.handle_params,
+            &member.param_inputs,
+            member.promoted_optional.as_deref(),
             &member.pause_until_params,
             overload,
             imports,
@@ -866,6 +965,7 @@ fn builder(
     let built = format!("{}{}", mode.prefix, pascal(&builder.builds));
     let empty_secrets = BTreeMap::new();
     let empty_handles = BTreeMap::new();
+    let empty_param_inputs = BTreeMap::new();
     let empty_pause_until = BTreeSet::new();
     let signature = signature(
         layer,
@@ -877,6 +977,8 @@ fn builder(
         mode,
         &empty_secrets,
         &empty_handles,
+        &empty_param_inputs,
+        None,
         &empty_pause_until,
         Overload::Every,
         imports,
@@ -1025,6 +1127,7 @@ fn classes(
     layer: &Layer,
     handle: &Handle<'_>,
     composed_locators: bool,
+    page_waiters: bool,
     mode: Mode,
     imports: &mut Imports,
 ) -> Result<String> {
@@ -1044,7 +1147,7 @@ fn classes(
         imports,
     )?);
     let base = if composed_locators {
-        locator_base(handle.namespace, mode, imports)
+        locator_base(handle.namespace, page_waiters, mode, imports)
     } else {
         mode.base
     };
@@ -1100,6 +1203,9 @@ fn classes(
     if composed_locators {
         text.push_str(&locator_hooks(handle.namespace, mode));
     }
+    if page_waiters && handle.namespace == "page" {
+        text.push_str(&page_waiter_hooks(handle, mode, imports));
+    }
     if handle.closes() {
         let Mode {
             asynchronous,
@@ -1149,9 +1255,23 @@ fn sub_object_classes(
     Ok(text)
 }
 
-/// The base class for a handle, importing the locator mixin for `page` and `locator`.
-fn locator_base(namespace: &str, mode: Mode, imports: &mut Imports) -> &'static str {
+/// The base class for a handle, importing the locator or page-waiter mixin for `page` and `locator`.
+fn locator_base(
+    namespace: &str,
+    page_waiters: bool,
+    mode: Mode,
+    imports: &mut Imports,
+) -> &'static str {
     match namespace {
+        "page" if page_waiters => {
+            let base = if mode.prefix == ASYNC.prefix {
+                "AsyncPageWaiters"
+            } else {
+                "PageWaiters"
+            };
+            imports.waiters.insert(base);
+            base
+        }
         "page" => {
             let base = if mode.prefix == ASYNC.prefix {
                 "AsyncPageLocators"
@@ -1172,6 +1292,29 @@ fn locator_base(namespace: &str, mode: Mode, imports: &mut Imports) -> &'static 
         }
         _ => mode.base,
     }
+}
+
+/// Private hooks linking generated `page` handles to `AsyncPageWaiters` / `PageWaiters`.
+fn page_waiter_hooks(handle: &Handle<'_>, mode: Mode, imports: &mut Imports) -> String {
+    let is_async = mode.prefix == ASYNC.prefix;
+    let opens_type = if is_async { "AsyncOpens" } else { "Opens" };
+    let has_opens = handle
+        .listener
+        .as_ref()
+        .is_some_and(super::super::handles::Listener::opens);
+    imports.base_model = true;
+    imports.typing.insert("Any");
+    imports.handle.insert(opens_type);
+    let opens_expr = if has_opens {
+        let prefix = if is_async { "ASYNC_" } else { "" };
+        format!("_{prefix}PAGE_EVENTS_OPENS.get(event)")
+    } else {
+        "None".to_owned()
+    };
+    format!(
+        "\n    def _page_host(self) -> {}[models.PageId]:\n        return self._host\n\n    def _resolve_page_event(self, event: str) -> tuple[str, type[BaseModel], {opens_type}[Any, Any] | None]:\n        listened, payload_name = _PAGE_EVENTS[event]\n        payload: type[BaseModel] = getattr(models, payload_name)\n        return listened, payload, {opens_expr}\n",
+        mode.host
+    )
 }
 
 /// Private hooks linking generated `page` and `locator` handles to their hand-written mixins.
@@ -1201,6 +1344,7 @@ fn locator_hooks(namespace: &str, mode: Mode) -> String {
 /// The handles module: each handle's async classes, then their sync twins.
 pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     let composed_locators = super::super::handles::has_composed_locators(layer, handles);
+    let page_waiters = has_page_waiters(layer, handles);
     let mut imports = Imports::default();
     let mut body = String::new();
     for mode in [ASYNC, SYNC] {
@@ -1209,6 +1353,7 @@ pub(super) fn handles_module(layer: &Layer, handles: &[Handle<'_>]) -> Result<St
                 layer,
                 handle,
                 composed_locators,
+                page_waiters,
                 mode,
                 &mut imports,
             )?);
@@ -1308,6 +1453,10 @@ fn push_client_imports(text: &mut String, imports: &Imports) {
     if !imports.locator_bases.is_empty() {
         let bases = imports.locator_bases.iter().copied().collect::<Vec<_>>();
         let _ = writeln!(text, "from {LOCATOR_MODULE} import {}", bases.join(", "));
+    }
+    if !imports.waiters.is_empty() {
+        let items = imports.waiters.iter().copied().collect::<Vec<_>>();
+        let _ = writeln!(text, "from {WAITERS_MODULE} import {}", items.join(", "));
     }
     if !imports.settings.is_empty() {
         let _ = writeln!(

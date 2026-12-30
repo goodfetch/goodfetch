@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::cdp::ConsentAcceptedItems;
+use crate::cdp::{ConsentAcceptedItems, FrameId, TargetSession};
 use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_engine::clock::Clock;
@@ -83,6 +83,25 @@ pub(crate) enum VerdictWait {
     TimedOut,
 }
 
+/// Where the runner's first detection pass on a child frame (same-origin
+/// iframe or out-of-process iframe) stands for the current main document
+/// (ADR 0048 & ADR 0052; #1071).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChildPassState {
+    /// An OOPIF target was attached and prepared before its first
+    /// `Page.frameNavigated` arrived.
+    Attached,
+    /// The child frame committed `loader` and `consent::begin` is running
+    /// `START` in its guard world.
+    Starting(String),
+    /// `START` returned `"started"` for `loader` and its first detection pass
+    /// has not yet emitted `Message::Settled`.
+    Running(String),
+    /// The child frame's first pass for `loader` finished (or could not start,
+    /// had no bundle, or was cancelled).
+    Settled(String),
+}
+
 /// How many superseded main-frame loaders [`Page`] remembers so late events
 /// or `wait_started` calls for a document that already navigated away never
 /// stall or clobber a newer document.
@@ -90,7 +109,8 @@ const PAST_LOADERS_LIMIT: usize = 64;
 
 /// What the page's runner left for its next call: its main document's
 /// wall, its `loaderId`, whether `consent::begin` completed `START` for that
-/// document, and where its first pass there stands.
+/// document, where its first pass there stands, and in-memory tracking of
+/// child-frame first passes for Wall refetch consent checks.
 #[derive(Default)]
 struct Page {
     /// Whether the main-session Consent prompt runner listener is active on
@@ -111,6 +131,11 @@ struct Page {
     wall: Option<Wall>,
     ask_domain: Option<String>,
     pass: Option<FirstPass>,
+    /// Pure in-memory tracking of child-frame/OOPIF first-pass state scoped to
+    /// the current main document (ignored by ordinary [`Walls::verdict_until`]
+    /// so C4/ordinary navigations incur zero extra waits; awaited only by
+    /// [`Walls::await_refetch_consent_verdict_until`]).
+    pending_children: BTreeMap<(TargetSession, FrameId), ChildPassState>,
 }
 
 impl Page {
@@ -142,6 +167,7 @@ impl Page {
         self.wall = None;
         self.ask_domain = None;
         self.pass = None;
+        self.pending_children.clear();
     }
 
     fn advance_to(&mut self, loader: &str, pass: Option<FirstPass>) {
@@ -153,6 +179,17 @@ impl Page {
         self.wall = None;
         self.ask_domain = None;
         self.pass = pass;
+        // Clear child-frame passes from prior loaders while keeping live
+        // `Attached` OOPIF entries in case `consent::attach` raced ahead of
+        // `Walls::navigated(L2)` (#1071).
+        self.pending_children
+            .retain(|_, state| matches!(state, ChildPassState::Attached));
+    }
+
+    fn has_unsettled_children(&self) -> bool {
+        self.pending_children
+            .values()
+            .any(|state| !matches!(state, ChildPassState::Settled(_)))
     }
 
     fn is_start_settled(&self, loader: &str) -> bool {
@@ -196,22 +233,33 @@ impl Walls {
     }
 
     /// The page shows `wall`, unless `wall.loader` was already superseded or
-    /// released.
+    /// released. Wakes refetch waiters immediately on any recorded wall.
     pub(crate) fn put(&self, wall: Wall) {
         let mut page = self.lock();
-        if page.accepts_wall(&wall.loader) {
+        let stored = page.accepts_wall(&wall.loader);
+        if stored {
             page.wall = Some(wall);
+        }
+        drop(page);
+        if stored {
+            self.0.changed.notify_waiters();
         }
     }
 
     /// The page shows `wall` under `consent.on_wall: ask` on `domain`: raises
     /// a Human pause naming `domain` (ADR 0048; ticket #2380), unless
-    /// `wall.loader` was already superseded or released.
+    /// `wall.loader` was already superseded or released. Wakes refetch waiters
+    /// immediately on any recorded wall.
     pub(crate) fn put_ask(&self, wall: Wall, domain: String) {
         let mut page = self.lock();
-        if page.accepts_wall(&wall.loader) {
+        let stored = page.accepts_wall(&wall.loader);
+        if stored {
             page.wall = Some(wall);
             page.ask_domain = Some(domain);
+        }
+        drop(page);
+        if stored {
+            self.0.changed.notify_waiters();
         }
     }
 
@@ -224,6 +272,24 @@ impl Walls {
         let domain = page.ask_domain.take()?;
         let wall = page.wall.take();
         Some((domain, wall))
+    }
+
+    /// Whether a live main-session Consent prompt runner listener is active on
+    /// this page.
+    pub(crate) fn has_runner(&self) -> bool {
+        self.lock().runner_active
+    }
+
+    /// Takes any pending Consent wall left for `loader` (also clearing any
+    /// `consent.on_wall: ask` state for that wall), leaving walls for other
+    /// loaders untouched.
+    pub(crate) fn take_for_loader(&self, loader: &str) -> Option<Wall> {
+        let mut page = self.lock();
+        if page.wall.as_ref().is_some_and(|wall| wall.loader == loader) {
+            page.ask_domain = None;
+            return page.wall.take();
+        }
+        None
     }
 
     /// The wall the page showed, taken, so it is raised once.
@@ -395,6 +461,219 @@ impl Walls {
         page.pass = Some(FirstPass::Settled);
         drop(page);
         self.0.changed.notify_waiters();
+    }
+
+    /// Records that an out-of-process iframe target `(session, frame)` was
+    /// attached before it is resumed by `page_children::follow` (#1071).
+    pub(crate) fn child_attached(&self, session: TargetSession, frame: FrameId) {
+        let mut page = self.lock();
+        if page.runner_active && !page.parked_spare {
+            page.pending_children
+                .entry((session, frame))
+                .or_insert(ChildPassState::Attached);
+        }
+    }
+
+    /// Records that child frame `(session, frame)` committed `child_loader`
+    /// under `main_loader` and `consent::begin` is starting its runner (#1071).
+    pub(crate) fn child_starting(
+        &self,
+        main_loader: &str,
+        session: TargetSession,
+        frame: FrameId,
+        child_loader: String,
+    ) {
+        let mut page = self.lock();
+        if !page.runner_active || page.parked_spare || !page.accepts_wall(main_loader) {
+            return;
+        }
+        page.pending_children
+            .insert((session, frame), ChildPassState::Starting(child_loader));
+    }
+
+    /// Transitions a child frame from `Starting(child_loader)` to
+    /// `Running(child_loader)` once `START` returns `"started"`, preserving a
+    /// `Settled` transition if `Message::Settled` already arrived synchronously
+    /// during `START` (#1071).
+    pub(crate) fn child_running(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+        child_loader: &str,
+    ) {
+        let mut page = self.lock();
+        if let Some(state) = page
+            .pending_children
+            .get_mut(&(session.clone(), frame.clone()))
+            && matches!(state, ChildPassState::Starting(loader) if loader == child_loader)
+        {
+            *state = ChildPassState::Running(child_loader.to_owned());
+        }
+    }
+
+    /// Transitions a child frame from `Starting` or `Running` to `Settled`
+    /// when `Message::Settled` arrives for `child_loader`, waking waiters.
+    pub(crate) fn child_settled(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+        child_loader: &str,
+    ) {
+        let mut page = self.lock();
+        let changed = if let Some(state) = page
+            .pending_children
+            .get_mut(&(session.clone(), frame.clone()))
+            && matches!(
+                state,
+                ChildPassState::Starting(loader) | ChildPassState::Running(loader)
+                    if loader == child_loader
+            ) {
+            *state = ChildPassState::Settled(child_loader.to_owned());
+            true
+        } else {
+            false
+        };
+        drop(page);
+        if changed {
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    /// Settles a `Starting(child_loader)` child frame when `ChildBeginGuard`
+    /// drops without `START == "started"` (error, `"absent"`, or cancellation).
+    /// Uses `lock_on_drop` so unwinding never double-panics (ADR 0148).
+    pub(crate) fn child_settled_on_drop(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+        child_loader: &str,
+    ) {
+        let should_notify = match self.0.page.lock_on_drop() {
+            Some(mut page) => {
+                if let Some(state) = page
+                    .pending_children
+                    .get_mut(&(session.clone(), frame.clone()))
+                    && matches!(state, ChildPassState::Starting(loader) if loader == child_loader)
+                {
+                    *state = ChildPassState::Settled(child_loader.to_owned());
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if should_notify {
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    /// Removes a detached child frame (all sessions holding `frame` when
+    /// `removed_from_dom` is `true`, or only `(session, frame)` on a
+    /// cross-process swap), waking waiters if any entry was removed.
+    pub(crate) fn child_frame_detached(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+        removed_from_dom: bool,
+    ) {
+        let mut page = self.lock();
+        let before = page.pending_children.len();
+        if removed_from_dom {
+            page.pending_children.retain(|(_, id), _| id != frame);
+        } else {
+            page.pending_children
+                .remove(&(session.clone(), frame.clone()));
+        }
+        let changed = page.pending_children.len() != before;
+        drop(page);
+        if changed {
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    /// Removes all tracked child-frame entries owned by `session` when the
+    /// OOPIF target detaches or its listener exits. Uses `lock_on_drop` so
+    /// `ChildSessionGuard::drop` never double-panics (ADR 0148).
+    pub(crate) fn child_session_ended(&self, session: &TargetSession) {
+        let should_notify = match self.0.page.lock_on_drop() {
+            Some(mut page) => {
+                let before = page.pending_children.len();
+                page.pending_children
+                    .retain(|(owner, _), _| owner != session);
+                page.pending_children.len() != before
+            }
+            None => true,
+        };
+        if should_notify {
+            self.0.changed.notify_waiters();
+        }
+    }
+
+    /// Waits during a Wall refetch until either a Consent wall is recorded for
+    /// `expected_loader` (immediate early wake), `expected_loader` is retired,
+    /// or BOTH the main frame's first pass (if `Detected`) and every tracked
+    /// child frame's first pass have settled (ADR 0048 & ADR 0052; #1071).
+    ///
+    /// Bounds main-frame detection waits by `main_end` and child-frame waits by
+    /// `child_end`. Ordinary navigations keep [`Self::verdict_until`] unchanged.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: it only waits.
+    pub(crate) async fn await_refetch_consent_verdict_until(
+        &self,
+        expected_loader: &str,
+        main_end: tokio::time::Instant,
+        child_end: tokio::time::Instant,
+        clock: Clock,
+    ) -> VerdictWait {
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let next_end = {
+                let page = self.lock();
+                if page
+                    .wall
+                    .as_ref()
+                    .is_some_and(|wall| wall.loader == expected_loader)
+                {
+                    return VerdictWait::Settled;
+                }
+                if page.parked_spare
+                    || !page.runner_active
+                    || page.is_past(expected_loader)
+                    || page
+                        .loader
+                        .as_deref()
+                        .is_some_and(|current| current != expected_loader)
+                {
+                    return VerdictWait::Retired;
+                }
+                let main_pending = page.pass == Some(FirstPass::Detected);
+                let has_unsettled_children = page.has_unsettled_children();
+                if !main_pending && !has_unsettled_children {
+                    return VerdictWait::Settled;
+                }
+                let now = clock.now();
+                if main_pending {
+                    if now >= main_end {
+                        return VerdictWait::TimedOut;
+                    }
+                    main_end
+                } else {
+                    if now >= child_end {
+                        return VerdictWait::TimedOut;
+                    }
+                    child_end
+                }
+            };
+            tokio::select! {
+                () = changed => {}
+                () = clock.sleep_until(next_end) => {}
+            }
+        }
     }
 
     /// Whether the runner's first pass on the page's main document found a

@@ -207,6 +207,17 @@ pub(super) fn requested_proxy_provider(run: &BrowserRun, own: &Values) -> Option
         .map(str::to_owned)
 }
 
+pub(super) fn has_configured_proxy_kind(run: &BrowserRun, own: &Values) -> bool {
+    use goodfetch_protocol::page::proxy::PROXY_KIND;
+    if let Some(value) = own.get(PROXY_KIND.name) {
+        return !value.is_null();
+    }
+    run.identity
+        .settings()
+        .and_then(|settings| settings.resolved().get::<Option<&str>>(&PROXY_KIND))
+        .is_some()
+}
+
 /// The proxy a Session of `run` opens with: the one its own settings `own`
 /// name, beneath the Run's, within the Run's locks and each key's
 /// authority, or the Run's. Its tasks are `tasks`', the Session's owner's.
@@ -925,6 +936,7 @@ impl Drop for OpeningGuard<'_> {
                 open.seat.close().await;
             }
             open.seat.release_provider_permit().await;
+            open.release_saved_identity_pin().await;
             open.owner.stop().await;
             if closing {
                 let _ = open.life.apply(SessionEvent::ChildrenClosed, None);

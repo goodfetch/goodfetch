@@ -326,13 +326,16 @@ impl Consent {
             .counted_work()
             .count(Row::RunnerRegistrations);
         prepare(&shared, &shared.cdp).await?;
-        let attached = shared
-            .driver
-            .is_main_session(&session)
-            .then(|| RunnerGuard::new(shared.walls.clone()));
+        let guard = if shared.driver.is_main_session(&session) {
+            SessionGuard::Main {
+                _guard: RunnerGuard::new(shared.walls.clone()),
+            }
+        } else {
+            SessionGuard::None
+        };
         shared
             .identity
-            .spawn(listen(Arc::clone(&shared), session, events, attached));
+            .spawn(listen(Arc::clone(&shared), session, events, guard));
         Ok(Arc::new(move |child: &Child| {
             let frame = (child.kind == ChildKind::Frame).then(|| {
                 (
@@ -453,6 +456,73 @@ impl Drop for RunnerGuard {
     }
 }
 
+/// Tracks an attached out-of-process iframe target in [`Walls`] until its
+/// [`listen`] loop exits (or `attach` fails before spawning `listen`),
+/// clearing every pending child entry owned by `session` on drop (#1071).
+struct ChildSessionGuard {
+    walls: Walls,
+    session: TargetSession,
+}
+
+impl ChildSessionGuard {
+    fn new(walls: Walls, session: TargetSession, frame: FrameId) -> Self {
+        walls.child_attached(session.clone(), frame);
+        Self { walls, session }
+    }
+}
+
+impl Drop for ChildSessionGuard {
+    fn drop(&mut self) {
+        self.walls.child_session_ended(&self.session);
+    }
+}
+
+/// Lifecycle guard held by [`listen`] for either the page's main session or an
+/// attached out-of-process iframe session.
+enum SessionGuard {
+    Main { _guard: RunnerGuard },
+    Child { _guard: ChildSessionGuard },
+    None,
+}
+
+/// Tracks a child frame's `consent::begin` task from `Starting(loader)` until
+/// `START` returns `"started"`, settling `Starting(loader)` on drop if `begin`
+/// fails, sees `"absent"`, or is cancelled before starting (#1071).
+struct ChildBeginGuard {
+    walls: Walls,
+    session: TargetSession,
+    frame: FrameId,
+    loader: String,
+    disarmed: bool,
+}
+
+impl ChildBeginGuard {
+    fn new(walls: Walls, session: TargetSession, frame: FrameId, loader: String) -> Self {
+        Self {
+            walls,
+            session,
+            frame,
+            loader,
+            disarmed: false,
+        }
+    }
+
+    fn mark_running(&mut self) {
+        self.walls
+            .child_running(&self.session, &self.frame, &self.loader);
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ChildBeginGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.walls
+                .child_settled_on_drop(&self.session, &self.frame, &self.loader);
+        }
+    }
+}
+
 /// RAII guard marking an active cross-frame [`Sheets::lift`] until `restore()`
 /// writes deferred sheets over CDP and records their `EffectiveFinalHide`
 /// witnesses (always clearing to `false` on drop/cancellation so waiters never
@@ -502,9 +572,9 @@ async fn listen(
     shared: Arc<Shared>,
     session: TargetSession,
     mut events: ConsentEvents,
-    attached: Option<RunnerGuard>,
+    guard: SessionGuard,
 ) {
-    let _attached = attached;
+    let _guard = guard;
     let owner = shared.identity.owner().clone();
     let is_main = shared.driver.is_main_session(&session);
     if is_main {
@@ -817,6 +887,32 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
     }
 }
 
+fn flush_replaced_failed(
+    shared: &Arc<Shared>,
+    is_main: bool,
+    prev_nav: Option<NavigationKey>,
+    navigated: &FrameNavigated,
+    current_page_id: &PageId,
+) -> Option<(NavigationKey, FlushedFailedConsent)> {
+    if is_main {
+        prev_nav
+            .filter(|prev| prev.loader_id != navigated.loader || prev.page_id != *current_page_id)
+            .and_then(|prev| {
+                shared
+                    .navigation_provenance
+                    .flush_pending_failed(&prev)
+                    .map(|flushed| (prev, flushed))
+            })
+    } else {
+        prev_nav.and_then(|prev| {
+            shared
+                .navigation_provenance
+                .flush_pending_failed_for_frame(&prev, &navigated.frame)
+                .map(|flushed| (prev, flushed))
+        })
+    }
+}
+
 /// Handles a committed frame navigation, flushing any pending witnessed
 /// `Failed` outcome for the replaced document before starting the new runner.
 async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigated: FrameNavigated) {
@@ -825,7 +921,7 @@ async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigate
         .navigated(session, &navigated.frame, &navigated.loader);
     let current_page_id = shared.page_id.borrow().clone();
     let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
-    let (is_new_load, flushed_failed) = {
+    let (is_new_load, flushed_failed, child_main_loader) = {
         let mut control = if is_main {
             Some(shared.control_state.lock().await)
         } else {
@@ -846,28 +942,17 @@ async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigate
                 &navigated.loader,
             ));
         }
-        let flushed = if !is_new {
-            None
-        } else if is_main {
-            prev_nav
-                .filter(|prev| {
-                    prev.loader_id != navigated.loader || prev.page_id != current_page_id
-                })
-                .and_then(|prev| {
-                    shared
-                        .navigation_provenance
-                        .flush_pending_failed(&prev)
-                        .map(|flushed| (prev, flushed))
-                })
-        } else {
-            prev_nav.and_then(|prev| {
-                shared
-                    .navigation_provenance
-                    .flush_pending_failed_for_frame(&prev, &navigated.frame)
-                    .map(|flushed| (prev, flushed))
+        let child_main_loader = (!is_main && is_new)
+            .then(|| {
+                frames
+                    .navigation_of(session, &navigated.frame)
+                    .map(|nav| nav.loader_id)
             })
-        };
-        (is_new, flushed)
+            .flatten();
+        let flushed = is_new
+            .then(|| flush_replaced_failed(shared, is_main, prev_nav, &navigated, &current_page_id))
+            .flatten();
+        (is_new, flushed, child_main_loader)
     };
     if !is_new_load {
         return;
@@ -893,6 +978,20 @@ async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigate
     }
     let started =
         is_main.then(|| StartedGuard::new(shared.walls.clone(), navigated.loader.clone()));
+    let child_guard = child_main_loader.map(|main_loader| {
+        shared.walls.child_starting(
+            &main_loader,
+            session.clone(),
+            navigated.frame.clone(),
+            navigated.loader.clone(),
+        );
+        ChildBeginGuard::new(
+            shared.walls.clone(),
+            session.clone(),
+            navigated.frame.clone(),
+            navigated.loader.clone(),
+        )
+    });
     let shared = Arc::clone(shared);
     let session = session.clone();
     let stopping = shared.identity.owner().child_token();
@@ -901,7 +1000,7 @@ async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigate
         tokio::select! {
             biased;
             () = stopping.cancelled() => {}
-            () = begin(&shared, &session, &navigated.frame, &navigated.loader) => {}
+            () = begin(&shared, &session, &navigated.frame, &navigated.loader, child_guard) => {}
         }
     });
 }
@@ -927,6 +1026,7 @@ async fn react_detached(shared: &Arc<Shared>, detached: &TargetSession) {
         .lock()
         .await
         .retain(|(owner, _, _), _| owner != detached);
+    shared.walls.child_session_ended(detached);
     shared.sheets.forget_session(detached);
     for (nav, flushed) in to_emit {
         emit_flushed_failed(shared, &nav, &flushed).await;
@@ -970,6 +1070,7 @@ async fn react_frame_detached(
                 !(owner == session && id == frame)
             }
         });
+    shared.walls.child_frame_detached(session, frame, removed);
     shared.sheets.forget_frame(session, frame);
     for (nav, flushed) in to_emit {
         emit_flushed_failed(shared, &nav, &flushed).await;
@@ -1172,7 +1273,14 @@ async fn attach(
     session: TargetSession,
     target: String,
 ) {
-    shared.frames.lock().await.attach(&parent, &session, target);
+    shared
+        .frames
+        .lock()
+        .await
+        .attach(&parent, &session, target.clone());
+    // Register `Attached` before returning to `page_children::follow` so the
+    // child frame is tracked before OOPIF resume and main `WaitUntil::Load`.
+    let child_guard = ChildSessionGuard::new(shared.walls.clone(), session.clone(), target);
     let events = shared.cdp.consent_events(&session);
     let iframe = CdpPage::of(&shared.driver.on_child(session.clone()));
     let prepared = async {
@@ -1181,11 +1289,16 @@ async fn attach(
     }
     .await;
     match prepared {
-        Ok(()) => shared
-            .identity
-            .clone()
-            .spawn(listen(shared, session, events, None)),
+        Ok(()) => shared.identity.clone().spawn(listen(
+            shared,
+            session,
+            events,
+            SessionGuard::Child {
+                _guard: child_guard,
+            },
+        )),
         Err(failure) => {
+            drop(child_guard);
             tracing::debug!(%failure, "an out-of-process iframe was not prepared for the Consent prompt runner");
         }
     }
@@ -1271,7 +1384,13 @@ async fn prepare_begin_control(
 
 /// Starts the runner in the guard's world of `frame`'s new document on
 /// `session`, the document of `loader`, once its binding is there.
-async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &str) {
+async fn begin(
+    shared: &Shared,
+    session: &TargetSession,
+    frame: &str,
+    loader: &str,
+    mut child_guard: Option<ChildBeginGuard>,
+) {
     let made = shared.cdp.guard_world_on((session, frame)).await;
     let Ok(context) = made else { return };
     if !shared
@@ -1311,6 +1430,11 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
         .count(Row::NavigationDetectionReads);
     let driver = &shared.driver;
     match driver.call_in(session, context, START, options).await {
+        Ok(Value::String(started)) if started == "started" => {
+            if let Some(guard) = child_guard.as_mut() {
+                guard.mark_running();
+            }
+        }
         Ok(Value::String(started)) if started == "absent" => {
             tracing::debug!(
                 "a document's guard world never ran the Consent prompt runner's bundle"
@@ -2238,8 +2362,14 @@ async fn first_pass(shared: &Shared, frame: &Frame, message: &Message) {
             {
                 emit_flushed_failed(shared, &frame.navigation, &flushed).await;
             }
-            if main && let Some(loader) = loader.as_deref() {
-                shared.walls.settled_for(loader);
+            if let Some(loader) = loader.as_deref() {
+                if main {
+                    shared.walls.settled_for(loader);
+                } else {
+                    shared
+                        .walls
+                        .child_settled(&frame.session, &frame.id, loader);
+                }
             }
             if let Err(failure) = shared
                 .sheets

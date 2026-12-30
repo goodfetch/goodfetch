@@ -19,8 +19,9 @@ use goodfetch_protocol::foxhound::fetch::{
     FETCH_KEPT_RESPONSES_URLS, FETCH_STRICT_HTTP, FETCH_TIER, FetchTier, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::frontier::CRAWL_KEEP_URL_FRAGMENT;
+use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::settings::{
-    SETTING_NOT_APPLICABLE, SettingNotApplicableDetails, SettingsLayer,
+    SESSION_SOURCE, SETTING_NOT_APPLICABLE, SettingNotApplicableDetails, SettingsLayer,
 };
 use serde_json::Value;
 
@@ -226,10 +227,31 @@ pub(crate) fn check_reopen_settings(
     let label_pools = goodfetch_session_pool::LabelPools::of(declared)?;
     check(settings, &label_settings)?;
     check_strict_http_label_sources(settings, &label_pools)?;
+    check_light_browser_login_pools(settings, &label_settings, &label_pools)?;
+    let label_sources = label_sources(&label_pools);
     match context {
-        Some(context) => FetchTiers::check(settings, &label_settings, context),
+        Some(context) => {
+            FetchTiers::check_with_label_sources(settings, &label_settings, &label_sources, context)
+        }
         None => FetchTiers::check_without_context(settings, &label_settings),
     }
+}
+
+/// Collects every non-null `session.source` and `session.pool.sources` entry
+/// declared on any Label in `label_pools`.
+pub(crate) fn label_sources(
+    label_pools: &goodfetch_session_pool::LabelPools,
+) -> Vec<goodfetch_protocol::settings::session_source::SessionSource> {
+    label_pools
+        .own_source_entries()
+        .flat_map(|entry| {
+            entry
+                .source
+                .into_iter()
+                .chain(entry.sources.iter())
+                .cloned()
+        })
+        .collect()
 }
 
 /// Refuses Label-scoped browser-backed `session.source` or
@@ -262,4 +284,152 @@ pub(crate) fn check_strict_http_label_sources(
         }
     }
     Ok(())
+}
+
+fn run_login_key(settings: &Resolved) -> Option<&'static str> {
+    if settings
+        .effective(&SESSION_POOL_SOURCES)
+        .is_some_and(|effective| {
+            effective
+                .value
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    {
+        return Some(SESSION_POOL_SOURCES.name);
+    }
+    settings
+        .effective(&SESSION_SOURCE)
+        .is_some_and(|effective| !effective.value.is_null())
+        .then_some(SESSION_SOURCE.name)
+}
+
+/// The setting key that gives `label`'s Session pool a login (Run-level
+/// `session.pool.sources`/`session.source`, or the Label's own
+/// `session.pool.sources`/`session.source`/`login`), if any.
+pub(crate) fn label_login_key<'a>(
+    settings: &Resolved,
+    label_pools: &'a goodfetch_session_pool::LabelPools,
+    label: &str,
+) -> Option<&'a str> {
+    match label_pools.pool(label) {
+        goodfetch_session_pool::PoolKey::Run => run_login_key(settings),
+        key @ goodfetch_session_pool::PoolKey::Label(_) => label_pools
+            .login(&key)
+            .map(|limit| limit.key.as_str())
+            .or_else(|| {
+                label_pools
+                    .inherits_run_source(&key)
+                    .then(|| run_login_key(settings))
+                    .flatten()
+            }),
+    }
+}
+
+/// Refuses forcing `fetch.tier: light_browser` on any scope (the Run or a
+/// declared Label) whose Session pool holds a login or Saved identity
+/// (`session.source`, `session.pool.sources`, or a Label's `login` step):
+/// Lightpanda opens a fresh session with `source: Some(None)` and carries no
+/// Session source or login state (ADRs 0020, 0035 and 0056; #1194).
+///
+/// # Errors
+///
+/// `setting_not_applicable` naming `fetch.tier`.
+pub(crate) fn check_light_browser_login_pools(
+    settings: &Resolved,
+    label_settings: &LabelSettings,
+    label_pools: &goodfetch_session_pool::LabelPools,
+) -> Result<(), CallError> {
+    let run_tier = FetchTiers::run_tier(settings);
+    let run_tier_layer = settings
+        .effective(&FETCH_TIER)
+        .map_or(SettingsLayer::Run, |effective| effective.layer);
+    if run_tier == RunTier::Forced(FetchTier::LightBrowser)
+        && let Some(login_key) = run_login_key(settings)
+    {
+        return Err(goodfetch_fetch_tier::forced_light_on_login_pool(
+            run_tier_layer,
+            None,
+            login_key,
+        ));
+    }
+    for (label, tier) in label_settings.tiers() {
+        let (effective_tier, layer) = match (&run_tier, tier) {
+            (RunTier::StrictHttp, _) => (RunTier::StrictHttp, run_tier_layer),
+            (_, SetTier::Unset) => (run_tier.clone(), run_tier_layer),
+            (_, SetTier::Auto) => (RunTier::Auto, SettingsLayer::Run),
+            (_, SetTier::Forced(tier)) => (RunTier::Forced(tier), SettingsLayer::Run),
+        };
+        if effective_tier == RunTier::Forced(FetchTier::LightBrowser)
+            && let Some(login_key) = label_login_key(settings, label_pools, label)
+        {
+            return Err(goodfetch_fetch_tier::forced_light_on_login_pool(
+                layer,
+                Some(label),
+                login_key,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_fetch_tier::LabelSettings;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_session_pool::LabelPools;
+    use serde_json::json;
+
+    use super::check_light_browser_login_pools;
+
+    /// A Label declaring a `login` step whose effective tier is forced
+    /// `light_browser` (inherited from the Run) is refused by
+    /// `check_light_browser_login_pools` with `setting_not_applicable` naming
+    /// `fetch.tier` (ADRs 0020 and 0056; #1194).
+    ///
+    /// Covers: `story:8-236`, `setting:fetch.tier`, `error:setting_not_applicable`
+    #[test]
+    fn label_with_login_step_inheriting_forced_light_browser_is_refused() {
+        let light_run = resolve(
+            &Layers {
+                run: Values::read(
+                    SettingsLayer::Run,
+                    json!({ "fetch": { "tier": "light_browser", "light_browser": true } })
+                        .as_object()
+                        .unwrap(),
+                    Product::Foxhound,
+                )
+                .unwrap(),
+                ..Layers::default()
+            },
+            Product::Foxhound,
+            Product::Foxhound,
+        )
+        .unwrap();
+        let pools = LabelPools::of(&BTreeMap::from([(
+            "account".to_owned(),
+            LabelDeclaration {
+                payload: None,
+                settings: json!({ "login": { "url": "https://shop.test/login" } })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            },
+        )]))
+        .unwrap();
+        let settings = LabelSettings::of(&BTreeMap::from([(
+            "account".to_owned(),
+            LabelDeclaration::default(),
+        )]))
+        .unwrap();
+        let err = check_light_browser_login_pools(&light_run, &settings, &pools).expect_err(
+            "Label with login step inheriting Run forced light_browser must be refused",
+        );
+        assert_eq!(err.code(), "setting_not_applicable", "{err}");
+    }
 }

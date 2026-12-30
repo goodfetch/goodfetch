@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 
 use crate::browser_run::BrowserRun;
 use goodfetch_engine::events::Events;
-use goodfetch_engine::governor::Permit;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Values;
 use goodfetch_engine::tasks::TaskStarter;
@@ -74,8 +73,13 @@ pub(super) struct Adopting {
     pub(super) open: Arc<Session>,
     /// Its driver and browser slot, closed on drop until handed to [`TakenIn`].
     pub(super) page: Unadopted,
-    /// Its admission of the governor's `browser_page` kind.
-    pub(super) admission: Permit,
+    /// Its admission of the governor's `browser_page` kind (owned or borrowed
+    /// from a [`HeldPlace`] during warm-up).
+    pub(super) admission: Arc<super::PageAdmission>,
+    /// The role this page is opening under (`Interactive`, `Pool`, or
+    /// `WarmUp`); popups opened by a `PageRole::WarmUp` tab are rejected and
+    /// closed before running.
+    pub(super) role: super::PageRole,
     /// The engine's event stream its events go on.
     pub(super) events: Events,
     /// Its response observer, when one is registered.
@@ -353,7 +357,7 @@ impl Sessions {
     /// to it; `closed` when its Session closed meanwhile.
     pub(super) async fn adopt(&self, adopting: Adopting) -> Result<PageId, CallError> {
         let adopted = self.take_in(adopting).await?;
-        Ok(self.finish_adopt(adopted).await)
+        Ok(self.finish_adopt(adopted, true).await)
     }
 
     /// Takes in the page `adopting` describes and commits it to its Session's
@@ -375,6 +379,7 @@ impl Sessions {
             open,
             page: unadopted,
             admission,
+            role,
             events: stream,
             observer,
             settings,
@@ -506,12 +511,16 @@ impl Sessions {
             identified: open.access_mode == crate::access_mode::AccessMode::Identified,
             always_logged_in: open.is_profile_directory || open.borrowed_source.is_some(),
             visibility,
-            admission: Arc::new(admission),
+            role,
+            admission,
             in_browser: Arc::new(in_browser),
             open_popups: super::new_popup_counter(),
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
             lend_teardown: open.lend.lend_teardown.clone(),
+            download_watchers: open.download_watchers.clone(),
+            own_download_watchers: open.own_download_watchers.clone(),
+            browser_disconnect: open.browser_disconnect.clone(),
             session_quarantine: Arc::clone(&open.lend.lend_quarantine),
             last_origin: Arc::new(crate::sync::Mutex::new(None)),
             trace_capture: open.trace_capture.clone(),
@@ -540,9 +549,10 @@ impl Sessions {
         })
     }
 
-    /// Completes popup registration and `SESSION_PAGE` announcement for a page
-    /// already committed by [`Self::take_in`].
-    pub(super) async fn finish_adopt(&self, adopted: Adopted) -> PageId {
+    /// Completes popup registration and (when `announce` is true)
+    /// `SESSION_PAGE` publication for a page already committed by
+    /// [`Self::take_in`].
+    pub(super) async fn finish_adopt(&self, adopted: Adopted, announce: bool) -> PageId {
         let Adopted {
             page,
             session,
@@ -554,7 +564,7 @@ impl Sessions {
         // the Sessions is held across the Session's frames' lock
         // (STYLE.md); a popup it opens finds its opener there.
         self.follow_popups(&session, &open, &driver).await;
-        if open.page_listeners.any() {
+        if announce && open.page_listeners.any() {
             let ev = PageOpened {
                 page_id: page.clone(),
                 session_id: session.clone(),
@@ -783,6 +793,14 @@ impl Sessions {
         else {
             return false;
         };
+        if opener.role == super::PageRole::WarmUp {
+            tracing::debug!(
+                session_id = %session.0,
+                opener_page_id = %opener_id.0,
+                "rejecting popup opened during session warm-up"
+            );
+            return false;
+        }
         let driver = opener.driver.attach_popup(attached);
         let Some(opener_owner) = self.page_owner(&opener_id) else {
             return false;
@@ -813,7 +831,8 @@ impl Sessions {
             .adopt(Adopting {
                 open,
                 page: Unadopted::new(driver, in_browser, run),
-                admission,
+                admission: Arc::new(super::PageAdmission::owned(admission)),
+                role: opener.role,
                 events: opener_owner.event_stream(),
                 observer: None,
                 settings: Values::default(),

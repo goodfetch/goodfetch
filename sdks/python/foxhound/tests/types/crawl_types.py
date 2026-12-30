@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.run import AsyncRun
     from goodfetch_collie_client.sequence import AsyncSequence, Sequence
     from goodfetch_foxhound import (
+        AbortedDiscoveryRequest,
         AsyncCrawl,
         AsyncCrawlContext,
         AsyncCrawlRun,
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
         Crawl,
         CrawlContext,
         Dataset,
+        DiscoveryClickRefusal,
+        EnqueuedLinksByClickingElements,
         Foxhound,
         Label,
     )
@@ -404,3 +407,57 @@ async def context_exposes_collie_page_and_excludes_non_context_members(
     _ = sync_ctx.send_request  # type: ignore[attr-defined]
     _ = sync_ctx.locator  # type: ignore[attr-defined]
     _ = sync_ctx.extend_timeout  # type: ignore[attr-defined]
+
+
+async def enqueues_links_by_clicking_elements_with_single_payload(
+    ctx: AsyncCrawlContext[None],
+    sync_ctx: CrawlContext[None],
+    listing: Label[None],
+    shelf: Label[Shelf],
+    book: Label[JSONObject],
+) -> None:
+    """`enqueue_links_by_clicking_elements` takes one Payload matching its Label."""
+    async_plain: EnqueuedLinksByClickingElements = (
+        await ctx.enqueue_links_by_clicking_elements(
+            ctx.page.locator("button"),
+            listing,
+            include=["/item/*"],
+            limit=5,
+            priority=1,
+        )
+    )
+    assert_type(async_plain, "EnqueuedLinksByClickingElements")
+    async_model = await ctx.enqueue_links_by_clicking_elements(
+        ctx.page.locator("button"), shelf, Shelf(number=1)
+    )
+    assert_type(async_model, "EnqueuedLinksByClickingElements")
+    async_json = await ctx.enqueue_links_by_clicking_elements(
+        ctx.page.locator("button"), book, {"isbn": "1"}
+    )
+    assert_type(async_json, "EnqueuedLinksByClickingElements")
+
+    sync_plain = sync_ctx.enqueue_links_by_clicking_elements(
+        sync_ctx.page.locator("button"), listing
+    )
+    assert_type(sync_plain, "EnqueuedLinksByClickingElements")
+    sync_model = sync_ctx.enqueue_links_by_clicking_elements(
+        sync_ctx.page.locator("button"), shelf, Shelf(number=2), exclude=["/out"]
+    )
+    assert_type(sync_model, "EnqueuedLinksByClickingElements")
+    sync_json = sync_ctx.enqueue_links_by_clicking_elements(
+        sync_ctx.page.locator("button"), book, {"isbn": "2"}
+    )
+    assert_type(sync_json, "EnqueuedLinksByClickingElements")
+
+    aborted: list[AbortedDiscoveryRequest] | None = async_plain.aborted
+    refused: list[DiscoveryClickRefusal] | None = sync_plain.refused
+    del aborted, refused
+
+    btn = ctx.page.locator("button")
+    sync_btn = sync_ctx.page.locator("button")
+    await ctx.enqueue_links_by_clicking_elements(btn, shelf)  # type: ignore[arg-type]
+    await ctx.enqueue_links_by_clicking_elements(btn, shelf, {"number": 1})  # type: ignore[arg-type]
+    await ctx.enqueue_links_by_clicking_elements(btn, listing, Shelf(number=1))  # type: ignore[misc]
+    sync_ctx.enqueue_links_by_clicking_elements(sync_btn, shelf)  # type: ignore[arg-type]
+    sync_ctx.enqueue_links_by_clicking_elements(sync_btn, shelf, {"number": 1})  # type: ignore[arg-type]
+    sync_ctx.enqueue_links_by_clicking_elements(sync_btn, listing, Shelf(number=1))  # type: ignore[misc]

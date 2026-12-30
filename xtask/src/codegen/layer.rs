@@ -63,7 +63,7 @@ pub(super) struct Operation {
     pub(super) name: String,
     product: Product,
     pub(super) description: String,
-    class: Class,
+    pub(super) class: Class,
     pub(super) kind: Kind,
     pub(super) params: TypeName,
     pub(super) result: TypeName,

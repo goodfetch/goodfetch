@@ -11,7 +11,7 @@ product = "collie"
 
 [suite]
 name = "page"
-version = "53"
+version = "54"
 
 [[capability]]
 name = "sessions.default"
@@ -421,6 +421,14 @@ covers = ["story:5-16", "operation:locator.evaluate_all"]
 id = "playwright-selector-engines-and-extensions-fail-with-selector-invalid"
 covers = ["story:5-13", "error:selector_invalid", "operation:locator.click", "operation:locator.evaluate_all"]
 
+[[capability.case]]
+id = "closed-shadow-roots-match-click-and-strict-count-without-exposing-shadow-root"
+covers = ["story:5-17", "operation:locator.click", "operation:locator.count", "operation:locator.is_visible", "operation:locator.evaluate_all", "operation:locator.aria_snapshot", "operation:page.aria_snapshot", "error:target_not_unique"]
+
+[[capability.case]]
+id = "locator-evaluate-reaches-closed-shadow-roots-in-either-world"
+covers = ["story:5-17", "operation:locator.evaluate", "error:target_not_unique", "error:page_value_invalid", "error:page_function_failed"]
+
 [[capability]]
 name = "locators.questions"
 
@@ -454,6 +462,45 @@ covers = ["story:5-36", "operation:run.upload_file", "operation:locator.set_inpu
 [[capability.case]]
 id = "file-chooser-event-intercepts-dialog-and-set-files-sets-chosen-files"
 covers = ["story:5-36", "operation:page.on", "event:page.file_chooser", "operation:file_chooser.set_files", "operation:run.upload_file", "error:target_unsupported"]
+
+[[capability]]
+name = "locators.reads"
+
+[[capability.case]]
+id = "getters-and-all-reads-answer-200-cell-table-in-one-round-trip-and-absent-attribute-is-null"
+covers = [
+  "story:5-32",
+  "story:5-33",
+  "operation:locator.text_content",
+  "operation:locator.inner_text",
+  "operation:locator.inner_html",
+  "operation:locator.input_value",
+  "operation:locator.get_attribute",
+  "operation:locator.bounding_box",
+  "operation:locator.is_enabled",
+  "operation:locator.is_disabled",
+  "operation:locator.is_checked",
+  "operation:locator.is_editable",
+  "operation:locator.all_text_contents",
+  "operation:locator.all_inner_texts",
+  "operation:locator.is_visible",
+  "operation:locator.is_hidden",
+  "operation:locator.count",
+  "error:target_unsupported",
+  "error:target_not_unique",
+]
+
+[[capability.case]]
+id = "virtualized-list-read-returns-only-rendered-rows-without-scrolling"
+covers = [
+  "story:5-32",
+  "story:5-33",
+  "operation:locator.all_text_contents",
+  "operation:locator.all_inner_texts",
+  "operation:locator.count",
+  "operation:locator.get_attribute",
+  "operation:locator.bounding_box",
+]
 
 [[capability]]
 name = "routes"
@@ -591,6 +638,10 @@ covers = ["story:5-48", "operation:page.on", "event:page.request"]
 [[capability.case]]
 id = "a-pages-events-go-only-to-the-call-that-listens-never-the-event-stream"
 covers = ["operation:page.on", "operation:events.subscribe", "event:page.request"]
+
+[[capability.case]]
+id = "download-and-file-chooser-events-deliver-their-handles-and-save-as-writes-whole"
+covers = ["story:5-37", "story:5-48", "operation:page.on", "event:page.download", "event:page.file_chooser", "operation:run.downloads", "operation:download.save_as"]
 
 [[capability]]
 name = "bodies"
@@ -1017,3 +1068,14 @@ covers = ["story:6-60", "setting:provenance.log", "operation:run.start", "operat
 [[capability.case]]
 id = "a-recorded-request-inside-an-effect-body-marks-the-effect-sent-just-like-a-live-run"
 covers = ["story:6-52", "operation:run.start", "operation:effect.open", "operation:effect.close", "operation:page.goto", "operation:page.request", "operation:run.finish"]
+
+[[capability]]
+name = "page_files.lent_downloads"
+
+[[capability.case]]
+id = "a-download-started-on-a-lent-page-is-kept-with-the-run-and-saved-whole-after-close"
+covers = ["story:6-21", "operation:page.lend", "operation:download.save_as", "event:page.download"]
+
+[[capability.case]]
+id = "a-lent-pages-download-is-deleted-with-the-run-on-discard"
+covers = ["story:6-21", "operation:page.lend", "operation:download.save_as", "operation:run.discard", "event:page.download"]

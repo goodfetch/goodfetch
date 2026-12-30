@@ -739,7 +739,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 196] = [
+    const COLLIE: [&str; 211] = [
         "document.convert",
         "connection.set_log_level",
         "daemon.status",
@@ -797,6 +797,18 @@ mod tests {
         "locator.is_visible",
         "locator.is_hidden",
         "locator.count",
+        "locator.text_content",
+        "locator.inner_text",
+        "locator.inner_html",
+        "locator.input_value",
+        "locator.get_attribute",
+        "locator.bounding_box",
+        "locator.is_enabled",
+        "locator.is_disabled",
+        "locator.is_checked",
+        "locator.is_editable",
+        "locator.all_text_contents",
+        "locator.all_inner_texts",
         "locator.aria_snapshot",
         "page.keyboard.down",
         "page.keyboard.up",
@@ -824,10 +836,12 @@ mod tests {
         "page.on_dialog",
         "dialog.accept",
         "dialog.dismiss",
+        "page.add_locator_handler",
         "session.on",
         "session.pages",
         "page.close",
         "page.evaluate",
+        "locator.evaluate",
         "locator.evaluate_all",
         "locator.scroll_collect",
         "page.add_init_script",
@@ -904,6 +918,7 @@ mod tests {
         "effect.open",
         "effect.close",
         "download.save_as",
+        "run.downloads",
         "audit.export",
         "audit.verify",
         "sample.echo",

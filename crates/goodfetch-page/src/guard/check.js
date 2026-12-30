@@ -13,10 +13,11 @@
 // `force` skips actionability checks and interception arming while keeping
 // uniqueness and target-kind validation (ADRs 0023 and 0085). A locator wait
 // (ADR 0080) passes a state for `action` instead, `attached`, `detached`,
-// `visible` or `hidden`, or `count` with its `min` and `max`, and the check
-// only observes the matches until they are in it. Non-waiting questions
-// (`is_visible`, `is_hidden`, `count_now`) answer immediately without waiting. CDP sends
-// this one function, so its helpers live inside it.
+// `visible`, `hidden`, `all_hidden`, `enabled`, or `count` with its `min` and
+// `max`, and the check only observes the matches until they are in it.
+// Non-waiting questions (`is_visible`, `is_hidden`, `any_visible`, `count_now`)
+// answer immediately without waiting. CDP sends this one function, so its
+// helpers live inside it.
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 async function check(
   {
@@ -37,16 +38,34 @@ async function check(
     file_count,
     expected_identity,
     fast_miss,
+    locator_handlers,
   },
   resolveLocator,
+  bail,
 ) {
   const world = globalThis;
   // The arm's key, in the guard's world's own registry, which no page sees.
   const ARM = Symbol.for("goodfetch.guard.arm");
   // The locator waits' states and non-waiting questions, whose checks arm
   // nothing and leave a gesture's arm in place.
-  const WAITS = ["attached", "detached", "visible", "hidden", "count"];
-  const QUESTIONS = ["is_visible", "is_hidden", "count_now", "describe_matches"];
+  const WAITS = [
+    "attached",
+    "detached",
+    "visible",
+    "hidden",
+    "all_hidden",
+    "enabled",
+    "count",
+    "capture",
+  ];
+  const QUESTIONS = [
+    "is_visible",
+    "is_hidden",
+    "any_visible",
+    "count_now",
+    "describe_matches",
+    "collect_eval",
+  ];
   // An arm a cancelled call left behind never outlives the next check.
   if (!WAITS.includes(action) && !QUESTIONS.includes(action)) world[ARM]?.disarm();
   const end = performance.now() + slice;
@@ -165,6 +184,12 @@ async function check(
     if (step !== "stable") stable = null;
     return { state: "waiting", step, observed };
   };
+  const notUnique = (list) => ({
+    ...waiting("unique", `${list.length} elements match`),
+    matches: list,
+  });
+  const notVis = (el) => waiting("visible", `${describe(el)} is not visible`);
+  const isDis = (el) => waiting("enabled", `${describe(el)} is disabled`);
   const observeStability = (element, box, identity) => {
     const at = boxKey(box);
     const now = performance.now();
@@ -201,6 +226,23 @@ async function check(
     accepts,
     found: describe(foundElement),
   });
+  const storeEval = (v) => {
+    const k = Symbol.for("goodfetch.guard.evalTargets");
+    const s = Symbol.for("goodfetch.guard.evalSeq");
+    const id = (world[s] ?? 0) + 1;
+    world[s] = id;
+    const m = (world[k] ??= new Map());
+    // Cap live eval handles and expire stale entries so cancelled or timed-out
+    // captures never retain detached DOM trees until navigation (STYLE.md).
+    while (m.size >= 64) {
+      const oldest = m.entries().next().value;
+      if (!oldest) break;
+      clearTimeout(oldest[1].t);
+      m.delete(oldest[0]);
+    }
+    m.set(id, { v, t: setTimeout(() => m.delete(id), 3e4) });
+    return id;
+  };
   // A locator wait's state, which acts on nothing.
   const reached = (found) => {
     const count = found.length;
@@ -212,7 +254,18 @@ async function check(
     if (action === "detached") {
       return count === 0 ? { state: "ready" } : waiting("detached", `${count} elements match`);
     }
-    if (count > 1) return { ...waiting("unique", `${count} elements match`), matches: found };
+    if (action === "capture") {
+      if (count > 1) return notUnique(found);
+      if (count === 0) return waiting("attached", "no element matches");
+      return { state: "captured", eval_handle: storeEval(found[0]) };
+    }
+    if (action === "all_hidden") {
+      const visible = found.find(shown);
+      return visible === undefined
+        ? { state: "ready" }
+        : waiting("hidden", `${describe(visible)} is visible`);
+    }
+    if (count > 1) return notUnique(found);
     const element = found[0];
     if (action === "hidden") {
       return element === undefined || !shown(element)
@@ -220,13 +273,25 @@ async function check(
         : waiting("hidden", `${describe(element)} is visible`);
     }
     if (element === undefined) return waiting("attached", "no element matches");
-    if (action === "visible" && !shown(element))
-      return waiting("visible", `${describe(element)} is not visible`);
+    if (action === "visible" && !shown(element)) return notVis(element);
+    if (action === "enabled") {
+      const control = retargetLabel(element);
+      if (disabled(control)) return isDis(control);
+    }
     return { state: "ready" };
   };
   const observe = () => {
     let found;
     try {
+      // A visible overlay of a locator handler interrupts an action first.
+      if (!WAITS.includes(action) && !QUESTIONS.includes(action))
+        for (const [index, h] of (locator_handlers ?? []).entries())
+          if (
+            resolveLocator(document, h.selector, h.steps, shown, h.by, test_id_attribute).some(
+              shown,
+            )
+          )
+            return { state: "handler", index };
       found = query();
     } catch (error) {
       return {
@@ -235,20 +300,23 @@ async function check(
         message: String(error?.message ?? error),
       };
     }
+    if (bail && bail()) {
+      return waiting("stable", "DOM mutated");
+    }
     if (WAITS.includes(action)) return reached(found);
     if (action === "count_now") {
       return { state: "count", count: found.length };
     }
-    if (action === "describe_matches") {
-      return { ...waiting("unique", `${found.length} elements match`), matches: found };
+    if (action === "collect_eval") {
+      if (found.length === 0) return { state: "captured_all", eval_handle: 0, count: 0 };
+      return { state: "captured_all", eval_handle: storeEval(found), count: found.length };
+    }
+    if (action === "describe_matches") return notUnique(found);
+    if (action === "any_visible") {
+      return { state: "answer", value: found.some(shown) };
     }
     if (QUESTIONS.includes(action)) {
-      if (found.length > 1) {
-        return {
-          ...waiting("unique", `${found.length} elements match`),
-          matches: found,
-        };
-      }
+      if (found.length > 1) return notUnique(found);
       const visible = found.length === 1 && shown(found[0]);
       return { state: "answer", value: action === "is_visible" ? visible : !visible };
     }
@@ -257,7 +325,7 @@ async function check(
       const last = found.at(-1);
       if (!shown(last)) {
         settle = null;
-        return waiting("visible", `${describe(last)} is not visible`);
+        return notVis(last);
       }
       // Scroll only once the same element has stayed the last match for two
       // frames, so IntersectionObserver sees newly appended items push any
@@ -270,11 +338,7 @@ async function check(
       scrollAlign(last, "start", "nearest");
       return { state: "scrolled" };
     }
-    if (found.length > 1)
-      return {
-        ...waiting("unique", `${found.length} elements match`),
-        matches: found,
-      };
+    if (found.length > 1) return notUnique(found);
     const element = found[0];
     const control = retargetLabel(element);
 
@@ -339,9 +403,7 @@ async function check(
       return { state: "done" };
     }
     if (action === "select_text") {
-      if (!force && !shown(control)) {
-        return waiting("visible", `${describe(control)} is not visible`);
-      }
+      if (!force && !shown(control)) return notVis(control);
       if (control.localName === "input" || control.localName === "textarea") {
         control.focus();
         control.select();
@@ -351,19 +413,13 @@ async function check(
       return { state: "done" };
     }
     if (action === "set_input_files") {
-      if (!force && disabled(control)) {
-        return waiting("enabled", `${describe(control)} is disabled`);
-      }
+      if (!force && disabled(control)) return isDis(control);
       world[Symbol.for("goodfetch.guard.fileInput")] = control;
       return { state: "file_input_ready" };
     }
     if (action === "select_option") {
-      if (!force && !shown(control)) {
-        return waiting("visible", `${describe(control)} is not visible`);
-      }
-      if (!force && disabled(control)) {
-        return waiting("enabled", `${describe(control)} is disabled`);
-      }
+      if (!force && !shown(control)) return notVis(control);
+      if (!force && disabled(control)) return isDis(control);
       const opts = [...control.options];
       const matched = [];
       for (const wanted of options ?? []) {
@@ -412,8 +468,8 @@ async function check(
     ) {
       const target = action === "fill" || action === "clear" ? control : element;
       if (!force) {
-        if (!shown(target)) return waiting("visible", `${describe(target)} is not visible`);
-        if (disabled(control)) return waiting("enabled", `${describe(control)} is disabled`);
+        if (!shown(target)) return notVis(target);
+        if (disabled(control)) return isDis(control);
         if ((action === "fill" || action === "clear") && !editable(target)) {
           return waiting("editable", `${describe(target)} is not editable`);
         }
@@ -443,12 +499,12 @@ async function check(
     // Pointer actions: `pointer`, `tap`, `hover`, `check`, `uncheck`,
     // `drag_source`, `drag_target`.
     if (!force) {
-      if (!shown(element)) return waiting("visible", `${describe(element)} is not visible`);
+      if (!shown(element)) return notVis(element);
       if (
         (action === "pointer" || action === "tap" || action === "check" || action === "uncheck") &&
         disabled(control)
       ) {
-        return waiting("enabled", `${describe(control)} is disabled`);
+        return isDis(control);
       }
     }
     if (
@@ -653,6 +709,7 @@ async function check(
     if (
       seen.state !== "waiting" ||
       (fast_miss && seen.step === "attached") ||
+      (bail && bail()) ||
       performance.now() >= end
     ) {
       // The matches are described once, for the answer, never each frame.

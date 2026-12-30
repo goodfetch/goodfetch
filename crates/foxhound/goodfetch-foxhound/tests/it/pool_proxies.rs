@@ -1,15 +1,22 @@
-//! Session pool cases with proxies (spec #600's story 235; ADRs 0093 and
-//! 0117), on Foxhound's executable against the Proving ground's forward
-//! proxies and Chrome for Testing: a Run's `proxy.provider` and
-//! `proxy.kind` apply to every Session its pools open, the Run's pool's,
-//! a Label's own pool's and a retired Session's replacement alike, so one
-//! crawl presents one identity policy; and a Label setting a `proxy.*` key
-//! fails the crawl's start with `setting_not_applicable` naming the key,
-//! the Proving ground receiving nothing.
+//! Session pool cases with proxies, Access modes, `stealth.*` settings,
+//! and Saved identities (spec #600's stories 235 and 236; ADRs 0035, 0093
+//! and 0117), on Foxhound's executable against the Proving ground's forward
+//! proxies and Chrome for Testing: a Run's `proxy.provider`, `proxy.kind`,
+//! `browser.access_mode` and `stealth.*` apply to every Session its pools
+//! open, the Run's pool's, a Label's own pool's and a retired Session's
+//! replacement alike, so one crawl presents one identity policy; a Label
+//! setting any of them fails the crawl's start with `setting_not_applicable`
+//! naming the key, the Proving ground receiving nothing; and a Saved
+//! identity in a crawl pool keeps its Identity profile and proxy binding
+//! across age and use retirements and refuses contradicting settings with
+//! `saved_identity_mismatch`.
 
 use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::time::Duration;
+
+#[cfg(unix)]
+mod saved_identity;
 
 #[cfg(unix)]
 use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, browser_cache};
@@ -246,6 +253,110 @@ fn a_label_setting_a_proxy_key_fails_the_start(#[case] label: Value, #[case] key
     assert_eq!(
         refusal,
         (json!(["setting_not_applicable", key]), Vec::<String>::new())
+    );
+}
+
+/// A Label that sets `browser.access_mode`, any `stealth.*` key, or any
+/// `identified.*` key fails the crawl's start with `setting_not_applicable`
+/// naming the key, before the Run begins: a Run's Access mode and stealth
+/// catalog apply to every Session of its pools, so one crawl presents one
+/// identity policy (ADRs 0093 and 0117; #1194).
+///
+/// Covers: `story:8-236`, `error:setting_not_applicable`
+#[rstest]
+/// Covers: `setting:browser.access_mode`
+#[case::access_mode(json!({ "browser": { "access_mode": "stealth" } }), "browser.access_mode")]
+/// Covers: `setting:stealth.fingerprint_method`
+#[case::fingerprint_method(json!({ "stealth": { "fingerprint_method": "basic" } }), "stealth.fingerprint_method")]
+/// Covers: `setting:stealth.generated_identity`
+#[case::generated_identity(json!({ "stealth": { "generated_identity": false } }), "stealth.generated_identity")]
+/// Covers: `setting:stealth.identity.os`
+#[case::identity_os(json!({ "stealth": { "identity": { "os": ["windows"] } } }), "stealth.identity.os")]
+/// Covers: `setting:stealth.identity.device`
+#[case::identity_device(json!({ "stealth": { "identity": { "device": ["desktop"] } } }), "stealth.identity.device")]
+/// Covers: `setting:stealth.identity.brand`
+#[case::identity_brand(json!({ "stealth": { "identity": { "brand": ["edge"] } } }), "stealth.identity.brand")]
+/// Covers: `setting:stealth.human_input`
+#[case::human_input(json!({ "stealth": { "human_input": false } }), "stealth.human_input")]
+/// Covers: `setting:stealth.allow_runtime`
+#[case::allow_runtime(json!({ "stealth": { "allow_runtime": true } }), "stealth.allow_runtime")]
+/// Covers: `setting:stealth.chromium_build`
+#[case::chromium_build(json!({ "stealth": { "chromium_build": "goodfetch" } }), "stealth.chromium_build")]
+/// Covers: `setting:identified.signing_key`
+#[case::signing_key(json!({ "identified": { "signing_key": "env:BOT_KEY" } }), "identified.signing_key")]
+/// Covers: `setting:identified.signature_agent`
+#[case::signature_agent(json!({ "identified": { "signature_agent": "https://bot.example" } }), "identified.signature_agent")]
+/// Covers: `setting:identified.signature_profile`
+#[case::signature_profile(json!({ "identified": { "signature_profile": "cloudflare" } }), "identified.signature_profile")]
+#[case::proxy_null(json!({ "proxy": null }), "proxy")]
+#[case::stealth_null(json!({ "stealth": null }), "stealth")]
+#[case::identified_null(json!({ "identified": null }), "identified")]
+fn a_label_setting_an_access_mode_or_stealth_key_fails_the_start(
+    #[case] label: Value,
+    #[case] key: &str,
+) {
+    let refusal = refused_start(&json!({}), &label);
+
+    assert_eq!(
+        refusal,
+        (json!(["setting_not_applicable", key]), Vec::<String>::new())
+    );
+}
+
+/// A non-array object on a Label's `session.pool.sources` fails `crawl.start`
+/// with `setting_invalid` naming `session.pool.sources` before sending any
+/// request (N4).
+///
+/// Covers: `story:8-236`, `setting:session.pool.sources`, `error:setting_invalid`
+#[test]
+fn a_label_setting_non_array_object_pool_sources_fails_with_setting_invalid() {
+    let refusal = refused_start(
+        &json!({}),
+        &json!({ "session": { "pool": { "sources": { "bad": 1 } } } }),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            json!(["setting_invalid", "session.pool.sources"]),
+            Vec::<String>::new()
+        )
+    );
+}
+
+/// A Run in `browser.access_mode: "identified"` refuses a Label carrying an
+/// identity-bearing `session.source` (`state_file`) at `crawl.start` before
+/// any request is sent (N3).
+///
+/// Covers: `story:8-236`, `setting:browser.access_mode`, `setting:session.source`,
+/// `error:setting_not_applicable`
+#[test]
+fn identified_run_refuses_label_state_file_source_at_crawl_start() {
+    let refusal = refused_start(
+        &json!({
+            "browser": { "access_mode": "identified" },
+            "identified": {
+                "signing_key": "env:BOT_KEY",
+                "signature_agent": "https://bot.example",
+            },
+        }),
+        &json!({
+            "session": {
+                "source": {
+                    "kind": "state_file",
+                    "path": "/tmp/state.json",
+                    "domains": ["example.com"],
+                }
+            }
+        }),
+    );
+
+    assert_eq!(
+        refusal,
+        (
+            json!(["setting_not_applicable", "browser.access_mode"]),
+            Vec::<String>::new()
+        )
     );
 }
 

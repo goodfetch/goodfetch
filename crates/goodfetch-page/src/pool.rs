@@ -74,7 +74,7 @@ use crate::cdp::borrowed::CdpUrl;
 use crate::cdp::carried::Carried;
 use crate::cdp::driver::{
     Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, Lost, Origins, PageDriver,
-    SessionDriver, SessionEgress, Visibility,
+    SessionDownloads, SessionDriver, SessionEgress, Visibility,
 };
 use crate::cdp::launch::{LaunchMode, Launcher, LocalBrowserConfig, Window};
 use crate::egress_relay::application_settings::ApplicationSettings;
@@ -334,6 +334,17 @@ fn lock<T>(mutex: &SyncMutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Pool {
+    /// Per-Session download retention configuration bound to this pool's Run.
+    pub(crate) fn session_downloads(&self) -> SessionDownloads {
+        let run = &self.shared.run;
+        SessionDownloads {
+            run_files: run.files.clone(),
+            run_id: run.identity.id().clone(),
+            tasks: run.identity.clone(),
+            staging_dir: run.files.downloads_staging_dir(),
+        }
+    }
+
     /// The browser pool of `run`, whose browsers `launcher` starts from the
     /// Browser cache of `home` and the builds `pins` names, and where each
     /// of its browsers that quits or crashes goes, out of service already.
@@ -1847,6 +1858,15 @@ impl Seat {
         }
     }
 
+    /// Whether [`Self::release_provider_permit`] disconnects this Seat's
+    /// Borrowed browser connection when the Session closes (`cdp_url`).
+    pub(crate) fn closes_connection_on_session_end(&self) -> bool {
+        self.shared
+            .borrowed
+            .as_ref()
+            .is_some_and(|browser| browser.closes_on_session_end())
+    }
+
     /// Canonical key of the single browser instance reached by this Seat's
     /// `cdp_url` connection, when its WebSocket path targets `/devtools/browser/<id>`.
     pub(crate) fn reached_browser_key(&self) -> Option<&str> {
@@ -2388,12 +2408,15 @@ impl SeatShared {
             (self.window, self.mode),
             evacuator,
         );
-        let driver = Arc::new(SessionDriver::new(
-            Behind::Launched(browser),
-            self.egress.clone(),
-            self.emulation.clone(),
-            None,
-        ));
+        let driver = Arc::new(
+            SessionDriver::new(
+                Behind::Launched(browser),
+                self.egress.clone(),
+                self.emulation.clone(),
+                None,
+            )
+            .with_downloads(self.pool.session_downloads()),
+        );
         let mut seating = SeatingGuard::arm(
             self.pool.clone(),
             number,

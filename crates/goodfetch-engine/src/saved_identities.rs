@@ -50,6 +50,10 @@ use crate::sqlite_store::{
 use crate::stored_time::StoredTime;
 use crate::tasks::{ActorStopped, TaskOwner};
 
+mod sweep;
+
+pub use sweep::record_expired_deletions;
+
 /// The Saved identity store's format (ADR 0098): a shared store per Product
 /// major that records the lowest minor of its major that can use it.
 pub const SAVED_IDENTITY_STORE: Format = Format {
@@ -370,6 +374,29 @@ pub struct CookieExpiryEntry {
     pub earliest_expiry: SystemTime,
 }
 
+/// Active-use lease keeping a Saved identity pinned while a live Session is
+/// using it so neither the background expiry sweep nor on-demand store reads
+/// expire or clear the identity's Response cache partition mid-Session
+/// (ADR 0035; #1047).
+#[derive(Debug)]
+pub struct SavedIdentityPin {
+    pins: Arc<crate::sync::Mutex<BTreeMap<String, usize>>>,
+    name: String,
+}
+
+impl Drop for SavedIdentityPin {
+    fn drop(&mut self) {
+        if let Some(mut pins) = self.pins.lock_on_drop()
+            && let Some(count) = pins.get_mut(&self.name)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pins.remove(&self.name);
+            }
+        }
+    }
+}
+
 /// The per-user, per-major Saved identity store as one engine opens it.
 #[derive(Clone, Debug)]
 pub struct SavedIdentityStore {
@@ -377,6 +404,7 @@ pub struct SavedIdentityStore {
     changed: Arc<watch::Sender<u64>>,
     owner: Arc<TaskOwner>,
     response_cache: Option<(ResponseCache, String)>,
+    active_pins: Arc<crate::sync::Mutex<BTreeMap<String, usize>>>,
 }
 
 impl SavedIdentityStore {
@@ -406,7 +434,55 @@ impl SavedIdentityStore {
             changed: Arc::new(watch::Sender::new(0)),
             owner,
             response_cache: None,
+            active_pins: Arc::new(crate::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Acquires an active-use pin for Saved identity `name` until the returned
+    /// [`SavedIdentityPin`] drops. Pinned identities are never pruned for
+    /// inactivity.
+    #[must_use]
+    pub fn pin(&self, name: &str) -> SavedIdentityPin {
+        pin_name(&self.active_pins, name)
+    }
+
+    /// Names of Saved identities currently pinned by live Sessions.
+    fn pinned_names(&self) -> BTreeSet<String> {
+        snapshot_pinned(&self.active_pins)
+    }
+
+    /// Updates `last_used_at = now` for Saved identity `name` if the store and
+    /// row still exist (without creating `saved-identities.sqlite` when absent).
+    /// Called when an active Session using `name` closes so its inactivity
+    /// clock starts when the Session finishes rather than when it opened.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, lock, or format failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe once the write is queued: dropping the future may still
+    /// commit the updated `last_used_at`.
+    pub async fn touch_last_used(&self, name: String, now: SystemTime) -> Result<(), StoreError> {
+        if !self.exists(&name).await? {
+            return Ok(());
+        }
+        self.store
+            .write(Some(()), move |file, connection| {
+                let _lock = file.lock_exclusive()?;
+                file.in_transaction(connection, Transaction::Write, |connection| {
+                    connection
+                        .prepare_cached(
+                            "UPDATE saved_identities SET last_used_at = ?2 WHERE name = ?1",
+                        )?
+                        .execute(params![name.as_str(), StoredTime(now)])?;
+                    Ok(())
+                })?;
+                file.restrict_permissions();
+                Ok(())
+            })
+            .await
     }
 
     /// Attaches the engine's settings so SQLite busy timeouts derive from
@@ -588,24 +664,27 @@ impl SavedIdentityStore {
         let Some(max_age) = max_unused_age else {
             return Ok(Vec::new());
         };
+        let pinned_read = self.pinned_names();
         let expired = self
             .store
             .read(Some(Vec::new()), move |file, connection| {
                 file.in_transaction(connection, Transaction::Read, |connection| {
-                    find_expired_names(connection, now, max_age)
+                    find_expired_names(connection, now, max_age, &pinned_read)
                 })
             })
             .await?;
         if expired.is_empty() {
             return Ok(Vec::new());
         }
+        let active_pins = Arc::clone(&self.active_pins);
         let deleted = self
             .store
-            .write(None, move |file, connection| {
+            .write(Some(Vec::new()), move |file, connection| {
                 let _lock = file.lock_exclusive()?;
                 let deleted =
                     file.in_transaction(connection, Transaction::Write, |connection| {
-                        let names = find_expired_names(connection, now, max_age)?;
+                        let pinned = snapshot_pinned(&active_pins);
+                        let names = find_expired_names(connection, now, max_age, &pinned)?;
                         let mut stmt = connection
                             .prepare_cached("DELETE FROM saved_identities WHERE name = ?1")?;
                         let mut notif_stmt = connection.prepare_cached(
@@ -716,8 +795,60 @@ impl SavedIdentityStore {
             return Ok((None, expired));
         }
         let loaded = self
-            .store
-            .write(None, move |file, connection| {
+            .touch_and_load(name, now, max_unused_age, |sealed, _| sealed)
+            .await?;
+        Ok((loaded, expired))
+    }
+
+    /// Loads the encrypted row for `name` for Session reuse: prunes unpinned
+    /// expired entries first (so an already-expired `name` is never
+    /// resurrected), updates `last_used_at = now`, and atomically acquires an
+    /// active-use [`SavedIdentityPin`] under the store's writer lock so a
+    /// concurrent expiry sweep cannot delete `name` or clear its Response cache
+    /// partition while the Session is open (ADR 0035; #1047).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] on SQLite, lock, format, or metadata failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe during [`Self::prune_expired`] or the `last_used_at`
+    /// update: dropping the future may still commit pruning or the timestamp
+    /// refresh (the returned pin drops cleanly if the future is dropped).
+    pub async fn load_sealed_for_session(
+        &self,
+        name: String,
+        now: SystemTime,
+        max_unused_age: Option<Duration>,
+    ) -> Result<(Option<(SealedSavedIdentity, SavedIdentityPin)>, Vec<String>), StoreError> {
+        let expired = self.prune_expired(now, max_unused_age).await?;
+        if !self.exists(&name).await? {
+            return Ok((None, expired));
+        }
+        let active_pins = Arc::clone(&self.active_pins);
+        let loaded = self
+            .touch_and_load(name, now, max_unused_age, move |sealed, name| {
+                let pin = pin_name(&active_pins, name);
+                (sealed, pin)
+            })
+            .await?;
+        Ok((loaded, expired))
+    }
+
+    async fn touch_and_load<T, F>(
+        &self,
+        name: String,
+        now: SystemTime,
+        max_unused_age: Option<Duration>,
+        map_loaded: F,
+    ) -> Result<Option<T>, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(SealedSavedIdentity, &str) -> T + Send + 'static,
+    {
+        self.store
+            .write(Some(None), move |file, connection| {
                 let _lock = file.lock_exclusive()?;
                 let loaded = file.in_transaction(connection, Transaction::Write, |connection| {
                     let updated = connection
@@ -731,14 +862,15 @@ impl SavedIdentityStore {
                     let mut stmt = connection.prepare_cached(&format!(
                         "SELECT {COLUMNS} FROM saved_identities WHERE name = ?1"
                     ))?;
-                    stmt.query_row([name.as_str()], |row| decode_sealed(row, max_unused_age))
-                        .optional()
+                    let sealed = stmt
+                        .query_row([name.as_str()], |row| decode_sealed(row, max_unused_age))
+                        .optional()?;
+                    Ok(sealed.map(|row| map_loaded(row, &name)))
                 })?;
                 file.restrict_permissions();
                 Ok(loaded)
             })
-            .await?;
-        Ok((loaded, expired))
+            .await
     }
 
     async fn exists(&self, name: &str) -> Result<bool, StoreError> {
@@ -852,6 +984,7 @@ impl SavedIdentityStore {
         max_unused_age: Option<Duration>,
         exclude_notified: bool,
     ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
+        let pinned = self.pinned_names();
         self.store
             .read(Some(Vec::new()), move |file, connection| {
                 file.in_transaction(connection, Transaction::Read, |connection| {
@@ -887,7 +1020,8 @@ impl SavedIdentityStore {
                     let mut entries = Vec::new();
                     for item in rows {
                         let (name, domain_expiries, last_used_at) = item?;
-                        if let Some(max_age) = max_unused_age
+                        if !pinned.contains(&name)
+                            && let Some(max_age) = max_unused_age
                             && now
                                 .duration_since(last_used_at)
                                 .is_ok_and(|elapsed| elapsed >= max_age)
@@ -1189,10 +1323,30 @@ fn same_stored_time(stored: StoredTime, candidate: SystemTime) -> bool {
         == goodfetch_protocol::point_in_time::to_rfc3339(candidate).ok()
 }
 
+fn pin_name(
+    pins: &Arc<crate::sync::Mutex<BTreeMap<String, usize>>>,
+    name: &str,
+) -> SavedIdentityPin {
+    *pins.lock().entry(name.to_owned()).or_insert(0) += 1;
+    SavedIdentityPin {
+        pins: Arc::clone(pins),
+        name: name.to_owned(),
+    }
+}
+
+fn snapshot_pinned(pins: &crate::sync::Mutex<BTreeMap<String, usize>>) -> BTreeSet<String> {
+    pins.lock()
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 fn find_expired_names(
     connection: &Connection,
     now: SystemTime,
     max_age: Duration,
+    pinned: &BTreeSet<String>,
 ) -> rusqlite::Result<Vec<String>> {
     let mut stmt = connection
         .prepare_cached("SELECT name, last_used_at FROM saved_identities ORDER BY name")?;
@@ -1204,6 +1358,9 @@ fn find_expired_names(
     let mut expired = Vec::new();
     for item in rows {
         let (name, last_used) = item?;
+        if pinned.contains(&name) {
+            continue;
+        }
         if now
             .duration_since(last_used)
             .is_ok_and(|elapsed| elapsed >= max_age)

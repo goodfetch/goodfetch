@@ -4930,3 +4930,566 @@ fn check_beneath_matches_beneath_for_model_refusal_and_valid_override() {
     assert_eq!(check_err.code(), "setting_locked");
     assert_eq!(check_err.code(), beneath_err.code());
 }
+
+#[test]
+fn clear_list_in_machine_toml_clears_clearable_settings_and_rejects_conflicts() {
+    use goodfetch_protocol::page::identity::SAVED_IDENTITY_MAX_UNUSED_AGE;
+
+    use crate::settings::user_configuration;
+
+    let version = engine();
+    let user_values = user_configuration(
+        SettingsLayer::UserConfiguration,
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+        Product::Collie,
+        &version,
+    )
+    .unwrap();
+    let resolved_user = resolve(
+        &Layers {
+            user_configuration: user_values,
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_user.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
+        None
+    );
+
+    let policy = operator_policy(
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+        Product::Collie,
+        &version,
+    )
+    .unwrap();
+    let resolved_policy = resolve(
+        &Layers {
+            operator_policy: policy,
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved_policy.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
+        None
+    );
+
+    // Conflict with `[settings]` is rejected.
+    let conflict = user_configuration(
+        SettingsLayer::UserConfiguration,
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n\n[settings]\nsaved_identity.max_unused_age = 60000\n",
+        Product::Collie,
+        &version,
+    );
+    assert_eq!(conflict.unwrap_err().code(), "setting_invalid");
+
+    // Non-clearable setting in `clear` is rejected.
+    let not_clearable = user_configuration(
+        SettingsLayer::UserConfiguration,
+        "version = \"0.1\"\nclear = [\"timeout.navigation\"]\n",
+        Product::Collie,
+        &version,
+    );
+    assert_eq!(not_clearable.unwrap_err().code(), "setting_invalid");
+
+    // Rewriting the key in `[settings]` removes it from `clear` cleanly.
+    let rewritten = rewrite(
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+        "settings",
+        "saved_identity.max_unused_age",
+        &json!(60_000),
+    )
+    .unwrap();
+    let after = user_configuration(
+        SettingsLayer::UserConfiguration,
+        &rewritten,
+        Product::Collie,
+        &version,
+    )
+    .unwrap();
+    assert_eq!(
+        after.get("saved_identity.max_unused_age"),
+        Some(&json!(60_000))
+    );
+}
+
+#[test]
+fn clear_list_rejects_quoted_dotted_key_conflicts_duplicates_and_unknown_dotted_keys() {
+    use crate::settings::{project_settings, user_configuration};
+
+    let version = engine();
+
+    // Quoted dotted key in `[settings]` must NOT bypass conflict detection (B8 / B3).
+    let assert_conflict_rejected = |conflicting: &str| {
+        let user_err = user_configuration(
+            SettingsLayer::UserConfiguration,
+            conflicting,
+            Product::Collie,
+            &version,
+        )
+        .unwrap_err();
+        assert_eq!(user_err.code(), "setting_invalid", "{conflicting}");
+        assert!(
+            user_err.to_string().contains("cannot be both set"),
+            "{user_err}"
+        );
+
+        let policy_err = operator_policy(conflicting, Product::Collie, &version).unwrap_err();
+        assert_eq!(policy_err.code(), "setting_invalid", "{conflicting}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_path = dir.path().join("goodfetch.toml");
+        #[expect(clippy::disallowed_methods, reason = "synchronous test fixture write")]
+        std::fs::write(&project_path, conflicting).unwrap();
+        let proj_err = project_settings(&project_path).unwrap_err();
+        assert_eq!(proj_err.code(), "setting_invalid", "{conflicting}");
+    };
+    assert_conflict_rejected(
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n\n[settings]\n\"saved_identity.max_unused_age\" = 60000\n",
+    );
+    assert_conflict_rejected(
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n\n[settings.saved_identity]\n\"max_unused_age\" = 60000\n",
+    );
+    assert_conflict_rejected(
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n\n[settings]\nsaved_identity = { max_unused_age = 60000 }\n",
+    );
+
+    // Duplicate `clear` entries report duplicate, not a misleading `[settings]` conflict.
+    let dup = user_configuration(
+        SettingsLayer::UserConfiguration,
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\", \"saved_identity.max_unused_age\"]\n",
+        Product::Collie,
+        &version,
+    )
+    .unwrap_err();
+    assert_eq!(dup.code(), "setting_invalid");
+    assert!(
+        dup.to_string().contains("duplicate entry"),
+        "expected duplicate diagnostic, got: {dup}"
+    );
+
+    // Unknown dotted key in `clear` reports the full dotted key name.
+    let unknown = user_configuration(
+        SettingsLayer::UserConfiguration,
+        "version = \"0.1\"\nclear = [\"no_such.setting\"]\n",
+        Product::Collie,
+        &version,
+    )
+    .unwrap_err();
+    assert_eq!(unknown.code(), "setting_unknown");
+    assert!(
+        matches!(unknown, SettingsError::Unknown { ref key, .. } if key == "no_such.setting"),
+        "expected full dotted key in error, got: {unknown:?}"
+    );
+
+    // `configuration` and `project_settings` accept valid `clear` matching `USER_CONFIGURATION` schema.
+    let proj_toml = "version = \"0.1\"\nclear = [\"governor.browser.memory_growth\"]\n";
+    let cfg = configuration(
+        SettingsLayer::ProjectConfiguration,
+        proj_toml,
+        Product::Collie,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.get("governor.browser.memory_growth"),
+        Some(&Value::Null)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_path = dir.path().join("goodfetch.toml");
+    #[expect(clippy::disallowed_methods, reason = "synchronous test fixture write")]
+    std::fs::write(&project_path, proj_toml).unwrap();
+    let proj = project_settings(&project_path).unwrap().unwrap();
+    assert_eq!(proj["governor"]["browser"]["memory_growth"], Value::Null);
+}
+
+#[test]
+fn rewrite_and_remove_preserve_clear_round_trip_and_prune_parent_keys() {
+    use crate::settings::{fuzz_settings_file, remove, user_configuration};
+
+    let version = engine();
+
+    // Rewriting a clearable key to `Value::Null` writes `clear` and removes `[settings]` (even quoted).
+    let quoted = "version = \"0.1\"\n\n[settings]\n\"saved_identity.max_unused_age\" = 60000\n";
+    let cleared = rewrite(
+        quoted,
+        "settings",
+        "saved_identity.max_unused_age",
+        &Value::Null,
+    )
+    .unwrap();
+    let after_clear = user_configuration(
+        SettingsLayer::UserConfiguration,
+        &cleared,
+        Product::Collie,
+        &version,
+    )
+    .unwrap();
+    assert_eq!(
+        after_clear.get("saved_identity.max_unused_age"),
+        Some(&Value::Null),
+        "{cleared}"
+    );
+
+    // Round-trip via `fuzz_settings_file` passes on `clear` and quoted-key files without panicking.
+    fuzz_settings_file(cleared.as_bytes());
+    fuzz_settings_file(quoted.as_bytes());
+
+    // Parent-key rewrite prunes descendant entries from `clear` so reload succeeds (B9).
+    let parent_rewritten = rewrite(
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+        "settings",
+        "saved_identity",
+        &json!({ "max_unused_age": 60_000 }),
+    )
+    .unwrap();
+    let after_parent = user_configuration(
+        SettingsLayer::UserConfiguration,
+        &parent_rewritten,
+        Product::Collie,
+        &version,
+    )
+    .unwrap();
+    assert_eq!(
+        after_parent.get("saved_identity.max_unused_age"),
+        Some(&json!(60_000)),
+        "{parent_rewritten}"
+    );
+
+    // `remove` strips a clearable key from `clear` so the setting reverts to default.
+    let removed = remove(&cleared, "settings", "saved_identity.max_unused_age").unwrap();
+    let after_remove = user_configuration(
+        SettingsLayer::UserConfiguration,
+        &removed,
+        Product::Collie,
+        &version,
+    )
+    .unwrap();
+    assert_eq!(
+        after_remove.get("saved_identity.max_unused_age"),
+        None,
+        "{removed}"
+    );
+}
+
+#[rstest]
+#[case::quoted("version = \"0.1\"\nsettings = { \"saved_identity.max_unused_age\" = 60000 }\n")]
+#[case::nested("version = \"0.1\"\nsettings = { saved_identity = { max_unused_age = 60000 } }\n")]
+#[case::toml_dotted("version = \"0.1\"\nsettings = { saved_identity.max_unused_age = 60000 }\n")]
+fn rewrite_and_remove_handle_top_level_inline_tables(#[case] input: &str) {
+    use crate::settings::{fuzz_settings_file, remove, user_configuration};
+
+    let version = engine();
+    let read_user = |toml: &str| {
+        user_configuration(
+            SettingsLayer::UserConfiguration,
+            toml,
+            Product::Collie,
+            &version,
+        )
+        .unwrap_or_else(|err| panic!("failed to read TOML:\n{toml}\nerror: {err}"))
+    };
+
+    let cleared = rewrite(
+        input,
+        "settings",
+        "saved_identity.max_unused_age",
+        &Value::Null,
+    )
+    .unwrap();
+    assert_eq!(
+        read_user(&cleared).get("saved_identity.max_unused_age"),
+        Some(&Value::Null),
+        "clear on top-level inline table:\n{cleared}"
+    );
+    fuzz_settings_file(cleared.as_bytes());
+
+    let updated = rewrite(
+        input,
+        "settings",
+        "saved_identity.max_unused_age",
+        &json!(120_000),
+    )
+    .unwrap();
+    assert_eq!(
+        read_user(&updated).get("saved_identity.max_unused_age"),
+        Some(&json!(120_000)),
+        "update on top-level inline table:\n{updated}"
+    );
+    fuzz_settings_file(updated.as_bytes());
+
+    let removed = remove(input, "settings", "saved_identity.max_unused_age").unwrap();
+    assert_eq!(
+        read_user(&removed).get("saved_identity.max_unused_age"),
+        None,
+        "remove on top-level inline table:\n{removed}"
+    );
+    fuzz_settings_file(removed.as_bytes());
+}
+
+#[rstest]
+#[case::table(
+    "version = \"0.1\"\n\n[settings]\n\"saved_identity.max_unused_age\" = 60000\n\"saved_identity.cookie_expiry_window\" = 3600000\n"
+)]
+#[case::inline_table(
+    "version = \"0.1\"\nsettings = { \"saved_identity.max_unused_age\" = 60000, \"saved_identity.cookie_expiry_window\" = 3600000 }\n"
+)]
+fn rewrite_and_remove_prune_quoted_descendants_for_single_segment_parent(#[case] input: &str) {
+    use crate::settings::{remove, user_configuration};
+
+    let version = engine();
+    let read_user = |toml: &str| {
+        user_configuration(
+            SettingsLayer::UserConfiguration,
+            toml,
+            Product::Collie,
+            &version,
+        )
+        .unwrap_or_else(|err| panic!("failed to read TOML:\n{toml}\nerror: {err}"))
+    };
+
+    let removed_parent = remove(input, "settings", "saved_identity").unwrap();
+    let after_remove = read_user(&removed_parent);
+    assert_eq!(
+        after_remove.get("saved_identity.max_unused_age"),
+        None,
+        "{removed_parent}"
+    );
+    assert_eq!(
+        after_remove.get("saved_identity.cookie_expiry_window"),
+        None,
+        "{removed_parent}"
+    );
+
+    let rewritten_parent = rewrite(
+        input,
+        "settings",
+        "saved_identity",
+        &json!({ "max_unused_age": 120_000 }),
+    )
+    .unwrap();
+    let after_rewrite = read_user(&rewritten_parent);
+    assert_eq!(
+        after_rewrite.get("saved_identity.max_unused_age"),
+        Some(&json!(120_000)),
+        "{rewritten_parent}"
+    );
+    assert_eq!(
+        after_rewrite.get("saved_identity.cookie_expiry_window"),
+        None,
+        "{rewritten_parent}"
+    );
+}
+
+#[rstest]
+#[case::nested_table("version = \"0.1\"\n\n[settings.governor]\n\"browser.memory_growth\" = 512\n")]
+#[case::inline_table(
+    "version = \"0.1\"\n\n[settings]\ngovernor = { \"browser.memory_growth\" = 512 }\n"
+)]
+fn rewrite_and_remove_prune_quoted_descendants_for_dotted_parent(#[case] input: &str) {
+    use crate::settings::{remove, user_configuration};
+
+    let version = engine();
+    let read_user = |toml: &str| {
+        user_configuration(
+            SettingsLayer::UserConfiguration,
+            toml,
+            Product::Collie,
+            &version,
+        )
+        .unwrap_or_else(|err| panic!("failed to read TOML:\n{toml}\nerror: {err}"))
+    };
+
+    let removed_parent = remove(input, "settings", "governor.browser").unwrap();
+    assert_eq!(
+        read_user(&removed_parent).get("governor.browser.memory_growth"),
+        None,
+        "{removed_parent}"
+    );
+
+    let rewritten_parent = rewrite(
+        input,
+        "settings",
+        "governor.browser",
+        &json!({ "memory_growth": 1024 }),
+    )
+    .unwrap();
+    assert_eq!(
+        read_user(&rewritten_parent).get("governor.browser.memory_growth"),
+        Some(&json!(1024)),
+        "{rewritten_parent}"
+    );
+}
+
+#[test]
+fn rewrite_and_remove_handle_inline_lock_intermediate_inline_and_prefix_safety() {
+    use crate::settings::{fuzz_settings_file, remove, user_configuration};
+
+    let version = engine();
+    let read_user = |toml: &str| {
+        user_configuration(
+            SettingsLayer::UserConfiguration,
+            toml,
+            Product::Collie,
+            &version,
+        )
+        .unwrap_or_else(|err| panic!("failed to read TOML:\n{toml}\nerror: {err}"))
+    };
+
+    // Top-level `lock = { ... }` inline table removal.
+    let lock_inline = "version = \"0.1\"\nlock = { \"timeout.navigation\" = 5000 }\n";
+    let lock_removed = remove(lock_inline, "lock", "timeout.navigation").unwrap();
+    let parsed_policy = operator_policy(&lock_removed, Product::Collie, &version).unwrap();
+    assert_eq!(
+        parsed_policy.lock.get("timeout.navigation"),
+        None,
+        "{lock_removed}"
+    );
+
+    // Intermediate InlineTable with quoted remainder.
+    let intermediate_inline =
+        "version = \"0.1\"\n\n[settings]\ngovernor = { \"browser.memory_growth\" = 512 }\n";
+    let updated_mid = rewrite(
+        intermediate_inline,
+        "settings",
+        "governor.browser.memory_growth",
+        &json!(1024),
+    )
+    .unwrap();
+    assert_eq!(
+        read_user(&updated_mid).get("governor.browser.memory_growth"),
+        Some(&json!(1024)),
+        "{updated_mid}"
+    );
+    fuzz_settings_file(updated_mid.as_bytes());
+
+    // Unrelated prefix safety: sibling sharing a string prefix without `.` is untouched.
+    let prefix_toml = "version = \"0.1\"\n\n[settings]\n\"saved_identity.max_unused_age\" = 60000\n\"saved_identity_other\" = 7\n";
+    let removed_prefix = remove(prefix_toml, "settings", "saved_identity").unwrap();
+    let doc: toml_edit::DocumentMut = removed_prefix.parse().unwrap();
+    let settings_tbl = doc["settings"].as_table().unwrap();
+    assert!(settings_tbl.get("saved_identity.max_unused_age").is_none());
+    assert_eq!(
+        settings_tbl
+            .get("saved_identity_other")
+            .and_then(toml_edit::Item::as_integer),
+        Some(7),
+        "{removed_prefix}"
+    );
+}
+
+#[rstest]
+#[case::single_dot(".")]
+#[case::trailing_dot("a.")]
+#[case::leading_dot(".a")]
+#[case::double_dot("a..b")]
+fn rewrite_and_remove_reject_empty_dot_segments(#[case] key: &str) {
+    use crate::settings::remove;
+
+    let toml = "version = \"0.1\"\n";
+    assert!(
+        matches!(
+            rewrite(toml, "settings", key, &json!(1)),
+            Err(SettingsError::Invalid { .. })
+        ),
+        "expected rewrite to reject `{key}`"
+    );
+    assert!(
+        matches!(
+            remove(toml, "settings", key),
+            Err(SettingsError::Invalid { .. })
+        ),
+        "expected remove to reject `{key}`"
+    );
+}
+
+/// `SnapshotUpdates::current` atomically reads and marks seen the published
+/// snapshot (zero spurious wake from read start, single wake per published
+/// refresh, and never loses a refresh published concurrently).
+#[test]
+fn snapshot_updates_wakes_once_per_published_read_and_never_loses_concurrent_update() {
+    use futures_util::FutureExt as _;
+
+    use crate::settings::Settings;
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = engine();
+    let files = SettingsFiles::of(&home, &version);
+    #[expect(clippy::disallowed_methods, reason = "synchronous test fixture write")]
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    #[expect(clippy::disallowed_methods, reason = "synchronous test fixture write")]
+    std::fs::write(
+        files.user_configuration(),
+        "version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 60000\n",
+    )
+    .unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::new(files.clone(), Product::Collie, owner.child());
+
+        // Subscribe before any snapshot is loaded: `current` loads the initial
+        // snapshot and atomically marks that exact version seen, so `changed`
+        // must stay pending (no double/spurious wake).
+        let mut updates = settings.subscribe_snapshot();
+        let initial = updates.current(&settings).await;
+        assert_eq!(
+            initial.saved_identity_max_unused_age(),
+            Some(Duration::from_secs(60))
+        );
+        assert!(
+            updates.changed().now_or_never().is_none(),
+            "changed() must stay pending after initial current() marked it seen"
+        );
+
+        // Publish a new value via `refresh`: `changed` wakes once and `current`
+        // returns the new value while leaving `changed` pending again.
+        #[expect(clippy::disallowed_methods, reason = "synchronous test fixture write")]
+        std::fs::write(
+            files.user_configuration(),
+            "version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 120000\n",
+        )
+        .unwrap();
+        settings.refresh().await;
+        updates.changed().await.unwrap();
+        let second = updates.current(&settings).await;
+        assert_eq!(
+            second.saved_identity_max_unused_age(),
+            Some(Duration::from_secs(120))
+        );
+        assert!(
+            updates.changed().now_or_never().is_none(),
+            "changed() must fire only once per published refresh"
+        );
+
+        // A refresh that arrives concurrently while a caller already holds a
+        // snapshot (before awaiting `changed`) is never lost.
+        #[expect(clippy::disallowed_methods, reason = "synchronous test fixture write")]
+        std::fs::write(
+            files.user_configuration(),
+            "version = \"0.1\"\n\n[settings]\nsaved_identity.max_unused_age = 180000\n",
+        )
+        .unwrap();
+        let _concurrent = settings.snapshot().await;
+        settings.refresh().await;
+        assert!(
+            updates.changed().now_or_never().is_some(),
+            "concurrent refresh must remain visible to updates.changed()"
+        );
+        let third = updates.current(&settings).await;
+        assert_eq!(
+            third.saved_identity_max_unused_age(),
+            Some(Duration::from_secs(180))
+        );
+        assert!(updates.changed().now_or_never().is_none());
+
+        owner.stop().await;
+    });
+}

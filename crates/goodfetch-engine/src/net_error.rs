@@ -38,6 +38,9 @@ pub enum NetError {
     /// the browser shows as an error page of its own: the response is still
     /// the navigation's answer.
     HttpResponseCodeFailure,
+    /// A 401 HTTP authentication challenge whose credentials the browser did
+    /// not provide or the site rejected (`net::ERR_INVALID_AUTH_CREDENTIALS`).
+    InvalidAuthCredentials,
     /// A blocker failed the request: the interception's Filter lists, or
     /// the page's own.
     BlockedByClient,
@@ -110,7 +113,7 @@ const PREFIX: &str = "net::ERR_";
 const INSPECTOR: &str = ".Inspector";
 
 /// The names of the errors with their own variant.
-const NAMED: [(&str, NetError); 18] = [
+const NAMED: [(&str, NetError); 19] = [
     ("net::ERR_ABORTED", NetError::Aborted),
     ("net::ERR_TOO_MANY_REDIRECTS", NetError::TooManyRedirects),
     (
@@ -124,6 +127,10 @@ const NAMED: [(&str, NetError); 18] = [
     (
         "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
         NetError::HttpResponseCodeFailure,
+    ),
+    (
+        "net::ERR_INVALID_AUTH_CREDENTIALS",
+        NetError::InvalidAuthCredentials,
     ),
     ("net::ERR_BLOCKED_BY_CLIENT", NetError::BlockedByClient),
     (FAILED, NetError::Failed),

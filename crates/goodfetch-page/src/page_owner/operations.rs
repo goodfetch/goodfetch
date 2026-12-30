@@ -19,6 +19,7 @@ use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::events::{PageEventName, PageExchange, PageRequest};
 use goodfetch_protocol::page::files::FileChooserId;
+use goodfetch_protocol::page::locator_handler::PageAddLocatorHandlerParams;
 use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::waits::{LoadState, Reached};
 use goodfetch_protocol::page::{BodyHandle, PageId, PageResponse, SessionId};
@@ -37,6 +38,7 @@ use crate::interception::{
     EngineRequests, FilesAllowed, Interception, Lists, ListsOff, OwnFetchSent, Scope,
     WallRefetchGuard,
 };
+use crate::locator_handlers::{ActiveLocatorHandlerGuard, ArmedLocatorHandler, LocatorHandler};
 use crate::page_events::{
     HumanPauseEventHold, Listening, PendingFileChooser, Requested, WaitDeadline,
 };
@@ -70,6 +72,11 @@ impl PageOwner {
         self.parts.request.page_id.subscribe()
     }
 
+    /// Returns the Page ID of the request this Page currently serves.
+    pub(crate) fn current_page_id(&self) -> PageId {
+        self.parts.request.page_id.borrow().clone()
+    }
+
     // ── Synchronous call-arrival arming & settling/arming waits ─────────────
 
     /// Arms a `page.on` event listener synchronously on call arrival.
@@ -99,6 +106,63 @@ impl PageOwner {
         call: &RequestId,
     ) -> Result<ArmedDialog, CallError> {
         self.parts.request.dialogs.arm(client, call)
+    }
+
+    /// Arms a `page.add_locator_handler` handler synchronously on call arrival.
+    pub(crate) fn arm_locator_handler(
+        &self,
+        params: PageAddLocatorHandlerParams,
+        client: &Client,
+        call: &RequestId,
+    ) -> Result<ArmedLocatorHandler, CallError> {
+        self.parts
+            .request
+            .locator_handlers
+            .arm(params, client, call)
+    }
+
+    /// Lock-free check whether any locator handler is registered on this Page.
+    pub(crate) fn has_locator_handlers(&self) -> bool {
+        self.parts.request.locator_handlers.has_handlers()
+    }
+
+    /// Lock-free read of the page's monotonic locator-handler epoch
+    /// (even = idle, odd = active handler).
+    pub(crate) fn locator_handler_epoch(&self) -> u64 {
+        self.parts.request.locator_handlers.epoch()
+    }
+
+    /// Whether a locator handler turn is currently executing on this Page.
+    pub(crate) fn is_locator_handler_running(&self) -> bool {
+        self.parts.request.locator_handlers.is_running()
+    }
+
+    /// Subscribes to this Page's monotonic locator-handler epoch (for Guard
+    /// turn yield fast path).
+    pub(crate) fn locator_handler_epoch_watch(&self) -> watch::Receiver<u64> {
+        self.parts.request.locator_handlers.epoch_watch()
+    }
+
+    /// Returns a snapshot of armed locator handlers in registration order,
+    /// without locking when none are registered or one is already running.
+    pub(crate) fn locator_handlers_snapshot(&self) -> Vec<Arc<LocatorHandler>> {
+        self.parts.request.locator_handlers.snapshot()
+    }
+
+    /// Enters the single-handler-at-a-time execution guard for this Page.
+    pub(crate) fn enter_locator_handler(&self) -> Option<ActiveLocatorHandlerGuard> {
+        self.parts.request.locator_handlers.enter_running()
+    }
+
+    /// Records one successful run of `handler`, auto-removing it if its
+    /// `times` budget reached zero.
+    pub(crate) fn record_locator_handler_success(&self, handler: &Arc<LocatorHandler>) {
+        self.parts.request.locator_handlers.record_success(handler);
+    }
+
+    /// Removes `handler` from this Page and ends its subscription cleanly.
+    pub(crate) fn remove_locator_handler(&self, handler: &Arc<LocatorHandler>) {
+        self.parts.request.locator_handlers.remove(handler);
     }
 
     /// Marks one `page.add_init_script` registration in flight synchronously on
@@ -305,6 +369,13 @@ impl PageOwner {
         self.parts.request.events.document()
     }
 
+    /// Returns the loader ID of the current committed main-frame document, even
+    /// for non-HTTP documents (`about:blank`, `blob:`, `data:`) that have no
+    /// `Network.responseReceived` entry (zero locks or CDP calls).
+    pub(crate) fn current_document_loader(&self) -> Option<String> {
+        self.parts.request.events.document_loader()
+    }
+
     /// Last known URL of the page's main frame, read purely from in-memory
     /// state with zero CDP commands.
     pub(crate) fn current_url(&self) -> Option<String> {
@@ -499,6 +570,19 @@ impl PageOwner {
             .advance_lists_blocked_watermark();
     }
 
+    /// Returns Filter-list-blocked requests recorded in memory for the current
+    /// document (optionally restricted to blocks strictly after `since_seq`;
+    /// ADR 0047, ADR 0140 C5; ticket #1065).
+    pub(crate) fn document_list_blocks(
+        &self,
+        since_seq: Option<u64>,
+    ) -> Vec<crate::interception::ListBlockedRequest> {
+        self.parts
+            .request
+            .interception
+            .document_list_blocks(since_seq)
+    }
+
     /// Returns the Clean-up rules version digest active on this Page, if any.
     pub(crate) fn filter_lists_version(&self) -> Option<String> {
         self.parts.request.interception.blocking_version()
@@ -681,6 +765,18 @@ impl PageOwner {
         }
     }
 
+    /// Whether a live main-session Consent prompt runner listener is active on
+    /// this Page.
+    pub(crate) fn has_consent_runner(&self) -> bool {
+        self.parts.browser.walls.has_runner()
+    }
+
+    /// Takes any pending Consent wall left for `loader` (clearing any `ask`
+    /// pause state for that wall as well), without affecting other loaders.
+    pub(crate) fn take_consent_wall_for_loader(&self, loader: &str) -> Option<Wall> {
+        self.parts.browser.walls.take_for_loader(loader)
+    }
+
     /// Whether the Consent prompt runner's first pass has a pending verdict.
     pub(crate) fn has_pending_consent(&self) -> bool {
         self.parts.browser.walls.pending()
@@ -715,6 +811,23 @@ impl PageOwner {
             .browser
             .walls
             .verdict_until(expected_loader, end, clock)
+            .await
+    }
+
+    /// Waits during a Wall refetch for main-frame and child-frame/OOPIF
+    /// Consent prompt runner verdicts on `expected_loader` (waking immediately
+    /// on any recorded wall for `expected_loader`; ADR 0048 & ADR 0052; #1071).
+    pub(crate) async fn await_refetch_consent_verdict_until(
+        &self,
+        expected_loader: &str,
+        main_end: tokio::time::Instant,
+        child_end: tokio::time::Instant,
+        clock: Clock,
+    ) -> VerdictWait {
+        self.parts
+            .browser
+            .walls
+            .await_refetch_consent_verdict_until(expected_loader, main_end, child_end, clock)
             .await
     }
 

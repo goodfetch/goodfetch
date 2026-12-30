@@ -43,6 +43,7 @@ use crate::engine::Engine;
 use crate::run_files::{self, FileKind};
 use crate::run_files_operations::keep_error;
 
+mod downloads;
 mod publication;
 mod run_ending;
 
@@ -69,16 +70,21 @@ async fn keep_download(params: Value, context: CallContext) -> Result<Value, Cal
     let times = usize::try_from(params["times"].as_u64().unwrap_or(1)).unwrap();
     let bytes = params["text"].as_str().unwrap().repeat(times).into_bytes();
     let run = context.runs().live(run_id.clone()).await.unwrap();
+    let position = run
+        .files
+        .begin_download(
+            None,
+            "https://site.test/report.csv".to_owned(),
+            "report.csv".to_owned(),
+        )
+        .await
+        .map_err(|error| keep_error(&run_id, run.identity.folder(), error.into()))?;
     if let Some(wait) = params["wait"].as_u64() {
         tokio::time::sleep(Duration::from_millis(wait)).await;
     }
     let kept = run
         .files
-        .keep_file(
-            FileKind::Download,
-            "report.csv".to_owned(),
-            Cursor::new(bytes),
-        )
+        .complete_download_from_reader(position, Cursor::new(bytes))
         .await
         .map_err(|error| keep_error(&run_id, run.identity.folder(), error))?;
     Ok(json!({
@@ -136,7 +142,7 @@ async fn keep_beside_forget(params: Value, context: CallContext) -> Result<Value
     let first = run
         .files
         .keep_file(
-            FileKind::Download,
+            FileKind::KeyValue,
             "first.csv".to_owned(),
             Cursor::new(bytes(1)),
         )
@@ -164,7 +170,7 @@ async fn keep_beside_forget(params: Value, context: CallContext) -> Result<Value
         held,
         forgotten,
         run.files
-            .keep_file(FileKind::Download, "second.csv".to_owned(), source)
+            .keep_file(FileKind::KeyValue, "second.csv".to_owned(), source)
     );
     held.unwrap();
     forgotten.unwrap();

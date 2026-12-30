@@ -71,6 +71,11 @@ pub(super) struct Storing {
     pub(super) navigation: bool,
     /// Scope tag to store the response under (e.g. `EntryScope::wall_refetch`).
     pub(super) scope: EntryScope,
+    /// Whether Response cache stores were suppressed on this Session when the
+    /// request started (e.g. during `PageRole::WarmUp`, ADR 0046; #1047), so
+    /// an in-flight worker request that completes after the warm-up guard drops
+    /// still never writes into the Response cache.
+    pub(super) no_cache_store: bool,
 }
 
 impl Storing {
@@ -340,6 +345,7 @@ impl PageContext {
         let Some(caching) = self.state.caching.clone() else {
             return Ok(false);
         };
+        let suppressed_at_start = held.no_cache_store || self.state.cache_store_suppressed();
         let replaying = caching.replays_url(held.url());
         let recording = caching.recording();
         if !replaying && !recording && !self.consults_cache(held) {
@@ -362,12 +368,13 @@ impl PageContext {
         if let Some(domain) = self.state.wall_refetch_domain()
             && !replaying
         {
-            self.queue_wall_refetch_store(held, command, asked, &domain);
+            let no_cache_store = suppressed_at_start || self.state.cache_store_suppressed();
+            self.queue_wall_refetch_store(held, command, asked, &domain, no_cache_store);
             return Ok(false);
         }
-        let stale = match hop_steps::classify_recording_source(
-            caching.source(&asked.request, asked.kept_out).await,
-        ) {
+        let source = caching.source(&asked.request, asked.kept_out).await;
+        let no_cache_store = suppressed_at_start || self.state.cache_store_suppressed();
+        let stale = match hop_steps::classify_recording_source(source) {
             Ok(RecordingLookup::Recorded {
                 served,
                 recorded_at,
@@ -397,8 +404,18 @@ impl PageContext {
                 return Ok(self.serve(held, served.head, &served.body).await);
             }
             Err(Source::Fresh(hit)) => return Ok(self.serve_fresh_hit(held, hit).await),
-            Err(Source::Network) if caching.may_store(&asked.request, asked.kept_out) => None,
+            Err(Source::Network) if may_capture_or_store(&caching, &asked, no_cache_store) => None,
             Err(Source::Network) => return Ok(false),
+            // While cache stores are suppressed (e.g. unjudged warm-up), skip
+            // conditional revalidation headers so a 304 never mutates
+            // ResponseCache or leaves the browser with an unfulfilled 304, and
+            // only intercept responses if recording.
+            Err(Source::Stale(_))
+                if no_cache_store && !may_capture_or_store(&caching, &asked, true) =>
+            {
+                return Ok(false);
+            }
+            Err(Source::Stale(_)) if no_cache_store => None,
             Err(Source::Stale(stale)) => {
                 command.headers = Some(conditional(sent(held, command), &stale.conditions));
                 Some(stale)
@@ -407,19 +424,28 @@ impl PageContext {
                 unreachable!("invariant: recording variants classified above")
             }
         };
-        command.intercept_response = true;
-        drop(self.in_flight.insert_storing(
-            held.paused.id().clone(),
-            Storing {
-                network_id: held.paused.network_id().cloned(),
-                request: asked.request,
-                kept_out: asked.kept_out,
-                stale,
-                navigation: held.navigation,
-                scope: EntryScope::default(),
-            },
-        ));
+        self.queue_storing(
+            held,
+            command,
+            asked,
+            stale,
+            EntryScope::default(),
+            no_cache_store,
+        );
         Ok(false)
+    }
+
+    /// Fails a replaying `route.fetch()` request, cancelling any pending
+    /// main-frame navigation tracked for `held`.
+    async fn fail_recording_fetch(
+        &self,
+        held: &Held,
+        reason: AbortReason,
+        error: CallError,
+    ) -> (Result<Reply, CallError>, Option<Routed>) {
+        self.cancel_held_navigation(held);
+        self.fail(held.paused.id(), reason).await;
+        (Err(error), Some(Routed::Ended))
     }
 
     /// Answers a route's `route.fetch()` from the Run's Response recording
@@ -430,18 +456,22 @@ impl PageContext {
         stage: &mut Stage,
     ) -> (Result<Reply, CallError>, Option<Routed>) {
         let Some(caching) = self.state.caching.clone() else {
-            self.fail(held.paused.id(), AbortReason::Failed).await;
-            return (
-                Err(network_error(held.url(), "net::ERR_FAILED")),
-                Some(Routed::Ended),
-            );
+            return self
+                .fail_recording_fetch(
+                    held,
+                    AbortReason::Failed,
+                    network_error(held.url(), "net::ERR_FAILED"),
+                )
+                .await;
         };
         let Some(asked) = self.asked(held, None, true).await else {
-            self.fail(held.paused.id(), AbortReason::Failed).await;
-            return (
-                Err(network_error(held.url(), "net::ERR_FAILED")),
-                Some(Routed::Ended),
-            );
+            return self
+                .fail_recording_fetch(
+                    held,
+                    AbortReason::Failed,
+                    network_error(held.url(), "net::ERR_FAILED"),
+                )
+                .await;
         };
         match hop_steps::lookup_recording(&caching, &asked.request, asked.kept_out, held.url())
             .await
@@ -455,16 +485,18 @@ impl PageContext {
                 let Some((status, headers, decoded)) =
                     self.decoded(held.url(), served.head.clone(), &served.body)
                 else {
-                    self.fail(held.paused.id(), AbortReason::Failed).await;
-                    return (
-                        Err(network_error(
-                            held.url(),
-                            "net::ERR_CONTENT_DECODING_FAILED",
-                        )),
-                        Some(Routed::Ended),
-                    );
+                    return self
+                        .fail_recording_fetch(
+                            held,
+                            AbortReason::Failed,
+                            network_error(held.url(), "net::ERR_CONTENT_DECODING_FAILED"),
+                        )
+                        .await;
                 };
                 if held.navigation {
+                    if matches!(status, 204 | 205) {
+                        self.cancel_held_navigation(held);
+                    }
                     self.state.note_navigation_observation(
                         held.paused.network_id().map(NetworkId::as_str),
                         recorded_at.map_or(
@@ -496,20 +528,20 @@ impl PageContext {
             Ok(RecordingLookup::RecordedCut {
                 received, expected, ..
             }) => {
-                self.fail(held.paused.id(), AbortReason::Failed).await;
-                (
-                    Err(truncated(held.url(), received, expected)),
-                    Some(Routed::Ended),
+                self.fail_recording_fetch(
+                    held,
+                    AbortReason::Failed,
+                    truncated(held.url(), received, expected),
                 )
+                .await
             }
             Ok(RecordingLookup::NotRecorded(error)) => {
-                self.fail(held.paused.id(), AbortReason::BlockedByClient)
-                    .await;
-                (Err(error), Some(Routed::Ended))
+                self.fail_recording_fetch(held, AbortReason::BlockedByClient, error)
+                    .await
             }
             Err(error) => {
-                self.fail(held.paused.id(), AbortReason::Failed).await;
-                (Err(error), Some(Routed::Ended))
+                self.fail_recording_fetch(held, AbortReason::Failed, error)
+                    .await
             }
         }
     }
@@ -548,7 +580,12 @@ impl PageContext {
                 match self.answered_from_store(paused, storing, read.take()).await {
                     StoreOutcome::Answered => return,
                     StoreOutcome::ReadBody => {
-                        self.continue_response(paused.id()).await;
+                        if !self.continue_response(paused.id()).await && self.main_document(paused)
+                        {
+                            self.cancel_pending_navigation(
+                                paused.network_id().map(NetworkId::as_str),
+                            );
+                        }
                         return;
                     }
                     StoreOutcome::Unread(unread) => read = unread,
@@ -560,7 +597,9 @@ impl PageContext {
         } else {
             self.stage_response_body(paused).await;
         }
-        self.continue_response(paused.id()).await;
+        if !self.continue_response(paused.id()).await && self.main_document(paused) {
+            self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+        }
     }
 
     /// Whether the cache's sources answer `held`'s requests: a page's
@@ -689,6 +728,7 @@ impl PageContext {
             return false;
         };
         let decoded = Bytes::from(decoded);
+        let non_committing = matches!(status, 204 | 205);
         if held.navigation {
             if let Some(nav) = nav {
                 if nav.cache_hit {
@@ -702,7 +742,15 @@ impl PageContext {
             if let Some(on_document) = &self.state.on_document {
                 on_document.received(held.url(), &self.state.engine_requests);
             }
-            self.in_flight.set_document(held.url());
+            if non_committing {
+                self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
+            } else {
+                self.set_page_document(held.url());
+                self.state.begin_navigation_list_blocks(
+                    held.url(),
+                    held.paused.network_id().map(NetworkId::as_str),
+                );
+            }
             self.state
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
@@ -720,6 +768,9 @@ impl PageContext {
             .await
             && held.navigation
         {
+            if !non_committing {
+                self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
+            }
             self.state.note_navigation_observation(
                 held.paused.network_id().map(NetworkId::as_str),
                 super::super::NavigationObservation::Live,
@@ -727,6 +778,31 @@ impl PageContext {
         }
         self.trace_service_worker(held, None);
         true
+    }
+
+    /// Arms response interception and records `Storing` metadata for `held`.
+    fn queue_storing(
+        &self,
+        held: &Held,
+        command: &mut ContinueRequest,
+        asked: Asked,
+        stale: Option<Stale>,
+        scope: EntryScope,
+        no_cache_store: bool,
+    ) {
+        command.intercept_response = true;
+        drop(self.in_flight.insert_storing(
+            held.paused.id().clone(),
+            Storing {
+                network_id: held.paused.network_id().cloned(),
+                request: asked.request,
+                kept_out: asked.kept_out,
+                stale,
+                navigation: held.navigation,
+                scope,
+                no_cache_store,
+            },
+        ));
     }
 
     /// Queues a Wall-refetch response for Response-cache storage tagged with
@@ -737,25 +813,22 @@ impl PageContext {
         command: &mut ContinueRequest,
         asked: Asked,
         domain: &str,
+        no_cache_store: bool,
     ) {
         if self
             .state
             .caching
             .as_ref()
-            .is_some_and(|caching| caching.may_store(&asked.request, asked.kept_out))
+            .is_some_and(|caching| may_capture_or_store(caching, &asked, no_cache_store))
         {
-            command.intercept_response = true;
-            drop(self.in_flight.insert_storing(
-                held.paused.id().clone(),
-                Storing {
-                    network_id: held.paused.network_id().cloned(),
-                    request: asked.request,
-                    kept_out: asked.kept_out,
-                    stale: None,
-                    navigation: held.navigation,
-                    scope: EntryScope::wall_refetch(domain),
-                },
-            ));
+            self.queue_storing(
+                held,
+                command,
+                asked,
+                None,
+                EntryScope::wall_refetch(domain),
+                no_cache_store,
+            );
         }
     }
 
@@ -853,7 +926,9 @@ impl PageContext {
         };
         let status = paused.status();
         let head = self.response_head_with_cookies(paused, storing.network_id.as_ref());
+        let suppress_cache_store = storing.no_cache_store || self.state.cache_store_suppressed();
         if status == 304
+            && !suppress_cache_store
             && let Some(stale) = storing.stale
         {
             let Some(hit) = caching.revalidated(stale, &storing.request, &head).await else {
@@ -873,7 +948,8 @@ impl PageContext {
             };
         }
         let recording = caching.recording();
-        let store_in_cache = caching.stores(&storing.request, &head, storing.kept_out);
+        let store_in_cache =
+            !suppress_cache_store && caching.stores(&storing.request, &head, storing.kept_out);
         if !recording && !store_in_cache {
             return StoreOutcome::Unread(already_read);
         }
@@ -1056,11 +1132,14 @@ impl PageContext {
             status,
             &decoded,
         );
-        if !self
+        let fulfilled = self
             .fulfill_whole(paused.id(), status, headers, &decoded)
-            .await
-            && navigation
-        {
+            .await;
+        if navigation && matches!(status, 204 | 205) {
+            self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+        }
+        if !fulfilled && navigation {
+            self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
             self.state.note_navigation_observation(
                 paused.network_id().map(NetworkId::as_str),
                 super::super::NavigationObservation::Live,
@@ -1102,6 +1181,17 @@ impl PageContext {
             .collect();
         Some((head.status, headers, decoded))
     }
+}
+
+/// Whether `caching` should pause the response stage to record or store a
+/// response for `asked`: recording still captures even when Session-level
+/// `no_cache_store` suppresses Response cache writes (ADR 0046; #1047).
+fn may_capture_or_store(
+    caching: &goodfetch_engine::response_cache::Caching,
+    asked: &Asked,
+    no_cache_store: bool,
+) -> bool {
+    (caching.recording() || !no_cache_store) && caching.may_store(&asked.request, asked.kept_out)
 }
 
 /// The headers `held` leaves with as `command` sends it on, without the

@@ -2279,6 +2279,22 @@ pub mod session {
             ],
         );
     }
+
+    /// The `session.warm_up.*` settings.
+    pub mod warm_up {
+
+        /// URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+        ///
+        /// `session.warm_up.urls`.
+        pub const URLS: crate::settings::Setting<Vec<String>> = crate::settings::Setting::new(
+            "session.warm_up.urls",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Session,
+            ],
+        );
+    }
 }
 
 /// The `site_preferences.*` settings.

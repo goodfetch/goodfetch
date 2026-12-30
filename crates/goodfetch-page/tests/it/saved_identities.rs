@@ -34,7 +34,7 @@ use goodfetch_engine::{Channel, Composition, Engine, Identity};
 use goodfetch_page::Launcher;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::home::{AUDIT_LOG, RUN_TRACE_PROVENANCE};
+use goodfetch_protocol::home::{AUDIT_LOG, RUN_TRACE_PROVENANCE, USER_CONFIGURATION_FILE};
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_sync::Mutex;
 use goodfetch_test_client::HomeLayout;
@@ -2175,4 +2175,724 @@ fn state_file_upload_import_and_clear_text_export_audit() {
     assert_eq!(details["format"], "storage_state");
     assert_eq!(details["clear_text"], true);
     assert_eq!(details["domains"], json!(["shop.test"]));
+}
+
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
+
+fn stored_identity_names(home: &Path, version: &ProductVersion) -> Vec<String> {
+    let store_path = Home::new(home.to_path_buf()).saved_identities(version);
+    let conn = Connection::open(store_path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM saved_identities ORDER BY name")
+        .unwrap();
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// With `session.warm_up.urls` set at Run scope, opening a Session browses
+/// those URLs in declared order before the program's first page in the same
+/// Session (cookies from warm-up arrive on the program page and `session.pages`
+/// excludes the closed warm-up tab); Session `[]` overrides Run scope; Page
+/// scope raises `setting_not_applicable`; invalid URLs raise `setting_invalid`;
+/// and a warm-up failure closes the Session cleanly.
+///
+/// Covers: `story:8-55`, `setting:session.warm_up.urls`, `error:setting_not_applicable`, `error:setting_invalid`
+#[test]
+fn warm_up_urls_browse_in_order_before_program_page_and_enforce_scope_and_cleanup() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 855).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+
+    let warm_url_1 = proving_ground.url("1.portal.test", "/login?mark=warm-1");
+    let warm_url_2 = proving_ground.url("2.navigation.test", "/?mark=warm-2");
+    let program_url = proving_ground.url("1.portal.test", "/login?mark=program-first");
+    let override_url = proving_ground.url("2.navigation.test", "/?mark=override-empty");
+    let partial_fail_url = proving_ground.url("2.navigation.test", "/?mark=warm-before-fail");
+
+    let mut run_settings = Map::new();
+    run_settings.insert(
+        "session".to_owned(),
+        json!({ "warm_up": { "urls": [warm_url_1, warm_url_2] } }),
+    );
+    let run_settings = proving_ground_settings(&proving_ground, run_settings);
+
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("the runtime starts");
+
+    rt.block_on(async {
+        let clock = Clock::system();
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let engine = real_collie_engine(RecordingGate::new());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "run.start",
+                    &json!({ "run_id": "warm-up-855", "settings": run_settings }),
+                )
+                .await;
+
+            // 1. Run-scoped warm-up runs before the program opens its first page.
+            let s1 = client
+                .call("run.new_session", &json!({ "run_id": "warm-up-855" }))
+                .await;
+            let s1_id = s1["session_id"].as_str().unwrap().to_owned();
+
+            // Temporary warm-up tab is already closed and absent from `session.pages`.
+            let pages_before = client
+                .call("session.pages", &json!({ "session_id": s1_id }))
+                .await;
+            assert_eq!(
+                pages_before["pages"].as_array().unwrap().len(),
+                0,
+                "warm-up tab must close before returning the Session: {pages_before}"
+            );
+
+            // Cookie set by warm-up URL 1 (`1.portal.test/login`) is present in the Session.
+            let warm_cookies = client
+                .call("session.cookies", &json!({ "session_id": s1_id }))
+                .await;
+            let warm_pre = warm_cookies["cookies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cookie| cookie["name"] == json!("pre"))
+                .and_then(|cookie| cookie["value"].as_str())
+                .map_or_else(
+                    || panic!("expected `pre` cookie from warm-up URL 1 in {warm_cookies}"),
+                    str::to_owned,
+                );
+
+            let p1 = client
+                .call("session.new_page", &json!({ "session_id": s1_id }))
+                .await;
+            let p1_id = p1["page_id"].as_str().unwrap().to_owned();
+            let pages_after = client
+                .call("session.pages", &json!({ "session_id": s1_id }))
+                .await;
+            assert_eq!(
+                pages_after["pages"],
+                json!([p1_id]),
+                "session.pages must list only the program page: {pages_after}"
+            );
+
+            client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": p1_id, "url": program_url }),
+                )
+                .await;
+
+            // Proving ground saw warm-up URLs in exact order before the program's first page,
+            // and the program request carried the cookie set during warm-up (same Session).
+            let received = proving_ground.received_requests().unwrap();
+            let requests: Vec<_> = received.of_the_case().collect();
+            let idx_warm_1 = requests
+                .iter()
+                .position(|r| r.host == "1.portal.test" && r.target == "/login?mark=warm-1")
+                .unwrap_or_else(|| panic!("missing warm-1 request in {requests:?}"));
+            let idx_warm_2 = requests
+                .iter()
+                .position(|r| r.host == "2.navigation.test" && r.target == "/?mark=warm-2")
+                .unwrap_or_else(|| panic!("missing warm-2 request in {requests:?}"));
+            let idx_program = requests
+                .iter()
+                .position(|r| r.host == "1.portal.test" && r.target == "/login?mark=program-first")
+                .unwrap_or_else(|| panic!("missing program-first request in {requests:?}"));
+            assert!(
+                idx_warm_1 < idx_warm_2 && idx_warm_2 < idx_program,
+                "expected warm-1 ({idx_warm_1}) < warm-2 ({idx_warm_2}) < program ({idx_program})"
+            );
+            let program_cookie = header_value(&requests[idx_program].headers, "cookie");
+            assert!(
+                program_cookie
+                    .as_deref()
+                    .is_some_and(|header| header.contains(&format!("pre={warm_pre}"))),
+                "expected warm-up cookie `pre={warm_pre}` on program request, got {program_cookie:?}"
+            );
+
+            // 2. Session-level `[]` overrides Run-level `session.warm_up.urls`.
+            let s2 = client
+                .call(
+                    "run.new_session",
+                    &json!({
+                        "run_id": "warm-up-855",
+                        "settings": { "session": { "warm_up": { "urls": [] } } }
+                    }),
+                )
+                .await;
+            let s2_id = s2["session_id"].as_str().unwrap().to_owned();
+            let p2 = client
+                .call("session.new_page", &json!({ "session_id": s2_id }))
+                .await;
+            let p2_id = p2["page_id"].as_str().unwrap().to_owned();
+            client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": p2_id, "url": override_url }),
+                )
+                .await;
+
+            let received_after_override = proving_ground.received_requests().unwrap();
+            let warm_1_count = received_after_override
+                .of_the_case()
+                .filter(|r| r.target == "/login?mark=warm-1")
+                .count();
+            let warm_2_count = received_after_override
+                .of_the_case()
+                .filter(|r| r.target == "/?mark=warm-2")
+                .count();
+            assert_eq!(warm_1_count, 1, "Session `[]` must skip warm-up URL 1");
+            assert_eq!(warm_2_count, 1, "Session `[]` must skip warm-up URL 2");
+            let s2_cookies = client
+                .call("session.cookies", &json!({ "session_id": s2_id }))
+                .await;
+            assert!(
+                s2_cookies["cookies"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|cookie| cookie["name"] != json!("pre")),
+                "Session `[]` must not inherit s1's warm-up cookie: {s2_cookies}"
+            );
+
+            // 3. Page scope is rejected with `setting_not_applicable`.
+            let page_scope_err = client
+                .ask(
+                    "session.new_page",
+                    &json!({
+                        "session_id": s2_id,
+                        "settings": { "session": { "warm_up": { "urls": [warm_url_1] } } }
+                    }),
+                )
+                .await;
+            assert_eq!(
+                page_scope_err["error"]["data"]["code"],
+                json!("setting_not_applicable"),
+                "expected setting_not_applicable at Page scope: {page_scope_err}"
+            );
+
+            // 4. Invalid warm-up URL is rejected with `setting_invalid`.
+            let invalid_url_err = client
+                .ask(
+                    "run.new_session",
+                    &json!({
+                        "run_id": "warm-up-855",
+                        "settings": { "session": { "warm_up": { "urls": ["file:///etc/passwd"] } } }
+                    }),
+                )
+                .await;
+            assert_eq!(
+                invalid_url_err["error"]["data"]["code"],
+                json!("setting_invalid"),
+                "expected setting_invalid for file:// warm-up URL: {invalid_url_err}"
+            );
+
+            // 5. Warm-up navigation failure after partial warm-up closes the Session cleanly.
+            let fail_reply = client
+                .ask(
+                    "run.new_session",
+                    &json!({
+                        "run_id": "warm-up-855",
+                        "settings": {
+                            "session": {
+                                "warm_up": {
+                                    "urls": [partial_fail_url, "http://127.0.0.1:1/blocked"]
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(
+                fail_reply.get("error").is_some(),
+                "expected warm-up failure to fail run.new_session: {fail_reply}"
+            );
+            let received_after_fail = proving_ground.received_requests().unwrap();
+            assert!(
+                received_after_fail
+                    .of_the_case()
+                    .any(|r| r.target == "/?mark=warm-before-fail"),
+                "first warm-up URL should have browsed before second URL failed"
+            );
+
+            // Run remains healthy after the failed warm-up Session closed cleanly.
+            let s3 = client
+                .call(
+                    "run.new_session",
+                    &json!({
+                        "run_id": "warm-up-855",
+                        "settings": { "session": { "warm_up": { "urls": [] } } }
+                    }),
+                )
+                .await;
+            assert!(s3["session_id"].is_string(), "{s3}");
+            client
+                .call("run.finish", &json!({ "run_id": "warm-up-855" }))
+                .await;
+
+            // 6. Warm-up must NOT commit unjudged responses to the Response cache
+            //    even when `cache.mode: "revalidate"` is enabled (ADR 0046, spec #599).
+            let cache_warm_url = proving_ground.url("cache.test", "/fresh/warm-no-store");
+            let mut cache_run_settings = Map::new();
+            cache_run_settings.insert("cache".to_owned(), json!({ "mode": "revalidate" }));
+            cache_run_settings.insert(
+                "session".to_owned(),
+                json!({ "warm_up": { "urls": [cache_warm_url] } }),
+            );
+            let cache_run_settings = proving_ground_settings(&proving_ground, cache_run_settings);
+            client
+                .call(
+                    "run.start",
+                    &json!({ "run_id": "warm-up-cache-855", "settings": cache_run_settings }),
+                )
+                .await;
+            let _s_cache = client
+                .call("run.new_session", &json!({ "run_id": "warm-up-cache-855" }))
+                .await;
+            let stats_after_warm = client.call("cache.stats", &json!({})).await;
+            assert_eq!(
+                stats_after_warm["entries"],
+                json!(0),
+                "warm-up must discard pending cache entries without storing unjudged documents: {stats_after_warm}"
+            );
+            // Open a second Session (empty Chromium per-context HTTP cache, same
+            // Goodfetch Response cache partition) to verify the program `page.goto`
+            // fetches live rather than hitting a Response cache entry from warm-up,
+            // and then commits the judged document into the Response cache.
+            let s_cache_2 = client
+                .call(
+                    "run.new_session",
+                    &json!({
+                        "run_id": "warm-up-cache-855",
+                        "settings": { "session": { "warm_up": { "urls": [] } } }
+                    }),
+                )
+                .await;
+            let s_cache_2_id = s_cache_2["session_id"].as_str().unwrap().to_owned();
+            let p_cache = client
+                .call("session.new_page", &json!({ "session_id": s_cache_2_id }))
+                .await;
+            let p_cache_id = p_cache["page_id"].as_str().unwrap().to_owned();
+            client
+                .call(
+                    "page.goto",
+                    &json!({ "page_id": p_cache_id, "url": cache_warm_url }),
+                )
+                .await;
+            let received_cache = proving_ground.received_requests().unwrap();
+            let cache_hits = received_cache
+                .of_the_case()
+                .filter(|r| r.host == "cache.test" && r.target == "/fresh/warm-no-store")
+                .count();
+            assert_eq!(
+                cache_hits, 2,
+                "program page.goto must fetch live after warm-up discarded its unjudged response"
+            );
+            let stats_after_program = client.call("cache.stats", &json!({})).await;
+            assert!(
+                stats_after_program["entries"].as_u64().unwrap_or(0) >= 1,
+                "judged program page.goto must populate the Response cache: {stats_after_program}"
+            );
+            client
+                .call("run.finish", &json!({ "run_id": "warm-up-cache-855" }))
+                .await;
+
+            // 7. Warm-up network fetches meter against Run `requests` Usage Limits.
+            let mut limited_settings = Map::new();
+            limited_settings.insert(
+                "session".to_owned(),
+                json!({ "warm_up": { "urls": [warm_url_1, warm_url_2] } }),
+            );
+            let limited_settings = proving_ground_settings(&proving_ground, limited_settings);
+            client
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": "warm-up-limit-855",
+                        "settings": limited_settings,
+                        "limits": [{ "usage_kind": "requests", "amount": 1 }]
+                    }),
+                )
+                .await;
+            let limit_reply = client
+                .ask("run.new_session", &json!({ "run_id": "warm-up-limit-855" }))
+                .await;
+            assert_eq!(
+                limit_reply["error"]["data"]["code"],
+                json!("limit_reached"),
+                "second warm-up URL must fail with limit_reached under requests limit 1: {limit_reply}"
+            );
+            client
+                .call("run.finish", &json!({ "run_id": "warm-up-limit-855" }))
+                .await;
+
+            client.close().await;
+        };
+        let deps = dependencies(env.home(), &cache, clock);
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.unwrap();
+    });
+}
+
+/// The running engine's background Saved identity expiry sweep deletes a stale
+/// identity past `saved_identity.max_unused_age` on `Clock` advance WITHOUT
+/// calling `identity.list` first, recording `saved_identity_deleted`
+/// (`reason: "expired"`, `actor: "engine"`) in the Audit log; clearing
+/// `saved_identity.max_unused_age` to `null` via `clear = [...]` keeps the
+/// identity past 30 days; and setting `saved_identity.max_unused_age` at
+/// Session scope returns `setting_not_applicable`.
+///
+/// Covers: `story:8-56`, `setting:saved_identity.max_unused_age`, `error:setting_not_applicable`
+#[test]
+fn saved_identity_background_sweep_expires_stale_keeps_null_and_rejects_session_scope() {
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let version = ProductVersion::parse("0.0.0").unwrap();
+
+    // Phase 1: Default 30-day expiry sweep deletes stale identity without RPC reads,
+    // writes Audit `saved_identity_deleted` (`reason: "expired"`, `actor: "engine"`),
+    // and rejects `saved_identity.max_unused_age` at Session scope.
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(start);
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let engine = real_collie_engine(RecordingGate::new());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            clock.sleep(Duration::from_secs(1)).await;
+
+            // Session scope for `saved_identity.max_unused_age` is `setting_not_applicable`.
+            client
+                .call("run.start", &json!({ "run_id": "scope-856" }))
+                .await;
+            let scope_err = client
+                .ask(
+                    "run.new_session",
+                    &json!({
+                        "run_id": "scope-856",
+                        "settings": { "saved_identity": { "max_unused_age": 60_000 } }
+                    }),
+                )
+                .await;
+            assert_eq!(
+                scope_err["error"]["data"]["code"],
+                json!("setting_not_applicable"),
+                "expected setting_not_applicable at Session scope: {scope_err}"
+            );
+            client
+                .call("run.finish", &json!({ "run_id": "scope-856" }))
+                .await;
+
+            // Import `stale-856` at t0, advance 20d, import `fresh-856`, then advance 11d
+            // (stale-856 is 31d unused, fresh-856 is 11d unused).
+            client
+                .call(
+                    "identity.import",
+                    &json!({
+                        "name": "stale-856",
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": "sid=stale",
+                            "domain": "portal.test",
+                        }
+                    }),
+                )
+                .await;
+            clock.sleep(Duration::from_hours(20 * 24)).await;
+            client
+                .call(
+                    "identity.import",
+                    &json!({
+                        "name": "fresh-856",
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": "sid=fresh",
+                            "domain": "portal.test",
+                        }
+                    }),
+                )
+                .await;
+            clock.sleep(Duration::from_hours(11 * 24)).await;
+
+            // Inspect SQLite & Audit log BEFORE calling `identity.list` to prove the
+            // background sweep deleted `stale-856` on its own.
+            assert_eq!(
+                stored_identity_names(env.home(), &version),
+                vec!["fresh-856".to_owned()],
+                "background sweep must delete stale-856 and keep fresh-856"
+            );
+            let audits = audit_entries(env.home());
+            let expired_entries: Vec<_> = audits
+                .iter()
+                .filter(|entry| entry["kind"] == json!("saved_identity_deleted"))
+                .collect();
+            assert_eq!(
+                expired_entries.len(),
+                1,
+                "expected exactly one expired deletion audit entry: {audits:?}"
+            );
+            assert_eq!(expired_entries[0]["actor"], json!({ "kind": "engine" }));
+            assert_eq!(expired_entries[0]["details"]["name"], json!("stale-856"));
+            assert_eq!(expired_entries[0]["details"]["reason"], json!("expired"));
+
+            // Confirm via `identity.list` as well.
+            let listed = client.call("identity.list", &json!({})).await;
+            let items = listed["identities"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{listed}");
+            assert_eq!(items[0]["name"], json!("fresh-856"));
+
+            client.close().await;
+        };
+        let mut deps = dependencies(env.home(), &cache, clock);
+        deps.blocking = BlockingPolicy::Inline;
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.unwrap();
+    });
+
+    // Phase 2: `clear = ["saved_identity.max_unused_age"]` (`null`) keeps the
+    // identity past 30 days with zero `saved_identity_deleted` Audit entries.
+    let env_null = TestEnv::new();
+    let cache_null = browser_cache(&env_null).expect("Chrome for Testing is installed");
+    let config_path = Home::new(env_null.home().to_path_buf())
+        .per_major(&version)
+        .join(USER_CONFIGURATION_FILE);
+    let existing = std::fs::read_to_string(&config_path).unwrap();
+    let updated = existing.replacen(
+        "version = \"0.1\"\n",
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+        1,
+    );
+    assert_ne!(
+        updated,
+        existing,
+        "expected version header in {}",
+        config_path.display()
+    );
+    std::fs::write(&config_path, updated).unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(start);
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let engine = real_collie_engine(RecordingGate::new());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "identity.import",
+                    &json!({
+                        "name": "kept-856",
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": "sid=kept",
+                            "domain": "portal.test",
+                        }
+                    }),
+                )
+                .await;
+
+            // Advance 60 days (double the default 30-day expiry).
+            clock.sleep(Duration::from_hours(60 * 24)).await;
+
+            assert_eq!(
+                stored_identity_names(env_null.home(), &version),
+                vec!["kept-856".to_owned()],
+                "`null` saved_identity.max_unused_age must keep identities past 30 days"
+            );
+            let audits = audit_entries(env_null.home());
+            assert!(
+                audits
+                    .iter()
+                    .all(|entry| entry["kind"] != json!("saved_identity_deleted")),
+                "expected no saved_identity_deleted audit entry under null: {audits:?}"
+            );
+            let listed = client.call("identity.list", &json!({})).await;
+            assert_eq!(listed["identities"].as_array().unwrap().len(), 1);
+            assert_eq!(listed["identities"][0]["name"], json!("kept-856"));
+
+            client.close().await;
+        };
+        let mut deps = dependencies(env_null.home(), &cache_null, clock);
+        deps.blocking = BlockingPolicy::Inline;
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.unwrap();
+    });
+}
+
+/// Operator policy `[lock.saved_identity]` cannot be silenced by user `clear`
+/// in `configuration.toml`, while a broken `configuration.toml` with no
+/// Operator policy lock/cap keeps identities intact across BOTH background
+/// sweep and `identity.list` (B4 / disp B7).
+#[test]
+fn saved_identity_operator_lock_survives_user_clear_and_broken_config_fails_safe() {
+    use goodfetch_protocol::home::OPERATOR_POLICY_FILE;
+
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let version = ProductVersion::parse("0.0.0").unwrap();
+
+    // Phase 1: Operator policy locks `saved_identity.max_unused_age = 60_000`,
+    // while user `configuration.toml` adds `clear = ["saved_identity.max_unused_age"]`.
+    // Background sweep must STILL enforce the Operator's 60 s lock.
+    let env_locked = TestEnv::new();
+    let cache_locked = browser_cache(&env_locked).expect("Chrome for Testing is installed");
+    let major_locked = Home::new(env_locked.home().to_path_buf()).per_major(&version);
+    std::fs::create_dir_all(&major_locked).unwrap();
+    std::fs::write(
+        major_locked.join(OPERATOR_POLICY_FILE),
+        "version = \"0.1\"\n\n[lock.saved_identity]\nmax_unused_age = 60000\n",
+    )
+    .unwrap();
+    let user_path_locked = major_locked.join(USER_CONFIGURATION_FILE);
+    let existing = std::fs::read_to_string(&user_path_locked).unwrap();
+    std::fs::write(
+        &user_path_locked,
+        existing.replacen(
+            "version = \"0.1\"\n",
+            "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+            1,
+        ),
+    )
+    .unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(start);
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let engine = real_collie_engine(RecordingGate::new());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "identity.import",
+                    &json!({
+                        "name": "locked-856",
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": "sid=locked",
+                            "domain": "portal.test",
+                        }
+                    }),
+                )
+                .await;
+
+            clock.sleep(Duration::from_secs(130)).await;
+
+            assert!(
+                stored_identity_names(env_locked.home(), &version).is_empty(),
+                "Operator policy lock must still expire stale identity despite conflicting user clear"
+            );
+            let audits = audit_entries(env_locked.home());
+            assert!(
+                audits.iter().any(|entry| {
+                    entry["kind"] == json!("saved_identity_deleted")
+                        && entry["details"]["name"] == json!("locked-856")
+                        && entry["details"]["reason"] == json!("expired")
+                }),
+                "expected expired deletion audit entry under Operator lock: {audits:?}"
+            );
+            client.close().await;
+        };
+        let mut deps = dependencies(env_locked.home(), &cache_locked, clock);
+        deps.blocking = BlockingPolicy::Inline;
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.unwrap();
+    });
+
+    // Phase 2: Broken `configuration.toml` with no Operator policy must fail safe:
+    // neither the background sweep nor `identity.list` expires identities.
+    let env_broken = TestEnv::new();
+    let cache_broken = browser_cache(&env_broken).expect("Chrome for Testing is installed");
+    let user_path_broken = Home::new(env_broken.home().to_path_buf())
+        .per_major(&version)
+        .join(USER_CONFIGURATION_FILE);
+    std::fs::write(&user_path_broken, "broken toml [[[").unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(start);
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let engine = real_collie_engine(RecordingGate::new());
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call(
+                    "identity.import",
+                    &json!({
+                        "name": "safe-broken",
+                        "source": {
+                            "kind": "cookie_header",
+                            "header": "sid=safe",
+                            "domain": "portal.test",
+                        }
+                    }),
+                )
+                .await;
+
+            clock.sleep(Duration::from_hours(60 * 24)).await;
+
+            // Calling `identity.list` under broken config must NOT fall back to 30 days and delete it.
+            let listed = client.call("identity.list", &json!({})).await;
+            let items = listed["identities"].as_array().unwrap();
+            assert_eq!(
+                items.len(),
+                1,
+                "broken config must preserve identity: {listed}"
+            );
+            assert_eq!(items[0]["name"], json!("safe-broken"));
+            let audits = audit_entries(env_broken.home());
+            assert!(
+                audits
+                    .iter()
+                    .all(|entry| entry["kind"] != json!("saved_identity_deleted")),
+                "broken config must not write saved_identity_deleted: {audits:?}"
+            );
+            client.close().await;
+        };
+        let mut deps = dependencies(env_broken.home(), &cache_broken, clock);
+        deps.blocking = BlockingPolicy::Inline;
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.unwrap();
+    });
 }

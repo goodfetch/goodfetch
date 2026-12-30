@@ -88,6 +88,12 @@ pub enum Effect {
     /// Its Session's login was lost and not recovered (`logged_out`, ADR 0006):
     /// retires a non-exempt Session so its replacement opens fresh.
     LoggedOut,
+    /// Its Session's Saved identity source could not open
+    /// (`saved_identity_not_found`, `saved_identity_mismatch`, or
+    /// `session_bound_to_machine`): retires the broken Session without
+    /// escalating proxy tiers so `session.pool.sources` rotates cleanly to the
+    /// next configured source (ADR 0035).
+    SourceUnavailable,
     /// A Wall allowance refetch was refused by the site (ADR 0052): never
     /// scores down, retires, rotates, or escalates the Session. Wired once
     /// Wall allowance refetch lands (issue 757).
@@ -127,6 +133,9 @@ enum Retirement {
     PoolFull,
     /// Its login was lost and not recovered (`logged_out`, ADR 0006).
     LoggedOut,
+    /// Its Saved identity source could not open (`saved_identity_not_found`,
+    /// `saved_identity_mismatch`, or `session_bound_to_machine`, ADR 0035).
+    SourceUnavailable,
 }
 
 impl Retirement {
@@ -140,6 +149,7 @@ impl Retirement {
             Self::Blocked => "blocked",
             Self::PoolFull => "pool_full",
             Self::LoggedOut => "logged_out",
+            Self::SourceUnavailable => "source_unavailable",
         }
     }
 }
@@ -196,6 +206,14 @@ struct Drawable {
     room: bool,
     at_tier: Vec<u64>,
     every: Vec<u64>,
+}
+
+/// Domain-escalation facts resolved at the start of [`SessionPool::settle`].
+struct SettledEscalation {
+    outcome: SettleOutcome,
+    retire_on_block: bool,
+    already_retired_by_block: bool,
+    was_trial: bool,
 }
 
 /// The Sessions of one pool.
@@ -306,10 +324,11 @@ pub struct SessionPool {
     replaced: BTreeMap<String, u64>,
     /// The Sessions that rotated within a block, not yet taken.
     rotated: Vec<Rotated>,
-    /// The domain keys a block that retired a Session left owing a new
-    /// one, which their next on-demand draw opens (ADR 0021); in memory
-    /// only.
-    owed: BTreeSet<String>,
+    /// The `(pool, domain_key)` pairs a block that retired a Session left owing
+    /// a new one, which that pool's next on-demand draw opens (ADR 0021); in
+    /// memory only. Scoped per pool so one pool's block never forces an
+    /// unrelated pool (such as a Saved-identity pool) to rotate.
+    owed: BTreeSet<(PoolKey, String)>,
     /// The Run's configured proxy-tier escalation ladder (ADR 0021; spec
     /// #600): empty when no paid proxy pool is configured.
     ladder: Ladder,
@@ -323,6 +342,10 @@ pub struct SessionPool {
     /// and proxy-tier escalation (ADR 0056: a Profile directory used in place
     /// or a Borrowed browser); in memory only.
     exempt: BTreeSet<PoolKey>,
+    /// Pools whose browser Sessions bind to a Saved identity, so their proxy
+    /// tier stays pinned to the Run's base tier rather than following or
+    /// climbing crawl-wide proxy-tier escalation (ADR 0035); in memory only.
+    pinned_proxy_tier: BTreeSet<PoolKey>,
 }
 
 impl SessionPool {
@@ -374,6 +397,7 @@ impl SessionPool {
             next_trial_at: BTreeMap::new(),
             trial_sessions: BTreeMap::new(),
             exempt: BTreeSet::new(),
+            pinned_proxy_tier: BTreeSet::new(),
         })
     }
 
@@ -383,6 +407,17 @@ impl SessionPool {
     #[must_use]
     pub fn with_exempt_pools(self, exempt: BTreeSet<PoolKey>) -> Self {
         Self { exempt, ..self }
+    }
+
+    /// Marks `pinned` pools as keeping their browser Sessions pinned to the
+    /// ladder's base proxy tier rather than climbing or following crawl-wide
+    /// proxy-tier escalation (ADR 0035: Saved identities).
+    #[must_use]
+    pub fn with_pinned_proxy_tier_pools(self, pinned_proxy_tier: BTreeSet<PoolKey>) -> Self {
+        Self {
+            pinned_proxy_tier,
+            ..self
+        }
     }
 
     /// Whether `pool` is exempt from rotation, retirement, and proxy-tier
@@ -398,6 +433,13 @@ impl SessionPool {
     /// Session.
     fn is_exempt_session(&self, pool: &PoolKey, sends_from: SendsFrom) -> bool {
         sends_from == SendsFrom::Browser && self.exempt.contains(pool)
+    }
+
+    /// Whether a browser Session in `pool` keeps its proxy tier pinned to the
+    /// Run's base tier rather than following or climbing crawl-wide proxy-tier
+    /// escalation (ADR 0035).
+    fn is_proxy_tier_pinned_session(&self, pool: &PoolKey, sends_from: SendsFrom) -> bool {
+        sends_from == SendsFrom::Browser && self.pinned_proxy_tier.contains(pool)
     }
 
     /// Reserves a serving Session immediately, including one already
@@ -654,13 +696,15 @@ impl SessionPool {
             sends_from,
             ..
         } = *wanted;
-        let decision = self.draw_decision(domain_key, settings, now);
+        let pinned = self.is_proxy_tier_pinned_session(pool, sends_from);
+        let decision = (!pinned).then(|| self.draw_decision(domain_key, settings, now));
+        let target_tier = decision.map_or_else(|| self.ladder.base_tier(), |d| d.tier);
         let Drawable {
             tier,
             room,
             at_tier,
             every,
-        } = self.drawable_at(pool, decision.tier, sends_from, (settings, now));
+        } = self.drawable_at(pool, target_tier, sends_from, (settings, now));
         let position = if room {
             self.open_session(pool, tier, sends_from, now, domain_key)
         } else if at_tier.is_empty() {
@@ -672,7 +716,9 @@ impl SessionPool {
         } else {
             self.pick(&at_tier)
         };
-        self.commit_draw_decision(domain_key, decision, &id(pool, position));
+        if let Some(decision) = decision {
+            self.commit_draw_decision(domain_key, decision, &id(pool, position));
+        }
         position
     }
 
@@ -698,13 +744,15 @@ impl SessionPool {
             host,
             sends_from,
         } = *wanted;
-        let decision = self.draw_decision(domain_key, settings, now);
+        let pinned = self.is_proxy_tier_pinned_session(pool, sends_from);
+        let decision = (!pinned).then(|| self.draw_decision(domain_key, settings, now));
+        let target_tier = decision.map_or_else(|| self.ladder.base_tier(), |d| d.tier);
         let Drawable {
             tier,
             room,
             mut at_tier,
             every,
-        } = self.drawable_at(pool, decision.tier, sends_from, (settings, now));
+        } = self.drawable_at(pool, target_tier, sends_from, (settings, now));
         at_tier.retain(|position| !self.in_blocked_block(pool, *position, domain_key));
         let free: Vec<u64> = at_tier
             .iter()
@@ -716,7 +764,10 @@ impl SessionPool {
                     .is_none_or(|concurrency| serving.unwrap_or_default() < concurrency)
             })
             .collect();
-        let owed = self.owed.contains(domain_key);
+        let owed_key = (!self.owed.is_empty())
+            .then(|| (pool.clone(), domain_key.to_owned()))
+            .filter(|key| self.owed.contains(key));
+        let owed = owed_key.is_some();
         let position = if !owed && !free.is_empty() {
             self.prefer(pool, &free, host, settings.affinity)
         } else if !(room || owed || at_tier.is_empty()) {
@@ -729,10 +780,14 @@ impl SessionPool {
                 let making_room = self.pick(&every);
                 self.retire(pool, making_room, Retirement::PoolFull);
             }
-            self.owed.remove(domain_key);
+            if let Some(key) = owed_key {
+                self.owed.remove(&key);
+            }
             self.open_session(pool, tier, sends_from, now, domain_key)
         };
-        self.commit_draw_decision(domain_key, decision, &id(pool, position));
+        if let Some(decision) = decision {
+            self.commit_draw_decision(domain_key, decision, &id(pool, position));
+        }
         Some(position)
     }
 
@@ -840,7 +895,11 @@ impl SessionPool {
         sends_from: SendsFrom,
         (settings, now): (&PoolSettings, SystemTime),
     ) -> Drawable {
-        let tier = self.tier_of(domain_key);
+        let tier = if self.is_proxy_tier_pinned_session(pool, sends_from) {
+            self.ladder.base_tier()
+        } else {
+            self.tier_of(domain_key)
+        };
         self.drawable_at(pool, tier, sends_from, (settings, now))
     }
 
@@ -982,37 +1041,22 @@ impl SessionPool {
         now: SystemTime,
     ) -> SettleOutcome {
         let (pool, position) = key(&session.id);
-        let exempt = self
+        let session_sends_from = self
             .pools
             .get(&pool)
             .and_then(|sessions| sessions.open.get(&position))
-            .is_some_and(|open| self.is_exempt_session(&pool, open.stored.sends_from));
+            .map(|open| open.stored.sends_from)
+            .or_else(|| self.retiring.get(&session.id).map(|row| row.sends_from));
+        let exempt =
+            session_sends_from.is_some_and(|sends_from| self.is_exempt_session(&pool, sends_from));
         if exempt {
             self.released(&session.id);
             return SettleOutcome::Unchanged;
         }
-        let was_trial = self
-            .trial_sessions
-            .get(domain_key)
-            .is_some_and(|trial_id| trial_id == &session.id);
-        if was_trial {
-            self.trial_sessions.remove(domain_key);
-        }
-        let already_retired_by_block = self
-            .retiring
-            .get(&session.id)
-            .is_some_and(|row| row.retired_because == Some(Retirement::Escalated.as_str()));
-        let settle_cause = settle_cause_of(&effect, session.proxy_tier, already_retired_by_block);
-        let decision = decide_settle(
-            self.domain_escalation(domain_key),
-            settle_cause,
-            was_trial,
-            &self.ladder,
-            settings.trial_interval,
-            now,
-        );
-        self.apply_domain_escalation(domain_key, decision.next);
-        let outcome = decision.outcome;
+        let pinned = session_sends_from
+            .is_some_and(|sends_from| self.is_proxy_tier_pinned_session(&pool, sends_from));
+        let escalation =
+            self.settle_escalation(session, domain_key, &effect, settings, now, pinned);
         let retirement = match effect {
             Effect::Neutral | Effect::WallRefetchRefused => None,
             Effect::Success => {
@@ -1028,13 +1072,14 @@ impl SessionPool {
                 .scored_down(&pool, position, settings)
                 .then_some(Retirement::ErrorScore),
             Effect::LoggedOut => Some(Retirement::LoggedOut),
+            Effect::SourceUnavailable => Some(Retirement::SourceUnavailable),
             Effect::TransportRefused => {
                 self.scored_down(&pool, position, settings);
                 Some(Retirement::Blocked)
             }
             Effect::Blocked(cause) => match cause {
                 BlockCause::RateLimit | BlockCause::IpBlock => {
-                    if already_retired_by_block && !was_trial {
+                    if escalation.already_retired_by_block && !escalation.was_trial {
                         // A late block from a Session already retired by a
                         // block for this domain (spec #600's
                         // `block_on_retired_session`): state does not
@@ -1044,7 +1089,12 @@ impl SessionPool {
                         None
                     } else {
                         self.scored_down(&pool, position, settings);
-                        decision.retire_session.then_some(Retirement::Escalated)
+                        let reason = if pinned {
+                            Retirement::Blocked
+                        } else {
+                            Retirement::Escalated
+                        };
+                        escalation.retire_on_block.then_some(reason)
                     }
                 }
                 BlockCause::Challenge | BlockCause::Captcha => {
@@ -1064,15 +1114,65 @@ impl SessionPool {
             if matches!(retirement, Retirement::Escalated | Retirement::Blocked) {
                 self.blocked_on(&pool, position, domain_key);
                 // Escalation by new Session (ADR 0021): the domain's next
-                // draw opens one whatever the growth rule says.
+                // draw in this pool opens one whatever the growth rule says.
                 if settings.growth == Growth::OnDemand {
-                    self.owed.insert(domain_key.to_owned());
+                    self.owed.insert((pool.clone(), domain_key.to_owned()));
                 }
             }
             self.retire(&pool, position, retirement);
         }
         self.released(&session.id);
-        outcome
+        escalation.outcome
+    }
+
+    /// Evaluates domain proxy-tier escalation for `session`'s settlement;
+    /// pinned Saved-identity Sessions skip domain escalation completely so
+    /// their proxy tier never climbs and never contaminates sibling pools.
+    fn settle_escalation(
+        &mut self,
+        session: &ServingSession,
+        domain_key: &str,
+        effect: &Effect,
+        settings: &PoolSettings,
+        now: SystemTime,
+        pinned: bool,
+    ) -> SettledEscalation {
+        if pinned {
+            let already_retired = self.retiring.contains_key(&session.id);
+            return SettledEscalation {
+                outcome: SettleOutcome::Unchanged,
+                retire_on_block: !already_retired,
+                already_retired_by_block: already_retired,
+                was_trial: false,
+            };
+        }
+        let was_trial = self
+            .trial_sessions
+            .get(domain_key)
+            .is_some_and(|trial_id| trial_id == &session.id);
+        if was_trial {
+            self.trial_sessions.remove(domain_key);
+        }
+        let already_retired_by_block = self
+            .retiring
+            .get(&session.id)
+            .is_some_and(|row| row.retired_because == Some(Retirement::Escalated.as_str()));
+        let settle_cause = settle_cause_of(effect, session.proxy_tier, already_retired_by_block);
+        let decision = decide_settle(
+            self.domain_escalation(domain_key),
+            settle_cause,
+            was_trial,
+            &self.ladder,
+            settings.trial_interval,
+            now,
+        );
+        self.apply_domain_escalation(domain_key, decision.next);
+        SettledEscalation {
+            outcome: decision.outcome,
+            retire_on_block: decision.retire_session,
+            already_retired_by_block,
+            was_trial,
+        }
     }
 
     /// Learns that a Challenge met on a tier short of the browser moved a
@@ -1386,6 +1486,7 @@ fn settle_cause_of(
         Effect::Neutral
         | Effect::PageCheckFailed
         | Effect::LoggedOut
+        | Effect::SourceUnavailable
         | Effect::TransportRefused
         | Effect::Blocked(_) => SettleCause::Other,
     }

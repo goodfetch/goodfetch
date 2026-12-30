@@ -5,14 +5,21 @@
 import { expectTypeOf } from "vitest";
 import {
   isCollieError,
+  type BlockedDetails,
   type BlockedError,
+  type ChallengeStep,
+  type ChallengeStepOutcome,
+  type ChallengeStepRecord,
+  type ChallengeUnsolvedDetails,
+  type ChallengeUnsolvedError,
   type CollieError,
   type CollieErrorCode,
   type DeadlineExceededError,
-  type GoodfetchError,
-  type SettingInvalidError,
   type ErrorLimit,
-} from "./generated/index.ts";
+  type GoodfetchError,
+  type PageError,
+  type SettingInvalidError,
+} from "./index.ts";
 
 declare const caught: unknown;
 
@@ -30,13 +37,28 @@ if (isCollieError(caught)) {
     case "blocked":
       expectTypeOf(caught).toEqualTypeOf<BlockedError>();
       expectTypeOf(caught.group).toEqualTypeOf<"page">();
+      expectTypeOf(caught.retryAfter).toEqualTypeOf<Date | null>();
+      expectTypeOf(caught.typedDetails).toEqualTypeOf<Readonly<BlockedDetails> | undefined>();
+      break;
+    case "challenge_unsolved":
+      expectTypeOf(caught).toEqualTypeOf<ChallengeUnsolvedError>();
+      expectTypeOf(caught).toExtend<PageError<"challenge_unsolved">>();
+      expectTypeOf(caught.group).toEqualTypeOf<"page">();
+      expectTypeOf(caught.typedDetails).toEqualTypeOf<
+        Readonly<ChallengeUnsolvedDetails> | undefined
+      >();
       break;
     default:
       expectTypeOf(caught).not.toEqualTypeOf<BlockedError>();
+      expectTypeOf(caught).not.toEqualTypeOf<ChallengeUnsolvedError>();
   }
   // @ts-expect-error: no Collie Error code is spelled so.
   expectTypeOf(caught.code === "setting-invalid").toBeBoolean();
 }
+
+declare const stepRecord: ChallengeStepRecord;
+expectTypeOf(stepRecord.step).toEqualTypeOf<ChallengeStep>();
+expectTypeOf(stepRecord.outcome).toEqualTypeOf<ChallengeStepOutcome>();
 
 declare const error: CollieError;
 expectTypeOf(error).toExtend<GoodfetchError>();

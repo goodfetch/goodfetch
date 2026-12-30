@@ -118,6 +118,7 @@ pub(in crate::sessions) struct ReopenDeps<'a> {
     pub(in crate::sessions) pool: &'a Pool,
     pub(in crate::sessions) human_cell: &'a OnceCell<human_input::Plan>,
     pub(in crate::sessions) evicting_spares: &'a EvictingSpares,
+    pub(in crate::sessions) download_watchers: &'a super::super::lend::LendTeardownGate,
     pub(in crate::sessions) approvals: &'a Approvals,
     pub(in crate::sessions) pins: &'a [PinnedArtifact],
 }
@@ -152,6 +153,7 @@ pub(in crate::sessions) async fn reopened_session(
         pool,
         human_cell,
         evicting_spares,
+        download_watchers,
         approvals,
         pins,
     } = deps;
@@ -483,10 +485,19 @@ pub(in crate::sessions) async fn reopened_session(
         source_timezone_id: reopened_source.source_timezone_id,
         source_user_agent: reopened_source.source_user_agent,
     };
+    let saved_identity_pin = if reopen_failed.is_none() {
+        recorded_source_base
+            .saved_identity_name
+            .as_deref()
+            .map(|name| context.engine().saved_identities().pin(name))
+    } else {
+        None
+    };
     warn_gpc(run, &session, gpc).await;
     Ok(Session::build(SessionBuild {
         owner,
         evicting_spares: evicting_spares.clone(),
+        download_watchers: download_watchers.clone(),
         run: Arc::clone(run),
         position,
         seat,
@@ -531,6 +542,7 @@ pub(in crate::sessions) async fn reopened_session(
             recorded_source_base,
         },
         holds_login: reopened_source.holds_login,
+        saved_identity_pin,
     }))
 }
 

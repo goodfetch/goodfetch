@@ -27,7 +27,9 @@ use std::sync::{Arc, Mutex};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::transport::{self, Network};
+use goodfetch_protocol::home::{RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PROVENANCE};
 use goodfetch_recording_gate::RecordingGate;
+use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
     Canaries, CertifiedFakeCdp, CertifiedFakeCdpWs, Output, ProvingGround, SecretKind, TestEnv,
     browser_cache,
@@ -443,6 +445,462 @@ fn secret_fill_types_on_bound_domain_and_refuses_other_origin_without_leaking_ca
         ])
         .unwrap();
     assert!(leaks.is_empty(), "password canary leaked: {leaks:?}");
+}
+
+/// In a `stealth` Session with `stealth.human_input` on, Run trace Provenance
+/// and `browser.cdp_command_log` active, and a short `timeout.action`
+/// configured via settings, typing a Secret placeholder through `locator.fill`
+/// reaches the field exactly once (`input` fires once, `0` `keydown`s, one
+/// `Input.insertText`), `locator.press_sequentially` emits `0` `Backspace`
+/// slips, and neither responses, logs, Audit entries, nor any Run trace file
+/// carries the resolved secret (only the placeholder) (ADR 0092, #1022).
+///
+/// Covers: `story:8-44`, `operation:locator.fill`, `operation:locator.press_sequentially`, `setting:stealth.human_input`
+#[test]
+fn stealth_human_typing_secret_placeholder_types_once_and_traces_only_placeholder() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 1022).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let mut canaries = Canaries::new(env.seed());
+    let password = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let engine = real_collie_engine(RecordingGate::new());
+
+    let (subscriber, captured_logs) = goodfetch_test_support::capturing_with_exercise(&[
+        ("goodfetch_page", tracing::Level::DEBUG),
+        ("goodfetch_engine", tracing::Level::DEBUG),
+    ]);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut base = Map::new();
+    base.insert(
+        "browser".to_owned(),
+        json!({
+            "access_mode": "stealth",
+            "headless": true,
+            "cdp_command_log": true
+        }),
+    );
+    base.insert(
+        "stealth".to_owned(),
+        json!({ "human_input": true, "generated_identity": false }),
+    );
+    base.insert("timeout".to_owned(), json!({ "action": 1500 }));
+    base.insert("egress".to_owned(), json!({ "offline": true }));
+    base.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "site_pw": {
+                    "reference": "env:LOGIN_PW",
+                    "domains": [BOUND_DOMAIN]
+                }
+            }
+        }),
+    );
+    let settings = proving_ground_settings(&proving_ground, base);
+    let bound_url = proving_ground.url(BOUND_HOST, "/");
+
+    let (fill_reply, press_seq_reply, eval_reply, audit_reply, trace_reply) =
+        real_runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RealRpcClient::connect(&dialer, "rust").await;
+                client
+                    .call("run.start", &json!({ "run_id": RUN, "settings": settings }))
+                    .await;
+                let session = client
+                    .call("run.new_session", &json!({ "run_id": RUN }))
+                    .await;
+                let page = client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                let page_id = page["page_id"].as_str().unwrap().to_owned();
+
+                client
+                    .call("page.goto", &json!({ "page_id": page_id, "url": bound_url }))
+                    .await;
+                client
+                    .call(
+                        "page.evaluate",
+                        &json!({
+                            "page_id": page_id,
+                            "function": "() => {
+                                document.body.innerHTML = '<input id=\"password\" type=\"password\"><input id=\"password_seq\" type=\"password\">';
+                                globalThis.secretEvents = {
+                                    password: { inputs: 0, keydowns: [] },
+                                    password_seq: { inputs: 0, keydowns: [] },
+                                };
+                                for (const id of ['password', 'password_seq']) {
+                                    const el = document.getElementById(id);
+                                    el.addEventListener('input', () => { globalThis.secretEvents[id].inputs += 1; });
+                                    el.addEventListener('keydown', (e) => {
+                                        globalThis.secretEvents[id].keydowns.push({ key: e.key, trusted: e.isTrusted });
+                                    });
+                                }
+                            }"
+                        }),
+                    )
+                    .await;
+
+                let fill_reply = client
+                    .call(
+                        "locator.fill",
+                        &json!({
+                            "locator": { "page_id": page_id, "selector": "#password" },
+                            "value": "",
+                            "secret": "site_pw",
+                        }),
+                    )
+                    .await;
+                let press_seq_reply = client
+                    .call(
+                        "locator.press_sequentially",
+                        &json!({
+                            "locator": { "page_id": page_id, "selector": "#password_seq" },
+                            "text": "",
+                            "secret": "site_pw",
+                        }),
+                    )
+                    .await;
+
+                let eval_reply = client
+                    .call(
+                        "page.evaluate",
+                        &json!({
+                            "page_id": page_id,
+                            "function": "() => {
+                                const read = (id) => {
+                                    const val = document.getElementById(id).value;
+                                    return {
+                                        raw: val,
+                                        codes: Array.from(val).map(c => c.charCodeAt(0)),
+                                        inputs: globalThis.secretEvents[id].inputs,
+                                        keydowns: globalThis.secretEvents[id].keydowns,
+                                    };
+                                };
+                                return { fill: read('password'), seq: read('password_seq') };
+                            }"
+                        }),
+                    )
+                    .await;
+
+                let expected_codes: Vec<u16> = password.encode_utf16().collect();
+
+                // 1. `locator.fill` reached the field once via one `Input.insertText`
+                //    with zero keydowns, and the engine Mask replaced the returned value.
+                let fill_obs = &eval_reply["value"]["fill"];
+                assert_eq!(fill_obs["raw"], json!("%site_pw%"));
+                assert_eq!(fill_obs["codes"], json!(expected_codes));
+                assert_eq!(fill_obs["inputs"], json!(1), "{fill_obs}");
+                assert_eq!(fill_obs["keydowns"], json!([]), "{fill_obs}");
+
+                // 2. `locator.press_sequentially` delivered exact UTF-16 bytes with
+                //    zero Backspace slips on the secret value.
+                let seq_obs = &eval_reply["value"]["seq"];
+                assert_eq!(seq_obs["raw"], json!("%site_pw%"));
+                assert_eq!(seq_obs["codes"], json!(expected_codes));
+                let seq_keydowns = seq_obs["keydowns"].as_array().expect("seq keydowns");
+                assert!(
+                    seq_keydowns.len() >= password.len(),
+                    "expected trusted keydowns for press_sequentially: {seq_keydowns:?}"
+                );
+                assert!(
+                    seq_keydowns.iter().all(|e| e["trusted"] == json!(true)),
+                    "every press_sequentially keydown must be trusted: {seq_keydowns:?}"
+                );
+                assert!(
+                    !seq_keydowns.iter().any(|e| e["key"] == "Backspace"),
+                    "secret press_sequentially must emit zero Backspace slips: {seq_keydowns:?}"
+                );
+
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                let trace_reply = client.call("run.trace", &json!({ "run_id": RUN })).await;
+                let audit_reply = client.call("audit.export", &json!({})).await;
+                client.close().await;
+                (fill_reply, press_seq_reply, eval_reply, audit_reply, trace_reply)
+            };
+            let mut deps = dependencies(env.home(), &cache, Clock::system());
+            deps.environment
+                .insert("LOGIN_PW".into(), password.clone().into());
+            let (ended, out) =
+                tokio::join!(engine.run_attached(Network::InMemory(network), deps), driver);
+            ended.unwrap();
+            out
+        });
+
+    // 3. Run trace provenance proves `stealth.human_input` was active and never
+    //    records the resolved secret.
+    let provenance_path = HomeLayout::of(env.home()).run_trace(RUN, RUN_TRACE_PROVENANCE);
+    let provenance_text =
+        std::fs::read_to_string(&provenance_path).expect("trace/provenance.jsonl written");
+    assert!(
+        provenance_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| entry["action"] == json!("human_input")),
+        "expected human_input provenance entry: {provenance_text}"
+    );
+    assert!(
+        !provenance_text.contains(&password),
+        "resolved secret appeared in trace/provenance.jsonl"
+    );
+
+    // 4. Run trace CDP command log records exactly one `Input.insertText` (for
+    //    `FillSecret`) and never records the resolved secret.
+    let cdp_path = HomeLayout::of(env.home()).run_trace(RUN, RUN_TRACE_CDP_COMMANDS);
+    let cdp_text = std::fs::read_to_string(&cdp_path).expect("trace/cdp-commands.jsonl written");
+    let cdp_methods: Vec<String> = cdp_text
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .expect("valid CDP command trace JSON")
+                .get("method")
+                .and_then(Value::as_str)
+                .expect("CDP method field")
+                .to_owned()
+        })
+        .collect();
+    let insert_text_count = cdp_methods
+        .iter()
+        .filter(|method| method.as_str() == "Input.insertText")
+        .count();
+    assert_eq!(
+        insert_text_count, 1,
+        "expected exactly one Input.insertText across secret fill + ASCII press_sequentially: {cdp_methods:?}"
+    );
+    assert!(
+        cdp_methods
+            .iter()
+            .any(|method| method.as_str() == "Input.dispatchKeyEvent"),
+        "expected Input.dispatchKeyEvent for press_sequentially: {cdp_methods:?}"
+    );
+    assert!(
+        !cdp_text.contains(&password),
+        "resolved secret appeared in trace/cdp-commands.jsonl"
+    );
+
+    // 5. Audit log carries only the `site_pw` placeholder, never the resolved secret.
+    let audit_entries = audit_reply["entries"]
+        .as_array()
+        .expect("audit.export entries");
+    let secret_uses: Vec<&Value> = audit_entries
+        .iter()
+        .filter(|entry| {
+            entry["kind"] == json!("secret_reference_used") && entry["run_id"] == json!(RUN)
+        })
+        .collect();
+    assert_eq!(
+        secret_uses.len(),
+        2,
+        "expected secret_reference_used audit entries for fill and press_sequentially: {audit_entries:?}"
+    );
+    assert!(
+        secret_uses.iter().all(|entry| {
+            entry["details"]["placeholder"] == json!("site_pw")
+                && entry["details"]["domain"] == json!(BOUND_HOST)
+        }),
+        "audit entries must carry only the placeholder: {secret_uses:?}"
+    );
+
+    // 6. Canary oracle across replies, captured debug logs, and every file
+    //    under the Goodfetch home (Run trace, Run SQLite, Audit SQLite, trace zip).
+    let fill_bytes = fill_reply.to_string().into_bytes();
+    let press_seq_bytes = press_seq_reply.to_string().into_bytes();
+    let eval_bytes = eval_reply.to_string().into_bytes();
+    let audit_bytes = audit_reply.to_string().into_bytes();
+    let trace_bytes = trace_reply.to_string().into_bytes();
+    let logs = captured_logs.written();
+    let leaks = canaries
+        .leaks(&[
+            Output::Read {
+                name: "fill_reply",
+                bytes: &fill_bytes,
+            },
+            Output::Read {
+                name: "press_seq_reply",
+                bytes: &press_seq_bytes,
+            },
+            Output::Read {
+                name: "eval_reply",
+                bytes: &eval_bytes,
+            },
+            Output::Read {
+                name: "audit_reply",
+                bytes: &audit_bytes,
+            },
+            Output::Read {
+                name: "trace_reply",
+                bytes: &trace_bytes,
+            },
+            Output::Bytes {
+                name: "logs",
+                bytes: &logs,
+            },
+            Output::Path(env.home()),
+        ])
+        .unwrap();
+    assert!(leaks.is_empty(), "password canary leaked: {leaks:?}");
+}
+
+/// Rejecting a short (`< 8`-char) or `OneTimeCode` Secret placeholder on a
+/// picked input (`<input type="date">`) against real Chromium returns
+/// `invalid_params` (`-32602`) showing `%{placeholder}%` without leaking the
+/// raw secret verbatim on the JSON-RPC wire, logs, or Run files (ADR 0092,
+/// #1022).
+///
+/// Covers: `story:8-44`, `operation:locator.fill`
+#[test]
+fn fill_secret_picked_input_error_redacts_short_one_time_code_as_placeholder() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 1023).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let mut canaries = Canaries::new(env.seed());
+    let short_numeric_otp = "948271";
+    let short_canary_otp = canaries
+        .plant_short(SecretKind::OneTimeCode)
+        .value()
+        .to_owned();
+    let engine = real_collie_engine(RecordingGate::new());
+
+    let (subscriber, captured_logs) = goodfetch_test_support::capturing_with_exercise(&[
+        ("goodfetch_page", tracing::Level::DEBUG),
+        ("goodfetch_engine", tracing::Level::DEBUG),
+    ]);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut base = Map::new();
+    base.insert("egress".to_owned(), json!({ "offline": true }));
+    base.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "otp_code": {
+                    "reference": "env:LOGIN_OTP",
+                    "domains": [BOUND_DOMAIN]
+                },
+                "short_otp": {
+                    "reference": "env:LOGIN_SHORT_OTP",
+                    "domains": [BOUND_DOMAIN]
+                }
+            }
+        }),
+    );
+    let settings = proving_ground_settings(&proving_ground, base);
+    let bound_url = proving_ground.url(BOUND_HOST, "/");
+
+    let (numeric_err, canary_err) = real_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RealRpcClient::connect(&dialer, "rust").await;
+            client
+                .call("run.start", &json!({ "run_id": RUN, "settings": settings }))
+                .await;
+            let session = client
+                .call("run.new_session", &json!({ "run_id": RUN }))
+                .await;
+            let page = client
+                .call(
+                    "session.new_page",
+                    &json!({ "session_id": session["session_id"] }),
+                )
+                .await;
+            let page_id = page["page_id"].as_str().unwrap().to_owned();
+
+            client
+                .call("page.goto", &json!({ "page_id": page_id, "url": bound_url }))
+                .await;
+            client
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id,
+                        "function": "() => { document.body.innerHTML = '<input id=\"date-num\" type=\"date\"><input id=\"date-can\" type=\"date\">'; }"
+                    }),
+                )
+                .await;
+
+            let numeric_err = client
+                .ask(
+                    "locator.fill",
+                    &json!({
+                        "locator": { "page_id": page_id, "selector": "#date-num" },
+                        "value": "",
+                        "secret": "otp_code",
+                    }),
+                )
+                .await;
+            let canary_err = client
+                .ask(
+                    "locator.fill",
+                    &json!({
+                        "locator": { "page_id": page_id, "selector": "#date-can" },
+                        "value": "",
+                        "secret": "short_otp",
+                    }),
+                )
+                .await;
+
+            client.call("run.finish", &json!({ "run_id": RUN })).await;
+            client.close().await;
+            (numeric_err, canary_err)
+        };
+        let mut deps = dependencies(env.home(), &cache, Clock::system());
+        deps.environment
+            .insert("LOGIN_OTP".into(), short_numeric_otp.into());
+        deps.environment
+            .insert("LOGIN_SHORT_OTP".into(), short_canary_otp.clone().into());
+        let (ended, out) =
+            tokio::join!(engine.run_attached(Network::InMemory(network), deps), driver);
+        ended.unwrap();
+        out
+    });
+
+    let assert_redacted = |reply: &Value, placeholder: &str, raw_secret: &str| {
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        let message = reply["error"]["message"]
+            .as_str()
+            .expect("error message string");
+        assert!(
+            message.contains(placeholder),
+            "expected {placeholder} in picked input error: {reply}"
+        );
+        let serialized = reply.to_string();
+        assert!(
+            !serialized.contains(raw_secret),
+            "raw secret leaked on JSON-RPC wire: {serialized}"
+        );
+    };
+    assert_redacted(&numeric_err, "%otp_code%", short_numeric_otp);
+    assert_redacted(&canary_err, "%short_otp%", short_canary_otp.as_str());
+
+    let numeric_bytes = numeric_err.to_string().into_bytes();
+    let canary_bytes = canary_err.to_string().into_bytes();
+    let logs = captured_logs.written();
+    assert!(
+        !String::from_utf8_lossy(&logs).contains(short_numeric_otp),
+        "raw 6-digit OTP leaked in captured logs"
+    );
+    let leaks = canaries
+        .leaks(&[
+            Output::Read {
+                name: "numeric_err",
+                bytes: &numeric_bytes,
+            },
+            Output::Read {
+                name: "canary_err",
+                bytes: &canary_bytes,
+            },
+            Output::Bytes {
+                name: "logs",
+                bytes: &logs,
+            },
+            Output::Path(env.home()),
+        ])
+        .unwrap();
+    assert!(leaks.is_empty(), "short OTP canary leaked: {leaks:?}");
 }
 
 /// Covers: `story:5-84`, `operation:route.continue`

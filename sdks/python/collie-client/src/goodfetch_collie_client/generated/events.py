@@ -85,7 +85,7 @@ EVENTS: Final[Mapping[str, type[BaseModel]]] = _LazyEventModels({
 - `page.console`: The page wrote a message to its console, `ConsoleMessage`: its type, text and location. Sent on each `page.on` call that listens to `console`, the only time the engine reads the page's console.
 - `page.crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
 - `page.dom_content_loaded`: The document of the page's main frame fired `DOMContentLoaded`. Sent on each `page.on` call that listens to `dom_content_loaded`.
-- `page.download`: A navigation of the page reached a file the browser downloads instead of showing, such as a PDF: the navigation answers no response and the page keeps its document. Names the page, the file's URL and the name the browser suggests.
+- `page.download`: A navigation, action, or external library on a Lent page started a download the engine keeps with the Run: names the page, its Run-scoped Download ID, the file's URL and the name the browser suggests. Sent on each `page.on` call that listens to `download`, and published on the Run's event stream when a navigation turns into a download or a Lent page completes one.
 - `page.file_chooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 - `page.load`: The document of the page's main frame fired `load`. Sent on each `page.on` call that listens to `load`.
 - `page.page_error`: An exception the page did not catch, `WebError`: its name, message and stack. Sent on each `page.on` call that listens to `page_error`.

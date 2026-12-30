@@ -819,7 +819,7 @@ mod tests {
 
     use crate::cdp::CdpPage;
     use crate::cdp::driver::replay::{self, Played};
-    use crate::gesture_order::GestureOrder;
+    use crate::gesture_order::{GestureOrder, TurnPriority};
     use crate::interception::{Cosmetic, PageCleanUp};
     use crate::live_run::{LiveRun, played_page};
     use crate::locator::LocatorRef;
@@ -984,7 +984,7 @@ mod tests {
 
                 let (mut order, _asks) = GestureOrder::new();
                 let (tx, rx) = oneshot::channel();
-                order.ask(tx);
+                order.ask(tx, TurnPriority::Normal { arrival_epoch: 0 });
                 let granted = rx.await.expect("gesture turn granted");
                 let mut turn = Turn::granted(
                     CdpPage::of(&driver),
@@ -1449,7 +1449,7 @@ mod tests {
                 // 2. Guard lifts ONLY `#notice-a` on `loader-1`.
                 let (mut order, _asks) = GestureOrder::new();
                 let (tx, rx) = oneshot::channel();
-                order.ask(tx);
+                order.ask(tx, TurnPriority::Normal { arrival_epoch: 0 });
                 let granted = rx.await.expect("gesture turn granted");
                 let mut turn = Turn::granted(
                     CdpPage::of(&driver),

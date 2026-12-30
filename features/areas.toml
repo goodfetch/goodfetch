@@ -285,6 +285,11 @@ prefix = "setup_required"
 [[area]]
 number = 5
 kind = "error"
+prefix = "download_failed"
+
+[[area]]
+number = 5
+kind = "error"
 prefix = "proxy_handler_failed"
 
 [[area]]
@@ -421,6 +426,13 @@ prefix = "engine_output_invalid"
 number = 11
 kind = "error"
 prefix = "event_loop_mismatch"
+
+# The Error code an SDK raises when a program calls a removed tombstone such
+# as `waitForTimeout` / `wait_for_timeout` (ADR 0080; issue 1299).
+[[area]]
+number = 11
+kind = "error"
+prefix = "removed"
 
 [[area]]
 number = 11

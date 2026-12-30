@@ -14,11 +14,13 @@ use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::{CallError, retry_after};
 use goodfetch_fetch_tier::{CutResponseHead, FetchFailure, TransportFailure};
 use goodfetch_frontier::backoff_classes::{Class, Met, class};
+use goodfetch_protocol::checkpoint::SESSION_BOUND_TO_MACHINE;
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, ENGINE_PANICKED};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{HANDLER_FAILED, RESPONSE_UNAVAILABLE};
 use goodfetch_protocol::foxhound::fetch::FETCH_HANDLER_FAILED;
 use goodfetch_protocol::hook::HOOK_FAILED;
+use goodfetch_protocol::page::identity::{SAVED_IDENTITY_MISMATCH, SAVED_IDENTITY_NOT_FOUND};
 use goodfetch_protocol::page::proxy::{PROXY_AUTH_FAILED, PROXY_UNAVAILABLE};
 use goodfetch_protocol::page::{
     BLOCKED, CHALLENGE_UNSOLVED, LOGGED_OUT, NAVIGATION_FAILED, PAGE_CHECK_FAILED,
@@ -62,6 +64,12 @@ pub(crate) enum Why {
     /// The page was judged a login page and its Session's login was not
     /// recovered (`logged_out`, ADR 0006): its pool retires the Session.
     LoggedOut,
+    /// The Session's Saved identity source could not open
+    /// (`saved_identity_not_found`, `saved_identity_mismatch`, or
+    /// `session_bound_to_machine`, ADR 0035): its pool retires the broken
+    /// Session so `session.pool.sources` rotates to the next source without
+    /// backing off the site's domain.
+    SourceUnavailable,
     /// The proxy's own failure: it says nothing of the site's domain.
     Proxy,
     /// The handler's own failure (`handler_failed`), retried only as
@@ -285,6 +293,12 @@ fn read(code: &str, details: &Map<String, Value>) -> Why {
     }
     if code == LOGGED_OUT.name {
         return Why::LoggedOut;
+    }
+    if code == SAVED_IDENTITY_NOT_FOUND.name
+        || code == SAVED_IDENTITY_MISMATCH.name
+        || code == SESSION_BOUND_TO_MACHINE.name
+    {
+        return Why::SourceUnavailable;
     }
     if code == PROXY_AUTH_FAILED.name || code == PROXY_UNAVAILABLE.name {
         return Why::Proxy;

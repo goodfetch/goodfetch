@@ -11,6 +11,10 @@ use super::{CertificateError, NetError};
     "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
     NetError::HttpResponseCodeFailure
 )]
+#[case::invalid_auth_credentials(
+    "net::ERR_INVALID_AUTH_CREDENTIALS",
+    NetError::InvalidAuthCredentials
+)]
 #[case::blocked_by_client("net::ERR_BLOCKED_BY_CLIENT", NetError::BlockedByClient)]
 #[case::blocked_by_the_debugging_client(
     "net::ERR_BLOCKED_BY_CLIENT.Inspector",

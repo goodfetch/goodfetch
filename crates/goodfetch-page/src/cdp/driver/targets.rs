@@ -4,7 +4,10 @@
 //! point of the page's viewport, wherever in its frames it lies, sent while
 //! the page's pointer is lent to the runner (`gesture_order`).
 
-use goodfetch_cdp::generated::{input, page, runtime};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use goodfetch_cdp::generated::{input, page, runtime, target};
 use goodfetch_cdp::{Command, Failure, Refusal, SessionId as TargetSession, Subscription};
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -39,6 +42,76 @@ impl PageDriver {
     ) -> Result<(TargetSession, page::FrameTree), Failure> {
         let tree = self.command(&page::GetFrameTreeParams {}).await?;
         Ok((self.session.clone(), tree.frame_tree))
+    }
+
+    /// Probes the exact deduplicated list of `sessions` with unleased
+    /// `Page.getFrameTree` commands within a shared `limit` budget, returning
+    /// whether any discovered frame ID is in `candidates` along with all frame
+    /// IDs collected before stopping.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future aborts any in-flight `Page.getFrameTree` request
+    /// and discards partial results without mutating page state.
+    pub(crate) async fn probe_frame_trees(
+        &self,
+        sessions: &[TargetSession],
+        candidates: &BTreeSet<String>,
+        limit: Duration,
+    ) -> (bool, Vec<String>) {
+        if sessions.is_empty() || candidates.is_empty() || limit.is_zero() {
+            return (false, Vec::new());
+        }
+        let clock = self.run_clock();
+        let deadline = clock.now() + limit;
+        let mut seen = BTreeSet::new();
+        let mut discovered = Vec::new();
+        for session in sessions {
+            if session.0.is_empty() || !seen.insert(session.0.as_str()) {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(clock.now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok(tree) = self
+                .browser
+                .try_send_unleased_within(Some(session), &page::GetFrameTreeParams {}, remaining)
+                .await
+            else {
+                continue;
+            };
+            let start = discovered.len();
+            collect_frame_tree_ids(&tree.frame_tree, &mut discovered);
+            if discovered[start..]
+                .iter()
+                .any(|frame_id| candidates.contains(frame_id))
+            {
+                return (true, discovered);
+            }
+        }
+        (false, discovered)
+    }
+
+    /// Queries browser-level `Target.getTargets` without a lease check within
+    /// `limit`, returning `None` on timeout or CDP failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future aborts any in-flight `Target.getTargets` request
+    /// without mutating page state.
+    pub(in crate::cdp) async fn raw_targets_within(
+        &self,
+        limit: Duration,
+    ) -> Option<Vec<target::TargetInfo>> {
+        if limit.is_zero() {
+            return None;
+        }
+        self.browser
+            .try_send_unleased_within(None, &target::GetTargetsParams { filter: None }, limit)
+            .await
+            .ok()
+            .map(|returned| returned.target_infos)
     }
 
     /// Sends `params` on `target`, or on the page's own target when `None`.
@@ -309,5 +382,14 @@ fn unwrap_typed_call_outcome<R>(
             ProtocolFailure::InternalError,
             format!("an engine script's call failed: {failure}"),
         ))),
+    }
+}
+
+fn collect_frame_tree_ids(tree: &page::FrameTree, out: &mut Vec<String>) {
+    out.push(tree.frame.id.clone());
+    if let Some(children) = tree.child_frames.as_deref() {
+        for child in children {
+            collect_frame_tree_ids(child, out);
+        }
     }
 }

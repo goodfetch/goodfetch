@@ -33,6 +33,7 @@ pub use schedules::{CreatedSchedule, Schedules};
 pub use selection::{BlockingStartRunOutcome, inspect_runs, start_selection, stop_runs};
 pub use start::{HandlerlessStart, Start};
 pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
+pub use waiter::Waiter;
 
 mod effect;
 mod identities;
@@ -47,6 +48,7 @@ mod start;
 /// The blocking twins of the handles, which `xtask codegen` writes.
 #[path = "generated/blocking.rs"]
 mod twins;
+mod waiter;
 
 /// A Connection to one engine, whose calls block. Cloning it is cheap and
 /// every clone is the same Connection.

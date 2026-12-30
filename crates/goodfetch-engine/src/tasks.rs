@@ -367,6 +367,12 @@ impl TaskStarter {
         self.token.is_cancelled()
     }
 
+    /// Whether a stop of this owner has moved past draining its tasks and is
+    /// closing its actors.
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing.is_cancelled()
+    }
+
     /// A handle that tells this owner's parent when a panic interrupts a
     /// change to state this owner owns, ending the owner by its panic rule
     /// (ADR 0148).

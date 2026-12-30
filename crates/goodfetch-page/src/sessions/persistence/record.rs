@@ -338,6 +338,19 @@ pub(crate) fn mark_session_closed(
         .map(drop)
 }
 
+/// Deletes an aborted unreturned `Opener::Default` row at `position` from
+/// `page_sessions` (idempotent across `session_ended`, `abort_warm_up_session`,
+/// and Run-stop `leave_with`; ADR 0035, #1047).
+pub(in crate::sessions) fn delete_default_session(
+    connection: &rusqlite::Connection,
+    position: u32,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached("DELETE FROM page_sessions WHERE position = ?1 AND is_default = 1")?
+        .execute([position])
+        .map(drop)
+}
+
 /// The failure a call answers when the data key of `run` neither seals nor
 /// opens a Session's source: the key-encryption key's own refusal, or the
 /// Run's state as unavailable.

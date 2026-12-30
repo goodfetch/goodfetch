@@ -45,6 +45,7 @@ pub(crate) enum PreflightMode<'a> {
 /// Validated Crawl configuration artifacts produced once by [`validate`].
 pub(crate) struct ValidatedPreflight {
     pub(crate) label_settings: LabelSettings,
+    pub(crate) label_pools: LabelPools,
     pub(crate) label_names: Vec<String>,
     pub(crate) label_resolved: Vec<Resolved>,
     pub(crate) avoid_trap_links: labels::TrapLinksAvoidance,
@@ -90,6 +91,7 @@ pub(crate) fn validate(
     if is_crawl_start {
         labels.sends_from_login_pools(resolved)?;
     }
+    servable::check_light_browser_login_pools(resolved, &label_settings, &label_pools)?;
 
     let datasets = pages.map_or_else(|| Datasets::declare(dataset_declarations), Ok)?;
     labels.validate_feed_datasets(&datasets)?;
@@ -104,12 +106,14 @@ pub(crate) fn validate(
         )?;
     }
 
-    FetchTiers::check(resolved, &label_settings, context)?;
+    let label_sources = servable::label_sources(&label_pools);
+    FetchTiers::check_with_label_sources(resolved, &label_settings, &label_sources, context)?;
     let invariants =
         Invariants::of_settings(resolved, labels_map, fragments, avoid_trap_links.clone())?;
 
     Ok(ValidatedPreflight {
         label_settings,
+        label_pools,
         label_names,
         label_resolved,
         avoid_trap_links,

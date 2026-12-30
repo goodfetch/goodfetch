@@ -133,34 +133,58 @@ impl Declared {
         self.run_pool_sources_origin
     }
 
+    /// Whether `pool` draws its Sessions from the Run's configured
+    /// `session.pool.sources` rotation list (directly on `PoolKey::Run`, or
+    /// inherited by a Label's own pool that declared no source of its own).
+    pub(crate) fn uses_run_pool_sources(&self, key: &PoolKey) -> bool {
+        self.pools.uses_run_pool_sources(key)
+    }
+
     /// The setting that gives the Sessions of a request of `label` a login,
-    /// from its pool: `None` when they hold none.
+    /// from its pool: `None` when they hold none. A Label's own pool created
+    /// solely for `secrets.*` or `session.http_credentials` without setting
+    /// `session.source` or `session.pool.sources` inherits the Run's login.
     pub(crate) fn login(&self, label: &str) -> Option<&SettingLimit> {
-        match self.pools.pool(label) {
+        let pool = self.pools.pool(label);
+        self.pool_login(&pool)
+    }
+
+    fn pool_login(&self, key: &PoolKey) -> Option<&SettingLimit> {
+        match key {
             PoolKey::Run => self.run_login.as_ref(),
-            pool @ PoolKey::Label(_) => self.pools.login(&pool),
+            PoolKey::Label(_) => self.pools.login(key).or_else(|| {
+                self.pools
+                    .inherits_run_source(key)
+                    .then_some(self.run_login.as_ref())
+                    .flatten()
+            }),
         }
     }
 
     /// Whether the pool `key` holds a login (from `session.source`,
-    /// `session.pool.sources`, or a Label's `login` step).
+    /// `session.pool.sources`, or a Label's `login` step, including Run login
+    /// inherited by a Label pool that declared no source of its own).
     pub(crate) fn pool_holds_login(&self, key: &PoolKey) -> bool {
-        match key {
-            PoolKey::Run => self.run_login.is_some(),
-            PoolKey::Label(_) => self.pools.login(key).is_some(),
-        }
+        self.pool_login(key).is_some()
     }
 
     /// Pools whose browser Sessions are exempt from rotation, retirement, and
     /// proxy-tier escalation (ADR 0056: a Profile directory used in place or a
     /// Borrowed browser).
     pub(crate) fn exempt_pools(&self, settings: &Resolved) -> std::collections::BTreeSet<PoolKey> {
-        let run_source = settings.effective(&SESSION_SOURCE).and_then(|effective| {
-            serde_json::from_value::<Option<SessionSource>>(effective.value.clone())
-                .ok()
-                .flatten()
-        });
+        let run_source = run_session_source(settings);
         self.pools.exempt_pools(run_source.as_ref())
+    }
+
+    /// Pools whose browser Sessions bind to a Saved identity (directly or
+    /// inherited from the Run), keeping their proxy tier pinned to the Run's
+    /// configured proxy rather than climbing crawl-wide escalation (ADR 0035).
+    pub(crate) fn saved_identity_pools(
+        &self,
+        settings: &Resolved,
+    ) -> std::collections::BTreeSet<PoolKey> {
+        let run_source = run_session_source(settings);
+        self.pools.saved_identity_pools(run_source.as_ref())
     }
 
     /// Where the HTTP of a request of `label` leaves from where the engine
@@ -367,6 +391,15 @@ impl Declared {
     pub(crate) fn revisit_on_error(&self, label: &str, run: u64) -> u64 {
         self.settings.revisit_on_error(label, run)
     }
+}
+
+/// The Run's own resolved `session.source`, if non-null.
+fn run_session_source(settings: &Resolved) -> Option<SessionSource> {
+    settings.effective(&SESSION_SOURCE).and_then(|effective| {
+        serde_json::from_value::<Option<SessionSource>>(effective.value.clone())
+            .ok()
+            .flatten()
+    })
 }
 
 /// The Run's `session.pool.sources` or `session.source` under `settings`, when

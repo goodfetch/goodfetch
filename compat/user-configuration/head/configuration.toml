@@ -403,6 +403,9 @@ human_pause = true
 refresh = { method = "POST", url = "https://app.example/auth/refresh" }
 agent = true
 
+[settings.session.warm_up]
+urls = ["https://example.com/"]
+
 [settings.session.pool]
 max_size = 4
 max_uses = 4

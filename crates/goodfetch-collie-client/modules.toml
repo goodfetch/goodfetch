@@ -83,10 +83,14 @@
 # `RedirectSlot` and shared with `call`, `raw_call`, and `event_stream`.
 # `locator` holds the hand-written semantic locator constructors, combinators,
 # and `PauseUntil` conversions on `Page` and `Locator` (ADRs 0085 and 0092).
+# `waiter` implements the app-state `Waiter` builder, `.matching(...)`, and
+# `.during(...)` wire-arming protocol (ADRs 0080 and 0081).
+# `page_waiters` adds `Page::wait_for_event` and the `Page::wait_for_timeout`
+# tombstone on `Page` (ADRs 0080 and 0081).
 [modules]
 ai_work = ["error"]
 answer = []
-blocking = ["answer", "call", "connection", "effect", "error", "event_stream", "field_values", "generated", "handlerless", "identities", "key_value_store", "limits", "locator", "markers", "raw_call", "response", "run", "run_copies", "run_view", "schedules", "schema", "secrets", "selection", "settings"]
+blocking = ["answer", "call", "connection", "effect", "error", "event_stream", "field_values", "generated", "handlerless", "identities", "key_value_store", "limits", "locator", "markers", "raw_call", "response", "run", "run_copies", "run_view", "schedules", "schema", "secrets", "selection", "settings", "waiter"]
 call = ["error", "redirect", "rpc", "trace_context"]
 connect_timeout = ["call", "error"]
 connection = ["call", "connect_timeout", "error", "event_stream", "feed", "file_saving", "handler", "listener_queue", "logging", "published", "raw_call", "redirect", "relink", "rpc", "sync", "trace_context", "transport"]
@@ -97,11 +101,11 @@ event_stream = ["error", "logging", "published", "redirect", "rpc", "sync", "tra
 feed = ["error", "rpc"]
 field_values = ["answer", "call", "error"]
 file_saving = ["error"]
-generated = ["answer", "call", "connection", "error", "event_stream", "handler", "host", "markers", "raw_call", "response", "run_copies", "secrets", "settings"]
+generated = ["answer", "call", "connection", "error", "event_stream", "handler", "host", "markers", "raw_call", "response", "run_copies", "secrets", "settings", "waiter"]
 handler = ["error", "logging", "opening_process", "sync", "trace_context"]
 handlerless = ["connection", "error", "generated", "limits", "markers", "run", "settings"]
 key_value_store = ["call", "connection", "event_stream", "generated", "host", "markers", "run_view", "schema"]
-host = ["call", "connection", "error", "event_stream", "logging", "published", "raw_call", "run_copies", "sync"]
+host = ["call", "connection", "error", "event_stream", "logging", "published", "raw_call", "run_copies", "sync", "waiter"]
 identities = ["call", "connection", "host", "markers"]
 limits = []
 listener_queue = ["error"]
@@ -109,6 +113,7 @@ locator = ["call", "generated"]
 logging = ["sync"]
 markers = ["logging", "sync"]
 opening_process = ["error"]
+page_waiters = ["generated", "markers", "waiter"]
 published = ["error", "listener_queue", "logging", "redirect", "rpc", "sync"]
 raw_call = ["call", "error", "redirect", "rpc"]
 readme_doctests = []
@@ -128,6 +133,7 @@ sync = []
 testing = ["error", "settings"]
 trace_context = []
 transport = ["logging"]
+waiter = ["call", "error", "event_stream", "redirect", "rpc", "trace_context"]
 webhook = ["error"]
 
 # External crate confinement walls (ADR 0146).

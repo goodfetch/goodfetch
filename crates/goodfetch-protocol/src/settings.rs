@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog::{
     Authority, Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
-    Product, ProtocolVersion, Reach, Setting, Stability, ValueKind, schema_of,
+    Product, ProtocolVersion, Reach, Setting, Stability, ValueKind, ValueShape, schema_of,
 };
 
 mod deployment;
@@ -1189,6 +1189,100 @@ pub const SESSION_RECOVERY_AGENT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// What each entry of `session.warm_up.urls` holds.
+const WARM_UP_URL_FORM: &str = "an `http://` or `https://` URL with a host";
+
+/// One entry of `session.warm_up.urls`: an `http://` or `https://` URL browsed
+/// in order when a Session opens (ADR 0035; ticket #1047).
+pub const WARM_UP_URL_SHAPE: ValueShape = ValueShape {
+    name: "WarmUpUrl",
+    check: |value| {
+        let Some(text) = value.as_str() else {
+            return Err(format!("expected {WARM_UP_URL_FORM}, found `{value}`"));
+        };
+        let refused = || Err(format!("expected {WARM_UP_URL_FORM}, found `{text}`"));
+        let Some(rest) = text
+            .strip_prefix("https://")
+            .or_else(|| text.strip_prefix("http://"))
+        else {
+            return refused();
+        };
+        if text
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return refused();
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() || authority.contains('\\') {
+            return refused();
+        }
+        let host_port = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                if userinfo.is_empty() || userinfo.contains('@') {
+                    return refused();
+                }
+                host
+            }
+            None => authority,
+        };
+        let valid_port = |port: &str| {
+            !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|number| number > 0)
+        };
+        if let Some(bracketed) = host_port.strip_prefix('[') {
+            let Some((ip_str, suffix)) = bracketed.split_once(']') else {
+                return refused();
+            };
+            if ip_str.parse::<std::net::Ipv6Addr>().is_err() {
+                return refused();
+            }
+            if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(valid_port) {
+                return refused();
+            }
+        } else {
+            let (host, port) = match host_port.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (host_port, None),
+            };
+            if host.is_empty() || host.contains(['[', ']']) {
+                return refused();
+            }
+            if let Some(port) = port
+                && !valid_port(port)
+            {
+                return refused();
+            }
+        }
+        Ok(())
+    },
+    schema: || {
+        json!({
+            "type": "string",
+            "pattern": "^https?://(?:[^/?#\\s@\\\\]+@)?(?:\\[[0-9A-Fa-f:.]+\\]|[^/?#\\s:@\\[\\]\\\\]+)(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$",
+            "description": "An `http://` or `https://` URL browsed in order when a Session opens.",
+        })
+    },
+    examples: || vec![json!("https://example.com/")],
+};
+
+/// `session.warm_up.urls` (ADR 0035; spec #598 / #599, ticket #1047).
+pub const SESSION_WARM_UP_URLS: Setting = Setting {
+    name: "session.warm_up.urls",
+    description: "URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.",
+    kind: ValueKind::List(&ValueKind::Shape(&WARM_UP_URL_SHAPE)),
+    default: empty_list,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `secrets.by_reference` (ADR 0028).
 pub const SECRETS_BY_REFERENCE: Setting = Setting {
     name: "secrets.by_reference",
@@ -1537,6 +1631,7 @@ pub const ENTRIES: Entries = Entries {
         SESSION_RECOVERY_HUMAN_PAUSE,
         SESSION_RECOVERY_REFRESH,
         SESSION_RECOVERY_AGENT,
+        SESSION_WARM_UP_URLS,
         SECRETS_BY_REFERENCE,
         WEBHOOK_SIGNING,
         TIMEOUT_RUN,

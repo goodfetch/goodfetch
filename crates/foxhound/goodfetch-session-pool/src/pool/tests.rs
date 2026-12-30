@@ -2120,4 +2120,169 @@ fn logged_out_retires_non_exempt_session_and_opens_replacement_while_exempt_stay
     assert_eq!(exempt_next.id, exempt_first.id);
 }
 
+/// A Saved-identity pool pinned via `with_pinned_proxy_tier_pools` never
+/// climbs crawl-wide proxy-tier escalation on a same-pool 403 and never
+/// absorbs another pool's proxy-tier escalation or `owed` rotation (B1).
+///
+/// Covers: `story:8-236`
+#[test]
+fn pinned_proxy_tier_pool_resists_same_pool_and_cross_label_escalation() {
+    use std::collections::BTreeSet;
+
+    use crate::escalation::LadderRung;
+
+    let connection = run_file();
+    let saved_pool = PoolKey::Label("account".to_owned());
+    let ladder = Ladder::build(
+        &[
+            LadderRung {
+                kind: ProxyKind::Datacenter,
+                rotatable: true,
+            },
+            LadderRung {
+                kind: ProxyKind::Isp,
+                rotatable: true,
+            },
+        ],
+        Some(ProxyKind::Datacenter),
+        None,
+    );
+    let mut pool = SessionPool::open(&connection, Entropy::seeded(11))
+        .unwrap()
+        .with_ladder(ladder)
+        .with_pinned_proxy_tier_pools(BTreeSet::from([saved_pool.clone()]));
+    let settings = PoolSettings {
+        max_size: 1,
+        max_uses: 5,
+        ..ONE
+    };
+    let t0 = start();
+
+    // 1. Same-pool 403 on the pinned pool retires the Session (`blocked`)
+    //    without climbing `access.test` from Datacenter to Isp.
+    let saved_1 = pool.drawn(
+        &saved_pool,
+        "access.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(saved_1.proxy_tier, ProxyTier::Datacenter);
+    let same_outcome = pool.settle(
+        &saved_1,
+        "access.test",
+        Effect::Blocked(BlockCause::IpBlock),
+        &settings,
+        t0,
+    );
+    assert_eq!(same_outcome, SettleOutcome::Unchanged);
+    assert_eq!(pool.escalation_state("access.test"), State::Base);
+    let saved_2 = pool.drawn(
+        &saved_pool,
+        "access.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(saved_2.id.0, "account.session-2");
+    assert_eq!(saved_2.proxy_tier, ProxyTier::Datacenter);
+    assert_eq!(
+        pool.settle(&saved_2, "access.test", Effect::Success, &settings, t0),
+        SettleOutcome::Unchanged
+    );
+
+    // 2. Cross-Label 403 on `PoolKey::Run` climbs `access.test` to Isp and
+    //    leaves `PoolKey::Run` owed a replacement, while `saved_pool` keeps
+    //    reusing `saved_2` at Datacenter without eviction or escalation.
+    let pub_1 = pool.drawn(
+        &PoolKey::Run,
+        "access.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(pub_1.proxy_tier, ProxyTier::Datacenter);
+    let pub_outcome = pool.settle(
+        &pub_1,
+        "access.test",
+        Effect::Blocked(BlockCause::IpBlock),
+        &settings,
+        t0,
+    );
+    assert!(matches!(pub_outcome, SettleOutcome::Escalated { .. }));
+    assert_eq!(pool.escalation_state("access.test"), State::Escalated);
+
+    let saved_again = pool.drawn(
+        &saved_pool,
+        "access.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(saved_again.id, saved_2.id);
+    assert_eq!(saved_again.proxy_tier, ProxyTier::Datacenter);
+    let pub_2 = pool.drawn(
+        &PoolKey::Run,
+        "access.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(pub_2.proxy_tier, ProxyTier::Isp);
+}
+
+/// Settling `Effect::SourceUnavailable` retires the broken Session with
+/// `retired_because = "source_unavailable"` without escalating proxy tiers so
+/// the next draw advances `source_ordinal` to the next source (B4).
+///
+/// Covers: `story:8-236`, `setting:session.pool.sources`
+#[test]
+fn source_unavailable_retires_broken_session_and_advances_source_ordinal() {
+    let connection = run_file();
+    let mut pool = SessionPool::open(&connection, Entropy::seeded(13)).unwrap();
+    let settings = PoolSettings {
+        max_size: 1,
+        max_uses: 5,
+        ..ONE
+    };
+    let t0 = start();
+
+    let broken = pool.drawn(
+        &PoolKey::Run,
+        "scope.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(pool.source_ordinal(&broken.id), Some(0));
+    let outcome = pool.settle(
+        &broken,
+        "scope.test",
+        Effect::SourceUnavailable,
+        &settings,
+        t0,
+    );
+    assert_eq!(outcome, SettleOutcome::Unchanged);
+    assert_eq!(pool.drain_notices().closable, vec![broken.id.clone()]);
+    pool.changes().write(&connection).unwrap();
+    let retired_because: Option<String> = connection
+        .query_row(
+            "SELECT retired_because FROM pool_sessions WHERE pool = '' AND position = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retired_because.as_deref(), Some("source_unavailable"));
+
+    let next = pool.drawn(
+        &PoolKey::Run,
+        "scope.test",
+        SendsFrom::Browser,
+        &settings,
+        t0,
+    );
+    assert_eq!(next.id.0, "session-2");
+    assert_eq!(pool.source_ordinal(&next.id), Some(1));
+}
+
 mod on_demand;

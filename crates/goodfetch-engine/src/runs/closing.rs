@@ -347,8 +347,15 @@ impl Closing {
                 "the Run's run-file writer panicked; its end cannot be written and it is left interrupted"
             );
             let _ = self.run.shared.charging.give_back(&self.writer).await;
-            let (run_id, state) = (self.run.identity.id().clone(), self.run.state.clone());
+            let (run_id, folder, state) = (
+                self.run.identity.id().clone(),
+                self.run.identity.folder().to_owned(),
+                self.run.state.clone(),
+            );
             drop(self.run);
+            self.writer
+                .blocking(move || crate::run_files::clear_downloads_staging(&folder))
+                .await;
             return finish_writer_panicked(
                 run_id,
                 state,
@@ -374,8 +381,15 @@ impl Closing {
                 "the engine's masks were interrupted; the Run's end cannot be masked and it is left interrupted"
             );
             let _ = self.run.shared.charging.give_back(&self.writer).await;
-            let (run_id, state) = (self.run.identity.id().clone(), self.run.state.clone());
+            let (run_id, folder, state) = (
+                self.run.identity.id().clone(),
+                self.run.identity.folder().to_owned(),
+                self.run.state.clone(),
+            );
             drop(self.run);
+            self.writer
+                .blocking(move || crate::run_files::clear_downloads_staging(&folder))
+                .await;
             return finish_masks_interrupted(run_id, state, self.writer, &trace_owner, self.lock)
                 .await;
         }
@@ -451,6 +465,10 @@ impl Closing {
         let sdk_handlers = self.run.shared.plugins.sdk_handlers().cloned();
         let mask = secrets.mask().clone();
         drop(self.run);
+        let staging_folder = folder.clone();
+        self.writer
+            .blocking(move || crate::run_files::clear_downloads_staging(&staging_folder))
+            .await;
         let Some(unwritten) =
             report::masked_if_live(report::unwritten(&facts, &self.parts), mask.masks())
         else {

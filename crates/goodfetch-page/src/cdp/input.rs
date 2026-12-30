@@ -77,7 +77,8 @@ impl CdpPage {
     }
 
     /// Presses each of `keys` in turn, down then up, as typing them does,
-    /// with the keys `devices` hold: one burst.
+    /// with the keys `devices` hold, chunked into bursts that fit the
+    /// CDP connection queue without splitting any key's down/up pair.
     ///
     /// # Errors
     ///
@@ -85,18 +86,34 @@ impl CdpPage {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future sends all of the burst or none of it.
+    /// Dropping the future sends each complete burst queued so far and leaves
+    /// no un-paired key depressed inside a sent burst.
     pub(crate) async fn press_each(
         &self,
         keys: &[Key],
         devices: &mut Devices,
         call: &Call,
     ) -> Result<(), CallError> {
-        let events: Vec<_> = keys
-            .iter()
-            .flat_map(|key| keys::press(std::slice::from_ref(key), &mut devices.keys).0)
-            .collect();
-        self.page.burst(&events, call).await
+        // Fits `goodfetch_cdp::connection::REQUESTS` (64) per burst. Each
+        // single-key `keys::press` emits one `down` and one `up` event (2);
+        // flush before mutating `devices.keys` so a failing burst leaves the
+        // held-key state untouched for unsent keys.
+        const MAX_BURST_EVENTS: usize = 64;
+        const EVENTS_PER_KEY: usize = 2;
+        let mut chunk = Vec::new();
+        for key in keys {
+            if !chunk.is_empty() && chunk.len() + EVENTS_PER_KEY > MAX_BURST_EVENTS {
+                self.page.burst(&chunk, call).await?;
+                chunk.clear();
+            }
+            let events = keys::press(std::slice::from_ref(key), &mut devices.keys).0;
+            debug_assert_eq!(events.len(), EVENTS_PER_KEY);
+            chunk.extend(events);
+        }
+        if !chunk.is_empty() {
+            self.page.burst(&chunk, call).await?;
+        }
+        Ok(())
     }
 
     /// Presses each of `keys` down, or releases it, in order, as

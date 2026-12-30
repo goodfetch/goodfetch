@@ -11,9 +11,7 @@ use goodfetch_collie_client::{
     BoxError, ClientConnection, Error, HandlerCall, Locator, Page, Response, Run,
 };
 use goodfetch_protocol::foxhound::crawl::{
-    ATTEMPT_ENDED, CRAWL_REQUEST_KEPT_RESPONSE, CRAWL_REQUEST_KEPT_RESPONSES,
-    CrawlRequestHandleParams, CrawlRequestHandled, CrawlRequestKeptResponseParams,
-    CrawlRequestKeptResponses, CrawlRequestKeptResponsesParams, HandlerSkip, RETRY_REQUESTED,
+    ATTEMPT_ENDED, CrawlRequestHandleParams, CrawlRequestHandled, HandlerSkip, RETRY_REQUESTED,
 };
 use goodfetch_protocol::foxhound::dataset::{
     CRAWL_REQUEST_PUSH, CrawlRequestPushParams, CrawlRequestPushed,
@@ -21,14 +19,14 @@ use goodfetch_protocol::foxhound::dataset::{
 use goodfetch_protocol::foxhound::error_code;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::{
-    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_ENQUEUE_LINKS, CRAWL_REQUEST_LINKS,
-    CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, CrawlRequestLinks,
-    CrawlRequestLinksParams, Enqueued, EnqueuedLinks, HttpMethod,
+    CRAWL_REQUEST_ENQUEUE, CRAWL_REQUEST_ENQUEUE_LINKS,
+    CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS, CRAWL_REQUEST_LINKS,
+    CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams,
+    CrawlRequestEnqueueParams, CrawlRequestLinks, CrawlRequestLinksParams, Enqueued, EnqueuedLinks,
+    EnqueuedLinksByClickingElements, HttpMethod,
 };
-use goodfetch_protocol::page::route::UrlMatcher;
 use goodfetch_protocol::page::{PageAttempt, PageResponse};
 use goodfetch_protocol::run::RunId;
-use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -41,7 +39,7 @@ mod enqueue;
 mod kept_response;
 
 pub use attempt_run::AttemptRun;
-pub use enqueue::{Enqueue, EnqueueLinks, LinkPayload};
+pub use enqueue::{Enqueue, EnqueueLinks, EnqueueLinksByClickingElements, LinkPayload};
 pub use kept_response::KeptResponse;
 
 /// The `retry_requested` of a handler's `ctx.retry(message)` (ADR 0093).
@@ -447,58 +445,42 @@ impl Attempt {
             .await
     }
 
-    /// Assembles `crawl_request.kept_response` parameters for this attempt.
-    fn kept_response_params(&self, url: UrlMatcher) -> CrawlRequestKeptResponseParams {
-        CrawlRequestKeptResponseParams {
+    /// Assembles the default `crawl_request.enqueue_links_by_clicking_elements`
+    /// parameters for this attempt, resolving `payload` only after confirming
+    /// `label` belongs to the crawl.
+    fn enqueue_links_by_clicking_elements_params<Q: Serialize + DeserializeOwned>(
+        &self,
+        locator: &goodfetch_protocol::page::Locator,
+        label: &Label<Q>,
+        payload: &Q,
+    ) -> Result<CrawlRequestEnqueueLinksByClickingElementsParams, Error> {
+        let name = self.own_label(label)?;
+        let payload = Some(label.encode(payload)?);
+        Ok(CrawlRequestEnqueueLinksByClickingElementsParams {
             run_id: self.data.params.run_id.clone(),
             crawl_request_id: self.data.params.crawl_request.id.clone(),
             lease_epoch: self.data.params.lease_epoch,
-            url,
-            timeout: None,
-        }
+            locator: locator.clone(),
+            label: name,
+            payload,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            limit: None,
+            priority: 0,
+        })
     }
 
-    /// Waits for one kept response and binds the answer to this attempt's page.
-    fn kept_response(
+    /// Sends a prepared `crawl_request.enqueue_links_by_clicking_elements` call
+    /// under this attempt's lease.
+    async fn enqueue_links_by_clicking_elements(
         self: Arc<Self>,
-        params: CrawlRequestKeptResponseParams,
-        timeout: WireTimeout,
-    ) -> impl Future<Output = Result<Response, Error>> + Send + 'static {
-        let page = self.data.page.clone();
-        let call = self.call_with_wire_timeout::<PageResponse, _>(
-            CRAWL_REQUEST_KEPT_RESPONSE.name,
-            TIMEOUT_WAIT.name,
-            timeout,
-            Ok(params),
-        );
-        async move {
-            let response = call.await?;
-            Ok(page.response_of(response))
-        }
-    }
-
-    /// Lists kept responses so far and binds each answer to this attempt's page.
-    fn kept_responses(
-        self: Arc<Self>,
-        url: Option<UrlMatcher>,
-    ) -> impl Future<Output = Result<Vec<Response>, Error>> + Send + 'static {
-        let params = CrawlRequestKeptResponsesParams {
-            run_id: self.data.params.run_id.clone(),
-            crawl_request_id: self.data.params.crawl_request.id.clone(),
-            lease_epoch: self.data.params.lease_epoch,
-            url,
-        };
-        let page = self.data.page.clone();
-        let call = self
-            .call::<CrawlRequestKeptResponses, _>(CRAWL_REQUEST_KEPT_RESPONSES.name, Ok(params));
-        async move {
-            let listed = call.await?;
-            Ok(listed
-                .responses
-                .into_iter()
-                .map(|response| page.response_of(response))
-                .collect())
-        }
+        params: Result<CrawlRequestEnqueueLinksByClickingElementsParams, Error>,
+    ) -> Result<EnqueuedLinksByClickingElements, Error> {
+        self.call(
+            CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
+            params,
+        )
+        .await
     }
 }
 
@@ -896,68 +878,58 @@ impl<P> CrawlContext<P> {
         EnqueueLinks::new(&self.attempt, links, label, payload)
     }
 
-    /// Returns the first kept response of the crawl request's own page whose
-    /// URL matches `url`, in arrival order, waiting under `timeout.wait` for
-    /// one to arrive from the start of the request's navigation (redirects and
-    /// service workers included) until its attempt ends (ADRs 0110 and 0121).
-    /// The response's body is read with `response.body`, raising
-    /// `body_unavailable` naming `fetch.kept_responses.max_size` when it passed
-    /// the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at
-    /// once with `responses_not_kept`. On `http` or `browser_fetch`, escalates
-    /// under `fetch.tier: auto` and fails with `browser_required` under a
-    /// forced tier. Past `timeout`, raises `deadline_exceeded` naming
-    /// `timeout.wait` and the matcher, with a fix naming
-    /// `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt
-    /// ends.
+    /// Finds links that exist only in scripts by clicking each element a
+    /// locator matches on the attempt's browser page in document order
+    /// through the guard (a handler context's
+    /// `enqueueLinksByClickingElements`). Main-frame navigations and popup
+    /// first requests started by each click are recorded and aborted before
+    /// leaving the browser, History API URL changes
+    /// (`pushState`/`replaceState`) are recorded, and any request with a
+    /// method other than `GET`, `HEAD` or `OPTIONS` is aborted unsent and
+    /// reported as `unsafe_request_aborted` with its method and URL. Each
+    /// recorded URL is admitted as an enqueue under `label`, `payload`,
+    /// `include`, `exclude`, `limit` and `priority`; a guard refusal stops
+    /// that click and is reported in `refused`. On a non-browser tier it
+    /// escalates under `fetch.tier: auto` and fails with `browser_required`
+    /// under a forced tier. Because clicks change the page's state, call it
+    /// last in a handler.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
-    /// Awaiting it fails with `responses_not_kept` on a Label that sets no
-    /// `fetch.kept_responses.urls`, `browser_required` on a forced non-browser
-    /// tier that cannot answer the wait, `deadline_exceeded` once its
-    /// `timeout` runs out (or while queued behind `calls_in_flight`),
-    /// `setting_invalid` for a zero timeout, `pattern_unsupported` for a
-    /// matcher the engine cannot match, and `attempt_ended` once the attempt
-    /// has ended (including escalation under `fetch.tier: auto`).
+    /// Awaiting it fails with `label_unknown` for a Label of another crawl,
+    /// `payload_invalid` for a Payload that does not serialize, that its
+    /// Label's schema refuses, or that is longer than `crawl.payload.max_size`,
+    /// `browser_required` on a forced non-browser tier, `pattern_unsupported`
+    /// for a pattern the engine cannot match, and `attempt_ended` once the
+    /// attempt has ended (including on escalation under `auto`).
     ///
     /// # Cancel safety
     ///
-    /// Cancel safe: dropping the future cancels the wait with `$/cancel`
-    /// without removing any already-kept response from the attempt's
-    /// collector.
-    pub fn kept_response(&self, url: UrlMatcher) -> KeptResponse {
-        KeptResponse::new(&self.attempt, url)
+    /// Dropping the future may leave some discovered clicks performed or
+    /// some links enqueued, or none.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a Payload is given by value, as the TypeScript and Python SDKs take it, and encoded at once"
+    )]
+    pub fn enqueue_links_by_clicking_elements<Q: Serialize + DeserializeOwned>(
+        &self,
+        locator: &Locator,
+        label: &Label<Q>,
+        payload: Q,
+    ) -> EnqueueLinksByClickingElements {
+        self.enqueue_links_by_clicking_elements_of(locator.id(), label, &payload)
     }
 
-    /// Lists the kept responses of the crawl request's own page kept so far,
-    /// optionally filtered by `url`, in arrival order and without waiting
-    /// (ADRs 0110 and 0121). Each response's body is read with `response.body`,
-    /// raising `body_unavailable` naming `fetch.kept_responses.max_size` when
-    /// it passed the cap. On a Label that sets no `fetch.kept_responses.urls`,
-    /// fails at once with `responses_not_kept`. On `http` or `browser_fetch`,
-    /// escalates under `fetch.tier: auto` and fails with `browser_required`
-    /// under a forced tier. Fails with `attempt_ended` once the attempt ends.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    ///
-    /// # Errors
-    ///
-    /// Awaiting it fails with `responses_not_kept` on a Label that sets no
-    /// `fetch.kept_responses.urls`, `browser_required` on a forced non-browser
-    /// tier that cannot answer the call, `pattern_unsupported` for a filter
-    /// the engine cannot match, and `attempt_ended` once the attempt has ended
-    /// (including escalation under `fetch.tier: auto`).
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancel safe: dropping the future stops reading without removing any
-    /// already-kept response from the attempt's collector.
-    pub fn kept_responses(
+    /// [`CrawlContext::enqueue_links_by_clicking_elements`] of the locator
+    /// `locator` names, which a blocking handler's locator names too.
+    pub(crate) fn enqueue_links_by_clicking_elements_of<Q: Serialize + DeserializeOwned>(
         &self,
-        url: Option<UrlMatcher>,
-    ) -> impl Future<Output = Result<Vec<Response>, Error>> + Send + 'static {
-        Arc::clone(&self.attempt).kept_responses(url)
+        locator: &goodfetch_protocol::page::Locator,
+        label: &Label<Q>,
+        payload: &Q,
+    ) -> EnqueueLinksByClickingElements {
+        EnqueueLinksByClickingElements::new(&self.attempt, locator, label, payload)
     }
 }

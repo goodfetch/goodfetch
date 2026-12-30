@@ -1493,6 +1493,13 @@ export type ResponseOrigin =
       recordedAt: PointInTime;
     };
 /**
+ * What a run declares its results are for (`site_preferences.purpose`, ADR 0016).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Purpose".
+ */
+export type Purpose = "search" | "ai-input" | "ai-train" | "collect";
+/**
  * What a Record's Provenance says of the robots.txt of its page's origin
  * (ADR 0086).
  *
@@ -1500,6 +1507,14 @@ export type ResponseOrigin =
  * via the `definition` "RobotsTxtMark".
  */
 export type RobotsTxtMark = "ignored";
+/**
+ * What W3C `TDMRep`'s HTTP `tdm-reservation` header declares (`1` or `0`;
+ * ADRs 0016 and 0086).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TdmReservation".
+ */
+export type TdmReservation = "reserved" | "not_reserved";
 /**
  * A tier that fetches a crawl request's document (ADR 0020), from the
  * cheapest up.
@@ -1598,12 +1613,19 @@ export type DialogId = string;
  * A Download of a Run, named by the engine when it keeps its file:
  * `<run_id>.download-<position>`.
  *
- * @experimental
- *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DownloadId".
  */
 export type DownloadId = string;
+/**
+ * The lifecycle state of a Run's Download (ADR 0085; #4760).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DownloadState".
+ */
+export type DownloadState = "active" | "complete" | "failed" | "cancelled";
 /**
  * What kind of handler `edge_handlers_unsupported` refused: one of Collie's (`plugin`, `model_provider`, `resolve_secret`), or another Product's or a newer engine's, which a reader keeps as received.
  *
@@ -1746,7 +1768,7 @@ export type EgressRule = "domain_policy" | "private_address" | "scheme";
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ElementState".
  */
-export type ElementState = "attached" | "detached" | "visible" | "hidden";
+export type ElementState = "attached" | "detached" | "visible" | "hidden" | "enabled";
 /**
  * A version `major.minor` (ADR 0030).
  *
@@ -2879,6 +2901,7 @@ export type PageEventName =
   | "crash"
   | "close"
   | "popup"
+  | "download"
   | "file_chooser";
 /**
  * One named field (ADR 0147): a value field, a list or rows.
@@ -2904,7 +2927,7 @@ export type PassageKind = "heading" | "paragraph" | "code_block" | "table" | "li
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageHandler".
  */
-export type PageHandler = "route" | "dialog";
+export type PageHandler = "route" | "dialog" | "locator";
 /**
  * A person's answer to a waiting Human pause (ADR 0092).
  *
@@ -4536,6 +4559,32 @@ export interface BorrowRequiresCdpDetails {
    * The browser family refused (for example `firefox` or `webkit`).
    */
   browser: string;
+}
+/**
+ * An element's viewport bounding box in CSS pixels (ADR 0085).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "BoundingBox".
+ */
+export interface BoundingBox {
+  /**
+   * Height of the element's border box, in CSS pixels.
+   */
+  height: number;
+  /**
+   * Width of the element's border box, in CSS pixels.
+   */
+  width: number;
+  /**
+   * Distance from the main viewport's left edge, in CSS pixels.
+   */
+  x: number;
+  /**
+   * Distance from the main viewport's top edge, in CSS pixels.
+   */
+  y: number;
 }
 /**
  * What `browser_backend_unavailable` details.
@@ -7646,6 +7695,10 @@ export interface RecordProvenance {
    */
   payment?: PaymentMark | null;
   /**
+   * The Run's declared `site_preferences.purpose` (ADR 0016).
+   */
+  purpose?: Purpose | null;
+  /**
    * The ID of the crawl request whose attempt produced it.
    */
   requestId: string;
@@ -7657,6 +7710,12 @@ export interface RecordProvenance {
    * stated preferences can be found and removed; none otherwise.
    */
   robotsTxt?: RobotsTxtMark | null;
+  /**
+   * The HTTP response-header Site preferences (`Content-Usage` and
+   * `tdm-reservation`) observed on its page's response; none where neither
+   * header declared a valid preference (ADRs 0016 and 0086).
+   */
+  sitePreferences?: ResponseSitePreferences | null;
   /**
    * The tier that fetched that request's document, and how it was
    * chosen; none where no document was fetched.
@@ -7720,6 +7779,27 @@ export interface PaymentMark {
    * The payment scheme the site asked through.
    */
   scheme: string;
+}
+/**
+ * Response-header Site preferences read from an HTTP response
+ * (`Content-Usage` and `tdm-reservation`; ADRs 0016 and 0086).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "ResponseSitePreferences".
+ */
+export interface ResponseSitePreferences {
+  /**
+   * Valid RFC 9651 lowercase `Content-Usage` dictionary preferences
+   * (`true` for `y`, `false` for `n`), last valid value winning per key.
+   */
+  contentUsage?: {
+    [k: string]: boolean;
+  };
+  /**
+   * Valid W3C `TDMRep` `tdm-reservation` header value (`1` -> `reserved`,
+   * `0` -> `not_reserved`), last valid value winning.
+   */
+  tdmReservation?: TdmReservation | null;
 }
 /**
  * The tier that fetched a Record's document and how it was chosen.
@@ -8159,6 +8239,22 @@ export interface Download {
   url: string;
 }
 /**
+ * What `download_failed` details (ADR 0085).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DownloadFailedDetails".
+ */
+export interface DownloadFailedDetails {
+  /**
+   * The Download that failed or was cancelled.
+   */
+  downloadId: DownloadId;
+  /**
+   * Why the download failed, was cancelled, or was interrupted.
+   */
+  reason: string;
+}
+/**
  * What `browser_cache.download_progress` reports.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -8225,6 +8321,55 @@ export interface DownloadSaved {
    * the SDK writes the path.
    */
   written: boolean;
+}
+/**
+ * Summary of one Download tracked by a Run, returned by `run.downloads`
+ * without copying the file's bytes (ADR 0085; #4760).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DownloadSummary".
+ */
+export interface DownloadSummary {
+  /**
+   * The Run-scoped Download handle ID (`<run_id>.download-<position>`).
+   */
+  downloadId: DownloadId;
+  /**
+   * Why the download failed or was cancelled; absent while `active` or
+   * `complete`.
+   */
+  failure?: string | null;
+  /**
+   * The page that started the download, when recorded.
+   */
+  pageId?: string | null;
+  /**
+   * The Download's stable monotonic position in its Run, from 1.
+   */
+  position: number;
+  /**
+   * Lowercase hex SHA-256 of the kept file; absent until `state` is
+   * `complete`.
+   */
+  sha256?: string | null;
+  /**
+   * Complete file size in bytes; absent until `state` is `complete`.
+   */
+  size?: number | null;
+  /**
+   * Current lifecycle state of this Download.
+   */
+  state: DownloadState;
+  /**
+   * The file name the browser suggested for it.
+   */
+  suggestedFilename: string;
+  /**
+   * The file's URL.
+   */
+  url: string;
 }
 /**
  * What `locator.drag_to` takes: the source locator, the drop target locator
@@ -11663,6 +11808,25 @@ export interface LocatorAriaSnapshotParams {
   mode?: AriaSnapshotMode | null;
 }
 /**
+ * What `locator.get_attribute` takes: the locator and the attribute name to
+ * read (ADR 0085).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorAttributeParams".
+ */
+export interface LocatorAttributeParams {
+  /**
+   * The locator.
+   */
+  locator: Locator;
+  /**
+   * The attribute name, read as `Element.getAttribute(name)`.
+   */
+  name: string;
+}
+/**
  * What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
  * answers.
  *
@@ -11676,6 +11840,21 @@ export interface LocatorBool {
    * The boolean answer.
    */
   value: boolean;
+}
+/**
+ * What `locator.bounding_box` answers: the element's bounding box, or `null`
+ * when the matched element is not rendered or has no box (ADR 0085).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorBoundingBox".
+ */
+export interface LocatorBoundingBox {
+  /**
+   * The element's viewport bounding box, or `null` when not visible.
+   */
+  value?: BoundingBox | null;
 }
 /**
  * What `locator.evaluate_all` takes: the locator, the function's source,
@@ -11706,6 +11885,97 @@ export interface LocatorEvaluateAllParams {
    * Where it runs; the main world when absent.
    */
   world?: World | null;
+}
+/**
+ * What `locator.evaluate` takes: the locator, the function's source,
+ * its argument and its world (ADRs 0085 and 0121).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorEvaluateParams".
+ */
+export interface LocatorEvaluateParams {
+  /**
+   * Its one argument, JSON; absent for none.
+   */
+  arg?: {
+    [k: string]: unknown;
+  };
+  /**
+   * The page function's JavaScript source: a function, called with the
+   * matched element and `arg`, or an expression, which takes neither.
+   */
+  function: string;
+  /**
+   * The locator, whose one matched element the function takes first.
+   */
+  locator: Locator;
+  /**
+   * Where it runs; the main world when absent.
+   */
+  world?: World | null;
+}
+/**
+ * What `page.add_locator_handler` answers when its page closes or its
+ * `times` limit is reached.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorHandlerEnded".
+ */
+export interface LocatorHandlerEnded {}
+/**
+ * What `locator_handler.handle` sends to the Client when a registered
+ * locator handler's locator is visible before a guarded action attempt
+ * (ADR 0085).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorHandlerHandleParams".
+ */
+export interface LocatorHandlerHandleParams {
+  /**
+   * The id of the `page.add_locator_handler` call whose handler is asked.
+   */
+  id: RequestId;
+  /**
+   * The locator that became visible.
+   */
+  locator: Locator;
+  /**
+   * The page whose guarded action triggered the handler.
+   */
+  pageId: PageId;
+}
+/**
+ * What the handler replies to `locator_handler.handle` once it ended; a
+ * failure reply fails the interrupted action with `page_handler_failed`
+ * while leaving the handler registered.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorHandlerHandled".
+ */
+export interface LocatorHandlerHandled {}
+/**
+ * What a nullable single-element string getter (`locator.text_content`,
+ * `locator.get_attribute`) answers: `null` when the attribute or text content
+ * is absent (ADR 0085).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorOptionalString".
+ */
+export interface LocatorOptionalString {
+  /**
+   * The read string, or `null` when absent.
+   */
+  value?: string | null;
 }
 /**
  * What a non-waiting locator question takes: the locator to check once.
@@ -11774,6 +12044,37 @@ export interface LocatorScrollCollectParams {
    * Where it runs; the isolated world when absent.
    */
   world?: World | null;
+}
+/**
+ * What a single-element string getter (`locator.inner_text`,
+ * `locator.inner_html`, `locator.input_value`) answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorString".
+ */
+export interface LocatorString {
+  /**
+   * The read text value.
+   */
+  value: string;
+}
+/**
+ * What a multi-element `all*` read (`locator.all_text_contents`,
+ * `locator.all_inner_texts`) answers: one string per matched element in
+ * document order, or an empty list when nothing matches.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorStrings".
+ */
+export interface LocatorStrings {
+  /**
+   * The read strings in document order.
+   */
+  values: string[];
 }
 /**
  * What `locator.wait_for_function` takes: the locator, the function's
@@ -13289,6 +13590,37 @@ export interface PolicyEntry {
   };
 }
 /**
+ * What `page.add_locator_handler` takes: the page, the overlay locator whose
+ * visibility triggers the handler before each attempt of a guarded action,
+ * and optional `times` and `no_wait_after` switches (ADR 0085).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PageAddLocatorHandlerParams".
+ */
+export interface PageAddLocatorHandlerParams {
+  /**
+   * The locator whose visibility triggers the handler before each attempt
+   * of a guarded action; its `page_id` must match `page_id`.
+   */
+  locator: Locator;
+  /**
+   * When `true`, the guard does not wait for `locator` to become hidden
+   * after the handler finishes before continuing the interrupted action.
+   */
+  noWaitAfter?: boolean | null;
+  /**
+   * The page on which to register the locator handler.
+   */
+  pageId: PageId;
+  /**
+   * Maximum number of successful runs before the handler is automatically
+   * removed; unlimited when absent. Must be at least 1 when given.
+   */
+  times?: number | null;
+}
+/**
  * What `page.aria_snapshot` takes: the page and optional snapshot options
  * (ADR 0091).
  *
@@ -13438,8 +13770,9 @@ export interface PageCrashedDetails {
   browserExit?: BrowserExit | null;
 }
 /**
- * What `page.download` reports: a navigation of a page that the browser
- * turned into a download.
+ * What `page.download` reports: a download started by a navigation, action,
+ * or Lent attach on a page, kept by the engine with its Run (ADRs 0085, 0089
+ * and 0119).
  *
  * @experimental
  *
@@ -13448,7 +13781,12 @@ export interface PageCrashedDetails {
  */
 export interface PageDownload {
   /**
-   * The page whose navigation it was.
+   * The Run-scoped Download handle ID (`<run_id>.download-<position>`),
+   * passed to `download.save_as` and returned by `run.downloads`.
+   */
+  downloadId: DownloadId;
+  /**
+   * The page whose navigation, action, or Lent attach started the download.
    */
   pageId: PageId;
   /**
@@ -15560,13 +15898,22 @@ export interface PolicyChange {
    */
   key: string;
   /**
+   * When `true`, removes `key` from `table` (and `clear`) so the Operator
+   * policy no longer sets it, even for clearable settings where
+   * `value: null` explicitly clears the setting to `null`.
+   */
+  remove?: boolean;
+  /**
    * The table it changes.
    */
   table: PolicyTable;
   /**
-   * The key's new value; `null` removes it from the table.
+   * The key's new value. For a clearable setting in `settings`, `null`
+   * explicitly clears it to `null` (via top-level `clear = [...]`); for a
+   * non-clearable setting, or in `lock` / `cap`, `null` removes the entry
+   * from the table. Omit or leave `null` when `remove` is `true`.
    */
-  value: {
+  value?: {
     [k: string]: unknown;
   };
 }
@@ -15646,17 +15993,31 @@ export interface PolicyWritten {
  */
 export interface SettingDiff {
   /**
-   * Its value after; `null` when the write removed it.
+   * Its value after; `null` when the write removed it (unless
+   * `after_cleared` is `true`, in which case it is explicitly cleared to
+   * `null`).
    */
   after: {
     [k: string]: unknown;
   };
   /**
-   * Its value before; `null` when the file did not hold it.
+   * `true` when the key is explicitly cleared to `null` (via `clear`) after
+   * the write, distinguishing explicit `null` from a removed entry.
+   */
+  afterCleared?: boolean;
+  /**
+   * Its value before; `null` when the file did not hold it (unless
+   * `before_cleared` is `true`, in which case it was explicitly cleared to
+   * `null`).
    */
   before: {
     [k: string]: unknown;
   };
+  /**
+   * `true` when the key was explicitly cleared to `null` (via `clear`) before
+   * the write, distinguishing explicit `null` from an absent entry.
+   */
+  beforeCleared?: boolean;
   /**
    * The key.
    */
@@ -17133,6 +17494,60 @@ export interface RunDiscarded {
    * The Run's ID.
    */
   runId: RunId;
+}
+/**
+ * What `run.downloads` takes: the Run, optional pagination cursor and fixed
+ * upper position bound, and page size limit.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunDownloadsParams".
+ */
+export interface RunDownloadsParams {
+  /**
+   * Exclusive position cursor: return only Downloads with `position > after`.
+   */
+  after?: number | null;
+  /**
+   * Maximum entries returned in this page (default 50, max 200).
+   */
+  limit?: number | null;
+  /**
+   * The Run whose Downloads to list.
+   */
+  runId: RunId;
+  /**
+   * Inclusive upper position bound fixed at the start of a paged scan; when
+   * absent, the engine snapshots the Run's current highest position.
+   */
+  upperBound?: number | null;
+}
+/**
+ * What `run.downloads` answers: one bounded page of Run-scoped Downloads.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunDownloadsResult".
+ */
+export interface RunDownloadsResult {
+  /**
+   * Downloads in ascending `position` order up to `upper_bound`.
+   */
+  downloads: DownloadSummary[];
+  /**
+   * Whether additional Downloads exist within `upper_bound` past `next`.
+   */
+  hasMore: boolean;
+  /**
+   * Cursor to pass as `after` for the next page, when `has_more` is true.
+   */
+  next?: number | null;
+  /**
+   * The inclusive upper position bound this page scanned within.
+   */
+  upperBound: number;
 }
 /**
  * What `run.finish` takes: the Run, and how long the call waits for its
@@ -20737,9 +21152,18 @@ export interface UserChange {
    */
   key: string;
   /**
-   * Its new value; `null` removes it from user configuration.
+   * When `true`, removes `key` from user configuration (and `clear`) so
+   * this file no longer sets it, even for clearable settings where
+   * `value: null` explicitly clears the setting to `null`.
    */
-  value: {
+  remove?: boolean;
+  /**
+   * Its new value. For a clearable setting, `null` explicitly clears it to
+   * `null` (via top-level `clear = [...]`); for a non-clearable setting,
+   * `null` removes it from user configuration. Omit or leave `null` when
+   * `remove` is `true`.
+   */
+  value?: {
     [k: string]: unknown;
   };
 }

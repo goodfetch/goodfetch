@@ -256,6 +256,7 @@ fn publish_for_run_decouples_run_matching_from_scope_holds_coalescing_and_encode
                 Some(&page_a.0),
                 &PageDownload {
                     page_id: page_a.clone(),
+                    download_id: goodfetch_protocol::download::DownloadId("dl-secret".to_owned()),
                     url: "https://example.test/secret.pdf".to_owned(),
                     suggested_filename: "secret.pdf".to_owned(),
                 },
@@ -276,6 +277,7 @@ fn publish_for_run_decouples_run_matching_from_scope_holds_coalescing_and_encode
                 Some(&page_a.0),
                 &PageDownload {
                     page_id: page_a.clone(),
+                    download_id: goodfetch_protocol::download::DownloadId("dl-public".to_owned()),
                     url: "https://example.test/public.pdf".to_owned(),
                     suggested_filename: "public.pdf".to_owned(),
                 },

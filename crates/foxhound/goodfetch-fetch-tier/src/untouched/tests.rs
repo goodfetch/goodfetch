@@ -18,7 +18,8 @@ use rstest::rstest;
 use url::Url;
 
 use super::{StreamRead, UntouchedDemand, UntouchedReaders};
-use crate::document::{first_elements_in, locating, matched};
+use crate::document::tests::matched;
+use crate::document::{first_elements_in, locating};
 use crate::expected_page::{self, judge};
 use crate::refresh;
 

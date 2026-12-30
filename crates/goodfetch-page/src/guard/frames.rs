@@ -16,19 +16,24 @@ use std::time::Duration;
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::Form;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::LocatorFrame;
 use serde::Deserialize;
 
 pub(super) use self::polling::{
-    FrameCheckContext, FrameCheckState, check_action, visible_frame_center, wait,
+    FrameCheckContext, FrameCheckState, capture_for_evaluate, check_action, visible_frame_center,
+    wait,
+};
+pub(crate) use self::polling::{
+    FrameEvalAllCapture, FrameEvalAllRequest, collect_for_evaluate_all_in_frame,
 };
 
 use super::check::{
     self, CALL_CHECK, CALL_FRAME_MATCH_AT, CALL_FRAME_OWNER, FrameMatchAtArgument, GUARD_BUNDLE,
-    Seen, frame_owner_argument,
+    GuardReply, Seen, frame_owner_argument,
 };
 use super::{Question, interpret_answer, mismatched, target_not_unique_now};
-use crate::cdp::{CdpPage, ChildFrameTarget, RawHandleOutcome, SyncMode};
+use crate::cdp::{CdpPage, ChildFrameTarget, RawHandleOutcome, SyncMode, SyncResult};
 use crate::locator::{self, LocatorRef};
 use crate::page_owner::PageOwner;
 use crate::page_reads::Reads;
@@ -53,10 +58,13 @@ pub(crate) enum FrameTargets {
 #[derive(Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum OwnerMeta {
+    Mutated,
     Invalid {
         #[serde(default)]
         selector: Option<String>,
         message: String,
+        #[serde(default)]
+        dom_mutated: bool,
     },
     Many {
         count: usize,
@@ -109,6 +117,7 @@ pub(crate) async fn resolve(
                 current = next;
             }
             LocatorFrame::Owner { locator: owner } => {
+                let owner_sync_closed = !locator::is_pure_xpath(LocatorRef::of_query(owner));
                 let arg = frame_owner_argument(
                     check::LocatorQueryRef {
                         selector: &owner.selector,
@@ -117,6 +126,7 @@ pub(crate) async fn resolve(
                     },
                     test_id_attribute,
                     !strict,
+                    owner_sync_closed,
                 );
                 let mut next = Vec::new();
                 let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -124,6 +134,34 @@ pub(crate) async fn resolve(
                 let mut non_frame: Option<String> = None;
 
                 for parent in &current {
+                    let (pre_ctx, pre_sync) = if owner_sync_closed {
+                        if let Some((pre_ctx, _)) = reads
+                            .ensure_frame_guard_bundle(
+                                (&parent.session, &parent.frame_id),
+                                &GUARD_BUNDLE,
+                                operation,
+                            )
+                            .await?
+                        {
+                            (
+                                Some(pre_ctx),
+                                cdp.sync_frame_closed_shadow_roots(
+                                    &parent.session,
+                                    &parent.frame_id,
+                                    pre_ctx,
+                                    sync_mode,
+                                )
+                                .await,
+                            )
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (
+                            None,
+                            SyncResult::unprobed(cdp.closed_shadow_epoch(Some(&parent.session))),
+                        )
+                    };
                     let Some((ctx, mut outcome)) = reads
                         .call_guard_raw_in_frame(
                             (&parent.session, &parent.frame_id),
@@ -136,21 +174,83 @@ pub(crate) async fn resolve(
                     else {
                         continue;
                     };
-                    if matches!(outcome, RawHandleOutcome::Empty)
-                        && cdp
-                            .sync_closed_shadow_roots(&parent.session, ctx, sync_mode)
-                            .await
-                        && let Some((_, retried)) = reads
-                            .call_guard_raw_in_frame(
-                                (&parent.session, &parent.frame_id),
-                                &GUARD_BUNDLE,
-                                CALL_FRAME_OWNER,
-                                &arg,
-                                operation,
-                            )
-                            .await?
+                    let mut is_mutated = false;
+                    if let RawHandleOutcome::Text(ref json_text) = outcome
+                        && let Ok(meta) = serde_json::from_str::<OwnerMeta>(json_text)
                     {
-                        outcome = retried;
+                        match meta {
+                            OwnerMeta::Mutated => is_mutated = true,
+                            OwnerMeta::Invalid {
+                                selector,
+                                message,
+                                dom_mutated,
+                            } => {
+                                if dom_mutated {
+                                    cdp.invalidate_closed_shadow_roots(Some(&parent.session));
+                                }
+                                return Ok(FrameTargets::Invalid { selector, message });
+                            }
+                            OwnerMeta::Many { .. } => {}
+                        }
+                    }
+                    if owner_sync_closed {
+                        let ctx_changed = pre_ctx.is_some_and(|pre| ctx != pre);
+                        let mutated_since = is_mutated
+                            || ctx_changed
+                            || pre_sync.failed_sync()
+                            || pre_sync.epoch != cdp.closed_shadow_epoch(Some(&parent.session));
+                        let needs_resync = mutated_since
+                            || (!pre_sync.probed() && matches!(outcome, RawHandleOutcome::Empty));
+                        if needs_resync {
+                            if mutated_since {
+                                cdp.note_dom_mutation(Some(&parent.session));
+                            }
+                            let resync = cdp
+                                .sync_frame_closed_shadow_roots(
+                                    &parent.session,
+                                    &parent.frame_id,
+                                    ctx,
+                                    SyncMode::AfterMiss,
+                                )
+                                .await;
+                            if resync.failed_sync() {
+                                return Err(CallError::protocol(
+                                    ProtocolFailure::InternalError,
+                                    format!(
+                                        "closed shadow-root synchronization failed during `{operation}`"
+                                    ),
+                                ));
+                            }
+                            if resync.present()
+                                || is_mutated
+                                || ctx_changed
+                                || pre_sync.failed_sync()
+                            {
+                                let retry_arg = frame_owner_argument(
+                                    check::LocatorQueryRef {
+                                        selector: &owner.selector,
+                                        by: owner.by.as_ref(),
+                                        steps: &owner.steps,
+                                    },
+                                    test_id_attribute,
+                                    !strict,
+                                    false,
+                                );
+                                let Some((_, retried)) = reads
+                                    .call_guard_raw_in_frame(
+                                        (&parent.session, &parent.frame_id),
+                                        &GUARD_BUNDLE,
+                                        CALL_FRAME_OWNER,
+                                        &retry_arg,
+                                        operation,
+                                    )
+                                    .await?
+                                else {
+                                    continue;
+                                };
+                                outcome = retried;
+                            }
+                        }
                     }
                     match outcome {
                         RawHandleOutcome::Empty => {}
@@ -180,7 +280,15 @@ pub(crate) async fn resolve(
                                 continue;
                             };
                             match meta {
-                                OwnerMeta::Invalid { selector, message } => {
+                                OwnerMeta::Mutated => {}
+                                OwnerMeta::Invalid {
+                                    selector,
+                                    message,
+                                    dom_mutated,
+                                } => {
+                                    if dom_mutated {
+                                        cdp.invalidate_closed_shadow_roots(Some(&parent.session));
+                                    }
                                     return Ok(FrameTargets::Invalid { selector, message });
                                 }
                                 OwnerMeta::Many {
@@ -252,6 +360,111 @@ pub(crate) async fn resolve(
     Ok(FrameTargets::Frames(current))
 }
 
+fn closed_sync_failed(operation: &'static str) -> CallError {
+    CallError::protocol(
+        ProtocolFailure::InternalError,
+        format!("closed shadow-root synchronization failed during `{operation}`"),
+    )
+}
+
+struct FrameRecheckConfig {
+    operation: &'static str,
+    sync_closed: bool,
+    sync_mode: SyncMode,
+    resync_on_zero_count: bool,
+}
+
+/// Runs a single zero-slice `CALL_CHECK` in `frame` with pre-sync and
+/// post-mutation / zero-count closed-shadow recheck, failing closed on sync
+/// failure and returning `Ok(None)` when the frame went away.
+async fn check_frame_with_closed_recheck<A: serde::Serialize + Sync>(
+    cdp: &CdpPage,
+    reads: &Reads,
+    frame: &ChildFrameTarget,
+    arg: &A,
+    config: FrameRecheckConfig,
+) -> Result<Option<Seen>, CallError> {
+    let FrameRecheckConfig {
+        operation,
+        sync_closed,
+        sync_mode,
+        resync_on_zero_count,
+    } = config;
+    let (pre_ctx, pre_sync) = if sync_closed {
+        let Some((pre_ctx, _)) = reads
+            .ensure_frame_guard_bundle((&frame.session, &frame.frame_id), &GUARD_BUNDLE, operation)
+            .await?
+        else {
+            return Ok(None);
+        };
+        (
+            Some(pre_ctx),
+            cdp.sync_frame_closed_shadow_roots(&frame.session, &frame.frame_id, pre_ctx, sync_mode)
+                .await,
+        )
+    } else {
+        (
+            None,
+            SyncResult::unprobed(cdp.closed_shadow_epoch(Some(&frame.session))),
+        )
+    };
+    let Some((ctx, reply)) = reads
+        .call_guard_in_frame::<_, GuardReply>(
+            (&frame.session, &frame.frame_id),
+            &GUARD_BUNDLE,
+            CALL_CHECK,
+            arg,
+            operation,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let ctx_changed = pre_ctx.is_some_and(|pre| ctx != pre);
+    let mutated_since = ctx_changed
+        || reply.mutated_since_sync(pre_sync, cdp.closed_shadow_epoch(Some(&frame.session)));
+    let mut seen = reply.seen;
+    if reply.dom_mutated && (!sync_closed || matches!(seen, Seen::Invalid { .. })) {
+        cdp.invalidate_closed_shadow_roots(Some(&frame.session));
+    }
+    let zero_count = resync_on_zero_count && matches!(seen, Seen::Count { count: 0 });
+    if sync_closed
+        && !matches!(seen, Seen::Invalid { .. })
+        && (mutated_since || (!pre_sync.probed() && zero_count))
+    {
+        if mutated_since {
+            cdp.note_dom_mutation(Some(&frame.session));
+        }
+        let recheck = cdp
+            .sync_frame_closed_shadow_roots(
+                &frame.session,
+                &frame.frame_id,
+                ctx,
+                SyncMode::AfterMiss,
+            )
+            .await;
+        if recheck.failed_sync() {
+            return Err(closed_sync_failed(operation));
+        }
+        if recheck.present() {
+            let Some((_, rechecked)) = reads
+                .call_guard_in_frame::<_, GuardReply>(
+                    (&frame.session, &frame.frame_id),
+                    &GUARD_BUNDLE,
+                    CALL_CHECK,
+                    arg,
+                    operation,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            seen = rechecked.seen;
+        }
+    }
+    Ok(Some(seen))
+}
+
 /// Counts matches of `locator` in each candidate frame, returning the frames
 /// with at least one match paired with their match counts, or `Err` on a
 /// selector parse error or browser failure.
@@ -275,51 +488,32 @@ pub(crate) async fn matching_frames(
         Duration::ZERO,
         test_id_attribute,
     );
+    let sync_closed = !locator::is_pure_xpath(locator);
     let mut matched = Vec::new();
-    let mut zero_frames = Vec::new();
     for frame in candidates {
-        let Some((ctx, seen)) = reads
-            .call_guard_in_frame::<_, Seen>(
-                (&frame.session, &frame.frame_id),
-                &GUARD_BUNDLE,
-                CALL_CHECK,
-                &arg,
+        let Some(seen) = check_frame_with_closed_recheck(
+            cdp,
+            reads,
+            frame,
+            &arg,
+            FrameRecheckConfig {
                 operation,
-            )
-            .await?
+                sync_closed,
+                sync_mode,
+                resync_on_zero_count: true,
+            },
+        )
+        .await?
         else {
             continue;
         };
         match seen {
             Seen::Count { count } if count > 0 => matched.push((frame.clone(), count)),
-            Seen::Count { .. } => zero_frames.push((frame, ctx)),
+            Seen::Count { .. } => {}
             Seen::Invalid { selector, message } => {
                 return Err(locator::unparsed(selector.as_deref(), &message));
             }
             other => return Err(mismatched(&other)),
-        }
-    }
-    if matched.is_empty() {
-        for (frame, ctx) in zero_frames {
-            if !cdp
-                .sync_closed_shadow_roots(&frame.session, ctx, sync_mode)
-                .await
-            {
-                continue;
-            }
-            if let Some((_, Seen::Count { count })) = reads
-                .call_guard_in_frame::<_, Seen>(
-                    (&frame.session, &frame.frame_id),
-                    &GUARD_BUNDLE,
-                    CALL_CHECK,
-                    &arg,
-                    operation,
-                )
-                .await?
-                && count > 0
-            {
-                matched.push((frame.clone(), count));
-            }
         }
     }
     Ok(matched)
@@ -347,8 +541,14 @@ pub(crate) async fn describe_across(
     );
     let mut descriptions = Vec::new();
     for frame in frames {
-        if let Some((_, Seen::Waiting { matches, .. })) = reads
-            .call_guard_in_frame::<_, Seen>(
+        if let Some((
+            _,
+            GuardReply {
+                seen: Seen::Waiting { matches, .. },
+                ..
+            },
+        )) = reads
+            .call_guard_in_frame::<_, GuardReply>(
                 (&frame.session, &frame.frame_id),
                 &GUARD_BUNDLE,
                 CALL_CHECK,
@@ -440,6 +640,7 @@ pub(super) async fn ask(
     }
 
     let frame = &matched[0].0;
+    let sync_closed = !locator::is_pure_xpath(locator);
     let arg = check::wait_argument(
         check::LocatorQueryRef {
             selector: locator.selector,
@@ -451,15 +652,19 @@ pub(super) async fn ask(
         Duration::ZERO,
         test_id_attribute,
     );
-    let Some((_, seen)) = reads
-        .call_guard_in_frame::<_, Seen>(
-            (&frame.session, &frame.frame_id),
-            &GUARD_BUNDLE,
-            CALL_CHECK,
-            &arg,
+    let Some(seen) = check_frame_with_closed_recheck(
+        cdp,
+        &reads,
+        frame,
+        &arg,
+        FrameRecheckConfig {
             operation,
-        )
-        .await?
+            sync_closed,
+            sync_mode: SyncMode::Cached,
+            resync_on_zero_count: false,
+        },
+    )
+    .await?
     else {
         return Ok(question.when_missing());
     };

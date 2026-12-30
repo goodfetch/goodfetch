@@ -395,6 +395,7 @@ fn page_check_waits_for_consent_start_over_cdp_and_counts_two_reads() {
                     },
                     read_encoding: false,
                     loader: Some("loader-1"),
+                    blocked_since: None,
                 },
             );
             tokio::pin!(detect_fut);
@@ -1806,6 +1807,7 @@ fn consent_check_off_does_not_defer_ordinary_while_wall_pending() {
                 consent: ConsentCheck::Off,
                 read_encoding: false,
                 loader: Some("loader-off"),
+                blocked_since: None,
             },
         )
         .await

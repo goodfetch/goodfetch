@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use goodfetch_protocol::catalog::{Operation, OperationClass};
-use goodfetch_protocol::page::{self, actions, aria_snapshot, functions, waits};
+use goodfetch_protocol::page::{self, actions, aria_snapshot, functions, locator_reads, waits};
 use goodfetch_protocol::plugin::approvals::{Approvals, Permission};
 use goodfetch_protocol::plugin::{Grant, HookStageName};
 
@@ -32,9 +32,10 @@ pub enum PluginAction {
     /// A read-only `page.*` / `locator.*` inspection that runs no page script
     /// and reads no form values, storage or cookies.
     PageRead,
-    /// Running script in a page (`page.evaluate`, `locator.evaluate_all`,
-    /// `page.add_init_script`, `page.wait_for_function`,
-    /// `locator.wait_for_function`) or reading form values, storage or cookies.
+    /// Running script in a page (`page.evaluate`, `locator.evaluate`,
+    /// `locator.evaluate_all`, `page.add_init_script`,
+    /// `page.wait_for_function`, `locator.wait_for_function`) or reading form
+    /// values, storage or cookies.
     PageScript,
     /// A `page.*` / `locator.*` action that changes the page (`click`, `fill`,
     /// `press`, `submit`).
@@ -63,10 +64,12 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
     // Running script requires page_script even for an idempotent write.
     const SCRIPT: &[&str] = &[
         functions::PAGE_EVALUATE.name,
+        functions::LOCATOR_EVALUATE.name,
         functions::LOCATOR_EVALUATE_ALL.name,
         functions::PAGE_ADD_INIT_SCRIPT.name,
         waits::PAGE_WAIT_FOR_FUNCTION.name,
         waits::LOCATOR_WAIT_FOR_FUNCTION.name,
+        locator_reads::LOCATOR_INPUT_VALUE.name,
     ];
     // Admission is explicit. Other operations of the same class can expose
     // storage, lend the page or change input outside a Locator.
@@ -107,11 +110,22 @@ pub fn classify_page_method(method: &str) -> Option<PluginAction> {
         &page::LOCATOR_IS_VISIBLE,
         &page::LOCATOR_IS_HIDDEN,
         &page::LOCATOR_COUNT,
+        &locator_reads::LOCATOR_TEXT_CONTENT,
+        &locator_reads::LOCATOR_INNER_TEXT,
+        &locator_reads::LOCATOR_INNER_HTML,
+        &locator_reads::LOCATOR_GET_ATTRIBUTE,
+        &locator_reads::LOCATOR_BOUNDING_BOX,
+        &locator_reads::LOCATOR_IS_ENABLED,
+        &locator_reads::LOCATOR_IS_DISABLED,
+        &locator_reads::LOCATOR_IS_CHECKED,
+        &locator_reads::LOCATOR_IS_EDITABLE,
+        &locator_reads::LOCATOR_ALL_TEXT_CONTENTS,
+        &locator_reads::LOCATOR_ALL_INNER_TEXTS,
     ];
 
     // These callbacks have a Plugin policy before they have catalog entries.
     match method {
-        "page.cookies" | "page.storage" | "locator.input_value" => {
+        "page.cookies" | "page.storage" => {
             return Some(PluginAction::PageScript);
         }
         "locator.submit" => return Some(PluginAction::PageMutate),

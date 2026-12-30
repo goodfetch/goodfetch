@@ -129,7 +129,7 @@ fn the_bundle_registers_each_format_with_its_rule_and_schema() {
                 "storage": "toml",
                 "rule": "shared_store",
                 "hello_from": [],
-                "tables": ["cap", "group_member", "lock", "lowest_minor", "managed", "settings", "version"],
+                "tables": ["cap", "clear", "group_member", "lock", "lowest_minor", "managed", "settings", "version"],
             }),
             json!({
                 "name": "user-configuration",
@@ -137,7 +137,7 @@ fn the_bundle_registers_each_format_with_its_rule_and_schema() {
                 "storage": "toml",
                 "rule": "shared_store",
                 "hello_from": [],
-                "tables": ["group_member", "lowest_minor", "settings", "version"],
+                "tables": ["clear", "group_member", "lowest_minor", "settings", "version"],
             }),
         ]
     );

@@ -48,11 +48,8 @@ fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
 /// Which of `ai-input`, `ai-train` and `collect` the headers refuse.
 fn refused(pairs: &[(&str, &str)]) -> [bool; 3] {
     let signals = UseSignals::of(&headers(pairs));
-    [Purpose::AiInput, Purpose::AiTrain, Purpose::Collect].map(|purpose| {
-        signals
-            .refusing_with(purpose, TdmReservation::Unset, &[])
-            .is_some()
-    })
+    [Purpose::AiInput, Purpose::AiTrain, Purpose::Collect]
+        .map(|purpose| signals.refusing_with(purpose, None, &[]).is_some())
 }
 
 #[rstest]
@@ -83,10 +80,7 @@ fn no_signal_is_judged_against_search() {
         ("content-usage", "ai-use=n, search=n"),
     ]));
 
-    assert_eq!(
-        signals.refusing_with(Purpose::Search, TdmReservation::Unset, &[]),
-        None
-    );
+    assert_eq!(signals.refusing_with(Purpose::Search, None, &[]), None);
 }
 
 #[rstest]
@@ -243,7 +237,7 @@ fn tdmrep(
         limits,
         std::future::ready(Some(file.to_vec())),
     ))?
-    .map_or(TdmReservation::Unset, |parsed| parsed.reservation_for(at));
+    .and_then(|parsed| parsed.reservation_for(at));
     Ok(UseSignals::default().refusing_with(purpose, reservation, &[]))
 }
 
@@ -406,7 +400,7 @@ fn a_documents_meta_reserves_its_rights(#[case] html: &str, #[case] reserved: bo
     let (signals, _) = read_markup(&Headers::new(), html, &url("https://example.test/a/b"));
 
     assert_eq!(
-        refusals(|purpose| signals.refusing_with(purpose, TdmReservation::Unset, &[])),
+        refusals(|purpose| signals.refusing_with(purpose, None, &[])),
         [reserved; 3]
     );
 }
@@ -509,9 +503,7 @@ fn a_document_whose_tree_the_pass_cannot_vouch_for_is_parsed_once() {
 
     assert_eq!(
         (
-            signals
-                .refusing_with(Purpose::Collect, TdmReservation::Unset, &[])
-                .is_some(),
+            signals.refusing_with(Purpose::Collect, None, &[]).is_some(),
             parses
         ),
         (true, 1)
@@ -522,37 +514,37 @@ fn a_document_whose_tree_the_pass_cannot_vouch_for_is_parsed_once() {
 #[case::header_zero_overrides_meta_one_and_origin_one(
     &[("tdm-reservation", "0")],
     r#"<meta name="tdm-reservation" content="1">"#,
-    TdmReservation::Reserved,
+    Some(TdmReservation::Reserved),
     false
 )]
 #[case::header_one_overrides_meta_zero_and_origin_zero(
     &[("tdm-reservation", "1")],
     r#"<meta name="tdm-reservation" content="0">"#,
-    TdmReservation::NotReserved,
+    Some(TdmReservation::NotReserved),
     true
 )]
 #[case::meta_zero_overrides_origin_one(
     &[],
     r#"<meta name="tdm-reservation" content="0">"#,
-    TdmReservation::Reserved,
+    Some(TdmReservation::Reserved),
     false
 )]
 #[case::meta_one_overrides_origin_zero(
     &[],
     r#"<meta name="tdm-reservation" content="1">"#,
-    TdmReservation::NotReserved,
+    Some(TdmReservation::NotReserved),
     true
 )]
 #[case::origin_one_applies_when_page_signals_are_unset(
     &[],
     "",
-    TdmReservation::Reserved,
+    Some(TdmReservation::Reserved),
     true
 )]
 fn tdmrep_precedence_is_http_header_over_meta_over_origin_file(
     #[case] header_pairs: &[(&str, &str)],
     #[case] head: &str,
-    #[case] origin: TdmReservation,
+    #[case] origin: Option<TdmReservation>,
     #[case] expected_refused: bool,
 ) {
     let at = url("https://example.test/catalog/1");
@@ -656,11 +648,11 @@ async fn signal_files_caches_parsed_tdmrep_and_rsl_once_per_url_and_stays_cancel
     assert_eq!(tdm_fetches.load(Ordering::SeqCst), 1);
     assert_eq!(
         first_tdm.reservation_for(&url("https://example.test/catalog/1")),
-        super::TdmReservation::Reserved
+        Some(super::TdmReservation::Reserved)
     );
     assert_eq!(
         second_tdm.reservation_for(&url("https://example.test/catalog/1")),
-        super::TdmReservation::Reserved
+        Some(super::TdmReservation::Reserved)
     );
 
     let rsl_fetches = Arc::new(AtomicUsize::new(0));
@@ -927,4 +919,77 @@ async fn signal_files_bounds_tdmrep_and_rsl_caches_by_lru() {
         .await
         .unwrap();
     assert_eq!(tdm_1_refetched.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn response_site_preferences_matches_canonical_engine_parser_for_http_and_newline_headers() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::site_preferences::parse_response_headers;
+    use goodfetch_protocol::site_preferences::ResponseSitePreferences;
+
+    let repeated = [
+        ("Content-Usage", "ai-use=n, train-ai=n"),
+        ("content-usage", "train-ai=y"),
+        ("CONTENT-USAGE", "Train-AI=n, search=y"),
+        ("tdm-reservation", "1"),
+        ("TDM-Reservation", "0"),
+        ("tdm-reservation", "invalid"),
+        (
+            "Link",
+            r#"<https://example.test/license.xml>; rel="license"; type="application/rsl+xml""#,
+        ),
+    ];
+    let joined = [
+        (
+            "content-usage",
+            "ai-use=n, train-ai=n\n train-ai=y\r\nTrain-AI=n, search=y",
+        ),
+        ("tdm-reservation", "1\n0\ninvalid"),
+    ];
+
+    let from_repeated = UseSignals::of(&headers(&repeated));
+    let from_joined = UseSignals::of(&headers(&joined));
+    let canonical = parse_response_headers(repeated);
+
+    let expected = Some(ResponseSitePreferences {
+        content_usage: BTreeMap::from([
+            ("ai-use".to_owned(), false),
+            ("search".to_owned(), true),
+            ("train-ai".to_owned(), true),
+        ]),
+        tdm_reservation: Some(TdmReservation::NotReserved),
+    });
+
+    assert_eq!(from_repeated.response_site_preferences(), expected);
+    assert_eq!(from_joined.response_site_preferences(), expected);
+    assert_eq!(from_repeated.response_site_preferences(), canonical);
+    assert_eq!(
+        from_repeated.license().as_ref().map(Url::as_str),
+        Some("https://example.test/license.xml")
+    );
+    // Refusal judgement uses the same parsed preferences (ai-use=n, train-ai=y, tdm-reservation=0).
+    assert_eq!(
+        refusals(|purpose| from_repeated.refusing_with(
+            purpose,
+            Some(TdmReservation::Reserved),
+            &[]
+        )),
+        [true, false, false]
+    );
+    assert_eq!(
+        refusals(|purpose| from_joined.refusing_with(purpose, Some(TdmReservation::Reserved), &[])),
+        [true, false, false]
+    );
+
+    // Absent or invalid headers yield None without fabricating an empty struct.
+    assert_eq!(
+        UseSignals::of(&headers(&[
+            ("content-type", "text/html"),
+            ("content-usage", "Train-AI=n, ai-use=maybe"),
+            ("tdm-reservation", "2"),
+        ]))
+        .response_site_preferences(),
+        None
+    );
 }

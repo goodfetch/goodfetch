@@ -24,14 +24,17 @@
 //! path decides ([`ParsedTdmRep::reservation_for`]). [`SignalFiles`] keeps a
 //! Run's parsed signal files, one fetch and one parse per URL.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 
 use aho_corasick::AhoCorasick;
 use goodfetch_counted_work::ParsedHtml;
 use goodfetch_engine::response_limits::{JsonFailure, LimitExceeded, Limits, parse_json};
 use goodfetch_engine::robots_txt;
-use goodfetch_protocol::site_preferences::PURPOSE_VALUES;
+use goodfetch_engine::site_preferences::parse_response_headers;
+pub(crate) use goodfetch_protocol::site_preferences::{
+    Purpose, ResponseSitePreferences, TdmReservation,
+};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use tokio::sync::OnceCell;
@@ -76,90 +79,47 @@ pub(crate) fn rsl_location(url: &Url) -> Option<Url> {
 /// The media type of an RSL license.
 const RSL_TYPE: &str = "application/rsl+xml";
 
-// One Purpose per choice of `site_preferences.purpose`.
-const _: () = assert!(PURPOSE_VALUES.len() == Purpose::ALL.len());
-
-/// What a run declares its results are for (`site_preferences.purpose`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Purpose {
-    /// The default, which no signal is judged against.
-    Search,
-    /// Input to an AI model.
-    AiInput,
-    /// Training an AI model.
-    AiTrain,
-    /// Plain collection: text and data mining.
-    Collect,
-}
-
-impl Purpose {
-    /// Every Purpose, in the order the setting's choices list them
-    /// ([`PURPOSE_VALUES`]).
-    const ALL: [Self; 4] = [Self::Search, Self::AiInput, Self::AiTrain, Self::Collect];
-
-    /// The Purpose `site_preferences.purpose` names, as its choices spell
-    /// them.
-    pub(crate) fn named(name: &str) -> Option<Self> {
-        let at = PURPOSE_VALUES.iter().position(|value| *value == name)?;
-        Self::ALL.get(at).copied()
-    }
-
-    /// The aipref categories that govern the Purpose, the narrowest first
-    /// (`draft-ietf-aipref-vocab-08`). `Purpose::Search` is never refused
-    /// (ADR 0086) and `Purpose::Collect` is governed by `TDMRep` and RSL `all`.
-    fn categories(self) -> &'static [&'static str] {
-        match self {
-            Self::AiInput => &["ai-use"],
-            Self::AiTrain => &["train-ai", "ai-use"],
-            Self::Search | Self::Collect => &[],
-        }
-    }
-
-    /// The Content Signal that governs the Purpose; `collect` has none.
-    fn content_signal(self) -> Option<&'static str> {
-        match self {
-            Self::AiInput => Some("ai-input"),
-            Self::AiTrain => Some("ai-train"),
-            Self::Search | Self::Collect => None,
-        }
-    }
-
-    /// The RSL usage tokens that cover the Purpose (RSL 1.0's `usage`).
-    fn rsl_usages(self) -> &'static [&'static str] {
-        match self {
-            Self::Search => &[],
-            Self::AiInput => &["ai-input", "ai-index", "ai-all", "all"],
-            Self::AiTrain => &["ai-train", "ai-all", "all"],
-            Self::Collect => &["all"],
-        }
+/// The aipref categories that govern `purpose`, the narrowest first
+/// (`draft-ietf-aipref-vocab-08`). `Purpose::Search` is never refused
+/// (ADR 0086) and `Purpose::Collect` is governed by `TDMRep` and RSL `all`.
+const fn purpose_categories(purpose: Purpose) -> &'static [&'static str] {
+    match purpose {
+        Purpose::AiInput => &["ai-use"],
+        Purpose::AiTrain => &["train-ai", "ai-use"],
+        Purpose::Search | Purpose::Collect => &[],
     }
 }
 
-/// The three-state `TDMRep` reservation value declared by an HTTP
-/// `tdm-reservation` header, an HTML `<meta name="tdm-reservation">` element,
-/// or an origin `/.well-known/tdmrep.json` rule.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum TdmReservation {
-    /// No valid `0` or `1` reservation was stated.
-    #[default]
-    Unset,
-    /// Explicitly reserved (`1`).
-    Reserved,
-    /// Explicitly not reserved (`0`), overriding lower-precedence sources.
-    NotReserved,
+/// The Content Signal that governs `purpose`; `collect` has none.
+const fn purpose_content_signal(purpose: Purpose) -> Option<&'static str> {
+    match purpose {
+        Purpose::AiInput => Some("ai-input"),
+        Purpose::AiTrain => Some("ai-train"),
+        Purpose::Search | Purpose::Collect => None,
+    }
+}
+
+/// The RSL usage tokens that cover `purpose` (RSL 1.0's `usage`).
+const fn purpose_rsl_usages(purpose: Purpose) -> &'static [&'static str] {
+    match purpose {
+        Purpose::Search => &[],
+        Purpose::AiInput => &["ai-input", "ai-index", "ai-all", "all"],
+        Purpose::AiTrain => &["ai-train", "ai-all", "all"],
+        Purpose::Collect => &["all"],
+    }
 }
 
 /// The AI-use signals of one response: its headers and, read with
 /// [`UseSignals::with_markup_read`], its document's markup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UseSignals {
-    /// What `TDMRep`'s HTTP `tdm-reservation` header says of the response.
-    header_tdm: TdmReservation,
+    /// Canonical HTTP response-header Site preferences (`Content-Usage` and
+    /// `tdm-reservation`), parsed by
+    /// [`goodfetch_engine::site_preferences::parse_response_headers`].
+    response_headers: Option<ResponseSitePreferences>,
     /// What `TDMRep`'s HTML `<meta name="tdm-reservation">` says of the
     /// document.
-    meta_tdm: TdmReservation,
-    /// aipref's `Content-Usage` preferences, by category: `true` for `y`.
-    usage: Vec<(String, bool)>,
+    meta_tdm: Option<TdmReservation>,
     /// The RSL license its `Link` header names, as written.
     license_header: Option<String>,
     /// The RSL license its `Link` header, else its document's `<link>`,
@@ -176,27 +136,37 @@ impl UseSignals {
     /// The signals raw `(name, value)` header pairs carry without allocating a
     /// [`Headers`] list (Shared path `C4`; issue 1730).
     pub fn of_pairs(headers: &[(String, String)]) -> Self {
-        let mut signals = Self::default();
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case("tdm-reservation") {
-                match value.trim() {
-                    "1" => signals.header_tdm = TdmReservation::Reserved,
-                    "0" => signals.header_tdm = TdmReservation::NotReserved,
-                    _ => {}
-                }
-            } else if name.eq_ignore_ascii_case("content-usage") {
-                for (category, allowed) in robots_txt::parse_content_usage_dictionary(value) {
-                    if let Some(existing) = signals.usage.iter_mut().find(|(k, _)| *k == category) {
-                        existing.1 = allowed;
-                    } else {
-                        signals.usage.push((category, allowed));
-                    }
-                }
-            } else if name.eq_ignore_ascii_case("link") && signals.license_header.is_none() {
-                signals.license_header = rsl_link(value).map(str::to_owned);
-            }
+        let response_headers = parse_response_headers(
+            headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+        let license_header = headers.iter().find_map(|(name, value)| {
+            name.eq_ignore_ascii_case("link")
+                .then(|| rsl_link(value).map(str::to_owned))
+                .flatten()
+        });
+        Self {
+            response_headers,
+            meta_tdm: None,
+            license_header,
+            license: None,
         }
-        signals
+    }
+
+    /// The canonical HTTP response-header Site preferences (`Content-Usage`
+    /// and `tdm-reservation`) read from this response, or `None` when neither
+    /// header declared a valid preference (ADRs 0016 and 0086).
+    #[must_use]
+    pub fn response_site_preferences(&self) -> Option<ResponseSitePreferences> {
+        self.response_headers.clone()
+    }
+
+    /// What `TDMRep`'s HTTP `tdm-reservation` header says of the response.
+    fn header_tdm(&self) -> Option<TdmReservation> {
+        self.response_headers
+            .as_ref()
+            .and_then(|prefs| prefs.tdm_reservation)
     }
 
     /// [`UntouchedReaders::markup_use_signals`](crate::UntouchedReaders)
@@ -223,8 +193,7 @@ impl UseSignals {
                     meta.attr("name").as_deref(),
                     meta.attr("content").as_deref(),
                 )
-            })
-            .unwrap_or(TdmReservation::Unset);
+            });
         let base_href = document
             .select_matcher(&readers.base)
             .attr("href")
@@ -253,7 +222,7 @@ impl UseSignals {
     #[must_use]
     pub(crate) fn with_markup_read(self, read: &MarkupRead, url: &Url) -> Self {
         let mut signals = self.with_header_license(url);
-        if read.tdm_reservation != TdmReservation::Unset {
+        if read.tdm_reservation.is_some() {
             signals.meta_tdm = read.tdm_reservation;
         }
         if signals.license.is_some() {
@@ -283,11 +252,8 @@ impl UseSignals {
     }
 
     /// The page-level `TDMRep` reservation state (`HTTP > <meta>`).
-    pub(crate) fn tdm_reservation_state(&self) -> TdmReservation {
-        match self.header_tdm {
-            TdmReservation::Unset => self.meta_tdm,
-            stated => stated,
-        }
+    pub(crate) fn tdm_reservation_state(&self) -> Option<TdmReservation> {
+        self.header_tdm().or(self.meta_tdm)
     }
 
     /// The signal that refuses `purpose`, named, if any, combining the
@@ -297,31 +263,33 @@ impl UseSignals {
     pub(crate) fn refusing_with(
         &self,
         purpose: Purpose,
-        origin_tdm: TdmReservation,
+        origin_tdm: Option<TdmReservation>,
         robots_usage: &[(String, bool)],
     ) -> Option<&'static str> {
         if purpose == Purpose::Search {
             return None;
         }
-        match self.header_tdm {
-            TdmReservation::Reserved => return Some("TDMRep's `tdm-reservation: 1` header"),
-            TdmReservation::NotReserved => {}
-            TdmReservation::Unset => match self.meta_tdm {
-                TdmReservation::Reserved => {
+        match self.header_tdm() {
+            Some(TdmReservation::Reserved) => return Some("TDMRep's `tdm-reservation: 1` header"),
+            Some(TdmReservation::NotReserved) => {}
+            None => match self.meta_tdm {
+                Some(TdmReservation::Reserved) => {
                     return Some("TDMRep's `<meta name=\"tdm-reservation\">`");
                 }
-                TdmReservation::NotReserved => {}
-                TdmReservation::Unset => {
-                    if origin_tdm == TdmReservation::Reserved {
+                Some(TdmReservation::NotReserved) => {}
+                None => {
+                    if origin_tdm == Some(TdmReservation::Reserved) {
                         return Some("TDMRep's `/.well-known/tdmrep.json`");
                     }
                 }
             },
         }
-        match usage_preference(&self.usage, purpose) {
-            Some(false) => return Some("aipref's `Content-Usage` header"),
-            Some(true) => return None,
-            None => {}
+        if let Some(prefs) = &self.response_headers {
+            match header_usage_preference(&prefs.content_usage, purpose) {
+                Some(false) => return Some("aipref's `Content-Usage` header"),
+                Some(true) => return None,
+                None => {}
+            }
         }
         (usage_preference(robots_usage, purpose) == Some(false))
             .then_some("robots.txt's `Content-Usage` line")
@@ -342,8 +310,16 @@ impl UseSignals {
 
 /// The `Content-Usage` preference `usage` states for `purpose`, checking
 /// `purpose`'s governing categories narrowest-first.
+fn header_usage_preference(usage: &BTreeMap<String, bool>, purpose: Purpose) -> Option<bool> {
+    purpose_categories(purpose)
+        .iter()
+        .find_map(|category| usage.get(*category).copied())
+}
+
+/// The `Content-Usage` preference `usage` states for `purpose`, checking
+/// `purpose`'s governing categories narrowest-first.
 fn usage_preference(usage: &[(String, bool)], purpose: Purpose) -> Option<bool> {
-    purpose.categories().iter().find_map(|category| {
+    purpose_categories(purpose).iter().find_map(|category| {
         usage
             .iter()
             .rev()
@@ -357,7 +333,7 @@ fn usage_preference(usage: &[(String, bool)], purpose: Purpose) -> Option<bool> 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MarkupRead {
     /// What `<meta name="tdm-reservation">` says of the document's rights.
-    pub(crate) tdm_reservation: TdmReservation,
+    pub(crate) tdm_reservation: Option<TdmReservation>,
     /// The `href` of its first `<base>` with one, as written.
     pub(crate) base_href: Option<String>,
     /// The `href` of its first RSL `<link>`, as written.
@@ -431,7 +407,7 @@ pub(crate) fn content_signals_refusing(
     if purpose == Purpose::Search {
         return None;
     }
-    if let Some(wanted) = purpose.content_signal() {
+    if let Some(wanted) = purpose_content_signal(purpose) {
         match signals
             .iter()
             .rev()
@@ -469,12 +445,12 @@ struct TdmRepRule {
     reservation: serde_json::Value,
 }
 
-/// One parsed rule of a `TDMRep` file: its location pattern and three-state
-/// reservation.
+/// One parsed rule of a `TDMRep` file: its location pattern and optional
+/// reservation (`None` when unset/invalid).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ParsedTdmRepRule {
     location: String,
-    reservation: TdmReservation,
+    reservation: Option<TdmReservation>,
 }
 
 /// A parsed `TDMRep` rule table (`/.well-known/tdmrep.json`), kept once per
@@ -485,14 +461,14 @@ pub(crate) struct ParsedTdmRep {
 }
 
 impl ParsedTdmRep {
-    /// The three-state reservation of the first rule whose location matches
-    /// `url`'s path and query.
-    pub(crate) fn reservation_for(&self, url: &Url) -> TdmReservation {
+    /// The reservation of the first rule whose location matches `url`'s path
+    /// and query (`None` when no rule matches or its value was invalid).
+    pub(crate) fn reservation_for(&self, url: &Url) -> Option<TdmReservation> {
         let target = robots_txt::target(url);
         self.rules
             .iter()
             .find(|rule| robots_txt::matches(&rule.location, &target))
-            .map_or(TdmReservation::Unset, |rule| rule.reservation)
+            .and_then(|rule| rule.reservation)
     }
 }
 
@@ -519,9 +495,9 @@ fn parse_tdmrep_file(file: &[u8], location: &Url, limits: &Limits) -> TdmRepOutc
         .into_iter()
         .map(|rule| {
             let reservation = match rule.reservation.as_u64() {
-                Some(1) => TdmReservation::Reserved,
-                Some(0) => TdmReservation::NotReserved,
-                _ => TdmReservation::Unset,
+                Some(1) => Some(TdmReservation::Reserved),
+                Some(0) => Some(TdmReservation::NotReserved),
+                _ => None,
             };
             ParsedTdmRepRule {
                 location: rule.location,
@@ -547,7 +523,7 @@ impl ParsedRsl {
         if purpose == Purpose::Search {
             return None;
         }
-        let usages = purpose.rsl_usages();
+        let usages = purpose_rsl_usages(purpose);
         let covers =
             |tokens: &[String]| tokens.iter().any(|token| usages.contains(&token.as_str()));
         let refuses = |license: &RslLicense| {

@@ -1,6 +1,7 @@
 //! Unit tests for the Browser host transport link, routing table, and
 //! guard behavior.
 
+mod downloads;
 mod harness;
 
 use std::collections::BTreeMap;
@@ -5248,5 +5249,233 @@ fn late_mirrored_pause_started_mid_finish_and_close_does_not_repause_progress() 
         peer_tasks.wait().await;
         assert!(link.mirrored_pauses.lock().is_empty());
         assert!(!run.progress.is_paused());
+    });
+}
+
+#[test]
+fn guard_forwards_locator_handler_and_translates_inbound_locator_page_id() {
+    use goodfetch_engine::{Handler, transport};
+    use goodfetch_protocol::catalog::Operation;
+    use goodfetch_protocol::page::locator_handler::{
+        LOCATOR_HANDLER_HANDLE, PAGE_ADD_LOCATOR_HANDLER,
+    };
+    use goodfetch_test_support::TestEnv;
+    use serde_json::Map;
+
+    static SETUP_OP: Operation = Operation {
+        name: "test.bh_locator_handler_setup",
+        description: "Registers a remote page on RemoteSessions for locator handler forwarding.",
+        cancellable: false,
+        ..RUN_START
+    };
+
+    let env = TestEnv::new();
+    let remote = Arc::new(RemoteSessions::default());
+    let remote_for_setup = Arc::clone(&remote);
+    let peer_holder: PeerSlot = Arc::new(crate::sync::Mutex::new(None));
+    let peer_for_setup = Arc::clone(&peer_holder);
+    let run_end_holder: RunEndSlot = Arc::new(crate::sync::Mutex::new(None));
+    let run_end_for_setup = Arc::clone(&run_end_holder);
+
+    let setup_handler = Handler::new(&SETUP_OP, move |_params: Value, context| {
+        let remote = Arc::clone(&remote_for_setup);
+        let peer_holder = Arc::clone(&peer_for_setup);
+        let run_end_holder = Arc::clone(&run_end_for_setup);
+        async move {
+            let run = start_unit_test_run(&context).await?;
+            let link = BrowserHostLink::construct(
+                1,
+                HostKind::Hosted,
+                &run,
+                Map::new(),
+                context.events().clone(),
+                context.engine().clone(),
+                Arc::downgrade(&remote),
+                None,
+            );
+            let (peer_conn, link_conn) = in_memory_pair().await;
+            let (gen1, _) = link.attach_connection(link_conn, Arc::clone(&remote));
+            assert!(link.mark_generation_ready(gen1.expect("gen1")));
+            {
+                let mut state = remote.lock_state();
+                let local = state.intern_page(&link, "remote-page-1");
+                assert_eq!(local.0, "bh-page-1");
+            }
+            *peer_holder.lock() = Some((link, peer_conn));
+            *run_end_holder.lock() = Some(run.end);
+            Ok(json!({}))
+        }
+    });
+    let dummy_add_handler =
+        Handler::new::<Value, Value, _, _>(&PAGE_ADD_LOCATOR_HANDLER, |_params, _context| async {
+            panic!("guard must forward remote page.add_locator_handler without falling through")
+        });
+    let guard = remote.guard();
+    let engine = unit_test_engine(
+        goodfetch_engine::Contribution::new("test")
+            .with_handler(setup_handler)
+            .with_handler(dummy_add_handler)
+            .guarded_settling_cancellation(&guard),
+    );
+
+    goodfetch_test_support::runtime().block_on(async {
+        let deps = unit_test_deps(&env);
+        let (network, dialer) = transport::in_memory();
+        let client_fut = async move {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let send = async |writer: &mut transport::ConnectionWriter, msg: Value| {
+                let mut bytes = serde_json::to_vec(&msg).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).await.unwrap();
+                writer.flush().await.unwrap();
+            };
+
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "hello",
+                    "params": {
+                        "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
+                        "surface": "rust",
+                        "needs": "collie",
+                        "product_version": "1.4.0",
+                    }
+                }),
+            )
+            .await;
+            let hello: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(hello.get("result").is_some(), "hello={hello}");
+
+            send(
+                &mut writer,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": SETUP_OP.name, "params": {} }),
+            )
+            .await;
+            let setup: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(setup.get("result").is_some(), "setup={setup}");
+
+            let (link, peer_conn) = peer_holder.lock().take().expect("peer");
+            let (peer_reader, mut peer_writer) = peer_conn.split();
+            let mut peer_lines = BufReader::new(peer_reader).lines();
+
+            // Client registers a locator handler targeting local `bh-page-1`.
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": PAGE_ADD_LOCATOR_HANDLER.name,
+                    "params": {
+                        "page_id": "bh-page-1",
+                        "locator": { "page_id": "bh-page-1", "selector": "#modal" },
+                    }
+                }),
+            )
+            .await;
+
+            // Peer receives outbound request with both top-level and locator `page_id` translated.
+            let peer_line = tokio::time::timeout(Duration::from_secs(2), peer_lines.next_line())
+                .await
+                .expect("peer must receive forwarded page.add_locator_handler")
+                .expect("peer read")
+                .expect("peer line");
+            let forwarded: Value = serde_json::from_str(&peer_line).unwrap();
+            assert_eq!(forwarded["method"], json!(PAGE_ADD_LOCATOR_HANDLER.name));
+            assert_eq!(forwarded["params"]["page_id"], json!("remote-page-1"));
+            assert_eq!(
+                forwarded["params"]["locator"]["page_id"],
+                json!("remote-page-1")
+            );
+
+            // Peer sends reverse `locator_handler.handle` with remote page IDs.
+            let mut reverse_req = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": LOCATOR_HANDLER_HANDLE.name,
+                "params": {
+                    "id": forwarded["id"],
+                    "page_id": "remote-page-1",
+                    "locator": { "page_id": "remote-page-1", "selector": "#modal" },
+                }
+            }))
+            .unwrap();
+            reverse_req.push(b'\n');
+            peer_writer.write_all(&reverse_req).await.unwrap();
+            peer_writer.flush().await.unwrap();
+
+            // Local client receives reverse request with id, page_id, AND locator.page_id translated.
+            let handler_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("client must receive forwarded locator_handler.handle")
+                .expect("client read")
+                .expect("client line");
+            let handler_req: Value = serde_json::from_str(&handler_line).unwrap();
+            assert_eq!(handler_req["method"], json!(LOCATOR_HANDLER_HANDLE.name));
+            assert_eq!(handler_req["params"]["id"], json!(2));
+            assert_eq!(handler_req["params"]["page_id"], json!("bh-page-1"));
+            assert_eq!(
+                handler_req["params"]["locator"]["page_id"],
+                json!("bh-page-1"),
+                "inbound locator.page_id must be translated to local bh-page-1: {handler_req}"
+            );
+            assert_eq!(handler_req["params"]["locator"]["selector"], json!("#modal"));
+
+            // Client answers handler request; peer receives reply and completes subscription.
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": handler_req["id"],
+                    "result": {}
+                }),
+            )
+            .await;
+
+            let peer_handler_reply_line =
+                tokio::time::timeout(Duration::from_secs(2), peer_lines.next_line())
+                    .await
+                    .expect("peer must receive locator_handler.handle reply")
+                    .expect("peer read")
+                    .expect("peer line");
+            let peer_handler_reply: Value = serde_json::from_str(&peer_handler_reply_line).unwrap();
+            assert_eq!(peer_handler_reply["id"], json!(55));
+            assert_eq!(peer_handler_reply["result"], json!({}));
+
+            let mut sub_reply = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": forwarded["id"],
+                "result": {}
+            }))
+            .unwrap();
+            sub_reply.push(b'\n');
+            peer_writer.write_all(&sub_reply).await.unwrap();
+            peer_writer.flush().await.unwrap();
+
+            let reply_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("client must receive page.add_locator_handler reply")
+                .expect("client read")
+                .expect("client line");
+            let reply: Value = serde_json::from_str(&reply_line).unwrap();
+            assert_eq!(reply["id"], json!(2));
+            assert_eq!(reply["result"], json!({}));
+
+            link.shutdown().await;
+            if let Some(run_end) = run_end_holder.lock().take() {
+                run_end.end(Ending::Finished(Vec::new())).await;
+            }
+            writer.shutdown().await.unwrap();
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(transport::Network::InMemory(network), deps),
+            client_fut
+        );
+        served.unwrap();
     });
 }

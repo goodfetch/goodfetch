@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::foxhound::fetch::FetchTier;
 use crate::page::read::{TransformProvenance, UnreadField};
 use crate::run::RunId;
+use crate::site_preferences::{Purpose, ResponseSitePreferences};
 use crate::wall::WallMarker;
 
 /// How one committed Record was obtained.
@@ -71,6 +72,16 @@ pub struct RecordProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub robots_txt: Option<RobotsTxtMark>,
+    /// The Run's declared `site_preferences.purpose` (ADR 0016).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub purpose: Option<Purpose>,
+    /// The HTTP response-header Site preferences (`Content-Usage` and
+    /// `tdm-reservation`) observed on its page's response; none where neither
+    /// header declared a valid preference (ADRs 0016 and 0086).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub site_preferences: Option<ResponseSitePreferences>,
     /// Each Value transform attempted for the fields of this Record's
     /// extract, in the order read; empty where the program parsed its own
     /// values.
@@ -328,6 +339,8 @@ mod tests {
             payment: None,
             certificate_exception: None,
             robots_txt: None,
+            purpose: None,
+            site_preferences: None,
             value_transforms: Vec::new(),
             unread_fields: Vec::new(),
         }
@@ -431,5 +444,40 @@ mod tests {
             vec!["/price", "/offers/0/price", "/a~1b~0c"]
         );
         assert_eq!(unread_fields, vec!["/offers/1/price"]);
+    }
+
+    #[test]
+    fn record_provenance_round_trips_purpose_and_site_preferences_and_omits_when_absent() {
+        use std::collections::BTreeMap;
+
+        use crate::site_preferences::{Purpose, ResponseSitePreferences, TdmReservation};
+
+        let minimal = provenance(None);
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_json.get("purpose").is_none(), "{minimal_json}");
+        assert!(
+            minimal_json.get("site_preferences").is_none(),
+            "{minimal_json}"
+        );
+
+        let mut with_prefs = provenance(None);
+        with_prefs.purpose = Some(Purpose::AiTrain);
+        with_prefs.site_preferences = Some(ResponseSitePreferences {
+            content_usage: BTreeMap::from([("ai-use".to_owned(), false)]),
+            tdm_reservation: Some(TdmReservation::Reserved),
+        });
+        let wire = serde_json::to_value(&with_prefs).unwrap();
+        assert_eq!(wire["purpose"], serde_json::json!("ai-train"));
+        assert_eq!(
+            wire["site_preferences"],
+            serde_json::json!({
+                "content_usage": { "ai-use": false },
+                "tdm_reservation": "reserved",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RecordProvenance>(wire).unwrap(),
+            with_prefs
+        );
     }
 }

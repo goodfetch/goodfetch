@@ -39,6 +39,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_CLICK,
             move |params: ClickParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_CLICK.name, context.form()), async move {
                     let click_count = params.click_count.unwrap_or(1);
@@ -58,6 +59,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Click(opts)),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -70,6 +72,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_DBLCLICK,
             move |params: DblclickParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_DBLCLICK.name, context.form()), async move {
                     let opts = ClickOptions {
@@ -83,6 +86,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Click(opts)),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -95,6 +99,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_TAP,
             move |params: ForceLocatorParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_TAP.name, context.form()), async move {
                     pages
@@ -103,6 +108,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Tap),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -115,6 +121,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_HOVER,
             move |params: ForceLocatorParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_HOVER.name, context.form()), async move {
                     pages
@@ -123,6 +130,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Hover),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -135,6 +143,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_CHECK,
             move |params: ForceLocatorParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_CHECK.name, context.form()), async move {
                     pages
@@ -143,6 +152,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Check(true)),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -155,6 +165,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_UNCHECK,
             move |params: ForceLocatorParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_UNCHECK.name, context.form()), async move {
                     pages
@@ -163,6 +174,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Check(false)),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -175,6 +187,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_SET_CHECKED,
             move |params: SetCheckedParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_SET_CHECKED.name, context.form()), async move {
                     pages
@@ -183,6 +196,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Check(params.checked)),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -195,6 +209,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_DRAG_TO,
             move |params: DragToParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_DRAG_TO.name, context.form()), async move {
                     if params.locator.page_id != params.target.page_id {
@@ -209,6 +224,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::DragTo(params.target)),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -221,9 +237,10 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_FILL,
             move |params: FillParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_FILL.name, context.form()), async move {
-                    pages.fill(params, &context).await
+                    pages.fill(params, arrival_epoch, &context).await
                 })
             },
         ))
@@ -233,6 +250,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_CLEAR,
             move |params: ForceLocatorParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_CLEAR.name, context.form()), async move {
                     pages
@@ -241,6 +259,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Clear),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -253,6 +272,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_PRESS,
             move |params: PressParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_PRESS.name, context.form()), async move {
                     let action = Action::press(&params.key, millis(params.delay));
@@ -262,6 +282,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             action,
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -274,10 +295,15 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_PRESS_SEQUENTIALLY,
             move |params: PressSequentiallyParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call(
                     (LOCATOR_PRESS_SEQUENTIALLY.name, context.form()),
-                    async move { pages.press_sequentially(params, &context).await },
+                    async move {
+                        pages
+                            .press_sequentially(params, arrival_epoch, &context)
+                            .await
+                    },
                 )
             },
         ))
@@ -287,6 +313,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_SELECT_OPTION,
             move |params: SelectOptionParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_SELECT_OPTION.name, context.form()), async move {
                     for option in &params.values {
@@ -305,6 +332,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::SelectOption(params.values)),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await?;
@@ -320,6 +348,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_SELECT_TEXT,
             move |params: ForceLocatorParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_SELECT_TEXT.name, context.form()), async move {
                     pages
@@ -328,6 +357,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::SelectText),
                             params.force,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -340,9 +370,10 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_SET_INPUT_FILES,
             move |params: SetInputFilesParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_SET_INPUT_FILES.name, context.form()), async move {
-                    pages.set_input_files(params, &context).await
+                    pages.set_input_files(params, arrival_epoch, &context).await
                 })
             },
         ))
@@ -352,6 +383,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_FOCUS,
             move |params: LocatorActionParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_FOCUS.name, context.form()), async move {
                     pages
@@ -360,6 +392,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Focus),
                             None,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -372,6 +405,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_BLUR,
             move |params: LocatorActionParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call((LOCATOR_BLUR.name, context.form()), async move {
                     pages
@@ -380,6 +414,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                             params.locator,
                             Ok(Action::Blur),
                             None,
+                            arrival_epoch,
                             &context,
                         )
                         .await
@@ -392,6 +427,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
         contribution.with_handler(Handler::new(
             &LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED,
             move |params: LocatorActionParams, context: CallContext| {
+                let arrival_epoch = pages.locator_handler_epoch(&params.locator.page_id);
                 let pages = pages.clone();
                 in_call(
                     (LOCATOR_SCROLL_INTO_VIEW_IF_NEEDED.name, context.form()),
@@ -402,6 +438,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
                                 params.locator,
                                 Ok(Action::ScrollIntoViewIfNeeded),
                                 None,
+                                arrival_epoch,
                                 &context,
                             )
                             .await
@@ -468,6 +505,7 @@ impl Pages {
     pub(super) async fn press_sequentially(
         &self,
         params: PressSequentiallyParams,
+        arrival_epoch: u64,
         context: &CallContext,
     ) -> Result<Acted, CallError> {
         let delay = millis(params.delay);
@@ -506,6 +544,7 @@ impl Pages {
             params.locator,
             action,
             params.force,
+            arrival_epoch,
             context,
         )
         .await

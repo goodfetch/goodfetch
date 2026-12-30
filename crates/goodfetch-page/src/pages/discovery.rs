@@ -124,6 +124,7 @@ pub(super) async fn run(
     sessions: &Sessions,
     page: &OpenPage,
     locator: &Locator,
+    arrival_epoch: u64,
     context: &CallContext,
 ) -> Result<DiscoveredByClicking, CallError> {
     validate_discovery_locator(LocatorRef::of(locator))?;
@@ -144,7 +145,16 @@ pub(super) async fn run(
     let mut refused = Vec::new();
 
     for (index, &handle) in handles.iter().enumerate() {
-        let outcome = click_one(sessions, page, locator, handle, &original_href, context).await;
+        let outcome = click_one(
+            sessions,
+            page,
+            locator,
+            handle,
+            &original_href,
+            arrival_epoch,
+            context,
+        )
+        .await;
         match outcome {
             ClickOutcome::Clicked {
                 urls: found,
@@ -186,6 +196,7 @@ async fn click_one(
     locator: &Locator,
     handle: u64,
     original_href: &str,
+    arrival_epoch: u64,
     context: &CallContext,
 ) -> ClickOutcome {
     let capture = DiscoveryCapture::new();
@@ -199,7 +210,7 @@ async fn click_one(
         operation: OPERATION,
         locator: LocatorRef::of(locator),
         handle: Some(handle),
-        action: Action::Click(crate::guard::ClickOptions::default()),
+        action: Action::ClickToEnqueue,
         force: false,
         window: Window {
             limit,
@@ -212,6 +223,7 @@ async fn click_one(
             .owner
             .hidden(&page.run.trace, (&locator.page_id, &page.session)),
         owner: &page.owner,
+        arrival_epoch,
         sent: SentMark {
             window: &page.run.send_window,
             lease: page.lease(),

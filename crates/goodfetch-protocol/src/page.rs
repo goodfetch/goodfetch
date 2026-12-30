@@ -48,6 +48,7 @@ use crate::catalog::{
     OperationClass, OperationKind, ProtocolVersion, Reach, Setting, Stability, ValueKind,
     ValueShape, schema_of,
 };
+use crate::download::DownloadId;
 use crate::jsonrpc::{ErrorData, RequestId};
 use crate::run::RunId;
 use crate::settings::SettingLimit;
@@ -75,6 +76,8 @@ pub mod identity;
 pub mod input;
 pub mod lend;
 mod locator;
+pub mod locator_handler;
+pub mod locator_reads;
 pub mod passages;
 pub mod pause;
 pub mod proxy;
@@ -101,8 +104,8 @@ use self::events::{
     RESPONSE_BODY, WEB_SOCKET_CLOSE, WEB_SOCKET_FRAME_RECEIVED, WEB_SOCKET_FRAME_SENT,
 };
 use self::functions::{
-    LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE,
-    PAGE_FUNCTION_FAILED, PAGE_VALUE_INVALID,
+    LOCATOR_EVALUATE, LOCATOR_EVALUATE_ALL, LOCATOR_SCROLL_COLLECT, PAGE_ADD_INIT_SCRIPT,
+    PAGE_EVALUATE, PAGE_FUNCTION_FAILED, PAGE_VALUE_INVALID,
 };
 pub use self::passages::{
     BudgetReport, ExtractionIdentity, MainContentSource, OversizedUnit, PASSAGE_INVALID, Passage,
@@ -633,13 +636,18 @@ pub struct SitePreferencesRefusedDetails {
     pub reason: SitePreference,
 }
 
-/// What `page.download` reports: a navigation of a page that the browser
-/// turned into a download.
+/// What `page.download` reports: a download started by a navigation, action,
+/// or Lent attach on a page, kept by the engine with its Run (ADRs 0085, 0089
+/// and 0119).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PageDownload {
-    /// The page whose navigation it was.
+    /// The page whose navigation, action, or Lent attach started the download.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub page_id: PageId,
+    /// The Run-scoped Download handle ID (`<run_id>.download-<position>`),
+    /// passed to `download.save_as` and returned by `run.downloads`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub download_id: DownloadId,
     /// The file's URL.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub url: String,
@@ -1113,10 +1121,10 @@ pub const PATTERN_UNSUPPORTED: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
-/// A navigation the browser turned into a download (ADR 0119).
+/// A download started by a page or a Lent page attach (ADRs 0085, 0089 and 0119).
 pub const PAGE_DOWNLOAD: Event = Event {
     name: "page.download",
-    description: "A navigation of the page reached a file the browser downloads instead of showing, such as a PDF: the navigation answers no response and the page keeps its document. Names the page, the file's URL and the name the browser suggests.",
+    description: "A navigation, action, or external library on a Lent page started a download the engine keeps with the Run: names the page, its Run-scoped Download ID, the file's URL and the name the browser suggests. Sent on each `page.on` call that listens to `download`, and published on the Run's event stream when a navigation turns into a download or a Lent page completes one.",
     class: EventClass::Lossless,
     payload: schema_of::<PageDownload>,
     stability: Stability::Experimental,
@@ -2525,6 +2533,18 @@ pub const ENTRIES: Entries = Entries {
         LOCATOR_IS_VISIBLE,
         LOCATOR_IS_HIDDEN,
         LOCATOR_COUNT,
+        locator_reads::LOCATOR_TEXT_CONTENT,
+        locator_reads::LOCATOR_INNER_TEXT,
+        locator_reads::LOCATOR_INNER_HTML,
+        locator_reads::LOCATOR_INPUT_VALUE,
+        locator_reads::LOCATOR_GET_ATTRIBUTE,
+        locator_reads::LOCATOR_BOUNDING_BOX,
+        locator_reads::LOCATOR_IS_ENABLED,
+        locator_reads::LOCATOR_IS_DISABLED,
+        locator_reads::LOCATOR_IS_CHECKED,
+        locator_reads::LOCATOR_IS_EDITABLE,
+        locator_reads::LOCATOR_ALL_TEXT_CONTENTS,
+        locator_reads::LOCATOR_ALL_INNER_TEXTS,
         aria_snapshot::LOCATOR_ARIA_SNAPSHOT,
         input::PAGE_KEYBOARD_DOWN,
         input::PAGE_KEYBOARD_UP,
@@ -2552,10 +2572,12 @@ pub const ENTRIES: Entries = Entries {
         PAGE_ON_DIALOG,
         DIALOG_ACCEPT,
         DIALOG_DISMISS,
+        locator_handler::PAGE_ADD_LOCATOR_HANDLER,
         SESSION_ON,
         SESSION_PAGES,
         session_pages::PAGE_CLOSE,
         PAGE_EVALUATE,
+        LOCATOR_EVALUATE,
         LOCATOR_EVALUATE_ALL,
         LOCATOR_SCROLL_COLLECT,
         PAGE_ADD_INIT_SCRIPT,
@@ -2609,7 +2631,12 @@ pub const ENTRIES: Entries = Entries {
         SESSION_PAGE,
         cdp_session::CDP_SESSION_EVENT,
     ],
-    handler_requests: &[ROUTE_HANDLE, DIALOG_HANDLE, recovery::SESSION_LOGIN_HANDLE],
+    handler_requests: &[
+        ROUTE_HANDLE,
+        DIALOG_HANDLE,
+        locator_handler::LOCATOR_HANDLER_HANDLE,
+        recovery::SESSION_LOGIN_HANDLE,
+    ],
     error_codes: &[
         BODY_NOT_FOUND,
         BODY_UNAVAILABLE,

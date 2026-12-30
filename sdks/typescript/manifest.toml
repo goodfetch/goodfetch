@@ -261,6 +261,14 @@ form = "round_trip"
 [[member]]
 package = "@goodfetch/foxhound"
 receiver = "CrawlContext"
+member = "enqueueLinksByClickingElements"
+entry = "crawl_request.enqueue_links_by_clicking_elements"
+words = ["enqueue", "links", "by", "clicking", "elements"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/foxhound"
+receiver = "CrawlContext"
 member = "push"
 entry = "crawl_request.push"
 words = ["push"]
@@ -718,6 +726,7 @@ entries = [
   "dialog.accept",
   "dialog.dismiss",
   "page.add_init_script",
+  "page.add_locator_handler",
   "page.on_dialog",
   "page.route",
   "route.abort",
@@ -731,7 +740,7 @@ reason = "Routes, dialogs and init scripts take a handler or script the program 
 
 [[unreached]]
 entries = ["download.save_as"]
-reason = "Issue 3288 adds `saveAs` to a download kept with the Run."
+reason = "Download handle `saveAs` streams bytes from a Daemon and writes atomically on the client side; area 11 SDK handle wrappers add it (issues 1301, 4796)."
 
 [[unreached]]
 entries = ["file_chooser.set_files", "run.upload_file"]
@@ -780,10 +789,6 @@ member = "addSeeds"
 entry = "run.add_seeds"
 words = ["add", "seeds"]
 form = "round_trip"
-
-[[unreached]]
-entries = ["crawl_request.enqueue_links_by_clicking_elements"]
-reason = "The engine operation is built; Foxhound's SDK surface adds `enqueueLinksByClickingElements` in area 11."
 
 [[unreached]]
 entries = ["dataset.list", "dataset.page", "dataset.query", "dataset.search", "record.search"]

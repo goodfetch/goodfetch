@@ -208,7 +208,7 @@ fn maybe_digraph_overlap(
 /// Scales inter-key pauses, key-hold dwells, and digraph overlaps down
 /// proportionally with integer floor division when their sum exceeds `budget`,
 /// so total typing time never exceeds `budget` even by one nanosecond.
-fn scale_keystrokes(strokes: &mut [Keystroke], budget: Duration) {
+pub(crate) fn scale_keystrokes(strokes: &mut [Keystroke], budget: Duration) {
     let total: u128 = strokes
         .iter()
         .map(|step| step.after.as_nanos().saturating_add(step.dwell.as_nanos()))

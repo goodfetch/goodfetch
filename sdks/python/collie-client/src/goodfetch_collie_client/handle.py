@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
     from .connection import ClientConnection
     from .portal import PrivateLoop
+    from .waiters import AsyncExpectContext, ExpectContext
 
 __all__ = [
     "AsyncHandleHost",
@@ -254,13 +255,58 @@ class AsyncHandleHost(Protocol[_Id]):
         ...
 
     async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call and returns its result as the engine sent it.
 
         `timeout_setting` names the setting the call's own `timeout` sets,
         which bounds its wait for a place among the engine's calls in flight.
+        `on_dispatch`, when given, runs once the request is written to the wire.
         """
+        ...
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: Callable[[object], _Value],
+        *,
+        timeout_setting: str | None = None,
+    ) -> AsyncExpectContext[_Value]:
+        """Returns an async context manager arming `operation` before its block runs."""
+        ...
+
+    async def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: AsyncOpens[Any, Any] | None = None,
+    ) -> object:
+        """Arms `operation` and waits for one matching `event` payload."""
+        ...
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: AsyncOpens[Any, Any] | None = None,
+    ) -> AsyncExpectContext[object]:
+        """Returns an async context manager arming a one-shot `operation` event wait."""
         ...
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
@@ -348,13 +394,58 @@ class HandleHost(Protocol[_Id]):
         ...
 
     def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call and returns its result as the engine sent it.
 
         `timeout_setting` names the setting the call's own `timeout` sets,
         which bounds its wait for a place among the engine's calls in flight.
+        `on_dispatch`, when given, runs once the request is written to the wire.
         """
+        ...
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: Callable[[object], _Value],
+        *,
+        timeout_setting: str | None = None,
+    ) -> ExpectContext[_Value]:
+        """Returns a context manager that arms `operation` before its block runs."""
+        ...
+
+    def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: Opens[Any, Any] | None = None,
+    ) -> object:
+        """Arms `operation` and waits for one matching `event` payload."""
+        ...
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_Model],
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: Opens[Any, Any] | None = None,
+    ) -> ExpectContext[object]:
+        """Returns a context manager that arms a one-shot `operation` event wait."""
         ...
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:

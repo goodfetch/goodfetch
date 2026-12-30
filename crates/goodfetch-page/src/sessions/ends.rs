@@ -136,6 +136,11 @@ impl Sessions {
             Ok(SessionEffect::Quit) => true,
             Ok(SessionEffect::Crash) => {
                 count_browser_crash(open, browser).await;
+                open.release_saved_identity_pin().await;
+                false
+            }
+            Ok(SessionEffect::FailOpen) => {
+                open.release_saved_identity_pin().await;
                 false
             }
             Ok(_) => false,
@@ -361,7 +366,15 @@ impl Sessions {
                 Err(error) => tracing::error!(%error, "a page's end was refused"),
             }
             if quit {
-                sessions.session_quit(open, &session).await;
+                // Track `BrowserQuit` Session teardown on the Run's own
+                // `TaskOwner` rather than `open.owner` so `run.owner().stop()`
+                // waits for `session_ended` before closing `run.state`, while
+                // `watch` exits `open.owner` immediately so `leave_with`'s
+                // `open.owner.stop()` cannot deadlock on it (#1047).
+                let run_identity = open.run.identity.clone();
+                run_identity.spawn(async move {
+                    sessions.session_quit(open, &session).await;
+                });
             }
         };
         open_owner.spawn(task.instrument(span));
@@ -400,8 +413,8 @@ impl Sessions {
 }
 
 /// Stops the owner of the Session `open`, which its browser's quit ended,
-/// as a task of its Run: the task that took the quit may be one of the
-/// Session's own, which its stop waits for.
+/// as a task of its Run so `browser_lost` does not block sibling Sessions and
+/// `run.owner().stop()` still waits for `open.owner` to drain.
 fn stop_after_its_quit(open: Arc<Session>) {
     let run = Arc::clone(&open.run);
     run.identity.spawn(async move { open.owner.stop().await });

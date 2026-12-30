@@ -13,7 +13,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use super::HeldPointer;
 use crate::cdp::{CdpPage, KeyPress, keys};
 use crate::errors::Unanswered;
-use crate::human_input::{KeyKind, Keystroke, PageHumanInput, Point, Viewport};
+use crate::human_input::{KeyKind, Keystroke, PageHumanInput, Point, Viewport, scale_keystrokes};
 use crate::page_reads::Turn;
 
 /// The most time a human-like approach move or wheel scroll takes of an
@@ -27,6 +27,11 @@ const HUMAN_HOLD_CAP: Duration = Duration::from_secs(9);
 
 /// Verifies the focused field holds the exact requested value after typing.
 const VERIFY_FILL: &str = include_str!("verify_fill.js");
+
+/// Minimum deadline headroom reserved by [`pace_placeholder`] so the follow-up
+/// `insert_text` / `press_each` dispatch still completes under short
+/// `timeout.action` settings (#1022).
+const PLACEHOLDER_DISPATCH_HEADROOM: Duration = Duration::from_millis(100);
 
 /// Cancel-safe guard that queues best-effort `keyUp` events if a typing future
 /// is dropped, timed out, or fails while a key is depressed, without leaving a
@@ -193,29 +198,68 @@ pub(super) async fn press_and_hold(
     Ok(())
 }
 
+/// Whether `kind` dispatches as a physical keyboard key press (`keyDown` /
+/// `keyUp`) rather than `Input.insertText`, shared by [`resolve_key`] and
+/// [`slip_keydown_indices`] so keydown-index accounting cannot drift.
+pub(super) const fn is_physical_key(kind: KeyKind, enter_as_key: bool) -> bool {
+    match kind {
+        KeyKind::Backspace => true,
+        KeyKind::Character(ch) => {
+            (enter_as_key && matches!(ch, '\n' | '\r')) || (ch.is_ascii() && !ch.is_ascii_control())
+        }
+    }
+}
+
 /// Resolves a [`KeyKind`] to a keyboard [`KeyPress`] when it maps to a
 /// physical key press, or `None` when it must go through `insert_text`.
-fn resolve_key(kind: KeyKind, enter_as_key: bool) -> Result<Option<KeyPress>, CallError> {
+pub(super) fn resolve_key(
+    kind: KeyKind,
+    enter_as_key: bool,
+) -> Result<Option<KeyPress>, CallError> {
+    if !is_physical_key(kind, enter_as_key) {
+        // Control characters (`\t`, `\n` in `fill`, etc.) and non-ASCII text go
+        // through `insert_text`, matching direct `fill` so `\t` never shifts
+        // focus and `\n` never submits a single-line form.
+        return Ok(None);
+    }
     match kind {
         KeyKind::Backspace => keys::events("Backspace").map(Some).map_err(|unknown| {
             CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
         }),
-        KeyKind::Character(ch) if enter_as_key && matches!(ch, '\n' | '\r') => {
-            keys::events("Enter").map(Some).map_err(|unknown| {
-                CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
-            })
-        }
-        KeyKind::Character(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+        KeyKind::Character('\n' | '\r') => keys::events("Enter").map(Some).map_err(|unknown| {
+            CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
+        }),
+        KeyKind::Character(ch) => {
             let text = ch.to_string();
             keys::events(&text).map(Some).map_err(|unknown| {
                 CallError::protocol(ProtocolFailure::InternalError, unknown.to_string())
             })
         }
-        // Control characters (`\t`, `\n` in `fill`, etc.) and non-ASCII text go
-        // through `insert_text`, matching direct `fill` so `\t` never shifts
-        // focus and `\n` never submits a single-line form.
-        KeyKind::Character(_) => Ok(None),
     }
+}
+
+/// Returns the 0-based trusted `keydown` indices of every slipped character in
+/// `strokes` (counting only strokes dispatched as physical keyboard keys in
+/// `press_sequentially`, skipping characters delivered via `Input.insertText`),
+/// passed to `check.js` so its in-page capture-phase slip guard suppresses any
+/// following `Backspace` when the slipped key did not mutate the target field
+/// (ADR 0035, #1022).
+pub(super) fn slip_keydown_indices(strokes: &[Keystroke]) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let mut keydown_idx = 0usize;
+    for (index, stroke) in strokes.iter().enumerate() {
+        if is_physical_key(stroke.kind, true) {
+            if matches!(stroke.kind, KeyKind::Character(_))
+                && strokes
+                    .get(index + 1)
+                    .is_some_and(|next| next.kind == KeyKind::Backspace)
+            {
+                indices.push(keydown_idx);
+            }
+            keydown_idx += 1;
+        }
+    }
+    indices
 }
 
 /// Plays `strokes` into the focused target using split `keyDown` / `keyUp`
@@ -311,4 +355,41 @@ pub(super) async fn press_sequentially(
     let budget = end.saturating_duration_since(clock.now());
     let strokes = input.typing(text, budget).await;
     dispatch_strokes(turn, strokes, true, (clock, end)).await
+}
+
+/// Rescales pre-planned `strokes` to the remaining deadline before `end` and
+/// dispatches them sequentially into the focused target (paired with
+/// `check.js`'s in-page capture-phase slip guard armed from
+/// [`slip_keydown_indices`]; ADR 0035, #1022).
+pub(super) async fn press_sequentially_planned(
+    turn: &mut Turn,
+    mut strokes: Vec<Keystroke>,
+    (clock, end): (&Clock, tokio::time::Instant),
+) -> Result<(), CallError> {
+    let budget = end.saturating_duration_since(clock.now());
+    scale_keystrokes(&mut strokes, budget);
+    dispatch_strokes(turn, strokes, true, (clock, end)).await
+}
+
+/// Paces a human-like typing delay computed solely from `placeholder`
+/// (`%<name>%`) so the typing model never sees a resolved Secret value
+/// (ADR 0092, #1022), reserving headroom before `end` for the follow-up
+/// `insert_text` / `press_each` dispatch.
+pub(super) async fn pace_placeholder(
+    input: &PageHumanInput,
+    placeholder: &str,
+    (clock, end): (&Clock, tokio::time::Instant),
+) {
+    let remaining = end.saturating_duration_since(clock.now());
+    let pace_budget = remaining
+        .saturating_sub(PLACEHOLDER_DISPATCH_HEADROOM)
+        .min(remaining / 2);
+    let token = format!("%{placeholder}%");
+    let strokes = input.typing(&token, pace_budget).await;
+    let total = strokes.iter().fold(Duration::ZERO, |acc, stroke| {
+        acc.saturating_add(stroke.after)
+            .saturating_add(stroke.dwell)
+            .saturating_sub(stroke.overlap)
+    });
+    pace(clock, end, total.min(pace_budget)).await;
 }

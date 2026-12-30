@@ -1860,3 +1860,216 @@ fn config_writes_validate_installed_plugin_settings_against_schema() {
     );
     assert_eq!(user_valid["error"], Value::Null, "{user_valid}");
 }
+
+/// `config.policy_read` + `config.policy_write` and `config.user_write` preserve
+/// `clear = [...]` entries when given `value: null`, distinguish explicit `null`
+/// (`before_cleared` / `after_cleared`) from absent/removed entries in
+/// `SettingDiff` and Audit logs, and support explicit removal via `remove: true`.
+#[test]
+fn policy_and_user_writes_preserve_clear_and_distinguish_cleared_from_removed_in_diff() {
+    let env = TestEnv::new();
+    write(
+        &env,
+        OPERATOR_POLICY_FILE,
+        "version = \"0.1\"\nclear = [\"saved_identity.max_unused_age\"]\n",
+    );
+
+    let (
+        policy_read_1,
+        policy_roundtrip,
+        policy_removed,
+        user_cleared,
+        explained_cleared,
+        user_removed,
+        explained_default,
+        invalid_remove,
+    ) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+
+            // 1. Reading a `clear`ed policy entry and writing `{ value: null }` back
+            //    keeps `clear` intact (no-op diff, does not revert to 30-day default).
+            let policy_read_1 = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let policy_roundtrip = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": policy_read_1["result"]["digest"],
+                    "changes": [{
+                        "table": "settings",
+                        "key": "saved_identity.max_unused_age",
+                        "value": null,
+                    }],
+                }),
+            )
+            .await;
+
+            // 2. Removing the cleared entry via `remove: true` emits `before_cleared: true`.
+            let policy_removed = call(
+                &mut client,
+                3,
+                "config.policy_write",
+                json!({
+                    "digest": policy_roundtrip["result"]["digest"],
+                    "changes": [{
+                        "table": "settings",
+                        "key": "saved_identity.max_unused_age",
+                        "remove": true,
+                    }],
+                }),
+            )
+            .await;
+
+            // 3. `config.user_write` with `{ value: null }` sets `clear` and emits `after_cleared: true`.
+            let user_cleared = call(
+                &mut client,
+                4,
+                "config.user_write",
+                json!({
+                    "changes": [{
+                        "key": "saved_identity.max_unused_age",
+                        "value": null,
+                    }],
+                }),
+            )
+            .await;
+            let explained_cleared = call(
+                &mut client,
+                5,
+                "config.explain",
+                json!({ "keys": ["saved_identity.max_unused_age"] }),
+            )
+            .await;
+
+            // 4. `config.user_write` with `{ remove: true }` removes `clear`, emits
+            //    `before_cleared: true`, and reverts effective value to the 30-day default.
+            let user_removed = call(
+                &mut client,
+                6,
+                "config.user_write",
+                json!({
+                    "changes": [{
+                        "key": "saved_identity.max_unused_age",
+                        "remove": true,
+                    }],
+                }),
+            )
+            .await;
+            let explained_default = call(
+                &mut client,
+                7,
+                "config.explain",
+                json!({ "keys": ["saved_identity.max_unused_age"] }),
+            )
+            .await;
+
+            // 5. `remove: true` paired with a non-null `value` is rejected as InvalidParams.
+            let invalid_remove = call(
+                &mut client,
+                8,
+                "config.user_write",
+                json!({
+                    "changes": [{
+                        "key": "saved_identity.max_unused_age",
+                        "value": 60_000,
+                        "remove": true,
+                    }],
+                }),
+            )
+            .await;
+
+            (
+                policy_read_1,
+                policy_roundtrip,
+                policy_removed,
+                user_cleared,
+                explained_cleared,
+                user_removed,
+                explained_default,
+                invalid_remove,
+            )
+        },
+    );
+
+    assert_eq!(
+        policy_read_1["result"]["entries"],
+        json!([{
+            "table": "settings",
+            "key": "saved_identity.max_unused_age",
+            "value": null,
+        }]),
+        "{policy_read_1}"
+    );
+    assert_eq!(policy_roundtrip["error"], Value::Null, "{policy_roundtrip}");
+    assert_eq!(
+        policy_roundtrip["result"]["diff"],
+        json!([]),
+        "{policy_roundtrip}"
+    );
+
+    assert_eq!(policy_removed["error"], Value::Null, "{policy_removed}");
+    assert_eq!(
+        policy_removed["result"]["diff"],
+        json!([{
+            "table": "settings",
+            "key": "saved_identity.max_unused_age",
+            "before": null,
+            "after": null,
+            "before_cleared": true,
+        }]),
+        "{policy_removed}"
+    );
+
+    assert_eq!(user_cleared["error"], Value::Null, "{user_cleared}");
+    assert_eq!(
+        user_cleared["result"]["diff"],
+        json!([{
+            "key": "saved_identity.max_unused_age",
+            "before": null,
+            "after": null,
+            "after_cleared": true,
+        }]),
+        "{user_cleared}"
+    );
+    assert_eq!(
+        explained_cleared["result"]["settings"][0]["value"],
+        Value::Null,
+        "{explained_cleared}"
+    );
+    assert_eq!(
+        explained_cleared["result"]["settings"][0]["layer"],
+        json!("user_configuration"),
+        "{explained_cleared}"
+    );
+
+    assert_eq!(user_removed["error"], Value::Null, "{user_removed}");
+    assert_eq!(
+        user_removed["result"]["diff"],
+        json!([{
+            "key": "saved_identity.max_unused_age",
+            "before": null,
+            "after": null,
+            "before_cleared": true,
+        }]),
+        "{user_removed}"
+    );
+    assert_eq!(
+        explained_default["result"]["settings"][0]["layer"],
+        json!("default"),
+        "{explained_default}"
+    );
+    assert_eq!(
+        explained_default["result"]["settings"][0]["value"],
+        json!(goodfetch_protocol::page::identity::DEFAULT_MAX_UNUSED_AGE_MS),
+        "{explained_default}"
+    );
+
+    assert_eq!(
+        invalid_remove["error"]["code"],
+        json!(-32602),
+        "{invalid_remove}"
+    );
+}

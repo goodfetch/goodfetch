@@ -5,8 +5,8 @@
 //! A job after the actor ended while its owner runs starts it again, from
 //! a fresh state, as one does after the runtime it ran on under the Inline
 //! policy ended (a harness that builds a runtime per step); once its owner
-//! is cancelled, or once one of its jobs panicked, none does: a panic is
-//! told to the owner's parent, which ends the owner, and nothing is
+//! is closing its actors, or once one of its jobs panicked, none does: a panic
+//! is told to the owner's parent, which ends the owner, and nothing is
 //! restarted in place (ADR 0148).
 
 use std::sync::Arc;
@@ -114,7 +114,7 @@ impl<S: Default + Send + 'static> StateActor<S> {
         if let Some(open) = mailbox.as_ref().filter(|mailbox| !mailbox.is_closed()) {
             return Ok(open.clone());
         }
-        if self.owner.token().is_cancelled() || self.panicked.load(Ordering::Acquire) {
+        if self.owner.is_closing() || self.panicked.load(Ordering::Acquire) {
             return Err(self.stopped());
         }
         let (sender, jobs, running) = Mailbox::open(MAILBOX);

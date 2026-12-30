@@ -22,18 +22,20 @@ use crate::errors;
 use crate::page_owner::PageOwner;
 
 /// `blocked` with `consent_required` for the consent wall the Consent
-/// prompt runner left in `owner`'s main document, taken so it is raised once;
-/// none when it left none in the document the main frame holds now (ADR 0048).
-pub(super) fn consent_wall(owner: &PageOwner) -> Option<CallError> {
+/// prompt runner left in `owner`'s main document, paired with that document's
+/// response and taken so it is raised once; none when it left none in the
+/// document the main frame holds now (ADR 0048; #1071).
+pub(super) fn consent_wall(owner: &PageOwner) -> Option<(PageResponse, CallError)> {
     let (wall, response, received) = owner.take_current_consent_wall()?;
-    Some(blocked(
+    let error = blocked(
         Block {
             cause: BlockCause::ConsentRequired,
             rule: wall.rule,
         },
         &response,
         received,
-    ))
+    );
+    Some((response, error))
 }
 
 /// `blocked` for `block` on the document `response` answered, received at

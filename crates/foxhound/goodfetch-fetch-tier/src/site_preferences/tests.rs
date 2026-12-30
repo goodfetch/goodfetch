@@ -989,3 +989,36 @@ async fn document_judged_normalizes_rsl_urls_and_ignores_non_http_schemes() {
         vec!["https://example.test/license.xml?v=1".to_owned()]
     );
 }
+
+#[test]
+fn declared_purpose_is_always_retained_even_when_respect_use_signals_is_off_or_search() {
+    use goodfetch_protocol::site_preferences::Purpose;
+
+    let default_search = preferences_of(&json!({
+        "respect_use_signals": false,
+        "purpose": "search",
+    }));
+    assert_eq!(default_search.declared_purpose(), Purpose::Search);
+    assert!(!default_search.honours_use_signals());
+
+    let off_ai_train = preferences_of(&json!({
+        "respect_use_signals": false,
+        "purpose": "ai-train",
+    }));
+    assert_eq!(off_ai_train.declared_purpose(), Purpose::AiTrain);
+    assert!(!off_ai_train.honours_use_signals());
+
+    let on_ai_input = preferences_of(&json!({
+        "respect_use_signals": true,
+        "purpose": "ai-input",
+    }));
+    assert_eq!(on_ai_input.declared_purpose(), Purpose::AiInput);
+    assert!(on_ai_input.honours_use_signals());
+
+    let on_collect = preferences_of(&json!({
+        "respect_use_signals": true,
+        "purpose": "collect",
+    }));
+    assert_eq!(on_collect.declared_purpose(), Purpose::Collect);
+    assert!(on_collect.honours_use_signals());
+}

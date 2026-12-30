@@ -290,12 +290,50 @@ impl CallStream {
     /// Dropping the future stops the chunks; those sent stay sent.
     pub async fn send_file_checked<E>(
         &self,
-        mut file: std::fs::File,
+        file: std::fs::File,
         owner: &TaskOwner,
         check: impl Fn() -> Result<(), E>,
     ) -> Result<std::io::Result<u64>, E> {
+        match self.send_file_inner(file, owner, false, check).await {
+            Ok(Ok((sent, _))) => Ok(Ok(sent)),
+            Ok(Err(error)) => Ok(Err(error)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Like [`CallStream::send_file_checked`], also computing the single-pass
+    /// lowercase hex SHA-256 of the streamed bytes so callers can verify
+    /// retained integrity before answering success (#3288).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(error)` when `check` rejects the call, or `Ok(Err(io))`
+    /// when reading the file fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops the chunks; those sent stay sent.
+    pub async fn send_file_hashed_checked<E>(
+        &self,
+        file: std::fs::File,
+        owner: &TaskOwner,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<std::io::Result<(u64, String)>, E> {
+        self.send_file_inner(file, owner, true, check).await
+    }
+
+    async fn send_file_inner<E>(
+        &self,
+        mut file: std::fs::File,
+        owner: &TaskOwner,
+        hash: bool,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<std::io::Result<(u64, String)>, E> {
+        use sha2::{Digest as _, Sha256};
+
         let mut offset: u64 = 0;
         let mut chunk = vec![0; CHUNK_BYTES];
+        let mut hasher = hash.then(Sha256::new);
         loop {
             check()?;
             let read;
@@ -310,22 +348,32 @@ impl CallStream {
                 Err(error) => return Ok(Err(error)),
             };
             if read == 0 {
-                return Ok(Ok(offset));
+                let digest = hasher
+                    .map(|h| data_encoding::HEXLOWER.encode(&h.finalize()))
+                    .unwrap_or_default();
+                return Ok(Ok((offset, digest)));
             }
             let _ = self.spend(1).await;
             check()?;
+            let slice = &chunk[..read];
+            if let Some(h) = &mut hasher {
+                h.update(slice);
+            }
             let sent = self
                 .notify(
                     CHUNK,
                     &Chunk {
                         id: self.id().clone(),
                         offset,
-                        data: data_encoding::BASE64.encode(&chunk[..read]),
+                        data: data_encoding::BASE64.encode(slice),
                     },
                 )
                 .await;
             if !sent {
-                return Ok(Ok(offset));
+                let digest = hasher
+                    .map(|h| data_encoding::HEXLOWER.encode(&h.finalize()))
+                    .unwrap_or_default();
+                return Ok(Ok((offset, digest)));
             }
             offset += u64::try_from(read).unwrap_or(u64::MAX);
         }

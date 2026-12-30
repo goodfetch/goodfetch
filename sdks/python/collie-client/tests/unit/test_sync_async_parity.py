@@ -26,11 +26,14 @@ ALLOWED_SYNC_ONLY: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-# `keys()` calls `warn_entry` directly before `self._host.read(...)` so ADR 0030
-# warning attribution (`markers._CALLER = 4`) points at the user's call site.
+# `keys()`, `expect_request()`, and `expect_event()` call `warn_entry` /
+# `warn_experimental` directly before delegating so ADR 0030 warning
+# attribution (`markers._CALLER = 4`) points at the user's call site.
 ALLOWED_SHARED_NON_ASYNC_BODIES: frozenset[tuple[str, str]] = frozenset(
     {
         ("AsyncKeyValueStore", "keys"),
+        ("AsyncPageWaiters", "expect_event"),
+        ("AsyncPageWaiters", "expect_request"),
     }
 )
 

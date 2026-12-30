@@ -87,6 +87,7 @@
 //! | [`driver::PageDriver::follow_popups`]: each page the context's pages open, which the browser holds before it runs ([`driver::SessionDriver::open`]'s row), prepared as a new page is and handed to its Session, then let run, or closed before it runs when the Session does not take it in; any other page is let run and let go of | `Target.attachedToTarget` with `waitingForDebugger`, the commands that prepare a page in [`driver::SessionDriver::new_page`]'s row, `Runtime.runIfWaitingForDebugger`, and `Target.closeTarget`, or `Target.detachFromTarget` for any other page | `browsingContext.contextCreated` with its `originalOpener`; a popup held before it runs is Chromium only, a global intercept and its user context's preload scripts covering its first request instead | the context's `page` event, for a page whose opener is set, the context's routes covering its first request |
 //! | [`driver::PageDriver::service_workers`] and [`driver::PageDriver::shared_workers`]: the service workers and shared workers of the context's sites, which the browser holds before they run ([`driver::SessionDriver::open`]'s row), handed to the Session's interception and let run, or, for service workers the context blocks, their scripts' fetch failed | for a context that blocks service workers, `Fetch.enable` on the browser, then for each worker's script `Fetch.requestPaused`, `Target.getTargetInfo`, and `Fetch.continueRequest` or `Fetch.failRequest`; for each worker, `Target.attachedToTarget` with `waitingForDebugger`, then `Network.setUserAgentOverride` on a headless build and `Runtime.runIfWaitingForDebugger`, or `Target.closeTarget` | `script.realmCreated` with a `service-worker` or `shared-worker` realm, once it runs; a worker held before it runs and its requests intercepted are Chromium only, the `network` module defining no service worker's fields yet | `serviceWorker`, whose requests the context's routes cover, and the context's `serviceWorkers` set to `"block"`, which replaces `register` in an init script; a shared worker is Chromium only, as the driver detaches from it |
 //! | [`driver::PageDriver::watch_gesture`] and [`driver::PageDriver::settle_gesture`]: a locator action's wait for the navigation of the main frame its input requested, until its document committed and the browser finished it | the navigation events of [`CdpPage::navigate`]'s row, read from before the input, and `Runtime.getIsolateId` as a round trip into the renderer once the navigation ended | `browsingContext.navigationStarted`, `navigationCommitted` and `load` of the context the input reached; a round trip into the renderer is Chromium only | none: the driver's input actions wait for the navigations they start themselves |
+//! | [`driver::PageDriver::enable_lent_downloads`], [`driver::PageDriver::restore_lent_downloads`], [`driver::PageDriver::lent_download_events`], [`driver::PageDriver::probe_frame_trees`] and [`driver::PageDriver::target_infos_within`]: browser-level download staging, post-lend restoration, event watching, and bounded unleased frame/target ownership probes for a Lent page's Run-owned downloads | `Browser.setDownloadBehavior` (`allowAndName` on lend; `deny` + `eventsEnabled: true` on `chrome-headless-shell` or `default` on Full/Borrowed after lend), browser-level `Browser.downloadWillBegin`, `Browser.downloadProgress`, `Target.targetCreated`, `Target.attachedToTarget`, `Target.detachedFromTarget`, `Target.targetDestroyed`, `Target.getTargets`, and `Page.getFrameTree` | `browsingContext.getTree`; browser-level download staging is Chromium only | `BrowserContext` download handling and `Page.frames`; a Lent page's raw CDP endpoint is Chromium only |
 //! | [`driver::cdp_response::whole_body_if_read`]: a paused response's whole body, after any content coding | `Fetch.getResponseBody` | none: Chromium only, as `network.getData` reads a body once it is collected, not while its response is held | none: Chromium only, as Playwright pauses no response |
 
 pub(crate) mod borrowed;
@@ -107,6 +108,7 @@ mod init_scripts;
 mod input;
 pub(crate) mod keys;
 pub(crate) mod launch;
+mod lent_downloads;
 pub(crate) mod live_view;
 mod masking;
 mod memory;
@@ -178,17 +180,21 @@ use self::driver::{ClosedShadowDecision, PageDriver, mouse_event, pointer_click}
 pub(crate) use self::followed::{
     FollowedEvent, FollowedEvents, FrameNavigated, RequestSent, ResponseBody, SocketFrame,
 };
-pub(crate) use self::guard_frames::ChildFrameTarget;
+pub(crate) use self::functions::WalkerDomMode;
+pub(crate) use self::guard_frames::{ChildFrameTarget, SyncResult, next_object_group};
 pub(crate) use self::hiding::{HidingEvent, HidingEvents};
 pub(crate) use self::hop::{HopEvent, HopEvents, durable_body_cap};
 pub(crate) use self::init_scripts::InitScriptId;
 pub(crate) use self::input::{
     MouseButtonAction, MouseClick, MouseMove, Press, TouchContact, moves as pointer_moves,
 };
+pub(crate) use self::lent_downloads::{
+    LentDownloadEvent, LentDownloadEvents, LentDownloadProgressState, LentTargetInfo,
+};
 pub(crate) use self::navigation::Going;
 pub(crate) use self::paused::{
-    AuthAnswer, AuthChallenge, InterceptionEvent, InterceptionEvents, LoadingFailed, NetworkId,
-    NotTaken, PausedRequest, RedirectHop,
+    AuthAnswer, AuthChallenge, FrameDetachReason, InterceptionEvent, InterceptionEvents,
+    LoadingFailed, NetworkId, NotTaken, PausedRequest, RedirectHop,
 };
 pub(crate) use self::reads::{CurrentDocument, RawHandleOutcome, SerializedDocument, Thrown};
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};

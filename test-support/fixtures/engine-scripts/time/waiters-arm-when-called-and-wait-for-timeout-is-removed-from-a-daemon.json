@@ -1,0 +1,445 @@
+{
+  "description": "A TypeScript Collie Client connected to a Daemon starts a Run, opens a page, arms `page.wait_for_response` before `locator.click`, exercises `page.wait_for_request` (regex), `page.wait_for_request_finished` (glob), `page.wait_for_url` (glob, `domcontentloaded`), `page.wait_for_load_state` (`networkidle`, `timeout: null`), `page.wait_for_function`, `locator.wait_for` (`visible`), `locator.wait_for_count` (exact and bounded), `locator.wait_for_function`, `page.on` (`console`) with predicate filtering and `$/cancel` on match, and cancels an in-flight `page.wait_for_url` via `$/cancel` (answered with `call_cancelled`, `by: \"client\"`, never surfaced), then finishes the Run (ADRs 0080 and 0081; issue 1299). The `waiters-arm-when-called-and-wait-for-timeout-is-removed` client conformance case, played as a Daemon.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "token": "scripted-daemon-token",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_page",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "page_id": "p-wait",
+          "session_id": "s-default"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_response",
+        "params": {
+          "page_id": "p-wait",
+          "url": {
+            "kind": "glob",
+            "pattern": "**/submit"
+          },
+          "timeout": 5000
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "request": {
+            "page_id": "p-wait",
+            "request_id": "req-submit",
+            "url": "https://app.example.test/api/submit",
+            "method": "POST",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "resource_type": "fetch",
+            "is_navigation_request": false,
+            "redirect_chain": []
+          },
+          "response": {
+            "url": "https://app.example.test/api/submit",
+            "status": 201,
+            "status_text": "Created",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "request_id": "req-submit",
+            "from_service_worker": false
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.click",
+        "params": {
+          "locator": {
+            "page_id": "p-wait",
+            "selector": "#submit"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_request",
+        "params": {
+          "page_id": "p-wait",
+          "url": {
+            "kind": "regex",
+            "pattern": "items-[0-9]+"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "page_id": "p-wait",
+          "request_id": "req-items",
+          "url": "https://app.example.test/api/items-42",
+          "method": "GET",
+          "headers": {},
+          "resource_type": "fetch",
+          "is_navigation_request": false,
+          "redirect_chain": []
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_request_finished",
+        "params": {
+          "page_id": "p-wait",
+          "url": {
+            "kind": "glob",
+            "pattern": "**/items-*"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "request": {
+            "page_id": "p-wait",
+            "request_id": "req-items",
+            "url": "https://app.example.test/api/items-42",
+            "method": "GET",
+            "headers": {},
+            "resource_type": "fetch",
+            "is_navigation_request": false,
+            "redirect_chain": []
+          },
+          "response": {
+            "url": "https://app.example.test/api/items-42",
+            "status": 200,
+            "status_text": "OK",
+            "headers": {
+              "content-type": "application/json"
+            },
+            "request_id": "req-items",
+            "from_service_worker": false
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_url",
+        "params": {
+          "page_id": "p-wait",
+          "url": {
+            "kind": "glob",
+            "pattern": "**/done"
+          },
+          "wait_until": "domcontentloaded"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_load_state",
+        "params": {
+          "page_id": "p-wait",
+          "state": "networkidle",
+          "timeout": null
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_function",
+        "params": {
+          "page_id": "p-wait",
+          "function": "() => window.__ready"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "value": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.wait_for",
+        "params": {
+          "locator": {
+            "page_id": "p-wait",
+            "selector": "#ready"
+          },
+          "state": "visible"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.wait_for_count",
+        "params": {
+          "locator": {
+            "page_id": "p-wait",
+            "selector": "#row"
+          },
+          "count": {
+            "min": 1,
+            "max": 1
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "count": 1
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.wait_for_count",
+        "params": {
+          "locator": {
+            "page_id": "p-wait",
+            "selector": "#items li"
+          },
+          "count": {
+            "min": 2,
+            "max": 5
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "count": 4
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.wait_for_function",
+        "params": {
+          "locator": {
+            "page_id": "p-wait",
+            "selector": "#status"
+          },
+          "function": "(el) => el.textContent === 'ready'"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "value": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.on",
+        "params": {
+          "page_id": "p-wait",
+          "event": "console"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 14,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/events",
+          "params": {
+            "id": 14,
+            "events": [
+              {
+                "position": 1,
+                "event": "page.console",
+                "data": {
+                  "page_id": "p-wait",
+                  "type": "log",
+                  "text": "ignored",
+                  "location": {
+                    "url": "https://app.example.test/app.js",
+                    "line_number": 1,
+                    "column_number": 1
+                  }
+                }
+              },
+              {
+                "position": 2,
+                "event": "page.console",
+                "data": {
+                  "page_id": "p-wait",
+                  "type": "info",
+                  "text": "ready",
+                  "location": {
+                    "url": "https://app.example.test/app.js",
+                    "line_number": 2,
+                    "column_number": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/cancel",
+        "params": {
+          "id": 14
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_url",
+        "params": {
+          "page_id": "p-wait",
+          "url": {
+            "kind": "glob",
+            "pattern": "**/never"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/cancel",
+        "params": {
+          "id": 15
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "The call was cancelled by its Client.",
+          "data": {
+            "code": "call_cancelled",
+            "retryable": false,
+            "by": "client"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

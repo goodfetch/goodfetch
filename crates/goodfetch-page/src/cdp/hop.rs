@@ -234,18 +234,25 @@ impl CdpPage {
     }
 
     /// Stops the engine page's document parser and blocks any further network
-    /// request inside Chromium's network stack (`Network.setBlockedURLs` +
-    /// `Page.stopLoading`), cancelling any subresource paused in `Fetch` so
-    /// `Target.closeTarget` cannot resume it onto the wire (issue 1636).
+    /// request inside Chromium's network stack (`Page.stopLoading` +
+    /// `Network.setBlockedURLs`), cancelling any in-flight navigation or
+    /// subresource paused in `Fetch` so `Target.closeTarget` cannot resume it
+    /// onto the wire and renderer-bound `Network.setBlockedURLs` cannot stall
+    /// behind a paused navigation (issues 1636, 3296; #689). Uses unleased,
+    /// navigation-deadline-bounded commands so an ended attempt lease or wedged
+    /// renderer cannot skip or stall teardown.
     pub(crate) async fn stop_subresources(&self) {
         let _ = self
             .page
-            .command(&network::SetBlockedURLsParams {
+            .command_unleased(&page::StopLoadingParams {})
+            .await;
+        let _ = self
+            .page
+            .command_unleased(&network::SetBlockedURLsParams {
                 url_patterns: None,
                 urls: Some(vec!["*".to_owned()]),
             })
             .await;
-        let _ = self.page.command(&page::StopLoadingParams {}).await;
     }
 
     /// Starts a load of `url` as the main frame's document: answers the

@@ -36,6 +36,7 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 use encoding_rs::Encoding;
 use goodfetch_counted_work::CountedWork;
+use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Enclosing;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::run::StrictHttpConflict;
@@ -71,8 +72,8 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
-    SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SETTING_INVALID,
+    SETTING_NOT_APPLICABLE, SettingInvalidDetails, SettingNotApplicableDetails, SettingsLayer,
 };
 use url::Url;
 
@@ -83,8 +84,8 @@ use crate::chain::{Followed, ReadingRuntime, Stop, Unfollowed, follow_reading};
 use crate::choice::{LabelSettings, RunTier, TierChoice, Unserved, unsendable, unserved};
 use crate::content_types::{Accepts, ContentTypes};
 use crate::discovered_api::Plan;
-use crate::document::{self, matched};
-use crate::driver::{OwnDocument, Transport};
+use crate::document;
+use crate::driver::{FetchFailure, Fetched, Hop, OwnDocument, Transport};
 use crate::expected_page::{self, Verdict};
 use crate::gate::{Admitted, ChainGate, EndedLease, Gate, HandOver, Lease};
 use crate::redundant::{OfRun, Requester};
@@ -92,7 +93,9 @@ use crate::transports::LocalSource;
 
 pub(crate) mod calls;
 mod decoding;
+mod http_auth;
 mod http_tier;
+mod locator;
 mod plugin_doc;
 mod provenance;
 mod reading;
@@ -104,7 +107,9 @@ mod tests;
 
 pub use decoding::{FieldsFound, Judged, Lesson, PAGE_CHECK_CALL, PageFacts, Signed};
 pub use http_tier::{BuiltError, HttpTier};
-pub use provenance::{Chosen, Race, RaceEnd, record_race, record_tier, tier_provenance};
+pub use provenance::{
+    Chosen, Race, RaceEnd, TierRecord, record_race, record_tier, tier_provenance,
+};
 pub use served::{AttemptPages, HandOverScope, LinksUnread, ServedLinks, TableCounts};
 pub use source::{SourceFetched, SourceHeaders, SourceKind, WebSubSubscribeError};
 
@@ -125,6 +130,81 @@ struct OpenServedContext<'a> {
     forced: Option<&'static Encoding>,
     ahead: ReadAhead,
     deferred_cache: cached::DeferredStores,
+}
+
+/// Shared inputs for fetching each hop of [`FetchTiers::serve`].
+struct ServeHop<'a> {
+    run: &'a Arc<BrowserRun>,
+    tier: &'a HttpTier,
+    hand_over: &'a Arc<HandOver>,
+    requester: &'a Requester<'a>,
+    serve_transport: &'a Arc<dyn Transport>,
+    http_auth: Option<&'a http_auth::HttpAuth>,
+    auth_transport: Option<&'a Arc<dyn Transport>>,
+    clock: &'a Clock,
+    own: OwnDocument<'a>,
+}
+
+impl ServeHop<'_> {
+    async fn fetch(
+        &self,
+        mut hop: Hop,
+        lead: bool,
+        secret_hop: Option<(SecretHop, bool)>,
+    ) -> Result<Fetched, FetchFailure> {
+        let fetched = if let Some((secret, drop_authorization)) = secret_hop {
+            secret
+                .fetch(
+                    drop_authorization,
+                    self.tier,
+                    &mut hop,
+                    self.clock,
+                    self.own,
+                )
+                .await?
+        } else if let (Some(auth), Some(auth_transport)) = (self.http_auth, self.auth_transport)
+            && auth.covers(&hop.url)
+        {
+            self.tier
+                .fetch_own_hop(auth_transport.as_ref(), &hop, self.clock, self.own)
+                .await?
+        } else if lead {
+            self.tier
+                .fetch_lead_hop(
+                    self.serve_transport.as_ref(),
+                    OfRun {
+                        identity: &self.run.identity,
+                        trace: &self.run.trace,
+                        charging: &self.run.charging,
+                        governor: &self.run.governor,
+                        pending_bytes: &self.hand_over.of_run.pending_bytes,
+                    },
+                    (&hop, Some(self.own)),
+                    self.requester,
+                )
+                .await?
+        } else {
+            self.tier
+                .fetch_own_hop(self.serve_transport.as_ref(), &hop, self.clock, self.own)
+                .await?
+        };
+        let (Some(auth), Some(auth_transport)) = (self.http_auth, self.auth_transport) else {
+            return Ok(fetched);
+        };
+        auth.retry_if_challenged(self.run, self.tier, &hop, fetched, |wire_hop| async move {
+            self.hand_over.lease.check().map_err(|ended| {
+                FetchFailure::from(self.hand_over.lease.withheld(ended, CRAWL_START.name))
+            })?;
+            self.hand_over
+                .sent(wire_hop.url.as_str(), false)
+                .await
+                .map_err(FetchFailure::from)?;
+            self.tier
+                .fetch_own_hop(auth_transport.as_ref(), &wire_hop, self.clock, self.own)
+                .await
+        })
+        .await
+    }
 }
 
 /// Foxhound's fetch tiers: the pages they serve, which Collie's page
@@ -209,6 +289,65 @@ fn refuse_light_beside_a_proxy(settings: &Resolved) -> Result<(), CallError> {
             fix: "`fetch.light_browser: false`".to_owned(),
         },
     ))
+}
+
+/// `setting_not_applicable` when `fetch.tier: light_browser` is forced on a
+/// scope whose Session pool holds a login or Saved identity (from `login_key`:
+/// `session.source`, `session.pool.sources`, or a Label's `login` step):
+/// Lightpanda opens a fresh session with `source: Some(None)` and carries no
+/// Session source or login state, so forcing `light_browser` there would bypass
+/// the pool's identity (ADRs 0020, 0035 and 0056; #1194).
+#[must_use]
+pub fn forced_light_on_login_pool(
+    layer: SettingsLayer,
+    label: Option<&str>,
+    login_key: &str,
+) -> CallError {
+    let scope = label.map_or_else(
+        || format!("the Run (in {})", layer.as_str()),
+        |label| format!("the Label `{label}`"),
+    );
+    let tier_key = named::setting_in(FETCH_TIER.name, layer);
+    CallError::new(
+        &SETTING_NOT_APPLICABLE,
+        format!(
+            "`{tier_key}` forces the `light_browser` tier on {scope}, whose Session pool holds a login from `{login_key}`, which Lightpanda does not carry (it opens a fresh session without Session sources or login state): set `{tier_key}` to `browser` or `auto`, or give that pool no `{login_key}`."
+        ),
+        &SettingNotApplicableDetails {
+            key: FETCH_TIER.name.to_owned(),
+            layer,
+            fix: "`fetch.tier: browser` or `fetch.tier: auto`".to_owned(),
+        },
+    )
+}
+
+/// Refuses forcing `fetch.tier: light_browser` at the Run level when the Run's
+/// own Session pool holds a `session.source` or `session.pool.sources`.
+fn refuse_forced_light_on_run_login(settings: &Resolved) -> Result<(), CallError> {
+    let Some((FetchTier::LightBrowser, layer)) = forced(settings) else {
+        return Ok(());
+    };
+    let login_key = if settings
+        .effective(&SESSION_POOL_SOURCES)
+        .is_some_and(|effective| {
+            effective
+                .value
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        }) {
+        Some(SESSION_POOL_SOURCES.name)
+    } else if settings
+        .effective(&SESSION_SOURCE)
+        .is_some_and(|effective| !effective.value.is_null())
+    {
+        Some(SESSION_SOURCE.name)
+    } else {
+        None
+    };
+    if let Some(login_key) = login_key {
+        return Err(forced_light_on_login_pool(layer, None, login_key));
+    }
+    Ok(())
 }
 
 /// `capability_unavailable` for `fetch.tier: light_browser` forced in
@@ -330,9 +469,33 @@ impl FetchTiers {
         labels: &LabelSettings,
         context: &CallContext,
     ) -> Result<(), CallError> {
+        Self::check_with_label_sources(settings, labels, &[], context)
+    }
+
+    /// As [`Self::check`], additionally validating each Label-declared
+    /// `session.source` and `session.pool.sources` entry in `label_sources`
+    /// against the Run's Access mode and Web Bot Auth signing plan (e.g.
+    /// refusing `browser.access_mode: "identified"` with an identity-carrying
+    /// Label source such as `state_file`, `cookie_header`, `installed_browser`,
+    /// or `profile_directory` per `SessionSource::kind_carries_an_identity` at
+    /// `crawl.start`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check`], plus `setting_not_applicable` when any Label source
+    /// conflicts with the Run's Access mode.
+    pub fn check_with_label_sources(
+        settings: &Resolved,
+        labels: &LabelSettings,
+        label_sources: &[goodfetch_protocol::settings::session_source::SessionSource],
+        context: &CallContext,
+    ) -> Result<(), CallError> {
         refuse_strict_http_conflicts(settings, labels)?;
         let pool_sources = run_pool_sources(settings);
         goodfetch_page::run_signing_plan_for_sources(settings, &pool_sources, context)?;
+        if !label_sources.is_empty() {
+            goodfetch_page::run_signing_plan_for_sources(settings, label_sources, context)?;
+        }
         Self::check_tier_rules(settings, labels)
     }
 
@@ -356,6 +519,7 @@ impl FetchTiers {
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_TIER_RACE)?;
         refuse_redirect_max(settings)?;
         refuse_light_beside_a_proxy(settings)?;
+        refuse_forced_light_on_run_login(settings)?;
         if let Some(effective) = settings.effective(&FETCH_ENCODING) {
             crate::choice::encoding("the Run", &effective.value)?;
         }
@@ -600,36 +764,26 @@ impl FetchTiers {
         };
         let (serve_transport, deferred_cache) = tier.deferred_transport(&following);
         let mut secret_hop = SecretHop::bind(run, hand_over, tier, &serve_transport, &hop.url)?;
-        let fetched = follow_reading(hop, &following, &gate, on, |mut hop| {
+        let http_auth = http_auth::HttpAuth::bind(run, &hand_over.label_settings, tier)
+            .map_err(|error| Unfollowed::from(Stop::failed(error)))?;
+        let auth_transport = http_auth
+            .as_ref()
+            .map(|_| tier.secret_hop_transport(&serve_transport));
+        let serve_hop = ServeHop {
+            run,
+            tier,
+            hand_over,
+            requester,
+            serve_transport: &serve_transport,
+            http_auth: http_auth.as_ref(),
+            auth_transport: auth_transport.as_ref(),
+            clock: &clock,
+            own,
+        };
+        let fetched = follow_reading(hop, &following, &gate, on, |hop| {
             let lead = std::mem::replace(&mut first, false);
-            let clock = &clock;
-            let serve_transport = Arc::clone(&serve_transport);
             let secret_hop = secret_hop.as_mut().map(|secret| secret.for_hop(&hop.url));
-            async move {
-                if let Some((secret, drop_authorization)) = secret_hop {
-                    return secret
-                        .fetch(drop_authorization, tier, &mut hop, clock, own)
-                        .await;
-                }
-                if lead {
-                    tier.fetch_lead_hop(
-                        serve_transport.as_ref(),
-                        OfRun {
-                            identity: &run.identity,
-                            trace: &run.trace,
-                            charging: &run.charging,
-                            governor: &run.governor,
-                            pending_bytes: &hand_over.of_run.pending_bytes,
-                        },
-                        (&hop, Some(own)),
-                        requester,
-                    )
-                    .await
-                } else {
-                    tier.fetch_own_hop(serve_transport.as_ref(), &hop, clock, own)
-                        .await
-                }
-            }
+            serve_hop.fetch(hop, lead, secret_hop)
         })
         .await;
         // The document's fetch ended: the page being analysed holds no
@@ -1335,17 +1489,17 @@ impl FetchTiers {
         Some(signed)
     }
 
-    /// The elements the CSS selector `selector` matches in the page
-    /// `page_id`'s document: a served page's, read on its Run's blocking
-    /// owner; a browser page's, read by the page itself in the guard's
-    /// isolated world with what a person sees of each element (the
-    /// Frontier's `trap_links`, ADR 0035); `None` when no tier serves that
-    /// page, as a closed one.
+    /// The elements `locator` matches in its page's document: a served page's,
+    /// read on its Run's blocking owner; a browser page's, read by the page
+    /// itself in the guard's isolated world with what a person sees of each
+    /// element (the Frontier's `trap_links`, ADR 0035); `None` when no tier
+    /// serves that page, as a closed one.
     ///
     /// # Errors
     ///
-    /// When `selector` is no CSS selector, or the browser page's read
-    /// failed.
+    /// When the lease ended (`attempt_ended`), the page holds no document
+    /// (`response_not_document`), the served page already escalated, the
+    /// locator is invalid or frame-scoped, or the browser page's read failed.
     ///
     /// # Cancel safety
     ///
@@ -1356,16 +1510,48 @@ impl FetchTiers {
         operation: &'static str,
         work: &CountedWork,
     ) -> Option<Result<ServedLinks, LinksUnread>> {
-        let Some((served, encoding, untouched)) = self.served.open_for_links(&locator.page_id)
-        else {
+        let Some((page, encoding)) = self.served.open_for_links(&locator.page_id) else {
+            if let Some(content_type) = self.served.browser_not_document(&locator.page_id) {
+                return Some(Err(LinksUnread::Page(calls::not_document(
+                    &content_type,
+                    operation,
+                ))));
+            }
             return self.browser_links(locator, operation, work).await;
         };
-        if let Err(error) =
-            goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
-        {
+        self.served_links(page, encoding, locator, operation).await
+    }
+
+    async fn served_links(
+        &self,
+        page: Arc<served::ServedPage>,
+        encoding: &'static encoding_rs::Encoding,
+        locator: &goodfetch_protocol::page::Locator,
+        operation: &'static str,
+    ) -> Option<Result<ServedLinks, LinksUnread>> {
+        if let Err(error) = calls::leased(page.hand_over(), operation) {
             return Some(Err(LinksUnread::Page(error)));
         }
+        if let Some(content_type) = page.not_document() {
+            return Some(Err(LinksUnread::Page(calls::not_document(
+                content_type,
+                operation,
+            ))));
+        }
+        if let Some(call) = page.escalated() {
+            drop(page);
+            return Some(Err(LinksUnread::Page(self.served.unserved(
+                &locator.page_id,
+                call,
+                false,
+            ))));
+        }
         if !locator.frames.is_empty() {
+            if let Err(error) =
+                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+            {
+                return Some(Err(LinksUnread::Page(error)));
+            }
             return Some(Err(LinksUnread::Page(CallError::protocol(
                 ProtocolFailure::InvalidParams,
                 format!(
@@ -1373,46 +1559,69 @@ impl FetchTiers {
                 ),
             ))));
         }
-        if locator.by.is_some()
-            || !locator.steps.is_empty()
-            || goodfetch_page::locator::is_xpath(&locator.selector)
-        {
-            return Some(Err(LinksUnread::Page(self.served.unserved(
-                &locator.page_id,
-                operation,
-                false,
-            ))));
+        let served = Arc::clone(page.document());
+        let untouched = Arc::clone(page.untouched());
+        let test_id_attribute = page.test_id_attribute();
+        drop(page);
+        let is_plain_css = locator.by.is_none()
+            && locator.steps.is_empty()
+            && !goodfetch_page::locator::is_xpath(&locator.selector)
+            && !locator::has_scope_pseudo(&locator.selector);
+        if is_plain_css {
+            if let Err(error) =
+                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
+            {
+                return Some(Err(LinksUnread::Page(error)));
+            }
+            // The readers of its untouched page read the links the Run asked
+            // for as they read it.
+            if let Some(read) = untouched.links(&locator.selector) {
+                return Some(
+                    read.map(|elements| ServedLinks {
+                        url: served.url.as_str().to_owned(),
+                        base_url: served.base_url.as_str().to_owned(),
+                        parsed_base_url: Some(served.base_url.clone()),
+                        encoding,
+                        elements,
+                    })
+                    .map_err(LinksUnread::Selector),
+                );
+            }
         }
-        // The readers of its untouched page read the links the Run asked
-        // for as they read it.
-        if let Some(read) = untouched.links(&locator.selector) {
-            return Some(
-                read.map(|elements| ServedLinks {
-                    url: served.url.as_str().to_owned(),
-                    base_url: served.base_url.as_str().to_owned(),
-                    parsed_base_url: Some(served.base_url.clone()),
-                    encoding,
-                    elements,
-                })
-                .map_err(LinksUnread::Selector),
-            );
-        }
-        // Any other selector reads the page's kept tree while a handler
-        // reads it, else a parse of its document (ADR 0138).
-        let selector = locator.selector.clone();
+        // Any other selector, XPath, `getBy*`, or composed chain reads the
+        // page's kept tree while a handler reads it, else a parse of its
+        // document (ADRs 0085, 0093, 0138, 0140).
         let work = served.run.identity.metrics().counted_work().clone();
-        let document = Arc::clone(&served);
-        let read = calls::on_tree(&served, move |tree| {
-            matched(tree, &selector, &work).map(|elements| ServedLinks {
-                url: document.url.as_str().to_owned(),
-                base_url: document.base_url.as_str().to_owned(),
-                parsed_base_url: Some(document.base_url.clone()),
-                encoding,
-                elements,
-            })
+        let query = match locator::CompiledQuery::compile(
+            goodfetch_page::locator::LocatorRef::of(locator),
+            &work,
+        ) {
+            Ok(query) => query,
+            Err(error) => return Some(Err(LinksUnread::Page(error))),
+        };
+        let elements = calls::on_tree(&served, move |tree| {
+            let nodes = query
+                .resolve(
+                    tree,
+                    &test_id_attribute,
+                    locator::VisibilityMode::Markup,
+                    &work,
+                )
+                .unwrap_or_default();
+            let controls = work.literal_selector(
+                goodfetch_counted_work::Row::PageSelectorCompilations,
+                document::CONTROLS,
+            );
+            document::matched_nodes(tree, &nodes, &controls)
         })
         .await?;
-        Some(read.map_err(LinksUnread::Selector))
+        Some(Ok(ServedLinks {
+            url: served.url.as_str().to_owned(),
+            base_url: served.base_url.as_str().to_owned(),
+            parsed_base_url: Some(served.base_url.clone()),
+            encoding,
+            elements,
+        }))
     }
 
     /// The base URL of the page `page_id`'s document, against which a
@@ -1977,6 +2186,32 @@ impl FetchTiers {
         const OPERATION: &str =
             goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS
                 .name;
+        if let Some(page) = self.served.served_page(&locator.page_id) {
+            calls::leased(page.hand_over(), OPERATION)?;
+            if let Some(content_type) = page.not_document() {
+                return Err(calls::not_document(content_type, OPERATION));
+            }
+            if let Some(call) = page.escalated() {
+                drop(page);
+                return Err(self.served.unserved(&locator.page_id, call, false));
+            }
+            drop(page);
+            if !locator.frames.is_empty() {
+                goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(
+                    locator,
+                ))?;
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "`{OPERATION}` does not support frame locators; target elements in the page's main document",
+                    ),
+                ));
+            }
+            return Err(self.served.unserved(&locator.page_id, OPERATION, false));
+        }
+        if let Some(content_type) = self.served.browser_not_document(&locator.page_id) {
+            return Err(calls::not_document(&content_type, OPERATION));
+        }
         if !locator.frames.is_empty() {
             goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))?;
             return Err(CallError::protocol(
@@ -1985,9 +2220,6 @@ impl FetchTiers {
                     "`{OPERATION}` does not support frame locators; target elements in the page's main document",
                 ),
             ));
-        }
-        if self.served.is_served_page(&locator.page_id) {
-            return Err(self.served.unserved(&locator.page_id, OPERATION, false));
         }
         if self.served.is_light_page(&locator.page_id) {
             return Err(self.served.unserved_light(&locator.page_id, OPERATION));
@@ -2562,7 +2794,7 @@ impl HandlerPages for FetchTiers {
         params: ReadParams<'_>,
         context: &CallContext,
     ) -> Option<GuardAnswer> {
-        let served = calls::answer(&self.served, page_id, operation, params)?;
+        let served = calls::answer(&self.served, page_id, operation, params, context.form())?;
         let context = context.clone();
         Some(Box::pin(async move {
             Answered::encode(&context, &served.await?)

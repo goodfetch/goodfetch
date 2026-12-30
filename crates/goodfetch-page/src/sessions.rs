@@ -60,6 +60,7 @@ mod spare;
 mod spare_store;
 #[cfg(test)]
 mod tests;
+mod warm_up;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -72,8 +73,9 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::governor::{PageHold, Permit};
 use goodfetch_engine::lease::LeaseCheck;
+use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal, Reservation};
 use goodfetch_engine::live_view::{ControlTimings, LiveViewControlObserver};
-use goodfetch_engine::run::strict_http_browser_required;
+use goodfetch_engine::run::{limit_not_understood, limit_reached, strict_http_browser_required};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
 use goodfetch_engine::runs::RunError;
@@ -103,6 +105,7 @@ use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
     SettingLimit, SettingsLayer, TIMEOUT_ACTION, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
 };
+use goodfetch_protocol::usage::REQUESTS;
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 use tracing::Instrument as _;
@@ -113,7 +116,9 @@ use self::index::{HeldPages, Index};
 pub(crate) use self::lend::{
     LendQuarantine, LendRestorationOutcome, LendTeardownGate, LendTeardownGuard,
 };
-use self::lend::{drain_active_lend, page_quarantined_error, session_quarantined_error};
+use self::lend::{
+    drain_active_lend, drain_download_watchers, page_quarantined_error, session_quarantined_error,
+};
 use self::life::{Ending, PageLife, SessionLife, session_closed};
 pub(crate) use self::lifecycle::PageEvent;
 use self::lifecycle::{Attributes, Owner, PageEffect, SessionEffect, SessionEvent, Source};
@@ -126,11 +131,12 @@ pub use self::opening::setup::open_signing_plan;
 use self::opening::setup::{forget_cached, mark_egress};
 use self::opening::source::{named_source, opening_source};
 use self::opening::{HeldSettings, SessionPlans};
+use self::persistence::{
+    delete_default_session, is_sync_off, persist_recorded_source_background, recorded_sessions,
+    recorded_settings,
+};
 pub(crate) use self::persistence::{
     insert_remote_session, mark_session_closed, max_session_position,
-};
-use self::persistence::{
-    is_sync_off, persist_recorded_source_background, recorded_sessions, recorded_settings,
 };
 use self::recovery_report::SessionRecoveryLedger;
 pub(crate) use self::recovery_report::{PersistContext, SessionRecoveryReportPart};
@@ -280,6 +286,14 @@ struct RunSessions {
     /// In-flight Spare-page eviction count shared across the Run's Sessions
     /// so async closes do not trigger over-eviction (ADR 0143; #2182).
     evicting_spares: EvictingSpares,
+    /// Reference-counted gate held by live Run-owned lent-page download
+    /// watchers across all Sessions (including Sessions closed before the Run
+    /// ends) so `leave_with` waits for Borrowed browsers to restore
+    /// `Browser.setDownloadBehavior` before `pool.stop()` disconnects (#806).
+    download_watchers: LendTeardownGate,
+    /// Per-Run Wall allowance state shared across every Session of this Run
+    /// (ADR 0052; #1071).
+    walls: crate::wall_state::RunWalls,
 }
 
 /// Grouped Borrowed-browser claim and external-driver state on [`Session`]
@@ -381,6 +395,7 @@ struct SessionPersistenceState {
 struct SessionBuild {
     owner: TaskOwner,
     evicting_spares: EvictingSpares,
+    download_watchers: LendTeardownGate,
     run: Arc<BrowserRun>,
     position: u32,
     seat: Seat,
@@ -409,6 +424,7 @@ struct SessionBuild {
     reimport_source: Option<(SessionSource, SettingsLayer)>,
     persistence: SessionPersistenceState,
     holds_login: bool,
+    saved_identity_pin: Option<goodfetch_engine::saved_identities::SavedIdentityPin>,
 }
 
 /// One Session this engine holds: opening, open, or crashed.
@@ -532,12 +548,36 @@ struct Session {
     reimport_source: Option<(SessionSource, SettingsLayer)>,
     /// Post-lend lifecycle, teardown gate, and quarantine state.
     lend: SessionLendState,
+    /// Its Run's shared reference-counted gate held by live Run-owned
+    /// lent-page download watchers so `leave_with` waits for Borrowed browsers
+    /// to restore `Browser.setDownloadBehavior` before `pool.stop()`
+    /// disconnects, even after this Session has closed (#806).
+    download_watchers: LendTeardownGate,
+    /// Per-Session reference-counted gate held by this Session's live
+    /// lent-page download watchers so single-Session `cdp_url` disconnects in
+    /// `session_ended` restore `Browser.setDownloadBehavior` before closing
+    /// the WebSocket (#806).
+    own_download_watchers: LendTeardownGate,
+    /// Signalled in `session_ended` right before a single-Session `cdp_url`
+    /// connection closes so this Session's live download watchers restore
+    /// `Browser.setDownloadBehavior` before the WebSocket disconnects (#806).
+    browser_disconnect: tokio_util::sync::CancellationToken,
     /// Durable state persistence, consent scope, recovery report, and source metadata.
     persistence: SessionPersistenceState,
     /// Live view control ownership for this Session: notifies each page's
     /// Consent prompt runner (ADR 0048) and holds `PageHold::Person` on the
     /// Session's open pages while a person holds control (ADRs 0040, 0122).
     live_view_control: Arc<SessionLiveViewControl>,
+    /// Active-use pin keeping this Session's Saved identity alive in the
+    /// per-major store while the Session remains open, refreshed and released
+    /// on Session end (ADR 0035; #1047).
+    saved_identity_pin:
+        crate::sync::Mutex<Option<goodfetch_engine::saved_identities::SavedIdentityPin>>,
+    /// Pending run-state cleanup armed while this unreturned Session runs
+    /// `session.warm_up.urls` and cleared once warm-up succeeds, so a Run
+    /// stop/pause (`leave_with`) mid-warm-up closes or deletes its
+    /// `page_sessions` row before `run.state` closes (ADR 0035; #1047).
+    warm_up_abort: crate::sync::Mutex<Option<warm_up::WarmUpAbortCleanup>>,
 }
 
 /// Tracks Live view control ownership for one Session (ADRs 0040, 0048, 0122).
@@ -680,6 +720,38 @@ fn live_view_open_registration(
 }
 
 impl Session {
+    /// Refreshes `last_used_at` for this Session's Saved identity (when any)
+    /// and releases its active-use pin once the timestamp update commits so
+    /// inactivity is measured from when the Session closed rather than when it
+    /// opened (ADR 0035; #1047).
+    pub(super) async fn release_saved_identity_pin(&self) {
+        let pin = self.saved_identity_pin.lock().take();
+        if let Some(pin) = pin {
+            if let Some(name) = self
+                .persistence
+                .recorded_source_base
+                .saved_identity_name
+                .clone()
+            {
+                let now = self.run.identity.clock().wall();
+                if let Err(error) = self
+                    .run
+                    .engine
+                    .saved_identities()
+                    .touch_last_used(name.clone(), now)
+                    .await
+                {
+                    tracing::debug!(
+                        saved_identity = %name,
+                        %error,
+                        "could not refresh last_used_at while releasing Saved identity pin"
+                    );
+                }
+            }
+            drop(pin);
+        }
+    }
+
     /// Refuses reuse of this Session when shared post-lend restoration is
     /// uncertain (#4786).
     pub(super) fn check_usable(&self, session: &SessionId) -> Result<(), CallError> {
@@ -748,8 +820,13 @@ impl Session {
             window: build.window,
             reimport_source: build.reimport_source,
             lend: build.lend,
+            download_watchers: build.download_watchers,
+            own_download_watchers: LendTeardownGate::new(),
+            browser_disconnect: tokio_util::sync::CancellationToken::new(),
             persistence: build.persistence,
             live_view_control: Arc::default(),
+            saved_identity_pin: crate::sync::Mutex::new(build.saved_identity_pin),
+            warm_up_abort: crate::sync::Mutex::new(None),
         }
     }
 
@@ -768,6 +845,13 @@ impl Session {
             Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
         });
         let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
+        let saved_identity_pin = opened.saved_identity().map(|saved| {
+            saved
+                .pin
+                .lock()
+                .take()
+                .unwrap_or_else(|| context.engine().saved_identities().pin(&saved.name))
+        });
         let defer_state_writes = is_sync_off(&init.run);
         let is_profile_directory = opened.profile().is_some();
         let borrowed_source = borrowed.map(|target| target.source_kind);
@@ -775,6 +859,7 @@ impl Session {
         Arc::new(Self::build(SessionBuild {
             owner: init.owner,
             evicting_spares: init.evicting_spares,
+            download_watchers: init.download_watchers,
             run: init.run,
             position: init.position,
             seat: init.seat,
@@ -807,6 +892,7 @@ impl Session {
                 recorded_source_base,
             },
             holds_login,
+            saved_identity_pin,
         }))
     }
 }
@@ -878,6 +964,7 @@ impl SessionIdentityInit {
 struct OpenSessionInit {
     owner: TaskOwner,
     evicting_spares: EvictingSpares,
+    download_watchers: LendTeardownGate,
     run: Arc<BrowserRun>,
     position: u32,
     seat: Seat,
@@ -1197,9 +1284,10 @@ const POOL_IN_PLACE_PROFILE: Attributes = Attributes {
     owner: Owner::Pool,
 };
 
-/// Whether a page opens for an interactive caller (`run.new_page` /
-/// `session.new_page`) or for Foxhound's crawl browser-tier pool
-/// (`BrowserPages::open`).
+/// Which caller role a page opens under: an interactive caller (`run.new_page`
+/// / `session.new_page`), Foxhound's crawl browser-tier pool
+/// (`BrowserPages::open`), or a Session's temporary warm-up pass
+/// (`session.warm_up.urls`, ADR 0035).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageRole {
     /// Interactive caller page: opened visible (`Visibility::Visible`).
@@ -1210,6 +1298,11 @@ enum PageRole {
     /// interception (#2100), and may reuse a Spare page held by the Session
     /// first when `reuse_spare` is true (ADR 0143; #2182).
     Pool { reuse_spare: bool },
+    /// Temporary warm-up page browsed when a Session opens with
+    /// `session.warm_up.urls` set (ADR 0035; #1047): never publishes
+    /// `SESSION_PAGE`, rejects and closes popups it opens before they run,
+    /// and closes before the Session is handed to its caller.
+    WarmUp,
 }
 
 /// The Provenance action of a Session held to the policy by interception
@@ -1251,6 +1344,59 @@ impl PageVisibility {
 }
 
 pub(crate) use crate::consent_walls::ConsentAcceptedState;
+
+/// Holds an [`OpenPage`]'s governor `browser_page` admission, either owned by
+/// the page until drop or borrowed from a caller's [`HeldPlace`] during
+/// warm-up so the permit returns to the caller once the temporary warm-up tab
+/// closes (ADR 0140 C7; #1047, #2178).
+pub(super) struct PageAdmission {
+    permit: crate::sync::Mutex<Option<Permit>>,
+    return_to: Option<HeldPlace>,
+}
+
+impl PageAdmission {
+    pub(super) fn owned(permit: Permit) -> Self {
+        Self {
+            permit: crate::sync::Mutex::new(Some(permit)),
+            return_to: None,
+        }
+    }
+
+    pub(super) fn borrowed(permit: Permit, return_to: HeldPlace) -> Self {
+        Self {
+            permit: crate::sync::Mutex::new(Some(permit)),
+            return_to: Some(return_to),
+        }
+    }
+
+    pub(super) fn set_spare(&self, spare: bool) {
+        if let Some(permit) = self.permit.lock().as_ref() {
+            permit.set_spare(spare);
+        }
+    }
+
+    /// Synchronously returns a borrowed permit to its [`HeldPlace`] once the
+    /// warm-up page has closed, without waiting for background watchers to
+    /// drop [`OpenPage`].
+    pub(super) fn return_to_held(&self) {
+        if let Some(return_to) = &self.return_to
+            && let Some(permit) = self.permit.lock().take()
+        {
+            return_to.put_back(permit);
+        }
+    }
+}
+
+impl Drop for PageAdmission {
+    fn drop(&mut self) {
+        if let Some(return_to) = &self.return_to
+            && let Some(mut slot) = self.permit.lock_on_drop()
+            && let Some(permit) = slot.take()
+        {
+            return_to.put_back_on_drop(permit);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct OpenPageInner {
@@ -1302,9 +1448,14 @@ pub(crate) struct OpenPageInner {
     /// Whether the Session runs a headful browser window (or a Borrowed
     /// browser) where a person can see and act on the page directly (#1067).
     pub(crate) visibility: PageVisibility,
+    /// The role this page was opened under (`Interactive`, `Pool`, or
+    /// `WarmUp`); popups opened by a `PageRole::WarmUp` tab are rejected and
+    /// closed before running.
+    role: PageRole,
     /// Its admission of the governor's `browser_page` kind, given back once
-    /// the page leaves and no call holds it.
-    admission: Arc<Permit>,
+    /// the page leaves and no call holds it (or returned to a borrowed
+    /// [`HeldPlace`] after warm-up).
+    pub(super) admission: Arc<PageAdmission>,
     /// Its place among its browser's open pages, left at the same moment.
     in_browser: Arc<InBrowser>,
     /// Number of popups opened by this page that are currently open (ADR 0143).
@@ -1323,6 +1474,18 @@ pub(crate) struct OpenPageInner {
     /// Session while a Lent page's detach cleanup and restoration are running
     /// (ADR 0089; #921, #4786).
     pub(crate) lend_teardown: LendTeardownGate,
+    /// Reference-counted gate tracking live Run-owned lent-page download
+    /// watchers for this Run so Run end waits for Borrowed-browser
+    /// `Browser.setDownloadBehavior` restoration before closing connections.
+    pub(crate) download_watchers: LendTeardownGate,
+    /// Per-Session gate tracking live lent-page download watchers started from
+    /// this Session so single-Session `cdp_url` closes drain restoration
+    /// before closing the WebSocket (#806).
+    pub(crate) own_download_watchers: LendTeardownGate,
+    /// Signalled before a single-Session `cdp_url` closes its WebSocket on
+    /// `session.close` so live download watchers on that browser restore
+    /// `Browser.setDownloadBehavior` before disconnecting (#806).
+    pub(crate) browser_disconnect: tokio_util::sync::CancellationToken,
     /// Shared reference to the owning Session's post-lend quarantine (#4786).
     pub(super) session_quarantine: Arc<crate::sync::Mutex<Option<LendQuarantine>>>,
     /// Last web origin (`http://` or `https://`) captured on this page, so
@@ -1445,7 +1608,7 @@ impl OpenPage {
     }
 
     /// Its governor `browser_page` admission.
-    pub(super) fn admission(&self) -> &Permit {
+    pub(super) fn admission(&self) -> &PageAdmission {
         &self.admission
     }
 
@@ -1565,6 +1728,8 @@ pub(crate) fn events_run(run: &BrowserRun) -> page_events::RunPowers {
         secrets: run.keys.secrets().clone(),
         trace: run.trace.clone(),
         progress: Some(run.progress.clone()),
+        navigation_provenance: run.navigation_provenance.clone(),
+        purpose: run.purpose,
     }
 }
 
@@ -1640,6 +1805,43 @@ pub(crate) fn unavailable_state(
         return run_stopped(&run.identity);
     }
     unavailable(run, error, context)
+}
+
+/// Reserves one `requests` Usage unit for a network navigation on `run`,
+/// refusing with `limit_reached` when the Run's Limit is exhausted (ADRs 0041
+/// and 0046, issue 3416).
+pub(crate) async fn reserve_request(
+    run: &BrowserRun,
+    context: &CallContext,
+) -> Result<Reservation, CallError> {
+    run.charging
+        .reserve(REQUESTS, None, 1)
+        .await
+        .map_err(|error| match error {
+            ChargeError::Refused(LedgerRefusal::Reached(reached)) => limit_reached(&reached),
+            ChargeError::Refused(LedgerRefusal::NotUnderstood(limit)) => {
+                limit_not_understood(*limit)
+            }
+            ChargeError::Refused(
+                refusal @ (LedgerRefusal::LeadUnreachable(_) | LedgerRefusal::Ledger(_)),
+            ) => unavailable(run, &refusal, context),
+            ChargeError::State(error) => unavailable_state(run, &error, context),
+        })
+}
+
+/// Settles a navigation's `requests` reservation at 0 for a Response cache hit
+/// and 1 for a live network fetch (ADR 0046, issue 803).
+pub(crate) async fn settle_request(
+    run: &BrowserRun,
+    reservation: Option<Reservation>,
+    cache_hit: bool,
+) {
+    if let Some(reservation) = reservation {
+        let _ = run
+            .charging
+            .settle(reservation, u64::from(!cache_hit))
+            .await;
+    }
 }
 
 /// Refuses to open a page whose value's lease ended, before any command
@@ -1826,14 +2028,15 @@ impl EnginePage {
     /// Closes it now, stopping subresources first if a document was handed to
     /// Blink.
     pub(crate) async fn close(mut self) {
-        if let Some(in_browser) = self.in_browser.take() {
+        if self.in_browser.is_some() {
             if self.document_continued {
                 crate::cdp::CdpPage::of(&self.driver)
                     .stop_subresources()
                     .await;
+                self.document_continued = false;
             }
             self.driver.close().await;
-            drop(in_browser);
+            drop(self.in_browser.take());
         }
     }
 
@@ -2059,14 +2262,23 @@ impl Sessions {
         }
     }
 
-    async fn rollback_opened_session(&self, session: &SessionId, open: &Session, close_seat: bool) {
-        self.index
-            .session_ended(session, open, open.take_borrowed_browser_key(), false);
+    async fn rollback_opened_session(
+        &self,
+        session: &SessionId,
+        open: &Session,
+        release_borrowed_key: bool,
+        close_seat: bool,
+    ) {
+        let borrowed_key = release_borrowed_key
+            .then(|| open.take_borrowed_browser_key())
+            .flatten();
+        self.index.session_ended(session, open, borrowed_key, false);
         open.interception.close();
         if close_seat {
             open.seat.close().await;
         }
         open.seat.release_provider_permit().await;
+        open.release_saved_identity_pin().await;
         open.owner.stop().await;
     }
 
@@ -2146,6 +2358,7 @@ impl Sessions {
         )
         .await?;
         self.reach(&run, context).await?;
+        let run = self.share_run_walls(&run);
         let default = self.index.default_session_cell(&run.identity)?;
         let position = *default
             .get_or_try_init(|| {
@@ -2262,11 +2475,14 @@ impl Sessions {
             }
         }
         let admission = match held.take() {
-            Some(held) => held,
-            None => {
-                self.admit_browser_page(&run, &value, context.events(), &open.evicting_spares)
-                    .await?
+            Some(permit) if role == PageRole::WarmUp => {
+                Arc::new(PageAdmission::borrowed(permit, held.clone()))
             }
+            Some(permit) => Arc::new(PageAdmission::owned(permit)),
+            None => Arc::new(PageAdmission::owned(
+                self.admit_browser_page(&run, &value, context.events(), &open.evicting_spares)
+                    .await?,
+            )),
         };
         let open_session = Arc::clone(&open);
         let clock = run.identity.clock();
@@ -2303,6 +2519,7 @@ impl Sessions {
             open,
             page: session_pages::Unadopted::new(driver, in_browser, Arc::clone(&run)),
             admission,
+            role,
             events: context.events().clone(),
             popup_of: None,
         };
@@ -2318,7 +2535,7 @@ impl Sessions {
         // Post-registration popup wiring and `SESSION_PAGE` publication run
         // outside `budget` so a committed page never returns
         // `deadline_exceeded`.
-        let page = Box::pin(self.finish_adopt(adopted)).await;
+        let page = Box::pin(self.finish_adopt(adopted, role != PageRole::WarmUp)).await;
         tracing::Span::current().record("page_id", page.0.as_str());
         mark_egress(&open_session, session).await;
         Ok(PageOpened {
@@ -2420,7 +2637,8 @@ impl Sessions {
                 settings,
                 open,
                 page: session_pages::Unadopted::new(driver, in_browser, Arc::clone(&run)),
-                admission,
+                admission: Arc::new(PageAdmission::owned(admission)),
+                role: PageRole::Interactive,
                 events: context.events().clone(),
                 popup_of: None,
             }),
@@ -2564,6 +2782,7 @@ impl Sessions {
             return Err(strict_http_browser_required("browser.open_session"));
         }
         self.reach(&run, context).await?;
+        let run = self.share_run_walls(&run);
         let cell = self.index.pool_session_cell(&run.identity, &pooled.id)?;
         let position = *cell
             .get_or_try_init(|| async {
@@ -2592,6 +2811,7 @@ impl Sessions {
                         address_ordinal: pooled.address_ordinal,
                         proxy_kind: pooled.proxy_kind,
                         local_cdp: pooled.local_cdp.clone(),
+                        place: pooled.place.clone(),
                     },
                     context,
                 )
@@ -2783,6 +3003,7 @@ impl Sessions {
             drop(spare);
         }
         if crashed {
+            open.release_saved_identity_pin().await;
             open.owner.stop().await;
             forget_cached(open, session).await;
             return Ok(Ok(()));
@@ -2800,14 +3021,48 @@ impl Sessions {
     /// held go, and its run state records it closed. A Session of a
     /// crawl's Session pool, which the run file never records, writes
     /// nothing: at `batch`, its retirement is no barrier that commits the
-    /// crawl's open batch (#2168).
+    /// crawl's open batch (#2168). If an unreturned `Opener::Default`
+    /// Session ends mid-warm-up (for example on `BrowserQuit`,
+    /// `Sessions::close`, or a Session task panic), delete its aborted
+    /// `is_default = 1` row instead of marking it closed so a concurrent
+    /// `StopReason::Pause` before `abort_warm_up_session` never leaves
+    /// `run.resume` with a closed or resurrected default Session. Persist
+    /// the run-state deletion/closure BEFORE clearing `open.warm_up_abort`,
+    /// unindexing `open`, or awaiting external teardown (`flush_and_prune_page_provenance`,
+    /// `release_provider_permit`, `release_saved_identity_pin`) so a
+    /// concurrent `StopReason::Pause` racing an untracked caller cannot
+    /// close `run.state` after `open` leaves `self.index` and lose the
+    /// write (ADR 0035; #1047).
     async fn session_ended(
         &self,
         open: &Session,
         session: &SessionId,
     ) -> Result<(), RunStateError> {
+        let warm_up_abort = *open.warm_up_abort.lock();
+        let delete_default = matches!(
+            warm_up_abort,
+            Some(warm_up::WarmUpAbortCleanup::DeleteDefault(_))
+        );
+        let persisted = if open.life.pooled() {
+            Ok(())
+        } else if let Some(warm_up::WarmUpAbortCleanup::DeleteDefault(position)) = warm_up_abort {
+            open.run
+                .state
+                .write(move |connection| delete_default_session(connection, position))
+                .await
+        } else {
+            let position = open.position;
+            open.run
+                .state
+                .write(move |connection| mark_session_closed(connection, position))
+                .await
+        };
+        if persisted.is_ok() {
+            let _ = open.warm_up_abort.lock().take();
+        }
         let borrowed_key = open.take_borrowed_browser_key();
-        self.index.session_ended(session, open, borrowed_key, true);
+        self.index
+            .session_ended(session, open, borrowed_key, !delete_default);
         // Its pages go once the membership table no longer names it: a page
         // kept meanwhile is among them. Close owners first to fence
         // `consent::listen`, drop each `OpenPage` (releasing its governor
@@ -2823,15 +3078,70 @@ impl Sessions {
             crate::recovery::flush_and_prune_page_provenance(&open.run, page_id).await;
         }
         open.interception.close();
-        open.seat.release_provider_permit().await;
-        if open.life.pooled() {
-            return Ok(());
+        if open.seat.closes_connection_on_session_end() {
+            open.browser_disconnect.cancel();
+            if let Err(error) =
+                drain_download_watchers(&open.run.identity, &open.own_download_watchers).await
+            {
+                tracing::warn!(
+                    %error,
+                    "timed out draining lent download watchers before closing cdp_url connection"
+                );
+            }
         }
-        let position = open.position;
-        open.run
-            .state
-            .write(move |connection| mark_session_closed(connection, position))
-            .await
+        open.seat.release_provider_permit().await;
+        open.release_saved_identity_pin().await;
+        persisted
+    }
+
+    /// Tears down an unreturned Session whose warm-up failed or was cancelled,
+    /// without requiring a [`CallContext`]. Applies `cleanup` unconditionally
+    /// to `runs.closed` (when the Run is still tracked) and `page_sessions`,
+    /// even if a concurrent `BrowserQuit`, `BrowserCrash`, Session task panic,
+    /// or Run stop/pause (`leave_with`) already removed the Session from
+    /// `self.index` (ADR 0035; #1047).
+    async fn abort_warm_up_session(
+        &self,
+        session: &SessionId,
+        run: &Arc<BrowserRun>,
+        cleanup: warm_up::WarmUpAbortCleanup,
+    ) {
+        if let Some(open) = self.index.session(session) {
+            if let Ok(effect) = open.life.apply(SessionEvent::Close, None) {
+                let _ = self
+                    .end_session_with(
+                        &open,
+                        session,
+                        effect,
+                        &Ending::Closed(ClosedValue::Session),
+                    )
+                    .await;
+            }
+            let record_closed = matches!(cleanup, warm_up::WarmUpAbortCleanup::MarkClosed(_));
+            let removed = self.index.session_ended(
+                session,
+                &open,
+                open.take_borrowed_browser_key(),
+                record_closed,
+            );
+            if removed {
+                let ended_pages = open.pages.end();
+                for (_, page) in ended_pages {
+                    page.owner.close_parts();
+                }
+                open.interception.close();
+                open.seat.release_provider_permit().await;
+                open.owner.stop().await;
+            }
+            open.release_saved_identity_pin().await;
+        }
+        {
+            let mut entries = self.index.entries();
+            if let Some(runs) = entries.runs.get_mut(run.identity.id()) {
+                cleanup.apply_in_memory(runs);
+            }
+        }
+        cleanup.persist_in_run_state(run).await;
     }
 
     /// Opens a page of the open Session `session` that the engine drives
@@ -3207,6 +3517,29 @@ impl Sessions {
         self.index.page(page_id)
     }
 
+    /// Returns the engine-adopted main CDP session and attached OOPIF sessions
+    /// for every live [`OpenPage`] in `session` whose target ID is in
+    /// `owned_targets` (ADR 0089; #806).
+    pub(crate) fn owned_page_sessions_and_oopifs(
+        &self,
+        session: &SessionId,
+        owned_targets: &BTreeSet<String>,
+    ) -> Vec<crate::cdp::TargetSession> {
+        let Some(open) = self.index.session(session) else {
+            return Vec::new();
+        };
+        let mut sessions = Vec::new();
+        for (_, page) in open.pages.all() {
+            if owned_targets.contains(page.driver.main_frame()) {
+                sessions.push(page.driver.main_document_key().0);
+                for oopif in page.driver.worlds().oopifs() {
+                    sessions.push(crate::cdp::TargetSession(oopif.session));
+                }
+            }
+        }
+        sessions
+    }
+
     /// The open page `page_id` for closing/teardown paths, bypassing lend
     /// teardown wait and post-lend quarantine so a quarantined Page or Session
     /// can always be closed (#4786).
@@ -3264,6 +3597,16 @@ impl Sessions {
         self.index.is_session_closed(&run_id, position)
     }
 
+    /// Attaches the reached Run's shared [`RunWalls`](crate::wall_state::RunWalls)
+    /// to `run` so refetch stops and cleared-session tracking span every
+    /// Session of the Run (ADR 0052).
+    fn share_run_walls(&self, run: &Arc<BrowserRun>) -> Arc<BrowserRun> {
+        match self.index.run_walls(run.identity.id()) {
+            Some(walls) => run.with_walls(walls),
+            None => Arc::clone(run),
+        }
+    }
+
     /// Reaches the live Run `run`: its Sessions, reopened from its run state
     /// the first time this engine reaches it, leave when it stops. The run
     /// state is read, and each reopened Session's proxy opened, outside the
@@ -3276,6 +3619,7 @@ impl Sessions {
         let recorded = recorded_sessions(run, context).await?;
         let (pool, losses) = self.new_pool(run, context);
         let evicting_spares = EvictingSpares::default();
+        let download_watchers = LendTeardownGate::new();
         let mut runs = RunSessions {
             pool: pool.clone(),
             last: 0,
@@ -3285,6 +3629,8 @@ impl Sessions {
             borrowed_contexts: BTreeMap::new(),
             human_input: Arc::new(OnceCell::new()),
             evicting_spares: evicting_spares.clone(),
+            download_watchers: download_watchers.clone(),
+            walls: run.walls.clone(),
         };
         let audit_consent_domains = accepted_consent_domains_from_audit(run, context).await;
         let mut reopened = Vec::new();
@@ -3304,6 +3650,7 @@ impl Sessions {
                     pool: &pool,
                     human_cell: &runs.human_input,
                     evicting_spares: &evicting_spares,
+                    download_watchers: &download_watchers,
                     approvals: &self.approvals,
                     pins: &self.pins,
                 },
@@ -3434,6 +3781,7 @@ impl Sessions {
                     drop(kept);
                 }
                 open.interception.close();
+                open.release_saved_identity_pin().await;
             }
             // Their owners, cancelled with the Run's, are waited for here,
             // once their pages' parts have gone: a stop of the Run waits for
@@ -3441,11 +3789,28 @@ impl Sessions {
             for (_, open) in &ended {
                 open.owner.stop().await;
             }
+            // Any unreturned Session still in warm-up when the Run stopped or
+            // paused must be marked closed (or its default row deleted) before
+            // the Run's state writer closes so `run.resume` never resurrects it.
+            for (_, open) in &ended {
+                let cleanup = open.warm_up_abort.lock().take();
+                if let Some(cleanup) = cleanup {
+                    cleanup.persist_in_run_state(&open.run).await;
+                }
+            }
             drop(ended);
             // The browsers' owners, beside the Sessions' (ADR 0146), stop
-            // last: each launched browser is gone, each Borrowed one's
-            // connection ended, before the Run report is written.
+            // last: drain any Run-owned lent download watchers (including
+            // watchers from Sessions already closed before Run end, #806)
+            // before disconnecting Borrowed browsers, so each launched
+            // browser is gone and each Borrowed one's connection ended cleanly
+            // before the Run report is written.
             if let Some(runs) = runs {
+                if let Err(error) =
+                    drain_download_watchers(&identity, &runs.download_watchers).await
+                {
+                    tracing::warn!(%error, "timed out draining lent download watchers at run end");
+                }
                 runs.pool.stop().await;
             }
             if had_uploads {
@@ -3722,7 +4087,7 @@ fn action_timeout(identity: &RunIdentity) -> (SettingLimit, Duration) {
 mod favicon_suppression_tests {
     use super::lend::{LendTeardownGate, drain_lend_state};
     use super::opening::settings::{Opener, pool_suppresses_favicon};
-    use super::{BorrowedTarget, CdpUrl, SettingsLayer};
+    use super::{BorrowedTarget, CdpUrl, HeldPlace, SettingsLayer};
     use crate::access_mode::AccessMode;
     use crate::live_run::LiveRun;
     use goodfetch_engine::egress::CdpUrlOrigin;
@@ -3736,6 +4101,7 @@ mod favicon_suppression_tests {
             address_ordinal: None,
             proxy_kind: None,
             local_cdp: None,
+            place: HeldPlace::default(),
         }
     }
 
@@ -3884,5 +4250,221 @@ mod favicon_suppression_tests {
             );
             assert!(!gate.active());
         });
+    }
+}
+
+#[cfg(test)]
+mod engine_page_close_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Map, json};
+    use tokio::sync::oneshot;
+
+    use super::{
+        EnginePage, InBrowser, Launcher, PageDriver, PinnedBy, Pins, Pool, Seat, SessionEgress,
+        SessionEmulation, Window,
+    };
+    use crate::cdp::driver::replay;
+    use crate::cdp::launch::LaunchMode;
+    use crate::live_run::LiveRun;
+    use crate::pool::{BrowserPlacement, SeatPlacement};
+
+    fn test_in_browser(
+        live: &LiveRun,
+        driver: &PageDriver,
+    ) -> (Seat, goodfetch_engine::tasks::TaskOwner, InBrowser) {
+        let (pool, _losses) = Pool::new(
+            Arc::clone(&live.run),
+            Launcher::Executable,
+            live.run.engine.home().clone(),
+            Pins {
+                pinned_by: PinnedBy {
+                    product: Product::Foxhound,
+                    product_version: ProductVersion::parse("0.0.0")
+                        .expect("valid test product version"),
+                },
+                artifacts: Vec::new(),
+            },
+        );
+        let seat_owner = live.run.identity.owner().child();
+        let seat = Seat::new(
+            &pool,
+            SeatPlacement {
+                placement: BrowserPlacement::Shared,
+                window: Window::of(true),
+                mode: LaunchMode::Standard,
+            },
+            SessionEgress::default(),
+            SessionEmulation::default(),
+            (*seat_owner).clone(),
+        );
+        let in_browser = seat.popup_in(0, driver);
+        (seat, seat_owner, in_browser)
+    }
+
+    fn run_cancelled_close<F, Fut, T>(server: F) -> T
+    where
+        F: FnOnce(replay::Played, oneshot::Sender<()>, oneshot::Receiver<()>) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        runtime().block_on(async {
+            let env = TestEnv::new();
+            let (live, engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+            let owner = live.run.identity.owner().child();
+
+            let ((connection, conn_driver), played) = replay::connected();
+            let driver = PageDriver::played(connection);
+            let (seat, seat_owner, in_browser) = test_in_browser(&live, &driver);
+            let page = EnginePage {
+                driver,
+                in_browser: Some(in_browser),
+                owner: (*owner).clone(),
+                document_continued: true,
+                isolated: true,
+                retained_body_bytes: 0,
+            };
+
+            let (cancel_at_tx, cancel_at_rx) = oneshot::channel::<()>();
+            let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+
+            let ((), (), result) = tokio::join!(
+                async move {
+                    let _ = conn_driver.run().await;
+                },
+                async {
+                    {
+                        let close = page.close();
+                        tokio::pin!(close);
+                        tokio::select! {
+                            biased;
+                            () = &mut close => {
+                                panic!("EnginePage::close completed before cancellation point");
+                            }
+                            res = cancel_at_rx => {
+                                res.expect("server reached cancellation point");
+                            }
+                        }
+                    }
+                    let _ = dropped_tx.send(());
+                    owner.stop().await;
+                    drop(seat);
+                    seat_owner.stop().await;
+                },
+                server(played, cancel_at_tx, dropped_rx),
+            );
+
+            drop(live);
+            engine.await;
+            result
+        })
+    }
+
+    /// Dropping `EnginePage::close()` while `stop_subresources()` is pending on
+    /// `Page.stopLoading` must leave `document_continued` set so `Drop` still
+    /// sends both `Page.stopLoading` and `Network.setBlockedURLs(["*"])` before
+    /// `Target.closeTarget` (issue 1636; #689).
+    #[test]
+    fn close_cancelled_mid_stop_subresources_runs_stop_and_block_in_drop() {
+        let (drop_stop, drop_block, drop_close) = run_cancelled_close(
+            |mut played, cancel_at_tx, dropped_rx| async move {
+                // 1. First `Page.stopLoading` from `EnginePage::close()` — hold unanswered
+                //    until the caller cancels `close()`.
+                let first_stop = tokio::time::timeout(Duration::from_secs(2), played.command())
+                    .await
+                    .expect("expected initial Page.stopLoading from close()");
+                assert_eq!(first_stop["method"], json!("Page.stopLoading"));
+                let _ = cancel_at_tx.send(());
+                dropped_rx.await.expect("caller cancelled close()");
+
+                // 2. `EnginePage::drop` must re-run `stop_subresources()` (`Page.stopLoading`
+                //    then `Network.setBlockedURLs(["*"])`) BEFORE `Target.closeTarget`.
+                let drop_stop = tokio::time::timeout(Duration::from_secs(2), played.command())
+                    .await
+                    .expect("timed out waiting for Page.stopLoading from Drop");
+                assert_eq!(
+                    drop_stop["method"],
+                    json!("Page.stopLoading"),
+                    "Drop must send Page.stopLoading first after cancel mid-stop_subresources; got {drop_stop}"
+                );
+                played.send(&[replay::answer(&drop_stop, json!({}))]).await;
+
+                let drop_block = tokio::time::timeout(Duration::from_secs(2), played.command())
+                    .await
+                    .expect("timed out waiting for Network.setBlockedURLs from Drop");
+                assert_eq!(
+                    drop_block["method"],
+                    json!("Network.setBlockedURLs"),
+                    "Drop must send Network.setBlockedURLs before Target.closeTarget; got {drop_block}"
+                );
+                assert_eq!(drop_block["params"]["urls"], json!(["*"]));
+                played.send(&[replay::answer(&drop_block, json!({}))]).await;
+
+                let drop_close = tokio::time::timeout(Duration::from_secs(2), played.command())
+                    .await
+                    .expect("timed out waiting for Target.closeTarget from Drop");
+                assert_eq!(
+                    drop_close["method"],
+                    json!("Target.closeTarget"),
+                    "Drop must send Target.closeTarget after stop_subresources; got {drop_close}"
+                );
+                played
+                    .send(&[json!({ "id": drop_close["id"], "result": { "success": true } })])
+                    .await;
+                drop(played);
+                (drop_stop, drop_block, drop_close)
+            },
+        );
+
+        assert_eq!(drop_stop["method"], json!("Page.stopLoading"));
+        assert_eq!(drop_block["method"], json!("Network.setBlockedURLs"));
+        assert_eq!(drop_close["method"], json!("Target.closeTarget"));
+    }
+
+    /// Dropping `EnginePage::close()` AFTER `stop_subresources()` completed
+    /// (while `Target.closeTarget` is pending) must skip duplicate
+    /// `stop_subresources()` in `Drop` and send `Target.closeTarget` directly.
+    #[test]
+    fn close_cancelled_during_target_close_skips_duplicate_stop_subresources_in_drop() {
+        let drop_cmd = run_cancelled_close(|mut played, cancel_at_tx, dropped_rx| async move {
+            let stop = tokio::time::timeout(Duration::from_secs(2), played.command())
+                .await
+                .expect("expected Page.stopLoading");
+            assert_eq!(stop["method"], json!("Page.stopLoading"));
+            played.send(&[replay::answer(&stop, json!({}))]).await;
+
+            let block = tokio::time::timeout(Duration::from_secs(2), played.command())
+                .await
+                .expect("expected Network.setBlockedURLs");
+            assert_eq!(block["method"], json!("Network.setBlockedURLs"));
+            played.send(&[replay::answer(&block, json!({}))]).await;
+
+            // Hold the first Target.closeTarget until caller cancels `close()`.
+            let first_close = tokio::time::timeout(Duration::from_secs(2), played.command())
+                .await
+                .expect("expected initial Target.closeTarget");
+            assert_eq!(first_close["method"], json!("Target.closeTarget"));
+            let _ = cancel_at_tx.send(());
+            dropped_rx.await.expect("caller cancelled close()");
+
+            // `Drop` must go straight to `Target.closeTarget` without repeating `stop_subresources()`.
+            let next = tokio::time::timeout(Duration::from_secs(2), played.command())
+                .await
+                .expect("expected Target.closeTarget from Drop");
+            played
+                .send(&[json!({ "id": next["id"], "result": { "success": true } })])
+                .await;
+            drop(played);
+            next
+        });
+
+        assert_eq!(
+            drop_cmd["method"],
+            json!("Target.closeTarget"),
+            "Drop after completed stop_subresources must not resend Page.stopLoading or Network.setBlockedURLs"
+        );
     }
 }

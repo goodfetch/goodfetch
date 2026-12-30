@@ -36,6 +36,7 @@ mod launch;
 mod locators;
 mod navigation;
 mod page_check;
+mod page_files;
 mod page_functions;
 mod page_request;
 mod poll;
@@ -203,6 +204,8 @@ pub(crate) enum Case {
     Dialog(dialogs::Case),
     /// A popup case.
     Popup(popups::Case),
+    /// A page files case (`page_files.lent_downloads`, #806).
+    PageFiles(page_files::Case),
     /// A page function case.
     PageFunction(page_functions::Case),
     /// A `page.read` case.
@@ -804,6 +807,7 @@ impl Case {
             .or_else(|| fetch_tiers::Case::from_id(id).map(Self::FetchTier))
             .or_else(|| dialogs::Case::from_id(id).map(Self::Dialog))
             .or_else(|| popups::Case::from_id(id).map(Self::Popup))
+            .or_else(|| page_files::Case::from_id(id).map(Self::PageFiles))
             .or_else(|| page_functions::Case::from_id(id).map(Self::PageFunction))
             .or_else(|| read::Case::from_id(id).map(Self::Read))
             .or_else(|| waits::Case::from_id(id).map(Self::Wait))
@@ -871,6 +875,7 @@ impl Case {
             Self::PageRequest(case) => case.run(connection, target, site, checks),
             Self::Dialog(case) => case.run(connection, site, checks),
             Self::Popup(case) => case.run(connection, site, checks),
+            Self::PageFiles(case) => case.run(connection, target, site, checks),
             Self::PageFunction(case) => case.run(connection, target, site, checks),
             Self::Read(case) => case.run(connection, site, checks),
             Self::Wait(case) => case.run(connection, site, checks),

@@ -99,52 +99,87 @@ fn killed_at(env: &TestEnv, crawl: &Value, moment: &Moment, log: &mut Observatio
     record_command(env, &["attached-engine"], None).unwrap();
 }
 
-/// Runs the crawl `crawl` on the Attached engine `engine` until its Run
-/// ends, and answers its Run report.
-fn crawled_attached(mut engine: Attached, crawl: &Value) -> Value {
-    engine.call("start", "crawl.start", crawl, &mut |_| None);
-    let report = crate::site::call_handling(
+/// Calls `method` on `client`, pushing each handled page's URL into `pages`.
+fn call_pushing(
+    client: &mut impl crate::site::JsonRpcClient,
+    id: &str,
+    method: &str,
+    params: &Value,
+) -> Value {
+    crate::site::call_handling(client, id, method, params, &mut |ctx, handle| {
+        ctx.push(
+            handle,
+            "pages",
+            json!({ "url": handle["crawl_request"]["url"] }),
+        );
+        Some(json!({ "result": {} }))
+    })
+}
+
+/// Starts `crawl` on `client`, asserting `crawl.start` succeeded (so a loaded
+/// host never silently swallows `limit_reached` and leaves `run.sqlite`
+/// uncreated).
+fn start_crawl(client: &mut impl crate::site::JsonRpcClient, crawl: &Value) {
+    let started = call_pushing(client, "start", "crawl.start", crawl);
+    assert!(
+        started.get("result").is_some(),
+        "crawl.start failed: {started}"
+    );
+}
+
+/// Runs the already-started crawl `run_id` on the Attached engine `engine`
+/// until its Run ends, and answers its Run report.
+fn finish_attached(mut engine: Attached, run_id: &Value) -> Value {
+    let report = call_pushing(
         &mut engine,
         "finish",
         "run.finish",
-        &json!({ "run_id": crawl["run_id"] }),
-        &mut |ctx, params| {
-            ctx.push(
-                params,
-                "pages",
-                json!({ "url": params["crawl_request"]["url"] }),
-            );
-            Some(json!({ "result": {} }))
-        },
+        &json!({ "run_id": run_id }),
     );
     assert!(engine.finished(), "the Attached engine failed");
     report["result"].clone()
 }
 
-/// Runs the crawl `crawl` on the Daemon until its Run ends, and answers
-/// its Run report.
-fn crawled_on_the_daemon(endpoint: &DaemonEndpoint, token: &str, crawl: &Value) -> Value {
-    let mut client = DaemonClient::opened(
-        endpoint,
-        &Hello::needing(Product::Foxhound).id("hello").token(token),
-    );
-    let mut handler = |ctx: &mut crate::site::HandlerContext<'_>, params: &Value| {
-        ctx.push(
-            params,
-            "pages",
-            json!({ "url": params["crawl_request"]["url"] }),
-        );
-        Some(json!({ "result": {} }))
-    };
-    crate::site::call_handling(&mut client, "start", "crawl.start", crawl, &mut handler);
-    crate::site::call_handling(
+/// Runs the already-started crawl `run_id` on the Daemon `client` until its
+/// Run ends, and answers its Run report.
+fn finish_on_the_daemon(mut client: DaemonClient, run_id: &Value) -> Value {
+    call_pushing(
         &mut client,
         "finish",
         "run.finish",
-        &json!({ "run_id": crawl["run_id"] }),
-        &mut handler,
+        &json!({ "run_id": run_id }),
     )["result"]
         .clone()
+}
+
+/// Starts both surviving crawls before either handler loop pumps requests so
+/// the already-running Daemon cannot exhaust the 40-request install Limit while
+/// the second Attached engine is still spawning under host load, then drives
+/// both to completion concurrently. The Attached engine starts first and
+/// reclaims `victim`'s dead Slices, holding at most `OCCURRENCES` (5) in-flight
+/// requests until its handler runs, leaving ample room for the Daemon's
+/// `crawl.start`.
+fn crawl_survivors(
+    env: &TestEnv,
+    endpoint: &DaemonEndpoint,
+    token: &str,
+    on_attached: &Value,
+    on_daemon: &Value,
+) -> (Value, Value) {
+    let mut attached_engine = attached(env);
+    let mut daemon_client = DaemonClient::opened(
+        endpoint,
+        &Hello::needing(Product::Foxhound).id("hello").token(token),
+    );
+    start_crawl(&mut attached_engine, on_attached);
+    start_crawl(&mut daemon_client, on_daemon);
+
+    std::thread::scope(|scope| {
+        let on_the_daemon =
+            scope.spawn(|| finish_on_the_daemon(daemon_client, &on_daemon["run_id"]));
+        let attached = finish_attached(attached_engine, &on_attached["run_id"]);
+        (attached, on_the_daemon.join().unwrap())
+    })
 }
 
 /// What the ledger file the engines wrote holds of the install Limit: each
@@ -208,11 +243,8 @@ fn engines_of_one_user_never_charge_past_a_limit_through_a_killed_engine(
         &mut log,
     );
 
-    let (attached, on_the_daemon) = std::thread::scope(|scope| {
-        let on_the_daemon = scope.spawn(|| crawled_on_the_daemon(&endpoint, &token, &on_daemon));
-        let attached = crawled_attached(attached(&env), &on_attached);
-        (attached, on_the_daemon.join().unwrap())
-    });
+    let (attached, on_the_daemon) =
+        crawl_survivors(&env, &endpoint, &token, &on_attached, &on_daemon);
     daemon.stop(&env).unwrap();
 
     let slices = slices(&env);

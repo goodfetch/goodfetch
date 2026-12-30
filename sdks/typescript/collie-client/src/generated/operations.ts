@@ -3,7 +3,7 @@
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
 import { wireOperationNames } from "../wire.ts";
-import type { Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FileChooserSetFilesParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupBackupParams, GroupBackupTaken, GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LiveViewGrant, LiveViewGrantRevoked, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTimelineParams, RunTimelineResult, RunTraceResult, RunUploadFileParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionGrantLiveViewParams, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRevokeLiveViewParams, SessionRouteParams, SessionWindowFocused, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStepArtifact, TraceStepArtifactParams, TraceStreamParams, TraceStreamed, UploadedFile, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FileChooserSetFilesParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupBackupParams, GroupBackupTaken, GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LiveViewGrant, LiveViewGrantRevoked, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorAttributeParams, LocatorBool, LocatorBoundingBox, LocatorEvaluateAllParams, LocatorEvaluateParams, LocatorHandlerEnded, LocatorOptionalString, LocatorQueryParams, LocatorScrollCollectParams, LocatorString, LocatorStrings, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAddLocatorHandlerParams, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunDownloadsParams, RunDownloadsResult, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTimelineParams, RunTimelineResult, RunTraceResult, RunUploadFileParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionGrantLiveViewParams, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRevokeLiveViewParams, SessionRouteParams, SessionWindowFocused, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStepArtifact, TraceStepArtifactParams, TraceStreamParams, TraceStreamed, UploadedFile, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -133,7 +133,7 @@ export interface CollieOperationTypes {
    */
   "document.convert": { params: ConvertParams; result: ConvertResult };
   /**
-   * Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+   * Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. A download that failed or was cancelled raises `download_failed` without writing to the path. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
    *
    * @experimental
    */
@@ -281,6 +281,18 @@ export interface CollieOperationTypes {
    */
   "key_value_store.set_bytes": { params: KeyValueStoreSetBytesParams; result: KeyValueStoreSet };
   /**
+   * Answers immediately, without waiting, with `HTMLElement.innerText` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.all_inner_texts": { params: LocatorQueryParams; result: LocatorStrings };
+  /**
+   * Answers immediately, without waiting, with `Node.textContent` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.all_text_contents": { params: LocatorQueryParams; result: LocatorStrings };
+  /**
    * Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
    *
    * @experimental
@@ -292,6 +304,12 @@ export interface CollieOperationTypes {
    * @experimental
    */
   "locator.blur": { params: LocatorActionParams; result: Acted };
+  /**
+   * Reads the viewport bounding box (`x`, `y`, `width`, `height`) of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the element is not rendered or has no box (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.bounding_box": { params: LocatorQueryParams; result: LocatorBoundingBox };
   /**
    * Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
    *
@@ -329,6 +347,12 @@ export interface CollieOperationTypes {
    */
   "locator.drag_to": { params: DragToParams; result: Acted };
   /**
+   * Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+   *
+   * @experimental
+   */
+  "locator.evaluate": { params: LocatorEvaluateParams; result: Evaluated };
+  /**
    * Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
    *
    * @experimental
@@ -347,11 +371,59 @@ export interface CollieOperationTypes {
    */
   "locator.focus": { params: LocatorActionParams; result: Acted };
   /**
+   * Reads attribute `name` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the attribute is absent (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when no element matches. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.get_attribute": { params: LocatorAttributeParams; result: LocatorOptionalString };
+  /**
    * Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
    *
    * @experimental
    */
   "locator.hover": { params: ForceLocatorParams; result: Acted };
+  /**
+   * Reads `Element.innerHTML` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.inner_html": { params: LocatorQueryParams; result: LocatorString };
+  /**
+   * Reads `HTMLElement.innerText` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.inner_text": { params: LocatorQueryParams; result: LocatorString };
+  /**
+   * Reads the current `.value` of the `<input>`, `<textarea>`, or `<select>` element the locator matches (following a `<label>` to its control) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on any other element kind. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.input_value": { params: LocatorQueryParams; result: LocatorString };
+  /**
+   * Answers whether the checkbox, radio input, or ARIA checkable element the locator matches (following a `<label>` to its control) is checked in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on a non-checkable element. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.is_checked": { params: LocatorQueryParams; result: LocatorBool };
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is disabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.is_disabled": { params: LocatorQueryParams; result: LocatorBool };
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is editable (enabled and non-read-only text/picked input, textarea, or contenteditable) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.is_editable": { params: LocatorQueryParams; result: LocatorBool };
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is enabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.is_enabled": { params: LocatorQueryParams; result: LocatorBool };
   /**
    * Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
    *
@@ -419,13 +491,19 @@ export interface CollieOperationTypes {
    */
   "locator.tap": { params: ForceLocatorParams; result: Acted };
   /**
+   * Reads `Node.textContent` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  "locator.text_content": { params: LocatorQueryParams; result: LocatorOptionalString };
+  /**
    * Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
    *
    * @experimental
    */
   "locator.uncheck": { params: ForceLocatorParams; result: Acted };
   /**
-   * Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
+   * Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
    *
    * @experimental
    */
@@ -468,6 +546,12 @@ export interface CollieOperationTypes {
    * @experimental
    */
   "page.add_init_script": { params: AddInitScriptParams; result: InitScriptEnded };
+  /**
+   * Registers a locator handler on the page, armed when the call arrives: Playwright's `page.addLocatorHandler`. The call stays in flight; before each attempt of a guarded action, when `locator` is visible, the guard yields the page's Gesture turn and sends `locator_handler.handle` to the program, then takes its turn again and waits for `locator` to become hidden unless `no_wait_after` is true. Handlers run one at a time, their own actions trigger none, and their time counts toward the action's deadline. A failure reply fails the interrupted action with `page_handler_failed` while keeping the handler registered. Cancelling the call removes the handler; when `times` is given, the handler removes itself after that many successful runs.
+   *
+   * @experimental
+   */
+  "page.add_locator_handler": { params: PageAddLocatorHandlerParams; result: LocatorHandlerEnded };
   /**
    * Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: "default"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
    *
@@ -799,6 +883,12 @@ export interface CollieOperationTypes {
    */
   "run.discard": { params: RunParams; result: RunDiscarded };
   /**
+   * Lists a Run's Downloads in bounded pages by stable position, recovering Download IDs, states, known sizes and SHA-256 digests after missed events, Page closure or Checkpoint restoration without copying file bytes. Snapshots `upper_bound` on the first page so concurrent additions do not duplicate or shift later pages; rechecks caller authority on every page.
+   *
+   * @experimental
+   */
+  "run.downloads": { params: RunDownloadsParams; result: RunDownloadsResult };
+  /**
    * Lets a Run finish and answers its Run report: a Run its program drives ends at once, `finished` and `complete`; a crawl ends once its work items are done, and a keep-alive crawl (`crawl.keep_alive`), which waits for new work while nothing is left, ends once this call lets it and its work items are done. A Run something stopped first answers its report saying `stopped`. A Run that ended `failed` fails the call with the error that failed it, and a write at its end that failed, such as its Plan file's, with that write's error. Cancelling the call, or its `timeout` passing, which fails it with `deadline_exceeded`, ends only the wait.
    *
    * @experimental
@@ -1117,18 +1207,30 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "key_value_store.keys": EXPERIMENTAL,
   "key_value_store.set": EXPERIMENTAL,
   "key_value_store.set_bytes": EXPERIMENTAL,
+  "locator.all_inner_texts": EXPERIMENTAL,
+  "locator.all_text_contents": EXPERIMENTAL,
   "locator.aria_snapshot": EXPERIMENTAL,
   "locator.blur": EXPERIMENTAL,
+  "locator.bounding_box": EXPERIMENTAL,
   "locator.check": EXPERIMENTAL,
   "locator.clear": EXPERIMENTAL,
   "locator.click": EXPERIMENTAL,
   "locator.count": EXPERIMENTAL,
   "locator.dblclick": EXPERIMENTAL,
   "locator.drag_to": EXPERIMENTAL,
+  "locator.evaluate": EXPERIMENTAL,
   "locator.evaluate_all": EXPERIMENTAL,
   "locator.fill": EXPERIMENTAL,
   "locator.focus": EXPERIMENTAL,
+  "locator.get_attribute": EXPERIMENTAL,
   "locator.hover": EXPERIMENTAL,
+  "locator.inner_html": EXPERIMENTAL,
+  "locator.inner_text": EXPERIMENTAL,
+  "locator.input_value": EXPERIMENTAL,
+  "locator.is_checked": EXPERIMENTAL,
+  "locator.is_disabled": EXPERIMENTAL,
+  "locator.is_editable": EXPERIMENTAL,
+  "locator.is_enabled": EXPERIMENTAL,
   "locator.is_hidden": EXPERIMENTAL,
   "locator.is_visible": EXPERIMENTAL,
   "locator.press": EXPERIMENTAL,
@@ -1140,6 +1242,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "locator.set_checked": EXPERIMENTAL,
   "locator.set_input_files": EXPERIMENTAL,
   "locator.tap": EXPERIMENTAL,
+  "locator.text_content": EXPERIMENTAL,
   "locator.uncheck": EXPERIMENTAL,
   "locator.wait_for": EXPERIMENTAL,
   "locator.wait_for_count": EXPERIMENTAL,
@@ -1149,6 +1252,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "notification.subscribe": STABLE,
   "notification.unsubscribe": STABLE,
   "page.add_init_script": EXPERIMENTAL,
+  "page.add_locator_handler": EXPERIMENTAL,
   "page.aria_snapshot": EXPERIMENTAL,
   "page.body": EXPERIMENTAL,
   "page.close": EXPERIMENTAL,
@@ -1204,6 +1308,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "run.borrow": EXPERIMENTAL,
   "run.checkpoint": EXPERIMENTAL,
   "run.discard": EXPERIMENTAL,
+  "run.downloads": EXPERIMENTAL,
   "run.finish": EXPERIMENTAL,
   "run.list": EXPERIMENTAL,
   "run.migrate": EXPERIMENTAL,
@@ -1302,18 +1407,30 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "key_value_store.keys": "read",
   "key_value_store.set": "idempotent_write",
   "key_value_store.set_bytes": "idempotent_write",
+  "locator.all_inner_texts": "read",
+  "locator.all_text_contents": "read",
   "locator.aria_snapshot": "read",
   "locator.blur": "effect",
+  "locator.bounding_box": "read",
   "locator.check": "effect",
   "locator.clear": "effect",
   "locator.click": "effect",
   "locator.count": "read",
   "locator.dblclick": "effect",
   "locator.drag_to": "effect",
+  "locator.evaluate": "effect",
   "locator.evaluate_all": "effect",
   "locator.fill": "effect",
   "locator.focus": "effect",
+  "locator.get_attribute": "read",
   "locator.hover": "effect",
+  "locator.inner_html": "read",
+  "locator.inner_text": "read",
+  "locator.input_value": "read",
+  "locator.is_checked": "read",
+  "locator.is_disabled": "read",
+  "locator.is_editable": "read",
+  "locator.is_enabled": "read",
   "locator.is_hidden": "read",
   "locator.is_visible": "read",
   "locator.press": "effect",
@@ -1325,6 +1442,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "locator.set_checked": "effect",
   "locator.set_input_files": "effect",
   "locator.tap": "effect",
+  "locator.text_content": "read",
   "locator.uncheck": "effect",
   "locator.wait_for": "read",
   "locator.wait_for_count": "read",
@@ -1334,6 +1452,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "notification.subscribe": "idempotent_write",
   "notification.unsubscribe": "idempotent_write",
   "page.add_init_script": "idempotent_write",
+  "page.add_locator_handler": "idempotent_write",
   "page.aria_snapshot": "read",
   "page.body": "read",
   "page.close": "idempotent_write",
@@ -1389,6 +1508,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "run.borrow": "effect",
   "run.checkpoint": "effect",
   "run.discard": "idempotent_write",
+  "run.downloads": "read",
   "run.finish": "idempotent_write",
   "run.list": "read",
   "run.migrate": "idempotent_write",
@@ -1651,7 +1771,7 @@ export class CollieOperations {
   }
 
   /**
-   * Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
+   * Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. A download that failed or was cancelled raises `download_failed` without writing to the path. Before replacement, a path that cannot be written raises `path_not_writable` and full or failing storage `file_write_failed`, leaving the path as it was; if folder synchronization fails after replacement, raises `file_write_failed` with `replaced: true` and `durability: "uncertain"`.
    *
    * @experimental
    */
@@ -1898,6 +2018,26 @@ export class CollieOperations {
   }
 
   /**
+   * Answers immediately, without waiting, with `HTMLElement.innerText` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorAllInnerTexts(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorStrings> {
+    warnExperimental("locator.all_inner_texts");
+    return this.#caller.call("locator.all_inner_texts", params, options);
+  }
+
+  /**
+   * Answers immediately, without waiting, with `Node.textContent` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorAllTextContents(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorStrings> {
+    warnExperimental("locator.all_text_contents");
+    return this.#caller.call("locator.all_text_contents", params, options);
+  }
+
+  /**
    * Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
    *
    * @experimental
@@ -1915,6 +2055,16 @@ export class CollieOperations {
   locatorBlur(params: LocatorActionParams, options: CallOptions = {}): Promise<Acted> {
     warnExperimental("locator.blur");
     return this.#caller.call("locator.blur", params, options);
+  }
+
+  /**
+   * Reads the viewport bounding box (`x`, `y`, `width`, `height`) of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the element is not rendered or has no box (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorBoundingBox(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorBoundingBox> {
+    warnExperimental("locator.bounding_box");
+    return this.#caller.call("locator.bounding_box", params, options);
   }
 
   /**
@@ -1978,6 +2128,16 @@ export class CollieOperations {
   }
 
   /**
+   * Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+   *
+   * @experimental
+   */
+  locatorEvaluate(params: LocatorEvaluateParams, options: CallOptions = {}): Promise<Evaluated> {
+    warnExperimental("locator.evaluate");
+    return this.#caller.call("locator.evaluate", params, options);
+  }
+
+  /**
    * Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
    *
    * @experimental
@@ -2008,6 +2168,16 @@ export class CollieOperations {
   }
 
   /**
+   * Reads attribute `name` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the attribute is absent (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when no element matches. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorGetAttribute(params: LocatorAttributeParams, options: CallOptions = {}): Promise<LocatorOptionalString> {
+    warnExperimental("locator.get_attribute");
+    return this.#caller.call("locator.get_attribute", params, options);
+  }
+
+  /**
    * Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
    *
    * @experimental
@@ -2015,6 +2185,76 @@ export class CollieOperations {
   locatorHover(params: ForceLocatorParams, options: CallOptions = {}): Promise<Acted> {
     warnExperimental("locator.hover");
     return this.#caller.call("locator.hover", params, options);
+  }
+
+  /**
+   * Reads `Element.innerHTML` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorInnerHTML(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorString> {
+    warnExperimental("locator.inner_html");
+    return this.#caller.call("locator.inner_html", params, options);
+  }
+
+  /**
+   * Reads `HTMLElement.innerText` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorInnerText(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorString> {
+    warnExperimental("locator.inner_text");
+    return this.#caller.call("locator.inner_text", params, options);
+  }
+
+  /**
+   * Reads the current `.value` of the `<input>`, `<textarea>`, or `<select>` element the locator matches (following a `<label>` to its control) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on any other element kind. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorInputValue(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorString> {
+    warnExperimental("locator.input_value");
+    return this.#caller.call("locator.input_value", params, options);
+  }
+
+  /**
+   * Answers whether the checkbox, radio input, or ARIA checkable element the locator matches (following a `<label>` to its control) is checked in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on a non-checkable element. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorIsChecked(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorBool> {
+    warnExperimental("locator.is_checked");
+    return this.#caller.call("locator.is_checked", params, options);
+  }
+
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is disabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorIsDisabled(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorBool> {
+    warnExperimental("locator.is_disabled");
+    return this.#caller.call("locator.is_disabled", params, options);
+  }
+
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is editable (enabled and non-read-only text/picked input, textarea, or contenteditable) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorIsEditable(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorBool> {
+    warnExperimental("locator.is_editable");
+    return this.#caller.call("locator.is_editable", params, options);
+  }
+
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is enabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorIsEnabled(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorBool> {
+    warnExperimental("locator.is_enabled");
+    return this.#caller.call("locator.is_enabled", params, options);
   }
 
   /**
@@ -2128,6 +2368,16 @@ export class CollieOperations {
   }
 
   /**
+   * Reads `Node.textContent` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  locatorTextContent(params: LocatorQueryParams, options: CallOptions = {}): Promise<LocatorOptionalString> {
+    warnExperimental("locator.text_content");
+    return this.#caller.call("locator.text_content", params, options);
+  }
+
+  /**
    * Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
    *
    * @experimental
@@ -2138,7 +2388,7 @@ export class CollieOperations {
   }
 
   /**
-   * Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
+   * Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
    *
    * @experimental
    */
@@ -2209,6 +2459,16 @@ export class CollieOperations {
   pageAddInitScript(params: AddInitScriptParams, options: CallOptions = {}): Promise<InitScriptEnded> {
     warnExperimental("page.add_init_script");
     return this.#caller.call("page.add_init_script", params, options);
+  }
+
+  /**
+   * Registers a locator handler on the page, armed when the call arrives: Playwright's `page.addLocatorHandler`. The call stays in flight; before each attempt of a guarded action, when `locator` is visible, the guard yields the page's Gesture turn and sends `locator_handler.handle` to the program, then takes its turn again and waits for `locator` to become hidden unless `no_wait_after` is true. Handlers run one at a time, their own actions trigger none, and their time counts toward the action's deadline. A failure reply fails the interrupted action with `page_handler_failed` while keeping the handler registered. Cancelling the call removes the handler; when `times` is given, the handler removes itself after that many successful runs.
+   *
+   * @experimental
+   */
+  pageAddLocatorHandler(params: PageAddLocatorHandlerParams, options: CallOptions = {}): Promise<LocatorHandlerEnded> {
+    warnExperimental("page.add_locator_handler");
+    return this.#caller.call("page.add_locator_handler", params, options);
   }
 
   /**
@@ -2760,6 +3020,16 @@ export class CollieOperations {
   runDiscard(params: RunParams): Promise<RunDiscarded> {
     warnExperimental("run.discard");
     return this.#caller.call("run.discard", params, {});
+  }
+
+  /**
+   * Lists a Run's Downloads in bounded pages by stable position, recovering Download IDs, states, known sizes and SHA-256 digests after missed events, Page closure or Checkpoint restoration without copying file bytes. Snapshots `upper_bound` on the first page so concurrent additions do not duplicate or shift later pages; rechecks caller authority on every page.
+   *
+   * @experimental
+   */
+  runDownloads(params: RunDownloadsParams, options: CallOptions = {}): Promise<RunDownloadsResult> {
+    warnExperimental("run.downloads");
+    return this.#caller.call("run.downloads", params, options);
   }
 
   /**

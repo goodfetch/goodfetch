@@ -360,3 +360,28 @@ fn vendor_catalog_covers_expanded_vendors_and_keeps_yandex_uncovered() {
     }
     assert!(uncovered.contains("Yandex SmartCaptcha"));
 }
+
+/// Vendor-specific Challenge and Captcha rules resolve to their canonical
+/// vendor names for `filter_vendor_flagged` reporting (ADR 0047, #1065),
+/// while vendor-neutral rules return `None`.
+#[test]
+fn detector_vendor_maps_vendor_rules_and_leaves_neutral_rules_none() {
+    assert_eq!(Detector.vendor("cloudflare_challenge"), Some("Cloudflare"));
+    assert_eq!(Detector.vendor("datadome_captcha"), Some("DataDome"));
+    assert_eq!(Detector.vendor("datadome_captcha_page"), Some("DataDome"));
+    assert_eq!(Detector.vendor("aws_waf_challenge"), Some("AWS WAF"));
+    assert_eq!(Detector.vendor("aws_waf_captcha"), Some("AWS WAF"));
+    assert_eq!(
+        Detector.vendor("akamai_checkpoint"),
+        Some("Akamai Bot Manager")
+    );
+    assert_eq!(Detector.vendor("kasada_challenge"), Some("Kasada"));
+    assert_eq!(Detector.vendor("kasada_challenge_page"), Some("Kasada"));
+    assert_eq!(Detector.vendor("anubis_challenge"), Some("Anubis"));
+    assert_eq!(Detector.vendor("ddos_guard_challenge"), Some("DDoS-Guard"));
+    assert_eq!(Detector.vendor("fastly_challenge"), Some("Fastly"));
+    assert_eq!(Detector.vendor("press_and_hold"), Some("HUMAN"));
+    assert_eq!(Detector.vendor("interstitial_challenge"), None);
+    assert_eq!(Detector.vendor("captcha_widget"), None);
+    assert_eq!(Detector.vendor("unknown_rule"), None);
+}

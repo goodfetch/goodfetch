@@ -109,10 +109,11 @@ pub use composition::{composition, composition_with};
 pub use crawl::{
     AddSeed, AddSeeds, AfterResponseContext, AttemptRun, BeforeRecordCommitContext,
     BeforeRequestContext, Crawl, CrawlCall, CrawlContext, CrawlRun, CrawlRunView, CrawlTarget,
-    Dataset, DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks, Export, ExportDataset,
-    ExportStatic, HookOn, KeptResponse, Label, LabelDeclaration, LinkPayload, PageHookContext,
-    ReadFailedRequests, ReadOutcomes, ReadRecords, ReadRejectedRecords, RecordHookOn,
-    RequestChange, ResponseChange, RetryFailed, Seed, StartCrawl, StaticExport,
+    Dataset, DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks,
+    EnqueueLinksByClickingElements, Export, ExportDataset, ExportStatic, HookOn, KeptResponse,
+    Label, LabelDeclaration, LinkPayload, PageHookContext, ReadFailedRequests, ReadOutcomes,
+    ReadRecords, ReadRejectedRecords, RecordHookOn, RequestChange, ResponseChange, RetryFailed,
+    Seed, StartCrawl, StaticExport,
 };
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{
@@ -129,22 +130,22 @@ pub use goodfetch_collie::{
 };
 pub use goodfetch_collie_client::{
     Answer, AriaRole, BoxError, Call, CallCancelledDetails, CancelledBy, Checkpoint, ClosedValue,
-    Connection, ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult,
+    Connection, ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult, Count,
     CreatedSchedule, DeadlineExceededDetails, DeclareEffect, DispatchDecision, DocumentOmission,
     DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus, Effect,
-    EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
+    EffectResult, ElementState, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
     HandlerlessStart, HumanPause, HumanPauseDeclinedDetails, HumanPauseResult, Identities,
     InspectRunOutcome, InspectRunsOptions, KeyValueStore, KeyValueStoreView, LayoutBlock,
-    LayoutBlockKind, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
-    MoneyError, NoTraceMark, Page, PauseResolvedBy, PauseUntil, PlannedRun, Query, RawCall,
+    LayoutBlockKind, Limits, LoadState, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex,
+    Money, MoneyError, NoTraceMark, Page, PauseResolvedBy, PauseUntil, PlannedRun, Query, RawCall,
     Response, RoleOptions, Run, RunSelection, RunTimelineParams, RunTimelineResult, RunTrace,
     RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretPlaceholder, SecretRequest,
     SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionReview, Session, Start,
     StartRunOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
     StoredBytes, TextInput, TextMatch, TextOptions, TimelineArtifact, TimelineKind, TimelineStep,
     TraceKeep, TraceSaved, TraceStepArtifact, UnsentReason, UrlMatcher, UsageKind,
-    VerifyWebhookOptions, WaitedFor, events, inspect_runs, logging, new_planned_run_id, schemars,
-    secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
+    VerifyWebhookOptions, WaitedFor, Waiter, events, inspect_runs, logging, new_planned_run_id,
+    schemars, secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::batch::{
     AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,
@@ -167,7 +168,8 @@ pub use goodfetch_protocol::foxhound::export::{
 };
 pub use goodfetch_protocol::foxhound::fetch::FetchTier;
 pub use goodfetch_protocol::foxhound::frontier::{
-    Enqueued, EnqueuedLink, EnqueuedLinks, HttpBody, HttpMethod, LinkPattern, MatchedLink,
+    AbortedDiscoveryRequest, DiscoveryClickRefusal, Enqueued, EnqueuedLink, EnqueuedLinks,
+    EnqueuedLinksByClickingElements, HttpBody, HttpMethod, LinkPattern, MatchedLink,
     NotAddedReason, PathBudget,
 };
 pub use goodfetch_protocol::foxhound::hook::CrawlHookStage;

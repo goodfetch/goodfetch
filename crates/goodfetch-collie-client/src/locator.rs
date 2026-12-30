@@ -636,4 +636,27 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn waiting_state_getters_return_calls_with_timeout_controls() {
+        type BoolCall = fn(
+            &crate::generated::handles::Locator,
+        )
+            -> crate::Call<bool, goodfetch_protocol::page::LocatorQueryParams>;
+        fn check_timeout_controls(loc: &crate::generated::handles::Locator) {
+            let _ = loc
+                .is_enabled()
+                .timeout(std::time::Duration::from_millis(100));
+            let _ = loc.is_disabled().no_timeout();
+            let _ = loc
+                .is_checked()
+                .timeout(std::time::Duration::from_millis(100));
+            let _ = loc.is_editable().no_timeout();
+        }
+        let _: BoolCall = crate::generated::handles::Locator::is_enabled;
+        let _: BoolCall = crate::generated::handles::Locator::is_disabled;
+        let _: BoolCall = crate::generated::handles::Locator::is_checked;
+        let _: BoolCall = crate::generated::handles::Locator::is_editable;
+        let _: fn(&crate::generated::handles::Locator) = check_timeout_controls;
+    }
 }

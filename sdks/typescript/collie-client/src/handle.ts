@@ -81,6 +81,29 @@ export interface HandleHost<Id, Types extends Record<keyof Types, OperationTypes
     param: string,
     listener: Listener<Payload>,
   ): Subscription;
+  /**
+   * Arms a one-shot event wait through `operation` (such as `page.on`),
+   * sending the call synchronously when invoked and cancelling it once a
+   * matching event arrives, `options.timeout` elapses, or `options.signal`
+   * aborts (ADRs 0080 and 0081).
+   */
+  waitEvent<Name extends keyof Types & string, Payload>(
+    operation: Name,
+    params: Types[Name]["params"],
+    event: string,
+    options: WaitForEventOptions<Payload> | undefined,
+    opens?: Opens<Payload>,
+  ): Promise<Payload>;
+}
+
+/** Options for `page.waitForEvent` (ADRs 0080 and 0081). */
+export interface WaitForEventOptions<Payload> {
+  /** Optional predicate; events for which it returns `false` are skipped until one matches. */
+  readonly predicate?: ((payload: Payload) => boolean | Promise<boolean>) | undefined;
+  /** How long the wait may take, in milliseconds, at least 1: left out for `timeout.wait`, `null` for none (ADR 0080). */
+  readonly timeout?: number | null | undefined;
+  /** Cancels the wait and rejects with `signal.reason` (ADR 0080). */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /**

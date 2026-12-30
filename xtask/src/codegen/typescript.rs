@@ -24,7 +24,7 @@ use goodfetch_protocol::settings::{
     FOXHOUND_ENGINE_PATH_VARIABLE, PROJECT_CONFIGURATION_FILE,
 };
 
-use super::handles::{self, Form, Handle, HandleId, Member, Overload};
+use super::handles::{self, Form, Handle, HandleId, Member, Overload, ParamInput};
 use super::layer::{Deprecation, Layer, PluginKind, PluginKindShape, Stability};
 use super::naming::{camel, pascal};
 use super::{Generated, TypesFile};
@@ -755,6 +755,10 @@ const SECRETS_MODULE: &str = "../secrets.ts";
 /// ADR 0085).
 const LOCATOR_MODULE: &str = "../locator.ts";
 
+/// The hand-written module of Collie's client package that holds the
+/// page waiters (`PageWaiters`, `urlMatcherOnWire`, `countOnWire`; ADR 0080).
+const WAITERS_MODULE: &str = "../waiters.ts";
+
 /// The type parameter of a member typed by the fields its caller declares.
 const FIELDS: &str = "Fields";
 
@@ -840,6 +844,8 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
             settings_type,
             &member.secret_params,
             &member.handle_params,
+            &member.param_inputs,
+            member.promoted_optional.as_deref(),
             &member.pause_until_params,
             overload,
         )
@@ -922,6 +928,69 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
     })
 }
 
+fn any_handle_member(handles: &[Handle<'_>], predicate: impl Fn(&Member<'_>) -> bool) -> bool {
+    handles.iter().any(|handle| {
+        handle
+            .members
+            .iter()
+            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+            .any(&predicate)
+    })
+}
+
+fn locators_import(composed_locators: bool, page_waiters: bool, has_pause_until: bool) -> String {
+    if !composed_locators {
+        return String::new();
+    }
+    let mut items = vec!["LocatorMethods"];
+    if !page_waiters {
+        items.push("PageLocators");
+    }
+    if has_pause_until {
+        items.push("pauseUntilOnWire");
+        items.push("type PauseUntilInput");
+    }
+    format!(
+        "import {{ {} }} from \"{LOCATOR_MODULE}\";\n",
+        items.join(", ")
+    )
+}
+
+fn waiters_import(handles: &[Handle<'_>], page_waiters: bool) -> String {
+    let mut items = BTreeSet::new();
+    if page_waiters {
+        items.insert("PageWaiters");
+        items.insert("type WaitForEventOptions");
+    }
+    for kind in handles
+        .iter()
+        .flat_map(|handle| {
+            handle
+                .members
+                .iter()
+                .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
+        })
+        .flat_map(|member| member.param_inputs.values().copied())
+    {
+        match kind {
+            ParamInput::UrlMatcher => {
+                items.insert("type URLMatcherInput");
+                items.insert("urlMatcherOnWire");
+            }
+            ParamInput::Count => {
+                items.insert("type CountInput");
+                items.insert("countOnWire");
+            }
+        }
+    }
+    if items.is_empty() {
+        String::new()
+    } else {
+        let names = items.into_iter().collect::<Vec<_>>().join(", ");
+        format!("import {{ {names} }} from \"{WAITERS_MODULE}\";\n")
+    }
+}
+
 /// The handles module's header and imports: the field values' types only
 /// when a member's result is typed by the fields it declares (ADR 0147),
 /// and the `events` registry only when a handle listens, with the types of
@@ -929,29 +998,16 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
 fn handles_imports(
     handles: &[Handle<'_>],
     composed_locators: bool,
+    page_waiters: bool,
     operation_types: &str,
     events: &str,
 ) -> Result<String> {
-    let typed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.typed_by.is_some())
-    });
-    let field_values = if typed {
+    let field_values = if any_handle_member(handles, |member| member.typed_by.is_some()) {
         format!("import {{ typedBy, type TypedBy }} from \"{FIELD_VALUES_MODULE}\";\n")
     } else {
         String::new()
     };
-    let timed = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| member.timeout_setting.is_some())
-    });
-    let timeout_of = if timed {
+    let timeout_of = if any_handle_member(handles, |member| member.timeout_setting.is_some()) {
         format!(", {TIMEOUT_OF}")
     } else {
         String::new()
@@ -996,36 +1052,17 @@ fn handles_imports(
     };
     let settings = settings::handles_import(handles)?;
     let response = response_import(handles);
-    let has_secrets = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.secret_params.is_empty())
-    });
-    let secrets = if has_secrets {
+    let secrets = if any_handle_member(handles, |member| !member.secret_params.is_empty()) {
         format!("import {{ SecretPlaceholder }} from \"{SECRETS_MODULE}\";\n")
     } else {
         String::new()
     };
-    let has_pause_until = handles.iter().any(|handle| {
-        handle
-            .members
-            .iter()
-            .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
-            .any(|member| !member.pause_until_params.is_empty())
-    });
-    let locators = if composed_locators && has_pause_until {
-        format!(
-            "import {{ LocatorMethods, PageLocators, pauseUntilOnWire, type PauseUntilInput }} from \"{LOCATOR_MODULE}\";\n"
-        )
-    } else if composed_locators {
-        format!("import {{ LocatorMethods, PageLocators }} from \"{LOCATOR_MODULE}\";\n")
-    } else {
-        String::new()
-    };
+    let has_pause_until =
+        any_handle_member(handles, |member| !member.pause_until_params.is_empty());
+    let locators = locators_import(composed_locators, page_waiters, has_pause_until);
+    let waiters = waiters_import(handles, page_waiters);
     Ok(format!(
-        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
+        "{HEADER}\n{field_values}import {{ defined{timeout_of}, type HandleHost{listener_types} }} from \"{HANDLE_MODULE}\";\n{locators}{waiters}{markers}import {{ Handle }} from \"{RAW_CALL_MODULE}\";\n{response}{secrets}{registry}import type {{ {operation_types} }} from \"./operations.ts\";\n{settings}import type * as types from \"./types.ts\";\n"
     ))
 }
 
@@ -1246,6 +1283,7 @@ fn builder_members(handle: &Handle<'_>) -> String {
     let mut text = String::new();
     let empty_secrets = std::collections::BTreeMap::new();
     let empty_handles = std::collections::BTreeMap::new();
+    let empty_inputs = std::collections::BTreeMap::new();
     let empty_pause_until = std::collections::BTreeSet::new();
     for builder in &handle.builders {
         let built = pascal(&builder.builds);
@@ -1259,6 +1297,8 @@ fn builder_members(handle: &Handle<'_>) -> String {
             None,
             &empty_secrets,
             &empty_handles,
+            &empty_inputs,
+            None,
             &empty_pause_until,
             Overload::Every,
         );
@@ -1289,125 +1329,189 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
     let operation_types = format!("{}OperationTypes", layer.product.name());
     let events = format!("{}Events", layer.product.name().to_lowercase());
     let composed_locators = handles::has_composed_locators(layer, handles);
-    let mut text = handles_imports(handles, composed_locators, &operation_types, &events)?;
+    let page_waiters = handles::has_page_waiters(layer, handles);
+    let mut text = handles_imports(
+        handles,
+        composed_locators,
+        page_waiters,
+        &operation_types,
+        &events,
+    )?;
     for handle in handles {
-        let class = pascal(handle.namespace);
-        let host = format!(
-            "HandleHost<types.{}, {operation_types}>",
-            handle.id.type_name
-        );
-        text.push_str(&sub_object_classes(&class, &host, handle)?);
-        let implements = if handle.closes() {
-            " implements AsyncDisposable"
-        } else {
-            ""
-        };
-        let (listened, on) = listeners::emit(&class, handle, &host, &events);
-        text.push_str(&listened);
-        let id_type = format!("types.{}", handle.id.type_name);
-        let _ = write!(
-            text,
-            "\nlet idIn{class}: (handle: {class}) => {id_type};\n\n/** @internal The ID `handle`'s calls carry, for a Product's package whose own calls name it (ADR 0093); never for programs. */\nexport function idOf{class}(handle: {class}): {id_type} {{\n  return idIn{class}(handle);\n}}\n"
-        );
-        let base = handle_base(handle.namespace, composed_locators);
-        let _ = write!(
-            text,
-            "\n/** A `{}` a program holds: the members the catalog gives it (ADR 0099). */\nexport class {class} extends {base}{implements} {{\n  static {{\n    idIn{class} = (handle) => handle.#host.id;\n  }}\n\n  readonly #host: {host};\n",
-            handle.namespace
-        );
-        let opened = handle.reads.as_ref().map(|reads| &reads.opened);
-        if let Some(opened) = opened {
-            let _ = writeln!(text, "  readonly #opened: types.{opened};");
-        }
-        text.push_str(&holders::fields(handle, &operation_types));
-        for sub_object in &handle.sub_objects {
-            let name = camel(sub_object.name);
-            text.push_str(&doc(
-                "  ",
-                &format!("Its `{name}`."),
-                sub_object.stability(),
-                None,
-            ));
-            let _ = writeln!(
-                text,
-                "  readonly {name}: {class}{};",
-                pascal(sub_object.name)
-            );
-        }
-        let opened_param = format!(
-            "{}{}",
-            opened.map_or(String::new(), |opened| format!(", opened: types.{opened}")),
-            holders::parameter(handle)
-        );
-        let _ = write!(
-            text,
-            "\n  /** @internal The engine's answer, or the handle that builds it, makes one; a program never constructs one. */\n  constructor(host: {host}{opened_param}) {{\n    super(host, {:?}, {:?}, {{ type: {:?} }});\n    this.#host = host;\n",
-            handle.namespace, handle.id.param, handle.id.type_name
-        );
-        if opened.is_some() {
-            text.push_str("    this.#opened = opened;\n");
-        }
-        text.push_str(&holders::assignment(handle));
-        for sub_object in &handle.sub_objects {
-            let _ = writeln!(
-                text,
-                "    this.{} = new {class}{}(host);",
-                camel(sub_object.name),
-                pascal(sub_object.name)
-            );
-        }
-        text.push_str("  }\n");
-        text.push_str(&holders::members(handle, &operation_types));
-        for held in &handle.members {
-            text.push('\n');
-            text.push_str(&member(held, &handle.id)?.source);
-        }
-        if let Some(explain) = handle.explains {
-            text.push('\n');
-            text.push_str(&explain_member(explain, &handle.id).source);
-        }
-        if let Some(reads) = &handle.reads {
-            for read in &reads.members {
-                text.push('\n');
-                text.push_str(&read_member(read, &reads.opened));
-            }
-        }
-        text.push_str(&on);
-        text.push_str(&builder_members(handle));
-        text.push_str(locator_base_overrides(handle.namespace, composed_locators));
-        if handle.closes() {
-            text.push_str(
-                "\n  async [Symbol.asyncDispose](): Promise<void> {\n    await this.close();\n  }\n",
-            );
-        }
-        text.push_str("}\n");
+        text.push_str(&handle_class(
+            handle,
+            &operation_types,
+            &events,
+            composed_locators,
+            page_waiters,
+        )?);
     }
     Ok(text)
 }
 
-fn handle_base(namespace: &str, composed_locators: bool) -> &'static str {
+fn handle_class(
+    handle: &Handle<'_>,
+    operation_types: &str,
+    events: &str,
+    composed_locators: bool,
+    page_waiters: bool,
+) -> Result<String> {
+    let mut text = String::new();
+    let class = pascal(handle.namespace);
+    let host = format!(
+        "HandleHost<types.{}, {operation_types}>",
+        handle.id.type_name
+    );
+    text.push_str(&sub_object_classes(&class, &host, handle)?);
+    let implements = if handle.closes() {
+        " implements AsyncDisposable"
+    } else {
+        ""
+    };
+    let (listened, on) = listeners::emit(&class, handle, &host, events);
+    text.push_str(&listened);
+    let id_type = format!("types.{}", handle.id.type_name);
+    let _ = write!(
+        text,
+        "\nlet idIn{class}: (handle: {class}) => {id_type};\n\n/** @internal The ID `handle`'s calls carry, for a Product's package whose own calls name it (ADR 0093); never for programs. */\nexport function idOf{class}(handle: {class}): {id_type} {{\n  return idIn{class}(handle);\n}}\n"
+    );
+    let base = handle_base(handle.namespace, composed_locators, page_waiters);
+    let _ = write!(
+        text,
+        "\n/** A `{}` a program holds: the members the catalog gives it (ADR 0099). */\nexport class {class} extends {base}{implements} {{\n  static {{\n    idIn{class} = (handle) => handle.#host.id;\n  }}\n\n  readonly #host: {host};\n",
+        handle.namespace
+    );
+    let opened = handle.reads.as_ref().map(|reads| &reads.opened);
+    if let Some(opened) = opened {
+        let _ = writeln!(text, "  readonly #opened: types.{opened};");
+    }
+    text.push_str(&holders::fields(handle, operation_types));
+    for sub_object in &handle.sub_objects {
+        let name = camel(sub_object.name);
+        text.push_str(&doc(
+            "  ",
+            &format!("Its `{name}`."),
+            sub_object.stability(),
+            None,
+        ));
+        let _ = writeln!(
+            text,
+            "  readonly {name}: {class}{};",
+            pascal(sub_object.name)
+        );
+    }
+    push_handle_constructor(&mut text, handle, &class, &host, opened);
+    text.push_str(&holders::members(handle, operation_types));
+    for held in &handle.members {
+        text.push('\n');
+        text.push_str(&member(held, &handle.id)?.source);
+    }
+    if let Some(explain) = handle.explains {
+        text.push('\n');
+        text.push_str(&explain_member(explain, &handle.id).source);
+    }
+    if let Some(reads) = &handle.reads {
+        for read in &reads.members {
+            text.push('\n');
+            text.push_str(&read_member(read, &reads.opened));
+        }
+    }
+    text.push_str(&on);
+    text.push_str(&builder_members(handle));
+    text.push_str(&locator_base_overrides(
+        handle,
+        composed_locators,
+        page_waiters,
+        events,
+    ));
+    if handle.closes() {
+        text.push_str(
+            "\n  async [Symbol.asyncDispose](): Promise<void> {\n    await this.close();\n  }\n",
+        );
+    }
+    text.push_str("}\n");
+    Ok(text)
+}
+
+fn push_handle_constructor(
+    text: &mut String,
+    handle: &Handle<'_>,
+    class: &str,
+    host: &str,
+    opened: Option<&String>,
+) {
+    let opened_param = format!(
+        "{}{}",
+        opened.map_or(String::new(), |opened| format!(", opened: types.{opened}")),
+        holders::parameter(handle)
+    );
+    let _ = write!(
+        text,
+        "\n  /** @internal The engine's answer, or the handle that builds it, makes one; a program never constructs one. */\n  constructor(host: {host}{opened_param}) {{\n    super(host, {:?}, {:?}, {{ type: {:?} }});\n    this.#host = host;\n",
+        handle.namespace, handle.id.param, handle.id.type_name
+    );
+    if opened.is_some() {
+        text.push_str("    this.#opened = opened;\n");
+    }
+    text.push_str(&holders::assignment(handle));
+    for sub_object in &handle.sub_objects {
+        let _ = writeln!(
+            text,
+            "    this.{} = new {class}{}(host);",
+            camel(sub_object.name),
+            pascal(sub_object.name)
+        );
+    }
+    text.push_str("  }\n");
+}
+
+fn handle_base(namespace: &str, composed_locators: bool, page_waiters: bool) -> &'static str {
     if !composed_locators {
         return "Handle";
     }
     match namespace {
+        "page" if page_waiters => "PageWaiters",
         "page" => "PageLocators",
         "locator" => "LocatorMethods",
         _ => "Handle",
     }
 }
 
-fn locator_base_overrides(namespace: &str, composed_locators: bool) -> &'static str {
+fn locator_base_overrides(
+    handle: &Handle<'_>,
+    composed_locators: bool,
+    page_waiters: bool,
+    registry: &str,
+) -> String {
     if !composed_locators {
-        return "";
+        return String::new();
     }
-    match namespace {
+    match handle.namespace {
         "page" => {
-            "\n  protected override pageId(): types.PageId {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n"
+            let mut text = String::from(
+                "\n  protected override pageId(): types.PageId {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n",
+            );
+            if page_waiters && let Some(listener) = &handle.listener {
+                let opens = if listener.opens() {
+                    ", PAGE_EVENTS_OPENS[event]"
+                } else {
+                    ""
+                };
+                let _ = write!(
+                    text,
+                    "\n  protected override waitForPageEvent<Name extends keyof PageEvents>(event: Name, options: WaitForEventOptions<PageEvents[Name]> | undefined): Promise<PageEvents[Name]> {{\n{}    const listened = PAGE_EVENTS[event];\n    warnEntry({registry}, `page.${{listened}}`);\n    return this.#host.waitEvent({:?}, {{ {}: this.#host.id, {}: listened }}, `page.${{listened}}`, options{opens});\n  }}\n",
+                    warnings(listener.operation),
+                    listener.operation.name,
+                    camel(&handle.id.param),
+                    camel(&listener.param),
+                );
+            }
+            text
         }
-        "locator" => {
-            "\n  protected override locatorId(): types.Locator {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n\n  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {\n    return this.count(options);\n  }\n"
-        }
-        _ => "",
+        "locator" => String::from(
+            "\n  protected override locatorId(): types.Locator {\n    return this.#host.id;\n  }\n\n  protected override makeLocator(value: types.Locator): Locator {\n    return new Locator(this.#host.child<types.Locator>(value));\n  }\n\n  protected override countMatches(options?: { readonly signal?: AbortSignal | undefined }): Promise<number> {\n    return this.count(options);\n  }\n",
+        ),
+        _ => String::new(),
     }
 }
 

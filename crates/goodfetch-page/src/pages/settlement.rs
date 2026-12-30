@@ -316,6 +316,7 @@ impl Pages {
                 SettlementMode::Full => ConsentDetection::Enabled,
                 SettlementMode::PostPauseNoLadders => ConsentDetection::Off,
             };
+            let blocked_since = doc.unsent_requested.is_none().then_some(doc.blocked_before);
             let (mut block, mut consent_observed, mut read) = self
                 .detect_navigation_with(
                     ctx.page,
@@ -324,6 +325,7 @@ impl Pages {
                     doc.loader.as_deref(),
                     doc.read_encoding,
                     consent_detection,
+                    blocked_since,
                     &doc.consent_deadline,
                 )
                 .await?;
@@ -338,10 +340,14 @@ impl Pages {
                     )
                     .await;
             }
-            let touched = ctx.page.owner.filter_lists_blocked() > doc.blocked_before;
+            let blocked_requests =
+                navigation_list_blocks(ctx.page, &mut read, block.is_some(), blocked_since);
+            let touched = !blocked_requests.is_empty();
 
             if let Some(block) = block {
-                return self.settle_blocked_document(ctx, doc, block, touched).await;
+                return self
+                    .settle_blocked_document(ctx, doc, block, blocked_requests)
+                    .await;
             }
 
             let judged = recovery::judge_with_read(&judging, &doc.response, read).await;
@@ -357,16 +363,11 @@ impl Pages {
         ctx: SettlementContext<'_>,
         doc: SettlementDocument<'_>,
         block: Block,
-        touched: bool,
+        blocked_requests: Vec<crate::interception::ListBlockedRequest>,
     ) -> Result<Navigated, CallError> {
         let check_lease_before_commit = doc.unsent_requested.is_some();
-        stop_wall_refetch_on_block(
-            ctx.page,
-            ctx.page_id,
-            &doc.response.url,
-            block.cause.as_str(),
-        )
-        .await;
+        stop_wall_refetch_on_block(ctx.page, ctx.page_id, &doc.response, block.cause.as_str())
+            .await;
         if ctx.mode == SettlementMode::PostPauseNoLadders || !block.checks_the_browser() {
             ctx.page.owner.discard_cached_navigation();
             ctx.page.owner.advance_lists_blocked_watermark();
@@ -375,7 +376,7 @@ impl Pages {
         let initial = challenge_ladder::ChallengeInitial {
             response: doc.response,
             block,
-            touched,
+            blocked_requests,
         };
         let form = ctx.context.map_or(Form::Catalog, CallContext::form);
         let (navigated, consent_observed) = Box::pin(self.run_challenge_ladder(
@@ -652,18 +653,38 @@ async fn dispatch_nav_hook(
     Ok(())
 }
 
-/// Ends Wall refetching for `url`'s domain when this Session previously
-/// cleared site data for that domain and later hit any Block cause or
-/// Challenge (ADR 0052:91-94).
-async fn stop_wall_refetch_on_block(page: &OpenPage, page_id: &PageId, url: &str, cause: &str) {
-    let Some(domain) = crate::interception::domain_key(url) else {
-        return;
-    };
-    if page.run.walls.session_cleared(&page.session, &domain) && !page.run.walls.is_stopped(&domain)
-    {
-        crate::walls::record_refetch_stop(&page.run, &page.session, page_id, url, &domain, cause)
-            .await;
+fn navigation_list_blocks(
+    page: &OpenPage,
+    read: &mut recovery::NavigationRead,
+    blocked: bool,
+    blocked_since: Option<u64>,
+) -> Vec<crate::interception::ListBlockedRequest> {
+    let from_read = read.take_list_blocks();
+    if from_read.is_empty() && blocked {
+        page.owner.document_list_blocks(blocked_since)
+    } else {
+        from_read
     }
+}
+
+/// Ends Wall refetching for any cleared domain across `response.url` and its
+/// `response.redirect_chain` hops when this Session previously cleared site
+/// data for that domain and later hit any Block cause or Challenge
+/// (ADR 0052:91-94; #1071).
+pub(super) async fn stop_wall_refetch_on_block(
+    page: &OpenPage,
+    page_id: &PageId,
+    response: &PageResponse,
+    cause: &str,
+) {
+    crate::walls::stop_refetch_if_session_cleared(
+        &page.run,
+        &page.session,
+        page_id,
+        response,
+        cause,
+    )
+    .await;
 }
 
 /// Records Filter-list blocking and scriptlet Provenance for `navigated`.

@@ -4,12 +4,13 @@
 use goodfetch_engine::CallContext;
 use goodfetch_engine::audit::Origin;
 use goodfetch_protocol::audit::{Actor, LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
-use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::lend::{AttachCutReason, CdpEndpointId};
+use goodfetch_protocol::page::{PageId, SessionId};
 use serde_json::json;
 
 use crate::approvals::record_login_audit;
-use crate::sessions::OpenPage;
+use crate::sessions::{LendRestorationOutcome, OpenPage};
+use crate::trace;
 
 pub(super) async fn record_open_in_run_state(
     page: &OpenPage,
@@ -129,4 +130,82 @@ pub(super) async fn record_lend_end_audit(
         .audit()
         .record(&origin, &LENT_PAGE_ENDED, details, page.clock.timestamp())
         .await;
+}
+
+pub(super) async fn record_lent_page_ended(
+    run_trace: &goodfetch_engine::run_trace::RunTrace,
+    page_id: &PageId,
+    session_id: &SessionId,
+    cdp_endpoint_id: &CdpEndpointId,
+    work_item_id: Option<&str>,
+    reason: AttachCutReason,
+    outcome: &LendRestorationOutcome,
+) {
+    let entry = match outcome {
+        LendRestorationOutcome::Restored => json!({
+            "action": "lent_page_ended",
+            "page_id": page_id,
+            "session_id": session_id,
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "work_item_id": work_item_id,
+            "reason": reason.as_str(),
+            "reapplied": true,
+            "restoration": "succeeded",
+            "quarantined": false,
+        }),
+        LendRestorationOutcome::Failed { scope, error } => json!({
+            "action": "lent_page_ended",
+            "page_id": page_id,
+            "session_id": session_id,
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "work_item_id": work_item_id,
+            "reason": reason.as_str(),
+            "reapplied": false,
+            "restoration": "failed",
+            "restoration_scope": scope.as_str(),
+            "quarantined": outcome.session_quarantined(),
+            "page_quarantined": outcome.page_quarantined(),
+            "error": error,
+        }),
+        LendRestorationOutcome::Cancelled { scope } => json!({
+            "action": "lent_page_ended",
+            "page_id": page_id,
+            "session_id": session_id,
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "work_item_id": work_item_id,
+            "reason": reason.as_str(),
+            "reapplied": false,
+            "restoration": "cancelled",
+            "restoration_scope": scope.as_str(),
+            "quarantined": outcome.session_quarantined(),
+            "page_quarantined": outcome.page_quarantined(),
+        }),
+    };
+    trace::provenance(run_trace, entry).await;
+}
+
+pub(super) async fn record_lend_opened(
+    context: &CallContext,
+    page: &OpenPage,
+    page_id: &PageId,
+    cdp_endpoint_id: &CdpEndpointId,
+    work_item_id: Option<&str>,
+    record_open_row: bool,
+) {
+    if record_open_row {
+        record_open_in_run_state(page, cdp_endpoint_id, page_id, work_item_id).await;
+    }
+    record_lend_audit(context, page, page_id, cdp_endpoint_id, work_item_id).await;
+    trace::provenance(
+        &page.run.trace,
+        json!({
+            "action": "lent_page_attached",
+            "unguarded": true,
+            "page_id": page_id,
+            "session_id": page.session,
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "work_item_id": work_item_id,
+        }),
+    )
+    .await;
 }

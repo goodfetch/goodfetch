@@ -33,9 +33,7 @@ use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::robots_txt::{self, Answer, Fetched, Judgment, NotRead, RobotsTxt};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_protocol::page::{PageId, SessionId};
-use goodfetch_protocol::site_preferences::{
-    SITE_PREFERENCES_PURPOSE, SITE_PREFERENCES_READ_ROBOTS_TXT_FOR_NAVIGATION,
-};
+use goodfetch_protocol::site_preferences::SITE_PREFERENCES_READ_ROBOTS_TXT_FOR_NAVIGATION;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use url::Url;
@@ -64,9 +62,6 @@ pub(super) struct Reader {
     value: PageValue,
     run: Arc<BrowserRun>,
     tasks: RunIdentity,
-    /// The Run's declared `site_preferences.purpose`, read once from the Run's
-    /// resolved settings (ADR 0016, ADR 0140).
-    purpose: Arc<str>,
 }
 
 impl OnDocument for Reader {
@@ -95,13 +90,6 @@ impl Reader {
                 .resolved()
                 .get::<bool>(&SITE_PREFERENCES_READ_ROBOTS_TXT_FOR_NAVIGATION)
         });
-        let purpose: Arc<str> = run
-            .identity
-            .settings()
-            .map_or("search", |settings| {
-                settings.resolved().get::<&str>(&SITE_PREFERENCES_PURPOSE)
-            })
-            .into();
         (reads && value.gate().is_none()).then(|| Self {
             open,
             page_id,
@@ -109,7 +97,6 @@ impl Reader {
             value: value.clone(),
             run: Arc::clone(run),
             tasks: tasks.clone(),
-            purpose,
         })
     }
 
@@ -144,7 +131,7 @@ impl Reader {
             session: &self.session,
             url: &url,
             location: &location,
-            purpose: &self.purpose,
+            purpose: self.run.purpose.as_str(),
         };
         trace::provenance(&self.run.trace, reading.entry(&fetched)).await;
     }

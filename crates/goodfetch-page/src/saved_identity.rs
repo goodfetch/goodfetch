@@ -17,7 +17,8 @@ use goodfetch_engine::run::session_source_policy;
 use goodfetch_engine::run_key::KeyError;
 use goodfetch_engine::run_state::RunStateError;
 use goodfetch_engine::saved_identities::{
-    LoadedSavedIdentity, NewSavedIdentity, SAVED_IDENTITY_STORE, SavedIdentityNarrowing, StoreError,
+    LoadedSavedIdentity, NewSavedIdentity, SAVED_IDENTITY_STORE, SavedIdentityNarrowing,
+    SavedIdentityPin, StoreError, record_expired_deletions,
 };
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::session_bundle::{EXPORT_WORK_FACTOR, IMPORT_LIMITS, PublicKey};
@@ -79,6 +80,9 @@ pub(crate) struct LoadedForSession {
     pub(crate) machine_binding: Option<String>,
     pub(crate) was_lent: bool,
     pub(crate) carried: Carried,
+    /// Active-use pin acquired atomically when the identity was loaded for
+    /// Session reuse and transferred into the [`Session`] on construction.
+    pub(crate) pin: crate::sync::Mutex<Option<SavedIdentityPin>>,
 }
 
 impl fmt::Debug for LoadedForSession {
@@ -255,31 +259,8 @@ pub(crate) async fn audit(
 /// Records `saved_identity_deleted` (`reason: "expired"`) for every identity
 /// expired during a store read/list.
 pub(crate) async fn audit_expired(context: &CallContext, expired: &[String]) {
-    if expired.is_empty() {
-        return;
-    }
-    let origin = Origin {
-        actor: Actor::Engine,
-        surface: None,
-        layer: None,
-        run_id: None,
-    };
     let now = context.engine().clock().timestamp();
-    for name in expired {
-        if let Err(error) = context
-            .engine()
-            .audit()
-            .record(
-                &origin,
-                &SAVED_IDENTITY_DELETED,
-                json!({ "name": name, "reason": "expired" }),
-                now,
-            )
-            .await
-        {
-            tracing::warn!(%error, name, "could not audit expired Saved identity");
-        }
-    }
+    record_expired_deletions(context.engine().audit(), expired, now).await;
 }
 
 /// Refuses reusing a Saved identity under a different Access mode (ADR 0035).
@@ -332,7 +313,8 @@ pub(crate) async fn check_machine_binding(
 }
 
 /// Loads and decrypts `name` from the per-major Saved identity store for
-/// Session reuse, touching `last_used_at` and pruning expired entries.
+/// Session reuse, touching `last_used_at`, pruning expired entries, and
+/// atomically acquiring an active-use [`SavedIdentityPin`].
 pub(crate) async fn load_for_session(
     name: &str,
     run_id: &RunId,
@@ -341,14 +323,14 @@ pub(crate) async fn load_for_session(
     let name = validate_name(name)?;
     let now = SystemTime::from(context.engine().clock().timestamp());
     let max_unused_age = context.runs().saved_identity_max_unused_age().await;
-    let (sealed, expired) = context
+    let (loaded_pair, expired) = context
         .engine()
         .saved_identities()
-        .load_sealed(name.clone(), now, max_unused_age, true)
+        .load_sealed_for_session(name.clone(), now, max_unused_age)
         .await
         .map_err(|error| store_error(&error))?;
     audit_expired(context, &expired).await;
-    let sealed = sealed.ok_or_else(|| not_found(&name))?;
+    let (sealed, pin) = loaded_pair.ok_or_else(|| not_found(&name))?;
     let key_reference = sealed.key_reference.clone();
     let kek = context
         .runs()
@@ -377,6 +359,7 @@ pub(crate) async fn load_for_session(
         machine_binding: loaded.machine_binding,
         was_lent: loaded.info.was_lent,
         carried,
+        pin: crate::sync::Mutex::new(Some(pin)),
     })
 }
 

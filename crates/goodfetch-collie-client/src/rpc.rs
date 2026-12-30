@@ -27,6 +27,7 @@
 
 mod admission;
 mod again;
+mod sender;
 #[cfg(test)]
 mod tests;
 mod wire_types;
@@ -37,8 +38,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use goodfetch_protocol::connection::{CANCEL, EngineExitedDetails, EngineInstance};
-use goodfetch_protocol::events::{CREDIT, CreditParams};
-use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId, Version};
+use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId};
 use goodfetch_protocol::log::LOG;
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_rpc_client::call_bounds::CallBounds;
@@ -66,12 +66,14 @@ use crate::handler::Streams;
 use crate::logging;
 use crate::opening_process::OpeningProcess;
 use crate::relink::Relinking;
-use crate::trace_context::{self, TraceContext, TraceContextSource};
+use crate::sync::Mutex;
+use crate::trace_context::TraceContextSource;
 use crate::transport::{Exit, Link};
 
 pub use self::admission::DispatchEvidence;
-use self::admission::{Admission, Commands, Frames, Inbox, Permit, Ticket};
+use self::admission::{Admission, Frames, Inbox, Permit, Ticket};
 use self::again::{Again, Ended};
+pub(crate) use self::sender::Sender;
 use self::wire_types::encode_notification;
 pub(crate) use self::wire_types::{CallFailure, CallId, Heard, Outgoing, OutgoingParams};
 
@@ -100,152 +102,6 @@ enum Command {
     /// Ends the Connection: no more calls, the output closed, every call
     /// in flight or queued failed as cancelled by the close.
     Close,
-}
-
-/// The handle every call goes through: cheap to clone, `Send + Sync`.
-#[derive(Clone, Debug)]
-pub(crate) struct Sender {
-    commands: Arc<Commands>,
-    opener: OpeningProcess,
-    /// What reads the Trace context each call carries, when the SDK has
-    /// one (ADR 0132).
-    trace_context_source: Option<Arc<dyn TraceContextSource>>,
-}
-
-impl Sender {
-    /// The calling thread's Trace context, which a call reads as it
-    /// becomes a future, on the thread that makes it, or a blocking call's
-    /// caller's (ADR 0132).
-    pub(crate) fn trace_context(&self) -> Option<TraceContext> {
-        trace_context::current(self.trace_context_source.as_deref())
-    }
-
-    /// `connection_forked` unless the calling process opened the
-    /// Connection.
-    pub(crate) fn ensure_opener(&self) -> Result<(), Error> {
-        self.opener.ensure_current()
-    }
-
-    /// Whether the calling process opened the Connection.
-    pub(crate) fn in_opener(&self) -> bool {
-        self.opener.is_current()
-    }
-
-    /// Sends `call`; its reply fails as the Connection ended once it has.
-    pub(crate) fn call(&self, call: Outgoing) {
-        self.send_call(call, None, false);
-    }
-
-    /// A stream or a save can be dropped before it hears its sent id.
-    pub(crate) fn stream(&self, call: Outgoing) -> CallId {
-        self.send_call(call, None, true)
-    }
-
-    /// Sends the streaming call `call` and grants it `credits` with
-    /// `$/credit` right after it, before any message sent after this one,
-    /// whose caller cannot wait to hear its id first. Its caller cancels it
-    /// with [`Sender::cancel_call`], even when it stopped listening before
-    /// it was sent.
-    pub(crate) fn call_granting(&self, call: Outgoing, credits: u32) -> CallId {
-        self.send_call(call, Some(credits), true)
-    }
-
-    /// Sends `call` and notes its id, so that its caller, who cannot wait
-    /// to hear it, cancels it with [`Sender::cancel_call`] once it stops
-    /// waiting for its reply: queued, it is never sent, and sent, it gets
-    /// `$/cancel` when `engine_cancels`, as the catalog says of its
-    /// operation (ADR 0080).
-    pub(crate) fn call_noted(&self, call: Outgoing, engine_cancels: bool) -> CallId {
-        self.send_call(call, None, engine_cancels)
-    }
-
-    fn send_call(&self, call: Outgoing, credits: Option<u32>, engine_cancels: bool) -> CallId {
-        if let Err(forked) = self.ensure_opener() {
-            return call.refuse(forked);
-        }
-        self.commands.submit(call, credits, engine_cancels)
-    }
-
-    /// Grants the streaming call `id` `credits` more items with
-    /// `$/credit`.
-    pub(crate) fn credit(&self, id: i64, credits: u32) {
-        self.notification(&goodfetch_rpc_client::wire::credit_notification(
-            id, credits,
-        ));
-    }
-
-    /// Sends a JSON-RPC notification of `method` with `params`.
-    pub(crate) fn notify(&self, method: &str, params: Value) {
-        self.notification(&Notification {
-            jsonrpc: Version,
-            method: method.to_owned(),
-            params: Some(params),
-        });
-    }
-
-    fn notification(&self, notification: &Notification) {
-        if !self.in_opener() {
-            return;
-        }
-        let Some(line) = encode_notification(notification) else {
-            return;
-        };
-        let params = notification.params.as_ref();
-        let credits = if notification.method == CREDIT {
-            params
-                .and_then(|params| CreditParams::deserialize(params).ok())
-                .map(|credit| credit.credits)
-        } else {
-            None
-        };
-        self.commands.notify(line, named(params), credits);
-    }
-
-    /// Cancels the call `call`, made before this, whether or not its id
-    /// was heard yet: one still queued is never sent, and one sent gets
-    /// `$/cancel`, when the engine cancels it, after it and before anything
-    /// sent after this; one no longer waiting for its reply (answered, or
-    /// failed by the Connection) is not cancelled.
-    pub(crate) fn cancel_call(&self, call: &CallId) {
-        if self.in_opener()
-            && let Some(ticket) = call.0
-        {
-            self.commands.cancel(ticket);
-        }
-    }
-
-    /// Configures the Connection with the cap on calls in flight and resolved
-    /// `timeout.*` settings the engine's `hello` answered, before any call
-    /// but `hello` is made.
-    pub(crate) fn greeted(&self, cap: Option<NonZeroU64>, timeouts: Vec<SettingLimit>) {
-        self.hand(Command::Greeted { cap, timeouts });
-    }
-
-    /// Reaches the engine again as `relinking` says whenever the link
-    /// drops from now on, sending again the calls made from now on that
-    /// [`crate::relink::resend`] lets it, before any call but `hello` is made;
-    /// `instance` is the one `hello` answered.
-    pub(crate) fn relink_with(&self, relinking: Relinking, instance: EngineInstance) {
-        self.hand(Command::Relink(Arc::new(relinking), instance));
-    }
-
-    /// Ends the Connection without waiting.
-    pub(crate) fn close(&self) {
-        self.hand(Command::Close);
-    }
-
-    /// Whether the Connection's admission state has already been closed.
-    pub(crate) fn is_closed(&self) -> bool {
-        self.commands.is_closed()
-    }
-
-    /// Hands `command` to the Connection's tasks, unless they ended or the
-    /// calling process is not the opener, where they never run.
-    fn hand(&self, command: Command) {
-        if self.in_opener() {
-            self.commands.hand(command);
-        }
-    }
 }
 
 /// Starts the Connection's tasks over `link` on `runtime`, tracked by
@@ -287,24 +143,25 @@ pub(crate) fn start_from_id(
     let ended = Arc::new(OnceLock::new());
     let admission = Admission::new_with_last_id(bounds, &queue, last_id);
     let (commands, commands_in) = admission.mailbox(Arc::clone(&ended), runtime.clone());
-    let calls = Calls::new(queue, admission);
+    let timeouts = Arc::new(Mutex::new(BTreeMap::new()));
     let ending = Ending { exit, ended };
     logging::spawn_under_opener(
         correlate(
             Input::new(reader, writing),
             commands_in,
-            calls,
+            Calls::new(queue, admission).with_shared_timeouts(Arc::clone(&timeouts)),
             streams,
             ending,
         ),
         runtime,
         tracker,
     );
-    Sender {
-        commands: Arc::new(commands),
-        opener: OpeningProcess::current(),
+    Sender::new(
+        Arc::new(commands),
+        OpeningProcess::current(),
         trace_context_source,
-    }
+        timeouts,
+    )
 }
 
 /// What the correlating task learns, and tells every handle, of how the
@@ -379,6 +236,9 @@ struct Calls {
     /// The calls queued behind the cap, in order of admission.
     queued: BTreeMap<Ticket, Held>,
     deadlines: Deadlines<Ticket>,
+    /// Shared view of resolved `hello.timeouts`, updated on initial greeting
+    /// and on relink so waiters read the latest `timeout.wait` setting.
+    shared_timeouts: Arc<Mutex<BTreeMap<String, SettingLimit>>>,
     /// How it reaches the engine again once the link drops, if it does.
     relinking: Option<Arc<Relinking>>,
     /// The engine instance the last `hello` answered.
@@ -394,9 +254,18 @@ impl Calls {
             pending: BTreeMap::new(),
             queued: BTreeMap::new(),
             deadlines: Deadlines::new(),
+            shared_timeouts: Arc::new(Mutex::new(BTreeMap::new())),
             relinking: None,
             instance: None,
         }
+    }
+
+    fn with_shared_timeouts(
+        mut self,
+        shared_timeouts: Arc<Mutex<BTreeMap<String, SettingLimit>>>,
+    ) -> Self {
+        self.shared_timeouts = shared_timeouts;
+        self
     }
 
     /// Acts on `command`: false once the Connection is to end.

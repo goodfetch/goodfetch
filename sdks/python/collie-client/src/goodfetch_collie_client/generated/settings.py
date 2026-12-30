@@ -1569,6 +1569,16 @@ class SessionSourceCDPURL(TypedDict):
     """The address."""
 
 
+class ConnectionSessionWarmUpSettings(TypedDict):
+    """The `session.warm_up` settings of `Settings`."""
+
+    urls: NotRequired[list[str]]
+    """URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+
+    `session.warm_up.urls`.
+    """
+
+
 class ConnectionSessionSettings(TypedDict):
     """The `session` settings of `Settings`."""
 
@@ -1591,6 +1601,8 @@ class ConnectionSessionSettings(TypedDict):
 
     `session.source`.
     """
+
+    warm_up: NotRequired[ConnectionSessionWarmUpSettings]
 
 
 class ConnectionSitePreferencesSettings(TypedDict):
@@ -2911,6 +2923,16 @@ class RunSessionRecoverySettings(TypedDict):
     """
 
 
+class RunSessionWarmUpSettings(TypedDict):
+    """The `session.warm_up` settings of `RunSettings`."""
+
+    urls: NotRequired[list[str]]
+    """URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+
+    `session.warm_up.urls`.
+    """
+
+
 class RunSessionSettings(TypedDict):
     """The `session` settings of `RunSettings`."""
 
@@ -2933,6 +2955,8 @@ class RunSessionSettings(TypedDict):
 
     `session.source`.
     """
+
+    warm_up: NotRequired[RunSessionWarmUpSettings]
 
 
 class RunSitePreferencesSettings(TypedDict):
@@ -3581,6 +3605,16 @@ class SessionSessionRecoverySettings(TypedDict):
     """
 
 
+class SessionSessionWarmUpSettings(TypedDict):
+    """The `session.warm_up` settings of `SessionSettings`."""
+
+    urls: NotRequired[list[str]]
+    """URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+
+    `session.warm_up.urls`.
+    """
+
+
 class SessionSessionSettings(TypedDict):
     """The `session` settings of `SessionSettings`."""
 
@@ -3597,6 +3631,8 @@ class SessionSessionSettings(TypedDict):
     """
 
     recovery: NotRequired[SessionSessionRecoverySettings]
+
+    warm_up: NotRequired[SessionSessionWarmUpSettings]
 
 
 class SessionStealthIdentitySettings(TypedDict):

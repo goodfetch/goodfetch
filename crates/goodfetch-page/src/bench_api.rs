@@ -359,8 +359,8 @@ pub async fn intercept(count: usize, blocking: &Blocking) -> usize {
                         sent(&connection, &command.into_params()).await;
                         sent_on += 1;
                     }
-                    Ok(steps::Sent::StandIn(stand_in)) => {
-                        sent(&connection, &stand_in.into_params()).await;
+                    Ok(steps::Sent::StandIn { fulfill, .. }) => {
+                        sent(&connection, &fulfill.into_params()).await;
                     }
                     Err(_) => {
                         let failed = fetch::FailRequestParams {

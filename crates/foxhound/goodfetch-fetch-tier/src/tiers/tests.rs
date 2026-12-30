@@ -123,7 +123,7 @@ fn raw_header(raw: &str, name: &str) -> Option<String> {
 
 /// Builds a minimal [`super::HttpTier`] against loopback with a browser
 /// transport identity for Session-level locale/header tests.
-fn loopback_browser_run_tier(
+pub(in crate::tiers) fn loopback_browser_run_tier(
     resolved: &goodfetch_engine::settings::Resolved,
 ) -> (super::HttpTier, crate::driver::FetchBounds) {
     use goodfetch_engine::browser_cache::BuildPlatform;
@@ -498,12 +498,13 @@ fn build_live_engine(
 fn test_live_dependencies(
     env: &goodfetch_test_support::TestEnv,
     environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    clock: Clock,
 ) -> goodfetch_engine::Dependencies {
     goodfetch_engine::Dependencies {
         environment,
         keychain: goodfetch_engine::secrets::Keychain::absent(),
         home: goodfetch_engine::home::Home::new(env.home().to_path_buf()),
-        clock: Clock::system(),
+        clock,
         entropy: goodfetch_engine::entropy::Entropy::seeded(1),
         blocking: goodfetch_engine::tasks::BlockingPolicy::Inline,
         run_state_location: goodfetch_engine::home::RunStateLocation::PerMajor,
@@ -513,8 +514,16 @@ fn test_live_dependencies(
 }
 
 impl LiveRun {
-    async fn start() -> Self {
-        Self::start_with_options(None, None, std::collections::BTreeMap::new(), None, None).await
+    pub(in crate::tiers) async fn start() -> Self {
+        Self::start_with_options(
+            None,
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            Clock::system(),
+        )
+        .await
     }
 
     async fn start_with_tiers(tiers: super::FetchTiers) -> Self {
@@ -524,6 +533,7 @@ impl LiveRun {
             std::collections::BTreeMap::new(),
             None,
             Some(tiers),
+            Clock::system(),
         )
         .await
     }
@@ -535,6 +545,7 @@ impl LiveRun {
             std::collections::BTreeMap::new(),
             None,
             None,
+            Clock::system(),
         )
         .await
     }
@@ -544,7 +555,23 @@ impl LiveRun {
         environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
         operator_policy: Option<&str>,
     ) -> Self {
-        Self::start_with_options(crawl_settings, None, environment, operator_policy, None).await
+        Self::start_with_options(
+            crawl_settings,
+            None,
+            environment,
+            operator_policy,
+            None,
+            Clock::system(),
+        )
+        .await
+    }
+
+    async fn start_with_clock_and_env(
+        crawl_settings: Option<serde_json::Value>,
+        environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        clock: Clock,
+    ) -> Self {
+        Self::start_with_options(crawl_settings, None, environment, None, None, clock).await
     }
 
     async fn start_with_recording(recording: serde_json::Value) -> Self {
@@ -554,6 +581,7 @@ impl LiveRun {
             std::collections::BTreeMap::new(),
             None,
             None,
+            Clock::system(),
         )
         .await
     }
@@ -588,6 +616,7 @@ impl LiveRun {
         environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
         operator_policy: Option<&str>,
         tiers: Option<super::FetchTiers>,
+        clock: Clock,
     ) -> Self {
         use goodfetch_engine::transport::{self, Network};
         use serde_json::json;
@@ -605,7 +634,7 @@ impl LiveRun {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
         let engine = build_live_engine(slot, tiers);
-        let dependencies = test_live_dependencies(&env, environment);
+        let dependencies = test_live_dependencies(&env, environment, clock);
         let (network, dialer) = transport::in_memory();
         let server = tokio::spawn(async move {
             engine
@@ -667,6 +696,23 @@ impl LiveRun {
             next_id: 10,
             server,
         }
+    }
+
+    pub(in crate::tiers) async fn http_tier(
+        &self,
+        transport: Arc<dyn crate::driver::Transport>,
+    ) -> crate::tiers::HttpTier {
+        let settings = self.browser.identity.settings().unwrap().resolved();
+        crate::tiers::HttpTier::build(
+            None,
+            Some(&transport),
+            &self.browser,
+            &self.context,
+            settings,
+            None,
+        )
+        .await
+        .expect("test HttpTier builds")
     }
 
     pub(in crate::tiers) async fn finish(mut self) {
@@ -748,7 +794,7 @@ async fn capture_run_parts(
     let admission = context
         .runs()
         .open_admission(
-            (&parts.state, Clock::system()),
+            (&parts.state, parts.identity.clock()),
             &parts.entropy,
             &parts.politeness,
             &resolved,
@@ -1036,7 +1082,7 @@ async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
     );
 }
 
-fn test_run_hand_over(
+pub(in crate::tiers) fn test_run_hand_over(
     live: &LiveRun,
 ) -> (
     Arc<crate::gate::RunHandOver>,
@@ -1102,7 +1148,7 @@ fn hand_over_with(
     Arc::new(crate::gate::HandOver::new(inputs))
 }
 
-fn test_hand_over(
+pub(in crate::tiers) fn test_hand_over(
     of_run: &Arc<crate::gate::RunHandOver>,
     second_copies: &goodfetch_engine::admission::SecondCopies,
     crawl_request: &str,
@@ -6297,8 +6343,84 @@ fn strict_http_rejects_label_conflicts_and_accepts_cookie_header_source() {
         super::FetchTiers::check(&with_cookies, &empty_labels, &live.context)
             .expect("strict_http with consent.handling=off and cookie_header must succeed");
 
+        let identified_run = resolve_foxhound_run(&json!({
+            "browser": { "access_mode": "identified" },
+            "identified": {
+                "signing_key": "env:TEST_SIGNING_KEY",
+                "signature_agent": "https://bot.example",
+            }
+        }));
+        let label_state_file =
+            goodfetch_protocol::settings::session_source::SessionSource::StateFile {
+                path: Some("/tmp/state.json".into()),
+                upload: None,
+                domains: Some(vec!["shop.test".to_owned()]),
+                format: None,
+                key: None,
+            };
+        let err = super::FetchTiers::check_with_label_sources(
+            &identified_run,
+            &empty_labels,
+            &[label_state_file],
+            &live.context,
+        )
+        .expect_err("identified Run with Label state_file source must fail at start");
+        assert_eq!(err.code(), "setting_not_applicable", "{err}");
+
         live.finish().await;
     });
+}
+
+/// Forcing `fetch.tier: "light_browser"` on a Run whose Session pool holds a
+/// `session.source` or `session.pool.sources` (such as a direct-egress Saved
+/// identity) is refused with `setting_not_applicable` naming `fetch.tier`,
+/// whereas `fetch.tier: "auto"` with `fetch.light_browser: true` stays allowed
+/// so non-login Labels can still use Lightpanda while login pools skip it
+/// (ADRs 0020, 0035 and 0056; #1194).
+///
+/// Covers: `story:8-236`, `setting:fetch.tier`, `setting:fetch.light_browser`, `setting:session.source`, `setting:session.pool.sources`, `error:setting_not_applicable`
+#[test]
+fn forced_light_browser_refused_on_run_login_sources_while_auto_is_allowed() {
+    use serde_json::json;
+
+    let empty_labels = crate::choice::LabelSettings::default();
+    let saved = json!({ "kind": "saved_identity", "name": "alice-light" });
+
+    let forced_with_source = resolve_foxhound_run(&json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "session": { "source": saved }
+    }));
+    let err = super::FetchTiers::check_without_context(&forced_with_source, &empty_labels)
+        .expect_err("forced light_browser with Run session.source must be refused");
+    assert_eq!(err.code(), "setting_not_applicable", "{err}");
+    assert_eq!(
+        err.details(),
+        json!({
+            "key": "fetch.tier",
+            "layer": "run",
+            "fix": "`fetch.tier: browser` or `fetch.tier: auto`"
+        })
+        .as_object()
+    );
+
+    let forced_with_pool_sources = resolve_foxhound_run(&json!({
+        "fetch": { "tier": "light_browser", "light_browser": true },
+        "session": { "pool": { "sources": [saved] } }
+    }));
+    let err = super::FetchTiers::check_without_context(&forced_with_pool_sources, &empty_labels)
+        .expect_err("forced light_browser with Run session.pool.sources must be refused");
+    assert_eq!(err.code(), "setting_not_applicable", "{err}");
+    assert_eq!(
+        err.details().and_then(|d| d.get("key")),
+        Some(&json!("fetch.tier"))
+    );
+
+    let auto_with_source = resolve_foxhound_run(&json!({
+        "fetch": { "tier": "auto", "light_browser": true },
+        "session": { "source": saved }
+    }));
+    super::FetchTiers::check_without_context(&auto_with_source, &empty_labels)
+        .expect("auto with fetch.light_browser: true and direct-egress Saved identity must pass start checks");
 }
 
 /// `HttpTier::build` skips `BrowserPages::document_request` (zero `--version`
@@ -6700,6 +6822,330 @@ fn frame_locators_never_fall_back_to_main_document_in_links_or_http_waits() {
     });
 }
 
+/// HTTP-tier `locator.wait_for` with `ElementState::Enabled` resolves at once
+/// when static markup proves the unique matched element (following `<label>`)
+/// is enabled, and refuses (`browser_required` on this forced tier)
+/// when disabled, `aria-disabled="true"`, absent, or frame-scoped.
+#[rstest::rstest]
+#[case::enabled_button(None, "#ready", true)]
+#[case::enabled_label_control(None, "#lbl-ready", true)]
+#[case::disabled_button(None, "#off", false)]
+#[case::aria_disabled_button(None, "#aria-off", false)]
+#[case::disabled_label_control(None, "#lbl-off", false)]
+#[case::missing_target(None, "#missing", false)]
+#[case::frame_scoped_enabled(Some("#child"), "#ready", false)]
+fn http_tier_locator_wait_for_enabled_serves_enabled_and_escalates_disabled(
+    #[case] frame_selector: Option<&str>,
+    #[case] selector: &str,
+    #[case] expect_served: bool,
+) {
+    use goodfetch_engine::ParsedUrl;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_page::page_value::{RemovedFieldsSlot, ServedDocument};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::page::waits::{ElementState, LocatorWaitForParams};
+    use goodfetch_protocol::page::{FrameLocator, Locator, PageId};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let tiers = super::FetchTiers::new();
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let doc_url = ParsedUrl::parse("https://site.test/").unwrap();
+        let document = Arc::new(ServedDocument {
+            run: Arc::clone(&live.browser),
+            url: doc_url.clone(),
+            base_url: doc_url,
+            html: bytestring::ByteString::from_static(
+                r#"<!doctype html><html><body>
+                    <button id="ready">Ready</button>
+                    <button id="off" disabled>Off</button>
+                    <button id="aria-off" aria-disabled="true">Aria Off</button>
+                    <label id="lbl-ready" for="cb-ready">Enabled check</label>
+                    <input id="cb-ready" type="checkbox">
+                    <label id="lbl-off" for="cb-off">Disabled check</label>
+                    <input id="cb-off" type="checkbox" disabled>
+                </body></html>"#,
+            ),
+            extractor: None,
+            tree: None,
+            formats: None,
+            removed_fields: Arc::new(RemovedFieldsSlot::default()),
+        });
+        let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let (http, _) = loopback_browser_run_tier(&resolved);
+
+        let page_id = PageId("enabled-http-page".to_owned());
+        let hand_over = test_hand_over(
+            &of_run,
+            &second_copies,
+            "req-enabled-http",
+            1,
+            Arc::new(ToggleLease {
+                released: crate::sync::Mutex::new(false),
+            }),
+        );
+        tiers
+            .served
+            .insert_test_discovered_api_page(&page_id, document, http, hand_over);
+        let served_page = tiers.served_page(&page_id).expect("served page open");
+        let locator = match frame_selector {
+            Some(frame) => FrameLocator::new(page_id.clone(), Some(frame)).locator(selector),
+            None => Locator::new(page_id.clone(), selector),
+        };
+        let params = LocatorWaitForParams {
+            locator,
+            state: Some(ElementState::Enabled),
+            timeout: None,
+        };
+        let result =
+            super::calls::locator_wait_for(&tiers.served, &page_id, served_page, &params).await;
+        if expect_served {
+            result
+                .unwrap_or_else(|err| panic!("expected `{selector}` to resolve enabled: {err:?}"));
+        } else {
+            let err =
+                result.expect_err("expected non-enabled or frame-scoped wait to escalate/refuse");
+            assert_eq!(err.code(), "browser_required");
+        }
+
+        live.finish().await;
+    });
+}
+
+/// Plain locator waits on document tiers MUST validate selector syntax via
+/// `goodfetch_page::locator::validate` before matching or escalating, returning
+/// `selector_invalid` immediately (never `Ok` via `dom_query::HasText` and
+/// never `browser_required` / escalation).
+#[rstest::rstest]
+#[case::has_text("button:has-text(\"Ready\")")]
+#[case::text_engine("text=Ready")]
+#[case::role_engine("role=button")]
+#[case::css_engine("css=button")]
+#[case::internal_engine("internal:text=Ready")]
+#[case::chain_combinator("body >> button")]
+#[case::visible_pseudo("button:visible")]
+#[case::empty_xpath("xpath=")]
+#[case::empty_selector("")]
+fn http_tier_locator_waits_reject_invalid_plain_selectors_with_selector_invalid(
+    #[case] selector: &str,
+) {
+    use goodfetch_engine::ParsedUrl;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_page::page_value::{RemovedFieldsSlot, ServedDocument};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::page::waits::{
+        Count, ElementState, LocatorWaitForParams, WaitForCountParams,
+    };
+    use goodfetch_protocol::page::{Locator, PageId};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let tiers = super::FetchTiers::new();
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let doc_url = ParsedUrl::parse("https://site.test/").unwrap();
+        let document = Arc::new(ServedDocument {
+            run: Arc::clone(&live.browser),
+            url: doc_url.clone(),
+            base_url: doc_url,
+            html: bytestring::ByteString::from_static(
+                r#"<!doctype html><html><body><button id="ready">Ready</button></body></html>"#,
+            ),
+            extractor: None,
+            tree: None,
+            formats: None,
+            removed_fields: Arc::new(RemovedFieldsSlot::default()),
+        });
+        let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let (http, _) = loopback_browser_run_tier(&resolved);
+
+        let page_id = PageId("invalid-selector-http-page".to_owned());
+        let hand_over = test_hand_over(
+            &of_run,
+            &second_copies,
+            "req-invalid-selector",
+            1,
+            Arc::new(ToggleLease {
+                released: crate::sync::Mutex::new(false),
+            }),
+        );
+        tiers
+            .served
+            .insert_test_discovered_api_page(&page_id, document, http, hand_over);
+        let served_page = tiers.served_page(&page_id).expect("served page open");
+
+        for state in [ElementState::Attached, ElementState::Enabled] {
+            let wait_params = LocatorWaitForParams {
+                locator: Locator::new(page_id.clone(), selector),
+                state: Some(state),
+                timeout: None,
+            };
+            let wait_err = super::calls::locator_wait_for(
+                &tiers.served,
+                &page_id,
+                Arc::clone(&served_page),
+                &wait_params,
+            )
+            .await
+            .expect_err("invalid plain selector must fail locator_wait_for");
+            assert_eq!(
+                wait_err.code(),
+                "selector_invalid",
+                "locator_wait_for({selector:?}, {state:?}) returned {wait_err:?}"
+            );
+        }
+
+        let count_params = WaitForCountParams {
+            locator: Locator::new(page_id.clone(), selector),
+            count: Count {
+                min: Some(1),
+                max: None,
+            },
+            timeout: None,
+        };
+        let count_err = super::calls::locator_wait_for_count(
+            &tiers.served,
+            &page_id,
+            served_page,
+            &count_params,
+        )
+        .await
+        .expect_err("invalid plain selector must fail locator_wait_for_count");
+        assert_eq!(
+            count_err.code(),
+            "selector_invalid",
+            "locator_wait_for_count({selector:?}) returned {count_err:?}"
+        );
+        assert!(
+            tiers
+                .served_page(&page_id)
+                .expect("page remains open")
+                .escalated()
+                .is_none(),
+            "validation failure must not escalate the page"
+        );
+
+        live.finish().await;
+    });
+}
+
+/// Selectors using pseudo-classes `dom_query` does not faithfully match
+/// (stateful `:not(:disabled)`, non-standard `:contains(...)`) MUST escalate
+/// (`browser_required` on a forced tier, `attempt_ended` under `auto`) across
+/// `locator_wait_for` and `locator_wait_for_count`.
+#[rstest::rstest]
+#[case::not_disabled_forced("button:not(:disabled)", true)]
+#[case::not_disabled_auto("button:not(:disabled)", false)]
+#[case::contains_forced("button:contains(\"Ready\")", true)]
+#[case::contains_auto("button:contains(\"Ready\")", false)]
+fn http_tier_locator_waits_escalate_unsupported_css_pseudos(
+    #[case] selector: &str,
+    #[case] forced: bool,
+) {
+    use bytes::Bytes;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::page::Locator;
+    use goodfetch_protocol::page::waits::{
+        Count, ElementState, LocatorWaitForParams, WaitForCountParams,
+    };
+    use url::Url;
+
+    use crate::choice::{Forced, TierChoice};
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let tiers = super::FetchTiers::new();
+        let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let http = tiers
+            .built(&live.browser, &live.context, &resolved, None)
+            .await
+            .expect("build HttpTier");
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let work = of_run.run.identity.metrics().counted_work();
+        let choice = TierChoice {
+            tier: FetchTier::Http,
+            forced: forced.then_some(Forced {
+                label: None,
+                strict_http: false,
+            }),
+        };
+        let expected_code = if forced {
+            "browser_required"
+        } else {
+            "attempt_ended"
+        };
+        let html = Bytes::from_static(
+            br#"<!doctype html><html><body><button id="off" disabled>Ready</button></body></html>"#,
+        );
+
+        for (idx, is_count) in [(0, false), (1, true)] {
+            let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+                released: crate::sync::Mutex::new(false),
+            });
+            let ho = hand_over_with(
+                &test_hand_over(
+                    &of_run,
+                    &second_copies,
+                    &format!("req-pseudo-{idx}"),
+                    1,
+                    lease,
+                ),
+                |ho| {
+                    ho.untouched = Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work));
+                },
+            );
+            let _guard = tiers.attempt_pages(Arc::clone(&ho));
+            let page_id = tiers
+                .serve_saved(
+                    &http,
+                    &live.browser,
+                    &choice,
+                    &ho,
+                    Url::parse("https://site.test/").unwrap(),
+                    200,
+                    vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    html.clone(),
+                    None,
+                )
+                .await
+                .expect("serve_saved html");
+            let served_page = tiers.served_page(&page_id).expect("served page open");
+
+            let err = if is_count {
+                let params = WaitForCountParams {
+                    locator: Locator::new(page_id.clone(), selector),
+                    count: Count {
+                        min: Some(1),
+                        max: None,
+                    },
+                    timeout: None,
+                };
+                super::calls::locator_wait_for_count(&tiers.served, &page_id, served_page, &params)
+                    .await
+                    .expect_err("unsupported CSS pseudo must escalate wait_for_count")
+            } else {
+                let params = LocatorWaitForParams {
+                    locator: Locator::new(page_id.clone(), selector),
+                    state: Some(ElementState::Attached),
+                    timeout: None,
+                };
+                super::calls::locator_wait_for(&tiers.served, &page_id, served_page, &params)
+                    .await
+                    .expect_err("unsupported CSS pseudo must escalate wait_for")
+            };
+            assert_eq!(
+                err.code(),
+                expected_code,
+                "selector={selector:?} forced={forced} is_count={is_count} returned {err:?}"
+            );
+        }
+
+        live.finish().await;
+    });
+}
+
 async fn send_rpc_reply(
     writer: &mut goodfetch_engine::transport::ConnectionWriter,
     lines: &mut tokio::io::Lines<
@@ -6772,7 +7218,8 @@ async fn start_live_with_pages(tiers: super::FetchTiers) -> LiveRun {
     )
     .unwrap();
 
-    let dependencies = test_live_dependencies(&env, std::collections::BTreeMap::new());
+    let dependencies =
+        test_live_dependencies(&env, std::collections::BTreeMap::new(), Clock::system());
     let (network, dialer) = transport::in_memory();
     let server = tokio::spawn(async move {
         engine
@@ -10015,4 +10462,1091 @@ fn hand_over_inputs_initialize_clean_private_state_and_narrow_methods_work() {
 
         live.finish().await;
     });
+}
+
+/// Non-document responses (`crawl.content_types`, ADR 0119), escalated served
+/// pages, and expired leases are refused consistently by both
+/// `FetchTiers::links` and `FetchTiers::discover_links_by_clicking` across
+/// document and browser tiers before any escalation or page dispatch.
+#[test]
+fn links_and_discover_links_by_clicking_honor_not_document_escalated_and_lease() {
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
+    use goodfetch_protocol::foxhound::fetch::RESPONSE_NOT_DOCUMENT;
+    use goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_LINKS;
+    use goodfetch_protocol::page::{Locator, PageId};
+    use serde_json::json;
+
+    let rt = goodfetch_test_support::runtime();
+    rt.block_on(async {
+        let mut fixture = ServeFixture::start(false).await;
+        // Run under `auto` (`forced: None`) to prove non-document never falsely escalates.
+        fixture.choice.forced = None;
+        let work = CountedWork::default();
+
+        // 1. Served non-document page (`application/json` accepted via `crawl.content_types`).
+        let json_types =
+            crate::ContentTypes::of(&json!(["text/html", "application/json"])).unwrap();
+        let (json_page, _json_guard) = fixture
+            .serve_page("req-json", "http://shop.test/data.json", false, json_types)
+            .await;
+
+        let json_loc = Locator::new(json_page.clone(), "a[href]");
+        let links_err = fixture
+            .tiers
+            .links(&json_loc, CRAWL_REQUEST_LINKS.name, &work)
+            .await
+            .expect("served page open")
+            .expect_err("links on non-document must fail response_not_document");
+        match links_err {
+            super::LinksUnread::Page(err) => assert_eq!(err.code(), RESPONSE_NOT_DOCUMENT.name),
+            super::LinksUnread::Selector(other) => panic!("unexpected selector error: {other}"),
+        }
+
+        let click_err = fixture
+            .tiers
+            .discover_links_by_clicking(&json_loc, &fixture.live.context)
+            .await
+            .expect_err(
+                "discover_links_by_clicking on non-document must fail response_not_document",
+            );
+        assert_eq!(click_err.code(), RESPONSE_NOT_DOCUMENT.name);
+        assert!(
+            fixture
+                .tiers
+                .served_page(&json_page)
+                .unwrap()
+                .escalated()
+                .is_none(),
+            "non-document refusal must never mark the served page as escalated"
+        );
+
+        // 2. Served HTML page that already escalated: `links` returns the escalation error.
+        let (html_page, _html_guard) = fixture
+            .serve_page(
+                "req-html",
+                "http://shop.test/ok",
+                true,
+                crate::ContentTypes::default(),
+            )
+            .await;
+        let html_loc = Locator::new(html_page.clone(), "a[href]");
+        let esc_err = fixture
+            .tiers
+            .discover_links_by_clicking(&html_loc, &fixture.live.context)
+            .await
+            .expect_err("discover_links_by_clicking on auto HTML page escalates");
+        assert_eq!(esc_err.code(), ATTEMPT_ENDED.name);
+        let post_esc_links = fixture
+            .tiers
+            .links(&html_loc, CRAWL_REQUEST_LINKS.name, &work)
+            .await
+            .expect("served page still open")
+            .expect_err("links after escalation must fail with the escalation error");
+        match post_esc_links {
+            super::LinksUnread::Page(err) => assert_eq!(err.code(), ATTEMPT_ENDED.name),
+            super::LinksUnread::Selector(other) => panic!("unexpected selector error: {other}"),
+        }
+
+        // 3. Served HTML page whose lease ended: both `links` and `discover_links_by_clicking`
+        //    fail `attempt_ended` without escalating.
+        let lease = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let base_ho = test_hand_over(
+            &fixture.of_run,
+            &fixture.second_copies,
+            "req-leased",
+            1,
+            Arc::clone(&lease) as Arc<dyn goodfetch_engine::lease::LeaseCheck>,
+        );
+        let (leased_page, _leased_guard) = fixture
+            .try_serve_page("req-leased", "http://shop.test/ok", base_ho)
+            .await
+            .expect("serve leased page");
+        *lease.released.lock() = true;
+        let leased_loc = Locator::new(leased_page.clone(), "a[href]");
+        let leased_links = fixture
+            .tiers
+            .links(&leased_loc, CRAWL_REQUEST_LINKS.name, &work)
+            .await
+            .expect("page open")
+            .expect_err("expired lease fails links");
+        match leased_links {
+            super::LinksUnread::Page(err) => assert_eq!(err.code(), ATTEMPT_ENDED.name),
+            super::LinksUnread::Selector(other) => panic!("unexpected selector error: {other}"),
+        }
+        let leased_click = fixture
+            .tiers
+            .discover_links_by_clicking(&leased_loc, &fixture.live.context)
+            .await
+            .expect_err("expired lease fails discover_links_by_clicking");
+        assert_eq!(leased_click.code(), ATTEMPT_ENDED.name);
+        assert!(
+            fixture
+                .tiers
+                .served_page(&leased_page)
+                .unwrap()
+                .escalated()
+                .is_none(),
+            "expired lease refusal must not mark the page as escalated"
+        );
+
+        // 4. Browser page holding a `not_document` response fails `response_not_document`
+        //    on both `links` and `discover_links_by_clicking`.
+        let browser_ho =
+            fixture.hand_over("req-browser-pdf", false, crate::ContentTypes::default());
+        let _browser_guard = fixture.tiers.attempt_pages(Arc::clone(&browser_ho));
+        let browser_pdf_page = PageId("browser-pdf-page".to_owned());
+        fixture.tiers.served.learn_browser_not_document(
+            &browser_ho,
+            &browser_pdf_page,
+            super::served::NotDocument::new(
+                "application/pdf".to_owned(),
+                Some("application/pdf".to_owned()),
+                "req-browser-pdf".to_owned(),
+                bytes::Bytes::from_static(b"%PDF-1.7"),
+                None,
+                Arc::clone(&fixture.live.browser),
+                None,
+            ),
+        );
+        let pdf_loc = Locator::new(browser_pdf_page, "a[href]");
+        let browser_links_err = fixture
+            .tiers
+            .links(&pdf_loc, CRAWL_REQUEST_LINKS.name, &work)
+            .await
+            .expect("browser not_document refused")
+            .expect_err("browser not_document fails links");
+        match browser_links_err {
+            super::LinksUnread::Page(err) => assert_eq!(err.code(), RESPONSE_NOT_DOCUMENT.name),
+            super::LinksUnread::Selector(other) => panic!("unexpected selector error: {other}"),
+        }
+        let browser_click_err = fixture
+            .tiers
+            .discover_links_by_clicking(&pdf_loc, &fixture.live.context)
+            .await
+            .expect_err("browser not_document fails discover_links_by_clicking");
+        assert_eq!(browser_click_err.code(), RESPONSE_NOT_DOCUMENT.name);
+
+        // 5. Served page with a `:scope` selector in `UntouchedDemand::links` skips the
+        //    `dom_query`-backed untouched pre-read and resolves `:scope` against the tree.
+        let scope_selector = ":scope > body > main".to_owned();
+        let scope_ho = hand_over_with(
+            &fixture.hand_over("req-scope-links", false, crate::ContentTypes::default()),
+            |ho| {
+                ho.untouched = Arc::new(crate::untouched::UntouchedReaders::of(
+                    crate::untouched::UntouchedDemand {
+                        links: vec![scope_selector.clone()],
+                        ..crate::untouched::UntouchedDemand::default()
+                    },
+                    fixture.of_run.run.identity.metrics().counted_work(),
+                ));
+            },
+        );
+        let (scope_page, _scope_guard) = fixture
+            .try_serve_page("req-scope-links", "http://shop.test/ok", scope_ho)
+            .await
+            .expect("serve scope links page");
+        let scope_loc = Locator::new(scope_page, scope_selector);
+        let scope_links = fixture
+            .tiers
+            .links(&scope_loc, CRAWL_REQUEST_LINKS.name, &work)
+            .await
+            .expect("served scope page open")
+            .expect("scope links read succeeds");
+        assert_eq!(
+            scope_links
+                .elements
+                .iter()
+                .map(|el| el.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Hello good page"]
+        );
+
+        fixture.live.finish().await;
+    });
+}
+
+/// B1 proof (ADRs 0046, 0067, 0092): HTTP-tier hops covered by
+/// `session.http_credentials` must bypass Response cache reads/writes,
+/// deferred cache commits, and `fetch.coalesce` in-flight coalescing on their
+/// initial hop so single-use Digest nonces never pollute or read the public
+/// cache and concurrent requests on the same Session receive distinct nonces,
+/// while unlisted hosts continue to use the Response cache normally.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives in-memory HttpTier, Response cache, and coalescing"
+)]
+#[tokio::test]
+async fn http_auth_covered_hops_bypass_public_cache_and_coalescing_with_rotating_digest() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsString;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::crawl::CrawlRequest;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::page::PAGE_GOTO;
+    use goodfetch_protocol::page::request::PageRequestParams;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+    use tokio::sync::Barrier;
+
+    use crate::choice::{Forced, TierChoice};
+    use crate::driver::{Body, Hop, Reuse, Sending, Sent, Transport};
+    use crate::headers::Headers;
+    use crate::redundant::Requester;
+
+    struct OneChunk(Option<Bytes>);
+    impl Body for OneChunk {
+        fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+            let next = self.0.take();
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    #[derive(Default)]
+    struct DigestStubState {
+        next_nonce: u64,
+        active_nonces: BTreeSet<String>,
+        unauth_hits: Vec<String>,
+        redeemed_nonces: Vec<String>,
+        unlisted_hits: u64,
+        public_redir_hits: u64,
+        concurrent_barrier: Option<Arc<Barrier>>,
+    }
+
+    struct RotatingDigestTransport {
+        state: crate::sync::Mutex<DigestStubState>,
+    }
+
+    impl RotatingDigestTransport {
+        fn new() -> Self {
+            Self {
+                state: crate::sync::Mutex::new(DigestStubState::default()),
+            }
+        }
+
+        fn expire_all_nonces(&self) {
+            self.state.lock().active_nonces.clear();
+        }
+
+        fn set_concurrent_barrier(&self, barrier: Option<Arc<Barrier>>) {
+            self.state.lock().concurrent_barrier = barrier;
+        }
+    }
+
+    fn extract_quoted_param(header: &str, key: &str) -> Option<String> {
+        let needle = format!("{key}=\"");
+        let rest = header.split_once(&needle)?.1;
+        let end = rest.find('"')?;
+        Some(rest[..end].to_owned())
+    }
+
+    fn html_sent(status: u16, extra_headers: &[(&str, String)], body: String) -> Sent {
+        let mut headers = Headers::new();
+        headers.push("content-type", "text/html; charset=utf-8");
+        headers.push("cache-control", "max-age=3600");
+        for (name, value) in extra_headers {
+            headers.push(*name, value.clone());
+        }
+        Sent {
+            status,
+            headers,
+            body: Box::new(OneChunk(Some(Bytes::from(body)))),
+            reused: false,
+            decoded: false,
+            certificate_exception: None,
+            custom_tls: false,
+            origin: None,
+            forwarded: false,
+        }
+    }
+
+    impl Transport for RotatingDigestTransport {
+        fn send<'a>(&'a self, hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            Box::pin(async move {
+                if hop.url.host_str() == Some("unlisted.test") {
+                    self.state.lock().unlisted_hits += 1;
+                    return Ok(html_sent(
+                        200,
+                        &[],
+                        "<html><body>unlisted-ok</body></html>".to_owned(),
+                    ));
+                }
+                if hop.url.host_str() == Some("public.test") {
+                    self.state.lock().public_redir_hits += 1;
+                    return Ok(html_sent(
+                        302,
+                        &[("location", "https://auth.test/redir-target".to_owned())],
+                        String::new(),
+                    ));
+                }
+
+                if let Some(auth) = hop.headers.get("authorization") {
+                    let nonce = extract_quoted_param(auth, "nonce");
+                    let redeemed = nonce.as_ref().is_some_and(|n| {
+                        let mut st = self.state.lock();
+                        auth.contains("username=\"alice\"")
+                            && auth.contains("algorithm=SHA-256")
+                            && auth.contains("qop=auth")
+                            && st.active_nonces.remove(n)
+                    });
+                    if redeemed {
+                        let nonce = nonce.unwrap();
+                        self.state.lock().redeemed_nonces.push(nonce.clone());
+                        return Ok(html_sent(
+                            200,
+                            &[],
+                            format!("<html><body>ok-{nonce}</body></html>"),
+                        ));
+                    }
+                    let fresh = {
+                        let mut st = self.state.lock();
+                        st.next_nonce += 1;
+                        let n = format!("nonce-{}", st.next_nonce);
+                        st.active_nonces.insert(n.clone());
+                        n
+                    };
+                    return Ok(html_sent(
+                        401,
+                        &[(
+                            "www-authenticate",
+                            format!(
+                                "Digest realm=\"r\", nonce=\"{fresh}\", algorithm=SHA-256, qop=\"auth\""
+                            ),
+                        )],
+                        "<html><body>stale-nonce</body></html>".to_owned(),
+                    ));
+                }
+
+                let barrier = {
+                    let mut st = self.state.lock();
+                    st.unauth_hits.push(hop.url.as_str().to_owned());
+                    (hop.url.path() == "/concurrent")
+                        .then(|| st.concurrent_barrier.clone())
+                        .flatten()
+                };
+                if let Some(barrier) = barrier {
+                    let _ = tokio::time::timeout(Duration::from_millis(80), barrier.wait()).await;
+                }
+                let fresh = {
+                    let mut st = self.state.lock();
+                    st.next_nonce += 1;
+                    let n = format!("nonce-{}", st.next_nonce);
+                    st.active_nonces.insert(n.clone());
+                    n
+                };
+                Ok(html_sent(
+                    401,
+                    &[(
+                        "www-authenticate",
+                        format!(
+                            "Digest realm=\"r\", nonce=\"{fresh}\", algorithm=SHA-256, qop=\"auth\""
+                        ),
+                    )],
+                    "<html><body>auth-required</body></html>".to_owned(),
+                ))
+            })
+        }
+    }
+
+    let transport = Arc::new(RotatingDigestTransport::new());
+    let env = BTreeMap::from([(OsString::from("DIGEST_PW"), OsString::from("digest-secret"))]);
+    let settings_json = json!({
+        "site_preferences": { "respect_robots_txt": false, "respect_use_signals": false },
+        "crawl": { "handle_statuses": [401] },
+        "cache": { "mode": CacheMode::Replay },
+        "fetch": { "coalesce": true },
+    });
+    let live = LiveRun::start_with_env_and_policy(Some(settings_json), env, None).await;
+
+    let run_map = json!({
+        "site_preferences.respect_robots_txt": false,
+        "site_preferences.respect_use_signals": false,
+        "crawl.handle_statuses": [401],
+        "cache.mode": CacheMode::Replay,
+        "fetch.coalesce": true,
+    });
+    let run_layer = Values::read(
+        SettingsLayer::Run,
+        run_map.as_object().unwrap(),
+        Product::Foxhound,
+    )
+    .unwrap();
+    let layers = Layers {
+        run: run_layer,
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let tiers = super::FetchTiers::serving(Arc::clone(&transport) as Arc<dyn Transport>);
+    let http = tiers
+        .built(&live.browser, &live.context, &resolved, None)
+        .await
+        .expect("build HttpTier with Replay cache");
+    let (of_run, second_copies) = test_run_hand_over_with(&live, &layers);
+    let choice = TierChoice {
+        tier: FetchTier::Http,
+        forced: Some(Forced {
+            label: None,
+            strict_http: false,
+        }),
+    };
+    let session_id = session("digest-session");
+
+    let account_label = Values::read(
+        SettingsLayer::Run,
+        json!({
+            "session": {
+                "http_credentials": [{
+                    "username": "alice",
+                    "password": "env:DIGEST_PW",
+                    "domains": ["auth.test"],
+                }]
+            }
+        })
+        .as_object()
+        .unwrap(),
+        Product::Foxhound,
+    )
+    .unwrap();
+
+    let make_ho = |req_id: &str, domain_key: &str, label_settings: Values| {
+        hand_over_with(
+            &test_hand_over(
+                &of_run,
+                &second_copies,
+                req_id,
+                1,
+                Arc::new(ToggleLease {
+                    released: crate::sync::Mutex::new(false),
+                }),
+            ),
+            |ho| {
+                ho.domain_key = domain_key.to_owned();
+                ho.label_settings = label_settings;
+            },
+        )
+    };
+
+    let serve_one = |req_id: &'static str, url: &'static str, ho: Arc<crate::HandOver>| {
+        let tiers = &tiers;
+        let http = &http;
+        let live = &live;
+        let choice = &choice;
+        let session_id = &session_id;
+        let second_copies = &second_copies;
+        async move {
+            let guard = tiers.attempt_pages(Arc::clone(&ho));
+            let request = CrawlRequest {
+                id: req_id.to_owned(),
+                url: url.to_owned(),
+                label: "account".to_owned(),
+                method: HttpMethod::parse("GET").unwrap(),
+                headers: BTreeMap::new(),
+                body: None,
+                payload: None,
+                depth: 0,
+            };
+            let requester = Requester {
+                request_id: req_id,
+                session: session_id,
+                label: "account",
+                domain_key: &ho.domain_key,
+                second_copies,
+                declares_effect: false,
+                paid: false,
+            };
+            let page_id = tiers
+                .serve(
+                    http,
+                    &live.browser,
+                    super::ServeRequest {
+                        request: &request,
+                        parsed_url: None,
+                    },
+                    &requester,
+                    choice,
+                    &ho,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("serve {url}: {e:?}"));
+            let status = tiers.served_page(&page_id).unwrap().status();
+            (page_id, status, guard)
+        }
+    };
+
+    // (1) ServeHop + commit_cached never pollutes public cache & 2nd fetch gets fresh nonce -> 200.
+    let (p1, s1, g1) = serve_one(
+        "doc-1",
+        "https://auth.test/doc",
+        make_ho("doc-1", "auth.test", account_label.clone()),
+    )
+    .await;
+    assert_eq!(s1, 200, "1st account ServeHop must succeed");
+    tiers.commit_cached(&p1).await;
+    drop(g1);
+
+    let (p2, s2, g2) = serve_one(
+        "doc-2",
+        "https://auth.test/doc",
+        make_ho("doc-2", "auth.test", account_label.clone()),
+    )
+    .await;
+    assert_eq!(
+        s2, 200,
+        "2nd account ServeHop must bypass public cache and get a fresh nonce -> 200"
+    );
+    tiers.commit_cached(&p2).await;
+    drop(g2);
+
+    // Confirm public cache was NOT polluted: an anonymous request to /doc hits origin.
+    let unauth_before_anon_probe = transport.state.lock().unauth_hits.len();
+    let (_pa, sa, ga) = serve_one(
+        "doc-anon-probe",
+        "https://auth.test/doc",
+        make_ho("doc-anon-probe", "auth.test", Values::default()),
+    )
+    .await;
+    assert_eq!(sa, 401);
+    assert_eq!(
+        transport.state.lock().unauth_hits.len(),
+        unauth_before_anon_probe + 1,
+        "account ServeHop+commit_cached must never store a 401 in the public cache"
+    );
+    drop(ga);
+
+    // (2) Anonymous cached 401 in public does not affect account on serve/page.request/page.goto,
+    //     while unlisted host still caches for account.
+    for (id, url, dk) in [
+        ("anon-shared", "https://auth.test/shared", "auth.test"),
+        ("anon-req", "https://auth.test/req", "auth.test"),
+        ("anon-goto", "https://auth.test/goto", "auth.test"),
+        (
+            "anon-unlisted",
+            "https://unlisted.test/cached",
+            "unlisted.test",
+        ),
+        ("anon-redir", "https://public.test/redir", "public.test"),
+    ] {
+        let (pid, st, guard) = serve_one(id, url, make_ho(id, dk, Values::default())).await;
+        tiers.commit_cached(&pid).await;
+        if dk == "auth.test" || dk == "public.test" {
+            assert_eq!(st, 401);
+        } else {
+            assert_eq!(st, 200);
+        }
+        drop(guard);
+    }
+    // Rotate/expire all nonces issued during anonymous warm-up so any stale cached 401 fails.
+    transport.expire_all_nonces();
+    let unlisted_after_warmup = transport.state.lock().unlisted_hits;
+    let public_redir_after_warmup = transport.state.lock().public_redir_hits;
+
+    // Sanity check: anonymous lookup of /shared IS served from public cache (0 origin hits).
+    let unauth_before_cached_check = transport.state.lock().unauth_hits.len();
+    let (_pc, sc, gc) = serve_one(
+        "anon-shared-hit",
+        "https://auth.test/shared",
+        make_ho("anon-shared-hit", "auth.test", Values::default()),
+    )
+    .await;
+    assert_eq!(sc, 401);
+    assert_eq!(
+        transport.state.lock().unauth_hits.len(),
+        unauth_before_cached_check,
+        "sanity check: public cache holds anonymous 401 for /shared"
+    );
+    drop(gc);
+
+    // Account ServeHop bypasses anonymous cached 401 -> 200.
+    let (acct_page, acct_status, acct_guard) = serve_one(
+        "acct-shared",
+        "https://auth.test/shared",
+        make_ho("acct-shared", "auth.test", account_label.clone()),
+    )
+    .await;
+    assert_eq!(
+        acct_status, 200,
+        "account ServeHop must ignore anonymous cached 401 and get fresh nonce -> 200"
+    );
+
+    // Account page.request bypasses anonymous cached 401 -> 200.
+    let req_page = tiers.served_page(&acct_page).unwrap();
+    let req_reply = super::calls::request::request(
+        &tiers.served,
+        &acct_page,
+        req_page,
+        PageRequestParams {
+            page_id: acct_page.clone(),
+            url: "https://auth.test/req".to_owned(),
+            method: None,
+            headers: None,
+            post_data: None,
+            max_redirects: None,
+            secret_headers: None,
+            json_secrets: None,
+        },
+    )
+    .await
+    .expect("account page.request must succeed");
+    assert_eq!(
+        req_reply.status, 200,
+        "account page.request must ignore anonymous cached 401: {req_reply:?}"
+    );
+
+    // Account page.goto bypasses anonymous cached 401 -> 200.
+    let goto_page = tiers.served_page(&acct_page).unwrap();
+    let goto_reply = super::calls::navigation::navigate(
+        &tiers.served,
+        &acct_page,
+        goto_page,
+        super::calls::navigation::Step::To("https://auth.test/goto".to_owned()),
+        PAGE_GOTO.name,
+    )
+    .await
+    .expect("account page.goto must succeed");
+    assert_eq!(
+        goto_reply.response.as_ref().map(|r| r.status),
+        Some(200),
+        "account page.goto must ignore anonymous cached 401: {goto_reply:?}"
+    );
+
+    // Uncovered URL (cached 302 under cache.mode=replay) redirecting to covered URL
+    // must bypass cache on the covered hop and authenticate across page.request, page.goto, and ServeHop.
+    let redir_req_page = tiers.served_page(&acct_page).unwrap();
+    let redir_req = super::calls::request::request(
+        &tiers.served,
+        &acct_page,
+        redir_req_page,
+        PageRequestParams {
+            page_id: acct_page.clone(),
+            url: "https://public.test/redir".to_owned(),
+            method: None,
+            headers: None,
+            post_data: None,
+            max_redirects: None,
+            secret_headers: None,
+            json_secrets: None,
+        },
+    )
+    .await
+    .expect("account page.request uncovered->covered redirect must succeed");
+    assert_eq!(
+        redir_req.status, 200,
+        "account page.request redirect to covered domain must bypass cached 401: {redir_req:?}"
+    );
+
+    let redir_goto_page = tiers.served_page(&acct_page).unwrap();
+    let redir_goto = super::calls::navigation::navigate(
+        &tiers.served,
+        &acct_page,
+        redir_goto_page,
+        super::calls::navigation::Step::To("https://public.test/redir".to_owned()),
+        PAGE_GOTO.name,
+    )
+    .await
+    .expect("account page.goto uncovered->covered redirect must succeed");
+    assert_eq!(
+        redir_goto.response.as_ref().map(|r| r.status),
+        Some(200),
+        "account page.goto redirect to covered domain must bypass cached 401: {redir_goto:?}"
+    );
+
+    // Unlisted host still hits public cache for account across page.request, page.goto, and serve.
+    let unlisted_req_page = tiers.served_page(&acct_page).unwrap();
+    let unlisted_req = super::calls::request::request(
+        &tiers.served,
+        &acct_page,
+        unlisted_req_page,
+        PageRequestParams {
+            page_id: acct_page.clone(),
+            url: "https://unlisted.test/cached".to_owned(),
+            method: None,
+            headers: None,
+            post_data: None,
+            max_redirects: None,
+            secret_headers: None,
+            json_secrets: None,
+        },
+    )
+    .await
+    .expect("unlisted page.request must succeed");
+    assert_eq!(unlisted_req.status, 200);
+    let unlisted_goto_page = tiers.served_page(&acct_page).unwrap();
+    let unlisted_goto = super::calls::navigation::navigate(
+        &tiers.served,
+        &acct_page,
+        unlisted_goto_page,
+        super::calls::navigation::Step::To("https://unlisted.test/cached".to_owned()),
+        PAGE_GOTO.name,
+    )
+    .await
+    .expect("unlisted page.goto must succeed");
+    assert_eq!(unlisted_goto.response.as_ref().map(|r| r.status), Some(200));
+    drop(acct_guard);
+
+    let (_pu, su, gu) = serve_one(
+        "acct-unlisted",
+        "https://unlisted.test/cached",
+        make_ho("acct-unlisted", "unlisted.test", account_label.clone()),
+    )
+    .await;
+    assert_eq!(su, 200);
+    assert_eq!(
+        transport.state.lock().unlisted_hits,
+        unlisted_after_warmup,
+        "unlisted host must still serve from Response cache for account"
+    );
+    drop(gu);
+
+    let (_pr, sr, gr) = serve_one(
+        "acct-redir",
+        "https://public.test/redir",
+        make_ho("acct-redir", "public.test", account_label.clone()),
+    )
+    .await;
+    assert_eq!(
+        sr, 200,
+        "account ServeHop uncovered->covered redirect must bypass cached 401 and authenticate"
+    );
+    assert_eq!(
+        transport.state.lock().public_redir_hits,
+        public_redir_after_warmup,
+        "uncovered 302 hop must serve from Response cache under cache.mode=replay while covered redirect target bypasses cache"
+    );
+    drop(gr);
+
+    // (3) Concurrent ServeHop (fetch.coalesce=true) same Session get distinct nonces & both -> 200.
+    let redeemed_before_concurrent = transport.state.lock().redeemed_nonces.len();
+    transport.set_concurrent_barrier(Some(Arc::new(Barrier::new(2))));
+    let ho_c1 = make_ho("conc-1", "auth.test", account_label.clone());
+    let ho_c2 = make_ho("conc-2", "auth.test", account_label);
+    let ((_pc1, sc1, gc1), (_pc2, sc2, gc2)) = tokio::join!(
+        serve_one("conc-1", "https://auth.test/concurrent", ho_c1),
+        serve_one("conc-2", "https://auth.test/concurrent", ho_c2),
+    );
+    assert_eq!(sc1, 200, "1st concurrent account ServeHop must succeed");
+    assert_eq!(sc2, 200, "2nd concurrent account ServeHop must succeed");
+    let concurrent_nonces: Vec<String> =
+        transport.state.lock().redeemed_nonces[redeemed_before_concurrent..].to_vec();
+    assert_eq!(concurrent_nonces.len(), 2, "{concurrent_nonces:?}");
+    assert_ne!(
+        concurrent_nonces[0], concurrent_nonces[1],
+        "concurrent account ServeHops on same Session must redeem distinct nonces"
+    );
+    drop((gc1, gc2));
+
+    live.finish().await;
+}
+
+/// N1 proof (ADR 0086): HTTP-tier 401 authentication retries must record the
+/// retry's send timestamp in shared Politeness (`hand_over.sent(..., false)`)
+/// on `serve`, `page.request`, and `page.goto` so subsequent paced requests
+/// wait the full domain delay after the retry send, not the initial 401 send.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test(start_paused = true) with WallClockControl drives deterministic Politeness timing"
+)]
+#[tokio::test(start_paused = true)]
+async fn http_auth_retry_updates_politeness_last_start_on_serve_request_and_goto() {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::time::{Duration, SystemTime};
+
+    use bytes::Bytes;
+    use goodfetch_engine::clock::WallClockControl;
+    use goodfetch_engine::politeness::{Politeness, PolitenessOptions};
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_frontier::Pace;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::crawl::CrawlRequest;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::page::PAGE_GOTO;
+    use goodfetch_protocol::page::request::PageRequestParams;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::choice::{Forced, TierChoice};
+    use crate::driver::{Body, Hop, Reuse, Sending, Sent, Transport};
+    use crate::headers::Headers;
+    use crate::redundant::Requester;
+
+    struct OneChunk(Option<Bytes>);
+    impl Body for OneChunk {
+        fn chunk(&mut self) -> Sending<'_, Option<Bytes>> {
+            let next = self.0.take();
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    struct JumpingBasicTransport {
+        control: Arc<WallClockControl>,
+        jump_ms: i64,
+    }
+
+    impl Transport for JumpingBasicTransport {
+        fn send<'a>(&'a self, hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            Box::pin(async move {
+                if hop.headers.contains("authorization") {
+                    let mut headers = Headers::new();
+                    headers.push("content-type", "text/html; charset=utf-8");
+                    Ok(Sent {
+                        status: 200,
+                        headers,
+                        body: Box::new(OneChunk(Some(Bytes::from_static(
+                            b"<html><body>ok</body></html>",
+                        )))),
+                        reused: false,
+                        decoded: false,
+                        certificate_exception: None,
+                        custom_tls: false,
+                        origin: None,
+                        forwarded: false,
+                    })
+                } else {
+                    self.control.jump_wall(self.jump_ms);
+                    let mut headers = Headers::new();
+                    headers.push("content-type", "text/html; charset=utf-8");
+                    headers.push("www-authenticate", "Basic realm=\"r\"");
+                    Ok(Sent {
+                        status: 401,
+                        headers,
+                        body: Box::new(OneChunk(Some(Bytes::from_static(
+                            b"<html><body>auth</body></html>",
+                        )))),
+                        reused: false,
+                        decoded: false,
+                        certificate_exception: None,
+                        custom_tls: false,
+                        origin: None,
+                        forwarded: false,
+                    })
+                }
+            })
+        }
+    }
+
+    let control = Arc::new(WallClockControl::new());
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let clock = Clock::paused_with_jump(t0, &control);
+    let env = BTreeMap::from([(OsString::from("BASIC_PW"), OsString::from("basic-secret"))]);
+    let settings_json = json!({
+        "site_preferences": { "respect_robots_txt": false, "respect_use_signals": false },
+        "crawl": { "handle_statuses": [401] },
+        "politeness": { "domain": { "delay": 10_000 } },
+        "cache": { "mode": CacheMode::Off },
+    });
+    let live = LiveRun::start_with_clock_and_env(Some(settings_json), env, clock).await;
+
+    let run_map = json!({
+        "site_preferences.respect_robots_txt": false,
+        "site_preferences.respect_use_signals": false,
+        "crawl.handle_statuses": [401],
+        "politeness.domain.delay": 10_000,
+        "cache.mode": CacheMode::Off,
+    });
+    let run_layer = Values::read(
+        SettingsLayer::Run,
+        run_map.as_object().unwrap(),
+        Product::Foxhound,
+    )
+    .unwrap();
+    let layers = Layers {
+        run: run_layer,
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
+    let pace = Pace::of(&resolved);
+    let politeness_owner = TaskOwner::root(BlockingPolicy::Inline);
+    let politeness = Politeness::in_memory(&PolitenessOptions::default(), &politeness_owner)
+        .expect("in-memory politeness");
+
+    let transport: Arc<dyn Transport> = Arc::new(JumpingBasicTransport {
+        control: Arc::clone(&control),
+        jump_ms: 5_000,
+    });
+    let tiers = super::FetchTiers::serving(Arc::clone(&transport));
+    let http = tiers
+        .built(&live.browser, &live.context, &resolved, None)
+        .await
+        .expect("build HttpTier");
+
+    let (base_of_run, second_copies) = test_run_hand_over_with(&live, &layers);
+    let of_run = Arc::new(crate::gate::RunHandOver {
+        run: Arc::clone(&base_of_run.run),
+        keys: goodfetch_frontier::DomainKeys::of(&resolved),
+        politeness: Some(politeness.clone()),
+        crawl_delays: None,
+        domain_delay: Duration::from_secs(10),
+        adaptive_delay: false,
+        domain_concurrency: None,
+        pace,
+        site_preferences: crate::site_preferences::SitePreferences::of(&resolved),
+        robots_txt: crate::site_preferences::RobotsTxtCopies::of(
+            &live.parts.identity,
+            &live.parts.own_robots_txt,
+        ),
+        egress: Arc::clone(&base_of_run.egress),
+        hops: Arc::clone(&base_of_run.hops),
+        addresses: None,
+        following: crate::chain::Following::of(&resolved),
+        pending_bytes: crate::PendingBytes::for_run(live.parts.identity.metrics()),
+    });
+
+    let account_label = Values::read(
+        SettingsLayer::Run,
+        json!({
+            "session": {
+                "http_credentials": [{
+                    "username": "alice",
+                    "password": "env:BASIC_PW",
+                    "domains": ["serve-auth.test", "req-auth.test", "goto-auth.test"],
+                }]
+            }
+        })
+        .as_object()
+        .unwrap(),
+        Product::Foxhound,
+    )
+    .unwrap();
+
+    let ho = hand_over_with(
+        &test_hand_over(
+            &of_run,
+            &second_copies,
+            "pol-serve",
+            1,
+            Arc::new(ToggleLease {
+                released: crate::sync::Mutex::new(false),
+            }),
+        ),
+        |ho| {
+            ho.domain_key = of_run.keys.key("https://serve-auth.test/doc");
+            ho.label_settings = account_label;
+        },
+    );
+    let guard = tiers.attempt_pages(Arc::clone(&ho));
+
+    let choice = TierChoice {
+        tier: FetchTier::Http,
+        forced: Some(Forced {
+            label: None,
+            strict_http: false,
+        }),
+    };
+    let session_id = session("pol-session");
+
+    // 1. ServeHop retry advances Politeness last_start to T_start + 5s -> next 10s wait is T_start + 15s.
+    let t_serve = clock.wall();
+    let request = CrawlRequest {
+        id: "pol-serve".to_owned(),
+        url: "https://serve-auth.test/doc".to_owned(),
+        label: "account".to_owned(),
+        method: HttpMethod::parse("GET").unwrap(),
+        headers: BTreeMap::new(),
+        body: None,
+        payload: None,
+        depth: 0,
+    };
+    let requester = Requester {
+        request_id: "pol-serve",
+        session: &session_id,
+        label: "account",
+        domain_key: &ho.domain_key,
+        second_copies: &second_copies,
+        declares_effect: false,
+        paid: false,
+    };
+    let page_id = tiers
+        .serve(
+            &http,
+            &live.browser,
+            super::ServeRequest {
+                request: &request,
+                parsed_url: None,
+            },
+            &requester,
+            &choice,
+            &ho,
+        )
+        .await
+        .expect("serve succeeds after Basic retry");
+    assert_eq!(tiers.served_page(&page_id).unwrap().status(), 200);
+    let serve_key = of_run.keys.key("https://serve-auth.test/doc");
+    let serve_wait =
+        goodfetch_frontier::started_at_send(&politeness, &serve_key, clock, Some(pace))
+            .await
+            .unwrap();
+    assert_eq!(
+        serve_wait,
+        Some(t_serve + Duration::from_secs(15)),
+        "ServeHop 401 retry must record send at T+5s so 10s pace waits until T+15s"
+    );
+
+    // 2. page.request retry advances Politeness last_start to T_start + 5s -> next 10s wait is T_start + 15s.
+    let t_req = clock.wall();
+    let req_page = tiers.served_page(&page_id).unwrap();
+    let req_reply = super::calls::request::request(
+        &tiers.served,
+        &page_id,
+        req_page,
+        PageRequestParams {
+            page_id: page_id.clone(),
+            url: "https://req-auth.test/api".to_owned(),
+            method: None,
+            headers: None,
+            post_data: None,
+            max_redirects: None,
+            secret_headers: None,
+            json_secrets: None,
+        },
+    )
+    .await
+    .expect("page.request succeeds");
+    assert_eq!(req_reply.status, 200);
+    let req_key = of_run.keys.key("https://req-auth.test/api");
+    let req_wait = goodfetch_frontier::started_at_send(&politeness, &req_key, clock, Some(pace))
+        .await
+        .unwrap();
+    assert_eq!(
+        req_wait,
+        Some(t_req + Duration::from_secs(15)),
+        "page.request 401 retry must record send at T+5s so 10s pace waits until T+15s"
+    );
+
+    // 3. page.goto retry advances Politeness last_start to T_start + 5s -> next 10s wait is T_start + 15s.
+    let t_goto = clock.wall();
+    let goto_page = tiers.served_page(&page_id).unwrap();
+    let goto_reply = super::calls::navigation::navigate(
+        &tiers.served,
+        &page_id,
+        goto_page,
+        super::calls::navigation::Step::To("https://goto-auth.test/next".to_owned()),
+        PAGE_GOTO.name,
+    )
+    .await
+    .expect("page.goto succeeds");
+    assert_eq!(goto_reply.response.as_ref().map(|r| r.status), Some(200));
+    let goto_key = of_run.keys.key("https://goto-auth.test/next");
+    let goto_wait = goodfetch_frontier::started_at_send(&politeness, &goto_key, clock, Some(pace))
+        .await
+        .unwrap();
+    assert_eq!(
+        goto_wait,
+        Some(t_goto + Duration::from_secs(15)),
+        "page.goto 401 retry must record send at T+5s so 10s pace waits until T+15s"
+    );
+
+    drop(guard);
+    drop(of_run);
+    drop(politeness);
+    politeness_owner.cancel();
+    live.finish().await;
 }

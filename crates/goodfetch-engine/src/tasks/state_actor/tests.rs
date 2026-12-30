@@ -135,3 +135,36 @@ fn start_outside_a_tokio_runtime_does_not_panic(#[case] policy: BlockingPolicy) 
     let actor = actor(&owner);
     actor.start();
 }
+
+/// A lazy actor whose parent owner's cancellation token fired (for example
+/// while sibling maintenance tasks are still draining before this child owner
+/// stops) still starts and runs jobs until its own owner begins closing actors.
+#[rstest]
+#[case::on_threads(BlockingPolicy::Threads)]
+#[case::inline(BlockingPolicy::Inline)]
+fn lazy_actor_starts_while_parent_token_is_cancelled_until_owner_stops(
+    #[case] policy: BlockingPolicy,
+) {
+    goodfetch_test_support::runtime().block_on(async {
+        let parent = TaskOwner::root(policy);
+        let child = Arc::new(parent.part("lazy-store"));
+        let actor = actor(&child);
+
+        parent.cancel();
+        assert!(child.token().is_cancelled());
+
+        let before_stop = actor
+            .run(|ran: &mut Ran| {
+                ran.push(7);
+                ran.clone()
+            })
+            .await;
+        assert_eq!(before_stop, Ok(vec![7]));
+
+        child.stop().await;
+        let after_stop = actor.run(|ran: &mut Ran| ran.len()).await;
+        assert!(after_stop.is_err(), "{after_stop:?}");
+
+        parent.stop().await;
+    });
+}

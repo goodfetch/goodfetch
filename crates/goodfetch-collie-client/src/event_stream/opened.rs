@@ -78,6 +78,10 @@ impl CallFlow for Flow {
 /// The call's own stream: the values its events open.
 pub(super) struct Opening<F: CallFlow = Flow> {
     shared: Arc<Shared<F>>,
+    /// Set by [`Opening::detach`] when a one-shot event waiter matched one
+    /// opened value and handed it to the caller, transferring call lifetime to
+    /// that opened value instead of cancelling on drop.
+    detached: bool,
 }
 
 /// One opened value's stream: its own events, each `{event, data}`.
@@ -107,6 +111,10 @@ struct Call<F> {
     values: Vec<Held>,
     /// The key the next value gets; the call's own stream is key 0.
     next_key: u64,
+    /// Whether the opening stream was detached after matching one value
+    /// (`wait_for_event`): future opener events are settled and ignored, and
+    /// the call cancels once the last active opened value closes or drops.
+    opening_detached: bool,
     state: State,
 }
 
@@ -261,10 +269,31 @@ impl<F: CallFlow> Opening<F> {
                     opened: VecDeque::new(),
                     values: Vec::new(),
                     next_key: OWN + 1,
+                    opening_detached: false,
                     state: State::Open,
                 }),
                 waiting: Arc::default(),
             }),
+            detached: false,
+        }
+    }
+
+    /// Detaches this opening stream after a one-shot event waiter matched one
+    /// opened value: drops unread queued openings and already-dropped rejected
+    /// values, ignores future openings, and lets the matched value keep reading
+    /// its own events until it closes or is dropped (ADR 0081).
+    pub(super) fn detach(&mut self) {
+        self.detached = true;
+        let mut call = lock(&self.shared.call);
+        call.opening_detached = true;
+        let unread: Vec<u64> = call.opened.drain(..).map(|(_, key)| key).collect();
+        let unread_count = unread.len();
+        call.values
+            .retain(|held| !held.gone && !unread.contains(&held.key));
+        (0..unread_count).for_each(|_| call.flow.settle());
+        if !call.values.iter().any(|held| !held.gone && !held.closed) {
+            call.flow.end();
+            call.state = State::Ended;
         }
     }
 
@@ -303,9 +332,12 @@ impl<F: CallFlow> Opening<F> {
 }
 
 impl<F: CallFlow> Drop for Opening<F> {
-    /// Cancels the call: each value's stream hands what it holds, then
-    /// ends.
+    /// Cancels the call unless detached to a matched opened value: each
+    /// value's stream hands what it holds, then ends.
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         let Some(mut call) = self.shared.call.lock_on_drop() else {
             return;
         };
@@ -358,10 +390,14 @@ impl<F: CallFlow> Drop for Opened<F> {
         held.gone = true;
         let unread = held.queue.len();
         held.queue.clear();
-        if held.closed || call.state.ended() {
+        if held.closed || call.state.ended() || call.opening_detached {
             call.values.swap_remove(index);
         }
         (0..unread).for_each(|_| call.flow.settle());
+        if call.opening_detached && !call.values.iter().any(|h| !h.gone && !h.closed) {
+            call.flow.end();
+            call.state = State::Ended;
+        }
     }
 }
 
@@ -411,6 +447,10 @@ impl<F: CallFlow> Call<F> {
         let EventEnvelope { event, data, .. } = envelope;
         let id = data.get(self.opens.id).cloned().unwrap_or(Value::Null);
         if event == self.opens.opener {
+            if self.opening_detached {
+                self.flow.settle();
+                return None;
+            }
             let key = self.next_key;
             self.next_key += 1;
             self.values.push(Held {
@@ -449,7 +489,12 @@ impl<F: CallFlow> Call<F> {
             return None;
         }
         held.queue.push_back(json!({"event": event, "data": data}));
-        Some(held.key)
+        let key = held.key;
+        if closes && self.opening_detached && !self.values.iter().any(|h| !h.gone && !h.closed) {
+            self.flow.end();
+            self.state = State::Ended;
+        }
+        Some(key)
     }
 }
 

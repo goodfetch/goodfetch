@@ -22,6 +22,7 @@ use goodfetch_protocol::foxhound::provenance::{
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::page::{PageId, PageResponse};
 use goodfetch_protocol::settings::page_check::PageCheck;
+use goodfetch_protocol::site_preferences::{Purpose, ResponseSitePreferences};
 
 use super::super::super::failure::AttemptFailure;
 use super::super::decoy;
@@ -375,6 +376,8 @@ pub(super) struct RecordTierArgs<'a> {
     pub(super) encoding: Option<EncodingProvenance>,
     pub(super) certificate_exception: Option<CertificateExceptionMark>,
     pub(super) origin: Option<ResponseOrigin>,
+    pub(super) purpose: Purpose,
+    pub(super) site_preferences: Option<ResponseSitePreferences>,
 }
 
 /// Records in the Run's Provenance the `tier` of `leased`'s attempt and
@@ -389,14 +392,22 @@ pub(super) async fn record_tier(args: RecordTierArgs<'_>) {
         encoding,
         certificate_exception,
         origin,
+        purpose,
+        site_preferences,
     } = args;
+    let site_preferences = site_preferences.filter(|prefs| !prefs.is_empty());
     let encoding = goodfetch_fetch_tier::record_tier(
         trace,
-        &leased.crawl_request.id,
-        &leased.crawl_request.label,
-        (&tier, no_wall_test),
-        encoding,
-        origin.as_ref(),
+        goodfetch_fetch_tier::TierRecord {
+            request_id: &leased.crawl_request.id,
+            label: &leased.crawl_request.label,
+            tier: &tier,
+            no_wall_test,
+            encoding,
+            origin: origin.as_ref(),
+            purpose,
+            site_preferences: site_preferences.as_ref(),
+        },
     )
     .await;
     lease.fetched(Fetched {
@@ -405,6 +416,8 @@ pub(super) async fn record_tier(args: RecordTierArgs<'_>) {
         certificate_exception,
         origin,
         robots_txt: None,
+        purpose: Some(purpose),
+        site_preferences,
         final_url: None,
     });
 }

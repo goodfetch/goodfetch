@@ -907,6 +907,7 @@ pub(super) fn effect(answer: &Answer) -> Effect {
             Why::Blocked(cause) => Effect::Blocked(cause.clone()),
             Why::PageCheckFailed { .. } => Effect::PageCheckFailed,
             Why::LoggedOut => Effect::LoggedOut,
+            Why::SourceUnavailable => Effect::SourceUnavailable,
             _ => Effect::Neutral,
         },
         Answer::Handled(CrawlRequestHandled {

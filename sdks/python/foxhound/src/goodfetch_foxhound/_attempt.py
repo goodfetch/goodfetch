@@ -51,6 +51,7 @@ from goodfetch_collie_client.generated.models import (
     SessionId,
 )
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
+from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.portal import CallGroup, call_sync, open_sequence
 from goodfetch_collie_client.response import AsyncResponse, Response
 from pydantic import BaseModel
@@ -103,6 +104,7 @@ from goodfetch_foxhound.generated.operations import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping
+    from datetime import timedelta
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.models import RunId
@@ -121,6 +123,7 @@ if TYPE_CHECKING:
     )
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import AsyncSequence, Sequence
+    from goodfetch_collie_client.waiters import AsyncExpectContext, ExpectContext
     from pydantic import JsonValue
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Dataset
@@ -143,6 +146,7 @@ R = TypeVar("R")
 _HostId = TypeVar("_HostId")
 _ChildHostId = TypeVar("_ChildHostId")
 _EventModel = TypeVar("_EventModel", bound=BaseModel)
+_ExpectValue = TypeVar("_ExpectValue")
 
 
 @dataclass(eq=False)
@@ -248,12 +252,75 @@ class AttemptAsyncHost(_AttemptHostBase[_HostId]):
         return self._inner
 
     async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         return await self._inner.call(
             operation,
             self._bind_params(params),
             timeout_setting=timeout_setting,
+            on_dispatch=on_dispatch,
+        )
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: Callable[[object], _ExpectValue],
+        *,
+        timeout_setting: str | None = None,
+    ) -> AsyncExpectContext[_ExpectValue]:
+        return self._inner.expect_call(
+            operation,
+            self._bind_params(params),
+            transform,
+            timeout_setting=timeout_setting,
+        )
+
+    async def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_EventModel],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: AsyncOpens[Any, Any] | None = None,
+    ) -> object:
+        return await self._inner.wait_event(
+            operation,
+            params,
+            event,
+            payload,
+            predicate=predicate,
+            timeout=timeout,
+            opens=opens,
+        )
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_EventModel],
+        *,
+        predicate: Callable[[Any], Awaitable[bool] | bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: AsyncOpens[Any, Any] | None = None,
+    ) -> AsyncExpectContext[object]:
+        return self._inner.expect_event(
+            operation,
+            params,
+            event,
+            payload,
+            predicate=predicate,
+            timeout=timeout,
+            opens=opens,
         )
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
@@ -306,12 +373,75 @@ class AttemptSyncHost(_AttemptHostBase[_HostId]):
         return self._inner.loop
 
     def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         return self._inner.call(
             operation,
             self._bind_params(params),
             timeout_setting=timeout_setting,
+            on_dispatch=on_dispatch,
+        )
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: Callable[[object], _ExpectValue],
+        *,
+        timeout_setting: str | None = None,
+    ) -> ExpectContext[_ExpectValue]:
+        return self._inner.expect_call(
+            operation,
+            self._bind_params(params),
+            transform,
+            timeout_setting=timeout_setting,
+        )
+
+    def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_EventModel],
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: Opens[Any, Any] | None = None,
+    ) -> object:
+        return self._inner.wait_event(
+            operation,
+            params,
+            event,
+            payload,
+            predicate=predicate,
+            timeout=timeout,
+            opens=opens,
+        )
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: type[_EventModel],
+        *,
+        predicate: Callable[[Any], bool] | None = None,
+        timeout: timedelta | NotGiven | None = not_given,
+        opens: Opens[Any, Any] | None = None,
+    ) -> ExpectContext[object]:
+        return self._inner.expect_event(
+            operation,
+            params,
+            event,
+            payload,
+            predicate=predicate,
+            timeout=timeout,
+            opens=opens,
         )
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:

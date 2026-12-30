@@ -538,6 +538,7 @@ fn write_download_event(stream: &mut std::net::TcpStream, sub_id: &Value, url: &
                 "event": "page.download",
                 "data": {
                     "page_id": "page-1",
+                    "download_id": "conformance-file-navigation.download-1",
                     "url": url,
                     "suggested_filename": "report.pdf"
                 }

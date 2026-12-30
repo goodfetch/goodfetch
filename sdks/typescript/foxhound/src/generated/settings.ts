@@ -625,6 +625,9 @@ const SPELLING: Spelling = {
       refresh: "refresh",
     }],
     source: { setting: "source", value: { fields: { "chromium_profile": "chromiumProfile" } } },
+    warmUp: ["warm_up", {
+      urls: "urls",
+    }],
   }],
   sink: ["sink", {
     files: ["files", {

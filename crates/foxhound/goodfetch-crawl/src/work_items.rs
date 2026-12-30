@@ -53,6 +53,7 @@ use goodfetch_protocol::foxhound::provenance::{
 use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
 use goodfetch_protocol::page::read::{TransformProvenance, UnreadField};
 use goodfetch_protocol::page::request::SecretHeader;
+use goodfetch_protocol::site_preferences::{Purpose, ResponseSitePreferences};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
 
@@ -983,6 +984,12 @@ pub(crate) struct Fetched {
     /// disallows, fetched while `site_preferences.respect_robots_txt` was
     /// off (ADR 0086).
     pub(crate) robots_txt: Option<RobotsTxtMark>,
+    /// The Run's declared `site_preferences.purpose` (ADR 0016).
+    pub(crate) purpose: Option<Purpose>,
+    /// The HTTP response-header Site preferences (`Content-Usage` and
+    /// `tdm-reservation`) observed on its document's response (ADRs 0016 and
+    /// 0086).
+    pub(crate) site_preferences: Option<ResponseSitePreferences>,
     /// Final URL after redirects/navigation for yield deduplication (spec #4752).
     pub(crate) final_url: Option<String>,
 }
@@ -1220,6 +1227,12 @@ fn build_provenance(
         payment: None,
         certificate_exception: fetched.certificate_exception.clone(),
         robots_txt: fetched.robots_txt,
+        purpose: fetched.purpose,
+        site_preferences: fetched
+            .site_preferences
+            .as_ref()
+            .filter(|prefs| !prefs.is_empty())
+            .cloned(),
         value_transforms: fields
             .map(|read| read.value_transforms.clone())
             .unwrap_or_default(),

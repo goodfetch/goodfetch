@@ -114,7 +114,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::live_view::CHANNEL_PATH;
 use goodfetch_protocol::page::{
-    CHALLENGE_UNSOLVED, PageId, PageResponse, SessionId, SitePreference,
+    CHALLENGE_UNSOLVED, Locator, PageId, PageResponse, SessionId, SitePreference,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_recording_gate::RecordingGate;
@@ -339,14 +339,16 @@ const READ_FIELDS: &str = include_str!("../src/fields/read.js");
 /// The rows C3's actions count, read over the actions alone: each of the
 /// program's reads is a wait, whose checks count on these rows too, and are
 /// C2's outcome, not an action's.
-const ACTION_ROWS: [Row; 8] = [
+const ACTION_ROWS: [Row; 10] = [
     Row::ActionScriptSends,
     Row::ActionCheckCommands,
     Row::ActionClickCommands,
     Row::ActionFillCommands,
     Row::ActionPressCommands,
     Row::ActionScrollCollectCommands,
+    Row::ActionClickToEnqueueCommands,
     Row::ActionHumanInputCommands,
+    Row::ActionHumanTypingCommands,
     Row::ActionOwnerRoundTrips,
 ];
 
@@ -398,21 +400,25 @@ const SERVICE_WORKER_TRACKER: &str = "http://192.0.2.1/js/adobe-analytics.js";
 
 /// The guard's check, disarm, and `set_value` source markers, so the scripted
 /// browser verifies that none are sent outside the one-time per-document
-/// guard bundle evaluation (ADR 0140's C3, #1893).
+/// guard bundle evaluation (ADR 0140's C2/C3, #1893, #3281).
 const CHECK_MARKER: &str = "async function check(";
 const DISARM_MARKER: &str = "function disarm(";
 const SET_VALUE_MARKER: &str = "function setValue(";
+
+/// Number of cells returned by B2's 200-cell table read (`#3281`, ADR 0140 C2).
+const TABLE_CELLS: usize = 200;
 
 /// The element each action of the program acts on, which the browser's
 /// answers make ready at once.
 const FIELD: &str = "#field";
 
 /// Each guarded action of the program on each page, by its kind: C3's.
-const ACTIONS: [(&str, &str); 4] = [
+const ACTIONS: [(&str, &str); 5] = [
     ("click", "locator.click"),
     ("fill", "locator.fill"),
     ("press", "locator.press"),
     ("scroll_collect", "locator.scroll_collect"),
+    ("click_to_enqueue", DISCOVER_LINKS_BY_CLICKING.name),
 ];
 
 /// How many fills the program sends at once on each page: two, which the
@@ -432,9 +438,19 @@ pub(crate) struct Counted {
     pub(crate) checks: u64,
     /// The guarded actions the engine answered, by kind.
     pub(crate) attempts: BTreeMap<&'static str, u64>,
+    /// Total characters typed through human-like `fill` / `press_sequentially`
+    /// (`C3.commands.human_typing`, ADR 0140, #1022).
+    pub(crate) human_typing_chars: u64,
     /// The engine reads in a frame the browser answered while the program
     /// read, each one `Runtime.callFunctionOn`.
     pub(crate) reads: u64,
+    /// The 200-cell table reads (`locator.all_text_contents`) answered through
+    /// the guard bundle while the program read (#3281).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "asserted by tests/it/session_counts.rs")
+    )]
+    pub(crate) table_reads: u64,
     /// The documents and frames those reads ran in.
     pub(crate) documents: u64,
     /// The commands the browser read while the program read.
@@ -459,6 +475,9 @@ pub(crate) struct Counted {
     /// only the one-time guard bundle evaluations, never a check, disarm,
     /// fill, or press call (#1893, C3-5).
     pub(crate) guard_source_sends: u64,
+    /// Guarded action `Turn::check` calls that carried registered inline
+    /// `locator_handlers` (`#3283`, ADR 0140 C2/C3).
+    pub(crate) locator_handler_checks: u64,
     /// The serializations of the page the browser answered while the
     /// program read its formats, each one `DOM.getOuterHTML`.
     pub(crate) serializations: u64,
@@ -588,6 +607,8 @@ struct Reading {
     now: AtomicBool,
     /// The calls answered while it read.
     calls: AtomicU64,
+    /// The 200-cell table reads (`CALL_READ` on the guard bundle) answered while it read (#3281).
+    table_reads: AtomicU64,
     /// The commands read while it read, each once.
     commands: AtomicU64,
     /// The document and frame of each world a call ran in.
@@ -604,6 +625,8 @@ struct Reading {
     guard_installs: AtomicU64,
     /// Commands carrying `check.js`, `disarm.js`, or `set_value.js` source.
     guard_source_sends: AtomicU64,
+    /// Guarded action `Turn::check` calls carrying inline `locator_handlers`.
+    locator_handler_checks: AtomicU64,
     /// Whether the program reads a page's formats now.
     serializing: AtomicBool,
     /// The serializations answered while it read formats.
@@ -738,7 +761,7 @@ const SERIALIZED: &str = r#"<!doctype html><html><head><title>Page</title></head
 const SHIFT_JIS_SERIALIZED: &str = r#"<!doctype html><html><head><meta charset="Shift_JIS"><title>日本語</title></head><body><main><a href="/next">次へ</a></main></body></html>"#;
 
 /// The states a locator wait waits for, as its check's argument names them.
-const WAITED: [&str; 4] = ["attached", "detached", "visible", "hidden"];
+const WAITED: [&str; 5] = ["attached", "detached", "visible", "hidden", "enabled"];
 
 /// The browser's counts of what it read and sent, each the unit of a row.
 #[derive(Default)]
@@ -1819,6 +1842,30 @@ fn call_function_on(
             if function.contains("this.setValue(") {
                 return Ok((value(json!({ "set": true, "gone": false })), Vec::new()));
             }
+            if function.contains("this.resolve(") && argument.get("kind").is_some() {
+                let outcome = match argument["kind"].as_str() {
+                    Some("all_text_contents" | "all_inner_texts") => {
+                        let values: Vec<String> = (1..=TABLE_CELLS)
+                            .map(|cell| format!("cell-{cell}"))
+                            .collect();
+                        json!({ "state": "strings", "values": values })
+                    }
+                    Some("get_attribute") => json!({ "state": "optional_string", "value": null }),
+                    Some("text_content") => {
+                        json!({ "state": "optional_string", "value": "cell-1" })
+                    }
+                    Some("bounding_box") => json!({
+                        "state": "box",
+                        "value": { "x": 10.0, "y": 20.0, "width": 80.0, "height": 24.0 },
+                    }),
+                    Some("is_enabled" | "is_checked" | "is_editable") => {
+                        json!({ "state": "bool", "value": true })
+                    }
+                    Some("is_disabled") => json!({ "state": "bool", "value": false }),
+                    _ => json!({ "state": "string", "value": "cell-1" }),
+                };
+                return Ok((value(outcome), Vec::new()));
+            }
             return Ok((json!({ "result": { "type": "undefined" } }), Vec::new()));
         }
         gone_walker(page, object_id)?;
@@ -1980,6 +2027,23 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
             value(json!({ "localStorage": [], "indexedDB": [] })),
             Vec::new(),
         );
+    }
+    if function.contains("goodfetch.guard.discovery_next_handle") {
+        return (
+            value(json!({
+                "state": "ok",
+                "handles": [1_000_000],
+                "href": document,
+                "base_url": document,
+            })),
+            Vec::new(),
+        );
+    }
+    if function.contains("history.replaceState") {
+        return (value(json!(format!("{document}#discovered"))), Vec::new());
+    }
+    if function.contains("goodfetch.guard.targets") {
+        return (value(json!(null)), Vec::new());
     }
     if WAITED.contains(&argument["action"].as_str().unwrap_or_default()) {
         return (value(json!({ "state": "ready" })), Vec::new());
@@ -2510,10 +2574,25 @@ fn record_reading(method: &str, params: &Value, page: &Page, counts: &Heard) {
             reading.isolated_evaluates.fetch_add(1, Ordering::Relaxed);
         }
         if is_guard_handle
+            && function.contains("this.resolve(")
+            && params["arguments"][0]["value"].get("kind").is_some()
+            && reading.now.load(Ordering::Relaxed)
+        {
+            reading.table_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_guard_handle
             && function.contains("this.check(")
             && !reading.now.load(Ordering::Relaxed)
         {
             counts.checks.fetch_add(1, Ordering::Relaxed);
+            if params["arguments"][0]["value"]["locator_handlers"]
+                .as_array()
+                .is_some_and(|handlers| !handlers.is_empty())
+            {
+                reading
+                    .locator_handler_checks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     reading.formats_and_fields(method, params);
@@ -3243,7 +3322,8 @@ pub(crate) enum Armed {
     HumanInputOn,
     /// Exercises guarded clicks, typing (`fill` and `press_sequentially`),
     /// and delayed clicks on a `stealth` Session with `stealth.human_input`
-    /// off, verifying zero `C3.commands.human_input` work (ADR 0140, #4619).
+    /// off, verifying zero `C3.commands.human_input` and
+    /// `C3.commands.human_typing` work (ADR 0140, #4619, #1022).
     HumanInputOff,
     /// Simulates a document holding an author closed shadow root and performs
     /// repeated `locator.aria_snapshot` reads to verify navigation-generation
@@ -3253,6 +3333,10 @@ pub(crate) enum Armed {
     /// 200 documents, exercising `sessions/charset_refetch.rs` (`C5.charset_refetches`,
     /// spec #4662, #4698).
     CharsetRefetch,
+    /// Registers a `page.add_locator_handler` on the Borrowed page verifying
+    /// inline handler checks through `Turn::check` keep C2/C3 counts at their
+    /// Quality register figures (ADR 0140, #3283).
+    LocatorHandler,
 }
 
 /// What the program hands the viewer once its Session's page opened: the
@@ -3407,6 +3491,44 @@ fn assert_challenge_blocked(method: &str, reply: &Value) {
     );
 }
 
+/// Whether `run_actions` runs discovery clicks on this cell: clean relayed
+/// pool cells skip `click_to_enqueue` because `discovery::click_one` calls
+/// `ensure_fetch()` (`Fetch.enable`), which would violate
+/// `C5.fetch_messages_no_rule == 0` (#1475, #1895).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClickToEnqueue {
+    Run,
+    Skip,
+}
+
+/// Whether `browsers`, `armed`, and `settings` form a clean relayed pool cell
+/// that must keep `Fetch.enable` off (`C5.fetch_messages_no_rule == 0`).
+fn is_clean_pool(browsers: Browsers, armed: Armed, settings: &Map<String, Value>) -> bool {
+    if !matches!(
+        browsers,
+        Browsers::Pool | Browsers::PoolReuseOff | Browsers::PoolSpareBlank | Browsers::PoolHops
+    ) {
+        return false;
+    }
+    if matches!(
+        armed,
+        Armed::RouteAndListener | Armed::GatedObserver | Armed::Proxied
+    ) {
+        return false;
+    }
+    let lists_off = settings.get("filter_lists").is_some_and(|lists| {
+        ["ads", "trackers", "annoyances", "first_party_scripts"]
+            .into_iter()
+            .all(|key| lists.get(key) == Some(&json!(false)))
+    });
+    let block_resources_empty = settings
+        .get("browser")
+        .and_then(|browser| browser.get("block_resources"))
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    lists_off && block_resources_empty
+}
+
 /// What a program does on a Session: on a Borrowed browser, opens a page and
 /// navigates it to each of [`PAGES`], so a navigation sits in the middle; in
 /// the browser pool, opens a page at each and releases it after. On each
@@ -3435,8 +3557,14 @@ async fn program(
             .and_then(|stealth| stealth.get("human_input"))
             .and_then(Value::as_bool)
             != Some(false);
+    let click_to_enqueue = if is_clean_pool(browsers, armed, &settings) {
+        ClickToEnqueue::Skip
+    } else {
+        ClickToEnqueue::Run
+    };
     client.start_run(settings).await;
     let mut attempts = BTreeMap::new();
+    let mut human_typing_chars = 0_u64;
     let mut encodings = Vec::new();
     let mut blocks_found = 0_u64;
     if matches!(
@@ -3510,9 +3638,20 @@ async fn program(
             }
             on_page(
                 client,
-                (&opened["page_id"], url, armed, human_input_on),
+                (
+                    &opened["page_id"],
+                    url,
+                    armed,
+                    human_input_on,
+                    click_to_enqueue,
+                ),
                 (heard, work),
-                (during_reads, by_fields, &mut attempts),
+                (
+                    during_reads,
+                    by_fields,
+                    &mut attempts,
+                    &mut human_typing_chars,
+                ),
             )
             .await;
             if armed == Armed::GatedObserver && url == PAGES[0] {
@@ -3576,6 +3715,7 @@ async fn program(
         }
         return Programmed {
             attempts,
+            human_typing_chars,
             sessions_opened: 1,
             pages_released: released,
             hops,
@@ -3616,6 +3756,17 @@ async fn program(
             .start(
                 "page.on",
                 &json!({ "page_id": opened["page_id"], "event": "request" }),
+            )
+            .await;
+    }
+    if armed == Armed::LocatorHandler {
+        client
+            .start(
+                "page.add_locator_handler",
+                &json!({
+                    "page_id": opened["page_id"],
+                    "locator": { "page_id": opened["page_id"], "selector": "#overlay" },
+                }),
             )
             .await;
     }
@@ -3680,9 +3831,20 @@ async fn program(
         quiet(&heard.units, work).await;
         on_page(
             client,
-            (&opened["page_id"], url, armed, human_input_on),
+            (
+                &opened["page_id"],
+                url,
+                armed,
+                human_input_on,
+                click_to_enqueue,
+            ),
             (heard, work),
-            (during_reads, by_fields, &mut attempts),
+            (
+                during_reads,
+                by_fields,
+                &mut attempts,
+                &mut human_typing_chars,
+            ),
         )
         .await;
         if armed == Armed::ClosedShadow && url == PAGES[0] {
@@ -3718,6 +3880,7 @@ async fn program(
     }
     Programmed {
         attempts,
+        human_typing_chars,
         sessions_opened: 1,
         pages_released: 0,
         hops: 0,
@@ -3770,17 +3933,25 @@ async fn warmup_worlds(
 
 /// Reads `page_id`'s document, its formats and its fields, adding what each
 /// counted to `during_reads` and, by the number of fields, to `by_fields`,
-/// then, on each page but the Consent prompt's, clicks, fills, presses and
-/// scroll-collects, adding each to `attempts`: the prompt's page is C4's, and
-/// its runner's work no action's.
+/// then, on each page but the Consent prompt's, clicks, fills, presses,
+/// scroll-collects, and (except on clean relayed pool cells) clicks to enqueue
+/// links, adding each to `attempts`: the prompt's page is C4's, and its
+/// runner's work no action's.
 async fn on_page(
     client: &mut Client,
-    (page_id, url, armed, human_input_on): (&Value, &str, Armed, bool),
+    (page_id, url, armed, human_input_on, click_to_enqueue): (
+        &Value,
+        &str,
+        Armed,
+        bool,
+        ClickToEnqueue,
+    ),
     (heard, work): (&Heard, &CountedWork),
-    (during_reads, by_fields, attempts): (
+    (during_reads, by_fields, attempts, human_typing_chars): (
         &mut BTreeMap<&'static str, u64>,
         &mut ByFields,
         &mut BTreeMap<&'static str, u64>,
+        &mut u64,
     ),
 ) {
     warmup_worlds(client, page_id, (heard, work), during_reads).await;
@@ -3811,6 +3982,20 @@ async fn on_page(
     assert!(
         !aria_text.is_empty() && !aria_text.contains("[ref="),
         "default-mode page.aria_snapshot must return plain text without refs: {aria_text:?}"
+    );
+    let table_cells = client
+        .call(
+            "locator.all_text_contents",
+            &json!({ "locator": { "page_id": page_id, "selector": "#table-200 td" } }),
+        )
+        .await;
+    let table_values = table_cells["values"]
+        .as_array()
+        .expect("locator.all_text_contents answers with a string array");
+    assert_eq!(
+        table_values.len(),
+        TABLE_CELLS,
+        "B2 200-cell table read must return all {TABLE_CELLS} cells"
     );
     quiet(&heard.units, work).await;
     heard.reading.now.store(false, Ordering::Relaxed);
@@ -3861,21 +4046,33 @@ async fn on_page(
     if url == CONSENT_PAGE {
         return;
     }
-    run_actions(client, &locator, armed, human_input_on, attempts).await;
+    run_actions(
+        client,
+        &locator,
+        (armed, human_input_on, click_to_enqueue),
+        attempts,
+        human_typing_chars,
+    )
+    .await;
 }
 
 /// Runs each guarded action of [`ACTIONS`] on `locator`, recording each
-/// attempt under its counted action kind.
+/// attempt under its counted action kind and characters typed under human-like
+/// typing.
 async fn run_actions(
     client: &mut Client,
     locator: &Value,
-    armed: Armed,
-    human_input_on: bool,
+    (armed, human_input_on, click_to_enqueue): (Armed, bool, ClickToEnqueue),
     attempts: &mut BTreeMap<&'static str, u64>,
+    human_typing_chars: &mut u64,
 ) {
+    const FILL_VALUE: &str = "typed";
     for (kind, operation) in ACTIONS {
+        if kind == "click_to_enqueue" && click_to_enqueue == ClickToEnqueue::Skip {
+            continue;
+        }
         let params = match kind {
-            "fill" => json!({ "locator": locator, "value": "typed" }),
+            "fill" => json!({ "locator": locator, "value": FILL_VALUE }),
             "press" => json!({ "locator": locator, "key": "Enter" }),
             "scroll_collect" => json!({
                 "locator": locator,
@@ -3886,8 +4083,9 @@ async fn run_actions(
             }),
             _ => json!({ "locator": locator }),
         };
-        let attempt_kind = if human_input_on && matches!(kind, "click" | "fill" | "scroll_collect")
-        {
+        let attempt_kind = if human_input_on && kind == "fill" {
+            "human_typing"
+        } else if human_input_on && matches!(kind, "click" | "scroll_collect") {
             "human_input"
         } else {
             kind
@@ -3912,20 +4110,45 @@ async fn run_actions(
                     "`locator.scroll_collect` returned unexpected rows: {message}"
                 );
             }
+            if kind == "click_to_enqueue" {
+                assert!(
+                    message["result"]["urls"]
+                        .as_array()
+                        .is_some_and(|urls| urls.len() == 1)
+                        && message["result"]["refused"]
+                            .as_array()
+                            .is_some_and(Vec::is_empty),
+                    "`{operation}` returned unexpected discovery result: {message}"
+                );
+            }
             *attempts.entry(attempt_kind).or_insert(0) += 1;
+            if attempt_kind == "human_typing" {
+                *human_typing_chars +=
+                    u64::try_from(FILL_VALUE.chars().count()).expect("invariant: literal len");
+            }
         }
     }
     if armed == Armed::HumanInputOn {
-        for (operation, params) in [
+        const SEQ_TEXT: &str = "ok";
+        for (attempt_kind, typed_chars, operation, params) in [
             (
+                "human_typing",
+                u64::try_from(SEQ_TEXT.chars().count()).expect("invariant: literal len"),
                 "locator.press_sequentially",
-                json!({ "locator": locator, "text": "ok" }),
+                json!({ "locator": locator, "text": SEQ_TEXT }),
             ),
             (
+                "human_input",
+                0,
                 "locator.scroll_into_view_if_needed",
                 json!({ "locator": locator }),
             ),
-            ("locator.click", json!({ "locator": locator, "delay": 250 })),
+            (
+                "human_input",
+                0,
+                "locator.click",
+                json!({ "locator": locator, "delay": 250 }),
+            ),
         ] {
             let id = client.start(operation, &params).await;
             let message = client.answer(id).await;
@@ -3933,7 +4156,8 @@ async fn run_actions(
                 message.get("result").is_some(),
                 "`{operation}` failed: {message}"
             );
-            *attempts.entry("human_input").or_insert(0) += 1;
+            *attempts.entry(attempt_kind).or_insert(0) += 1;
+            *human_typing_chars += typed_chars;
         }
     } else if armed == Armed::HumanInputOff {
         for (attempt_kind, operation, params) in [
@@ -4087,6 +4311,14 @@ const ALIVE_TASKS: Operation = Operation {
     ..OPEN_POOL_PAGE
 };
 
+/// Runs discovery clicks (`BrowserPages::discover_links_by_clicking`) on a
+/// page's locator: `{ locator }`, answered with `{ base_url, urls, aborted, refused }`.
+const DISCOVER_LINKS_BY_CLICKING: Operation = Operation {
+    name: "test.discover_links_by_clicking",
+    description: "Runs discovery clicks on a page through BrowserPages.",
+    ..OPEN_POOL_PAGE
+};
+
 /// The name of the pool's Session a program opens its pages in.
 const POOLED: &str = "pooled";
 
@@ -4198,7 +4430,8 @@ impl HandlerPages for PoolPages {
 
 /// The program's operations on the browser pool's pages.
 fn pool_pages(pages: &PoolPages) -> Contribution {
-    let (opening, closing, releasing, fetching, retiring) = (
+    let (opening, closing, releasing, fetching, retiring, discovering) = (
+        pages.clone(),
         pages.clone(),
         pages.clone(),
         pages.clone(),
@@ -4306,6 +4539,7 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                             spare_page,
                             idle_timeout,
                         },
+                        attempt: None,
                     };
                     let fetched = pages
                         .fetch(&run_id, &pooled, PageValue::empty(), &request, &context)
@@ -4356,6 +4590,28 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
             &ALIVE_TASKS,
             move |_params: Value, _context: CallContext| async move {
                 Ok::<_, CallError>(json!({ "alive": alive_tasks() }))
+            },
+        ))
+        .with_handler(Handler::new(
+            &DISCOVER_LINKS_BY_CLICKING,
+            move |params: Value, context: CallContext| {
+                let pages = discovering.pages();
+                async move {
+                    let locator: Locator = serde_json::from_value(params["locator"].clone())
+                        .map_err(|error| {
+                            CallError::protocol(
+                                goodfetch_protocol::jsonrpc::ProtocolFailure::InvalidParams,
+                                format!("invalid discovery locator: {error}"),
+                            )
+                        })?;
+                    let discovered = pages.discover_links_by_clicking(&locator, &context).await?;
+                    Ok::<_, CallError>(json!({
+                        "base_url": discovered.base_url,
+                        "urls": discovered.urls,
+                        "aborted": discovered.aborted,
+                        "refused": discovered.refused,
+                    }))
+                }
             },
         ))
 }
@@ -4677,6 +4933,7 @@ fn verify_gate_records(gate: &RecordingGate) -> (u64, u64) {
 
 struct Programmed {
     attempts: BTreeMap<&'static str, u64>,
+    human_typing_chars: u64,
     sessions_opened: u64,
     pages_released: u64,
     hops: u64,
@@ -4698,6 +4955,7 @@ fn build_counted(
 ) -> Counted {
     let Programmed {
         attempts,
+        human_typing_chars,
         sessions_opened,
         pages_released,
         hops,
@@ -4717,7 +4975,9 @@ fn build_counted(
         navigations: heard.navigations.load(Ordering::Relaxed),
         checks: heard.checks.load(Ordering::Relaxed),
         attempts,
+        human_typing_chars,
         reads: reading.calls.load(Ordering::Relaxed),
+        table_reads: reading.table_reads.load(Ordering::Relaxed),
         documents: reading.documents(),
         read_commands: reading.commands.load(Ordering::Relaxed),
         isolated_evaluates: reading.isolated_evaluates.load(Ordering::Relaxed),
@@ -4726,6 +4986,7 @@ fn build_counted(
         walker_source_sends: reading.walker_source_sends.load(Ordering::Relaxed),
         guard_installs: reading.guard_installs.load(Ordering::Relaxed),
         guard_source_sends: reading.guard_source_sends.load(Ordering::Relaxed),
+        locator_handler_checks: reading.locator_handler_checks.load(Ordering::Relaxed),
         serializations: reading.serializations.load(Ordering::Relaxed),
         serialization_commands: reading.serialization_commands.load(Ordering::Relaxed),
         field_reads: reading.field_reads.load(Ordering::Relaxed),

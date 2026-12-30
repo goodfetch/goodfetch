@@ -13,7 +13,9 @@ use serde::de::DeserializeOwned;
 
 use super::CdpPage;
 use super::driver::{GUARD_WORLD, world};
-use super::functions::{call_walker, evaluation, install_walker, page_function_world};
+use super::functions::{
+    WalkerDomMode, call_walker, evaluation, install_walker, page_function_world,
+};
 use super::paused::NotTaken;
 use super::runtime_values::{called_returned, returned};
 use crate::errors::Call;
@@ -416,10 +418,11 @@ impl CdpPage {
         session: &super::TargetSession,
         walker_object_id: &str,
         call: &str,
+        dom_mode: WalkerDomMode,
     ) -> Result<Returned, NotTaken> {
         Ok(called_returned(
             self.page
-                .command_on(session, &call_walker(walker_object_id, call))
+                .command_on(session, &call_walker(walker_object_id, call, dom_mode))
                 .await?,
         ))
     }
@@ -518,7 +521,10 @@ impl CdpPage {
         let declaration = format!("function() {{ return ({expression}); }}");
         let called = self
             .page
-            .command_on(session, &call_walker(&main_doc_id, &declaration))
+            .command_on(
+                session,
+                &call_walker(&main_doc_id, &declaration, WalkerDomMode::Plain),
+            )
             .await;
         self.release_object_on(session, main_doc_id).await;
         Ok(Some(called_returned(called?)))
@@ -526,9 +532,177 @@ impl CdpPage {
 
     /// Best-effort release of a remote-object handle on `session`.
     async fn release_object_on(&self, session: &super::TargetSession, object_id: String) {
+        self.release_object(Some(session), object_id).await;
+    }
+
+    /// Calls `function` on `handle_object_id` with JSON `arguments`, returning
+    /// the resulting remote-object handle (`returnByValue: false`).
+    ///
+    /// # Errors
+    ///
+    /// When the world's document went, or the page's target.
+    pub(crate) async fn call_handle_for_object(
+        &self,
+        target: Option<&super::TargetSession>,
+        handle_object_id: &str,
+        function: &str,
+        arguments: Vec<serde_json::Value>,
+    ) -> Result<Option<String>, NotTaken> {
+        let called = self
+            .page
+            .command_target(
+                target,
+                &runtime::CallFunctionOnParams {
+                    function_declaration: function.to_owned(),
+                    object_id: Some(handle_object_id.to_owned()),
+                    arguments: Some(
+                        arguments
+                            .into_iter()
+                            .map(|value| runtime::CallArgument {
+                                value: Some(value),
+                                unserializable_value: None,
+                                object_id: None,
+                            })
+                            .collect(),
+                    ),
+                    silent: Some(true),
+                    return_by_value: Some(false),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: Some(false),
+                    execution_context_id: None,
+                    object_group: None,
+                    throw_on_side_effect: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await?;
+        if called.exception_details.is_some() {
+            return Ok(None);
+        }
+        Ok(called.result.object_id)
+    }
+
+    /// Resolves a DOM node represented by `source_object_id` (in any world)
+    /// into `target_context` (`None` for the frame's main world, `Some(ctx)`
+    /// for an isolated world) via `DOM.describeNode` + `DOM.resolveNode`,
+    /// releasing `source_object_id` afterwards (ADR 0121).
+    ///
+    /// # Errors
+    ///
+    /// When the node, document, or target went.
+    pub(crate) async fn resolve_object_to_world(
+        &self,
+        target: Option<&super::TargetSession>,
+        source_object_id: String,
+        target_context: Option<i64>,
+        object_group: Option<&str>,
+    ) -> Result<Option<String>, NotTaken> {
+        let described = self
+            .page
+            .command_target(
+                target,
+                &dom::DescribeNodeParams {
+                    node_id: None,
+                    backend_node_id: None,
+                    object_id: Some(source_object_id.clone()),
+                    depth: Some(0),
+                    pierce: None,
+                },
+            )
+            .await;
+        self.release_object(target, source_object_id).await;
+        let backend_node_id = described?.node.backend_node_id;
+        let resolved = self
+            .page
+            .command_target(
+                target,
+                &dom::ResolveNodeParams {
+                    node_id: None,
+                    backend_node_id: Some(backend_node_id),
+                    object_group: object_group.map(str::to_owned),
+                    execution_context_id: target_context,
+                },
+            )
+            .await?;
+        Ok(resolved.object.object_id)
+    }
+
+    /// Invokes a page-function declaration on `target_object_id` (passing
+    /// `extra_object_ids` as `arguments`), awaiting its promise and returning
+    /// its walked JSON value (ADR 0085 and ADR 0121).
+    ///
+    /// # Errors
+    ///
+    /// When the document or target went.
+    pub(crate) async fn call_page_function_on_object(
+        &self,
+        target: Option<&super::TargetSession>,
+        target_object_id: &str,
+        function_declaration: &str,
+        extra_object_ids: &[String],
+    ) -> Result<Returned, NotTaken> {
+        let arguments = (!extra_object_ids.is_empty()).then(|| {
+            extra_object_ids
+                .iter()
+                .map(|object_id| runtime::CallArgument {
+                    value: None,
+                    unserializable_value: None,
+                    object_id: Some(object_id.clone()),
+                })
+                .collect()
+        });
+        let returns = self
+            .page
+            .command_target(
+                target,
+                &runtime::CallFunctionOnParams {
+                    function_declaration: function_declaration.to_owned(),
+                    object_id: Some(target_object_id.to_owned()),
+                    arguments,
+                    silent: Some(true),
+                    return_by_value: Some(true),
+                    generate_preview: None,
+                    user_gesture: None,
+                    await_promise: Some(true),
+                    execution_context_id: None,
+                    object_group: None,
+                    throw_on_side_effect: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+            )
+            .await?;
+        Ok(called_returned(returns))
+    }
+
+    /// Releases a temporary remote object handle on `target`.
+    pub(crate) async fn release_object(
+        &self,
+        target: Option<&super::TargetSession>,
+        object_id: String,
+    ) {
         let _ = self
             .page
-            .command_on(session, &runtime::ReleaseObjectParams { object_id })
+            .command_target(target, &runtime::ReleaseObjectParams { object_id })
+            .await;
+    }
+
+    /// Releases a temporary remote object group on `target`.
+    pub(crate) async fn release_object_group(
+        &self,
+        target: Option<&super::TargetSession>,
+        object_group: &str,
+    ) {
+        let _ = self
+            .page
+            .command_target(
+                target,
+                &runtime::ReleaseObjectGroupParams {
+                    object_group: object_group.to_owned(),
+                },
+            )
             .await;
     }
 
@@ -578,10 +752,11 @@ impl CdpPage {
         &self,
         walker_object_id: &str,
         call: &str,
+        dom_mode: WalkerDomMode,
     ) -> Result<Returned, NotTaken> {
         Ok(called_returned(
             self.page
-                .command(&call_walker(walker_object_id, call))
+                .command(&call_walker(walker_object_id, call, dom_mode))
                 .await?,
         ))
     }

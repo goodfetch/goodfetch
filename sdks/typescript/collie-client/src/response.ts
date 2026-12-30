@@ -355,3 +355,22 @@ export class Response {
     }
   }
 }
+
+/**
+ * A request a page sent and the response it got, which `page.waitForResponse`
+ * and `page.waitForRequestFinished` answer (ADRs 0080 and 0085): its `response`
+ * reads its body as any `Response` does, and one that `waitForRequestFinished`
+ * answered reads it whole once the page has moved on.
+ */
+export class Exchange {
+  /** The request, as the browser sent it. */
+  readonly request: types.PageRequest;
+  /** The response it got. */
+  readonly response: Response;
+
+  /** @internal The page's handle makes one; a program never constructs one. */
+  constructor(host: HandleHost<types.PageId, CollieOperationTypes>, exchange: types.PageExchange) {
+    this.request = exchange.request;
+    this.response = new Response(host, exchange.response);
+  }
+}

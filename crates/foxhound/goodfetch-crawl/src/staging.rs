@@ -597,14 +597,27 @@ impl Staging {
     }
 
     /// Notes how `attempt` fetched its run's document, in place of what an
-    /// earlier run of it noted, its robots.txt mark and final URL kept unless
-    /// `fetched` names one; nothing once the attempt ended.
+    /// earlier run of it noted, its robots.txt mark, declared Purpose, and
+    /// final URL kept unless `fetched` names one (and `site_preferences`
+    /// replaced whenever a new tier records a response so escalation never
+    /// leaks stale headers, while preserved on partial updates like
+    /// `robots_txt_ignored`); nothing once the attempt ended.
     pub(crate) fn fetched(&self, attempt: AttemptKey<&str>, fetched: Fetched) {
         if let Some(entry) = self.entries().get_mut(&attempt.owned()) {
             let robots_txt = fetched.robots_txt.or(entry.fetched.robots_txt);
             let final_url = fetched.final_url.or_else(|| entry.fetched.final_url.take());
+            let purpose = fetched.purpose.or(entry.fetched.purpose);
+            let site_preferences = if fetched.tier.is_some() {
+                fetched.site_preferences
+            } else {
+                fetched
+                    .site_preferences
+                    .or_else(|| entry.fetched.site_preferences.take())
+            };
             entry.fetched = Fetched {
                 robots_txt,
+                purpose,
+                site_preferences,
                 final_url,
                 ..fetched
             };

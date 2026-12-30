@@ -713,3 +713,254 @@ fn verdict_for_until_returns_retired_immediately_for_superseded_loader_and_prese
         );
     });
 }
+
+/// Refetch consent waiting (`await_refetch_consent_verdict_until`) tracks
+/// child-frame and OOPIF passes (`Attached -> Starting -> Running -> Settled`),
+/// preserves live `Attached` OOPIFs across `Walls::navigated(L2)`, wakes
+/// immediately on `put` / `put_ask`, settles on `ChildBeginGuard` drop or
+/// frame/session detach, caps child waits to `child_end`, and leaves ordinary
+/// `verdict_until` completely untouched (ADR 0048 & ADR 0052; #1071).
+#[test]
+fn refetch_consent_verdict_tracks_child_lifecycle_early_wall_wake_and_detach_guards() {
+    use crate::cdp::TargetSession;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.attach_runner();
+
+        let s_main = TargetSession("session-main".to_owned());
+        let s_oopif = TargetSession("session-oopif".to_owned());
+        let s_dead = TargetSession("session-dead".to_owned());
+        let f_oopif = "frame-oopif".to_owned();
+        let f_same = "frame-same".to_owned();
+
+        // 1. L1 has an unsettled same-origin child; L2's OOPIF attaches right
+        //    before `Walls::navigated("L2")`: `navigated("L2")` clears L1's
+        //    `Starting` child while retaining live `Attached` OOPIF entries.
+        walls.navigated("L1");
+        walls.child_starting("L1", s_main.clone(), f_same.clone(), "C1".to_owned());
+        walls.child_attached(s_oopif.clone(), f_oopif.clone());
+        walls.navigated("L2");
+
+        // Ordinary `verdict_until` ignores child-frame tracking (0 wait).
+        let start = clock.now();
+        assert_eq!(
+            walls
+                .verdict_until(Some("L2"), start + Duration::from_secs(30), clock)
+                .await,
+            VerdictWait::Settled
+        );
+        assert_eq!(clock.now() - start, Duration::ZERO);
+
+        // Refetch waiter waits across Attached -> Starting -> Running -> Settled.
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .await_refetch_consent_verdict_until(
+                        "L2",
+                        start + Duration::from_secs(30),
+                        start + Duration::from_secs(4),
+                        clock,
+                    )
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                walls.child_starting("L2", s_oopif.clone(), f_oopif.clone(), "C2".to_owned());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                walls.child_running(&s_oopif, &f_oopif, "C2");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                walls.child_settled(&s_oopif, &f_oopif, "C2");
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Settled);
+        assert_eq!(elapsed, Duration::from_millis(700));
+
+        // 2. Synchronous `Settled` arriving before `child_running` is preserved
+        //    (never reverted back to `Running`).
+        walls.child_starting(
+            "L2",
+            s_same_session(&s_main),
+            f_same.clone(),
+            "C3".to_owned(),
+        );
+        walls.child_settled(&s_main, &f_same, "C3");
+        walls.child_running(&s_main, &f_same, "C3");
+        let start = clock.now();
+        assert_eq!(
+            walls
+                .await_refetch_consent_verdict_until(
+                    "L2",
+                    start + Duration::from_secs(30),
+                    start + Duration::from_secs(4),
+                    clock,
+                )
+                .await,
+            VerdictWait::Settled
+        );
+        assert_eq!(clock.now() - start, Duration::ZERO);
+
+        // 3. Early wake on `put` and `put_ask` while child is still `Running`,
+        //    and `take_for_loader` clears both `wall` and `ask_domain`.
+        walls.child_starting("L2", s_oopif.clone(), f_oopif.clone(), "C4".to_owned());
+        walls.child_running(&s_oopif, &f_oopif, "C4");
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .await_refetch_consent_verdict_until(
+                        "L2",
+                        start + Duration::from_secs(30),
+                        start + Duration::from_secs(4),
+                        clock,
+                    )
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                walls.put_ask(
+                    Wall {
+                        loader: "L2".to_owned(),
+                        rule: "consent-wall-covers",
+                    },
+                    "site.test".to_owned(),
+                );
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Settled);
+        assert_eq!(elapsed, Duration::from_millis(250));
+        assert!(walls.take_for_loader("L2").is_some());
+        assert_eq!(
+            walls.take_ask(),
+            None,
+            "take_for_loader must clear ask_domain"
+        );
+        walls.child_settled(&s_oopif, &f_oopif, "C4");
+
+        // Also verify `put` wakes immediately while child is Running.
+        walls.child_starting("L2", s_oopif.clone(), f_oopif.clone(), "C4b".to_owned());
+        walls.child_running(&s_oopif, &f_oopif, "C4b");
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .await_refetch_consent_verdict_until(
+                        "L2",
+                        start + Duration::from_secs(30),
+                        start + Duration::from_secs(4),
+                        clock,
+                    )
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                walls.put(Wall {
+                    loader: "L2".to_owned(),
+                    rule: "consent-wall-covers",
+                });
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Settled);
+        assert_eq!(elapsed, Duration::from_millis(150));
+        assert!(walls.take_for_loader("L2").is_some());
+        walls.child_settled(&s_oopif, &f_oopif, "C4b");
+
+        // 4. `child_settled_on_drop` (e.g. `"absent"`/error/cancel), swap vs
+        //    DOM-remove frame detach, and session exit all unblock promptly.
+        walls.child_starting("L2", s_main.clone(), f_same.clone(), "C5".to_owned());
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .await_refetch_consent_verdict_until(
+                        "L2",
+                        start + Duration::from_secs(30),
+                        start + Duration::from_secs(4),
+                        clock,
+                    )
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                walls.child_settled_on_drop(&s_main, &f_same, "C5");
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Settled);
+        assert_eq!(elapsed, Duration::from_millis(100));
+
+        // Cross-process swap (`removed_from_dom = false`) removes only the old
+        // session entry and preserves the newly attached OOPIF entry; DOM
+        // removal (`removed_from_dom = true`) removes all sessions for `frame`.
+        let f_swap = "frame-swap".to_owned();
+        walls.child_starting("L2", s_main.clone(), f_swap.clone(), "C6".to_owned());
+        walls.child_attached(s_oopif.clone(), f_swap.clone());
+        walls.child_frame_detached(&s_main, &f_swap, false);
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .await_refetch_consent_verdict_until(
+                        "L2",
+                        start + Duration::from_secs(30),
+                        start + Duration::from_secs(4),
+                        clock,
+                    )
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                walls.child_frame_detached(&s_main, &f_swap, true);
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Settled);
+        assert_eq!(elapsed, Duration::from_millis(180));
+
+        // Session exit (`child_session_ended`) removes orphan `Attached` OOPIF.
+        walls.child_attached(s_dead.clone(), "frame-dead".to_owned());
+        let start = clock.now();
+        let ((outcome, elapsed), ()) = tokio::join!(
+            async {
+                let outcome = walls
+                    .await_refetch_consent_verdict_until(
+                        "L2",
+                        start + Duration::from_secs(30),
+                        start + Duration::from_secs(4),
+                        clock,
+                    )
+                    .await;
+                (outcome, clock.now() - start)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                walls.child_session_ended(&s_dead);
+            }
+        );
+        assert_eq!(outcome, VerdictWait::Settled);
+        assert_eq!(elapsed, Duration::from_millis(120));
+
+        // 5. Hung child is bounded by `child_end` (4 s), not `main_end` (30 s).
+        walls.child_attached(s_oopif.clone(), "frame-hung".to_owned());
+        let start = clock.now();
+        let outcome = walls
+            .await_refetch_consent_verdict_until(
+                "L2",
+                start + Duration::from_secs(30),
+                start + Duration::from_secs(4),
+                clock,
+            )
+            .await;
+        assert_eq!(outcome, VerdictWait::TimedOut);
+        assert_eq!(clock.now() - start, Duration::from_secs(4));
+    });
+}
+
+fn s_same_session(session: &crate::cdp::TargetSession) -> crate::cdp::TargetSession {
+    session.clone()
+}

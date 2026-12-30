@@ -16,10 +16,11 @@ from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost, AsyncListener, AsyncOpenedEvents, AsyncOpens, Listener, NotGiven, OpenedEvents, Opens, Subscription, not_given, timeout_of
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry, warn_experimental
 from goodfetch_collie_client.raw_call import AsyncHandle, Handle
-from goodfetch_collie_client.response import AsyncResponse, Response
+from goodfetch_collie_client.response import AsyncExchange, AsyncResponse, Exchange, Response
 from goodfetch_collie_client.run_copies import AsyncCheckpoint, AsyncRunTrace, Checkpoint, RunTrace
 from goodfetch_collie_client.secrets import SecretPlaceholder
-from goodfetch_collie_client.locator import AsyncLocatorMethods, AsyncPageLocators, LocatorMethods, PageLocators, pause_until_on_wire
+from goodfetch_collie_client.locator import AsyncLocatorMethods, LocatorMethods, pause_until_on_wire
+from goodfetch_collie_client.waiters import AsyncPageWaiters, CountInput, PageWaiters, URLMatcherInput, count_on_wire, url_matcher_on_wire
 from goodfetch_collie_client.settings import settings_on_wire
 
 from .events import DEPRECATED_EVENTS, EXPERIMENTAL_EVENTS
@@ -86,6 +87,21 @@ class AsyncRun(AsyncHandle):
         """
         warn_experimental("run.discard")
         return result_of(models.RunDiscarded, await self._host.call("run.discard", models.RunParams(run_id=self._host.id))).run_id
+
+    async def downloads(self, *, after: int | None | NotGiven = not_given, limit: int | None | NotGiven = not_given, upper_bound: int | None | NotGiven = not_given) -> models.RunDownloadsResult:
+        """Lists a Run's Downloads in bounded pages by stable position, recovering Download IDs, states, known sizes and SHA-256 digests after missed events, Page closure or Checkpoint restoration without copying file bytes. Snapshots `upper_bound` on the first page so concurrent additions do not duplicate or shift later pages; rechecks caller authority on every page.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.downloads")
+        params = models.RunDownloadsParams(run_id=self._host.id)
+        if not isinstance(after, NotGiven):
+            params.after = after
+        if not isinstance(limit, NotGiven):
+            params.limit = limit
+        if not isinstance(upper_bound, NotGiven):
+            params.upper_bound = upper_bound
+        return result_of(models.RunDownloadsResult, await self._host.call("run.downloads", params))
 
     async def finish(self, *, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
         """Lets a Run finish and answers its Run report: a Run its program drives ends at once, `finished` and `complete`; a crawl ends once its work items are done, and a keep-alive crawl (`crawl.keep_alive`), which waits for new work while nothing is left, ends once this call lets it and its work items are done. A Run something stopped first answers its report saying `stopped`. A Run that ended `failed` fails the call with the error that failed it, and a write at its end that failed, such as its Plan file's, with that write's error. Cancelling the call, or its `timeout` passing, which fails it with `deadline_exceeded`, ends only the wait.
@@ -429,6 +445,7 @@ _PAGE_EVENTS: dict[str, tuple[str, str]] = {
     "crash": ("crash", "PageFired"),
     "close": ("close", "PageFired"),
     "popup": ("popup", "PagePopup"),
+    "download": ("download", "PageDownload"),
     "filechooser": ("file_chooser", "PageFileChooser"),
 }
 """Each event `page.on` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model name of what its listener gets."""
@@ -600,7 +617,7 @@ class AsyncPageTouchscreen:
         return result_of(models.Acted, await self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
 
 
-class AsyncPage(AsyncPageLocators):
+class AsyncPage(AsyncPageWaiters):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: AsyncHandleHost[models.PageId], session: AsyncSession) -> None:
@@ -909,7 +926,7 @@ class AsyncPage(AsyncPageLocators):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("page.wait_for_function", params, timeout_setting="timeout.wait")).value
 
-    async def wait_for_load_state(self, *, state: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
+    async def wait_for_load_state(self, state: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
         """Waits until the page's document reached the load state: at once when it already did. `networkidle` is reached once the document fired `load` and no request of the page was in flight for 500 ms since, WebSocket and server-sent-event connections and a service worker's own requests left out. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -924,7 +941,7 @@ class AsyncPage(AsyncPageLocators):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.Reached, await self._host.call("page.wait_for_load_state", params, timeout_setting="timeout.wait"))
 
-    async def wait_for_request(self, *, timeout: timedelta | None | NotGiven = not_given, url: models.UrlMatcher | None | NotGiven = not_given) -> models.PageRequest:
+    async def wait_for_request(self, url: URLMatcherInput | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> models.PageRequest:
         """Waits, armed when the call arrives, until the page sends a request whose URL matches, and answers it, so a request an action triggers is caught by a waiter sent before the action. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -933,13 +950,13 @@ class AsyncPage(AsyncPageLocators):
         """
         warn_experimental("page.wait_for_request")
         params = models.WaitForExchangeParams(page_id=self._host.id)
+        if not isinstance(url, NotGiven):
+            params.url = None if url is None else url_matcher_on_wire(url)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
-        if not isinstance(url, NotGiven):
-            params.url = url
         return result_of(models.PageRequest, await self._host.call("page.wait_for_request", params, timeout_setting="timeout.wait"))
 
-    async def wait_for_request_finished(self, *, timeout: timedelta | None | NotGiven = not_given, url: models.UrlMatcher | None | NotGiven = not_given) -> models.PageExchange:
+    async def wait_for_request_finished(self, url: URLMatcherInput | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> AsyncExchange:
         """Waits, armed when the call arrives, until a request of the page whose URL matches has finished, a hop that a redirect ended included, and answers it with its response, whose body the engine reads and keeps, so `response.body` never fails for it but for a redirect's, which has none. A request that fails is not waited for. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -948,13 +965,13 @@ class AsyncPage(AsyncPageLocators):
         """
         warn_experimental("page.wait_for_request_finished")
         params = models.WaitForRequestFinishedParams(page_id=self._host.id)
+        if not isinstance(url, NotGiven):
+            params.url = None if url is None else url_matcher_on_wire(url)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
-        if not isinstance(url, NotGiven):
-            params.url = url
-        return result_of(models.PageExchange, await self._host.call("page.wait_for_request_finished", params, timeout_setting="timeout.wait"))
+        return AsyncExchange(self._host, result_of(models.PageExchange, await self._host.call("page.wait_for_request_finished", params, timeout_setting="timeout.wait")))
 
-    async def wait_for_response(self, *, timeout: timedelta | None | NotGiven = not_given, url: models.UrlMatcher | None | NotGiven = not_given) -> models.PageExchange:
+    async def wait_for_response(self, url: URLMatcherInput | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> AsyncExchange:
         """Waits, armed when the call arrives, until a request of the page whose URL matches gets its response, a redirect's included, and answers both, so a response an action triggers is caught by a waiter sent before the action, even one that arrives before the program awaits it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -963,13 +980,13 @@ class AsyncPage(AsyncPageLocators):
         """
         warn_experimental("page.wait_for_response")
         params = models.WaitForExchangeParams(page_id=self._host.id)
+        if not isinstance(url, NotGiven):
+            params.url = None if url is None else url_matcher_on_wire(url)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
-        if not isinstance(url, NotGiven):
-            params.url = url
-        return result_of(models.PageExchange, await self._host.call("page.wait_for_response", params, timeout_setting="timeout.wait"))
+        return AsyncExchange(self._host, result_of(models.PageExchange, await self._host.call("page.wait_for_response", params, timeout_setting="timeout.wait")))
 
-    async def wait_for_url(self, url: models.UrlMatcher, *, timeout: timedelta | None | NotGiven = not_given, wait_until: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given) -> models.Reached:
+    async def wait_for_url(self, url: URLMatcherInput, *, timeout: timedelta | None | NotGiven = not_given, wait_until: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given) -> models.Reached:
         """Waits, armed when the call arrives, until the page's URL matches: at once when it already does, else on a committed navigation, then until its document reaches `wait_until`, or on a change within the document, a `pushState`, a `replaceState` or a hash change. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -977,7 +994,7 @@ class AsyncPage(AsyncPageLocators):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.wait_for_url")
-        params = models.WaitForUrlParams(page_id=self._host.id, url=url)
+        params = models.WaitForUrlParams(page_id=self._host.id, url=url_matcher_on_wire(url))
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
         if not isinstance(wait_until, NotGiven):
@@ -1006,6 +1023,9 @@ class AsyncPage(AsyncPageLocators):
     def on(self, event: Literal["popup"], listener: AsyncListener[models.PagePopup]) -> Subscription: ...
 
     @overload
+    def on(self, event: Literal["download"], listener: AsyncListener[models.PageDownload]) -> Subscription: ...
+
+    @overload
     def on(self, event: Literal["filechooser"], listener: AsyncListener[models.PageFileChooser]) -> Subscription: ...
 
     def on(self, event: str, listener: AsyncListener[Any]) -> Subscription:
@@ -1025,6 +1045,7 @@ class AsyncPage(AsyncPageLocators):
         - `crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
         - `close`: The page closed: the engine closed it, or its window was closed in the browser outside every Client. Sent on each `page.on` call that listens to `close`, just before that call answers.
         - `popup`: The page opened a popup, `window.open()` or a link opening another window: a page of the same Session, already under its routes and its interception, published before the popup's first request leaves. Published while `page.on` listens to `popup`.
+        - `download`: A navigation, action, or external library on a Lent page started a download the engine keeps with the Run: names the page, its Run-scoped Download ID, the file's URL and the name the browser suggests. Sent on each `page.on` call that listens to `download`, and published on the Run's event stream when a navigation turns into a download or a Lent page completes one.
         - `filechooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
@@ -1058,6 +1079,14 @@ class AsyncPage(AsyncPageLocators):
     def _make_locator(self, value: models.Locator) -> AsyncLocator:
         return AsyncLocator(self._host.child(value))
 
+    def _page_host(self) -> AsyncHandleHost[models.PageId]:
+        return self._host
+
+    def _resolve_page_event(self, event: str) -> tuple[str, type[BaseModel], AsyncOpens[Any, Any] | None]:
+        listened, payload_name = _PAGE_EVENTS[event]
+        payload: type[BaseModel] = getattr(models, payload_name)
+        return listened, payload, _ASYNC_PAGE_EVENTS_OPENS.get(event)
+
     async def __aenter__(self) -> Self:
         """Holds it for an `async with` block, which closes it."""
         return self
@@ -1074,6 +1103,22 @@ class AsyncLocator(AsyncLocatorMethods):
         """Takes what it reaches its engine through; a program never constructs one."""
         self._host = host
         super().__init__(host, "locator", "locator")
+
+    async def all_inner_texts(self) -> list[str]:
+        """Answers immediately, without waiting, with `HTMLElement.innerText` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.all_inner_texts")
+        return result_of(models.LocatorStrings, await self._host.call("locator.all_inner_texts", models.LocatorQueryParams(locator=self._host.id))).values
+
+    async def all_text_contents(self) -> list[str]:
+        """Answers immediately, without waiting, with `Node.textContent` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.all_text_contents")
+        return result_of(models.LocatorStrings, await self._host.call("locator.all_text_contents", models.LocatorQueryParams(locator=self._host.id))).values
 
     async def aria_snapshot(self, *, boxes: bool | None | NotGiven = not_given, depth: int | None | NotGiven = not_given, mode: Literal["default"] | None | NotGiven = not_given) -> str:
         """Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
@@ -1097,6 +1142,14 @@ class AsyncLocator(AsyncLocatorMethods):
         """
         warn_experimental("locator.blur")
         return result_of(models.Acted, await self._host.call("locator.blur", models.LocatorActionParams(locator=self._host.id)))
+
+    async def bounding_box(self) -> models.BoundingBox | None:
+        """Reads the viewport bounding box (`x`, `y`, `width`, `height`) of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the element is not rendered or has no box (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.bounding_box")
+        return result_of(models.LocatorBoundingBox, await self._host.call("locator.bounding_box", models.LocatorQueryParams(locator=self._host.id))).value
 
     async def check(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
@@ -1171,6 +1224,19 @@ class AsyncLocator(AsyncLocatorMethods):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.drag_to", params))
 
+    async def evaluate(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
+        """Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.evaluate")
+        params = models.LocatorEvaluateParams(locator=self._host.id, function=function)
+        if not isinstance(arg, NotGiven):
+            params.arg = arg
+        if not isinstance(world, NotGiven):
+            params.world = None if world is None else models.World(world)
+        return result_of(models.Evaluated, await self._host.call("locator.evaluate", params)).value
+
     async def evaluate_all(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
 
@@ -1205,6 +1271,14 @@ class AsyncLocator(AsyncLocatorMethods):
         warn_experimental("locator.focus")
         return result_of(models.Acted, await self._host.call("locator.focus", models.LocatorActionParams(locator=self._host.id)))
 
+    async def get_attribute(self, name: str) -> str | None:
+        """Reads attribute `name` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the attribute is absent (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when no element matches. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.get_attribute")
+        return result_of(models.LocatorOptionalString, await self._host.call("locator.get_attribute", models.LocatorAttributeParams(locator=self._host.id, name=name))).value
+
     async def hover(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
 
@@ -1215,6 +1289,62 @@ class AsyncLocator(AsyncLocatorMethods):
         if not isinstance(force, NotGiven):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.hover", params))
+
+    async def inner_html(self) -> str:
+        """Reads `Element.innerHTML` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.inner_html")
+        return result_of(models.LocatorString, await self._host.call("locator.inner_html", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def inner_text(self) -> str:
+        """Reads `HTMLElement.innerText` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.inner_text")
+        return result_of(models.LocatorString, await self._host.call("locator.inner_text", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def input_value(self) -> str:
+        """Reads the current `.value` of the `<input>`, `<textarea>`, or `<select>` element the locator matches (following a `<label>` to its control) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on any other element kind. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.input_value")
+        return result_of(models.LocatorString, await self._host.call("locator.input_value", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def is_checked(self) -> bool:
+        """Answers whether the checkbox, radio input, or ARIA checkable element the locator matches (following a `<label>` to its control) is checked in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on a non-checkable element. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_checked")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_checked", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def is_disabled(self) -> bool:
+        """Answers whether the element the locator matches (following a `<label>` to its control) is disabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_disabled")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_disabled", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def is_editable(self) -> bool:
+        """Answers whether the element the locator matches (following a `<label>` to its control) is editable (enabled and non-read-only text/picked input, textarea, or contenteditable) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_editable")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_editable", models.LocatorQueryParams(locator=self._host.id))).value
+
+    async def is_enabled(self) -> bool:
+        """Answers whether the element the locator matches (following a `<label>` to its control) is enabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_enabled")
+        return result_of(models.LocatorBool, await self._host.call("locator.is_enabled", models.LocatorQueryParams(locator=self._host.id))).value
 
     async def is_hidden(self) -> bool:
         """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
@@ -1346,6 +1476,14 @@ class AsyncLocator(AsyncLocatorMethods):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.tap", params))
 
+    async def text_content(self) -> str | None:
+        """Reads `Node.textContent` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.text_content")
+        return result_of(models.LocatorOptionalString, await self._host.call("locator.text_content", models.LocatorQueryParams(locator=self._host.id))).value
+
     async def uncheck(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
 
@@ -1357,8 +1495,8 @@ class AsyncLocator(AsyncLocatorMethods):
             params.force = force
         return result_of(models.Acted, await self._host.call("locator.uncheck", params))
 
-    async def wait_for(self, *, state: Literal["attached", "detached", "visible", "hidden"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
-        """Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
+    async def wait_for(self, *, state: Literal["attached", "detached", "visible", "hidden", "enabled"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
+        """Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
 
@@ -1372,7 +1510,7 @@ class AsyncLocator(AsyncLocatorMethods):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.Reached, await self._host.call("locator.wait_for", params, timeout_setting="timeout.wait"))
 
-    async def wait_for_count(self, count: models.Count, *, timeout: timedelta | None | NotGiven = not_given) -> int:
+    async def wait_for_count(self, count: CountInput, *, timeout: timedelta | None | NotGiven = not_given) -> int:
         """Waits until the number of elements the locator matches is within the count, and answers it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -1380,7 +1518,7 @@ class AsyncLocator(AsyncLocatorMethods):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.wait_for_count")
-        params = models.WaitForCountParams(locator=self._host.id, count=count)
+        params = models.WaitForCountParams(locator=self._host.id, count=count_on_wire(count))
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.Counted, await self._host.call("locator.wait_for_count", params, timeout_setting="timeout.wait")).count
@@ -1522,6 +1660,21 @@ class Run(Handle):
         """
         warn_experimental("run.discard")
         return result_of(models.RunDiscarded, self._host.call("run.discard", models.RunParams(run_id=self._host.id))).run_id
+
+    def downloads(self, *, after: int | None | NotGiven = not_given, limit: int | None | NotGiven = not_given, upper_bound: int | None | NotGiven = not_given) -> models.RunDownloadsResult:
+        """Lists a Run's Downloads in bounded pages by stable position, recovering Download IDs, states, known sizes and SHA-256 digests after missed events, Page closure or Checkpoint restoration without copying file bytes. Snapshots `upper_bound` on the first page so concurrent additions do not duplicate or shift later pages; rechecks caller authority on every page.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.downloads")
+        params = models.RunDownloadsParams(run_id=self._host.id)
+        if not isinstance(after, NotGiven):
+            params.after = after
+        if not isinstance(limit, NotGiven):
+            params.limit = limit
+        if not isinstance(upper_bound, NotGiven):
+            params.upper_bound = upper_bound
+        return result_of(models.RunDownloadsResult, self._host.call("run.downloads", params))
 
     def finish(self, *, timeout: timedelta | None | NotGiven = not_given) -> models.RunReport:
         """Lets a Run finish and answers its Run report: a Run its program drives ends at once, `finished` and `complete`; a crawl ends once its work items are done, and a keep-alive crawl (`crawl.keep_alive`), which waits for new work while nothing is left, ends once this call lets it and its work items are done. A Run something stopped first answers its report saying `stopped`. A Run that ended `failed` fails the call with the error that failed it, and a write at its end that failed, such as its Plan file's, with that write's error. Cancelling the call, or its `timeout` passing, which fails it with `deadline_exceeded`, ends only the wait.
@@ -2010,7 +2163,7 @@ class PageTouchscreen:
         return result_of(models.Acted, self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
 
 
-class Page(PageLocators):
+class Page(PageWaiters):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
     def __init__(self, host: HandleHost[models.PageId], session: Session) -> None:
@@ -2319,7 +2472,7 @@ class Page(PageLocators):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("page.wait_for_function", params, timeout_setting="timeout.wait")).value
 
-    def wait_for_load_state(self, *, state: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
+    def wait_for_load_state(self, state: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
         """Waits until the page's document reached the load state: at once when it already did. `networkidle` is reached once the document fired `load` and no request of the page was in flight for 500 ms since, WebSocket and server-sent-event connections and a service worker's own requests left out. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -2334,7 +2487,7 @@ class Page(PageLocators):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.Reached, self._host.call("page.wait_for_load_state", params, timeout_setting="timeout.wait"))
 
-    def wait_for_request(self, *, timeout: timedelta | None | NotGiven = not_given, url: models.UrlMatcher | None | NotGiven = not_given) -> models.PageRequest:
+    def wait_for_request(self, url: URLMatcherInput | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> models.PageRequest:
         """Waits, armed when the call arrives, until the page sends a request whose URL matches, and answers it, so a request an action triggers is caught by a waiter sent before the action. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -2343,13 +2496,13 @@ class Page(PageLocators):
         """
         warn_experimental("page.wait_for_request")
         params = models.WaitForExchangeParams(page_id=self._host.id)
+        if not isinstance(url, NotGiven):
+            params.url = None if url is None else url_matcher_on_wire(url)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
-        if not isinstance(url, NotGiven):
-            params.url = url
         return result_of(models.PageRequest, self._host.call("page.wait_for_request", params, timeout_setting="timeout.wait"))
 
-    def wait_for_request_finished(self, *, timeout: timedelta | None | NotGiven = not_given, url: models.UrlMatcher | None | NotGiven = not_given) -> models.PageExchange:
+    def wait_for_request_finished(self, url: URLMatcherInput | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> Exchange:
         """Waits, armed when the call arrives, until a request of the page whose URL matches has finished, a hop that a redirect ended included, and answers it with its response, whose body the engine reads and keeps, so `response.body` never fails for it but for a redirect's, which has none. A request that fails is not waited for. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -2358,13 +2511,13 @@ class Page(PageLocators):
         """
         warn_experimental("page.wait_for_request_finished")
         params = models.WaitForRequestFinishedParams(page_id=self._host.id)
+        if not isinstance(url, NotGiven):
+            params.url = None if url is None else url_matcher_on_wire(url)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
-        if not isinstance(url, NotGiven):
-            params.url = url
-        return result_of(models.PageExchange, self._host.call("page.wait_for_request_finished", params, timeout_setting="timeout.wait"))
+        return Exchange(self._host, result_of(models.PageExchange, self._host.call("page.wait_for_request_finished", params, timeout_setting="timeout.wait")))
 
-    def wait_for_response(self, *, timeout: timedelta | None | NotGiven = not_given, url: models.UrlMatcher | None | NotGiven = not_given) -> models.PageExchange:
+    def wait_for_response(self, url: URLMatcherInput | None | NotGiven = not_given, *, timeout: timedelta | None | NotGiven = not_given) -> Exchange:
         """Waits, armed when the call arrives, until a request of the page whose URL matches gets its response, a redirect's included, and answers both, so a response an action triggers is caught by a waiter sent before the action, even one that arrives before the program awaits it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -2373,13 +2526,13 @@ class Page(PageLocators):
         """
         warn_experimental("page.wait_for_response")
         params = models.WaitForExchangeParams(page_id=self._host.id)
+        if not isinstance(url, NotGiven):
+            params.url = None if url is None else url_matcher_on_wire(url)
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
-        if not isinstance(url, NotGiven):
-            params.url = url
-        return result_of(models.PageExchange, self._host.call("page.wait_for_response", params, timeout_setting="timeout.wait"))
+        return Exchange(self._host, result_of(models.PageExchange, self._host.call("page.wait_for_response", params, timeout_setting="timeout.wait")))
 
-    def wait_for_url(self, url: models.UrlMatcher, *, timeout: timedelta | None | NotGiven = not_given, wait_until: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given) -> models.Reached:
+    def wait_for_url(self, url: URLMatcherInput, *, timeout: timedelta | None | NotGiven = not_given, wait_until: Literal["domcontentloaded", "load", "networkidle"] | None | NotGiven = not_given) -> models.Reached:
         """Waits, armed when the call arrives, until the page's URL matches: at once when it already does, else on a committed navigation, then until its document reaches `wait_until`, or on a change within the document, a `pushState`, a `replaceState` or a hash change. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -2387,7 +2540,7 @@ class Page(PageLocators):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.wait_for_url")
-        params = models.WaitForUrlParams(page_id=self._host.id, url=url)
+        params = models.WaitForUrlParams(page_id=self._host.id, url=url_matcher_on_wire(url))
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
         if not isinstance(wait_until, NotGiven):
@@ -2416,6 +2569,9 @@ class Page(PageLocators):
     def on(self, event: Literal["popup"], listener: Listener[models.PagePopup]) -> Subscription: ...
 
     @overload
+    def on(self, event: Literal["download"], listener: Listener[models.PageDownload]) -> Subscription: ...
+
+    @overload
     def on(self, event: Literal["filechooser"], listener: Listener[models.PageFileChooser]) -> Subscription: ...
 
     def on(self, event: str, listener: Listener[Any]) -> Subscription:
@@ -2435,6 +2591,7 @@ class Page(PageLocators):
         - `crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
         - `close`: The page closed: the engine closed it, or its window was closed in the browser outside every Client. Sent on each `page.on` call that listens to `close`, just before that call answers.
         - `popup`: The page opened a popup, `window.open()` or a link opening another window: a page of the same Session, already under its routes and its interception, published before the popup's first request leaves. Published while `page.on` listens to `popup`.
+        - `download`: A navigation, action, or external library on a Lent page started a download the engine keeps with the Run: names the page, its Run-scoped Download ID, the file's URL and the name the browser suggests. Sent on each `page.on` call that listens to `download`, and published on the Run's event stream when a navigation turns into a download or a Lent page completes one.
         - `filechooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
@@ -2468,6 +2625,14 @@ class Page(PageLocators):
     def _make_locator(self, value: models.Locator) -> Locator:
         return Locator(self._host.child(value))
 
+    def _page_host(self) -> HandleHost[models.PageId]:
+        return self._host
+
+    def _resolve_page_event(self, event: str) -> tuple[str, type[BaseModel], Opens[Any, Any] | None]:
+        listened, payload_name = _PAGE_EVENTS[event]
+        payload: type[BaseModel] = getattr(models, payload_name)
+        return listened, payload, _PAGE_EVENTS_OPENS.get(event)
+
     def __enter__(self) -> Self:
         """Holds it for a `with` block, which closes it."""
         return self
@@ -2484,6 +2649,22 @@ class Locator(LocatorMethods):
         """Takes what it reaches its engine through; a program never constructs one."""
         self._host = host
         super().__init__(host, "locator", "locator")
+
+    def all_inner_texts(self) -> list[str]:
+        """Answers immediately, without waiting, with `HTMLElement.innerText` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.all_inner_texts")
+        return result_of(models.LocatorStrings, self._host.call("locator.all_inner_texts", models.LocatorQueryParams(locator=self._host.id))).values
+
+    def all_text_contents(self) -> list[str]:
+        """Answers immediately, without waiting, with `Node.textContent` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.all_text_contents")
+        return result_of(models.LocatorStrings, self._host.call("locator.all_text_contents", models.LocatorQueryParams(locator=self._host.id))).values
 
     def aria_snapshot(self, *, boxes: bool | None | NotGiven = not_given, depth: int | None | NotGiven = not_given, mode: Literal["default"] | None | NotGiven = not_given) -> str:
         """Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
@@ -2507,6 +2688,14 @@ class Locator(LocatorMethods):
         """
         warn_experimental("locator.blur")
         return result_of(models.Acted, self._host.call("locator.blur", models.LocatorActionParams(locator=self._host.id)))
+
+    def bounding_box(self) -> models.BoundingBox | None:
+        """Reads the viewport bounding box (`x`, `y`, `width`, `height`) of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the element is not rendered or has no box (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.bounding_box")
+        return result_of(models.LocatorBoundingBox, self._host.call("locator.bounding_box", models.LocatorQueryParams(locator=self._host.id))).value
 
     def check(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
@@ -2581,6 +2770,19 @@ class Locator(LocatorMethods):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.drag_to", params))
 
+    def evaluate(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
+        """Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.evaluate")
+        params = models.LocatorEvaluateParams(locator=self._host.id, function=function)
+        if not isinstance(arg, NotGiven):
+            params.arg = arg
+        if not isinstance(world, NotGiven):
+            params.world = None if world is None else models.World(world)
+        return result_of(models.Evaluated, self._host.call("locator.evaluate", params)).value
+
     def evaluate_all(self, function: str, *, arg: Any | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
 
@@ -2615,6 +2817,14 @@ class Locator(LocatorMethods):
         warn_experimental("locator.focus")
         return result_of(models.Acted, self._host.call("locator.focus", models.LocatorActionParams(locator=self._host.id)))
 
+    def get_attribute(self, name: str) -> str | None:
+        """Reads attribute `name` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the attribute is absent (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when no element matches. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.get_attribute")
+        return result_of(models.LocatorOptionalString, self._host.call("locator.get_attribute", models.LocatorAttributeParams(locator=self._host.id, name=name))).value
+
     def hover(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
 
@@ -2625,6 +2835,62 @@ class Locator(LocatorMethods):
         if not isinstance(force, NotGiven):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.hover", params))
+
+    def inner_html(self) -> str:
+        """Reads `Element.innerHTML` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.inner_html")
+        return result_of(models.LocatorString, self._host.call("locator.inner_html", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def inner_text(self) -> str:
+        """Reads `HTMLElement.innerText` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.inner_text")
+        return result_of(models.LocatorString, self._host.call("locator.inner_text", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def input_value(self) -> str:
+        """Reads the current `.value` of the `<input>`, `<textarea>`, or `<select>` element the locator matches (following a `<label>` to its control) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on any other element kind. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.input_value")
+        return result_of(models.LocatorString, self._host.call("locator.input_value", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def is_checked(self) -> bool:
+        """Answers whether the checkbox, radio input, or ARIA checkable element the locator matches (following a `<label>` to its control) is checked in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on a non-checkable element. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_checked")
+        return result_of(models.LocatorBool, self._host.call("locator.is_checked", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def is_disabled(self) -> bool:
+        """Answers whether the element the locator matches (following a `<label>` to its control) is disabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_disabled")
+        return result_of(models.LocatorBool, self._host.call("locator.is_disabled", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def is_editable(self) -> bool:
+        """Answers whether the element the locator matches (following a `<label>` to its control) is editable (enabled and non-read-only text/picked input, textarea, or contenteditable) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_editable")
+        return result_of(models.LocatorBool, self._host.call("locator.is_editable", models.LocatorQueryParams(locator=self._host.id))).value
+
+    def is_enabled(self) -> bool:
+        """Answers whether the element the locator matches (following a `<label>` to its control) is enabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.is_enabled")
+        return result_of(models.LocatorBool, self._host.call("locator.is_enabled", models.LocatorQueryParams(locator=self._host.id))).value
 
     def is_hidden(self) -> bool:
         """Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
@@ -2756,6 +3022,14 @@ class Locator(LocatorMethods):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.tap", params))
 
+    def text_content(self) -> str | None:
+        """Reads `Node.textContent` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("locator.text_content")
+        return result_of(models.LocatorOptionalString, self._host.call("locator.text_content", models.LocatorQueryParams(locator=self._host.id))).value
+
     def uncheck(self, *, force: bool | None | NotGiven = not_given) -> models.Acted:
         """Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
 
@@ -2767,8 +3041,8 @@ class Locator(LocatorMethods):
             params.force = force
         return result_of(models.Acted, self._host.call("locator.uncheck", params))
 
-    def wait_for(self, *, state: Literal["attached", "detached", "visible", "hidden"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
-        """Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
+    def wait_for(self, *, state: Literal["attached", "detached", "visible", "hidden", "enabled"] | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given) -> models.Reached:
+        """Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
 
@@ -2782,7 +3056,7 @@ class Locator(LocatorMethods):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.Reached, self._host.call("locator.wait_for", params, timeout_setting="timeout.wait"))
 
-    def wait_for_count(self, count: models.Count, *, timeout: timedelta | None | NotGiven = not_given) -> int:
+    def wait_for_count(self, count: CountInput, *, timeout: timedelta | None | NotGiven = not_given) -> int:
         """Waits until the number of elements the locator matches is within the count, and answers it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
 
         Left out, `timeout` takes the Run's `timeout.wait`, by default `timedelta(seconds=30)`.
@@ -2790,7 +3064,7 @@ class Locator(LocatorMethods):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.wait_for_count")
-        params = models.WaitForCountParams(locator=self._host.id, count=count)
+        params = models.WaitForCountParams(locator=self._host.id, count=count_on_wire(count))
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.Counted, self._host.call("locator.wait_for_count", params, timeout_setting="timeout.wait")).count

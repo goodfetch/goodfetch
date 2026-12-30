@@ -629,6 +629,26 @@ export class AttemptRunner {
           options,
         );
       },
+      async enqueueLinksByClickingElements(locator, label, ...rest) {
+        warnEntry(foxhoundOperations, "crawl_request.enqueue_links_by_clicking_elements");
+        signal.throwIfAborted();
+        const name = declaredLabel(crawl, label);
+        const given = payloadAndOptions(label, rest);
+        const payload = payloadOf(label, given.payload);
+        await checkPayload(label, payload.payload);
+        const linkOptions = enqueueLinksOptions(given.options ?? {});
+        return calls.call(
+          "crawl_request.enqueue_links_by_clicking_elements",
+          {
+            ...attempt,
+            locator: idOfLocator(locator),
+            label: name,
+            ...payload,
+            ...linkOptions,
+          },
+          options,
+        );
+      },
       async push(dataset, records) {
         warnEntry(foxhoundOperations, "crawl_request.push");
         signal.throwIfAborted();

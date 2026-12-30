@@ -43,6 +43,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
+use crate::cdp::LentTargetInfo;
 use crate::cdp::driver::{LentTargetsGuard, PageDriver, RawCdpTarget};
 use crate::errors::Call;
 use crate::sessions::{LendTeardownGuard, OpenPage};
@@ -156,10 +157,14 @@ pub(crate) fn validate_handshake(
 }
 
 mod coordinator;
+mod downloads;
 mod recording;
 mod table;
 
 pub(crate) use coordinator::LendCoordinator;
+pub(crate) use downloads::{
+    DownloadBehaviorClaim, DownloadBehaviorLease, DownloadBehaviorRegistry, LentDownloads,
+};
 
 /// Classifies a CDP command sent by a lent library according to ADR 0089's
 /// data-driven command table (`lending/command_table.json`, fail closed at
@@ -357,6 +362,8 @@ pub(crate) struct LendStart {
     /// target itself via `Target.closeTarget` so the program's `Page` reports
     /// `closed` before the WebSocket reply returns (ADR 0089, spec #594 P9).
     pub(crate) on_lent_target_closed: AsyncCallback,
+    /// Run-owned download watcher and frame tracker for this lend (ADR 0089; #806).
+    pub(crate) downloads: LentDownloads,
 }
 
 /// Tracks a lease-bound attach's live termination signal and monotonic
@@ -508,6 +515,7 @@ pub(super) struct LendRunner {
     on_target_detached: AsyncCallback,
     on_lent_target_closed: AsyncCallback,
     lease_guard: LeaseGuard,
+    downloads: LentDownloads,
 }
 
 /// Binds a loopback WebSocket lending listener to port 0 without spawning its
@@ -585,6 +593,7 @@ pub(super) async fn bind(params: LendStart) -> Result<BoundLend, CallError> {
             on_target_detached: params.on_target_detached,
             on_lent_target_closed: params.on_lent_target_closed,
             lease_guard,
+            downloads: params.downloads,
         },
     })
 }
@@ -612,6 +621,7 @@ impl LendRunner {
             on_target_detached,
             on_lent_target_closed,
             mut lease_guard,
+            downloads,
         } = self;
 
         let owner = page.owner.clone();
@@ -733,6 +743,7 @@ impl LendRunner {
                     Arc::clone(&task_close_reason),
                     Arc::clone(&on_target_detached),
                     Arc::clone(&on_lent_target_closed),
+                    &downloads,
                 )
                 .await,
             );
@@ -746,11 +757,17 @@ impl LendRunner {
         //     reconnect once the WebSocket closes.
         drop(listener);
         if let Some(mut ended) = ended_connection {
-            // (c) Cancel `task_shutdown` and await `on_detached` so Session state
-            //     and Fingerprint overrides re-apply, Provenance records the end,
-            //     and Session transitions `Lent -> Open` before the client sees
-            //     the `Browser.close` reply or WebSocket close (ADR 0089; #921).
+            // (c) Cancel `task_shutdown`, flush queued browser download events,
+            //     wait briefly for already-begun downloads, and restore
+            //     `Browser.setDownloadBehavior` while `ended.teardown_guard`
+            //     still holds the Session-wide teardown gate and Session is
+            //     still `Lent` (ADR 0089; #806).
             task_shutdown.cancel();
+            downloads.drain_on_close().await;
+            // (c2) Await `on_detached` so Session state and Fingerprint
+            //      overrides re-apply, Provenance records the end, and Session
+            //      transitions `Lent -> Open` before the client sees the
+            //      `Browser.close` reply or WebSocket close (ADR 0089; #921).
             (on_detached)(ended.reason).await;
             drop(ended.teardown_guard.take());
             // (d) Now send the deferred `Browser.close` `{}` reply (if any), flush a
@@ -781,6 +798,7 @@ impl LendRunner {
                 })
             };
             task_shutdown.cancel();
+            downloads.abort_and_wait().await;
             (on_detached)(reason).await;
         }
         let _ = done_tx.send(true);
@@ -824,6 +842,7 @@ async fn serve_connection<S>(
     close_reason: Arc<crate::sync::Mutex<Option<AttachCutReason>>>,
     on_target_detached: AsyncCallback,
     on_lent_target_closed: AsyncCallback,
+    downloads: &LentDownloads,
 ) -> ConnectionEnded<S>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -846,6 +865,7 @@ where
     let mut visible_windows: BTreeSet<i64> = BTreeSet::new();
     let mut client_sessions: BTreeMap<String, String> = BTreeMap::new();
     let mut runtime_enabled: BTreeSet<String> = BTreeSet::new();
+    let mut forwarded_download_guids: BTreeSet<String> = BTreeSet::new();
     let mut discover_targets = false;
     let mut auto_attach_browser = false;
     let mut pending_close_reply: Option<(Value, Option<String>)> = None;
@@ -895,6 +915,7 @@ where
                     &mut created_ancestors,
                     &mut client_sessions,
                     &mut runtime_enabled,
+                    downloads,
                 ) {
                     spawn_session_forwarder(
                         driver,
@@ -905,10 +926,15 @@ where
                     );
                 }
 
+                let params = if msg.method == "Page.downloadProgress" {
+                    downloads::strip_download_progress_file_path(&msg.params)
+                } else {
+                    msg.params
+                };
                 let frame = json!({
                     "sessionId": msg.session_id,
                     "method": msg.method,
-                    "params": msg.params,
+                    "params": params,
                 });
                 if send_ws_json(&mut ws_tx, &frame).await.is_err() {
                     break AttachCutReason::ClientDisconnected;
@@ -928,6 +954,8 @@ where
                     &mut announced_targets,
                     &mut client_sessions,
                     &mut runtime_enabled,
+                    &mut forwarded_download_guids,
+                    downloads,
                     discover_targets,
                     auto_attach_browser,
                     driver,
@@ -1076,6 +1104,7 @@ where
                                     connection_stop: &connection_stop,
                                     on_target_detached: &on_target_detached,
                                     on_lent_target_closed: &on_lent_target_closed,
+                                    downloads,
                                 };
                                 let outcome = tokio::select! {
                                     biased;
@@ -1219,6 +1248,7 @@ where
                 &mut created_ancestors,
                 &mut client_sessions,
                 &mut runtime_enabled,
+                downloads,
             );
         }
     }
@@ -1232,6 +1262,7 @@ where
             &mut created_ancestors,
             &mut client_sessions,
             &mut runtime_enabled,
+            Some(downloads),
         );
     }
 
@@ -1658,14 +1689,23 @@ fn track_discovered_target(
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
     created_ancestors: &mut BTreeSet<String>,
+    downloads: Option<&LentDownloads>,
 ) -> Option<String> {
     let tid = info.get("targetId").and_then(Value::as_str)?;
     if !same_target_context(info, ctx_id) {
         return None;
     }
-    let opener = info.get("openerId").and_then(Value::as_str)?;
-    let opener_created = created_targets.contains(opener) || created_ancestors.contains(opener);
-    if !visible_targets.contains(opener) && !opener_created {
+    let opener = info.get("openerId").and_then(Value::as_str);
+    let opener_frame = info.get("openerFrameId").and_then(Value::as_str);
+    let opener_created = opener
+        .is_some_and(|op| created_targets.contains(op) || created_ancestors.contains(op))
+        || opener_frame
+            .is_some_and(|of| created_targets.contains(of) || created_ancestors.contains(of));
+    let opener_visible = opener.is_some_and(|op| visible_targets.contains(op))
+        || opener_frame.is_some_and(|of| {
+            visible_targets.contains(of) || downloads.is_some_and(|dl| dl.owns_frame(of))
+        });
+    if !opener_visible && !opener_created {
         return None;
     }
     if opener_created && target_is_closable_page(info) {
@@ -1682,13 +1722,34 @@ fn track_discovered_target(
 /// events arrived out of order, late, or after their launcher closed are
 /// tracked. Returns the `targetInfo` entries that newly entered
 /// `visible_targets`, in discovery order.
+fn lent_target_info_from_json(info: &Value) -> Option<LentTargetInfo> {
+    let target_id = info.get("targetId").and_then(Value::as_str)?.to_owned();
+    let opt_str = |key| info.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some(LentTargetInfo {
+        target_id,
+        browser_context_id: opt_str("browserContextId"),
+        opener_id: opt_str("openerId"),
+        opener_frame_id: opt_str("openerFrameId"),
+        parent_frame_id: opt_str("parentFrameId"),
+        parent_id: opt_str("parentId"),
+    })
+}
+
 fn reconcile_target_descendants(
     infos: &[Value],
     ctx_id: &str,
     visible_targets: &mut BTreeSet<String>,
     created_targets: &mut BTreeSet<String>,
     created_ancestors: &mut BTreeSet<String>,
+    downloads: Option<&LentDownloads>,
 ) -> Vec<Value> {
+    if let Some(dl) = downloads {
+        for info in infos {
+            if let Some(parsed) = lent_target_info_from_json(info) {
+                dl.record_target_event(&parsed, None);
+            }
+        }
+    }
     let mut newly_visible = Vec::new();
     loop {
         let mut changed = false;
@@ -1701,6 +1762,7 @@ fn reconcile_target_descendants(
                 visible_targets,
                 created_targets,
                 created_ancestors,
+                downloads,
             )
             .is_some()
             {
@@ -1743,8 +1805,14 @@ fn reconcile_targets_to_close(
         ancestors.extend(targets.iter().cloned());
         ancestors.remove(lent_target_id);
         let mut visible = ancestors.clone();
-        let _ =
-            reconcile_target_descendants(infos, ctx_id, &mut visible, &mut targets, &mut ancestors);
+        let _ = reconcile_target_descendants(
+            infos,
+            ctx_id,
+            &mut visible,
+            &mut targets,
+            &mut ancestors,
+            None,
+        );
         let live_ids: BTreeSet<&str> = infos
             .iter()
             .filter_map(|info| info.get("targetId").and_then(Value::as_str))
@@ -1765,7 +1833,25 @@ fn track_session_event(
     created_ancestors: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
+    downloads: &LentDownloads,
 ) -> Option<String> {
+    if msg.method == "Page.frameAttached" {
+        if let Some(frame_id) = msg.params.get("frameId").and_then(Value::as_str) {
+            downloads.add_frame(frame_id);
+        }
+        return None;
+    }
+    if msg.method == "Page.frameNavigated" {
+        if let Some(frame_id) = msg
+            .params
+            .get("frame")
+            .and_then(|frame| frame.get("id"))
+            .and_then(Value::as_str)
+        {
+            downloads.add_frame(frame_id);
+        }
+        return None;
+    }
     if msg.method == "Target.attachedToTarget"
         && let Some(child_sid) = msg.params.get("sessionId").and_then(Value::as_str)
         && let Some(info) = msg.params.get("targetInfo")
@@ -1777,6 +1863,8 @@ fn track_session_event(
                 created_targets.contains(parent_tid) || created_ancestors.contains(parent_tid)
             });
         visible_targets.insert(child_tid.to_owned());
+        downloads.add_frame(child_tid);
+        downloads.add_session(child_sid);
         if parent_is_created && target_is_closable_page(info) {
             created_targets.insert(child_tid.to_owned());
             created_ancestors.insert(child_tid.to_owned());
@@ -1790,6 +1878,7 @@ fn track_session_event(
     {
         client_sessions.remove(child_sid);
         runtime_enabled.remove(child_sid);
+        downloads.remove_session(child_sid);
     }
     None
 }
@@ -1798,10 +1887,14 @@ fn drop_target_sessions(
     target_id: &str,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
+    downloads: Option<&LentDownloads>,
 ) {
     client_sessions.retain(|sid, tid| {
         if tid == target_id {
             runtime_enabled.remove(sid);
+            if let Some(downloads) = downloads {
+                downloads.remove_session(sid);
+            }
             false
         } else {
             true
@@ -1822,32 +1915,48 @@ fn track_browser_event_for_cleanup(
     created_ancestors: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
+    downloads: Option<&LentDownloads>,
 ) {
     match method {
         "Target.targetCreated" | "Target.attachedToTarget" => {
             if let Some(info) = params.get("targetInfo") {
+                if let Some(dl) = downloads
+                    && let Some(parsed) = lent_target_info_from_json(info)
+                {
+                    dl.record_target_event(
+                        &parsed,
+                        params.get("sessionId").and_then(Value::as_str),
+                    );
+                }
                 let _ = track_discovered_target(
                     info,
                     ctx_id,
                     visible_targets,
                     created_targets,
                     created_ancestors,
+                    downloads,
                 );
             }
         }
         "Target.targetDestroyed" => {
-            if let Some(tid) = params.get("targetId").and_then(Value::as_str)
-                && visible_targets.remove(tid)
-            {
-                created_targets.remove(tid);
-                drop_target_sessions(tid, client_sessions, runtime_enabled);
+            if let Some(tid) = params.get("targetId").and_then(Value::as_str) {
+                if let Some(dl) = downloads {
+                    dl.record_target_destroyed(tid);
+                }
+                if visible_targets.remove(tid) {
+                    created_targets.remove(tid);
+                    drop_target_sessions(tid, client_sessions, runtime_enabled, downloads);
+                }
             }
         }
         "Target.detachedFromTarget" => {
-            if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                && client_sessions.remove(sid).is_some()
-            {
-                runtime_enabled.remove(sid);
+            if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                if let Some(dl) = downloads {
+                    dl.remove_session(sid);
+                }
+                if client_sessions.remove(sid).is_some() {
+                    runtime_enabled.remove(sid);
+                }
             }
         }
         _ => {}
@@ -1871,6 +1980,7 @@ struct TargetHandlerState<'a> {
     connection_stop: &'a CancellationToken,
     on_target_detached: &'a AsyncCallback,
     on_lent_target_closed: &'a AsyncCallback,
+    downloads: &'a LentDownloads,
 }
 
 #[expect(
@@ -1925,6 +2035,7 @@ where
                             state.visible_targets,
                             state.created_targets,
                             state.created_ancestors,
+                            Some(state.downloads),
                         );
                         infos.retain(|info| {
                             info.get("targetId")
@@ -2016,6 +2127,12 @@ where
                     create_params,
                     requested_url.as_deref(),
                     &call,
+                    |tid, adopted_sid| {
+                        state.downloads.add_frame(tid);
+                        if let Some(sid) = adopted_sid {
+                            state.downloads.add_session(sid);
+                        }
+                    },
                 )
                 .await
             {
@@ -2024,8 +2141,9 @@ where
                         state.visible_targets.insert(tid.to_owned());
                         state.created_targets.insert(tid.to_owned());
                         state.created_ancestors.insert(tid.to_owned());
-                        if *state.auto_attach_browser {
-                            attach_visible_target(
+                        state.downloads.add_frame(tid);
+                        if *state.auto_attach_browser
+                            && let Some(sid) = attach_visible_target(
                                 driver,
                                 page,
                                 tid,
@@ -2034,7 +2152,9 @@ where
                                 state.connection_stop,
                                 ws_tx,
                             )
-                            .await?;
+                            .await?
+                        {
+                            state.downloads.add_session(&sid);
                         }
                     }
                     send_ws_result(ws_tx, id, session_id, answer).await
@@ -2071,6 +2191,7 @@ where
             match driver.attach_lent_target(tid, &call).await {
                 Ok(sid) => {
                     state.client_sessions.insert(sid.clone(), tid.to_owned());
+                    state.downloads.add_session(&sid);
                     spawn_session_forwarder(
                         driver,
                         page,
@@ -2131,6 +2252,7 @@ where
                 .remove(sid)
                 .is_some_and(|tid| tid == state.lent_target_id);
             state.runtime_enabled.remove(sid);
+            state.downloads.remove_session(sid);
             let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
             match driver
                 .send_raw_cdp(target, method.to_owned(), params, &call)
@@ -2188,7 +2310,12 @@ where
                         state.visible_targets.remove(&tid);
                         state.created_targets.remove(&tid);
                         state.announced_targets.remove(&tid);
-                        drop_target_sessions(&tid, state.client_sessions, state.runtime_enabled);
+                        drop_target_sessions(
+                            &tid,
+                            state.client_sessions,
+                            state.runtime_enabled,
+                            Some(state.downloads),
+                        );
                         if closing_lent {
                             (state.on_lent_target_closed)().await;
                         }
@@ -2226,6 +2353,7 @@ where
                     state.visible_targets,
                     state.created_targets,
                     state.created_ancestors,
+                    Some(state.downloads),
                 );
                 for info in infos {
                     if let Some(tid) = info.get("targetId").and_then(Value::as_str)
@@ -2264,7 +2392,7 @@ where
                     .cloned()
                     .collect();
                 for tid in to_attach {
-                    attach_visible_target(
+                    if let Some(sid) = attach_visible_target(
                         driver,
                         page,
                         &tid,
@@ -2273,7 +2401,10 @@ where
                         state.connection_stop,
                         ws_tx,
                     )
-                    .await?;
+                    .await?
+                    {
+                        state.downloads.add_session(&sid);
+                    }
                 }
             }
             send_ws_result(ws_tx, id, session_id, json!({})).await
@@ -2393,7 +2524,7 @@ async fn attach_visible_target<S>(
     event_tx: &mpsc::Sender<SessionEventMsg>,
     connection_stop: &CancellationToken,
     ws_tx: &mut S,
-) -> Result<(), ()>
+) -> Result<Option<String>, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -2401,7 +2532,7 @@ where
         operation: "page.lend",
     };
     let Ok(sid) = driver.attach_lent_target(target_id, &call).await else {
-        return Ok(());
+        return Ok(None);
     };
     client_sessions.insert(sid.clone(), target_id.to_owned());
     spawn_session_forwarder(
@@ -2431,7 +2562,8 @@ where
             "waitingForDebugger": false,
         },
     });
-    send_ws_json(ws_tx, &evt).await
+    send_ws_json(ws_tx, &evt).await?;
+    Ok(Some(sid))
 }
 
 /// Announces and auto-attaches targets that newly entered `visible_targets` via
@@ -2451,6 +2583,7 @@ where
         let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
             continue;
         };
+        state.downloads.add_frame(tid);
         if *state.discover_targets && state.announced_targets.insert(tid.to_owned()) {
             let evt = json!({
                 "method": "Target.targetCreated",
@@ -2458,8 +2591,9 @@ where
             });
             send_ws_json(ws_tx, &evt).await?;
         }
-        if *state.auto_attach_browser && !target_has_client_session(state.client_sessions, tid) {
-            attach_visible_target(
+        if *state.auto_attach_browser
+            && !target_has_client_session(state.client_sessions, tid)
+            && let Some(sid) = attach_visible_target(
                 driver,
                 page,
                 tid,
@@ -2468,7 +2602,9 @@ where
                 state.connection_stop,
                 ws_tx,
             )
-            .await?;
+            .await?
+        {
+            state.downloads.add_session(&sid);
         }
     }
     Ok(())
@@ -2489,6 +2625,8 @@ async fn handle_browser_event<S>(
     announced_targets: &mut BTreeSet<String>,
     client_sessions: &mut BTreeMap<String, String>,
     runtime_enabled: &mut BTreeSet<String>,
+    forwarded_download_guids: &mut BTreeSet<String>,
+    downloads: &LentDownloads,
     discover_targets: bool,
     auto_attach_browser: bool,
     driver: &PageDriver,
@@ -2508,15 +2646,21 @@ where
             let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
                 return Ok(());
             };
-            if track_discovered_target(
+            if let Some(parsed) = lent_target_info_from_json(info) {
+                downloads
+                    .record_target_event(&parsed, params.get("sessionId").and_then(Value::as_str));
+            }
+            let newly_visible = track_discovered_target(
                 info,
                 ctx_id,
                 visible_targets,
                 created_targets,
                 created_ancestors,
+                Some(downloads),
             )
-            .is_some()
-            {
+            .is_some();
+            if newly_visible || visible_targets.contains(tid) {
+                downloads.add_frame(tid);
                 if discover_targets && announced_targets.insert(tid.to_owned()) {
                     // Browser-level `Target.attachedToTarget` carries the
                     // engine's own internal `sessionId`, so synthesize
@@ -2528,27 +2672,22 @@ where
                     });
                     send_ws_json(ws_tx, &evt).await?;
                 }
-                if auto_attach_browser && !target_has_client_session(client_sessions, tid) {
-                    attach_visible_target(
-                        driver,
-                        page,
-                        tid,
-                        client_sessions,
-                        event_tx,
-                        connection_stop,
-                        ws_tx,
-                    )
-                    .await?;
-                }
-            } else if visible_targets.contains(tid)
-                && discover_targets
-                && announced_targets.insert(tid.to_owned())
+            }
+            if newly_visible
+                && auto_attach_browser
+                && !target_has_client_session(client_sessions, tid)
+                && let Some(sid) = attach_visible_target(
+                    driver,
+                    page,
+                    tid,
+                    client_sessions,
+                    event_tx,
+                    connection_stop,
+                    ws_tx,
+                )
+                .await?
             {
-                let evt = json!({
-                    "method": "Target.targetCreated",
-                    "params": { "targetInfo": info },
-                });
-                send_ws_json(ws_tx, &evt).await?;
+                downloads.add_session(&sid);
             }
         }
         "Target.targetInfoChanged" => {
@@ -2565,20 +2704,90 @@ where
             let Some(tid) = params.get("targetId").and_then(Value::as_str) else {
                 return Ok(());
             };
+            downloads.record_target_destroyed(tid);
             if visible_targets.remove(tid) {
                 created_targets.remove(tid);
                 announced_targets.remove(tid);
-                drop_target_sessions(tid, client_sessions, runtime_enabled);
+                drop_target_sessions(tid, client_sessions, runtime_enabled, Some(downloads));
                 if discover_targets {
                     send_ws_json(ws_tx, &json!({ "method": method, "params": params })).await?;
                 }
             }
         }
         "Target.detachedFromTarget" => {
-            if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                && client_sessions.remove(sid).is_some()
+            if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                downloads.remove_session(sid);
+                if client_sessions.remove(sid).is_some() {
+                    runtime_enabled.remove(sid);
+                }
+            }
+        }
+        "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
+            forward_browser_download_event(
+                method,
+                params,
+                DownloadForwardCtx {
+                    driver,
+                    visible_targets,
+                    downloads,
+                    connection_stop,
+                },
+                forwarded_download_guids,
+                ws_tx,
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct DownloadForwardCtx<'a> {
+    driver: &'a PageDriver,
+    visible_targets: &'a BTreeSet<String>,
+    downloads: &'a LentDownloads,
+    connection_stop: &'a CancellationToken,
+}
+
+async fn forward_browser_download_event<S>(
+    method: &str,
+    params: &Value,
+    ctx: DownloadForwardCtx<'_>,
+    forwarded_download_guids: &mut BTreeSet<String>,
+    ws_tx: &mut S,
+) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match method {
+        "Browser.downloadWillBegin" => {
+            let owned = match params.get("frameId").and_then(Value::as_str) {
+                Some(fid) => {
+                    ctx.visible_targets.contains(fid)
+                        || ctx
+                            .downloads
+                            .resolve_owned_frame(ctx.driver, fid, ctx.connection_stop)
+                            .await
+                }
+                None => false,
+            };
+            if owned && let Some(guid) = params.get("guid").and_then(Value::as_str) {
+                forwarded_download_guids.insert(guid.to_owned());
+                send_ws_json(ws_tx, &json!({ "method": method, "params": params })).await?;
+            }
+        }
+        "Browser.downloadProgress" => {
+            if let Some(guid) = params.get("guid").and_then(Value::as_str)
+                && forwarded_download_guids.contains(guid)
             {
-                runtime_enabled.remove(sid);
+                if matches!(
+                    params.get("state").and_then(Value::as_str),
+                    Some("completed" | "canceled")
+                ) {
+                    forwarded_download_guids.remove(guid);
+                }
+                let sanitized = downloads::strip_download_progress_file_path(params);
+                send_ws_json(ws_tx, &json!({ "method": method, "params": sanitized })).await?;
             }
         }
         _ => {}
@@ -2910,6 +3119,7 @@ mod cleanup_tests {
             &mut ancestors,
             &mut sessions,
             &mut runtime,
+            None,
         );
         // Popup + nested grandchild opened from loan_child: visible AND created.
         track_browser_event_for_cleanup(
@@ -2924,6 +3134,7 @@ mod cleanup_tests {
             &mut ancestors,
             &mut sessions,
             &mut runtime,
+            None,
         );
         track_browser_event_for_cleanup(
             "Target.attachedToTarget",
@@ -2937,6 +3148,7 @@ mod cleanup_tests {
             &mut ancestors,
             &mut sessions,
             &mut runtime,
+            None,
         );
         // Unrelated owner tab in the same default context: ignored.
         track_browser_event_for_cleanup(
@@ -2951,6 +3163,7 @@ mod cleanup_tests {
             &mut ancestors,
             &mut sessions,
             &mut runtime,
+            None,
         );
 
         assert!(visible.contains("lent-popup"));
@@ -3035,6 +3248,7 @@ mod cleanup_tests {
             &mut ancestors,
             &mut sessions,
             &mut runtime,
+            None,
         );
         assert!(
             !created.contains("loan-launcher"),
@@ -3089,6 +3303,7 @@ mod cleanup_tests {
             &mut visible,
             &mut created,
             &mut ancestors,
+            None,
         );
         let ids: Vec<&str> = newly
             .iter()
@@ -3106,6 +3321,7 @@ mod cleanup_tests {
             &mut visible,
             &mut created,
             &mut ancestors,
+            None,
         );
         assert_eq!(again, Vec::<Value>::new());
     }

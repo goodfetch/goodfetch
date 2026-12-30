@@ -386,12 +386,14 @@ fn run_resume_of_paused_crawl_refuses_local_only_rotating_secret_provider_in_dae
                         "labels": { "page": {} },
                         "settings": { "crawl": { "keep_alive": true } }
                     }),
-                    &mut answer_all,
+                    &mut |_| Reply::Silent,
                 )
                 .await;
             assert_eq!(started["result"]["started_as"], "new", "{started}");
             let paused = client
-                .call("run.pause", json!({ "run_id": run_id }), &mut answer_all)
+                .call("run.pause", json!({ "run_id": run_id }), &mut |_| {
+                    Reply::Silent
+                })
                 .await;
             assert_eq!(paused["result"]["stop_reason"]["kind"], "pause", "{paused}");
 
@@ -404,7 +406,7 @@ fn run_resume_of_paused_crawl_refuses_local_only_rotating_secret_provider_in_dae
                             "secrets": { "resolve_each_use": [raw] }
                         }
                     }),
-                    &mut answer_all,
+                    &mut |_| Reply::Silent,
                 )
                 .await
         },

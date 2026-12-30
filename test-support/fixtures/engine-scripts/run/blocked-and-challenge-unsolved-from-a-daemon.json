@@ -1,0 +1,385 @@
+{
+  "description": "A Collie Client connected to a Daemon opens a Session, sets a session cookie, opens a page, receives `blocked` (`rate_limit`, status 429, `retry_after` as a point in time) from `page.goto`, clicks a link that does not wait for navigation so the next `page.evaluate` raises `blocked` (`ip_block`, status 403, `retry_after: null`) once and the following `page.evaluate` succeeds, receives `blocked` with an unknown Block cause (`geo_block`) from `page.wait_for_url`, receives `challenge_unsolved` (`challenge` and `captcha`) with ladder `steps` from `page.goto`, confirms the Session stays open with its cookies via `session.cookies` and a subsequent `page.goto`, and finishes the Run (ADRs 0035, 0079, 0092 and 0118; issue 1320). The `blocked-and-challenge-unsolved` client conformance case, played as a Daemon.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "token": "scripted-daemon-token",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.new_session",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "source": null
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "session_id": "s-blocked"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "session.add_cookies",
+        "params": {
+          "session_id": "s-blocked",
+          "cookies": [
+            {
+              "name": "session_tok",
+              "value": "kept-1320",
+              "domain": "shop.test",
+              "path": "/",
+              "http_only": false,
+              "secure": false,
+              "same_site": "lax"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "session.new_page",
+        "params": {
+          "session_id": "s-blocked"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "page_id": "p-blocked",
+          "session_id": "s-blocked"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "p-blocked",
+          "url": "https://shop.test/deals"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "the site refused https://shop.test/deals with the Block cause rate_limit (HTTP 429)",
+          "data": {
+            "code": "blocked",
+            "retryable": false,
+            "operation": "page.goto",
+            "call_id": "call-1",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "url": "https://shop.test/deals",
+            "cause": "rate_limit",
+            "status": 429,
+            "retry_after": "2026-11-21T10:00:00+02:00"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "locator.click",
+        "params": {
+          "locator": {
+            "page_id": "p-blocked",
+            "selector": "a[href=\"/blocked\"]"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {}
+      }
+    },
+    {
+      "expect": {
+        "method": "page.evaluate",
+        "params": {
+          "page_id": "p-blocked",
+          "function": "() => document.title"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "the site refused https://shop.test/blocked with the Block cause ip_block (HTTP 403)",
+          "data": {
+            "code": "blocked",
+            "retryable": false,
+            "operation": "page.evaluate",
+            "call_id": "call-2",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "url": "https://shop.test/blocked",
+            "cause": "ip_block",
+            "status": 403,
+            "retry_after": null
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.evaluate",
+        "params": {
+          "page_id": "p-blocked",
+          "function": "() => document.title"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "value": "After block"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.wait_for_url",
+        "params": {
+          "page_id": "p-blocked",
+          "url": {
+            "kind": "glob",
+            "pattern": "**/abroad"
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "the site refused https://shop.test/abroad with the Block cause geo_block (HTTP 451)",
+          "data": {
+            "code": "blocked",
+            "retryable": false,
+            "operation": "page.wait_for_url",
+            "call_id": "call-3",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "url": "https://shop.test/abroad",
+            "cause": "geo_block",
+            "status": 451,
+            "retry_after": null
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "p-blocked",
+          "url": "https://shop.test/interstitial"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "the Challenge ladder did not pass the challenge on https://shop.test/interstitial",
+          "data": {
+            "code": "challenge_unsolved",
+            "retryable": false,
+            "operation": "page.goto",
+            "call_id": "call-4",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "url": "https://shop.test/interstitial",
+            "block_cause": "challenge",
+            "status": 403,
+            "steps": [
+              {
+                "step": "filter_retry",
+                "outcome": "skipped",
+                "reason": "no_filter_hit"
+              },
+              {
+                "step": "timed_wait",
+                "outcome": "timed_out",
+                "reason": "timeout.challenge_wait"
+              },
+              {
+                "step": "human_pause",
+                "outcome": "skipped",
+                "reason": "human_pause_disabled"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "p-blocked",
+          "url": "https://shop.test/captcha"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32003,
+          "message": "the Challenge ladder did not pass the captcha on https://shop.test/captcha",
+          "data": {
+            "code": "challenge_unsolved",
+            "retryable": false,
+            "operation": "page.goto",
+            "call_id": "call-5",
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "url": "https://shop.test/captcha",
+            "block_cause": "captcha",
+            "status": 200,
+            "steps": [
+              {
+                "step": "timed_wait",
+                "outcome": "not_cleared",
+                "reason": "captcha_requires_solve"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "session.cookies",
+        "params": {
+          "session_id": "s-blocked",
+          "urls": ["https://shop.test/"]
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "cookies": [
+            {
+              "name": "session_tok",
+              "value": "kept-1320",
+              "domain": "shop.test",
+              "path": "/",
+              "expires": null,
+              "http_only": false,
+              "secure": false,
+              "same_site": "lax"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.goto",
+        "params": {
+          "page_id": "p-blocked",
+          "url": "https://shop.test/ok"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "response": {
+            "url": "https://shop.test/ok",
+            "status": 200,
+            "status_text": "OK",
+            "headers": {
+              "content-type": "text/html"
+            },
+            "request_id": "req-ok-1",
+            "from_service_worker": false
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.finish",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "lifecycle": "finished",
+          "verdict": "verified",
+          "completeness": "complete",
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:00Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

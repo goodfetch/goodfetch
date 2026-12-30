@@ -30,9 +30,9 @@
 //!   another handle or a listener. Reads that events update come with
 //!   their own ticket.
 //! - A prefix has one meaning: `new_` starts a round trip or an opener,
-//!   `wait_for` a waiter and every waiter, `is_` a query or a read, `on` an
-//!   event or a sequence, and `get_by_` no operation, since it builds
-//!   without I/O.
+//!   `wait_for` a waiter and every waiter, `is_` a query, a read, or a
+//!   boolean read round trip (ADRs 0085 and 0099), `on` an event or a
+//!   sequence, and `get_by_` no operation, since it builds without I/O.
 //! - Required parameters are positional in the catalog's order, but a
 //!   boolean, which is named like every optional one. An optional
 //!   parameter marked `catalog_only` is the catalog operation's alone: no
@@ -87,7 +87,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 
 pub(super) use self::reads::{Read, Reads};
-use super::layer::{Deprecation, Kind, Layer, Operation, Stability};
+use super::layer::{Class, Deprecation, Kind, Layer, Operation, Stability};
 use super::naming;
 
 /// The namespaces whose handles the generators write so far; each other
@@ -285,6 +285,15 @@ impl DeprecatedForm {
     }
 }
 
+/// A schema-driven ergonomic input wrapper for waiter parameters (ADR 0080).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParamInput {
+    /// A `UrlMatcher` parameter: accepts a glob string, regex, or explicit `UrlMatcher`.
+    UrlMatcher,
+    /// A `Count` parameter: accepts an exact integer or `{ min, max }` bounds.
+    Count,
+}
+
 /// An operation as a member of a handle or of one of its sub-objects.
 pub(super) struct Member<'a> {
     pub(super) operation: &'a Operation,
@@ -301,7 +310,7 @@ pub(super) struct Member<'a> {
     /// result; none when the result has no property or several.
     pub(super) unwrapped: Option<Unwrapped>,
     /// The hand-written class that wraps what this member answers, if any
-    /// (`Response`, `Checkpoint` or `RunTrace`).
+    /// (`Response`, `Exchange`, `Checkpoint` or `RunTrace`).
     pub(super) wrapped: Option<Wrapped>,
     /// Its deprecated forms, each an overload of its own; none when the
     /// member itself is deprecated, which marks every call.
@@ -316,6 +325,13 @@ pub(super) struct Member<'a> {
     /// (`handle.id.value == true`, e.g. `Locator`), mapped to that handle's
     /// namespace so SDKs take the handle class rather than the wire type.
     pub(super) handle_params: BTreeMap<String, &'static str>,
+    /// Parameters whose schema references `UrlMatcher` or `Count`, so TS and
+    /// Python SDKs accept ergonomic inputs (string/RegExp or integer).
+    pub(super) param_inputs: BTreeMap<String, ParamInput>,
+    /// For a waiter with no required positional parameters, an optional `url`
+    /// (`UrlMatcher`) or `state` (`LoadState`, never `ElementState`) promoted
+    /// to an optional leading parameter in TS and Python (ADR 0080).
+    pub(super) promoted_optional: Option<String>,
     /// Optional parameters whose schema references `PauseUntil` (directly or
     /// alongside `null`) when composed locators are present, so SDKs accept a
     /// `Locator`, `UrlMatcher`, URL glob, regex, or wire `PauseUntil`
@@ -584,9 +600,28 @@ fn handle_id(namespace: &str, operation: &Operation, schema: &Value) -> Result<O
     }))
 }
 
+/// Whether `operation`'s result schema has a single required `boolean`
+/// property (an `is_` yes/no answer; ADRs 0085 and 0099).
+fn answers_bool(layer: &Layer, operation: &Operation) -> bool {
+    let Some(schema) = layer.definitions.get(&operation.result.0) else {
+        return false;
+    };
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    let required = names(schema, "required");
+    if properties.len() != 1 || required.len() != 1 {
+        return false;
+    }
+    let Some((prop_name, prop_schema)) = properties.iter().next() else {
+        return false;
+    };
+    required[0] == *prop_name && prop_schema.get("type").and_then(Value::as_str) == Some("boolean")
+}
+
 /// Fails when the last segment of `operation`'s name starts with a prefix
 /// whose one meaning its kind does not have (ADR 0099).
-fn check_prefix(operation: &Operation, name: &str) -> Result<()> {
+fn check_prefix(layer: &Layer, operation: &Operation, name: &str) -> Result<()> {
     let starts = |prefix: &str| {
         name.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
@@ -596,8 +631,15 @@ fn check_prefix(operation: &Operation, name: &str) -> Result<()> {
         Some("`wait_for` starts the name of a waiter, and of nothing else")
     } else if starts("new") && !matches!(kind, Kind::RoundTrip | Kind::Opener) {
         Some("`new_` opens a value the caller closes, which a round trip or an opener does")
-    } else if starts("is") && !matches!(kind, Kind::Query | Kind::Read) {
-        Some("`is_` answers yes or no and never waits, which a query or a read does")
+    } else if starts("is")
+        && !(matches!(kind, Kind::Query | Kind::Read)
+            || (kind == Kind::RoundTrip
+                && operation.class == Class::Read
+                && answers_bool(layer, operation)))
+    {
+        Some(
+            "`is_` answers yes or no, which a query, a read, or a boolean read round trip (ADR 0085) does",
+        )
     } else if starts("on") && !matches!(kind, Kind::Event | Kind::Sequence) {
         Some("`on` observes side activity, which an event or a sequence does")
     } else if starts("get_by") {
@@ -748,6 +790,8 @@ fn definition_name(property: &Value) -> Option<&str> {
 pub(super) enum Wrapped {
     /// A page's `Response` (ADR 0085).
     Response,
+    /// A page's `Exchange` (`PageExchange`; ADRs 0080 and 0085).
+    Exchange,
     /// A Run's `Checkpoint` with `saveAs` / `stream` (ADRs 0102 and 0116).
     Checkpoint,
     /// A Run's `RunTrace` with `saveAs` / `stream` (ADRs 0102 and 0116).
@@ -756,6 +800,8 @@ pub(super) enum Wrapped {
 
 /// The type of a page's response, which a member answering it wraps.
 pub(super) const PAGE_RESPONSE: &str = "PageResponse";
+/// The type of a page's request/response exchange, which a member answering it wraps.
+pub(super) const PAGE_EXCHANGE: &str = "PageExchange";
 /// The type of a Run's Checkpoint, which a member answering it wraps.
 pub(super) const RUN_CHECKPOINT: &str = "Checkpoint";
 /// The type of a Run's trace copy, which a member answering it wraps.
@@ -781,6 +827,7 @@ fn wrapped_kind(
     };
     match name {
         Some(PAGE_RESPONSE) => Some(Wrapped::Response),
+        Some(PAGE_EXCHANGE) => Some(Wrapped::Exchange),
         Some(RUN_CHECKPOINT) => Some(Wrapped::Checkpoint),
         Some(RUN_TRACE) => Some(Wrapped::RunTrace),
         _ => None,
@@ -1217,7 +1264,7 @@ fn handle_of_namespace<'a>(
         if owner != namespace {
             continue;
         }
-        check_prefix(operation, name)?;
+        check_prefix(layer, operation, name)?;
         let schema = layer
             .definitions
             .get(&operation.params.0)
@@ -1305,6 +1352,8 @@ fn build_member<'a>(
     let unwrapped = unwrapped(layer, operation, &form, typed_by.as_ref())?;
     let wrapped = wrapped_kind(layer, operation, &form, unwrapped.as_ref());
     let secret_params = secret_params(operation, schema, &parameters)?;
+    let param_inputs = param_inputs(schema, &parameters);
+    let promoted_optional = promoted_optional(&form, schema, &parameters);
     Ok(Some(Member {
         operation,
         name,
@@ -1318,8 +1367,42 @@ fn build_member<'a>(
         holding: None,
         secret_params,
         handle_params: BTreeMap::new(),
+        param_inputs,
+        promoted_optional,
         pause_until_params: BTreeSet::new(),
     }))
+}
+
+fn param_inputs(schema: &Value, parameters: &Parameters) -> BTreeMap<String, ParamInput> {
+    let mut found = BTreeMap::new();
+    for name in parameters.positional.iter().chain(&parameters.optional) {
+        match definition_name(&schema["properties"][name]) {
+            Some("UrlMatcher") => {
+                found.insert(name.clone(), ParamInput::UrlMatcher);
+            }
+            Some("Count") => {
+                found.insert(name.clone(), ParamInput::Count);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn promoted_optional(form: &Form, schema: &Value, parameters: &Parameters) -> Option<String> {
+    if *form != Form::Waiter || !parameters.positional.is_empty() {
+        return None;
+    }
+    parameters
+        .optional
+        .iter()
+        .find(|name| {
+            matches!(
+                definition_name(&schema["properties"][*name]),
+                Some("UrlMatcher" | "LoadState")
+            )
+        })
+        .cloned()
 }
 
 /// `config.explain` if the catalog includes it and its params schema accepts
@@ -1422,4 +1505,14 @@ pub(super) fn has_composed_locators(layer: &Layer, handles: &[Handle<'_>]) -> bo
                     .iter()
                     .any(|member| member.operation.name == "locator.count")
         })
+}
+
+/// Whether `layer` and `handles` carry the page listener (`page.on`) alongside
+/// composed locators, so generated `Page` inherits `PageWaiters` / `AsyncPageWaiters`
+/// (ADRs 0080 and 0081).
+pub(super) fn has_page_waiters(layer: &Layer, handles: &[Handle<'_>]) -> bool {
+    has_composed_locators(layer, handles)
+        && handles
+            .iter()
+            .any(|handle| handle.namespace == "page" && handle.listener.is_some())
 }

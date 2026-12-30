@@ -58,22 +58,27 @@ pub(crate) struct Detector;
 
 impl BlockClassifier for Detector {
     fn classify(&self, response: &PageResponse, party: Party, markup: &str) -> Option<Block> {
-        classify_headers(
-            response.status,
-            || {
-                response
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-            },
-            party,
-            markup,
-        )
-        .map(|classification| Block {
-            cause: classification.cause,
-            rule: classification.evidence.rule,
+        // Demand for payment (HTTP 402 or paywall redirect such as TollBit)
+        // must classify before status-200 Challenge/CAPTCHA rules so a paywall
+        // redirect landing on a 200 CAPTCHA/Challenge page never enters the
+        // Challenge ladder (ADR 0045; #1071).
+        payment::classify(response, party).or_else(|| {
+            classify_headers(
+                response.status,
+                || {
+                    response
+                        .headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                },
+                party,
+                markup,
+            )
+            .map(|classification| Block {
+                cause: classification.cause,
+                rule: classification.evidence.rule,
+            })
         })
-        .or_else(|| payment::classify(response, party))
     }
 
     fn markers(&self, status: u16) -> &'static [&'static str] {
@@ -96,6 +101,24 @@ impl BlockClassifier for Detector {
                 cause: rule.cause.clone(),
                 rule: rule.name,
             })
+    }
+
+    fn vendor(&self, rule: &str) -> Option<&'static str> {
+        match rule {
+            "cloudflare_challenge" | "cloudflare_block" => Some("Cloudflare"),
+            "datadome_captcha" | "datadome_captcha_page" => Some("DataDome"),
+            "aws_waf_challenge" | "aws_waf_captcha" => Some("AWS WAF"),
+            "akamai_checkpoint" | "akamai_block" => Some("Akamai Bot Manager"),
+            "kasada_challenge" | "kasada_challenge_page" => Some("Kasada"),
+            "anubis_challenge" => Some("Anubis"),
+            "ddos_guard_challenge" => Some("DDoS-Guard"),
+            "fastly_challenge" => Some("Fastly"),
+            "press_and_hold" => Some("HUMAN"),
+            "incapsula_block" => Some("Imperva"),
+            "sucuri_block" => Some("Sucuri"),
+            "queue_it_redirect" | "queue_it_waiting_room" => Some("Queue-it"),
+            _ => None,
+        }
     }
 }
 

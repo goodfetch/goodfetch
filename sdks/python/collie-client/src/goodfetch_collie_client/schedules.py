@@ -23,7 +23,7 @@ from goodfetch_collie_client.markers import warn_experimental
 from goodfetch_collie_client.portal import call_sync
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from datetime import datetime, timedelta
 
     from pydantic import BaseModel, JsonValue
@@ -426,11 +426,59 @@ class _AsyncScheduleHost:
         return self._id
 
     async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call, unless the Connection is closed."""
+        del on_dispatch
         self._host.ensure_open(operation)
         return await self._host.call(operation, params, timeout_setting=timeout_setting)
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: object,
+        *,
+        timeout_setting: str | None = None,
+    ) -> NoReturn:
+        """A Schedule has no waiter."""
+        del operation, params, transform, timeout_setting
+        _nothing_held("has no waiter")
+
+    async def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: object,
+        *,
+        predicate: object = None,
+        timeout: object = not_given,
+        opens: object = None,
+    ) -> NoReturn:
+        """A Schedule has no listener."""
+        del operation, params, event, payload, predicate, timeout, opens
+        _nothing_held("has no listener")
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: object,
+        *,
+        predicate: object = None,
+        timeout: object = not_given,
+        opens: object = None,
+    ) -> NoReturn:
+        """A Schedule has no listener."""
+        del operation, params, event, payload, predicate, timeout, opens
+        _nothing_held("has no listener")
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call `operation`, unless the Connection is closed."""
@@ -502,9 +550,15 @@ class _SyncScheduleHost:
         _nothing_held("carries no copy loop")
 
     def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+        self,
+        operation: str,
+        params: BaseModel,
+        *,
+        timeout_setting: str | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> object:
         """Sends one call on the private loop and waits for its result."""
+        del on_dispatch
         return call_sync(
             self._loop,
             operation,
@@ -512,6 +566,48 @@ class _SyncScheduleHost:
                 self._host.call, operation, params, timeout_setting=timeout_setting
             ),
         )
+
+    def expect_call(
+        self,
+        operation: str,
+        params: BaseModel,
+        transform: object,
+        *,
+        timeout_setting: str | None = None,
+    ) -> NoReturn:
+        """A Schedule has no waiter."""
+        del operation, params, transform, timeout_setting
+        _nothing_held("has no waiter")
+
+    def wait_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: object,
+        *,
+        predicate: object = None,
+        timeout: object = not_given,
+        opens: object = None,
+    ) -> NoReturn:
+        """A Schedule has no listener."""
+        del operation, params, event, payload, predicate, timeout, opens
+        _nothing_held("has no listener")
+
+    def expect_event(
+        self,
+        operation: str,
+        params: BaseModel,
+        event: str,
+        payload: object,
+        *,
+        predicate: object = None,
+        timeout: object = not_given,
+        opens: object = None,
+    ) -> NoReturn:
+        """A Schedule has no listener."""
+        del operation, params, event, payload, predicate, timeout, opens
+        _nothing_held("has no listener")
 
     def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call on the private loop and waits for its result."""

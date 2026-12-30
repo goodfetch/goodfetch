@@ -44,7 +44,7 @@ pub(crate) use self::recordings::Recordings;
 pub use self::recordings::{
     BOGAZICI_NAME, CURSORY_NAME, bogazici_pin, cursory_pin, fuzz_bogazici_csv,
 };
-pub(crate) use self::typing::{KeyKind, Keystroke};
+pub(crate) use self::typing::{KeyKind, Keystroke, scale_keystrokes};
 
 /// The Provenance action of a `stealth` Session's human-like input choice.
 const HUMAN_INPUT_ACTION: &str = "human_input";

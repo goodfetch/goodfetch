@@ -121,6 +121,7 @@ export type {
   SinkHandler,
 } from "./handlers.ts";
 export type {
+  AbortedDiscoveryRequest,
   AdmissionDecision,
   AdmissionIdentityProof,
   AttemptError,
@@ -158,9 +159,11 @@ export type {
   DatasetSequence,
   DatasetSettings,
   DeliveryCursor,
+  DiscoveryClickRefusal,
   Enqueued,
   EnqueuedLink,
   EnqueuedLinks,
+  EnqueuedLinksByClickingElements,
   ExportCompression,
   ExportFormat,
   ExportId,

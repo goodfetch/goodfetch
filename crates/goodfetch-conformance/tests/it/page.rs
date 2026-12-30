@@ -9,13 +9,15 @@
 //! take every capability of the suite's case list once, so each Feature is
 //! still proved by its cases, and each part keeps its own document.
 
+use std::path::Path;
+
 use goodfetch_conformance::{
     EngineMode, EngineTarget, ProtocolSuite, ProvingGround, run_protocol_suite,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::result_document::{CapabilityResult, CaseOutcome, Outcome};
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, ProvingGround as LocalCopy, TestEnv, Tool, browser_cache,
+    BROWSERS_PATH_VARIABLE, ProvingGround as LocalCopy, TestEnv, Tool, browser_cache, cli,
     skipped_without_gui_session, tools,
 };
 
@@ -97,9 +99,10 @@ const WAITS: Part = ("waits", &["waits"]);
 const ROBOTS_TXT: Part = ("robots-txt", &["robots_txt"]);
 const RESPONSE_CACHE: Part = ("response-cache", &["response_cache"]);
 const RESPONSE_RECORDING: Part = ("response-recording", &["response_recording"]);
+const PAGE_FILES: Part = ("page-files", &["page_files.lent_downloads"]);
 
 /// Every part.
-const PARTS: [Part; 24] = [
+const PARTS: [Part; 25] = [
     SESSIONS,
     PROXY_LIMITS,
     NAVIGATION,
@@ -124,6 +127,7 @@ const PARTS: [Part; 24] = [
     ROBOTS_TXT,
     RESPONSE_CACHE,
     RESPONSE_RECORDING,
+    PAGE_FILES,
 ];
 
 #[test]
@@ -144,15 +148,34 @@ fn the_page_suites_parts_take_each_of_its_capabilities_once() {
     assert_eq!(taken, declared);
 }
 
+/// Stops the major's Daemon once a Daemon-mode conformance test ends.
+struct StopsTheDaemon<'env> {
+    env: &'env TestEnv,
+    executable: &'env Path,
+}
+
+impl Drop for StopsTheDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = cli(self.env, self.executable)
+            .args(["daemon", "stop"])
+            .run();
+    }
+}
+
 /// Runs `part` of the page suite against Collie's Attached engine on a
 /// Proving ground copy of its own, keeps its document, and asserts that
 /// each of its capabilities, and only those, is proved.
 fn prove(part: Part) {
-    prove_in(&TestEnv::new(), part, part.0);
+    prove_in_mode(&TestEnv::new(), part, EngineMode::Attached, part.0);
 }
 
 /// [`prove`] in `env`, its document kept as `name`'s.
-fn prove_in(env: &TestEnv, (_, capabilities): Part, name: &str) {
+fn prove_in(env: &TestEnv, part: Part, name: &str) {
+    prove_in_mode(env, part, EngineMode::Attached, name);
+}
+
+/// Runs `part` in `env` against Collie in `mode` (`Attached` or `Daemon`).
+fn prove_in_mode(env: &TestEnv, (_, capabilities): Part, mode: EngineMode, name: &str) {
     let copy = LocalCopy::start(env, env.seed()).unwrap();
     let proving_ground = ProvingGround::local(&copy.address().to_string());
     let mut environment = env.env().clone();
@@ -160,9 +183,14 @@ fn prove_in(env: &TestEnv, (_, capabilities): Part, name: &str) {
         BROWSERS_PATH_VARIABLE.to_owned(),
         browser_cache(env).unwrap().display().to_string(),
     );
+    let executable = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let _stops = (mode == EngineMode::Daemon).then(|| StopsTheDaemon {
+        env,
+        executable: &executable,
+    });
     let target = EngineTarget {
-        executable: tools().unwrap().path(Tool::Collie).unwrap().to_path_buf(),
-        mode: EngineMode::Attached,
+        executable: executable.clone(),
+        mode,
         environment,
         folder: env.folder().to_path_buf(),
     };
@@ -171,7 +199,12 @@ fn prove_in(env: &TestEnv, (_, capabilities): Part, name: &str) {
         .unwrap();
 
     let document = run_protocol_suite(&suite, &target, &proving_ground).unwrap();
-    crate::keep(&document, &format!("page-collie-attached-{name}"));
+    let mode_label = match mode {
+        EngineMode::Attached => "attached",
+        EngineMode::Daemon => "daemon",
+        EngineMode::BrowserHost => "browser-host",
+    };
+    crate::keep(&document, &format!("page-collie-{mode_label}-{name}"));
 
     let cases: Vec<(&str, CaseOutcome)> = document
         .capabilities()
@@ -281,7 +314,7 @@ fn the_page_suite_proves_launch_stealth_against_collies_attached_engine() {
     prove(LAUNCH_STEALTH);
 }
 
-/// Covers: `story:5-2`, `story:5-3`, `story:5-7`, `story:5-9`, `story:5-10`, `story:5-18`, `story:5-36`, `operation:locator.click`, `operation:locator.fill`, `operation:locator.press`, `operation:locator.set_input_files`, `operation:run.upload_file`, `operation:page.on`, `event:page.file_chooser`, `operation:file_chooser.set_files`, `error:target_unsupported`, `operation:page.read`, `operation:page.keyboard.down`, `operation:page.keyboard.up`, `operation:page.keyboard.press`, `operation:page.keyboard.type`, `operation:page.keyboard.insert_text`, `operation:page.mouse.move`, `operation:page.mouse.down`, `operation:page.mouse.up`, `operation:page.mouse.click`, `operation:page.mouse.dblclick`, `operation:page.mouse.wheel`, `operation:page.touchscreen.tap`
+/// Covers: `story:5-2`, `story:5-3`, `story:5-7`, `story:5-9`, `story:5-10`, `story:5-17`, `story:5-18`, `story:5-36`, `operation:locator.click`, `operation:locator.fill`, `operation:locator.press`, `operation:locator.evaluate`, `operation:locator.set_input_files`, `operation:run.upload_file`, `operation:page.on`, `event:page.file_chooser`, `operation:file_chooser.set_files`, `error:target_unsupported`, `operation:page.read`, `operation:page.keyboard.down`, `operation:page.keyboard.up`, `operation:page.keyboard.press`, `operation:page.keyboard.type`, `operation:page.keyboard.insert_text`, `operation:page.mouse.move`, `operation:page.mouse.down`, `operation:page.mouse.up`, `operation:page.mouse.click`, `operation:page.mouse.dblclick`, `operation:page.mouse.wheel`, `operation:page.touchscreen.tap`
 #[test]
 fn the_page_suite_proves_locators_against_collies_attached_engine() {
     prove(LOCATORS);
@@ -401,5 +434,22 @@ fn the_page_suite_proves_response_recordings_under_another_time_zone_and_locale(
         &elsewhere,
         RESPONSE_RECORDING,
         "response-recording-chatham-tr",
+    );
+}
+
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `operation:run.discard`, `event:page.download`
+#[test]
+fn the_page_suite_proves_page_files_against_collies_attached_engine() {
+    prove(PAGE_FILES);
+}
+
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `operation:run.discard`, `event:page.download`
+#[test]
+fn the_page_suite_proves_page_files_against_collies_daemon() {
+    prove_in_mode(
+        &TestEnv::new(),
+        PAGE_FILES,
+        EngineMode::Daemon,
+        PAGE_FILES.0,
     );
 }

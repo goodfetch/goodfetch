@@ -54,6 +54,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::answers::{Answer, Answers, Fulfillment, Reply, already_handled};
 use super::authentication;
+use super::document_list_blocks::CancelOutcome;
 use super::hop_steps::{self, HopAdmissionError, HopSecretFillError, HopSecrets};
 use super::hops;
 use super::lookups::Lookups;
@@ -170,6 +171,12 @@ pub(super) struct PageContext {
     /// The Run's response-size limits, read once on page open instead of per
     /// fetched or staged response (C5-7, #1895).
     response_limits: Limits,
+    /// Main-frame navigation epoch captured when an out-of-process frame
+    /// (`Sender::Frame`) attaches; `None` for the page's own target and workers.
+    frame_epoch: Option<u64>,
+    /// Cancellation token fired when an attached out-of-process frame detaches
+    /// or its owning page closes (`Child::gone`).
+    frame_gone: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl PageContext {
@@ -189,6 +196,7 @@ impl PageContext {
     ) -> Self {
         let owner = run.identity().owner().state_owner();
         let response_limits = Limits::of_run(run.identity().settings());
+        let frame_epoch = matches!(sender, Sender::Frame(_)).then(|| state.navigation_epoch());
         Self {
             cdp: CdpPage::of(&driver),
             driver,
@@ -205,7 +213,69 @@ impl PageContext {
             on_source_changed: None,
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             response_limits,
+            frame_epoch,
+            frame_gone: None,
             run,
+        }
+    }
+
+    /// Overrides the out-of-process frame's navigation `epoch` (captured
+    /// synchronously before async attach commands) and detach token `gone`.
+    pub(super) fn with_frame_origin(
+        self,
+        epoch: u64,
+        gone: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            frame_epoch: Some(epoch),
+            frame_gone: Some(gone),
+            ..self
+        }
+    }
+
+    /// Sets the page's active document URL stamped with the current
+    /// `PageState::reset_generation` so `replace_request()` invalidates it
+    /// immediately on pooled page reuse (`SparePageMode::Live`).
+    pub(super) fn set_page_document(&self, url: &str) {
+        self.in_flight
+            .set_document_for_generation(url, self.state.reset_generation());
+    }
+
+    /// Reads the active document URL for this pipeline, returning `""` on
+    /// `Sender::Page` when `PageInterception::replace_request()` invalidated an
+    /// earlier request's stored URL. `Sender::Frame` keeps its own
+    /// `with_document` URL.
+    pub(super) fn page_document(&self) -> Arc<str> {
+        match self.sender {
+            Sender::Page(_) => self
+                .in_flight
+                .document_for_generation(self.state.reset_generation()),
+            Sender::Frame(_) | Sender::ServiceWorker { .. } | Sender::SharedWorker => {
+                self.in_flight.document()
+            }
+        }
+    }
+
+    /// Cancels any pending main-frame navigation matching `loader_id` and
+    /// restores `in_flight.document` to the still-committed document URL (or
+    /// `""` when `FreshInitial` / `ParkedAfterReset`).
+    pub(super) fn cancel_pending_navigation(&self, loader_id: Option<&str>) {
+        if matches!(self.sender, Sender::Page(_)) {
+            let reset_gen = self.state.reset_generation();
+            if let CancelOutcome::Cancelled { restored_url } =
+                self.state.cancel_pending_navigation_list_blocks(loader_id)
+            {
+                self.in_flight
+                    .set_document_for_generation(&restored_url, reset_gen);
+            }
+        }
+    }
+
+    /// Cancels any pending main-frame navigation tracked for `held` when it
+    /// is a main-frame navigation.
+    fn cancel_held_navigation(&self, held: &Held) {
+        if held.navigation {
+            self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
         }
     }
 
@@ -258,63 +328,7 @@ impl PageContext {
             let Some(event) = event else {
                 break;
             };
-            match event {
-                InterceptionEvent::Loaded => self.on_loaded(),
-                InterceptionEvent::NavigationStarted {
-                    frame,
-                    url,
-                    same_document,
-                } => {
-                    if self.sender.is_pages()
-                        && frame == self.driver.main_frame().as_str()
-                        && !same_document
-                    {
-                        self.state.navigation.started(&url);
-                    }
-                }
-                // A navigation the page schedules to a scheme no request may use
-                // sends no request the interception pauses: it is refused here.
-                InterceptionEvent::NavigationScheduled { frame, url } => {
-                    self.scheduled(&frame, &url);
-                }
-                InterceptionEvent::RequestSent {
-                    network_id,
-                    url,
-                    method,
-                    frame,
-                    document,
-                    redirect,
-                } => {
-                    self.request_sent(
-                        network_id,
-                        url,
-                        method,
-                        frame.as_deref(),
-                        document,
-                        redirect,
-                    );
-                }
-                InterceptionEvent::LoadingFailed(failed) => self.loading_failed(&failed),
-                InterceptionEvent::ResponseExtra {
-                    network_id,
-                    set_cookie,
-                    redirect,
-                } => {
-                    if !set_cookie.is_empty() {
-                        self.state.note_set_cookie(network_id.clone(), set_cookie);
-                    }
-                    if let Some((status, location)) = redirect {
-                        self.response_redirect(&network_id, status, &location);
-                    }
-                }
-                InterceptionEvent::WebSocketCreated { url } => self.web_socket(&url),
-                InterceptionEvent::AuthRequired(required) => {
-                    let waits = self.authentication_waits(&required);
-                    let answered = Arc::clone(&self);
-                    answering.take(waits, async move { answered.authenticate(required).await });
-                }
-                InterceptionEvent::Paused(paused) => self.dispatch_paused(paused, &mut answering),
-            }
+            self.dispatch_event(event, &mut answering);
         }
         // The target went: no `fetch` it sent on gets a response now, and what
         // the reader answers itself ends as the browser fails its answers.
@@ -322,11 +336,175 @@ impl PageContext {
         answering.drain().await;
     }
 
+    /// Routes one [`InterceptionEvent`] from the page's event stream.
+    fn dispatch_event(self: &Arc<Self>, event: InterceptionEvent, answering: &mut Answering) {
+        match event {
+            InterceptionEvent::Loaded => self.on_loaded(),
+            InterceptionEvent::NavigationStarted {
+                frame,
+                url,
+                same_document,
+            } => {
+                if self.sender.is_pages()
+                    && frame == self.driver.main_frame().as_str()
+                    && !same_document
+                {
+                    self.state.navigation.started(&url);
+                }
+            }
+            // A navigation the page schedules to a scheme no request may use
+            // sends no request the interception pauses: it is refused here.
+            InterceptionEvent::NavigationScheduled { frame, url } => {
+                self.scheduled(&frame, &url);
+            }
+            InterceptionEvent::FrameAttached {
+                frame,
+                parent_frame_id,
+            } => self.on_frame_attached(&frame, &parent_frame_id),
+            InterceptionEvent::FrameNavigated {
+                frame,
+                parent_frame_id,
+                loader_id,
+                url,
+            } => self.on_frame_navigated(&frame, parent_frame_id.as_deref(), &loader_id, &url),
+            InterceptionEvent::FrameDetached { frame, reason } => {
+                self.on_frame_detached(&frame, reason);
+            }
+            InterceptionEvent::NavigatedWithinDocument { frame, url } => {
+                self.on_navigated_within_document(&frame, &url);
+            }
+            InterceptionEvent::DownloadWillBegin { frame, url } => {
+                self.on_download_will_begin(&frame, &url);
+            }
+            InterceptionEvent::RequestSent {
+                network_id,
+                loader_id,
+                url,
+                method,
+                frame,
+                document,
+                redirect,
+            } => {
+                self.request_sent(
+                    network_id,
+                    &loader_id,
+                    url,
+                    method,
+                    frame.as_deref(),
+                    document,
+                    redirect,
+                );
+            }
+            InterceptionEvent::LoadingFailed(failed) => self.loading_failed(&failed),
+            InterceptionEvent::ResponseExtra {
+                network_id,
+                set_cookie,
+                redirect,
+            } => {
+                if !set_cookie.is_empty() {
+                    self.state.note_set_cookie(network_id.clone(), set_cookie);
+                }
+                if let Some((status, location)) = redirect {
+                    self.response_redirect(&network_id, status, &location);
+                }
+            }
+            InterceptionEvent::WebSocketCreated { url } => self.web_socket(&url),
+            InterceptionEvent::AuthRequired(required) => {
+                let waits = self.authentication_waits(&required);
+                let answered = Arc::clone(self);
+                answering.take(waits, async move { answered.authenticate(required).await });
+            }
+            InterceptionEvent::Paused(paused) => self.dispatch_paused(paused, answering),
+        }
+    }
+
+    /// Records a newly attached same-process child frame on the page's active
+    /// document, ignoring `main_frame` and skipping all work when Filter lists
+    /// are off.
+    fn on_frame_attached(&self, frame: &str, parent_frame_id: &str) {
+        if matches!(self.sender, Sender::Page(_))
+            && self.state.lists_on
+            && frame != self.driver.main_frame().as_str()
+        {
+            self.state
+                .observe_subframe(frame, Some(parent_frame_id), None);
+        }
+    }
+
+    /// Commits a main-frame navigation or tracks/updates a subframe navigation
+    /// reported by `Page.frameNavigated`.
+    fn on_frame_navigated(
+        &self,
+        frame: &str,
+        parent_frame_id: Option<&str>,
+        loader_id: &str,
+        url: &str,
+    ) {
+        if !matches!(self.sender, Sender::Page(_)) {
+            return;
+        }
+        if parent_frame_id.is_none() && frame == self.driver.main_frame().as_str() {
+            let reset_gen = self.state.reset_generation();
+            self.state.commit_document_list_blocks(loader_id, url);
+            self.in_flight.set_document_for_generation(url, reset_gen);
+        } else if frame != self.driver.main_frame().as_str() && self.state.lists_on {
+            self.state
+                .observe_subframe(frame, parent_frame_id, Some(loader_id));
+        }
+    }
+
+    /// Detaches a child frame reported by `Page.frameDetached`, never retiring
+    /// `main_frame`.
+    fn on_frame_detached(&self, frame: &str, reason: crate::cdp::FrameDetachReason) {
+        if matches!(self.sender, Sender::Page(_))
+            && self.state.lists_on
+            && frame != self.driver.main_frame().as_str()
+        {
+            self.state.detach_subframe(frame, reason);
+        }
+    }
+
+    /// Updates the committed main-frame URL on same-document navigation
+    /// (`history.pushState`/`replaceState`) without clobbering parked or
+    /// pending `in_flight.document` state.
+    fn on_navigated_within_document(&self, frame: &str, url: &str) {
+        if matches!(self.sender, Sender::Page(_)) && frame == self.driver.main_frame().as_str() {
+            let reset_gen = self.state.reset_generation();
+            if self.state.update_committed_url_within_document(url) {
+                self.in_flight.set_document_for_generation(url, reset_gen);
+            }
+        }
+    }
+
+    /// Cancels a pending main-frame navigation converted into a download and
+    /// restores `in_flight.document`.
+    fn on_download_will_begin(&self, frame: &str, url: &str) {
+        if matches!(self.sender, Sender::Page(_)) && frame == self.driver.main_frame().as_str() {
+            let reset_gen = self.state.reset_generation();
+            if let CancelOutcome::Cancelled { restored_url } =
+                self.state.cancel_pending_navigation_by_url(url)
+            {
+                self.in_flight
+                    .set_document_for_generation(&restored_url, reset_gen);
+            }
+        }
+    }
+
     /// Hands `paused` to the `fetch` that waits for its response, or runs it
     /// through the pipeline.
     fn dispatch_paused(self: &Arc<Self>, paused: PausedRequest, answering: &mut Answering) {
         let at_response = paused.at_response();
-        if !at_response && self.main_document(&paused) {
+        let main_document = self.main_document(&paused);
+        // Decide Wall refetch admission/suppression/restore synchronously
+        // before `request_waits` so suppressed reloads and local restores
+        // run inline with `waits = false` (0 `C5.spawns`) and never race
+        // across spawned route/gate tasks (ADR 0052; #1071).
+        let wall_action = if !at_response && main_document {
+            self.state.wall_refetch_action(&paused)
+        } else {
+            None
+        };
+        if !at_response && main_document && wall_action.is_none() {
             self.record_navigation_guard(&paused);
         }
         self.received(&paused);
@@ -334,7 +512,14 @@ impl PageContext {
             let _ = waiting.response.send(paused);
             return;
         }
-        let waits = if at_response {
+        // Snapshot Session-level cache-store suppression synchronously before
+        // queuing/spawning into `Answering` and before Step 2/3 async awaits
+        // so dropping `NoCacheStoreGuard` during that window cannot leak an
+        // unjudged warm-up request into ResponseCache (ADR 0046; #1047).
+        let no_cache_store = !at_response && self.state.cache_store_suppressed();
+        let waits = if wall_action.is_some() {
+            false
+        } else if at_response {
             self.response_waits(&paused)
         } else {
             self.request_waits(&paused)
@@ -345,8 +530,10 @@ impl PageContext {
                 // A response no `fetch` waits for goes on as it came, once
                 // the navigation gate judged a document's.
                 context.responded(&paused).await;
+            } else if let Some(action) = wall_action {
+                context.handle_wall_refetch_action(&paused, action).await;
             } else {
-                context.intercept(paused).await;
+                context.intercept(paused, no_cache_store).await;
             }
         });
     }
@@ -433,6 +620,9 @@ struct Held {
     /// Whether this main-frame document fetch belongs to a crawl request's own
     /// document load (ADR 0104), holding routes to Hook rules.
     own_fetch: bool,
+    /// Whether Response cache stores were suppressed on this Session when
+    /// `dispatch_paused` received the request (ADR 0046; #1047).
+    no_cache_store: bool,
 }
 
 impl Held {
@@ -714,8 +904,32 @@ impl PageContext {
             && paused.frame() == self.driver.main_frame().as_str()
     }
 
+    /// Answers a paused main-frame request handled inline by an active Wall
+    /// refetch suppression or local-restore phase (ADR 0052; #1071).
+    async fn handle_wall_refetch_action(
+        &self,
+        paused: &PausedRequest,
+        action: super::WallRefetchAction,
+    ) {
+        match action {
+            super::WallRefetchAction::Suppress => {
+                let _ = self.cdp.fail(paused.id(), AbortReason::Aborted).await;
+            }
+            super::WallRefetchAction::Restore(restore) => {
+                self.in_flight.set_document(paused.url());
+                let headers = vec![Header {
+                    name: "content-type".to_owned(),
+                    value: restore.content_type,
+                }];
+                let _ = self
+                    .fulfill_whole(paused.id(), restore.status, headers, &restore.body)
+                    .await;
+            }
+        }
+    }
+
     /// Runs one paused request through the pipeline.
-    async fn intercept(&self, paused: PausedRequest) {
+    async fn intercept(&self, paused: PausedRequest, no_cache_store: bool) {
         let navigation = self.main_document(&paused);
         if navigation {
             self.record_navigation_guard(&paused);
@@ -726,6 +940,7 @@ impl PageContext {
             if !is_safe_discovery_method(method) {
                 if navigation {
                     self.drop_navigation_guard(&paused);
+                    self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
                 }
                 slot.capture.record_aborted(method, url, slot.is_popup);
                 let _ = self.cdp.fail(paused.id(), AbortReason::Aborted).await;
@@ -733,6 +948,7 @@ impl PageContext {
             }
             if navigation {
                 self.drop_navigation_guard(&paused);
+                self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
                 slot.capture.record_url(url, slot.is_popup);
                 let _ = self.cdp.fail(paused.id(), AbortReason::Aborted).await;
                 return;
@@ -744,6 +960,7 @@ impl PageContext {
             overrides: Overrides::default(),
             navigation,
             own_fetch,
+            no_cache_store: no_cache_store || self.state.cache_store_suppressed(),
         };
         // Step 1: a crawl request's own document fetch has its Hooks
         // applied already (ADR 0104); nothing here runs a Hook. Its method
@@ -868,9 +1085,20 @@ impl PageContext {
                 self.act_fetch(held, stage, overrides).await
             }
             (Answer::Fulfill(fulfillment), _) => {
+                let non_committing = matches!(fulfillment.status, 204 | 205);
                 if held.navigation {
                     self.drop_navigation_guard(&held.paused);
-                    self.in_flight.set_document(held.url());
+                    if non_committing {
+                        self.cancel_pending_navigation(
+                            held.paused.network_id().map(NetworkId::as_str),
+                        );
+                    } else {
+                        self.set_page_document(held.url());
+                        self.state.begin_navigation_list_blocks(
+                            held.url(),
+                            held.paused.network_id().map(NetworkId::as_str),
+                        );
+                    }
                 }
                 self.arm_fulfilled_carried_redirect(held, stage, &fulfillment);
                 self.note_routed_document_date(
@@ -879,12 +1107,15 @@ impl PageContext {
                     matches!(stage, Stage::Fetched { .. }),
                 )
                 .await;
-                self.fulfill(&id, fulfillment).await;
+                if !self.fulfill(&id, fulfillment).await && held.navigation && !non_committing {
+                    self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
+                }
                 (Ok(Reply::Answered), Some(Routed::Ended))
             }
             (Answer::Abort(reason), _) => {
                 if held.navigation {
                     self.drop_navigation_guard(&held.paused);
+                    self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
                     self.state.note_navigation_observation(
                         held.paused.network_id().map(NetworkId::as_str),
                         super::NavigationObservation::Live,
@@ -921,6 +1152,7 @@ impl PageContext {
         }
         held.apply(overrides);
         if self.state.closed.is_cancelled() {
+            self.cancel_held_navigation(held);
             return (Err(gone(held.url())), Some(Routed::Ended));
         }
         if self.replays_url(held.url()) {
@@ -937,6 +1169,7 @@ impl PageContext {
         ));
         if self.state.closed.is_cancelled() {
             drop(self.in_flight.take_fetching(&id));
+            self.cancel_held_navigation(held);
             return (Err(gone(held.url())), Some(Routed::Ended));
         }
         if let Err(refused) = self.send_on(held, true).await {
@@ -961,7 +1194,8 @@ impl PageContext {
             if !paused.responded() {
                 // The browser aborted or failed the request before any
                 // HTTP response arrived (e.g. page closed mid-fetch).
-                self.continue_response(paused.id()).await;
+                self.cancel_held_navigation(held);
+                let _ = self.continue_response(paused.id()).await;
                 if let Some(carried) = carried {
                     carried.navigation.release_hop();
                 }
@@ -974,6 +1208,9 @@ impl PageContext {
             let status = paused.status();
             if held.navigation {
                 self.proxy_answered(&paused, status).await;
+                if matches!(status, 204 | 205) {
+                    self.cancel_held_navigation(held);
+                }
             } else if let Some(carried_page) = carried.as_ref() {
                 self.proxy_answered_carried(&paused, status, carried_page)
                     .await;
@@ -1008,6 +1245,7 @@ impl PageContext {
             *stage = Stage::Fetched { taken, carried };
             (reply, None)
         } else {
+            self.cancel_held_navigation(held);
             if let Some(carried) = carried {
                 carried.navigation.release_hop();
             }
@@ -1038,6 +1276,10 @@ impl PageContext {
         let error =
             validate_own_fetch_overrides(held.method(), held.body_base64().as_deref(), overrides)
                 .err()?;
+        if held.navigation {
+            self.drop_navigation_guard(&held.paused);
+            self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
+        }
         self.state.leave(error.clone());
         record_outcome(self.run.identity(), error.code());
         self.fail(held.paused.id(), AbortReason::Failed).await;
@@ -1145,7 +1387,9 @@ impl PageContext {
                         .bodies
                         .stage(network_id.as_str().to_owned(), staged.clone());
                 }
-                self.continue_response(id).await;
+                if !self.continue_response(id).await {
+                    self.cancel_held_navigation(held);
+                }
             }
             Taken::Body {
                 status,
@@ -1161,11 +1405,32 @@ impl PageContext {
                     *status,
                     body,
                 );
-                self.fulfill_encoded(id, *status, headers.clone(), body_base64.clone())
-                    .await;
+                let non_committing = matches!(*status, 204 | 205);
+                if held.navigation {
+                    if non_committing {
+                        self.cancel_pending_navigation(
+                            held.paused.network_id().map(NetworkId::as_str),
+                        );
+                    } else {
+                        self.set_page_document(held.url());
+                        self.state.begin_navigation_list_blocks(
+                            held.url(),
+                            held.paused.network_id().map(NetworkId::as_str),
+                        );
+                    }
+                }
+                if !self
+                    .fulfill_encoded(id, *status, headers.clone(), body_base64.clone())
+                    .await
+                    && held.navigation
+                    && !non_committing
+                {
+                    self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
+                }
             }
             Taken::Refused => {
                 if held.navigation {
+                    self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
                     self.state.note_navigation_observation(
                         held.paused.network_id().map(NetworkId::as_str),
                         super::NavigationObservation::Live,
@@ -1191,6 +1456,7 @@ impl PageContext {
         match (ended, stage) {
             (Err(ClientRequestError::Failed { message, .. }), _) => {
                 if held.navigation {
+                    self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
                     self.state.note_navigation_observation(
                         held.paused.network_id().map(NetworkId::as_str),
                         super::NavigationObservation::Live,
@@ -1256,7 +1522,7 @@ impl PageContext {
         } else if let Some(referer) = held.paused.headers().get("referer") {
             referer
         } else {
-            document.insert(self.in_flight.document())
+            document.insert(self.page_document())
         }
     }
 
@@ -1275,11 +1541,7 @@ impl PageContext {
             || held.paused.frame() != self.driver.main_frame().as_str()
             || !held.method().eq_ignore_ascii_case("GET")
             || held.paused.redirected()
-            || !is_default_favicon(
-                held.url(),
-                held.paused.kind(false),
-                &self.in_flight.document(),
-            )
+            || !is_default_favicon(held.url(), held.paused.kind(false), &self.page_document())
         {
             return None;
         }
@@ -1335,6 +1597,7 @@ impl PageContext {
         let outcome = self.send_on_inner(held, fetch).await;
         if outcome.is_err() && held.navigation {
             self.drop_navigation_guard(&held.paused);
+            self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
         }
         outcome
     }
@@ -1360,10 +1623,10 @@ impl PageContext {
             egress: self.egress_kind(held),
         };
         // Step 4 without the Filter lists while the page loads once more
-        // with blocking off, or for a document on a domain its Run learned
-        // blocking off for (ADR 0047).
+        // with blocking off, or for a document (or one of its frames) on a
+        // domain its Run learned blocking off for (ADR 0047).
         let without_lists;
-        let blocking = if self.state.lists_off(source) {
+        let blocking = if self.state.lists_off(source, !held.navigation) {
             without_lists = self.blocking.without_lists();
             &without_lists
         } else {
@@ -1405,13 +1668,13 @@ impl PageContext {
                 self.trace_service_worker(held, None);
                 (command, gated)
             }
-            Ok(steps::Sent::StandIn(stand_in)) => {
-                self.fulfill_stand_in(held, stand_in).await;
+            Ok(steps::Sent::StandIn { fulfill, list }) => {
+                self.fulfill_stand_in(held, fulfill, list).await;
                 return Ok(());
             }
             Err(Stopped::Blocked { by_list }) => {
-                if by_list {
-                    self.state.blocked_by_lists();
+                if let Some(list) = by_list {
+                    self.record_list_block(held, list);
                     if goodfetch_clean_up_rules::matching::is_wall_script(held.url(), paused.kind) {
                         self.state.blocked_wall_script();
                     }
@@ -1443,18 +1706,50 @@ impl PageContext {
         self.sent_on(held, command, fetch, &gated).await
     }
 
-    async fn fulfill_stand_in(&self, held: &Held, stand_in: Fulfill) {
+    async fn fulfill_stand_in(
+        &self,
+        held: &Held,
+        stand_in: Fulfill,
+        list: goodfetch_clean_up_rules::list::List,
+    ) {
         if held.navigation {
             self.drop_navigation_guard(&held.paused);
         }
-        self.state.blocked_by_lists();
+        self.record_list_block(held, list);
         self.trace_service_worker(held, None);
         if let Err(failure) = self.cdp.fulfill(stand_in).await {
+            if held.navigation {
+                self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
+            }
             tracing::debug!(
                 ?failure,
                 "a paused request went before its stand-in answered it"
             );
         }
+    }
+
+    /// Records a Filter-list block or stand-in against `self.state` scoped to
+    /// the paused request's document/frame origin so departing-page beacons
+    /// never bleed into the incoming navigation (ADR 0047; ticket #1065).
+    fn record_list_block(&self, held: &Held, list: goodfetch_clean_up_rules::list::List) {
+        let is_main_frame = matches!(self.sender, Sender::Page(_))
+            && held.paused.frame() == self.driver.main_frame().as_str();
+        let origin = super::ListBlockOrigin {
+            network_id: held.paused.network_id().map(NetworkId::as_str),
+            loader_id: None,
+            frame_id: Some(held.paused.frame()),
+            referer: held.paused.headers().get("referer"),
+            origin_header: held.paused.headers().get("origin"),
+            is_ping: held.paused.is_ping(),
+            is_main_frame,
+            frame_epoch: self.frame_epoch,
+            is_frame_detached: self
+                .frame_gone
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled),
+        };
+        self.state
+            .blocked_by_lists_with_origin(held.url(), list, &origin);
     }
 
     /// Runs post-egress guards on a request cleared to continue: step 3's
@@ -1934,7 +2229,11 @@ impl PageContext {
         gated: &GateAdmitted,
     ) -> Result<(), CallError> {
         if held.navigation {
-            self.in_flight.set_document(held.url());
+            self.set_page_document(held.url());
+            self.state.begin_navigation_list_blocks(
+                held.url(),
+                held.paused.network_id().map(NetworkId::as_str),
+            );
             self.state
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
@@ -1959,6 +2258,9 @@ impl PageContext {
             self.record_sent_at(held.paused.id(), held.paused.network_id().cloned());
         }
         if let Err(failure) = self.cdp.continue_request(command).await {
+            if held.navigation {
+                self.cancel_pending_navigation(held.paused.network_id().map(NetworkId::as_str));
+            }
             drop(self.in_flight.abort_sent_on(
                 &held.paused,
                 held.navigation,
@@ -2137,9 +2439,17 @@ impl PageContext {
             recorded_sequence,
             proxy_permit,
             document,
+            document_reset_gen,
             released,
         } = self.in_flight.loading_failed(failed.network_id());
         drop(released);
+        let document: Arc<str> = if matches!(self.sender, Sender::Page(_))
+            && document_reset_gen != self.state.reset_generation()
+        {
+            Arc::from("")
+        } else {
+            document
+        };
         if let Some(sequence) = recorded_sequence
             && crate::cdp::driver::cdp_response::cut_after_sent_on(&failed.error())
             && let Some(caching) = self.state.caching.as_ref()
@@ -2150,6 +2460,9 @@ impl PageContext {
             self.proxy_hop_failed(failed, &document, permit);
         }
         self.refused_by_relay(failed, &document);
+        if failed.loads_document() {
+            self.cancel_pending_navigation(Some(failed.network_id()));
+        }
         self.state.note_navigation_observation(
             Some(failed.network_id()),
             super::NavigationObservation::Live,
@@ -2468,6 +2781,9 @@ impl PageContext {
         if !self.sender.is_pages() || frame != self.driver.main_frame().as_str() {
             return;
         }
+        if self.state.is_wall_refetch_suppressing_or_restoring() {
+            return;
+        }
         if let Some(refused) = hops::scheduled(url, &self.policy) {
             tracing::debug!(%refused, "the page scheduled a navigation the egress policy refuses");
             self.state.leave(refused.error());
@@ -2477,9 +2793,17 @@ impl PageContext {
     /// Tracks in-flight requests and checks `redirectResponse` hops when CDP
     /// `Fetch` is off on a clean relayed page so 3xx redirects to disallowed
     /// schemes still raise `egress_refused` (`rule: "scheme"`; ADRs 0017, 0120).
+    /// When `Fetch` and Filter lists are active, associates main-frame
+    /// subrequests with their `loaderId` so departing-page beacons cannot bleed
+    /// into an incoming navigation's `document_list_blocks` (#1065).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors InterceptionEvent::RequestSent fields from CDP Network.requestWillBeSent"
+    )]
     fn request_sent(
         &self,
         network_id: String,
+        loader_id: &str,
         url: String,
         method: String,
         frame: Option<&str>,
@@ -2487,6 +2811,13 @@ impl PageContext {
         redirect: Option<RedirectHop>,
     ) {
         if self.state.is_fetch_active() {
+            if self.state.lists_on
+                && matches!(self.sender, Sender::Page(_))
+                && !document
+                && frame == Some(self.driver.main_frame().as_str())
+            {
+                self.state.observe_request_loader(network_id, loader_id);
+            }
             return;
         }
         let main_document =
@@ -2590,6 +2921,7 @@ impl PageContext {
         }
         if navigation {
             self.state.leave(refused.error());
+            self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
         }
         self.fail(paused.id(), AbortReason::BlockedByClient).await;
     }
@@ -2625,6 +2957,9 @@ impl PageContext {
         }
         if document && !paused.responded() {
             self.drop_navigation_guard(paused);
+        }
+        if document && (!paused.responded() || matches!(status, 204 | 205)) {
+            self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
         }
         if document
             && paused.responded()
@@ -2716,8 +3051,12 @@ impl PageContext {
                         "content-encoding",
                         "content-length",
                     ]);
-                    self.fulfill_whole(paused.id(), status, entries, read.as_slice())
-                        .await;
+                    if !self
+                        .fulfill_whole(paused.id(), status, entries, read.as_slice())
+                        .await
+                    {
+                        self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+                    }
                 }
             }
             RedirectAction::Abort(message) => {
@@ -2798,15 +3137,19 @@ impl PageContext {
                     self.record_live_read_body(paused, storing, read).await;
                 }
                 reader.expect_own();
-                self.fulfill(
-                    paused.id(),
-                    Fulfillment {
-                        status: 303,
-                        headers: BTreeMap::from([("location".to_owned(), target)]),
-                        body: String::new(),
-                    },
-                )
-                .await;
+                if !self
+                    .fulfill(
+                        paused.id(),
+                        Fulfillment {
+                            status: 303,
+                            headers: BTreeMap::from([("location".to_owned(), target)]),
+                            body: String::new(),
+                        },
+                    )
+                    .await
+                {
+                    self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+                }
                 return;
             }
             Reading::Abort(message) => {
@@ -2876,18 +3219,22 @@ impl PageContext {
                     url.origin = goodfetch_engine::log::origin(paused.url()),
                     "a handler's page's response is no document it reads: its navigation stopped at the interception"
                 );
-                self.fulfill(
-                    paused.id(),
-                    Fulfillment {
-                        status,
-                        headers: BTreeMap::from([(
-                            "content-type".to_owned(),
-                            "text/html".to_owned(),
-                        )]),
-                        body: String::new(),
-                    },
-                )
-                .await;
+                if !self
+                    .fulfill(
+                        paused.id(),
+                        Fulfillment {
+                            status,
+                            headers: BTreeMap::from([(
+                                "content-type".to_owned(),
+                                "text/html".to_owned(),
+                            )]),
+                            body: String::new(),
+                        },
+                    )
+                    .await
+                {
+                    self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+                }
             }
             Reading::Charset(charset) => {
                 self.fulfill_charset_reading(
@@ -2920,8 +3267,12 @@ impl PageContext {
                         "content-encoding",
                         "content-length",
                     ]);
-                    self.fulfill_whole(paused.id(), status, entries, read.as_slice())
-                        .await;
+                    if !self
+                        .fulfill_whole(paused.id(), status, entries, read.as_slice())
+                        .await
+                    {
+                        self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+                    }
                 } else if let Some(storing) = storing {
                     self.stored_or_sent_on(paused, Some(storing), body).await;
                 } else {
@@ -2930,7 +3281,9 @@ impl PageContext {
                     } else {
                         self.stage_response_body(paused).await;
                     }
-                    self.continue_response(paused.id()).await;
+                    if !self.continue_response(paused.id()).await {
+                        self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+                    }
                 }
             }
             Reading::Redirect(_) | Reading::Abort(_) => {}
@@ -3011,8 +3364,12 @@ impl PageContext {
             name: "Content-Type".to_owned(),
             value: format!("{essence}; charset={charset}"),
         });
-        self.fulfill_whole(paused.id(), status, entries, judged)
-            .await;
+        if !self
+            .fulfill_whole(paused.id(), status, entries, judged)
+            .await
+        {
+            self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+        }
     }
 
     /// Ensures a document about to be answered via `Fetch.fulfillRequest` on
@@ -3034,7 +3391,7 @@ impl PageContext {
             CharsetCompleteness::Whole => CharsetBodyCheck::Whole,
             CharsetCompleteness::Cut { received, expected } => {
                 if nav.as_ref().is_some_and(NavigationGuard::has_ended) {
-                    self.fail(paused.id(), AbortReason::Aborted).await;
+                    self.abort_ended_navigation(paused).await;
                     return CharsetBodyCheck::Failed;
                 }
                 self.fail_navigation(
@@ -3053,7 +3410,7 @@ impl PageContext {
                 };
                 let nav = nav.unwrap_or_else(|| self.driver.watch_navigation());
                 if nav.has_ended() {
-                    self.fail(paused.id(), AbortReason::Aborted).await;
+                    self.abort_ended_navigation(paused).await;
                     return CharsetBodyCheck::Failed;
                 }
                 let expected = super::CharsetExpected {
@@ -3068,18 +3425,18 @@ impl PageContext {
                 {
                     CharsetVerification::Whole => {
                         if nav_check.has_ended() {
-                            self.fail(paused.id(), AbortReason::Aborted).await;
+                            self.abort_ended_navigation(paused).await;
                             return CharsetBodyCheck::Failed;
                         }
                         CharsetBodyCheck::Whole
                     }
                     CharsetVerification::Abandoned => {
-                        self.fail(paused.id(), AbortReason::Aborted).await;
+                        self.abort_ended_navigation(paused).await;
                         CharsetBodyCheck::Failed
                     }
                     CharsetVerification::Cut { received, expected } => {
                         if nav_check.has_ended() {
-                            self.fail(paused.id(), AbortReason::Aborted).await;
+                            self.abort_ended_navigation(paused).await;
                         } else {
                             self.fail_navigation(
                                 paused,
@@ -3091,7 +3448,7 @@ impl PageContext {
                     }
                     CharsetVerification::Failed(error) => {
                         if nav_check.has_ended() {
-                            self.fail(paused.id(), AbortReason::Aborted).await;
+                            self.abort_ended_navigation(paused).await;
                         } else {
                             self.fail_navigation(paused, error).await;
                         }
@@ -3102,10 +3459,16 @@ impl PageContext {
         }
     }
 
+    async fn abort_ended_navigation(&self, paused: &PausedRequest) {
+        self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+        self.fail(paused.id(), AbortReason::Aborted).await;
+    }
+
     /// Fails the main-frame navigation paused at `paused` with `error`,
     /// leaving `error` for a waiting navigation call or recording it on the
     /// page's refusals when no call waits.
     async fn fail_navigation(&self, paused: &PausedRequest, error: CallError) {
+        self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
         if self.driver.navigation_waits() {
             self.state.leave(error);
         } else {
@@ -3170,15 +3533,20 @@ impl PageContext {
             // The Run trace holds the Error code no reply carries (ADR 0072).
             record_outcome(self.run.identity(), error.code());
         }
-        self.fulfill(
-            paused.id(),
-            Fulfillment {
-                status: 200,
-                headers: BTreeMap::from([("content-type".to_owned(), "text/html".to_owned())]),
-                body: String::new(),
-            },
-        )
-        .await;
+        if !self
+            .fulfill(
+                paused.id(),
+                Fulfillment {
+                    status: 200,
+                    headers: BTreeMap::from([("content-type".to_owned(), "text/html".to_owned())]),
+                    body: String::new(),
+                },
+            )
+            .await
+            && carried.is_none()
+        {
+            self.cancel_pending_navigation(paused.network_id().map(NetworkId::as_str));
+        }
         DocumentJudgment::Refused(error)
     }
 
@@ -3243,13 +3611,20 @@ impl PageContext {
                 ) {
                     StagedBody::Cut(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
                 } else {
-                    if !self.should_stage_whole(self.main_document(paused), paused.url()) {
+                    let main_document = self.main_document(paused);
+                    if !self.should_stage_whole(main_document, paused.url()) {
                         return;
                     }
                     let decoded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     let declared = cdp_response::declared_length(headers);
                     match limits.judge_decoded(paused.url(), decoded, declared) {
-                        Ok(()) => StagedBody::Whole(bytes.clone()),
+                        Ok(()) => {
+                            if main_document {
+                                self.state
+                                    .note_wall_refetch_body(network_id.as_str(), bytes);
+                            }
+                            StagedBody::Whole(bytes.clone())
+                        }
                         Err(exceeded) => StagedBody::PastLimit(exceeded.error()),
                     }
                 }
@@ -3288,7 +3663,12 @@ impl PageContext {
         let limits = self.response_limits;
         let decoded = u64::try_from(body.len()).unwrap_or(u64::MAX);
         let staged = match limits.judge_decoded(url, decoded, None) {
-            Ok(()) => StagedBody::Whole(body.clone()),
+            Ok(()) => {
+                if main_document {
+                    self.state.note_wall_refetch_body(network_id.as_str(), body);
+                }
+                StagedBody::Whole(body.clone())
+            }
             Err(exceeded) => StagedBody::PastLimit(exceeded.error()),
         };
         self.state
@@ -3449,8 +3829,9 @@ impl PageContext {
         });
     }
 
-    /// Answers the request `id` with `fulfillment`.
-    async fn fulfill(&self, id: &PausedId, fulfillment: Fulfillment) {
+    /// Answers the request `id` with `fulfillment`: whether the browser
+    /// accepted the fulfillment.
+    async fn fulfill(&self, id: &PausedId, fulfillment: Fulfillment) -> bool {
         let fulfilled = self
             .cdp
             .fulfill(Fulfill {
@@ -3462,7 +3843,9 @@ impl PageContext {
             .await;
         if let Err(failure) = fulfilled {
             tracing::debug!(?failure, "a paused request went before it was fulfilled");
+            return false;
         }
+        true
     }
 
     /// Fails the request `id` with `reason`.
@@ -3511,11 +3894,14 @@ impl PageContext {
             .await
     }
 
-    /// Lets the response paused at `id` go on as it came.
-    async fn continue_response(&self, id: &PausedId) {
+    /// Lets the response paused at `id` go on as it came: whether the browser
+    /// accepted it.
+    async fn continue_response(&self, id: &PausedId) -> bool {
         if let Err(failure) = self.cdp.continue_response(id).await {
             tracing::debug!(?failure, "a paused response went before it was sent on");
+            return false;
         }
+        true
     }
 }
 

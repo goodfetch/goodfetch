@@ -43,6 +43,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::carry::Watcher;
+use super::downloads::BrowserDownloads;
 use crate::page_worlds::PageWorlds;
 
 /// Initial exponential backoff before a post-miss closed-shadow re-sync when no
@@ -86,8 +87,39 @@ pub(super) struct ClosedShadowKey {
     pub(super) context: i64,
 }
 
+/// Which isolated-world slot owns a cached closed-shadow entry so guard-world,
+/// child-frame, page-function, and document-probe entries never evict each
+/// other within the same CDP session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedShadowSlot {
+    /// Main-frame guard world.
+    Guard,
+    /// Same-origin or OOPIF child-frame guard world, keyed by `frame_id`.
+    FrameGuard(String),
+    /// Page-functions isolated world for `frame_id`.
+    PageFunction(String),
+    /// Document-level closed-root presence probe (`context == 0`, no world).
+    DocumentProbe,
+}
+
+impl ClosedShadowSlot {
+    fn frame_id(&self) -> Option<&str> {
+        match self {
+            Self::FrameGuard(frame_id) | Self::PageFunction(frame_id) => Some(frame_id.as_str()),
+            Self::Guard | Self::DocumentProbe => None,
+        }
+    }
+
+    fn same_document_as(&self, self_is_root: bool, other: &Self, other_is_root: bool) -> bool {
+        (self_is_root && other_is_root)
+            || (self.frame_id().is_some() && self.frame_id() == other.frame_id())
+    }
+}
+
 #[derive(Debug)]
 struct ClosedShadowEntry {
+    slot: ClosedShadowSlot,
+    is_session_root: bool,
     pairs: BTreeSet<(i64, i64)>,
     found_roots: bool,
     miss_resyncs: u32,
@@ -101,6 +133,7 @@ struct ClosedShadowState {
     next_epoch: u64,
     session_epochs: BTreeMap<String, u64>,
     entries: BTreeMap<ClosedShadowKey, ClosedShadowEntry>,
+    dirty_from_main_script: BTreeSet<String>,
 }
 
 impl ClosedShadowState {
@@ -113,7 +146,7 @@ impl ClosedShadowState {
 }
 
 /// Token carried across an in-flight `DOM.getDocument` closed-shadow discovery
-/// so [`ClosedShadowCache::record`] can preserve exponential backoff across
+/// so [`ClosedShadowCache::record_in_slot`] can preserve exponential backoff across
 /// unchanged pair sets and discard stale writes if a CDP invalidation arrived.
 #[derive(Debug)]
 pub(crate) struct ClosedShadowResync {
@@ -122,13 +155,29 @@ pub(crate) struct ClosedShadowResync {
     start_epoch: (u64, u64),
 }
 
+impl ClosedShadowResync {
+    /// Previously registered `(host_backend_id, root_backend_id)` pairs in the
+    /// same execution context, allowing `AfterMiss` resyncs to skip resolving
+    /// closed roots already stored in that world's `WeakMap`.
+    pub(crate) fn prior_pairs(&self) -> Option<&BTreeSet<(i64, i64)>> {
+        self.prior_pairs.as_ref()
+    }
+
+    /// Session invalidation epoch `(all_epoch, session_epoch)` captured when
+    /// this resync started.
+    pub(crate) const fn start_epoch(&self) -> (u64, u64) {
+        self.start_epoch
+    }
+}
+
 /// Outcome of checking a page's [`ClosedShadowCache`].
 #[derive(Debug)]
 pub(crate) enum ClosedShadowDecision {
-    /// Cached discovery is still valid; carries whether closed roots exist.
-    Hit(bool),
+    /// Cached discovery is still valid; carries whether closed roots exist and
+    /// the current invalidation epoch for the session.
+    Hit(bool, (u64, u64)),
     /// Caller must run `DOM.getDocument(depth: -1, pierce: true)` and pass this
-    /// token back to [`ClosedShadowCache::record`].
+    /// token back to [`ClosedShadowCache::record_in_slot`].
     Resync(ClosedShadowResync),
 }
 
@@ -144,17 +193,99 @@ impl ClosedShadowCache {
     /// any in-flight `DOM.getDocument` does not write stale state back.
     pub(super) fn invalidate_session(&self, session: &str) {
         let mut state = lock(&self.state);
-        state.entries.retain(|key, _| key.session != session);
-        if state.session_epochs.len() >= MAX_CLOSED_SHADOW_ENTRIES
-            && !state.session_epochs.contains_key(session)
-        {
-            state.session_epochs.clear();
-            state.all_epoch = state.all_epoch.wrapping_add(1);
-        } else {
-            state.next_epoch = state.next_epoch.wrapping_add(1);
-            let epoch = state.next_epoch;
-            state.session_epochs.insert(session.to_owned(), epoch);
+        invalidate_session_locked(&mut state, session);
+    }
+
+    /// Invalidates `session` on navigation or target/frame detach, also
+    /// clearing any `dirty_from_main_script` flag from the departed document.
+    pub(super) fn invalidate_session_nav_or_detach(&self, session: &str) {
+        let mut state = lock(&self.state);
+        invalidate_session_locked(&mut state, session);
+        state.dirty_from_main_script.remove(session);
+    }
+
+    /// Invalidates `session` after a `World::Main` script ran (or a dynamic
+    /// shadow root was pushed) and marks the session dirty so lazy readers
+    /// re-check for newly attached closed shadow roots before assuming light
+    /// DOM holds all matches.
+    pub(super) fn invalidate_from_main_script(&self, session: &str) {
+        let mut state = lock(&self.state);
+        invalidate_session_locked(&mut state, session);
+        mark_dirty_locked(&mut state, session);
+    }
+
+    /// Records a failed closed-shadow sync for `(key, slot)`: evicts `key` and
+    /// any sibling slots covering the same document (preserving unrelated
+    /// sibling frames on the same session), advances `key.session`'s epoch so
+    /// concurrent in-flight writes are discarded, and marks root-document
+    /// sessions dirty so lazy readers re-sync on the next poll.
+    pub(super) fn fail_sync(
+        &self,
+        key: &ClosedShadowKey,
+        slot: &ClosedShadowSlot,
+        is_known_session_root: bool,
+    ) {
+        let mut state = lock(&self.state);
+        let effective_is_root = is_known_session_root
+            || state
+                .entries
+                .get(key)
+                .is_some_and(|entry| entry.is_session_root);
+        state.entries.retain(|existing, entry| {
+            if existing.session != key.session {
+                return true;
+            }
+            if existing == key || entry.slot == *slot {
+                return false;
+            }
+            !slot.same_document_as(effective_is_root, &entry.slot, entry.is_session_root)
+        });
+        bump_session_epoch_locked(&mut state, &key.session);
+        if effective_is_root {
+            mark_dirty_locked(&mut state, &key.session);
         }
+    }
+
+    /// Resets `AfterMiss` exponential backoff for `session` when an isolated
+    /// `MutationObserver` reports `dom_mutated`, keeping each entry's `pairs`
+    /// intact so already-registered closed roots are not re-resolved.
+    pub(super) fn reset_backoff(&self, session: &str, now: Instant) {
+        let mut state = lock(&self.state);
+        for (key, entry) in &mut state.entries {
+            if key.session == session {
+                entry.miss_resyncs = 0;
+                entry.next_resync_at = now;
+            }
+        }
+    }
+
+    /// Cached closed author shadow-root presence for `session`'s root document:
+    /// `Some(true)` if any root-document slot recorded closed roots,
+    /// `Some(false)` if probed with zero closed roots, or `None` if unprobed or
+    /// invalidated.
+    pub(super) fn session_presence(&self, session: &str) -> Option<bool> {
+        let state = lock(&self.state);
+        let mut saw_any = false;
+        for (key, entry) in &state.entries {
+            if key.session == session && entry.is_session_root {
+                if entry.found_roots {
+                    return Some(true);
+                }
+                saw_any = true;
+            }
+        }
+        saw_any.then_some(false)
+    }
+
+    /// Whether a `World::Main` script (or pushed shadow root) ran on `session`
+    /// since the last root-document closed-shadow sync or navigation.
+    pub(super) fn session_dirty_from_main_script(&self, session: &str) -> bool {
+        lock(&self.state).dirty_from_main_script.contains(session)
+    }
+
+    /// Current invalidation epoch `(all_epoch, session_epoch)` for `session`.
+    pub(super) fn epoch(&self, session: &str) -> (u64, u64) {
+        lock(&self.state).epoch_for(session)
     }
 
     /// Clears all entries and advances the global epoch when the page's event
@@ -163,6 +294,7 @@ impl ClosedShadowCache {
         let mut state = lock(&self.state);
         state.entries.clear();
         state.session_epochs.clear();
+        state.dirty_from_main_script.clear();
         state.all_epoch = state.all_epoch.wrapping_add(1);
     }
 
@@ -174,6 +306,7 @@ impl ClosedShadowCache {
     ) -> ClosedShadowDecision {
         let mut state = lock(&self.state);
         let start_epoch = state.epoch_for(&key.session);
+        let is_dirty = state.dirty_from_main_script.contains(&key.session);
         let Some(entry) = state.entries.get_mut(key) else {
             return ClosedShadowDecision::Resync(ClosedShadowResync {
                 prior_miss_resyncs: 0,
@@ -182,12 +315,19 @@ impl ClosedShadowCache {
             });
         };
         entry.last_used = now;
+        if entry.is_session_root && is_dirty {
+            return ClosedShadowDecision::Resync(ClosedShadowResync {
+                prior_miss_resyncs: 0,
+                prior_pairs: None,
+                start_epoch,
+            });
+        }
 
         match mode {
-            SyncMode::Cached => ClosedShadowDecision::Hit(entry.found_roots),
+            SyncMode::Cached => ClosedShadowDecision::Hit(entry.found_roots, start_epoch),
             SyncMode::AfterMiss => {
                 if now < entry.next_resync_at {
-                    ClosedShadowDecision::Hit(entry.found_roots)
+                    ClosedShadowDecision::Hit(entry.found_roots, start_epoch)
                 } else {
                     let prior = entry.miss_resyncs;
                     let prior_pairs = Some(entry.pairs.clone());
@@ -201,9 +341,11 @@ impl ClosedShadowCache {
         }
     }
 
-    pub(super) fn record(
+    pub(super) fn record_in_slot(
         &self,
         key: ClosedShadowKey,
+        slot: ClosedShadowSlot,
+        is_session_root: bool,
         pairs: BTreeSet<(i64, i64)>,
         resync: &ClosedShadowResync,
         now: Instant,
@@ -213,9 +355,20 @@ impl ClosedShadowCache {
             return;
         }
 
-        // Evict stale navigation generations for the same session.
-        state.entries.retain(|existing, _| {
-            existing.session != key.session || existing.context == key.context
+        // Evict stale navigation generations within the same `(session, slot)`
+        // and any sibling slot covering the same document whose cached pair set
+        // disagrees with the freshly observed closed-shadow roots (for example
+        // when `Guard` discovers a newly attached root via `AfterMiss` while
+        // `PageFunction` or `DocumentProbe` still caches an earlier set).
+        state.entries.retain(|existing, entry| {
+            if existing.session != key.session {
+                return true;
+            }
+            if entry.slot == slot {
+                return existing.context == key.context;
+            }
+            !(slot.same_document_as(is_session_root, &entry.slot, entry.is_session_root)
+                && entry.pairs != pairs)
         });
 
         if state.entries.len() >= MAX_CLOSED_SHADOW_ENTRIES
@@ -240,9 +393,14 @@ impl ClosedShadowCache {
         };
         let found_roots = !pairs.is_empty();
         let delay = backoff_delay(miss_resyncs);
+        if is_session_root {
+            state.dirty_from_main_script.remove(&key.session);
+        }
         state.entries.insert(
             key,
             ClosedShadowEntry {
+                slot,
+                is_session_root,
                 pairs,
                 found_roots,
                 miss_resyncs,
@@ -251,6 +409,33 @@ impl ClosedShadowCache {
             },
         );
     }
+}
+
+fn invalidate_session_locked(state: &mut ClosedShadowState, session: &str) {
+    state.entries.retain(|key, _| key.session != session);
+    bump_session_epoch_locked(state, session);
+}
+
+fn bump_session_epoch_locked(state: &mut ClosedShadowState, session: &str) {
+    if state.session_epochs.len() >= MAX_CLOSED_SHADOW_ENTRIES
+        && !state.session_epochs.contains_key(session)
+    {
+        state.session_epochs.clear();
+        state.all_epoch = state.all_epoch.wrapping_add(1);
+    } else {
+        state.next_epoch = state.next_epoch.wrapping_add(1);
+        let epoch = state.next_epoch;
+        state.session_epochs.insert(session.to_owned(), epoch);
+    }
+}
+
+fn mark_dirty_locked(state: &mut ClosedShadowState, session: &str) {
+    if state.dirty_from_main_script.len() >= MAX_CLOSED_SHADOW_ENTRIES
+        && !state.dirty_from_main_script.contains(session)
+    {
+        state.dirty_from_main_script.clear();
+    }
+    state.dirty_from_main_script.insert(session.to_owned());
 }
 
 fn backoff_delay(miss_resyncs: u32) -> Duration {
@@ -301,6 +486,9 @@ struct Shared {
     /// from [`read`] on DOM mutations, shadow-root pushes, frame navigations,
     /// frame detaches, and target detaches.
     closed_shadow: ClosedShadowCache,
+    /// Browser-level download subframe router cleaned up directly on
+    /// `Page.frameDetached`.
+    downloads: Option<Arc<BrowserDownloads>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -323,7 +511,17 @@ impl PageReader {
             reading: Mutex::new(Some((events, handing, asked))),
             worlds: PageWorlds::for_page(page.0.clone()),
             closed_shadow: ClosedShadowCache::default(),
+            downloads: None,
         }))
+    }
+
+    /// Attaches the browser's download router so detached subframes are
+    /// unregistered directly when `Page.frameDetached` arrives.
+    pub(super) fn with_downloads(mut self, downloads: Arc<BrowserDownloads>) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("invariant: freshly constructed PageReader has unique Arc")
+            .downloads = Some(downloads);
+        self
     }
 
     /// The isolated worlds registry for this page and its out-of-process
@@ -426,24 +624,35 @@ async fn read(
             let gone = TargetSession(detached.session_id);
             lock(&shared.listed).remove(&gone);
             shared.worlds.session_detached(&gone.0);
-            shared.closed_shadow.invalidate_session(&gone.0);
+            shared
+                .closed_shadow
+                .invalidate_session_nav_or_detach(&gone.0);
             handing.detached(&gone);
         } else if let Some(navigated) = event.read::<page::FrameNavigatedEvent>() {
             if let Some(session) = session_of(shared, &event) {
                 shared
                     .worlds
                     .frame_navigated(&session.0, &navigated.frame.id);
-                shared.closed_shadow.invalidate_session(&session.0);
+                shared
+                    .closed_shadow
+                    .invalidate_session_nav_or_detach(&session.0);
             }
         } else if let Some(detached) = event.read::<page::FrameDetachedEvent>()
             && let Some(session) = session_of(shared, &event)
         {
             shared.worlds.frame_detached(&session.0, &detached.frame_id);
-            shared.closed_shadow.invalidate_session(&session.0);
-        } else if event.is_any(&[
-            dom::DocumentUpdatedEvent::METHOD,
-            dom::ShadowRootPushedEvent::METHOD,
-        ]) && let Some(session) = session_of(shared, &event)
+            shared
+                .closed_shadow
+                .invalidate_session_nav_or_detach(&session.0);
+            if let Some(downloads) = &shared.downloads {
+                downloads.unregister_subframe(&detached.frame_id);
+            }
+        } else if event.is_any(&[dom::ShadowRootPushedEvent::METHOD])
+            && let Some(session) = session_of(shared, &event)
+        {
+            shared.closed_shadow.invalidate_from_main_script(&session.0);
+        } else if event.is_any(&[dom::DocumentUpdatedEvent::METHOD])
+            && let Some(session) = session_of(shared, &event)
         {
             shared.closed_shadow.invalidate_session(&session.0);
         }

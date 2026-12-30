@@ -27,15 +27,15 @@ use goodfetch_protocol::convert::{ConvertParams, ConvertResult, DOCUMENT_CONVERT
 use goodfetch_protocol::jsonrpc::META;
 use goodfetch_protocol::log::{CONNECTION_SET_LOG_LEVEL, LogLevel, LogLevelSet, SetLogLevelParams};
 use goodfetch_protocol::page::CHUNK;
-use goodfetch_protocol::settings::{ProjectSettings, TIMEOUT_CLOSE};
+use goodfetch_protocol::settings::ProjectSettings;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
-pub(crate) use runtime::BlockingRuntime;
 pub use runtime::ConnectionRuntime;
+pub(crate) use runtime::{BlockingRuntime, close_timeout};
 use runtime::{Owned, joined};
 pub use save::SaveFile;
 use save::decode_chunk;
@@ -735,6 +735,10 @@ impl Core {
             resend: true,
         });
     }
+    pub(crate) fn handle(&self) -> Handle {
+        self.0.handle.clone()
+    }
+
     pub(crate) fn runtime(&self) -> BlockingRuntime {
         BlockingRuntime {
             handle: self.0.handle.clone(),
@@ -781,14 +785,6 @@ impl Drop for Inner {
             self.tasks.close();
         }
     }
-}
-
-/// How long a close waits: `timeout.close`'s default (ADR 0078).
-pub(crate) fn close_timeout() -> Duration {
-    let millis = (TIMEOUT_CLOSE.default)()
-        .as_u64()
-        .expect("invariant: `timeout.close` defaults to a duration in milliseconds");
-    Duration::from_millis(millis)
 }
 
 /// `params` as the call sends them.

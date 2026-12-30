@@ -103,7 +103,7 @@ retry_after = []
 robots_txt = ["call_error", "run_state", "sync"]
 rpc = ["accounts", "blocking_off", "body", "call_error", "client", "clock", "composition", "crash_report", "endpoint", "engine_context", "events", "framing", "known_certificates", "lease", "live_view", "log", "mask", "metrics", "plugin_kinds", "plugin_store", "product", "response_cache", "run_trace", "runs", "sdk_handlers", "settings", "settings_error", "staging", "tasks", "tls", "trace", "transition", "transport", "wire"]
 run = ["call_error", "composition", "deadline", "engine_context", "ledger", "plugin_kinds", "plugin_store", "product", "recipe", "response_limits", "response_recording", "run_identity", "run_state", "run_trace", "runs", "sdk_handlers", "secrets", "settings", "settings_error", "usage"]
-run_files = ["body", "durable", "governor", "mask", "run_identity", "run_state", "sqlite_store"]
+run_files = ["body", "durable", "governor", "mask", "run_identity", "run_state", "sqlite_store", "sync"]
 run_files_operations = ["call_error", "checkpoint", "composition", "response_recording", "run", "run_files", "run_trace", "runs"]
 run_identity = ["clock", "metrics", "settings", "tasks"]
 run_index = ["lowest_minor", "run_identity", "run_state", "settings", "sqlite_store", "stored_time", "sync", "tasks", "waits", "wire"]
@@ -116,7 +116,7 @@ secrets = ["audit", "call_error", "client", "clock", "durable", "entropy", "home
 session_bundle = ["call_error"]
 session_transfer = ["audit", "call_error", "pinned_download", "secrets", "session_bundle"]
 sandbox_probe = ["call_error", "settings"]
-saved_identities = ["hostile_input", "lowest_minor", "response_cache", "run_key", "run_state", "settings", "sqlite_store", "stored_time", "tasks", "waits"]
+saved_identities = ["audit", "clock", "hostile_input", "lowest_minor", "response_cache", "run_key", "run_state", "settings", "sqlite_store", "stored_time", "sync", "tasks", "waits"]
 sdk_handlers = ["call_error", "plugin_store", "settings"]
 runs = ["active_effects", "admission", "audit", "call_error", "checkpoint", "checkpoint_storage", "client", "clock", "controls", "durable", "engine_context", "entropy", "events", "governor", "home", "lease", "ledger", "local_addresses", "mask", "metrics", "notification", "plugin_kinds", "plugin_store", "politeness", "product", "response_cache", "robots_txt", "run_files", "run_identity", "run_index", "run_key", "run_state", "run_trace", "run_warnings", "sandbox_probe", "secrets", "settings", "sqlite_store", "stored_time", "sync", "tasks", "trace", "transition", "waits"]
 settings = ["durable", "home", "host_name", "lowest_minor", "sqlite_store", "sync", "tasks", "waits"]
@@ -124,6 +124,7 @@ settings_editor = ["audit", "composition", "durable", "settings", "tasks"]
 settings_error = ["call_error", "composition", "product", "settings"]
 signed_set = ["egress", "pinned_download", "rule_sources"]
 signing_key_operations = ["call_error", "composition", "request_signing", "secrets"]
+site_preferences = ["robots_txt"]
 sqlite_store = ["sqlite_wal", "sync", "tasks"]
 sqlite_wal = ["waits"]
 stored_time = []
@@ -176,6 +177,9 @@ keys = []
 resolve = ["error", "hosts", "keys", "values"]
 scopes = ["error", "values"]
 values = ["error", "keys"]
+
+[submodules."settings::files"]
+rewrite = []
 
 # Which of `secrets`'s own modules may import which: each provider fills the
 # driver's primitives and imports no other.
@@ -315,6 +319,10 @@ s3 = ["url"]
 transfer = ["azure", "gcs", "s3", "url"]
 url = []
 
+# Which of `run_files_operations`'s own modules may import which.
+[submodules.run_files_operations]
+downloads = []
+
 # Which of `run_trace`'s own modules may import which.
 [submodules.run_trace]
 har = ["segments", "timeline"]
@@ -322,3 +330,6 @@ index = ["segments"]
 segments = []
 timeline = ["segments"]
 warc = []
+
+[submodules.saved_identities]
+sweep = []

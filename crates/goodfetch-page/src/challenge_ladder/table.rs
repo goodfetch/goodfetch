@@ -13,6 +13,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use goodfetch_engine::transition::{InvalidTransition, Refusal};
+use goodfetch_protocol::page::challenge::ChallengeStep;
 
 /// Where one Challenge's ladder stands (ADR 0035; spec #599).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,6 +64,19 @@ impl LadderState {
             | Self::Solving
             | Self::AskingModel
             | Self::HumanPaused => false,
+        }
+    }
+
+    /// The [`ChallengeStep`] this state runs, or `None` for final states.
+    pub(crate) const fn step(self) -> Option<ChallengeStep> {
+        match self {
+            Self::Detected => Some(ChallengeStep::FilterRetry),
+            Self::Waiting => Some(ChallengeStep::TimedWait),
+            Self::Replacing => Some(ChallengeStep::ReplaceSession),
+            Self::Solving => Some(ChallengeStep::ChallengeSolver),
+            Self::AskingModel => Some(ChallengeStep::AskModel),
+            Self::HumanPaused => Some(ChallengeStep::HumanPause),
+            Self::Passed | Self::Unsolved | Self::Cancelled => None,
         }
     }
 }
@@ -139,6 +153,71 @@ pub(crate) struct PresentSteps {
 }
 
 impl PresentSteps {
+    /// Resolves the initial [`LadderState`] for a new Challenge given an
+    /// optional previously-learned clearing step for the domain (ADR 0035;
+    /// spec #599, ticket #1071).
+    ///
+    /// A learned step that is absent for this Session skips forward to the
+    /// first present step after it (else `Unsolved`), matching the transition
+    /// table's skip rule.
+    pub(crate) const fn initial_state(self, learned: Option<ChallengeStep>) -> LadderState {
+        match learned {
+            None => LadderState::Detected,
+            Some(step) => match step {
+                ChallengeStep::FilterRetry => LadderState::Detected,
+                ChallengeStep::TimedWait => LadderState::Waiting,
+                ChallengeStep::ReplaceSession => {
+                    if self.replacing {
+                        LadderState::Replacing
+                    } else {
+                        self.after_replacing()
+                    }
+                }
+                ChallengeStep::ChallengeSolver => {
+                    if self.solving {
+                        LadderState::Solving
+                    } else {
+                        self.after_solving()
+                    }
+                }
+                ChallengeStep::AskModel => {
+                    if self.asking_model {
+                        LadderState::AskingModel
+                    } else {
+                        self.after_asking_model()
+                    }
+                }
+                ChallengeStep::HumanPause => {
+                    if self.human_paused {
+                        LadderState::HumanPaused
+                    } else {
+                        LadderState::Unsolved
+                    }
+                }
+            },
+        }
+    }
+
+    /// Resolves the next [`LadderState`] after `Detected` ends without
+    /// clearing (`LadderEvent::FilterRetryEnded`), jumping to a previously
+    /// learned later clearing step when one was deferred behind ADR 0047's
+    /// Filter-list retry (ADRs 0035 and 0047; #1071).
+    ///
+    /// `None` and `Some(ChallengeStep::FilterRetry)` always advance to
+    /// `Waiting` so `Detected` can never self-loop.
+    pub(crate) const fn after_detected(self, learned: Option<ChallengeStep>) -> LadderState {
+        match learned {
+            None | Some(ChallengeStep::FilterRetry) => LadderState::Waiting,
+            Some(
+                step @ (ChallengeStep::TimedWait
+                | ChallengeStep::ReplaceSession
+                | ChallengeStep::ChallengeSolver
+                | ChallengeStep::AskModel
+                | ChallengeStep::HumanPause),
+            ) => self.initial_state(Some(step)),
+        }
+    }
+
     /// The first present step after `Waiting`, else `Unsolved`.
     const fn after_waiting(self) -> LadderState {
         if self.replacing {
@@ -212,6 +291,7 @@ pub(crate) fn apply(
     state: LadderState,
     event: LadderEvent,
     present: PresentSteps,
+    learned_after_detected: Option<ChallengeStep>,
 ) -> Result<TransitionOutcome, InvalidTransition<LadderState, LadderEvent>> {
     match state {
         LadderState::Detected => match event {
@@ -219,7 +299,7 @@ pub(crate) fn apply(
                 next: LadderState::Passed,
             }),
             LadderEvent::FilterRetryEnded => Ok(TransitionOutcome::Changed {
-                next: LadderState::Waiting,
+                next: present.after_detected(learned_after_detected),
             }),
             LadderEvent::LadderDeadline => Ok(TransitionOutcome::Changed {
                 next: LadderState::Unsolved,

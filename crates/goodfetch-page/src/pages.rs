@@ -52,9 +52,7 @@ use goodfetch_engine::browser_cache::PinnedArtifact;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::{self, Navigator};
 use goodfetch_engine::hostile_input::check_headers;
-use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_engine::run::{limit_not_understood, limit_reached};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, SettingsError};
 use goodfetch_engine::settings_error::settings_error;
@@ -75,8 +73,12 @@ use goodfetch_protocol::page::events::{
     ResponseBodyParams, WaitForRequestFinishedParams,
 };
 use goodfetch_protocol::page::functions::{
-    AddInitScriptParams, EvaluateParams, Evaluated, InitScriptEnded, LOCATOR_EVALUATE_ALL,
-    LocatorEvaluateAllParams, PAGE_ADD_INIT_SCRIPT, PAGE_EVALUATE, World,
+    AddInitScriptParams, EvaluateParams, Evaluated, InitScriptEnded, LOCATOR_EVALUATE,
+    LOCATOR_EVALUATE_ALL, LocatorEvaluateAllParams, LocatorEvaluateParams, PAGE_ADD_INIT_SCRIPT,
+    PAGE_EVALUATE, World,
+};
+use goodfetch_protocol::page::locator_handler::{
+    PAGE_ADD_LOCATOR_HANDLER, PageAddLocatorHandlerParams,
 };
 use goodfetch_protocol::page::read::{PAGE_READ, PageRead, PageReadParams};
 use goodfetch_protocol::page::request::{MAX_REDIRECTS, PAGE_REQUEST, PageRequestParams};
@@ -107,7 +109,6 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{
     SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
 };
-use goodfetch_protocol::usage::REQUESTS;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -160,6 +161,7 @@ mod identity;
 mod input;
 mod lend;
 mod locator_actions;
+mod locator_reads;
 mod pause;
 mod plugin_extractor;
 mod recovery_ladder;
@@ -405,6 +407,7 @@ fn build_contribution_and_pages(
             .with_needs_you_source(approvals.needs_you_source())
             .with_needs_you_source(pages.pauses.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
+            .with_run_state_tables(crate::challenge_ladder::TABLES)
             .with_politeness_tables(proxy::TABLES)
             .with_politeness_tables(crate::cdp::provider_limits::TABLES)
             .with_clean_up_versions(pages.interception.versions())
@@ -456,10 +459,12 @@ fn register_handlers(
     let contribution = storage::with_storage_handlers(contribution, pages);
     let contribution = recovery_ladder::with_recovery_handlers(contribution, pages);
     let contribution = locator_actions::with_locator_handlers(contribution, pages);
+    let contribution = locator_reads::with_locator_read_handlers(contribution, pages);
     let contribution = input::with_input_handlers(contribution, pages);
     let contribution = with_event_handlers(contribution, pages);
     let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
     let contribution = with_dialog_handlers(contribution, (&pages.dialogs, &pages.sessions));
+    let contribution = with_locator_handler_handlers(contribution, &pages.sessions);
     let contribution = with_function_handlers(contribution, pages);
     let contribution = waits::with_wait_handlers(contribution, pages);
     let contribution = pause::with_pause_handlers(contribution, pages);
@@ -531,11 +536,13 @@ fn enclosing_handler(pages: &Pages) -> Enclose {
     })
 }
 
-/// Adds the handlers of `page.evaluate`, of `locator.evaluate_all` and of
-/// `page.add_init_script`, whose script is counted on its way in when its
-/// call arrives, so that a navigation sent after it waits for it.
+/// Adds the handlers of `page.evaluate`, of `locator.evaluate`, of
+/// `locator.evaluate_all` and of `page.add_init_script`, whose script is
+/// counted on its way in when its call arrives, so that a navigation sent
+/// after it waits for it.
 fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (evaluating, evaluating_all, registering) = (pages.clone(), pages.clone(), pages.clone());
+    let (evaluating, evaluating_one, evaluating_all, registering) =
+        (pages.clone(), pages.clone(), pages.clone(), pages.clone());
     contribution
         .with_handler(Handler::new(
             &PAGE_EVALUATE,
@@ -557,32 +564,17 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             },
         ))
         .with_handler(Handler::new(
+            &LOCATOR_EVALUATE,
+            move |params: LocatorEvaluateParams, context: CallContext| {
+                let pages = evaluating_one.clone();
+                async move { pages.evaluate_one_locator(params, &context).await }
+            },
+        ))
+        .with_handler(Handler::new(
             &LOCATOR_EVALUATE_ALL,
             move |params: LocatorEvaluateAllParams, context: CallContext| {
                 let pages = evaluating_all.clone();
-                async move {
-                    let world = params.world.unwrap_or_default();
-                    let test_id_attribute = pages.test_id_attribute(&params.locator.page_id);
-                    let prepared = page_functions::prepare_on_locator(
-                        &params.function,
-                        params.arg.as_ref(),
-                        (
-                            crate::locator::LocatorRef::of(&params.locator),
-                            Matches::All,
-                        ),
-                        &test_id_attribute,
-                        world,
-                    )?;
-                    pages
-                        .evaluate_locator(
-                            &params.locator,
-                            &params.function,
-                            params.arg.as_ref(),
-                            &prepared,
-                            &context,
-                        )
-                        .await
-                }
+                async move { pages.evaluate_all_locator(params, &context).await }
             },
         ))
         .with_handler(Handler::new(
@@ -746,20 +738,33 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
         ))
 }
 
-/// Performs `action`, the call `operation`'s, on the element `locator`
-/// matches on `page`, through the guard: a gesture under the Run's
-/// `timeout.action`, of which `spent` is gone already. A dialog handler
-/// that failed on a dialog the action opened fails it, which the dialog
-/// blocked.
-async fn gesture(
-    page: &OpenPage,
+/// Inputs for [`gesture`], keeping call-site parameters named and ordered.
+struct GestureCall<'a> {
+    page: &'a OpenPage,
     operation: &'static str,
-    locator: &Locator,
+    locator: &'a Locator,
     action: Action,
     force: bool,
     spent: Duration,
+    arrival_epoch: u64,
     form: Form,
-) -> Result<guard::Acted, CallError> {
+}
+
+/// Performs `call.action` on the element `call.locator` matches on
+/// `call.page`, through the guard: a gesture under the Run's `timeout.action`,
+/// of which `call.spent` is gone already. A dialog handler that failed on a
+/// dialog the action opened fails it, which the dialog blocked.
+async fn gesture(call: GestureCall<'_>) -> Result<guard::Acted, CallError> {
+    let GestureCall {
+        page,
+        operation,
+        locator,
+        action,
+        force,
+        spent,
+        arrival_epoch,
+        form,
+    } = call;
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation,
@@ -778,6 +783,7 @@ async fn gesture(
             .owner
             .hidden(&page.run.trace, (&locator.page_id, &page.session)),
         owner: &page.owner,
+        arrival_epoch,
         sent: SentMark {
             window: &page.run.send_window,
             lease: page.lease(),
@@ -1170,6 +1176,24 @@ fn with_dialog_handlers(
                 }
             },
         ))
+}
+
+/// Adds the handler of `page.add_locator_handler`, arming the locator handler
+/// on its page's owner synchronously when its call arrives (ADR 0085).
+fn with_locator_handler_handlers(contribution: Contribution, sessions: &Sessions) -> Contribution {
+    let arming = sessions.clone();
+    contribution.with_handler(Handler::new(
+        &PAGE_ADD_LOCATOR_HANDLER,
+        move |params: PageAddLocatorHandlerParams, context: CallContext| {
+            let armed = arming
+                .page_owner(&params.page_id)
+                .ok_or_else(|| sessions::page_closed(&params.page_id))
+                .and_then(|owner| {
+                    owner.arm_locator_handler(params, context.client(), &context.id())
+                });
+            async move { armed?.ended().await }
+        },
+    ))
 }
 
 /// Refuses `headers`, which a call would have the browser send, when a
@@ -1568,6 +1592,63 @@ async fn finish_hop_body(
             engine_page.close().await;
             FinishedBody::Cut { received, expected }
         }
+    }
+}
+
+/// Assembles an [`EngineFetched`] from a completed or paused browser-fetch
+/// hop, releasing or binding the hop's [`crate::sessions::EnginePage`]
+/// accordingly.
+async fn finish_engine_fetch(
+    sessions: &crate::sessions::Sessions,
+    session: SessionId,
+    engine_page: crate::sessions::EnginePage,
+    reuse: crate::page_value::ReleaseOptions,
+    opened: browser_fetch::Opened,
+) -> EngineFetched {
+    let (response, body, forwarded, observation) = match opened {
+        browser_fetch::Opened::Ready { fetched, forwarded } => {
+            let body = finish_hop_body(sessions, &session, engine_page, reuse, fetched.body)
+                .await
+                .into();
+            (fetched.response, body, forwarded, fetched.observation)
+        }
+        browser_fetch::Opened::Paused {
+            response,
+            forwarded,
+            pending,
+        } => (
+            response,
+            FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
+                EnginePendingBody {
+                    sessions: sessions.clone(),
+                    session,
+                    reuse,
+                    unread: Some(UnreadPage {
+                        engine_page,
+                        pending: *pending,
+                    }),
+                },
+            ))),
+            forwarded,
+            crate::page_value::FetchObservation::Live,
+        ),
+    };
+    let headers = response
+        .headers
+        .iter()
+        .flat_map(|(name, values)| {
+            values
+                .split('\n')
+                .map(move |value| (name.clone(), value.to_owned()))
+        })
+        .collect();
+    EngineFetched {
+        url: response.url,
+        status: response.status,
+        headers,
+        body,
+        forwarded,
+        observation,
     }
 }
 
@@ -2003,10 +2084,11 @@ impl BrowserPages for Opener {
         context: &'a CallContext,
     ) -> Opening<'a, Result<EngineFetched, CallError>> {
         Box::pin(async move {
+            let opening = PageOpening::own(request.attempt.as_ref());
             let session = self
                 .pages
                 .sessions
-                .pool_session(run_id, pooled, PageOpening::Program, context)
+                .pool_session(run_id, pooled, opening, context)
                 .await?;
             let (run, own) = self.pages.sessions.own_settings(&session)?;
             let side = self.pages.sessions.interception_of(&session)?;
@@ -2052,57 +2134,14 @@ impl BrowserPages for Opener {
                     return Err(error);
                 }
             };
-            let (response, body, forwarded, observation) = match opened {
-                browser_fetch::Opened::Ready { fetched, forwarded } => {
-                    let body = finish_hop_body(
-                        &self.pages.sessions,
-                        &session,
-                        engine_page,
-                        request.reuse,
-                        fetched.body,
-                    )
-                    .await
-                    .into();
-                    (fetched.response, body, forwarded, fetched.observation)
-                }
-                browser_fetch::Opened::Paused {
-                    response,
-                    forwarded,
-                    pending,
-                } => (
-                    response,
-                    FetchedBody::Pending(crate::page_value::PendingBody::new(Box::new(
-                        EnginePendingBody {
-                            sessions: self.pages.sessions.clone(),
-                            session,
-                            reuse: request.reuse,
-                            unread: Some(UnreadPage {
-                                engine_page,
-                                pending: *pending,
-                            }),
-                        },
-                    ))),
-                    forwarded,
-                    crate::page_value::FetchObservation::Live,
-                ),
-            };
-            let headers = response
-                .headers
-                .iter()
-                .flat_map(|(name, values)| {
-                    values
-                        .split('\n')
-                        .map(move |value| (name.clone(), value.to_owned()))
-                })
-                .collect();
-            Ok(EngineFetched {
-                url: response.url,
-                status: response.status,
-                headers,
-                body,
-                forwarded,
-                observation,
-            })
+            Ok(finish_engine_fetch(
+                &self.pages.sessions,
+                session,
+                engine_page,
+                request.reuse,
+                opened,
+            )
+            .await)
         })
     }
 
@@ -2234,6 +2273,7 @@ impl BrowserPages for Opener {
         locator: &'a Locator,
         context: &'a CallContext,
     ) -> Opening<'a, Result<DiscoveredByClicking, CallError>> {
+        let arrival_epoch = self.pages.locator_handler_epoch(&locator.page_id);
         Box::pin(async move {
             let (page, _) = self
                 .pages
@@ -2247,6 +2287,7 @@ impl BrowserPages for Opener {
                 &self.pages.sessions,
                 &page,
                 locator,
+                arrival_epoch,
                 context,
             ))
             .await
@@ -2273,19 +2314,7 @@ async fn reserve_request(
     run: &BrowserRun,
     context: &CallContext,
 ) -> Result<goodfetch_engine::ledger::Reservation, CallError> {
-    run.charging
-        .reserve(REQUESTS, None, 1)
-        .await
-        .map_err(|error| match error {
-            ChargeError::Refused(LedgerRefusal::Reached(reached)) => limit_reached(&reached),
-            ChargeError::Refused(LedgerRefusal::NotUnderstood(limit)) => {
-                limit_not_understood(*limit)
-            }
-            ChargeError::Refused(
-                refusal @ (LedgerRefusal::LeadUnreachable(_) | LedgerRefusal::Ledger(_)),
-            ) => sessions::unavailable(run, &refusal, context),
-            ChargeError::State(error) => sessions::unavailable_state(run, &error, context),
-        })
+    sessions::reserve_request(run, context).await
 }
 
 async fn admit_navigation(
@@ -2405,13 +2434,7 @@ async fn settle_request(
     reservation: Option<goodfetch_engine::ledger::Reservation>,
     cache_hit: bool,
 ) {
-    if let Some(reservation) = reservation {
-        let _ = page
-            .run
-            .charging
-            .settle(reservation, u64::from(!cache_hit))
-            .await;
-    }
+    sessions::settle_request(&page.run, reservation, cache_hit).await;
 }
 
 /// The engine's pages, which every call of every Connection shares.
@@ -2580,8 +2603,14 @@ impl Pages {
             arrived,
             read_encoding,
         } = navigated?;
-        let Some(arrived) =
-            arrival::arrived(page.run.identity.id(), page_id, arrived, events).await
+        let Some(arrived) = arrival::arrived(
+            page.run.identity.id(),
+            page_id,
+            &page.driver,
+            arrived,
+            events,
+        )
+        .await
         else {
             return Ok(Navigated { response: None });
         };
@@ -2726,11 +2755,24 @@ impl Pages {
         Ok(goodfetch_protocol::page::waits::Counted { count })
     }
 
+    /// Lock-free wire-arrival sample of `page_id`'s locator-handler epoch
+    /// (`0` if the page is not open).
+    pub(super) fn locator_handler_epoch(&self, page_id: &PageId) -> u64 {
+        self.sessions
+            .page_owner(page_id)
+            .map_or(0, |owner| owner.locator_handler_epoch())
+    }
+
     /// Fills `params.locator` with either a literal `value` or a bound
     /// `secret` placeholder (ADR 0092, ticket #733). Literal strings such as
     /// `"%PATH%"` are typed verbatim; Secret placeholders are always passed
     /// through the typed `secret` field.
-    async fn fill(&self, params: FillParams, context: &CallContext) -> Result<Acted, CallError> {
+    async fn fill(
+        &self,
+        params: FillParams,
+        arrival_epoch: u64,
+        context: &CallContext,
+    ) -> Result<Acted, CallError> {
         let placeholder = if let Some(secret) = params.secret {
             if !params.value.is_empty() {
                 return Err(CallError::protocol(
@@ -2760,6 +2802,7 @@ impl Pages {
             params.locator,
             action,
             params.force,
+            arrival_epoch,
             context,
         )
         .await
@@ -2799,10 +2842,11 @@ impl Pages {
         locator: Locator,
         action: Result<Action, CallError>,
         force: Option<bool>,
+        arrival_epoch: u64,
         context: &CallContext,
     ) -> Result<Acted, CallError> {
         let _ = self
-            .act_outcome(operation, locator, action, force, context)
+            .act_outcome(operation, locator, action, force, arrival_epoch, context)
             .await?;
         Ok(Acted {})
     }
@@ -2818,6 +2862,7 @@ impl Pages {
         locator: Locator,
         action: Result<Action, CallError>,
         force: Option<bool>,
+        arrival_epoch: u64,
         context: &CallContext,
     ) -> Result<guard::Acted, CallError> {
         let action = action?;
@@ -2846,15 +2891,16 @@ impl Pages {
         let in_flight_gesture = page.owner.enter_in_flight_gesture();
         let (outcome, forced_guard) = Box::pin(guard::track_forced_dispatch(
             forced,
-            gesture(
-                &page,
+            gesture(GestureCall {
+                page: &page,
                 operation,
-                &locator,
+                locator: &locator,
                 action,
-                forced,
+                force: forced,
                 spent,
-                context.form(),
-            ),
+                arrival_epoch,
+                form: context.form(),
+            }),
             || {
                 if let Some(entry) = entry.clone() {
                     let trace = page.run.trace.clone();
@@ -3051,64 +3097,172 @@ impl Pages {
         )
     }
 
-    /// Runs `prepared` for `locator.evaluate_all`: in the main frame when
-    /// `locator.frames` is empty, or in the resolved child frame when
-    /// frame-scoped (ADR 0085).
-    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %locator.page_id.0, operation = LOCATOR_EVALUATE_ALL.name, run_id = tracing::field::Empty))]
-    async fn evaluate_locator(
+    /// Runs `locator.evaluate` on the single unique attached element matched by
+    /// `params.locator` (waiting under `timeout.action`, reaching closed author
+    /// shadow roots on Chromium without exposing `element.shadowRoot` to page
+    /// scripts; ADRs 0085 and 0121).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.locator.page_id.0, operation = LOCATOR_EVALUATE.name, run_id = tracing::field::Empty))]
+    async fn evaluate_one_locator(
         &self,
-        locator: &Locator,
-        function: &str,
-        arg: Option<&Value>,
-        prepared: &page_functions::Prepared,
+        params: LocatorEvaluateParams,
         context: &CallContext,
     ) -> Result<Evaluated, CallError> {
-        let operation = LOCATOR_EVALUATE_ALL.name;
-        if locator.frames.is_empty() {
-            return self
-                .evaluate(
-                    &locator.page_id,
-                    prepared,
-                    (Injection::EvaluateAll, operation),
-                    context,
-                )
-                .await;
-        }
         let form = context.form();
-        let (page, _) = self
+        let world = params.world.unwrap_or_default();
+        let locator_ref = crate::locator::LocatorRef::of(&params.locator);
+        crate::locator::validate(locator_ref)?;
+        let (page, initial_spent) = self
             .open(
-                &locator.page_id,
+                &params.locator.page_id,
                 |page| Ok(Some(page.driver.action_deadline().clone())),
                 Some(context),
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        if prepared.world() == World::Main {
+        if world == World::Main {
             page.injections
                 .mark(
                     &page.run.trace,
                     &page.session,
-                    &locator.page_id,
+                    &params.locator.page_id,
+                    Injection::EvaluateLocator,
+                )
+                .await;
+        }
+        page.sending(LOCATOR_EVALUATE.name).await?;
+        let deadline = page.driver.action_deadline();
+        let started = page.clock.now();
+        let returns = page
+            .life
+            .call(PageEvent::read(context.acts_for_model()), async {
+                loop {
+                    let spent = initial_spent
+                        .saturating_add(page.clock.now().saturating_duration_since(started));
+                    let request = guard::CaptureRequest {
+                        operation: LOCATOR_EVALUATE.name,
+                        locator: locator_ref,
+                        window: Window {
+                            limit: deadline.limit().clone(),
+                            duration: deadline.duration(),
+                            spent,
+                            progress: Some(page.run.progress.clone()),
+                        },
+                        form,
+                        owner: &page.owner,
+                        test_id_attribute: &page.test_id_attribute,
+                    };
+                    let captured = Box::pin(guard::capture_for_evaluate(
+                        &page.driver,
+                        &request,
+                        &page.clock,
+                    ))
+                    .await?;
+                    let reads = page.owner.reads().await?;
+                    if let Some(returned) = Box::pin(reads.evaluate_captured_element(
+                        page_reads::CapturedTarget {
+                            target: captured.target.as_ref(),
+                            frame: &captured.frame,
+                            guard_context: captured.guard_context,
+                            guard_bundle: &captured.guard_bundle,
+                            eval_handle: captured.eval_handle,
+                        },
+                        guard::CALL_TAKE_EVAL_TARGET,
+                        &params.function,
+                        params.arg.as_ref(),
+                        world,
+                        LOCATOR_EVALUATE.name,
+                    ))
+                    .await?
+                    {
+                        break Ok(returned);
+                    }
+                }
+            })
+            .await?;
+        self.sessions
+            .persist_page_state(
+                &page,
+                crate::sessions::PersistContext::after_input(LOCATOR_EVALUATE.name),
+            )
+            .await?;
+        page_functions::answered(returns, (form, LOCATOR_EVALUATE.name))
+    }
+
+    /// Runs `locator.evaluate_all`: in the main frame when `locator.frames` is
+    /// empty (reaching closed author shadow roots in either world on Chromium
+    /// while leaving normal pages at one evaluation round trip), or in the
+    /// resolved child frame when frame-scoped (ADRs 0085 and 0121).
+    #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.locator.page_id.0, operation = LOCATOR_EVALUATE_ALL.name, run_id = tracing::field::Empty))]
+    async fn evaluate_all_locator(
+        &self,
+        params: LocatorEvaluateAllParams,
+        context: &CallContext,
+    ) -> Result<Evaluated, CallError> {
+        let operation = LOCATOR_EVALUATE_ALL.name;
+        let form = context.form();
+        let world = params.world.unwrap_or_default();
+        let locator_ref = crate::locator::LocatorRef::of(&params.locator);
+        let test_id_attribute = self.test_id_attribute(&params.locator.page_id);
+        let prepared = page_functions::prepare_on_locator(
+            &params.function,
+            params.arg.as_ref(),
+            (locator_ref, Matches::All),
+            &test_id_attribute,
+            world,
+        )?;
+        let (page, _) = self
+            .open(
+                &params.locator.page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
+            .await?;
+        tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        if world == World::Main {
+            page.injections
+                .mark(
+                    &page.run.trace,
+                    &page.session,
+                    &params.locator.page_id,
                     Injection::EvaluateAll,
                 )
                 .await;
         }
         page.sending(operation).await?;
-        let locator_ref = crate::locator::LocatorRef::of(locator);
-        let returns = page
-            .life
-            .call(
-                PageEvent::read(context.acts_for_model()),
-                Box::pin(evaluate_locator_in_frames(
-                    &page,
-                    locator_ref,
-                    function,
-                    arg,
-                    prepared,
-                    (operation, form),
-                )),
-            )
-            .await?;
+        let sync_closed = !crate::locator::is_pure_xpath(locator_ref);
+        let returns = if params.locator.frames.is_empty() {
+            page.life
+                .call(
+                    PageEvent::read(context.acts_for_model()),
+                    Box::pin(evaluate_all_main_frame(
+                        &page,
+                        locator_ref,
+                        &params.function,
+                        params.arg.as_ref(),
+                        &prepared,
+                        MainEvalOptions {
+                            world,
+                            sync_closed,
+                            operation,
+                        },
+                    )),
+                )
+                .await?
+        } else {
+            page.life
+                .call(
+                    PageEvent::read(context.acts_for_model()),
+                    Box::pin(evaluate_locator_in_frames(
+                        &page,
+                        locator_ref,
+                        &params.function,
+                        params.arg.as_ref(),
+                        &prepared,
+                        (operation, form),
+                    )),
+                )
+                .await?
+        };
         self.sessions
             .persist_page_state(
                 &page,
@@ -3374,11 +3528,16 @@ impl Pages {
             loader,
             read_encoding,
             ConsentDetection::Enabled,
+            None,
             &deadline,
         )
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates composed detection read inputs (page, judging, response, loader, encoding flag, filter-list mark baseline, and consent deadline)"
+    )]
     async fn detect_navigation_with_deadline(
         &self,
         page: &OpenPage,
@@ -3386,6 +3545,7 @@ impl Pages {
         response: &mut PageResponse,
         loader: Option<&str>,
         read_encoding: bool,
+        blocked_since: Option<u64>,
         consent_deadline: &ConsentDeadline,
     ) -> Result<(Option<Block>, ConsentObserved, recovery::NavigationRead), CallError> {
         self.detect_navigation_with(
@@ -3395,6 +3555,7 @@ impl Pages {
             loader,
             read_encoding,
             ConsentDetection::Enabled,
+            blocked_since,
             consent_deadline,
         )
         .await
@@ -3402,7 +3563,7 @@ impl Pages {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "composed detection read threads the judging plan, response, loader, encoding, consent mode, and deadline"
+        reason = "composed detection read threads the judging plan, response, loader, encoding, consent mode, filter-list mark baseline, and deadline"
     )]
     pub(super) async fn detect_navigation_with(
         &self,
@@ -3412,6 +3573,7 @@ impl Pages {
         loader: Option<&str>,
         read_encoding: bool,
         consent_detection: ConsentDetection,
+        blocked_since: Option<u64>,
         consent_deadline: &ConsentDeadline,
     ) -> Result<(Option<Block>, ConsentObserved, recovery::NavigationRead), CallError> {
         let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
@@ -3435,6 +3597,7 @@ impl Pages {
                 consent,
                 read_encoding,
                 loader: resolved_loader,
+                blocked_since,
             },
         )
         .await?;
@@ -3541,7 +3704,7 @@ impl Pages {
                         if let Some(wall) = wall {
                             page.owner.put_consent_wall(wall);
                         }
-                        self.consent_wall(page_id)?;
+                        self.consent_wall(page_id, page).await?;
                     }
                     return Err(error);
                 }
@@ -3571,17 +3734,25 @@ impl Pages {
             }
             return Ok(());
         }
-        self.consent_wall(page_id)
+        self.consent_wall(page_id, page).await
     }
 
     /// Raises the consent wall the Consent prompt runner left in the
-    /// document the page `page_id` holds, once (ADR 0048).
-    fn consent_wall(&self, page_id: &PageId) -> Result<(), CallError> {
-        let walled = self
-            .sessions
-            .page_owner(page_id)
-            .and_then(|owner| blocked::consent_wall(&owner));
-        walled.map_or(Ok(()), Err)
+    /// document `page` holds, once, stopping Wall refetching on any domain
+    /// this Session previously cleared site data for (ADRs 0048 and 0052;
+    /// #1071).
+    async fn consent_wall(&self, page_id: &PageId, page: &OpenPage) -> Result<(), CallError> {
+        let Some((response, error)) = blocked::consent_wall(&page.owner) else {
+            return Ok(());
+        };
+        settlement::stop_wall_refetch_on_block(
+            page,
+            page_id,
+            &response,
+            goodfetch_protocol::block::BlockCause::ConsentRequired.as_str(),
+        )
+        .await;
+        Err(error)
     }
 
     /// The failure a route's handler, or else a dialog handler, left on
@@ -4213,6 +4384,142 @@ fn validate_html_page_formats(formats: &FormatsRequest) -> Result<(), CallError>
         .map_err(|err| CallError::from_wire(err.into_error_object(None)))
 }
 
+struct MainEvalOptions {
+    world: World,
+    sync_closed: bool,
+    operation: &'static str,
+}
+
+async fn evaluate_all_main_frame(
+    page: &OpenPage,
+    locator_ref: crate::locator::LocatorRef<'_>,
+    function: &str,
+    arg: Option<&Value>,
+    prepared: &page_functions::Prepared,
+    options: MainEvalOptions,
+) -> Result<page_functions::Returned, CallError> {
+    let MainEvalOptions {
+        world,
+        sync_closed,
+        operation,
+    } = options;
+    let cdp = CdpPage::of(&page.driver);
+    let reads = page.owner.reads().await?;
+    if world == World::Main && sync_closed {
+        let mut probe = cdp
+            .probe_main_closed_shadow_roots(crate::cdp::SyncMode::Cached)
+            .await;
+        if probe.failed_sync() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("closed shadow-root synchronization failed during `{operation}`"),
+            ));
+        }
+        if !probe.present() && !probe.probed() {
+            // Reprobe before invoking the user callback so non-array return
+            // shapes (e.g., `(els) => els.length`) still discover timer-attached
+            // closed roots and the user callback never executes twice.
+            cdp.note_main_guard_mutation_if_warm().await;
+            probe = cdp
+                .probe_main_closed_shadow_roots(crate::cdp::SyncMode::AfterMiss)
+                .await;
+            if probe.failed_sync() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("closed shadow-root synchronization failed during `{operation}`"),
+                ));
+            }
+        }
+        if probe.present()
+            && let Some(captured) = Box::pin(guard::collect_for_evaluate_all(
+                &page.driver,
+                &reads,
+                operation,
+                locator_ref,
+                &page.test_id_attribute,
+            ))
+            .await?
+        {
+            return Box::pin(reads.evaluate_captured_all_main(
+                &captured,
+                page_reads::MainEvalAll {
+                    get_item_call: guard::CALL_GET_EVAL_ITEM,
+                    drop_call: guard::CALL_DROP_EVAL_TARGET,
+                    function,
+                    arg,
+                    operation,
+                    scroll_collect: false,
+                },
+            ))
+            .await;
+        }
+        return reads.evaluate(prepared, operation).await;
+    }
+    let sync_mode = sync_closed.then_some(crate::cdp::SyncMode::Cached);
+    reads
+        .evaluate_with_closed_roots(prepared, operation, sync_mode)
+        .await
+}
+
+struct FrameLocatorEval<'a> {
+    locator_ref: crate::locator::LocatorRef<'a>,
+    function: &'a str,
+    arg: Option<&'a Value>,
+    prepared: &'a page_functions::Prepared,
+    operation: &'static str,
+    sync_closed: bool,
+}
+
+async fn evaluate_locator_in_single_frame(
+    page: &OpenPage,
+    reads: &page_reads::Reads,
+    frame: &crate::cdp::ChildFrameTarget,
+    eval: &FrameLocatorEval<'_>,
+) -> Result<page_functions::Returned, CallError> {
+    if eval.prepared.world() == World::Main && eval.sync_closed {
+        match Box::pin(guard::frames::collect_for_evaluate_all_in_frame(
+            &page.driver,
+            reads,
+            guard::frames::FrameEvalAllRequest {
+                session: &frame.session,
+                frame_id: &frame.frame_id,
+                operation: eval.operation,
+                locator: eval.locator_ref,
+                test_id_attribute: &page.test_id_attribute,
+                sync_mode: crate::cdp::SyncMode::Cached,
+            },
+        ))
+        .await?
+        {
+            guard::frames::FrameEvalAllCapture::Captured(captured) => {
+                return Box::pin(reads.evaluate_captured_all_main(
+                    &captured,
+                    page_reads::MainEvalAll {
+                        get_item_call: guard::CALL_GET_EVAL_ITEM,
+                        drop_call: guard::CALL_DROP_EVAL_TARGET,
+                        function: eval.function,
+                        arg: eval.arg,
+                        operation: eval.operation,
+                        scroll_collect: false,
+                    },
+                ))
+                .await;
+            }
+            guard::frames::FrameEvalAllCapture::NoClosedRoots
+            | guard::frames::FrameEvalAllCapture::FrameGone => {}
+        }
+    }
+    let sync_mode = eval.sync_closed.then_some(crate::cdp::SyncMode::Cached);
+    reads
+        .evaluate_in_frame_with_closed_roots(
+            (&frame.session, &frame.frame_id),
+            eval.prepared,
+            eval.operation,
+            sync_mode,
+        )
+        .await
+}
+
 async fn evaluate_locator_in_frames(
     page: &OpenPage,
     locator_ref: crate::locator::LocatorRef<'_>,
@@ -4243,11 +4550,16 @@ async fn evaluate_locator_in_frames(
         }
         guard::frames::FrameTargets::Frames(frames) => frames,
     };
+    let eval = FrameLocatorEval {
+        locator_ref,
+        function,
+        arg,
+        prepared,
+        operation,
+        sync_closed: !crate::locator::is_pure_xpath(locator_ref),
+    };
     if frames.len() == 1 {
-        let frame = &frames[0];
-        return reads
-            .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
-            .await;
+        return evaluate_locator_in_single_frame(page, &reads, &frames[0], &eval).await;
     }
     let matched = guard::frames::matching_frames(
         &cdp,
@@ -4267,12 +4579,7 @@ async fn evaluate_locator_in_frames(
                 .evaluate_in_frame((&frame.session, &frame.frame_id), &empty, operation)
                 .await
         }
-        1 => {
-            let frame = &matched[0].0;
-            reads
-                .evaluate_in_frame((&frame.session, &frame.frame_id), prepared, operation)
-                .await
-        }
+        1 => evaluate_locator_in_single_frame(page, &reads, &matched[0].0, &eval).await,
         _ => {
             let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
             Err(guard::frames::target_not_unique_across(

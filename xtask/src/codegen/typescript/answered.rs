@@ -16,6 +16,7 @@ const RUN_COPIES_MODULE: &str = "../run-copies.ts";
 fn wrapped_name(wrapped: Wrapped) -> &'static str {
     match wrapped {
         Wrapped::Response => "Response",
+        Wrapped::Exchange => "Exchange",
         Wrapped::Checkpoint => "Checkpoint",
         Wrapped::RunTrace => "RunTrace",
     }
@@ -46,6 +47,7 @@ pub(super) fn answered(member: &Member<'_>, result: &str) -> String {
 pub(super) fn answer(member: &Member<'_>, call: &str) -> String {
     let wrap = |value: &str| match member.wrapped {
         Some(Wrapped::Response) => format!("new Response(this.#host, {value})"),
+        Some(Wrapped::Exchange) => format!("new Exchange(this.#host, {value})"),
         Some(wrapped) => format!(
             "new {}(this.#host.connection, {value})",
             wrapped_name(wrapped)
@@ -73,10 +75,10 @@ pub(super) fn answer(member: &Member<'_>, call: &str) -> String {
     }
 }
 
-/// The imports of hand-written wrapped classes (`Response`, `Checkpoint`,
-/// `RunTrace`) used by members of `handles`.
+/// The imports of hand-written wrapped classes (`Exchange`, `Response`,
+/// `Checkpoint`, `RunTrace`) used by members of `handles`.
 pub(super) fn response_import(handles: &[Handle<'_>]) -> String {
-    let mut response = false;
+    let mut responses = BTreeSet::new();
     let mut copies = BTreeSet::new();
     for member in handles.iter().flat_map(|handle| {
         handle
@@ -85,7 +87,12 @@ pub(super) fn response_import(handles: &[Handle<'_>]) -> String {
             .chain(handle.sub_objects.iter().flat_map(|held| &held.members))
     }) {
         match member.wrapped {
-            Some(Wrapped::Response) => response = true,
+            Some(Wrapped::Response) => {
+                responses.insert("Response");
+            }
+            Some(Wrapped::Exchange) => {
+                responses.insert("Exchange");
+            }
             Some(Wrapped::Checkpoint) => {
                 copies.insert("Checkpoint");
             }
@@ -96,10 +103,11 @@ pub(super) fn response_import(handles: &[Handle<'_>]) -> String {
         }
     }
     let mut imports = String::new();
-    if response {
+    if !responses.is_empty() {
+        let names = responses.into_iter().collect::<Vec<_>>().join(", ");
         let _ = std::fmt::Write::write_fmt(
             &mut imports,
-            format_args!("import {{ Response }} from \"{RESPONSE_MODULE}\";\n"),
+            format_args!("import {{ {names} }} from \"{RESPONSE_MODULE}\";\n"),
         );
     }
     if !copies.is_empty() {

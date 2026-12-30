@@ -87,6 +87,11 @@ const IDENTIFIED: &str = "identified";
 /// as it opens.
 const ROUTED: &str = "route_and_listener";
 
+/// The cell whose Borrowed page registers a `page.add_locator_handler`
+/// subscription, proving C2 and C3 counts stay at their register figures when
+/// a handler is registered (ADR 0140, #3283).
+const LOCATOR_HANDLER: &str = "locator_handler";
+
 /// The cell whose `browser.block_resources` blocks image loads alongside the
 /// default Filter lists.
 const BLOCK_RESOURCES: &str = "block_resources";
@@ -129,7 +134,8 @@ const GATED_OBSERVER: &str = "gated_observer";
 const STEALTH_HUMAN_INPUT_ON: &str = "stealth_human_input_on";
 
 /// A `stealth` pool Session with `stealth.human_input` off verifying zero
-/// `C3.commands.human_input` counted work (ADR 0140, #4619).
+/// `C3.commands.human_input` and `C3.commands.human_typing` counted work
+/// (ADR 0140, #4619, #1022).
 const STEALTH_HUMAN_INPUT_OFF: &str = "stealth_human_input_off";
 
 /// A `stealth` pool Session with `fingerprint_method: basic` and
@@ -288,6 +294,18 @@ fn cells() -> Vec<Cell> {
         // counts on a routed request.
         Cell {
             name: ROUTED,
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[],
+        },
+        // A registered `page.add_locator_handler` subscription on a Borrowed
+        // page: checks run inline inside the guard's existing `Turn::check`
+        // call, keeping `C2.commands`, `C2.world_creations`, `C3.commands`,
+        // and `C3.script_sends` at their register figures (#3283).
+        Cell {
+            name: LOCATOR_HANDLER,
             browsers: session::Browsers::Borrowed,
             viewer: session::Viewer::Off,
             settings: json!({}),
@@ -553,9 +571,9 @@ fn gated_observer_cell() -> Cell {
     }
 }
 
-/// Stealth pool Session cells measuring `C3.commands.human_input` with
-/// `stealth.human_input` on and asserting zero counted work when off
-/// (ADR 0140, #4619).
+/// Stealth pool Session cells measuring `C3.commands.human_input` and
+/// `C3.commands.human_typing` with `stealth.human_input` on and asserting zero
+/// counted work when off (ADR 0140, #4619, #1022).
 fn stealth_human_input_cells() -> [Cell; 2] {
     [
         Cell {
@@ -584,6 +602,7 @@ fn stealth_human_input_cells() -> [Cell; 2] {
                 Row::CacheDigests,
                 Row::PageReleaseCommands,
                 Row::ActionHumanInputCommands,
+                Row::ActionHumanTypingCommands,
             ],
         },
     ]
@@ -792,6 +811,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
     }
     let armed = match cell.name {
         ROUTED => session::Armed::RouteAndListener,
+        LOCATOR_HANDLER => session::Armed::LocatorHandler,
         SERVICE_WORKER | SERVICE_WORKERS_BLOCK => session::Armed::ServiceWorker,
         PROXIED | PROXIED_UNLIMITED => session::Armed::Proxied,
         GATED_OBSERVER => session::Armed::GatedObserver,
@@ -888,8 +908,20 @@ fn units(cell: &Counted) -> Map<String, Value> {
             "attempts".to_owned(),
             json!(session.attempts.values().sum::<u64>()),
         ),
+        (
+            "human_typing_chars".to_owned(),
+            json!(session.human_typing_chars),
+        ),
     ]);
-    for kind in ["click", "fill", "press", "scroll_collect", "human_input"] {
+    for kind in [
+        "click",
+        "fill",
+        "press",
+        "scroll_collect",
+        "click_to_enqueue",
+        "human_input",
+        "human_typing",
+    ] {
         units.insert(
             format!("{kind}_attempts"),
             json!(session.attempts.get(kind).copied().unwrap_or(0)),
@@ -1598,12 +1630,27 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
     blocks_classified(cell);
     provenance_q4_checked(cell, planted);
     page_events_counted(cell, planted);
+    assert_eq!(
+        session.locator_handler_checks > 0,
+        cell.name == LOCATOR_HANDLER,
+        "the cell {} ran {} guarded checks carrying locator_handlers (expected registered={})",
+        cell.name,
+        session.locator_handler_checks,
+        cell.name == LOCATOR_HANDLER,
+    );
     if cell.name == STEALTH_HUMAN_INPUT_ON {
         let human_attempts = session.attempts.get("human_input").copied().unwrap_or(0);
         let human_commands = session.count(Row::ActionHumanInputCommands);
         assert!(
             human_attempts > 0 && human_commands > 0,
             "the cell {} ran {human_attempts} human-like input attempts with {human_commands} commands",
+            cell.name
+        );
+        let typing_chars = session.human_typing_chars;
+        let typing_commands = session.count(Row::ActionHumanTypingCommands);
+        assert!(
+            typing_chars > 0 && typing_commands > 0,
+            "the cell {} typed {typing_chars} human-like chars with {typing_commands} commands",
             cell.name
         );
     }

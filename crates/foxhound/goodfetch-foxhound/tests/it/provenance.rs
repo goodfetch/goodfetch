@@ -788,3 +788,258 @@ fn provenance_log_off_skips_exact_share_and_trace_while_delivering_cleaned_markd
     assert_eq!(log_and_block_off.markdown_by_url, log_on.markdown_by_url);
     assert_eq!(log_and_block_off.share_readability_runs, 0);
 }
+
+fn site_preferences_memory_tiers() -> goodfetch_fetch_tier::FetchTiers {
+    use goodfetch_memory_site::{MemorySite, Page};
+
+    let doc = |title: &str| {
+        Page::html(format!(
+            "<!doctype html><html><head><title>{title}</title></head><body>\
+             <article><h1>{title}</h1>\
+             <p>Detailed article body describing response-header Site preferences recording in Foxhound Provenance.</p>\
+             </article></body></html>"
+        ))
+    };
+
+    MemorySite::new(move |url| match url.path() {
+        "/none" => doc("No Preference Headers")
+            .with_header("Content-Usage", "Train-AI=n")
+            .with_header("tdm-reservation", "maybe"),
+        "/both" => doc("Both Headers")
+            .with_header("Content-Usage", "ai-use=n, train-ai=n")
+            .with_header("Content-Usage", "train-ai=y")
+            .with_header("tdm-reservation", "1"),
+        "/not-reserved" => doc("Not Reserved").with_header("tdm-reservation", "0"),
+        _ => Page::not_found(),
+    })
+    .tiers()
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test uses deterministic paused clock and reads its own run file and trace after the engine exits"
+)]
+fn run_memory_site_prefs_crawl(
+    run_id: &str,
+    site_preferences: Option<Value>,
+) -> (Value, std::collections::BTreeMap<String, Value>, Vec<Value>) {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{ProductVersion, Surface};
+    use goodfetch_test_client::Hello;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let env = TestEnv::new();
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(site_preferences_memory_tiers());
+    let engine = Engine::new(identity, &composition)
+        .unwrap()
+        .with_metrics(Metrics::none());
+
+    let report = goodfetch_test_support::runtime().block_on(async {
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned())
+                .with_browsers_path(Some(env.home().join("no-browser"))),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let clock = Clock::paused(env.start_time());
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let (network, dialer) = transport::in_memory();
+        let drive = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let send = async |writer: &mut transport::ConnectionWriter, message: &Value| {
+                writer
+                    .write_all(message.to_string().as_bytes())
+                    .await
+                    .unwrap();
+                writer.write_all(b"\n").await.unwrap();
+            };
+            send(
+                &mut writer,
+                &Hello::needing(Product::Foxhound)
+                    .id("hello")
+                    .surface(Surface::Rust)
+                    .with(|params| params.product_version = version.clone())
+                    .message(),
+            )
+            .await;
+            let mut settings = serde_json::Map::from_iter([
+                ("dataset".to_owned(), json!({ "records": true })),
+                ("frontier".to_owned(), json!({ "learning": false })),
+                ("fetch".to_owned(), json!({ "tier": "http" })),
+                (
+                    "network".to_owned(),
+                    json!({ "resolve": { "prefs.test": ["127.0.0.1"] } }),
+                ),
+                (
+                    "egress".to_owned(),
+                    json!({ "private_ranges": ["prefs.test"] }),
+                ),
+                ("politeness".to_owned(), json!({ "domain": { "delay": 0 } })),
+                (
+                    "crawl".to_owned(),
+                    json!({ "handler": { "concurrency": 1 } }),
+                ),
+            ]);
+            if let Some(prefs) = site_preferences {
+                settings.insert("site_preferences".to_owned(), prefs);
+            }
+            send(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "start",
+                    "method": "crawl.start",
+                    "params": {
+                        "run_id": run_id,
+                        "seeds": [
+                            { "url": "https://prefs.test/none", "label": "page" },
+                            { "url": "https://prefs.test/both", "label": "page" },
+                            { "url": "https://prefs.test/not-reserved", "label": "page" },
+                        ],
+                        "datasets": [],
+                        "extraction": { "formats": { "markdown": true } },
+                        "settings": Value::Object(settings),
+                    },
+                }),
+            )
+            .await;
+            let mut report = Value::Null;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let id = message["id"].as_str().unwrap_or_default();
+                if id == "start" {
+                    assert!(message.get("result").is_some(), "{message}");
+                    send(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": "finish",
+                            "method": "run.finish",
+                            "params": { "run_id": run_id },
+                        }),
+                    )
+                    .await;
+                } else if id == "finish" {
+                    assert!(message.get("result").is_some(), "{message}");
+                    report = message["result"].clone();
+                    break;
+                }
+            }
+            writer.shutdown().await.unwrap();
+            while let Ok(Some(_)) = lines.next_line().await {}
+            report
+        };
+        let (served, report) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            drive
+        );
+        served.unwrap();
+        report
+    });
+
+    let connection = run_file(&env, run_id);
+    let mut statement = connection
+        .prepare("SELECT data, provenance FROM records WHERE dataset = 'pages' ORDER BY number")
+        .unwrap();
+    let mut prov_by_url = std::collections::BTreeMap::new();
+    for row in statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+    {
+        let (data_text, prov_text) = row.unwrap();
+        let data: Value = serde_json::from_str(&data_text).unwrap();
+        let prov: Value = serde_json::from_str(&prov_text).unwrap();
+        prov_by_url.insert(data["url"].as_str().unwrap().to_owned(), prov);
+    }
+
+    let fetch_tier_entries = provenance(&env, run_id, "fetch_tier");
+    (report, prov_by_url, fetch_tier_entries)
+}
+
+/// Foxhound records `purpose` (defaulting to `search` and preserving explicit
+/// choices even when `respect_use_signals` is `false`) and canonical HTTP
+/// response-header `site_preferences` (`Content-Usage` repeated/last-valid-wins
+/// and `tdm-reservation`), omitting `site_preferences` when no valid headers
+/// were sent, identically in per-Record `RecordProvenance` and
+/// `trace/provenance.jsonl` `fetch_tier` entries (#4063).
+///
+/// Covers: `setting:site_preferences.purpose`, `setting:site_preferences.respect_use_signals`, `setting:fetch.tier`
+#[test]
+fn record_and_trace_provenance_record_purpose_and_response_site_preferences() {
+    let assert_run = |run_id: &str, setting: Option<Value>, expected_purpose: &str| {
+        let (report, prov_by_url, fetch_tiers) = run_memory_site_prefs_crawl(run_id, setting);
+        assert_eq!(report["requests"]["succeeded"], json!(3), "{report}");
+        assert_eq!(prov_by_url.len(), 3, "{prov_by_url:?}");
+        assert_eq!(fetch_tiers.len(), 3, "{fetch_tiers:?}");
+
+        let trace_for = |request_id: &str| {
+            fetch_tiers
+                .iter()
+                .find(|entry| entry["crawl_request_id"] == json!(request_id))
+                .unwrap_or_else(|| {
+                    panic!("missing fetch_tier trace for {request_id}: {fetch_tiers:?}")
+                })
+        };
+
+        let none_prov = &prov_by_url["https://prefs.test/none"];
+        let none_trace = trace_for(none_prov["request_id"].as_str().unwrap());
+        assert_eq!(none_prov["purpose"], json!(expected_purpose));
+        assert!(none_prov.get("site_preferences").is_none(), "{none_prov}");
+        assert_eq!(none_trace["purpose"], json!(expected_purpose));
+        assert!(none_trace.get("site_preferences").is_none(), "{none_trace}");
+
+        let expected_both = json!({
+            "content_usage": { "ai-use": false, "train-ai": true },
+            "tdm_reservation": "reserved",
+        });
+        let both_prov = &prov_by_url["https://prefs.test/both"];
+        let both_trace = trace_for(both_prov["request_id"].as_str().unwrap());
+        assert_eq!(both_prov["purpose"], json!(expected_purpose));
+        assert_eq!(both_prov["site_preferences"], expected_both);
+        assert_eq!(both_trace["purpose"], json!(expected_purpose));
+        assert_eq!(both_trace["site_preferences"], expected_both);
+
+        let expected_not_reserved = json!({ "tdm_reservation": "not_reserved" });
+        let nr_prov = &prov_by_url["https://prefs.test/not-reserved"];
+        let nr_trace = trace_for(nr_prov["request_id"].as_str().unwrap());
+        assert_eq!(nr_prov["purpose"], json!(expected_purpose));
+        assert_eq!(nr_prov["site_preferences"], expected_not_reserved);
+        assert_eq!(nr_trace["purpose"], json!(expected_purpose));
+        assert_eq!(nr_trace["site_preferences"], expected_not_reserved);
+    };
+
+    // Default `purpose: "search"`, `respect_use_signals: false`.
+    assert_run("prefs-default-search", None, "search");
+    // Explicit `purpose: "ai-train"` with `respect_use_signals: false`.
+    assert_run(
+        "prefs-ai-train-unhonoured",
+        Some(json!({ "purpose": "ai-train", "respect_use_signals": false })),
+        "ai-train",
+    );
+}

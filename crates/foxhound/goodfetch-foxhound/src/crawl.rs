@@ -69,7 +69,10 @@ pub(crate) mod tests;
 mod view;
 
 use context::Delivered;
-pub use context::{AttemptRun, CrawlContext, Enqueue, EnqueueLinks, KeptResponse, LinkPayload};
+pub use context::{
+    AttemptRun, CrawlContext, Enqueue, EnqueueLinks, EnqueueLinksByClickingElements, KeptResponse,
+    LinkPayload,
+};
 pub use declaration::{DatasetDeclaration, LabelDeclaration};
 pub use export::{Export, ExportDataset, ExportStatic, StaticExport};
 use handles::Seeded;

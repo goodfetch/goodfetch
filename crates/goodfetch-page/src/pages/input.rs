@@ -184,10 +184,16 @@ fn handled<P: DeserializeOwned + Send + 'static>(
     contribution.with_handler(Handler::new(
         operation,
         move |params: P, context: CallContext| {
+            let parsed = input(params).map(|(page_id, input)| {
+                let arrival_epoch = pages.locator_handler_epoch(&page_id);
+                (page_id, input, arrival_epoch)
+            });
             let pages = pages.clone();
             in_call((operation.name, context.form()), async move {
-                let (page_id, input) = input(params)?;
-                pages.input(operation.name, &page_id, input, &context).await
+                let (page_id, input, arrival_epoch) = parsed?;
+                pages
+                    .input(operation.name, &page_id, input, arrival_epoch, &context)
+                    .await
             })
         },
     ))
@@ -202,6 +208,7 @@ impl Pages {
         operation: &'static str,
         page_id: &PageId,
         input: Input,
+        arrival_epoch: u64,
         context: &CallContext,
     ) -> Result<Acted, CallError> {
         let (page, elapsed_open) = self
@@ -247,6 +254,7 @@ impl Pages {
             sent,
             operation,
             input,
+            arrival_epoch,
             clock: &page.clock,
         });
         let sent = tokio::select! {

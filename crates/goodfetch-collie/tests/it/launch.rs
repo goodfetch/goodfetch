@@ -279,6 +279,7 @@ fn a_run_under_the_headless_shell_emits_page_download_for_a_pdf_navigation() {
         downloads,
         vec![json!({
             "page_id": page.page_id,
+            "download_id": "shell-pdf.download-1",
             "url": pdf_url,
             "suggested_filename": "report.pdf",
         })],

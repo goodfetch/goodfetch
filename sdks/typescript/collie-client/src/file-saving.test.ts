@@ -160,6 +160,16 @@ describe("writeFileWhole", () => {
     expect(await namesIn(folder)).toEqual(["data.csv"]);
   });
 
+  test("bounds the partial sibling name to <= 255 bytes for a 245-byte filename", async () => {
+    const longName = `${"a".repeat(245)}.bin`;
+    const path = join(folder, longName);
+
+    await writeFileWhole(path, bytes("long-name-bytes"), saveAs);
+
+    expect(await readFile(path, "utf8")).toBe("long-name-bytes");
+    expect(await namesIn(folder)).toEqual([longName]);
+  });
+
   test.skipIf(runsAsRoot || process.platform === "win32")(
     "raises path_not_writable in a folder the user cannot write, its OS error the cause",
     async () => {

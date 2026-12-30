@@ -9,12 +9,14 @@ use crate::foxhound::fetch::{FETCH_TIER, FETCH_TIER_RACE, IDENTIFIED_CONTACT};
 use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_SIGNING_KEY, STEALTH_ITEMS};
+use crate::page::identity::SAVED_IDENTITY_MAX_UNUSED_AGE;
 use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
 use crate::page::{ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, LOCATOR_TEST_ID_ATTRIBUTE};
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
     CONSENT_GPC, FILTER_LISTS_ADS, SESSION_HTTP_CREDENTIALS, SESSION_PAGE_CHECK, SESSION_SOURCE,
-    TIMEOUT_CHALLENGE, TIMEOUT_CHALLENGE_WAIT, TIMEOUT_NAVIGATION, TIMEOUT_RUN,
+    SESSION_WARM_UP_URLS, TIMEOUT_CHALLENGE, TIMEOUT_CHALLENGE_WAIT, TIMEOUT_NAVIGATION,
+    TIMEOUT_RUN,
 };
 
 /// Every Setting the catalog declares.
@@ -48,7 +50,9 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::a_run_wide_setting(&TIMEOUT_NAVIGATION, &[Connection, Run])]
 #[case::challenge_wait_applies_to_a_session(&TIMEOUT_CHALLENGE_WAIT, &[Connection, Run, Session])]
 #[case::challenge_ladder_timeout_applies_to_a_session(&TIMEOUT_CHALLENGE, &[Connection, Run, Session])]
+#[case::warm_up_urls_apply_to_a_session(&SESSION_WARM_UP_URLS, &[Connection, Run, Session])]
 #[case::configuration_alone_sets_the_providers(&PROXY_PROVIDERS, &[])]
+#[case::machine_layers_alone_set_saved_identity_max_unused_age(&SAVED_IDENTITY_MAX_UNUSED_AGE, &[])]
 fn a_setting_applies_to_the_scopes_adr_0083_gives_it(
     #[case] setting: &Setting,
     #[case] expected: &[SettingScope],

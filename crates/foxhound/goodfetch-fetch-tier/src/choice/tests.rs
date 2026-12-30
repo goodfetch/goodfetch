@@ -152,6 +152,70 @@ fn a_label_setting_it_cannot_take_is_refused(
     );
 }
 
+/// A Label setting any Run identity-policy key (`proxy.*`,
+/// `browser.access_mode`, `stealth.*`, or `identified.*`) is refused with
+/// `setting_not_applicable`, naming the key and explaining that one crawl
+/// presents one identity policy across every Session of its pools
+/// (ADRs 0093 and 0117; #1194).
+#[rstest::rstest]
+#[case::proxy_null(json!({ "proxy": null }), "proxy")]
+#[case::proxy_kind(json!({ "proxy": { "kind": "isp" } }), "proxy.kind")]
+#[case::access_mode(json!({ "browser": { "access_mode": "stealth" } }), "browser.access_mode")]
+#[case::stealth_null(json!({ "stealth": null }), "stealth")]
+#[case::fingerprint_method(json!({ "stealth": { "fingerprint_method": "basic" } }), "stealth.fingerprint_method")]
+#[case::generated_identity(json!({ "stealth": { "generated_identity": false } }), "stealth.generated_identity")]
+#[case::identity_os(json!({ "stealth": { "identity": { "os": ["windows"] } } }), "stealth.identity.os")]
+#[case::identity_device(json!({ "stealth": { "identity": { "device": ["desktop"] } } }), "stealth.identity.device")]
+#[case::identity_brand(json!({ "stealth": { "identity": { "brand": ["edge"] } } }), "stealth.identity.brand")]
+#[case::human_input(json!({ "stealth": { "human_input": false } }), "stealth.human_input")]
+#[case::allow_runtime(json!({ "stealth": { "allow_runtime": true } }), "stealth.allow_runtime")]
+#[case::chromium_build(json!({ "stealth": { "chromium_build": "goodfetch" } }), "stealth.chromium_build")]
+#[case::identified_null(json!({ "identified": null }), "identified")]
+#[case::signing_key(json!({ "identified": { "signing_key": "env:BOT_KEY" } }), "identified.signing_key")]
+#[case::signature_agent(json!({ "identified": { "signature_agent": "https://bot.example" } }), "identified.signature_agent")]
+#[case::signature_profile(json!({ "identified": { "signature_profile": "cloudflare" } }), "identified.signature_profile")]
+fn a_label_setting_an_identity_policy_key_names_the_run_policy_in_its_refusal(
+    #[case] settings: Value,
+    #[case] key: &str,
+) {
+    let error = LabelSettings::of(&declared(&[("account", settings)])).unwrap_err();
+    let details = error.details().expect("setting_not_applicable details");
+
+    assert_eq!(
+        (
+            error.code(),
+            details["key"].as_str(),
+            details["layer"].as_str(),
+            error.message().contains("which a Label never takes"),
+            error.message().contains("one identity policy"),
+            error.message().contains("does not take in this engine"),
+        ),
+        (
+            "setting_not_applicable",
+            Some(key),
+            Some("run"),
+            true,
+            true,
+            false
+        ),
+        "unexpected refusal message for {key}: {}",
+        error.message()
+    );
+}
+
+/// A non-array object on a Label's `session.pool.sources` (such as
+/// `{ "bad": 1 }`) is kept whole by `LabelSettings::of` so `LabelPools::of`
+/// refuses it with `setting_invalid` instead of `LabelSettings::of` flattening
+/// it into `setting_not_applicable` on `session.pool.sources.bad`.
+#[test]
+fn a_non_array_object_on_label_session_pool_sources_passes_label_settings() {
+    LabelSettings::of(&declared(&[(
+        "account",
+        json!({ "session": { "pool": { "sources": { "bad": 1 } } } }),
+    )]))
+    .expect("LabelPools::of owns validating session.pool.sources shape");
+}
+
 /// A Label is refused exactly the settings the scope rule does not give a
 /// Label (ADR 0093), each with `setting_not_applicable`; one it gives is at
 /// most `setting_invalid` for a `null` it cannot take.

@@ -1373,6 +1373,10 @@ class ClientConnection:
                         await stream.send_eof()
                     await stream.aclose()
 
+    def timeout_setting(self, key: str) -> SettingLimit | None:
+        """The timeout setting `key` resolved by the engine's `hello` result, if any."""
+        return self._channel.timeout_setting(key)
+
     async def notify(self, method: str, params: Mapping[str, object]) -> None:
         """Sends the engine the notification `method`, such as `$/credit`."""
         self.ensure_owner(method)

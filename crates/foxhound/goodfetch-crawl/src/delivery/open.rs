@@ -675,7 +675,8 @@ async fn open(
     let ladder = proxy_ladder(resolved)?;
     let pool = pool
         .with_ladder(ladder)
-        .with_exempt_pools(labels.exempt_pools(resolved));
+        .with_exempt_pools(labels.exempt_pools(resolved))
+        .with_pinned_proxy_tier_pools(labels.saved_identity_pools(resolved));
     let mut state = RunState::try_owned(
         admission,
         pool,

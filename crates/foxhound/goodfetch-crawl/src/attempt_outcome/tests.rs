@@ -602,9 +602,16 @@ fn learn_http_unit(label: &str, now: u64) -> crate::tier_choice::Unit {
     let mut unit = None;
     for page in 1..=3 {
         let url = format!("https://shop.test/{label}/{page}");
-        let (AttemptPlan::Sample(sampled), _) =
-            choices.serve_attempt(label, "shop.test", &url, HttpFrom::Browser, now)
-        else {
+        let (AttemptPlan::Sample(sampled), _) = choices.serve_attempt(
+            label,
+            "shop.test",
+            &url,
+            crate::tier_choice::ServeAttempt {
+                http_from: HttpFrom::Browser,
+                holds_login: false,
+                now,
+            },
+        ) else {
             panic!("expected sample for {url}");
         };
         unit = Some(
@@ -705,8 +712,17 @@ fn a_chosen_tier_rides_the_run_state_batch_with_zero_page_waits_and_no_extra_tra
         ("detail", "https://shop.test/detail/99"),
     ] {
         assert_eq!(
-            read.serve_attempt(label, "shop.test", url, HttpFrom::Browser, NOW)
-                .0,
+            read.serve_attempt(
+                label,
+                "shop.test",
+                url,
+                crate::tier_choice::ServeAttempt {
+                    http_from: HttpFrom::Browser,
+                    holds_login: false,
+                    now: NOW,
+                },
+            )
+            .0,
             AttemptPlan::On(TierChoice {
                 tier: FetchTier::Http,
                 forced: None,

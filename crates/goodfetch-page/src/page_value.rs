@@ -712,6 +712,9 @@ pub struct EngineFetch {
     /// How the Session's kept hop page is reused and released (`crawl.browser.*`;
     /// ADR 0143; #3266).
     pub reuse: ReleaseOptions,
+    /// The Label attempt whose settings layer applies if this fetch opens the
+    /// Session's browser context for the first time (ADR 0092; #689).
+    pub attempt: Option<PageAttempt>,
 }
 
 /// When a [`BrowserPages::fetch`] response was originally observed (ADR 0123):
@@ -904,6 +907,24 @@ impl HeldPlace {
     /// The place, once: `None` when it held none or a page took it.
     pub fn take(&self) -> Option<governor::Permit> {
         self.0.as_ref()?.lock().take()
+    }
+
+    /// Returns `permit` to this held place if it carries a shared slot (used
+    /// when a temporary warm-up page finishes borrowing a pool Session's
+    /// pre-admitted permit).
+    pub(crate) fn put_back(&self, permit: governor::Permit) {
+        if let Some(slot) = &self.0 {
+            *slot.lock() = Some(permit);
+        }
+    }
+
+    /// Drop-safe counterpart to [`Self::put_back`].
+    pub(crate) fn put_back_on_drop(&self, permit: governor::Permit) {
+        if let Some(slot) = &self.0
+            && let Some(mut guard) = slot.lock_on_drop()
+        {
+            *guard = Some(permit);
+        }
     }
 }
 

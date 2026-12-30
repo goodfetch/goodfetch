@@ -608,7 +608,7 @@ async def test_foxhound_scripted_crawl_start_and_records_payload_bytes() -> None
         {
             "crawl_start": {"bytes": 20, "run_id": "catalog"},
             "run_records": {
-                "bytes": 361,
+                "bytes": 400,
                 "payload": {
                     "count": 1,
                     "records": [
@@ -621,8 +621,10 @@ async def test_foxhound_scripted_crawl_start_and_records_payload_bytes() -> None
                                 "encoding": None,
                                 "origin": None,
                                 "payment": None,
+                                "purpose": None,
                                 "request_id": "1",
                                 "robots_txt": None,
+                                "site_preferences": None,
                                 "tier": None,
                                 "unread_fields": None,
                                 "value_transforms": [],

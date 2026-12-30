@@ -671,6 +671,23 @@ fn group_member_schema() -> Value {
     })
 }
 
+fn clear_schema() -> Value {
+    let mut keys: Vec<&str> = MODULES
+        .iter()
+        .flat_map(|entries| entries.settings)
+        .filter(|setting| setting.clearable)
+        .map(|setting| setting.name)
+        .collect();
+    keys.sort_unstable();
+    json!({
+        "type": "array",
+        "items": { "type": "string", "enum": keys },
+        "uniqueItems": true,
+        "description": "Dotted keys of clearable settings explicitly cleared to `null` in `[settings]` (TOML has no `null` literal, so keys with non-null defaults such as `saved_identity.max_unused_age` are cleared here).",
+        "arrived_in": "0.1",
+    })
+}
+
 fn configuration_schema(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = settings_file_schema(
         generator,
@@ -681,6 +698,7 @@ fn configuration_schema(generator: &mut SchemaGenerator) -> Schema {
         }],
     );
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("clear".to_owned(), clear_schema());
         properties.insert("group_member".to_owned(), group_member_schema());
     }
     schema
@@ -713,6 +731,7 @@ fn operator_policy_schema(generator: &mut SchemaGenerator) -> Schema {
         "arrived_in": "0.1",
     });
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("clear".to_owned(), clear_schema());
         properties.insert("managed".to_owned(), managed);
         properties.insert("group_member".to_owned(), group_member_schema());
     }

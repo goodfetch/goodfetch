@@ -28,6 +28,7 @@ use goodfetch_page::page_value::{
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
+use goodfetch_protocol::page::PageAttempt;
 use goodfetch_protocol::run::RunId;
 
 use crate::driver::{
@@ -52,6 +53,9 @@ pub(crate) struct BrowserFetch {
     /// Optional Run trace for recording non-browser fetch-tier Timeline entries
     /// (ADRs 0031 and 0093).
     pub(crate) run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
+    /// The Label attempt whose settings layer applies if this fetch opens the
+    /// Session's browser context for the first time (ADR 0092; #689).
+    pub(crate) attempt: PageAttempt,
 }
 
 impl Transport for BrowserFetch {
@@ -85,6 +89,7 @@ impl Transport for BrowserFetch {
                     .collect(),
                 body: hop.body.clone(),
                 reuse: self.reuse,
+                attempt: Some(self.attempt.clone()),
             };
             let fetched = self
                 .pages

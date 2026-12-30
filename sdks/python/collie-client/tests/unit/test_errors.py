@@ -18,6 +18,7 @@ from goodfetch_collie_client.generated.errors import (
     ArtifactDownloadFailedError,
     BlockedError,
     CallCancelledError,
+    ChallengeUnsolvedError,
     HookFailedError,
     InternalError,
     ModelUnavailableError,
@@ -380,6 +381,67 @@ def test_call_cancelled_reads_its_details_typed(
     details = error.typed_details
     assert details is not None
     assert (details.by, details.closed, details.person) == read
+
+
+@pytest.mark.covers("story:11-102", "error:challenge_unsolved")
+@pytest.mark.parametrize(
+    ("block_cause", "status"),
+    [
+        pytest.param("challenge", 403, id="challenge"),
+        pytest.param("captcha", 200, id="captcha"),
+        pytest.param("vendor_puzzle", 403, id="unknown cause from a newer engine"),
+    ],
+)
+def test_challenge_unsolved_reads_its_details_typed(
+    block_cause: str, status: int
+) -> None:
+    """`challenge_unsolved` is a `PageError` carrying cause, status, and ladder steps.
+
+    An unknown Block cause is kept as received (ADRs 0035, 0079 and 0092).
+    """
+    error = error_of_reply(
+        {
+            "code": -32003,
+            "message": "the Challenge ladder did not pass the challenge",
+            "data": {
+                "code": "challenge_unsolved",
+                "retryable": False,
+                "block_cause": block_cause,
+                "url": "https://shop.test/interstitial",
+                "status": status,
+                "steps": [
+                    {
+                        "step": "filter_retry",
+                        "outcome": "skipped",
+                        "reason": "no_filter_hit",
+                    },
+                    {
+                        "step": "timed_wait",
+                        "outcome": "timed_out",
+                        "reason": "timeout.challenge_wait",
+                    },
+                ],
+            },
+        },
+        ERROR_CLASSES,
+    )
+
+    assert isinstance(error, ChallengeUnsolvedError)
+    assert isinstance(error, PageError)
+    assert (error.code, error.group, error.retryable, error.url) == (
+        "challenge_unsolved",
+        "page",
+        False,
+        "https://shop.test/interstitial",
+    )
+    details = error.typed_details
+    assert details is not None
+    assert (details.block_cause, details.status) == (block_cause, status)
+    assert details.steps is not None
+    assert [(s.step, s.outcome, s.reason) for s in details.steps] == [
+        ("filter_retry", "skipped", "no_filter_hit"),
+        ("timed_wait", "timed_out", "timeout.challenge_wait"),
+    ]
 
 
 @pytest.mark.covers("error:hook_failed")

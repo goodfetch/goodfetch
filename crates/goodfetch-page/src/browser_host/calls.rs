@@ -8,7 +8,7 @@ use goodfetch_engine::client::Client;
 use goodfetch_engine::framing::Received;
 use goodfetch_engine::{CallContext, CallError, trace, wire};
 use goodfetch_protocol::connection::{CANCEL, CancelParams};
-use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS};
+use goodfetch_protocol::events::{CREDIT, CreditParams};
 use goodfetch_protocol::jsonrpc::{
     ErrorObject, META, ProtocolFailure, RequestId, RequestMeta, TraceContext,
 };
@@ -65,7 +65,9 @@ pub(super) struct LinkCalls {
     pub(super) transport: Option<ActiveTransport>,
     pub(super) pending: BTreeMap<RequestId, PendingCall>,
     pub(super) streams: BTreeMap<RequestId, (TransportGeneration, mpsc::Sender<Vec<Value>>)>,
-    /// Active `page.route` / `session.route` / `page.on_dialog` / `session.on_login`
+    pub(super) chunks: BTreeMap<RequestId, (TransportGeneration, mpsc::Sender<Vec<u8>>)>,
+    /// Active `page.route` / `session.route` / `page.on_dialog` /
+    /// `page.add_locator_handler` / `session.on_login`
     /// calls on this link: maps `remote_call_id` -> `(generation, local_call_id, local_client)`.
     pub(super) handler_calls: BTreeMap<RequestId, (TransportGeneration, RequestId, Client)>,
 }
@@ -115,11 +117,12 @@ impl LinkCalls {
         }
     }
 
-    /// Removes `id` from `pending`, `streams`, and `handler_calls`, returning
-    /// whether `spawn_writer` had already committed to writing it.
+    /// Removes `id` from `pending`, `streams`, `chunks`, and `handler_calls`,
+    /// returning whether `spawn_writer` had already committed to writing it.
     pub(super) fn remove_call(&mut self, id: &RequestId) -> bool {
         let was_sent = self.pending.remove(id).is_some_and(|entry| entry.sent);
         self.streams.remove(id);
+        self.chunks.remove(id);
         self.handler_calls.remove(id);
         was_sent
     }
@@ -128,6 +131,7 @@ impl LinkCalls {
         self.pending
             .retain(|_, entry| entry.generation != generation);
         self.streams.retain(|_, (g, _)| *g != generation);
+        self.chunks.retain(|_, (g, _)| *g != generation);
         self.handler_calls.retain(|_, (g, _, _)| *g != generation);
     }
 
@@ -147,6 +151,7 @@ impl LinkCalls {
         });
         for id in &removed {
             self.streams.remove(id);
+            self.chunks.remove(id);
             self.handler_calls.remove(id);
         }
     }
@@ -230,6 +235,16 @@ pub(super) struct CancelOnDrop {
 }
 
 impl CancelOnDrop {
+    pub(super) fn arm(
+        link: Arc<BrowserHostLink>,
+        id: RequestId,
+        outgoing: mpsc::Sender<Outbound>,
+    ) -> Self {
+        Self {
+            state: Some(CancelOnDropState { link, id, outgoing }),
+        }
+    }
+
     pub(super) fn disarm(&mut self) {
         self.state = None;
     }
@@ -592,20 +607,20 @@ impl BrowserHostLink {
     ) -> Result<Value, CallError> {
         let EnqueuedCall {
             id,
+            generation,
             span,
             outgoing,
             mut reply_rx,
             stream_rx,
             mut cancel_on_drop,
-            ..
         } = enqueued;
         let mut stream_rx = stream_rx.expect("invariant: streaming call created stream channel");
-        let stream = context.stream();
         let local_call_id = context.id();
 
         let (outcome, cancelled) = self
             .drive_streaming_loop(
                 &id,
+                generation,
                 &outgoing,
                 &mut reply_rx,
                 &mut stream_rx,
@@ -622,10 +637,10 @@ impl BrowserHostLink {
         let answer = outcome?;
         if !cancelled || matches!(&answer, Ok(Ok(_))) {
             self.drain_buffered_stream_events(
+                generation,
                 &mut stream_rx,
                 remote,
                 &local_call_id,
-                stream,
                 context,
                 cancelled,
             )
@@ -649,11 +664,12 @@ impl BrowserHostLink {
     async fn drive_streaming_loop(
         self: &Arc<Self>,
         id: &RequestId,
+        generation: TransportGeneration,
         outgoing: &mpsc::Sender<Outbound>,
         reply_rx: &mut ReplyReceiver,
         stream_rx: &mut mpsc::Receiver<Vec<Value>>,
         context: &CallContext,
-        remote: &RemoteSessions,
+        remote: &Arc<RemoteSessions>,
         local_call_id: &RequestId,
     ) -> (StreamOutcome, bool) {
         let stream = context.stream();
@@ -678,7 +694,14 @@ impl BrowserHostLink {
                         continue;
                     };
                     match self
-                        .forward_stream_batch_raced(batch, remote, local_call_id, stream, context)
+                        .forward_stream_batch_raced(
+                            generation,
+                            batch,
+                            remote,
+                            local_call_id,
+                            stream,
+                            context,
+                        )
                         .await
                     {
                         StreamStep::Continue => {}
@@ -722,8 +745,9 @@ impl BrowserHostLink {
 
     async fn forward_stream_batch_raced(
         self: &Arc<Self>,
+        generation: TransportGeneration,
         batch: Vec<Value>,
-        remote: &RemoteSessions,
+        remote: &Arc<RemoteSessions>,
         local_call_id: &RequestId,
         stream: &goodfetch_engine::CallStream,
         context: &CallContext,
@@ -732,7 +756,7 @@ impl BrowserHostLink {
             biased;
             () = context.cancelled() => StreamStep::Cancelled,
             () = self.shutdown.cancelled() => StreamStep::StopStream,
-            sent = self.forward_event_batch(batch, remote, local_call_id, stream) => {
+            sent = self.forward_event_batch(generation, batch, remote, local_call_id, stream) => {
                 if sent {
                     StreamStep::Continue
                 } else {
@@ -775,13 +799,14 @@ impl BrowserHostLink {
 
     async fn drain_buffered_stream_events(
         self: &Arc<Self>,
+        generation: TransportGeneration,
         stream_rx: &mut mpsc::Receiver<Vec<Value>>,
-        remote: &RemoteSessions,
+        remote: &Arc<RemoteSessions>,
         local_call_id: &RequestId,
-        stream: &goodfetch_engine::CallStream,
         context: &CallContext,
         already_cancelled: bool,
     ) {
+        let stream = context.stream();
         let deadline = self.clock.sleep(CANCEL_SETTLE_TIMEOUT);
         tokio::pin!(deadline);
         while let Ok(batch) = stream_rx.try_recv() {
@@ -790,7 +815,7 @@ impl BrowserHostLink {
                 () = self.shutdown.cancelled() => false,
                 () = context.cancelled(), if !already_cancelled => false,
                 () = &mut deadline => false,
-                sent = self.forward_event_batch(batch, remote, local_call_id, stream) => sent,
+                sent = self.forward_event_batch(generation, batch, remote, local_call_id, stream) => sent,
             };
             if !sent {
                 break;
@@ -869,6 +894,7 @@ impl BrowserHostLink {
             std::mem::take(&mut *self.mirrored_pauses.lock())
         };
         drop(cleared_pauses);
+        self.drain_download_replications().await;
         if let Ok(enqueued) = self.enqueue_call_with_mode(
             RUN_FINISH.name,
             json!({ "run_id": self.run_id }),
@@ -882,28 +908,6 @@ impl BrowserHostLink {
                 .await;
         }
         self.shutdown().await;
-    }
-
-    /// Translates and routes over this link the pages `batch` announces, then
-    /// forwards it to the program as `$/events` of `local_call_id` on `stream`.
-    /// Returns `false` once the Client Connection's writer is gone.
-    pub(super) async fn forward_event_batch(
-        self: &Arc<Self>,
-        mut batch: Vec<Value>,
-        remote: &RemoteSessions,
-        local_call_id: &RequestId,
-        stream: &goodfetch_engine::CallStream,
-    ) -> bool {
-        for event in &mut batch {
-            if let Some(data) = event.get_mut("data") {
-                remote.translate_event_data(self, data);
-            }
-        }
-        let payload = json!({
-            "id": local_call_id,
-            "events": batch,
-        });
-        stream.notify(EVENTS, &payload).await
     }
 }
 
@@ -959,7 +963,7 @@ fn inject_meta(span: &tracing::Span, params: &mut Value) {
     }
 }
 
-fn decode_reply(
+pub(super) fn decode_reply(
     answer: Result<Result<Received, ErrorObject>, oneshot::error::RecvError>,
     span: &tracing::Span,
     with_trace: bool,

@@ -2889,6 +2889,17 @@
       ]
     },
     {
+      "id": "error:download_failed",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:edge_handlers_unsupported",
       "kind": "error",
       "area": 11,
@@ -4267,6 +4278,17 @@
       "id": "error:remote_debugging_disabled_by_policy",
       "kind": "error",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:removed",
+      "kind": "error",
+      "area": 11,
       "milestone": null,
       "status": "active",
       "products": [
@@ -7097,6 +7119,28 @@
       ]
     },
     {
+      "id": "operation:locator.all_inner_texts",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.all_text_contents",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:locator.aria_snapshot",
       "kind": "operation",
       "area": 5,
@@ -7109,6 +7153,17 @@
     },
     {
       "id": "operation:locator.blur",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.bounding_box",
       "kind": "operation",
       "area": 5,
       "milestone": null,
@@ -7185,6 +7240,17 @@
       ]
     },
     {
+      "id": "operation:locator.evaluate",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:locator.evaluate_all",
       "kind": "operation",
       "area": 5,
@@ -7218,7 +7284,95 @@
       ]
     },
     {
+      "id": "operation:locator.get_attribute",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:locator.hover",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.inner_html",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.inner_text",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.input_value",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.is_checked",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.is_disabled",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.is_editable",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.is_enabled",
       "kind": "operation",
       "area": 5,
       "milestone": null,
@@ -7340,6 +7494,17 @@
     },
     {
       "id": "operation:locator.tap",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:locator.text_content",
       "kind": "operation",
       "area": 5,
       "milestone": null,
@@ -7483,6 +7648,17 @@
     },
     {
       "id": "operation:page.add_init_script",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:page.add_locator_handler",
       "kind": "operation",
       "area": 5,
       "milestone": null,
@@ -8194,6 +8370,17 @@
     },
     {
       "id": "operation:run.discard",
+      "kind": "operation",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:run.downloads",
       "kind": "operation",
       "area": 3,
       "milestone": null,
@@ -16830,6 +17017,17 @@
       ]
     },
     {
+      "id": "setting:session.warm_up.urls",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:sink.files.rotate_after",
       "kind": "setting",
       "area": 6,
@@ -20256,6 +20454,16 @@
       "kind": "story",
       "area": 11,
       "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1028",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M3 Browser automation",
       "status": "active",
       "products": [
         "foxhound"

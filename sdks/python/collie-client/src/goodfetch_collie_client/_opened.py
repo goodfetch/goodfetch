@@ -85,6 +85,15 @@ class Opened:
         self._values[getattr(payload, self._id, None)] = listeners
         return _OpenedEvents(listeners)
 
+    def untrack(self, payload: BaseModel) -> None:
+        """Removes a tracked value (for example, one rejected by a predicate)."""
+        self._values.pop(getattr(payload, self._id, None), None)
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether no opened values remain active."""
+        return not self._values
+
     def takes(self, event: str) -> bool:
         """Whether `event` is one of an opened value's own."""
         return event.startswith(self._prefix)

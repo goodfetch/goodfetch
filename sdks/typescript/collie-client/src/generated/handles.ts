@@ -2,10 +2,11 @@
 
 import { typedBy, type TypedBy } from "../field-values.ts";
 import { defined, timeoutOf, type HandleHost, type Listener, type OpenedEvents, type Opens, type Subscription } from "../handle.ts";
-import { LocatorMethods, PageLocators, pauseUntilOnWire, type PauseUntilInput } from "../locator.ts";
+import { LocatorMethods, pauseUntilOnWire, type PauseUntilInput } from "../locator.ts";
+import { PageWaiters, countOnWire, type CountInput, type URLMatcherInput, type WaitForEventOptions, urlMatcherOnWire } from "../waiters.ts";
 import { warnEntry, warnExperimental } from "../markers.ts";
 import { Handle } from "../raw-call.ts";
-import { Response } from "../response.ts";
+import { Exchange, Response } from "../response.ts";
 import { Checkpoint, RunTrace } from "../run-copies.ts";
 import { SecretPlaceholder } from "../secrets.ts";
 import { collieEvents } from "./events.ts";
@@ -76,6 +77,16 @@ export class Run extends Handle {
   async discard(): Promise<types.RunDiscarded["runId"]> {
     warnExperimental("run.discard");
     return (await this.#host.call("run.discard", { runId: this.#host.id }, {})).runId;
+  }
+
+  /**
+   * Lists a Run's Downloads in bounded pages by stable position, recovering Download IDs, states, known sizes and SHA-256 digests after missed events, Page closure or Checkpoint restoration without copying file bytes. Snapshots `upper_bound` on the first page so concurrent additions do not duplicate or shift later pages; rechecks caller authority on every page.
+   *
+   * @experimental
+   */
+  async downloads(options: { readonly after?: types.RunDownloadsParams["after"] | undefined; readonly limit?: types.RunDownloadsParams["limit"] | undefined; readonly upperBound?: types.RunDownloadsParams["upperBound"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.RunDownloadsResult> {
+    warnExperimental("run.downloads");
+    return this.#host.call("run.downloads", defined({ runId: this.#host.id, after: options.after, limit: options.limit, upperBound: options.upperBound }), { signal: options.signal });
   }
 
   /**
@@ -692,6 +703,12 @@ export interface PageEvents {
    */
   readonly popup: types.PagePopup;
   /**
+   * A navigation, action, or external library on a Lent page started a download the engine keeps with the Run: names the page, its Run-scoped Download ID, the file's URL and the name the browser suggests. Sent on each `page.on` call that listens to `download`, and published on the Run's event stream when a navigation turns into a download or a Lent page completes one.
+   *
+   * @experimental
+   */
+  readonly download: types.PageDownload;
+  /**
    * The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
    *
    * @experimental
@@ -713,6 +730,7 @@ const PAGE_EVENTS = {
   crash: "crash",
   close: "close",
   popup: "popup",
+  download: "download",
   filechooser: "file_chooser",
 } as const satisfies { readonly [Name in keyof PageEvents]: types.PageOnParams["event"] };
 
@@ -729,7 +747,7 @@ export function idOfPage(handle: Page): types.PageId {
 }
 
 /** A `page` a program holds: the members the catalog gives it (ADR 0099). */
-export class Page extends PageLocators implements AsyncDisposable {
+export class Page extends PageWaiters implements AsyncDisposable {
   static {
     idInPage = (handle) => handle.#host.id;
   }
@@ -970,9 +988,9 @@ export class Page extends PageLocators implements AsyncDisposable {
    *
    * @experimental
    */
-  async waitForLoadState(options: { readonly state?: types.WaitForLoadStateParams["state"] | undefined; readonly timeout?: types.WaitForLoadStateParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Reached> {
+  async waitForLoadState(state?: types.WaitForLoadStateParams["state"] | undefined, options: { readonly timeout?: types.WaitForLoadStateParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Reached> {
     warnExperimental("page.wait_for_load_state");
-    return this.#host.call("page.wait_for_load_state", defined({ pageId: this.#host.id, state: options.state, timeout: timeoutOf(options.timeout, "timeout.wait") }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
+    return this.#host.call("page.wait_for_load_state", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait"), state }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
   }
 
   /**
@@ -980,9 +998,9 @@ export class Page extends PageLocators implements AsyncDisposable {
    *
    * @experimental
    */
-  async waitForRequest(options: { readonly timeout?: types.WaitForExchangeParams["timeout"] | undefined; readonly url?: types.WaitForExchangeParams["url"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.PageRequest> {
+  async waitForRequest(url?: URLMatcherInput | undefined, options: { readonly timeout?: types.WaitForExchangeParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.PageRequest> {
     warnExperimental("page.wait_for_request");
-    return this.#host.call("page.wait_for_request", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait"), url: options.url }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
+    return this.#host.call("page.wait_for_request", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait"), url: url === undefined ? undefined : urlMatcherOnWire(url) }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
   }
 
   /**
@@ -990,9 +1008,9 @@ export class Page extends PageLocators implements AsyncDisposable {
    *
    * @experimental
    */
-  async waitForRequestFinished(options: { readonly timeout?: types.WaitForRequestFinishedParams["timeout"] | undefined; readonly url?: types.WaitForRequestFinishedParams["url"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.PageExchange> {
+  async waitForRequestFinished(url?: URLMatcherInput | undefined, options: { readonly timeout?: types.WaitForRequestFinishedParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Exchange> {
     warnExperimental("page.wait_for_request_finished");
-    return this.#host.call("page.wait_for_request_finished", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait"), url: options.url }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
+    return new Exchange(this.#host, await this.#host.call("page.wait_for_request_finished", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait"), url: url === undefined ? undefined : urlMatcherOnWire(url) }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } }));
   }
 
   /**
@@ -1000,9 +1018,9 @@ export class Page extends PageLocators implements AsyncDisposable {
    *
    * @experimental
    */
-  async waitForResponse(options: { readonly timeout?: types.WaitForExchangeParams["timeout"] | undefined; readonly url?: types.WaitForExchangeParams["url"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.PageExchange> {
+  async waitForResponse(url?: URLMatcherInput | undefined, options: { readonly timeout?: types.WaitForExchangeParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Exchange> {
     warnExperimental("page.wait_for_response");
-    return this.#host.call("page.wait_for_response", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait"), url: options.url }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
+    return new Exchange(this.#host, await this.#host.call("page.wait_for_response", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait"), url: url === undefined ? undefined : urlMatcherOnWire(url) }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } }));
   }
 
   /**
@@ -1010,9 +1028,9 @@ export class Page extends PageLocators implements AsyncDisposable {
    *
    * @experimental
    */
-  async waitForURL(url: types.WaitForUrlParams["url"], options: { readonly timeout?: types.WaitForUrlParams["timeout"] | undefined; readonly waitUntil?: types.WaitForUrlParams["waitUntil"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Reached> {
+  async waitForURL(url: URLMatcherInput, options: { readonly timeout?: types.WaitForUrlParams["timeout"] | undefined; readonly waitUntil?: types.WaitForUrlParams["waitUntil"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Reached> {
     warnExperimental("page.wait_for_url");
-    return this.#host.call("page.wait_for_url", defined({ pageId: this.#host.id, url, timeout: timeoutOf(options.timeout, "timeout.wait"), waitUntil: options.waitUntil }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
+    return this.#host.call("page.wait_for_url", defined({ pageId: this.#host.id, url: urlMatcherOnWire(url), timeout: timeoutOf(options.timeout, "timeout.wait"), waitUntil: options.waitUntil }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
   }
 
   /**
@@ -1054,6 +1072,13 @@ export class Page extends PageLocators implements AsyncDisposable {
     return new Locator(this.#host.child<types.Locator>(value));
   }
 
+  protected override waitForPageEvent<Name extends keyof PageEvents>(event: Name, options: WaitForEventOptions<PageEvents[Name]> | undefined): Promise<PageEvents[Name]> {
+    warnExperimental("page.on");
+    const listened = PAGE_EVENTS[event];
+    warnEntry(collieEvents, `page.${listened}`);
+    return this.#host.waitEvent("page.on", { pageId: this.#host.id, event: listened }, `page.${listened}`, options, PAGE_EVENTS_OPENS[event]);
+  }
+
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
@@ -1081,6 +1106,26 @@ export class Locator extends LocatorMethods {
   }
 
   /**
+   * Answers immediately, without waiting, with `HTMLElement.innerText` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+   *
+   * @experimental
+   */
+  async allInnerTexts(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorStrings["values"]> {
+    warnExperimental("locator.all_inner_texts");
+    return (await this.#host.call("locator.all_inner_texts", { locator: this.#host.id }, { signal: options.signal })).values;
+  }
+
+  /**
+   * Answers immediately, without waiting, with `Node.textContent` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+   *
+   * @experimental
+   */
+  async allTextContents(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorStrings["values"]> {
+    warnExperimental("locator.all_text_contents");
+    return (await this.#host.call("locator.all_text_contents", { locator: this.#host.id }, { signal: options.signal })).values;
+  }
+
+  /**
    * Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
    *
    * @experimental
@@ -1098,6 +1143,16 @@ export class Locator extends LocatorMethods {
   async blur(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.blur");
     return this.#host.call("locator.blur", { locator: this.#host.id }, { signal: options.signal });
+  }
+
+  /**
+   * Reads the viewport bounding box (`x`, `y`, `width`, `height`) of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the element is not rendered or has no box (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async boundingBox(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.LocatorBoundingBox["value"]> | null> {
+    warnExperimental("locator.bounding_box");
+    return (await this.#host.call("locator.bounding_box", { locator: this.#host.id }, { signal: options.signal })).value ?? null;
   }
 
   /**
@@ -1161,6 +1216,16 @@ export class Locator extends LocatorMethods {
   }
 
   /**
+   * Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+   *
+   * @experimental
+   */
+  async evaluate(function_: types.LocatorEvaluateParams["function"], options: { readonly arg?: types.LocatorEvaluateParams["arg"] | undefined; readonly world?: types.LocatorEvaluateParams["world"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.Evaluated["value"]> | null> {
+    warnExperimental("locator.evaluate");
+    return (await this.#host.call("locator.evaluate", defined({ locator: this.#host.id, function: function_, arg: options.arg, world: options.world }), { signal: options.signal })).value ?? null;
+  }
+
+  /**
    * Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
    *
    * @experimental
@@ -1191,6 +1256,16 @@ export class Locator extends LocatorMethods {
   }
 
   /**
+   * Reads attribute `name` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the attribute is absent (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when no element matches. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async getAttribute(name: types.LocatorAttributeParams["name"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.LocatorOptionalString["value"]> | null> {
+    warnExperimental("locator.get_attribute");
+    return (await this.#host.call("locator.get_attribute", { locator: this.#host.id, name }, { signal: options.signal })).value ?? null;
+  }
+
+  /**
    * Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
    *
    * @experimental
@@ -1198,6 +1273,76 @@ export class Locator extends LocatorMethods {
   async hover(options: { readonly force?: types.ForceLocatorParams["force"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.hover");
     return this.#host.call("locator.hover", defined({ locator: this.#host.id, force: options.force }), { signal: options.signal });
+  }
+
+  /**
+   * Reads `Element.innerHTML` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async innerHTML(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorString["value"]> {
+    warnExperimental("locator.inner_html");
+    return (await this.#host.call("locator.inner_html", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Reads `HTMLElement.innerText` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async innerText(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorString["value"]> {
+    warnExperimental("locator.inner_text");
+    return (await this.#host.call("locator.inner_text", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Reads the current `.value` of the `<input>`, `<textarea>`, or `<select>` element the locator matches (following a `<label>` to its control) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on any other element kind. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async inputValue(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorString["value"]> {
+    warnExperimental("locator.input_value");
+    return (await this.#host.call("locator.input_value", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Answers whether the checkbox, radio input, or ARIA checkable element the locator matches (following a `<label>` to its control) is checked in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on a non-checkable element. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async isChecked(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_checked");
+    return (await this.#host.call("locator.is_checked", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is disabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async isDisabled(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_disabled");
+    return (await this.#host.call("locator.is_disabled", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is editable (enabled and non-read-only text/picked input, textarea, or contenteditable) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async isEditable(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_editable");
+    return (await this.#host.call("locator.is_editable", { locator: this.#host.id }, { signal: options.signal })).value;
+  }
+
+  /**
+   * Answers whether the element the locator matches (following a `<label>` to its control) is enabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async isEnabled(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.LocatorBool["value"]> {
+    warnExperimental("locator.is_enabled");
+    return (await this.#host.call("locator.is_enabled", { locator: this.#host.id }, { signal: options.signal })).value;
   }
 
   /**
@@ -1311,6 +1456,16 @@ export class Locator extends LocatorMethods {
   }
 
   /**
+   * Reads `Node.textContent` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+   *
+   * @experimental
+   */
+  async textContent(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<NonNullable<types.LocatorOptionalString["value"]> | null> {
+    warnExperimental("locator.text_content");
+    return (await this.#host.call("locator.text_content", { locator: this.#host.id }, { signal: options.signal })).value ?? null;
+  }
+
+  /**
    * Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
    *
    * @experimental
@@ -1321,7 +1476,7 @@ export class Locator extends LocatorMethods {
   }
 
   /**
-   * Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
+   * Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
    *
    * @experimental
    */
@@ -1335,9 +1490,9 @@ export class Locator extends LocatorMethods {
    *
    * @experimental
    */
-  async waitForCount(count: types.WaitForCountParams["count"], options: { readonly timeout?: types.WaitForCountParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Counted["count"]> {
+  async waitForCount(count: CountInput, options: { readonly timeout?: types.WaitForCountParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Counted["count"]> {
     warnExperimental("locator.wait_for_count");
-    return (await this.#host.call("locator.wait_for_count", defined({ locator: this.#host.id, count, timeout: timeoutOf(options.timeout, "timeout.wait") }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } })).count;
+    return (await this.#host.call("locator.wait_for_count", defined({ locator: this.#host.id, count: countOnWire(count), timeout: timeoutOf(options.timeout, "timeout.wait") }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } })).count;
   }
 
   /**

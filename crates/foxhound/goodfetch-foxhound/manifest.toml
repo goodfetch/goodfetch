@@ -394,6 +394,14 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "CrawlContext"
+member = "enqueue_links_by_clicking_elements"
+entry = "crawl_request.enqueue_links_by_clicking_elements"
+words = ["enqueue", "links", "by", "clicking", "elements"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "CrawlContext"
 member = "kept_response"
 entry = "crawl_request.kept_response"
 words = ["kept", "response"]
@@ -819,6 +827,14 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "blocking::CrawlContext"
+member = "enqueue_links_by_clicking_elements"
+entry = "crawl_request.enqueue_links_by_clicking_elements"
+words = ["enqueue", "links", "by", "clicking", "elements"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "CrawlRunView"
 member = "progress"
 entry = "run.progress"
@@ -1010,10 +1026,6 @@ reason = "No member reads a Run's Datasets yet."
 [[unreached]]
 entries = ["sink.probe", "sink.list", "sink.deliver"]
 reason = "Operator Sink operations (issues 1128, 1146 and 1149); CLI and SDK views belong to area 11."
-
-[[unreached]]
-entries = ["crawl_request.enqueue_links_by_clicking_elements"]
-reason = "The engine operation is built; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
 
 [[target]]
 crate = "goodfetch-collie-client"

@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use goodfetch_collie_client::Error;
 use goodfetch_protocol::foxhound::frontier::{
-    CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, Enqueued, EnqueuedLinks, HttpBody,
+    CrawlRequestEnqueueLinksByClickingElementsParams, CrawlRequestEnqueueLinksParams,
+    CrawlRequestEnqueueParams, Enqueued, EnqueuedLinks, EnqueuedLinksByClickingElements, HttpBody,
     HttpMethod, LinkPattern, MatchedLink, PAYLOAD_INVALID, PayloadInvalidDetails, PayloadIssue,
 };
 use goodfetch_protocol::page::Locator;
@@ -176,6 +177,48 @@ impl IntoFuture for Enqueue {
 /// answer, given its position, `null` for one left out.
 type PayloadOf = Box<dyn FnMut(usize, &MatchedLink) -> Result<Value, Error> + Send>;
 
+/// Defines the shared link-filtering option builder methods (`include`,
+/// `exclude`, `limit`, `priority`) on [`EnqueueLinks`] and
+/// [`EnqueueLinksByClickingElements`].
+macro_rules! link_option_methods {
+    () => {
+        /// The links, each matching one of `patterns` ([`LinkPattern`], globs or
+        /// regular expressions as `crawl.scope.include`'s), which only narrow the
+        /// crawl's scope.
+        pub fn include<I>(self, patterns: I) -> Self
+        where
+            I: IntoIterator,
+            I::Item: Into<LinkPattern>,
+        {
+            let patterns = patterns.into_iter().map(Into::into).collect();
+            self.with(|params| params.include = patterns)
+        }
+
+        /// The links, each matching none of `patterns` ([`LinkPattern`]), besides
+        /// the crawl's scope.
+        pub fn exclude<I>(self, patterns: I) -> Self
+        where
+            I: IntoIterator,
+            I::Item: Into<LinkPattern>,
+        {
+            let patterns = patterns.into_iter().map(Into::into).collect();
+            self.with(|params| params.exclude = patterns)
+        }
+
+        /// At most `limit` links added: once they are, each later link the
+        /// Frontier would judge is not added, with `link_limit`.
+        pub fn limit(self, limit: u64) -> Self {
+            self.with(|params| params.limit = Some(limit))
+        }
+
+        /// The links, of `priority` among the requests of their domain, as
+        /// [`Enqueue::priority`].
+        pub fn priority(self, priority: i64) -> Self {
+            self.with(|params| params.priority = priority)
+        }
+    };
+}
+
 /// The enqueue of every link a locator matches from inside a handler's
 /// attempt (`crawl_request.enqueue_links`), which awaiting sends. Each
 /// option is a method named after it; nothing is sent until it is awaited.
@@ -219,41 +262,7 @@ impl EnqueueLinks {
         }
     }
 
-    /// The links, each matching one of `patterns` ([`LinkPattern`], globs or
-    /// regular expressions as `crawl.scope.include`'s), which only narrow the
-    /// crawl's scope.
-    pub fn include<I>(self, patterns: I) -> Self
-    where
-        I: IntoIterator,
-        I::Item: Into<LinkPattern>,
-    {
-        let patterns = patterns.into_iter().map(Into::into).collect();
-        self.with(|params| params.include = patterns)
-    }
-
-    /// The links, each matching none of `patterns` ([`LinkPattern`]), besides
-    /// the crawl's scope.
-    pub fn exclude<I>(self, patterns: I) -> Self
-    where
-        I: IntoIterator,
-        I::Item: Into<LinkPattern>,
-    {
-        let patterns = patterns.into_iter().map(Into::into).collect();
-        self.with(|params| params.exclude = patterns)
-    }
-
-    /// At most `limit` links added: once they are, each later element
-    /// whose link the Frontier would judge is not added, with
-    /// `link_limit`.
-    pub fn limit(self, limit: u64) -> Self {
-        self.with(|params| params.limit = Some(limit))
-    }
-
-    /// The links, of `priority` among the requests of their domain, as
-    /// [`Enqueue::priority`].
-    pub fn priority(self, priority: i64) -> Self {
-        self.with(|params| params.priority = priority)
-    }
+    link_option_methods!();
 
     /// The enqueue with `set` applied to its params.
     fn with(mut self, set: impl FnOnce(&mut CrawlRequestEnqueueLinksParams)) -> Self {
@@ -304,6 +313,61 @@ impl IntoFuture for EnqueueLinks {
             }
             attempt.enqueue_links(params).await
         })
+    }
+}
+
+/// The enqueue of script-only links discovered by clicking each element a
+/// locator matches from inside a handler's attempt
+/// (`crawl_request.enqueue_links_by_clicking_elements`), which awaiting sends.
+/// Browser tier only; call last in a handler because clicks change the page's
+/// state. Each option is a method named after it; nothing is sent until it is
+/// awaited.
+#[must_use = "an enqueue of links is sent only when it is awaited"]
+#[derive(Debug)]
+pub struct EnqueueLinksByClickingElements {
+    attempt: Arc<Attempt>,
+    /// The enqueue's params, or why it cannot be sent.
+    params: Result<CrawlRequestEnqueueLinksByClickingElementsParams, Error>,
+}
+
+impl EnqueueLinksByClickingElements {
+    /// The click-discovery enqueue, on `attempt`, of the links discovered by
+    /// clicking each element `locator` matches under `label` with `payload`,
+    /// with no pattern, limit or priority.
+    pub(super) fn new<Q: Serialize + DeserializeOwned>(
+        attempt: &Arc<Attempt>,
+        locator: &Locator,
+        label: &Label<Q>,
+        payload: &Q,
+    ) -> Self {
+        Self {
+            params: attempt.enqueue_links_by_clicking_elements_params(locator, label, payload),
+            attempt: Arc::clone(attempt),
+        }
+    }
+
+    link_option_methods!();
+
+    /// The enqueue with `set` applied to its params.
+    fn with(
+        mut self,
+        set: impl FnOnce(&mut CrawlRequestEnqueueLinksByClickingElementsParams),
+    ) -> Self {
+        if let Ok(params) = &mut self.params {
+            set(params);
+        }
+        self
+    }
+}
+
+impl IntoFuture for EnqueueLinksByClickingElements {
+    type Output = Result<EnqueuedLinksByClickingElements, Error>;
+    type IntoFuture = Pin<
+        Box<dyn Future<Output = Result<EnqueuedLinksByClickingElements, Error>> + Send + 'static>,
+    >;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.attempt.enqueue_links_by_clicking_elements(self.params))
     }
 }
 

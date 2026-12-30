@@ -71,6 +71,15 @@ pub trait BlockClassifier: Send + Sync {
         let _ = (response, party);
         None
     }
+
+    /// The challenge or anti-bot vendor named by `rule`, if `rule` is
+    /// vendor-specific (ADR 0047; ticket #1065). Used to flag the vendor in
+    /// Provenance and the Run report (`filter_vendor_flagged`) when a
+    /// Filter-list retry clears a challenge.
+    fn vendor(&self, rule: &str) -> Option<&'static str> {
+        let _ = rule;
+        None
+    }
 }
 
 /// The classifier of a composition that holds no Block classification

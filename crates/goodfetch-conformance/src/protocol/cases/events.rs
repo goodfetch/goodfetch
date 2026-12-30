@@ -15,15 +15,19 @@
 use std::collections::BTreeMap;
 
 use goodfetch_protocol::connection::{CALL_CANCELLED, CANCEL, DEADLINE_EXCEEDED};
+use goodfetch_protocol::download::{DOWNLOAD_SAVE_AS, RUN_DOWNLOADS};
 use goodfetch_protocol::egress::EGRESS_REFUSED;
 use goodfetch_protocol::events::{CREDIT, EVENTS, EVENTS_SUBSCRIBE};
 use goodfetch_protocol::page::events as page_events;
 use goodfetch_protocol::page::events::{
     BODY_UNAVAILABLE, PAGE_ON, PAGE_WAIT_FOR_REQUEST_FINISHED, RESPONSE_BODY,
 };
+use goodfetch_protocol::page::files::PAGE_FILE_CHOOSER;
 use goodfetch_protocol::page::route::{PAGE_ROUTE, ROUTE_ABORT, ROUTE_HANDLE};
 use goodfetch_protocol::page::waits::PAGE_WAIT_FOR_RESPONSE;
-use goodfetch_protocol::page::{PAGE_GOTO, PAGE_RELOAD, RESPONSE_TRUNCATED};
+use goodfetch_protocol::page::{
+    CHUNK, LOCATOR_CLICK, PAGE_DOWNLOAD, PAGE_GOTO, PAGE_RELOAD, RESPONSE_TRUNCATED,
+};
 use goodfetch_protocol::run::{RUN_AXES_CHANGED, RUN_FINISH};
 use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use serde_json::{Map, Value, json};
@@ -41,6 +45,7 @@ pub(crate) enum Case {
     FailedRequests,
     Credits,
     OnlyItsCall,
+    DownloadAndFileChooser,
     Bodies,
     BodyTimeout,
 }
@@ -61,6 +66,9 @@ impl Case {
             "a-slow-listener-holds-its-page-events-and-reads-one-per-credit" => Self::Credits,
             "a-pages-events-go-only-to-the-call-that-listens-never-the-event-stream" => {
                 Self::OnlyItsCall
+            }
+            "download-and-file-chooser-events-deliver-their-handles-and-save-as-writes-whole" => {
+                Self::DownloadAndFileChooser
             }
             "a-kept-body-reads-whole-a-dropped-one-is-unavailable-and-a-cut-one-is-truncated" => {
                 Self::Bodies
@@ -85,6 +93,7 @@ impl Case {
             Self::FailedRequests => failed_requests(connection, site, checks),
             Self::Credits => credits(connection, site, checks),
             Self::OnlyItsCall => only_its_call(connection, site, checks),
+            Self::DownloadAndFileChooser => download_and_file_chooser(connection, site, checks),
             Self::Bodies => bodies(connection, site, checks),
             Self::BodyTimeout => body_timeout(connection, site, checks),
         }
@@ -808,6 +817,156 @@ fn body_timeout(connection: &mut Connection, site: &Site, checks: &mut Checks) -
         data["limit"] == json!({ "key": TIMEOUT_WAIT.name, "value": BODY_TIMEOUT, "layer": "run", "origin": "argument" }),
     );
     exchange.end(run_id)
+}
+
+/// `page.on` delivers `download` (with a Run-scoped `download_id` that
+/// `run.downloads` recovers and `download.save_as` writes whole) and
+/// `file_chooser` (with `file_chooser_id` and `is_multiple`), and cancelling
+/// each listener ends with `call_cancelled` (A05-09; ADRs 0085 and 0116).
+fn download_and_file_chooser(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-page-events-files";
+    let dl_url = site.start_url("files/3").map(str::to_owned);
+    let upload_url = site.start_url("actionability/35").map(str::to_owned);
+    checks.check(
+        "the Proving ground serves `files/3` and `actionability/35`",
+        dl_url.is_some() && upload_url.is_some(),
+    );
+    let (Some(dl_url), Some(upload_url)) = (dl_url, upload_url) else {
+        return Ok(());
+    };
+    start_run(connection, site, run_id, &json!({}), checks)?;
+    let Some(page) = new_page(connection, run_id, checks)? else {
+        return finish_run(connection, run_id);
+    };
+    let page = json!(page.page_id);
+    let mut exchange = Exchange::new(connection);
+
+    check_download_event(&mut exchange, run_id, &page, &dl_url, checks)?;
+    check_file_chooser_event(&mut exchange, &page, &upload_url, checks)?;
+    exchange.end(run_id)
+}
+
+fn check_download_event(
+    exchange: &mut Exchange<'_>,
+    run_id: &str,
+    page: &Value,
+    dl_url: &str,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let dl_listener = exchange.listen(page, "download")?;
+    exchange.call(PAGE_GOTO.name, &json!({ "page_id": page, "url": dl_url }))?;
+    exchange.call(
+        LOCATOR_CLICK.name,
+        &json!({ "locator": { "page_id": page, "selector": "a[download]" } }),
+    )?;
+    exchange.until(PAGE_DOWNLOAD.name, |_| true)?;
+    let download_ev = exchange
+        .data(PAGE_DOWNLOAD.name)
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
+    let download_id = download_ev["download_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    checks.check(
+        "`page.on(\"download\")` emits `page.download` with page, Run-scoped ID, URL and name",
+        download_ev["page_id"] == *page
+            && download_id.starts_with(&format!("{run_id}.download-"))
+            && url_of(&download_ev).ends_with("/files/export.csv")
+            && download_ev["suggested_filename"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("-export.csv")),
+    );
+
+    // Stream via `download.save_as` (works identically on Attached, Daemon, and Browser host).
+    let save_id = exchange.request(
+        DOWNLOAD_SAVE_AS.name,
+        &json!({ "download_id": download_id }),
+    )?;
+    exchange.grant_credits(save_id, 64)?;
+    let mut saved_bytes = Vec::new();
+    let saved = loop {
+        if let Some(answer) = exchange.answers.remove(&save_id) {
+            break answer;
+        }
+        if let Some(msg) = exchange.read()?
+            && msg["method"] == json!(CHUNK)
+            && msg["params"]["id"] == json!(save_id)
+        {
+            if let Some(b64) = msg["params"]["data"].as_str()
+                && let Ok(decoded) = data_encoding::BASE64.decode(b64.as_bytes())
+            {
+                saved_bytes.extend_from_slice(&decoded);
+            }
+            exchange.grant_credits(save_id, 1)?;
+        }
+    };
+    let listed = exchange.call(RUN_DOWNLOADS.name, &json!({ "run_id": run_id }))?;
+    let entry = listed["result"]["downloads"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["download_id"] == json!(download_id)));
+    checks.check(
+        "`download.save_as` delivers whole bytes matching `run.downloads` size and SHA-256",
+        saved["result"]["written"] == json!(false)
+            && saved["result"]["size"].as_u64()
+                == Some(u64::try_from(saved_bytes.len()).unwrap_or(0))
+            && saved_bytes.starts_with(b"id,word\n")
+            && entry.is_some_and(|row| {
+                row["state"] == json!("complete")
+                    && row["size"] == saved["result"]["size"]
+                    && row["sha256"] == saved["result"]["sha256"]
+            }),
+    );
+    let dl_cancelled = exchange.cancel(dl_listener)?;
+    checks.check(
+        "cancelling `download` listener ends with `call_cancelled`",
+        dl_cancelled["error"]["data"]["code"] == json!(CALL_CANCELLED.name),
+    );
+    Ok(())
+}
+
+fn check_file_chooser_event(
+    exchange: &mut Exchange<'_>,
+    page: &Value,
+    upload_url: &str,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let fc_listener = exchange.listen(page, "file_chooser")?;
+    exchange.call(
+        PAGE_GOTO.name,
+        &json!({ "page_id": page, "url": upload_url }),
+    )?;
+    let click_id = exchange.request(
+        LOCATOR_CLICK.name,
+        &json!({ "locator": { "page_id": page, "selector": "#upload-file" } }),
+    )?;
+    exchange.until(PAGE_FILE_CHOOSER.name, |_| true)?;
+    let clicked = exchange.answer(click_id)?;
+    let chooser = exchange
+        .data(PAGE_FILE_CHOOSER.name)
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
+    checks.check(
+        "`page.on(\"file_chooser\")` emits `page.file_chooser` with handle ID and multiplicity",
+        clicked.get("result").is_some()
+            && chooser["page_id"] == *page
+            && chooser["file_chooser_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && chooser["is_multiple"] == json!(false),
+    );
+    let fc_cancelled = exchange.cancel(fc_listener)?;
+    checks.check(
+        "cancelling `file_chooser` listener ends with `call_cancelled`",
+        fc_cancelled["error"]["data"]["code"] == json!(CALL_CANCELLED.name),
+    );
+    Ok(())
 }
 
 /// The bytes of the page body file a `response.body` answer's handle names,

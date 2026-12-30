@@ -11,10 +11,14 @@
 //! judged the same way, so no document is read twice for it. A page later
 //! loaded on a domain blocking was learned off for is recorded too.
 
+use std::collections::BTreeSet;
+
 use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
 use goodfetch_protocol::page::PageResponse;
 use goodfetch_protocol::page::{Navigated, PAGE_CHECK_FAILED, PageId, SessionId, WaitUntil};
+use goodfetch_protocol::run::RunWarning;
+use goodfetch_protocol::run::warning::FILTER_VENDOR_FLAGGED;
 use serde_json::{Value, json};
 
 use super::arrival::{arrived, judging};
@@ -22,7 +26,7 @@ use super::blocked::blocked;
 use super::{ConsentDeadline, ConsentObserved, Pages};
 use crate::blocks::Block;
 use crate::cdp::driver::ArrivedDocument;
-use crate::interception::{self, Lists};
+use crate::interception::{self, ListBlockedRequest, Lists};
 use crate::navigation_provenance::NavigationKey;
 use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination, NavigationArrived};
@@ -146,10 +150,15 @@ impl Pages {
     }
 
     /// Loads a challenged page once more with its Filter lists off for the
-    /// Challenge ladder's `detected` step (ADR 0047; spec #599, ticket #1058),
-    /// recording the `blocking_off` Provenance entry and learning blocking off
-    /// for the domain only when the retry clears the challenge and passes the
-    /// Page check.
+    /// Challenge ladder's `detected` step (ADR 0047; spec #598/#599, tickets
+    /// #1058 and #1065), recording the `blocking_off` Provenance entry,
+    /// learning blocking off for the domain only when the retry clears the
+    /// challenge and passes the Page check, and flagging the vendor in
+    /// Provenance and the Run report (`filter_vendor_flagged`) when it clears.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries page identity, retry target, initial challenge block, blocked requests for vendor flagging, and optional event stream"
+    )]
     pub(super) async fn retry_challenge_without_lists(
         &self,
         page_id: &PageId,
@@ -157,48 +166,37 @@ impl Pages {
         target: RetryTarget<'_>,
         first_url: &str,
         block: &Block,
+        blocked_requests: &[ListBlockedRequest],
         events: Option<&Events>,
     ) -> Result<ChallengeRetryResult, CallError> {
         let RetryTarget {
             destination,
             wait_until,
         } = target;
-        let again = match destination {
-            Destination::Url(url) => Destination::Url(url),
-            Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
-        };
+        let again = retry_destination(destination);
+        let prior_gen = page.owner.document_generation();
         let lists_off = page.owner.suspend_filter_lists();
-        let navigated = page
-            .life
-            .call(
-                PageEvent::Goto,
-                page_navigation::navigate(
-                    &page.owner,
-                    page.driver.clone(),
-                    again,
-                    wait_until,
-                    None,
-                ),
-            )
-            .await;
-        let navigated = match Self::left_failure(page) {
-            Some(failure) => Err(failure),
-            None => navigated,
-        };
+        let navigated = Self::navigate_again(page, again, wait_until, None).await;
         let consent_deadline = ConsentDeadline::start_action(page);
         let loaded = match navigated {
             Ok(navigated) => {
-                self.judged_again_opt(page_id, page, again, navigated, &consent_deadline, events)
-                    .await
+                self.judged_again_opt(
+                    page_id,
+                    page,
+                    again,
+                    navigated,
+                    prior_gen,
+                    &consent_deadline,
+                    events,
+                )
+                .await
             }
             Err(failure) => Err(failure),
         };
         drop(lists_off);
         let reason = Reason::Challenge(block.clone());
         let passed = match &loaded {
-            Ok(Some(retried)) => {
-                retried.judged.is_ok() && passed(&reason, &retried.judged, retried.block.as_ref())
-            }
+            Ok(Some(retried)) => passed(&retried.judged, retried.block.as_ref()),
             _ => false,
         };
         let retry_loader = match &loaded {
@@ -212,40 +210,69 @@ impl Pages {
                 .map(|(loader, _, _)| loader)
                 .unwrap_or_default(),
         };
-        self.retried(page_id, page, &retry_loader, first_url, reason, passed)
+        self.retried(
+            page_id,
+            page,
+            &retry_loader,
+            first_url,
+            reason,
+            blocked_requests,
+            passed,
+        )
+        .await;
+        let Some(retried) = loaded? else {
+            return Ok(ChallengeRetryResult::NoDocument);
+        };
+        let RetriedLoad {
+            response,
+            judged,
+            block: retry_block,
+            consent_observed,
+            ..
+        } = *retried;
+        if passed {
+            return Ok(ChallengeRetryResult::Cleared {
+                response,
+                consent_observed,
+            });
+        }
+        Self::wait_uncleared_challenge_consent(
+            page_id,
+            page,
+            &retry_loader,
+            consent_observed,
+            &consent_deadline,
+        )
+        .await?;
+        Ok(ChallengeRetryResult::NotCleared {
+            response,
+            judged,
+            block: retry_block,
+        })
+    }
+
+    async fn navigate_again(
+        page: &OpenPage,
+        again: Destination<'_>,
+        wait_until: WaitUntil,
+        deadline: Option<goodfetch_engine::deadline::Deadline>,
+    ) -> Result<NavigationArrived, CallError> {
+        let navigated = page
+            .life
+            .call(
+                PageEvent::Goto,
+                page_navigation::navigate(
+                    &page.owner,
+                    page.driver.clone(),
+                    again,
+                    wait_until,
+                    deadline,
+                ),
+            )
             .await;
-        match loaded {
-            Ok(Some(retried)) => {
-                let RetriedLoad {
-                    response,
-                    judged,
-                    block: retry_block,
-                    consent_observed,
-                    ..
-                } = *retried;
-                if passed {
-                    Ok(ChallengeRetryResult::Cleared {
-                        response,
-                        consent_observed,
-                    })
-                } else {
-                    Self::wait_uncleared_challenge_consent(
-                        page_id,
-                        page,
-                        &retry_loader,
-                        consent_observed,
-                        &consent_deadline,
-                    )
-                    .await?;
-                    Ok(ChallengeRetryResult::NotCleared {
-                        response,
-                        judged,
-                        block: retry_block,
-                    })
-                }
-            }
-            Ok(None) => Ok(ChallengeRetryResult::NoDocument),
-            Err(error) => Err(error),
+        match Self::left_failure(page) {
+            Some(failure) => Err(failure),
+            None => navigated,
         }
     }
 
@@ -293,14 +320,20 @@ impl Pages {
         Ok(())
     }
 
-    /// Like [`Self::judged_again`], with optional `events` (for unsent
-    /// navigations judged on a later call without an event stream).
+    /// The second load's document, `navigated` to `again`, with optional
+    /// `events` (for unsent navigations judged on a later call without an
+    /// event stream).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries page identity, retry destination, arrived navigation, pre-retry document generation, consent deadline, and optional event stream"
+    )]
     async fn judged_again_opt(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         again: Destination<'_>,
         navigated: NavigationArrived,
+        prior_gen: u64,
         consent_deadline: &ConsentDeadline,
         events: Option<&Events>,
     ) -> Result<Option<Box<RetriedLoad>>, CallError> {
@@ -309,7 +342,16 @@ impl Pages {
             read_encoding,
         } = navigated;
         let arrived_doc = match events {
-            Some(events) => arrived(page.run.identity.id(), page_id, landed, events).await,
+            Some(events) => {
+                arrived(
+                    page.run.identity.id(),
+                    page_id,
+                    &page.driver,
+                    landed,
+                    events,
+                )
+                .await
+            }
             None => match landed {
                 crate::cdp::driver::Arrived::Document(doc) => doc.map(|doc| *doc),
                 crate::cdp::driver::Arrived::Download { .. } => None,
@@ -317,11 +359,28 @@ impl Pages {
         };
         let Some(ArrivedDocument {
             mut response,
-            loader,
+            mut loader,
+            committed_response,
+            settled_early: _,
         }) = arrived_doc
         else {
             return Ok(None);
         };
+        // When an unblocked challenge script triggers `location.replace` or
+        // `location.reload`, `Navigation::outcome` reports the initial 403
+        // `response` alongside the replacement document's `loader` and
+        // `committed_response`. Advance to the committed replacement document
+        // before running header/DOM block detection so stale initial headers
+        // (e.g. `cf-mitigated: challenge`) never re-fire on a cleared 200 page.
+        if let Some(replacement) = committed_response {
+            response = replacement;
+        } else if page.owner.document_generation() > prior_gen
+            && let Some((current_loader, current_response, _)) = page.owner.current_document()
+            && current_loader != PageEvents::loader_of(&response.request_id)
+        {
+            response = current_response;
+            loader = Some(current_loader);
+        }
         super::record_navigation_observation(
             page,
             loader.as_deref().or_else(|| {
@@ -339,6 +398,7 @@ impl Pages {
                 &mut response,
                 loader.as_deref(),
                 read_encoding,
+                None,
                 consent_deadline,
             )
             .await?;
@@ -368,39 +428,29 @@ impl Pages {
         consent_deadline: &ConsentDeadline,
         events: Option<&Events>,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
-        let again = match first.destination {
-            Destination::Url(url) => Destination::Url(url),
-            Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
-        };
+        let again = retry_destination(first.destination);
         let deadline = page.driver.navigation_deadline(first.timeout)?;
+        let prior_gen = page.owner.document_generation();
         let lists_off = page.owner.suspend_filter_lists();
-        let navigated = page
-            .life
-            .call(
-                PageEvent::Goto,
-                page_navigation::navigate(
-                    &page.owner,
-                    page.driver.clone(),
-                    again,
-                    first.wait_until,
-                    deadline,
-                ),
-            )
-            .await;
-        let navigated = match Self::left_failure(page) {
-            Some(failure) => Err(failure),
-            None => navigated,
-        };
+        let navigated = Self::navigate_again(page, again, first.wait_until, deadline).await;
         let loaded = match navigated {
             Ok(navigated) => {
-                self.judged_again_opt(page_id, page, again, navigated, consent_deadline, events)
-                    .await
+                self.judged_again_opt(
+                    page_id,
+                    page,
+                    again,
+                    navigated,
+                    prior_gen,
+                    consent_deadline,
+                    events,
+                )
+                .await
             }
             Err(failure) => Err(failure),
         };
         drop(lists_off);
         let passed = match &loaded {
-            Ok(Some(retried)) => passed(&reason, &retried.judged, retried.block.as_ref()),
+            Ok(Some(retried)) => passed(&retried.judged, retried.block.as_ref()),
             _ => false,
         };
         let retry_loader = match &loaded {
@@ -416,6 +466,7 @@ impl Pages {
             &retry_loader,
             &first.response.url,
             reason,
+            &[],
             passed,
         )
         .await;
@@ -450,9 +501,15 @@ impl Pages {
 
     /// Records in Provenance that the page `page_id`'s document at `url`
     /// was loaded once more with blocking off for `reason`, and whether that
-    /// load `passed`, which learns blocking off for its domain. Accounted
-    /// separately from C4's ordinary and consent Provenance bounds (ADR 0047,
-    /// ADR 0140 Q4).
+    /// load `passed`, which learns blocking off for its domain. When a
+    /// challenge retry clears (`passed` and [`Reason::Challenge`]), also flags
+    /// the vendor in Provenance and the Run report (`filter_vendor_flagged`,
+    /// ADR 0047, ADR 0102; ticket #1065). Accounted separately from C4's
+    /// ordinary and consent Provenance bounds (ADR 0047, ADR 0140 Q4).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates page identity, retry metadata, blocked-request evidence, and pass outcome for Provenance and Run warning reporting"
+    )]
     async fn retried(
         &self,
         page_id: &PageId,
@@ -460,6 +517,7 @@ impl Pages {
         loader_id: &str,
         url: &str,
         reason: Reason,
+        blocked_requests: &[ListBlockedRequest],
         passed: bool,
     ) {
         let domain = if passed {
@@ -479,6 +537,24 @@ impl Pages {
             domain: domain.as_deref(),
         };
         trace::provenance_with(&page.run.trace, || loaded.retried(&reason, passed)).await;
+        if passed && let Reason::Challenge(block) = &reason {
+            let vendor = flagged_vendor(
+                self.blocks.vendor(block.rule),
+                domain.as_deref(),
+                blocked_requests,
+                block.rule,
+            );
+            let flag = VendorFlag::new(vendor, block, blocked_requests);
+            trace::provenance_with(&page.run.trace, || loaded.vendor_flagged(&flag)).await;
+            let warning = loaded.vendor_flagged_warning(&flag);
+            if let Err(error) = page.run.warnings.warn(warning).await {
+                tracing::warn!(
+                    %error,
+                    vendor = %flag.vendor,
+                    "the `filter_vendor_flagged` warning was not kept"
+                );
+            }
+        }
     }
 }
 
@@ -542,14 +618,89 @@ fn reason(block: Option<&Block>, judged: &Result<(), CallError>, touched: bool) 
     }
 }
 
-/// Whether the load with blocking off for `reason` passed: its document
-/// passes its Page check, as `judged` says, or, its Block cause being
-/// `block`, no longer checks the browser.
-fn passed(reason: &Reason, judged: &Result<(), CallError>, block: Option<&Block>) -> bool {
-    match reason {
-        Reason::PageCheckFailed => judged.is_ok(),
-        Reason::Challenge(_) => block.is_none_or(|block| !block.checks_the_browser()),
+/// Normalizes a retry destination: `Url` stays `Url`, while history/reload
+/// navigations retry by reloading the reached document.
+fn retry_destination(destination: Destination<'_>) -> Destination<'_> {
+    match destination {
+        Destination::Url(url) => Destination::Url(url),
+        Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
     }
+}
+
+/// Whether the load with blocking off passed: its document passes its Page
+/// check (`judged.is_ok()`) and has no remaining Block cause
+/// (`block.is_none()`), so a non-challenge block such as `ip_block` or
+/// `rate_limit` never learns blocking off or flags a challenge vendor.
+fn passed(judged: &Result<(), CallError>, block: Option<&Block>) -> bool {
+    block.is_none() && judged.is_ok()
+}
+
+/// Resolved vendor-flag details emitted to Provenance and the Run report
+/// (`filter_vendor_flagged`) when a Filter-list retry clears a challenge
+/// (ADR 0047, ADR 0102; ticket #1065).
+struct VendorFlag<'a> {
+    vendor: String,
+    block: &'a Block,
+    lists: Vec<&'static str>,
+    blocked_requests: &'a [ListBlockedRequest],
+}
+
+impl<'a> VendorFlag<'a> {
+    fn new(
+        vendor: impl Into<String>,
+        block: &'a Block,
+        blocked_requests: &'a [ListBlockedRequest],
+    ) -> Self {
+        let lists = blocked_requests
+            .iter()
+            .map(|req| req.list.name())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Self {
+            vendor: vendor.into(),
+            block,
+            lists,
+            blocked_requests,
+        }
+    }
+
+    fn blocked_request_values(&self) -> Vec<Value> {
+        self.blocked_requests
+            .iter()
+            .map(|req| json!({ "url": req.url.as_ref(), "list": req.list.name() }))
+            .collect()
+    }
+}
+
+/// Resolves the vendor name to flag in `filter_vendor_flagged` (ADR 0047, #1065):
+/// 1. The classifier's vendor name for `rule`, when the rule is vendor-specific;
+/// 2. The ADR 0004 domain of the first third-party blocked request (a challenge
+///    vendor script hosted off the challenged site's domain);
+/// 3. The ADR 0004 domain of the first blocked request;
+/// 4. The challenged page's domain, or `rule` as final fallback.
+fn flagged_vendor(
+    classifier_vendor: Option<&str>,
+    page_domain: Option<&str>,
+    blocked_requests: &[ListBlockedRequest],
+    rule: &str,
+) -> String {
+    if let Some(vendor) = classifier_vendor {
+        return vendor.to_owned();
+    }
+    if let Some(third_party) = blocked_requests.iter().find_map(|req| {
+        let req_domain = interception::domain_key(&req.url)?;
+        (Some(req_domain.as_str()) != page_domain).then_some(req_domain)
+    }) {
+        return third_party;
+    }
+    if let Some(first_domain) = blocked_requests
+        .iter()
+        .find_map(|req| interception::domain_key(&req.url))
+    {
+        return first_domain;
+    }
+    page_domain.unwrap_or(rule).to_owned()
 }
 
 /// The page whose document a Provenance entry names.
@@ -581,6 +732,62 @@ impl Loaded<'_> {
         self.entry("learned")
     }
 
+    /// The Provenance entry flagging a challenge vendor whose request Filter
+    /// lists blocked before the one retry cleared the challenge (ADR 0047;
+    /// ticket #1065).
+    fn vendor_flagged(&self, flag: &VendorFlag<'_>) -> Value {
+        json!({
+            "action": FILTER_VENDOR_FLAGGED,
+            "page_id": self.page_id,
+            "loader_id": self.loader_id,
+            "session_id": self.session,
+            "url": self.url,
+            "domain": self.domain,
+            "vendor": flag.vendor,
+            "block": { "cause": flag.block.cause.as_str(), "rule": flag.block.rule },
+            "lists": flag.lists,
+            "blocked_requests": flag.blocked_request_values(),
+        })
+    }
+
+    /// The Run report warning flagging a challenge vendor whose request Filter
+    /// lists blocked before the one retry cleared the challenge (ADR 0047,
+    /// ADR 0102; ticket #1065).
+    fn vendor_flagged_warning(&self, flag: &VendorFlag<'_>) -> RunWarning {
+        let lists_label = if flag.lists.is_empty() {
+            "filter lists".to_owned()
+        } else {
+            flag.lists.join(", ")
+        };
+        let target = self.domain.unwrap_or(self.url);
+        let mut details = serde_json::Map::new();
+        details.insert("vendor".to_owned(), json!(flag.vendor));
+        if let Some(domain) = self.domain {
+            details.insert("domain".to_owned(), json!(domain));
+        }
+        details.insert("url".to_owned(), json!(self.url));
+        details.insert("block_cause".to_owned(), json!(flag.block.cause.as_str()));
+        details.insert("block_rule".to_owned(), json!(flag.block.rule));
+        details.insert("lists".to_owned(), json!(flag.lists));
+        details.insert(
+            "blocked_requests".to_owned(),
+            Value::Array(flag.blocked_request_values()),
+        );
+        RunWarning {
+            code: FILTER_VENDOR_FLAGGED.to_owned(),
+            message: format!(
+                "Filter lists ({lists_label}) blocked a request of a {} ({}) on {target}; retrying with blocking off cleared it and learned blocking off for this domain. Report {} so it can be added to the never-block list.",
+                flag.block.cause.as_str(),
+                flag.vendor,
+                flag.vendor,
+            ),
+            sessions: vec![self.session.0.clone()],
+            folder: None,
+            path: None,
+            details: Some(details),
+        }
+    }
+
     fn entry(&self, reason: &str) -> Value {
         json!({
             "action": BLOCKING_OFF,
@@ -591,5 +798,159 @@ impl Loaded<'_> {
             "domain": self.domain,
             "reason": reason,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use goodfetch_clean_up_rules::list::List;
+    use goodfetch_protocol::block::BlockCause;
+    use goodfetch_protocol::run::warning::FILTER_VENDOR_FLAGGED;
+
+    use super::*;
+    use crate::interception::ListBlockedRequest;
+
+    #[test]
+    fn passed_requires_no_block_and_ok_page_check_for_challenge_retry() {
+        let challenge = Block {
+            cause: BlockCause::Challenge,
+            rule: "interstitial_challenge",
+        };
+        let ip_block = Block {
+            cause: BlockCause::IpBlock,
+            rule: "cloudflare_block",
+        };
+
+        assert!(passed(&Ok(()), None));
+        assert!(
+            !passed(&Ok(()), Some(&challenge)),
+            "still-challenged document did not clear"
+        );
+        assert!(
+            !passed(&Ok(()), Some(&ip_block)),
+            "a non-challenge Block cause must not count as cleared or learn blocking off"
+        );
+        let page_check_err = CallError::new(&PAGE_CHECK_FAILED, "page check failed", &json!({}));
+        assert!(!passed(&Err(page_check_err), None));
+    }
+
+    #[test]
+    fn flagged_vendor_prefers_classifier_then_third_party_domain_then_first_party_domain() {
+        let third_party = vec![
+            ListBlockedRequest {
+                seq: 1,
+                url: Arc::from("https://shop.example/js/tracker.js"),
+                list: List::Trackers,
+            },
+            ListBlockedRequest {
+                seq: 2,
+                url: Arc::from("https://cdn.bot-vendor.test/challenge.js"),
+                list: List::Trackers,
+            },
+        ];
+        assert_eq!(
+            flagged_vendor(
+                Some("Cloudflare"),
+                Some("shop.example"),
+                &third_party,
+                "cloudflare_challenge",
+            ),
+            "Cloudflare"
+        );
+        assert_eq!(
+            flagged_vendor(
+                None,
+                Some("shop.example"),
+                &third_party,
+                "interstitial_challenge",
+            ),
+            "bot-vendor.test"
+        );
+
+        let first_party_only = vec![ListBlockedRequest {
+            seq: 1,
+            url: Arc::from("http://clean-up.test:41234/js/fingerprint2.min.js"),
+            list: List::Trackers,
+        }];
+        assert_eq!(
+            flagged_vendor(
+                None,
+                Some("clean-up.test"),
+                &first_party_only,
+                "interstitial_challenge",
+            ),
+            "clean-up.test"
+        );
+        assert_eq!(
+            flagged_vendor(None, None, &[], "interstitial_challenge"),
+            "interstitial_challenge"
+        );
+    }
+
+    #[test]
+    fn vendor_flagged_provenance_and_run_warning_name_vendor_lists_and_requests() {
+        let page_id = PageId("p-1".to_owned());
+        let session_id = SessionId("s-1".to_owned());
+        let block = Block {
+            cause: BlockCause::Challenge,
+            rule: "cloudflare_challenge",
+        };
+        let blocked_requests = vec![
+            ListBlockedRequest {
+                seq: 1,
+                url: Arc::from("https://challenges.cloudflare.com/turnstile/v0/api.js"),
+                list: List::Trackers,
+            },
+            ListBlockedRequest {
+                seq: 2,
+                url: Arc::from("https://challenges.cloudflare.com/turnstile/v0/check.js"),
+                list: List::Ads,
+            },
+        ];
+        let loaded = Loaded {
+            page_id: &page_id,
+            loader_id: "loader-2",
+            session: &session_id,
+            url: "https://shop.example/checkout",
+            domain: Some("shop.example"),
+        };
+        let flag = VendorFlag::new("Cloudflare", &block, &blocked_requests);
+
+        let entry = loaded.vendor_flagged(&flag);
+        assert_eq!(entry["action"], json!(FILTER_VENDOR_FLAGGED));
+        assert_eq!(entry["page_id"], json!("p-1"));
+        assert_eq!(entry["loader_id"], json!("loader-2"));
+        assert_eq!(entry["session_id"], json!("s-1"));
+        assert_eq!(entry["url"], json!("https://shop.example/checkout"));
+        assert_eq!(entry["domain"], json!("shop.example"));
+        assert_eq!(entry["vendor"], json!("Cloudflare"));
+        assert_eq!(
+            entry["block"],
+            json!({ "cause": "challenge", "rule": "cloudflare_challenge" })
+        );
+        assert_eq!(entry["lists"], json!(["ads", "trackers"]));
+        assert_eq!(
+            entry["blocked_requests"],
+            json!([
+                { "url": "https://challenges.cloudflare.com/turnstile/v0/api.js", "list": "trackers" },
+                { "url": "https://challenges.cloudflare.com/turnstile/v0/check.js", "list": "ads" },
+            ])
+        );
+
+        let warning = loaded.vendor_flagged_warning(&flag);
+        assert_eq!(warning.code, FILTER_VENDOR_FLAGGED);
+        assert_eq!(warning.sessions, vec!["s-1"]);
+        assert!(warning.message.contains("Cloudflare"));
+        let details = warning.details.expect("structured details present");
+        assert_eq!(details.get("vendor"), Some(&json!("Cloudflare")));
+        assert_eq!(details.get("domain"), Some(&json!("shop.example")));
+        assert_eq!(details.get("block_cause"), Some(&json!("challenge")));
+        assert_eq!(
+            details.get("block_rule"),
+            Some(&json!("cloudflare_challenge"))
+        );
+        assert_eq!(details.get("lists"), Some(&json!(["ads", "trackers"])));
     }
 }

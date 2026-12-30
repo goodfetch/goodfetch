@@ -43,9 +43,15 @@ pub(super) fn with_upload_handlers(contribution: Contribution, pages: &Pages) ->
         .with_handler(Handler::new(
             &FILE_CHOOSER_SET_FILES,
             move |params: FileChooserSetFilesParams, context: CallContext| {
+                let arrival_epoch = params
+                    .file_chooser_id
+                    .page_id()
+                    .map_or(0, |page_id| choosing.locator_handler_epoch(&page_id));
                 let pages = choosing.clone();
                 in_call((FILE_CHOOSER_SET_FILES.name, context.form()), async move {
-                    pages.file_chooser_set_files(params, &context).await
+                    pages
+                        .file_chooser_set_files(params, arrival_epoch, &context)
+                        .await
                 })
             },
         ))
@@ -71,6 +77,7 @@ impl Pages {
     pub(super) async fn set_input_files(
         &self,
         params: SetInputFilesParams,
+        arrival_epoch: u64,
         context: &CallContext,
     ) -> Result<Acted, CallError> {
         let (page, _spent) = self
@@ -96,6 +103,7 @@ impl Pages {
                 params.locator,
                 Ok(Action::SetInputFiles(staged.paths().to_vec())),
                 params.force,
+                arrival_epoch,
                 context,
             )
             .await;
@@ -117,6 +125,7 @@ impl Pages {
     async fn file_chooser_set_files(
         &self,
         params: FileChooserSetFilesParams,
+        arrival_epoch: u64,
         context: &CallContext,
     ) -> Result<Acted, CallError> {
         let Some(page_id) = params.file_chooser_id.page_id() else {
@@ -171,7 +180,7 @@ impl Pages {
         let set = page
             .life
             .call(PageEvent::Gesture, async {
-                let _turn = page.owner.turn().await?;
+                let _turn = page.owner.turn_at(arrival_epoch).await?;
                 let Some(chooser) = page.owner.take_file_chooser(&params.file_chooser_id) else {
                     return Err(CallError::protocol(
                         ProtocolFailure::InvalidParams,

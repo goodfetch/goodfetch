@@ -304,6 +304,9 @@ fn page_context_with_options(
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_watermark: AtomicU64::new(0),
+        document_list_blocks: Mutex::new(crate::interception::DocumentListBlocks::new()),
+        has_document_list_blocks: AtomicBool::new(false),
+        reset_generation: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
@@ -315,7 +318,7 @@ fn page_context_with_options(
         discovery: Mutex::new(None),
         caching,
         pending_cache: Mutex::new(None),
-        wall_refetch_domain: Mutex::new(None),
+        wall_refetch: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
         fetch_wanted: AtomicBool::new(true),
@@ -326,6 +329,7 @@ fn page_context_with_options(
             frames: Vec::new(),
         }),
         suppress_favicon,
+        no_cache_store: Arc::clone(&session.no_cache_store),
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
     });
@@ -806,6 +810,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let (served, ()) = tokio::join!(
             h.context.serve(&held_serve, head.clone(), &SHIFT_JIS),
@@ -837,6 +842,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let taken_body = Taken::Body {
             status: 200,
@@ -856,6 +862,7 @@ fn fulfilled_paths_stage_wire_bytes_for_cache_revalidation_and_route_fetch() {
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let taken_nothing = Taken::Nothing(Some(StagedBody::Whole(Bytes::from_static(&SHIFT_JIS))));
         tokio::join!(
@@ -917,6 +924,7 @@ fn answered_from_store_short_body_stages_cut_and_raises_response_truncated() {
             stale: None,
             navigation: true,
             scope: EntryScope::default(),
+            no_cache_store: false,
         };
         tokio::join!(
             h.context.stored_or_sent_on(&paused, Some(storing), None),
@@ -1062,7 +1070,7 @@ fn navigation_gate_receives_measured_answered_latency() {
             )
             .await;
             tokio::join!(
-                context.intercept(req),
+                context.intercept(req, false),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
 
@@ -1152,7 +1160,7 @@ fn navigation_gate_marks_own_document_once_and_skips_duplicate_sending() {
             )
             .await;
             tokio::join!(
-                context.intercept(first_req),
+                context.intercept(first_req, false),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
 
@@ -1165,7 +1173,7 @@ fn navigation_gate_marks_own_document_once_and_skips_duplicate_sending() {
             )
             .await;
             tokio::join!(
-                context.intercept(second_req),
+                context.intercept(second_req, false),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
         };
@@ -1231,6 +1239,7 @@ fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
                 overrides: Overrides::default(),
                 navigation: true,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut stage = Stage::Unanswered;
             let route_id = RouteId("route-1".to_owned());
@@ -1359,6 +1368,9 @@ fn clean_non_fetch_state(
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_watermark: AtomicU64::new(0),
+        document_list_blocks: Mutex::new(crate::interception::DocumentListBlocks::new()),
+        has_document_list_blocks: AtomicBool::new(false),
+        reset_generation: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
@@ -1370,7 +1382,7 @@ fn clean_non_fetch_state(
         discovery: Mutex::new(None),
         caching: None,
         pending_cache: Mutex::new(None),
-        wall_refetch_domain: Mutex::new(None),
+        wall_refetch: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
         fetch_wanted: AtomicBool::new(false),
@@ -1381,6 +1393,7 @@ fn clean_non_fetch_state(
             frames: deferred_frames,
         }),
         suppress_favicon: false,
+        no_cache_store: Arc::clone(&context.state.no_cache_store),
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
     })
@@ -1748,7 +1761,7 @@ async fn assert_favicon_suppressed(
         paused_subresource_params(req_id, net_id, "https://site.test/favicon.ico", rtype),
     )
     .await;
-    let intercept_fut = ctx.intercept(paused);
+    let intercept_fut = ctx.intercept(paused, false);
     let cdp_fut = async {
         let cmd = played.command().await;
         assert_eq!(cmd["method"], "Fetch.failRequest");
@@ -1766,7 +1779,7 @@ async fn assert_continued_params(
     params: Value,
 ) {
     let paused = send_paused(cdp, played, params).await;
-    let intercept_fut = ctx.intercept(paused);
+    let intercept_fut = ctx.intercept(paused, false);
     let cdp_fut = ack_command(played, "Fetch.continueRequest");
     tokio::join!(intercept_fut, cdp_fut);
 }
@@ -2047,7 +2060,7 @@ fn suppress_favicon_still_records_egress_refused_for_private_ip_favicon() {
                 assert_eq!(cmd["params"]["errorReason"], "BlockedByClient");
                 assert!(played.send(&[answer(&cmd, json!({}))]).await);
             };
-            tokio::join!(suppressed_ctx.intercept(paused), cdp_fut);
+            tokio::join!(suppressed_ctx.intercept(paused, false), cdp_fut);
 
             let net_events = network_failed_events(
                 "net-priv-fav",
@@ -2156,7 +2169,7 @@ fn suppress_favicon_lets_user_route_fulfill_win() {
                         .is_ok()
                 );
             };
-            tokio::join!(suppressed_ctx.intercept(paused), handler_and_cdp);
+            tokio::join!(suppressed_ctx.intercept(paused, false), handler_and_cdp);
         };
 
         tokio::select! {
@@ -2324,7 +2337,7 @@ fn suppress_favicon_lets_user_route_fetch_win() {
                 )
                 .await;
             };
-            tokio::join!(suppressed_ctx.intercept(paused), handler_and_cdp);
+            tokio::join!(suppressed_ctx.intercept(paused, false), handler_and_cdp);
         };
 
         tokio::select! {
@@ -2400,7 +2413,7 @@ fn runtime_approved_source_domain_triggers_source_persistence() {
 
             let intercept_done = tokio::sync::Notify::new();
             let intercept_fut = async {
-                ctx.intercept(paused).await;
+                ctx.intercept(paused, false).await;
                 intercept_done.notify_one();
             };
             let approve_and_ack = async {
@@ -2667,6 +2680,7 @@ fn read_document_records_whole_and_charset_cut_responses_without_caching_cuts() 
             stale: None,
             navigation: true,
             scope: EntryScope::default(),
+            no_cache_store: false,
         };
 
         let run_case = async {
@@ -2947,6 +2961,7 @@ fn verify_charset_body_passes_expected_and_withholds_fulfill_cache_and_recording
             stale: None,
             navigation: true,
             scope: EntryScope::default(),
+            no_cache_store: false,
         };
 
         let run_case = async {
@@ -3096,7 +3111,7 @@ fn request_stage_navigation_guard_aborts_abandoned_and_superseded_charset_verifi
                 paused_request_params("f-r1", "n-redir", "https://site.test/hop1"),
             )
             .await;
-            tokio::join!(ctx.intercept(hop1_req), async {
+            tokio::join!(ctx.intercept(hop1_req, false), async {
                 let cmd = played.command().await;
                 assert_eq!(cmd["method"], "Fetch.continueRequest");
                 played.send(&[replay::answer(&cmd, json!({}))]).await;
@@ -3145,7 +3160,7 @@ fn request_stage_navigation_guard_aborts_abandoned_and_superseded_charset_verifi
                 }),
             )
             .await;
-            tokio::join!(ctx.intercept(hop2_req), async {
+            tokio::join!(ctx.intercept(hop2_req, false), async {
                 let cmd = played.command().await;
                 assert_eq!(cmd["method"], "Fetch.continueRequest");
                 played.send(&[replay::answer(&cmd, json!({}))]).await;
@@ -3201,7 +3216,7 @@ fn request_stage_navigation_guard_aborts_abandoned_and_superseded_charset_verifi
                 paused_request_params("f-old", "n-old", "https://site.test/old"),
             )
             .await;
-            tokio::join!(ctx.intercept(old_req), async {
+            tokio::join!(ctx.intercept(old_req, false), async {
                 let cmd = played.command().await;
                 assert_eq!(cmd["method"], "Fetch.continueRequest");
                 played.send(&[replay::answer(&cmd, json!({}))]).await;
@@ -3521,7 +3536,7 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                 )
                 .await;
                 tokio::join!(
-                    context.intercept(req1),
+                    context.intercept(req1, false),
                     expect_fail_request(&mut played, "Failed"),
                 );
                 assert!(
@@ -3565,7 +3580,7 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                 )
                 .await;
                 tokio::join!(
-                    context.intercept(req_direct),
+                    context.intercept(req_direct, false),
                     ack_command(&mut played, "Fetch.continueRequest"),
                 );
 
@@ -3582,7 +3597,7 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                 )
                 .await;
                 tokio::join!(
-                    context.intercept(req_redirect),
+                    context.intercept(req_redirect, false),
                     expect_fail_request(&mut played, "Failed"),
                 );
                 assert!(
@@ -3736,7 +3751,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
             )
             .await;
             tokio::join!(
-                context.intercept(hop1),
+                context.intercept(hop1, false),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
             assert!(
@@ -3755,7 +3770,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
             )
             .await;
             tokio::join!(
-                context.intercept(hop2),
+                context.intercept(hop2, false),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
             assert!(
@@ -3777,7 +3792,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
             )
             .await;
             tokio::join!(
-                context.intercept(hop3),
+                context.intercept(hop3, false),
                 expect_fail_request(&mut played, "Failed"),
             );
             assert!(
@@ -3822,7 +3837,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
             )
             .await;
             tokio::join!(
-                context.intercept(hop_init),
+                context.intercept(hop_init, false),
                 expect_fail_request(&mut played, "Failed"),
             );
             assert!(
@@ -3970,7 +3985,7 @@ fn proxy_permit_waiting_navigation_leaves_failure_and_cancellation_through_inter
                 )
                 .await;
                 tokio::join!(
-                    context.intercept(req1),
+                    context.intercept(req1, false),
                     expect_fail_request(&mut played, "Failed"),
                 );
                 let left = lock(&context.state.failure)
@@ -4011,7 +4026,7 @@ fn proxy_permit_waiting_navigation_leaves_failure_and_cancellation_through_inter
                 )
                 .await;
                 tokio::join!(
-                    context.intercept(req2),
+                    context.intercept(req2, false),
                     expect_fail_request(&mut played, "Failed"),
                 );
                 let cancelled = lock(&context.state.failure)
@@ -4127,6 +4142,9 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             navigation_observations: Mutex::new(std::collections::VecDeque::new()),
             lists_blocked: AtomicU64::new(0),
             lists_blocked_watermark: AtomicU64::new(0),
+            document_list_blocks: Mutex::new(crate::interception::DocumentListBlocks::new()),
+            has_document_list_blocks: AtomicBool::new(false),
+            reset_generation: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
             removed_fields: StaticAtomicU16::new(0),
             learned: Arc::new(Learned::default()),
@@ -4138,7 +4156,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             discovery: Mutex::new(None),
             caching: None,
             pending_cache: Mutex::new(None),
-            wall_refetch_domain: Mutex::new(None),
+            wall_refetch: Mutex::new(None),
             set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
             blocks: Arc::new(crate::blocks::NoBlocks),
             fetch_wanted: AtomicBool::new(true),
@@ -4149,6 +4167,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
                 frames: Vec::new(),
             }),
             suppress_favicon: false,
+            no_cache_store: Arc::clone(&base_ctx.state.no_cache_store),
             closed: tokio_util::sync::CancellationToken::new(),
             routed: Arc::new(watch::Sender::new(0)),
         });
@@ -4190,7 +4209,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
                 "proxied ServiceWorker request must wait even when gate() is None"
             );
             tokio::join!(
-                sw_context.intercept(paused),
+                sw_context.intercept(paused, false),
                 expect_fail_request(&mut sw_played, "Failed"),
             );
             let carried_err = lock(&page_state.failure)
@@ -4302,7 +4321,7 @@ fn proxy_permit_sent_on_continue_request_error_releases_permits() {
                         .await
                 );
             };
-            tokio::join!(context.intercept(paused), reject_continue);
+            tokio::join!(context.intercept(paused, false), reject_continue);
 
             assert_eq!(
                 site_permits_issued.load(std::sync::atomic::Ordering::SeqCst),
@@ -4401,6 +4420,9 @@ fn build_sw_carried_fixture(
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_watermark: AtomicU64::new(0),
+        document_list_blocks: Mutex::new(crate::interception::DocumentListBlocks::new()),
+        has_document_list_blocks: AtomicBool::new(false),
+        reset_generation: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
         removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
@@ -4412,7 +4434,7 @@ fn build_sw_carried_fixture(
         discovery: Mutex::new(None),
         caching: None,
         pending_cache: Mutex::new(None),
-        wall_refetch_domain: Mutex::new(None),
+        wall_refetch: Mutex::new(None),
         set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
         fetch_wanted: AtomicBool::new(true),
@@ -4423,6 +4445,7 @@ fn build_sw_carried_fixture(
             frames: Vec::new(),
         }),
         suppress_favicon: false,
+        no_cache_store: Arc::clone(&base_ctx.state.no_cache_store),
         closed: tokio_util::sync::CancellationToken::new(),
         routed: Arc::new(watch::Sender::new(0)),
     });
@@ -4578,7 +4601,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
                 paused_sw_redirect_params("req-o1", "net-o1", "http://direct.test/r", None),
             )
             .await;
-            tokio::join!(fx_open.sw_context.intercept(hop1_req), async {
+            tokio::join!(fx_open.sw_context.intercept(hop1_req, false), async {
                 let cmd = fx_open.sw_played.command().await;
                 assert_eq!(cmd["method"], "Fetch.continueRequest", "{cmd}");
                 assert_eq!(cmd["params"]["interceptResponse"], json!(true), "{cmd}");
@@ -4612,7 +4635,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             )
             .await;
             tokio::join!(
-                fx_open.sw_context.intercept(hop2_req),
+                fx_open.sw_context.intercept(hop2_req, false),
                 expect_fail_request(&mut fx_open.sw_played, "Failed"),
             );
             let err = lock(&fx_open.page_state.failure)
@@ -4685,7 +4708,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             )
             .await;
             tokio::join!(
-                fx_take.sw_context.intercept(h1_req),
+                fx_take.sw_context.intercept(h1_req, false),
                 ack_command(&mut fx_take.sw_played, "Fetch.continueRequest"),
             );
             // Hop 1 responds 302 -> releases Permit 1 immediately.
@@ -4725,7 +4748,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             )
             .await;
             tokio::join!(
-                fx_take.sw_context.intercept(h2_req),
+                fx_take.sw_context.intercept(h2_req, false),
                 ack_command(&mut fx_take.sw_played, "Fetch.continueRequest"),
             );
             let h2_resp = send_paused(
@@ -4762,7 +4785,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             )
             .await;
             tokio::join!(
-                fx_take.sw_context.intercept(h3_req),
+                fx_take.sw_context.intercept(h3_req, false),
                 ack_command(&mut fx_take.sw_played, "Fetch.continueRequest"),
             );
             let h3_resp = send_paused(
@@ -4797,7 +4820,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             )
             .await;
             tokio::join!(
-                fx_take.sw_context.intercept(h4_manual),
+                fx_take.sw_context.intercept(h4_manual, false),
                 expect_fail_request(&mut fx_take.sw_played, "Failed"),
             );
             let manual_err = lock(&fx_take.page_state.failure)
@@ -4818,7 +4841,7 @@ fn proxy_permit_sw_carried_redirects_withhold_and_release() {
             )
             .await;
             tokio::join!(
-                fx_take.sw_context.intercept(h4_auto),
+                fx_take.sw_context.intercept(h4_auto, false),
                 expect_fail_request(&mut fx_take.sw_played, "Failed"),
             );
             let auto_err = lock(&fx_take.page_state.failure)
@@ -4918,7 +4941,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                 )
                 .await;
                 tokio::join!(
-                    fx.sw_context.intercept(err_req),
+                    fx.sw_context.intercept(err_req, false),
                     ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
                 );
                 let err_resp = send_paused(
@@ -4971,6 +4994,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     overrides: Overrides::default(),
                     navigation: false,
                     own_fetch: false,
+                    no_cache_store: false,
                 };
                 let mut stage = Stage::Unanswered;
                 let rf1_resp = send_paused(
@@ -5016,7 +5040,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     ),
                 )
                 .await;
-                tokio::join!(fx.sw_context.intercept(rf2_req), async {
+                tokio::join!(fx.sw_context.intercept(rf2_req, false), async {
                     let cmd = fx.sw_played.command().await;
                     assert_eq!(cmd["method"], "Fetch.continueRequest", "{cmd}");
                     assert_eq!(
@@ -5051,7 +5075,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                 )
                 .await;
                 tokio::join!(
-                    fx.sw_context.intercept(close_redir_req),
+                    fx.sw_context.intercept(close_redir_req, false),
                     ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
                 );
                 let close_redir_resp = send_paused(
@@ -5085,7 +5109,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                 )
                 .await;
                 tokio::join!(
-                    fx.sw_context.intercept(close_req),
+                    fx.sw_context.intercept(close_req, false),
                     ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
                 );
                 fx.sw_context.clear_on_close();
@@ -5109,7 +5133,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     ),
                 )
                 .await;
-                tokio::join!(fx.sw_context.intercept(stale_redir), async {
+                tokio::join!(fx.sw_context.intercept(stale_redir, false), async {
                     let cmd = fx.sw_played.command().await;
                     assert_eq!(cmd["method"], "Fetch.continueRequest", "{cmd}");
                     assert_ne!(
@@ -5156,7 +5180,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     )
                     .await;
                     tokio::join!(
-                        p_ctx.intercept(no_net),
+                        p_ctx.intercept(no_net, false),
                         expect_fail_request(&mut p_played, "Failed"),
                     );
                     let err = lock(&p_ctx.state.failure)
@@ -5333,6 +5357,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
                 overrides: Overrides::default(),
                 navigation: false,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut rw_stage = Stage::Unanswered;
             let ((rw_reply, _), ()) = tokio::join!(
@@ -5378,6 +5403,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
                 overrides: Overrides::default(),
                 navigation: false,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut f1_stage = Stage::Unanswered;
             let mut f1_headers = BTreeMap::new();
@@ -5414,7 +5440,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
             )
             .await;
             tokio::join!(
-                fx_open.sw_context.intercept(f2_req),
+                fx_open.sw_context.intercept(f2_req, false),
                 expect_fail_request(&mut fx_open.sw_played, "Failed"),
             );
             let f2_err = lock(&fx_open.page_state.failure)
@@ -5443,6 +5469,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
                 overrides: Overrides::default(),
                 navigation: false,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut manual_stage = Stage::Unanswered;
             let mut manual_headers = BTreeMap::new();
@@ -5479,7 +5506,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
             )
             .await;
             tokio::join!(
-                fx_open.sw_context.intercept(manual_next_req),
+                fx_open.sw_context.intercept(manual_next_req, false),
                 expect_fail_request(&mut fx_open.sw_played, "Failed"),
             );
             let manual_err = lock(&fx_open.page_state.failure)
@@ -5576,6 +5603,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
                 overrides: Overrides::default(),
                 navigation: false,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut ab_stage = Stage::Unanswered;
             drive_sw_act_fetch(
@@ -5641,6 +5669,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
                 overrides: Overrides::default(),
                 navigation: false,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut rf_stage = Stage::Unanswered;
             drive_sw_act_fetch(
@@ -5694,7 +5723,7 @@ fn proxy_permit_sw_carried_route_override_fulfill_and_abort() {
             )
             .await;
             tokio::join!(
-                fx_vfs.sw_context.intercept(rf_hop2),
+                fx_vfs.sw_context.intercept(rf_hop2, false),
                 expect_fail_request(&mut fx_vfs.sw_played, "Failed"),
             );
             let rf_err = lock(&fx_vfs.page_state.failure)
@@ -5803,6 +5832,7 @@ fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() 
                 overrides: Overrides::default(),
                 navigation: true,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut stage_dated = Stage::Unanswered;
             let (reply, routed) = ctx
@@ -5844,6 +5874,7 @@ fn routed_replay_navigation_preserves_recorded_and_fulfilled_observation_time() 
                 overrides: Overrides::default(),
                 navigation: true,
                 own_fetch: false,
+                no_cache_store: false,
             };
             let mut stage_undated = Stage::Unanswered;
             let (reply, _) = ctx
@@ -6005,6 +6036,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut cmd_redir = plain_continue(held_redir.paused.id().clone());
         let (served, ()) = tokio::join!(
@@ -6034,6 +6066,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut cmd_live = plain_continue(held_live.paused.id().clone());
         let (served, ()) = tokio::join!(
@@ -6062,6 +6095,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut cmd_stale = plain_continue(held_stale.paused.id().clone());
         let (served, ()) = tokio::join!(
@@ -6097,6 +6131,7 @@ fn served_from_cache_resets_observation_on_live_hop_after_cached_redirect() {
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut cmd_uncached = plain_continue(held_uncached.paused.id().clone());
         assert!(
@@ -6190,6 +6225,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut cmd_fresh = plain_continue(held_fresh.paused.id().clone());
         let state = Arc::clone(&h.context.state);
@@ -6264,6 +6300,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut stage_abort = Stage::Unanswered;
         let route_id = RouteId("route-abort".to_owned());
@@ -6299,6 +6336,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let pattern = crate::url_pattern::UrlPattern::glob("https://site.test/*")
             .expect("invariant: valid glob pattern");
@@ -6344,6 +6382,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let (hop2_res, ()) = tokio::join!(h.context.send_on(&held_refused_hop2, false), async {
             let fail = h.played.command().await;
@@ -6368,6 +6407,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let ((), ()) = tokio::join!(
             h.context
@@ -6432,6 +6472,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut cmd_dated = plain_continue(held_dated.paused.id().clone());
         let (served, ()) = tokio::join!(
@@ -6461,6 +6502,7 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             overrides: Overrides::default(),
             navigation: true,
             own_fetch: false,
+            no_cache_store: false,
         };
         let mut cmd_undated = plain_continue(held_undated.paused.id().clone());
         let (served, ()) = tokio::join!(
@@ -6485,6 +6527,3551 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
         assert_eq!(
             peek_observation(&replay_state, "n-rec-2"),
             NavigationObservation::Unknown
+        );
+
+        (h, ())
+    });
+}
+
+#[test]
+fn session_no_cache_store_shared_with_worker_and_gates_may_store() {
+    use goodfetch_engine::response_cache::{
+        CacheRequest, Capture, Capturing, Lookup, Partition, ResponseCache, ResponseSource,
+    };
+    use goodfetch_engine::settings::Values;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::response_cache::CacheMode;
+
+    use crate::cdp::ContinueRequest;
+    use crate::interception::{Interception, worker_page_state};
+
+    #[derive(Debug, Default)]
+    struct RecordedUrls(Mutex<Vec<(String, Vec<u8>)>>);
+
+    impl Capture for RecordedUrls {
+        fn capture(
+            &self,
+            request: CacheRequest,
+            _head: ResponseHead,
+            body: Bytes,
+            _truncated: bool,
+            _recorded_at: std::time::SystemTime,
+        ) -> Capturing<'_> {
+            lock(&self.0).push((request.url, body.to_vec()));
+            Box::pin(async { 1_u64 })
+        }
+
+        fn mark_truncated(&self, _sequence: u64) {}
+    }
+
+    let plain_continue = |id| ContinueRequest {
+        id,
+        url: None,
+        method: None,
+        post_data: None,
+        headers: None,
+        intercept_response: false,
+    };
+
+    runtime().block_on(async {
+        async fn answer_cookies(played: &mut Played) {
+            let cmd = played.command().await;
+            assert_eq!(cmd["method"], "Network.getCookies");
+            assert!(played.send(&[answer(&cmd, json!({ "cookies": [] }))]).await);
+        }
+
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let cache_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let cache = ResponseCache::of(
+            env.home().join("cache-no-store"),
+            None,
+            Arc::clone(&cache_owner),
+            goodfetch_counted_work::CountedWork::default(),
+        );
+        let caching = Caching::of(
+            ResponseSource::of(&cache, CacheMode::Revalidate),
+            "test",
+            live.run.identity.id().clone(),
+            live.run.identity.clock(),
+        )
+        .expect("revalidate caching enabled");
+
+        let interception = Interception::default();
+        let session = SessionInterception::new(
+            SessionId("s-warm".to_owned()),
+            None,
+            None,
+            false,
+            false,
+            Values::default(),
+        )
+        .with_caching(Some(Arc::clone(&caching)));
+
+        let policy =
+            Policy::new(&["*"], &[] as &[&str]).expect("invariant: `*` is a valid host pattern");
+        let blocking = Blocking {
+            never_block: Arc::new(NeverBlock::new()),
+            lists: None,
+            choices: goodfetch_clean_up_rules::matching::Choices::default(),
+            work: goodfetch_counted_work::CountedWork::default(),
+        };
+        let run = RunPowers::new(
+            live.run.identity.clone(),
+            live.run.state.clone(),
+            live.run.trace.clone(),
+            live.run.warnings.clone(),
+            live.run.keys.secrets().clone(),
+            live.run.governor.clone(),
+        );
+
+        let (page_driver, mut page_played, mut page_conn) = played_page();
+        let (worker_driver, mut worker_played, mut worker_conn) = played_page();
+        let page_cdp = CdpPage::of(&page_driver);
+        let worker_cdp = CdpPage::of(&worker_driver);
+
+        // Create both page and worker states BEFORE arming `suppress_cache_stores`.
+        let page_state = Arc::new(crate::interception::tests::state_of(&session, None));
+        let worker_state =
+            worker_page_state(&interception.shared, &session, &run, &policy, &blocking);
+
+        let page_id_cell = watch::Sender::new(PageId("page-warm".to_owned()));
+        let page_ctx = PageContext::new(
+            page_driver.clone(),
+            Sender::Page(page_id_cell.subscribe()),
+            Arc::clone(&page_state),
+            Answers::default(),
+            policy.clone(),
+            blocking.clone(),
+            Refusals::default(),
+            run.clone(),
+        );
+        let worker_ctx = PageContext::new(
+            worker_driver.clone(),
+            Sender::ServiceWorker {
+                session: SessionId("s-warm".to_owned()),
+                log: Arc::new(goodfetch_engine::run_trace::RequestLog::new(
+                    &live.run.trace,
+                )),
+                pending: Arc::default(),
+            },
+            Arc::clone(&worker_state),
+            Answers::default(),
+            policy.clone(),
+            blocking.clone(),
+            Refusals::default(),
+            run.clone(),
+        );
+
+        let run_case = async {
+            assert!(!page_state.cache_store_suppressed());
+            assert!(!worker_state.cache_store_suppressed());
+
+            // 1. Arm Session-level RAII guard: page, pre-existing worker, AND
+            //    late-attached worker all observe suppression active and skip
+            //    response-stage interception on `Source::Network`.
+            let guard = session.suppress_cache_stores();
+            let late_worker_state =
+                worker_page_state(&interception.shared, &session, &run, &policy, &blocking);
+            assert!(page_state.cache_store_suppressed());
+            assert!(worker_state.cache_store_suppressed());
+            assert!(late_worker_state.cache_store_suppressed());
+
+            let held_page = Held {
+                paused: send_paused(
+                    &page_cdp,
+                    &mut page_played,
+                    paused_request_params("r-warm-page", "n-warm-page", "https://site.test/warm"),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_page = plain_continue(held_page.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                page_ctx.served_from_cache(&held_page, &mut cmd_page),
+                answer_cookies(&mut page_played),
+            );
+            assert!(!served.unwrap());
+            assert!(
+                !cmd_page.intercept_response,
+                "page must not intercept response when no_cache_store is armed and not recording"
+            );
+            assert!(super::in_flight::tests::storing_is_empty(
+                &page_ctx.in_flight
+            ));
+
+            let held_worker = Held {
+                paused: send_paused(
+                    &worker_cdp,
+                    &mut worker_played,
+                    paused_subresource_params(
+                        "r-warm-sw",
+                        "n-warm-sw",
+                        "https://site.test/sw.js",
+                        "Other",
+                    ),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_worker = plain_continue(held_worker.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                worker_ctx.served_from_cache(&held_worker, &mut cmd_worker),
+                answer_cookies(&mut worker_played),
+            );
+            assert!(!served.unwrap());
+            assert!(
+                !cmd_worker.intercept_response,
+                "worker must share Session no_cache_store and skip response interception"
+            );
+            assert!(super::in_flight::tests::storing_is_empty(
+                &worker_ctx.in_flight
+            ));
+
+            // 2. Dropping the RAII guard restores normal cache interception for
+            //    both page and worker.
+            drop(guard);
+            assert!(!page_state.cache_store_suppressed());
+            assert!(!worker_state.cache_store_suppressed());
+            assert!(!late_worker_state.cache_store_suppressed());
+
+            let held_after_page = Held {
+                paused: send_paused(
+                    &page_cdp,
+                    &mut page_played,
+                    paused_request_params(
+                        "r-after-page",
+                        "n-after-page",
+                        "https://site.test/after",
+                    ),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_after_page = plain_continue(held_after_page.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                page_ctx.served_from_cache(&held_after_page, &mut cmd_after_page),
+                answer_cookies(&mut page_played),
+            );
+            assert!(!served.unwrap());
+            assert!(
+                cmd_after_page.intercept_response,
+                "page must resume cache response interception after guard drops"
+            );
+            assert!(super::in_flight::tests::has_storing(
+                &page_ctx.in_flight,
+                held_after_page.paused.id()
+            ));
+
+            let held_after_worker = Held {
+                paused: send_paused(
+                    &worker_cdp,
+                    &mut worker_played,
+                    paused_subresource_params(
+                        "r-after-sw",
+                        "n-after-sw",
+                        "https://site.test/sw-after.js",
+                        "Other",
+                    ),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_after_worker = plain_continue(held_after_worker.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                worker_ctx.served_from_cache(&held_after_worker, &mut cmd_after_worker),
+                answer_cookies(&mut worker_played),
+            );
+            assert!(!served.unwrap());
+            assert!(
+                cmd_after_worker.intercept_response,
+                "worker must resume cache response interception after guard drops"
+            );
+            assert!(super::in_flight::tests::has_storing(
+                &worker_ctx.in_flight,
+                held_after_worker.paused.id()
+            ));
+
+            // 3. Recording mode (`recording || !no_cache_store`): even while
+            //    `no_cache_store` is armed, response interception stays active
+            //    so responses are captured into the Response recording without
+            //    being written to the Response cache.
+            let captured = Arc::new(RecordedUrls::default());
+            let rec_caching = Caching::of(
+                ResponseSource::of(&cache, CacheMode::Revalidate)
+                    .capturing(Arc::clone(&captured) as Arc<dyn Capture>),
+                "test",
+                live.run.identity.id().clone(),
+                live.run.identity.clock(),
+            )
+            .expect("recording + revalidate caching enabled");
+            let rec_session = SessionInterception::new(
+                SessionId("s-warm-rec".to_owned()),
+                None,
+                None,
+                false,
+                false,
+                Values::default(),
+            )
+            .with_caching(Some(rec_caching));
+            let _rec_guard = rec_session.suppress_cache_stores();
+            let rec_state = Arc::new(crate::interception::tests::state_of(&rec_session, None));
+            let rec_page_id_cell = watch::Sender::new(PageId("page-warm-rec".to_owned()));
+            let rec_ctx = PageContext::new(
+                page_driver.clone(),
+                Sender::Page(rec_page_id_cell.subscribe()),
+                rec_state,
+                Answers::default(),
+                policy.clone(),
+                blocking.clone(),
+                Refusals::default(),
+                run.clone(),
+            );
+            let held_rec = Held {
+                paused: send_paused(
+                    &page_cdp,
+                    &mut page_played,
+                    paused_subresource_params(
+                        "r-rec-warm",
+                        "n-rec-warm",
+                        "https://site.test/warm-recorded",
+                        "Fetch",
+                    ),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_rec = plain_continue(held_rec.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                rec_ctx.served_from_cache(&held_rec, &mut cmd_rec),
+                answer_cookies(&mut page_played),
+            );
+            assert!(!served.unwrap());
+            assert!(
+                cmd_rec.intercept_response,
+                "recording must keep response interception active even when no_cache_store is set"
+            );
+            assert!(super::in_flight::tests::has_storing(
+                &rec_ctx.in_flight,
+                held_rec.paused.id()
+            ));
+
+            let paused_resp = send_paused(
+                &page_cdp,
+                &mut page_played,
+                paused_response_params(
+                    "r-rec-warm",
+                    "n-rec-warm",
+                    replay::FRAME,
+                    "https://site.test/warm-recorded",
+                    200,
+                    &[
+                        ("content-type", "text/plain"),
+                        ("cache-control", "public, max-age=3600"),
+                    ],
+                ),
+            )
+            .await;
+            tokio::join!(rec_ctx.responded(&paused_resp), async {
+                let get_body = page_played.command().await;
+                assert_eq!(get_body["method"], "Fetch.getResponseBody");
+                assert!(
+                    page_played
+                        .send(&[answer(
+                            &get_body,
+                            json!({
+                                "body": BASE64.encode(b"recorded-body"),
+                                "base64Encoded": true,
+                            }),
+                        )])
+                        .await
+                );
+                ack_command(&mut page_played, "Fetch.continueResponse").await;
+            });
+
+            assert_eq!(
+                lock(&captured.0).clone(),
+                vec![(
+                    "https://site.test/warm-recorded".to_owned(),
+                    b"recorded-body".to_vec(),
+                )],
+                "recording must still capture warm-up responses"
+            );
+            let check_req = CacheRequest::new(
+                "GET",
+                &"https://site.test/warm-recorded".parse().unwrap(),
+                &[],
+                Bytes::new(),
+            );
+            let lookup = cache
+                .lookup(
+                    &Partition {
+                        person: "test".to_owned(),
+                        ..Partition::default()
+                    },
+                    &check_req,
+                    live.run.identity.clock().wall(),
+                )
+                .await;
+            assert!(
+                matches!(lookup, Lookup::Miss),
+                "no_cache_store must keep recorded warm-up response out of ResponseCache"
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut page_conn => panic!("page connection ended before test"),
+            () = &mut worker_conn => panic!("worker connection ended before test"),
+        }
+        cache_owner.stop().await;
+        drop((
+            page_ctx,
+            worker_ctx,
+            page_cdp,
+            worker_cdp,
+            page_driver,
+            worker_driver,
+            live,
+        ));
+        tokio::join!(engine, page_conn, worker_conn);
+    });
+}
+
+#[test]
+fn no_cache_store_guards_use_refcount_for_overlapping_scopes() {
+    use goodfetch_engine::settings::Values;
+    use goodfetch_protocol::page::SessionId;
+
+    let session = SessionInterception::new(
+        SessionId("s-refcount".to_owned()),
+        None,
+        None,
+        false,
+        false,
+        Values::default(),
+    );
+    assert!(!crate::interception::tests::cache_store_suppressed(
+        &session
+    ));
+
+    let outer = session.suppress_cache_stores();
+    assert!(crate::interception::tests::cache_store_suppressed(&session));
+
+    let inner = session.suppress_cache_stores();
+    assert!(crate::interception::tests::cache_store_suppressed(&session));
+
+    // Dropping the outer guard first must NOT clobber the still-active inner guard.
+    drop(outer);
+    assert!(
+        crate::interception::tests::cache_store_suppressed(&session),
+        "dropping an outer NoCacheStoreGuard out of order must keep suppression armed while inner guard lives"
+    );
+
+    drop(inner);
+    assert!(
+        !crate::interception::tests::cache_store_suppressed(&session),
+        "dropping the last NoCacheStoreGuard must clear suppression"
+    );
+}
+
+#[derive(Debug, Default)]
+struct WarmUpRecordedUrls(Mutex<Vec<(String, Vec<u8>)>>);
+
+impl goodfetch_engine::response_cache::Capture for WarmUpRecordedUrls {
+    fn capture(
+        &self,
+        request: goodfetch_engine::response_cache::CacheRequest,
+        _head: ResponseHead,
+        body: Bytes,
+        _truncated: bool,
+        _recorded_at: std::time::SystemTime,
+    ) -> goodfetch_engine::response_cache::Capturing<'_> {
+        lock(&self.0).push((request.url, body.to_vec()));
+        Box::pin(async { 1_u64 })
+    }
+
+    fn mark_truncated(&self, _sequence: u64) {}
+}
+
+struct WarmUpWorkerFixture {
+    interception: crate::interception::Interception,
+    policy: Policy,
+    blocking: Blocking,
+    run: RunPowers,
+    trace: goodfetch_engine::run_trace::RunTrace,
+}
+
+impl WarmUpWorkerFixture {
+    fn new(live: &LiveRun) -> Self {
+        Self {
+            interception: crate::interception::Interception::default(),
+            policy: Policy::new(&["*"], &[] as &[&str])
+                .expect("invariant: `*` is a valid host pattern"),
+            blocking: Blocking {
+                never_block: Arc::new(NeverBlock::new()),
+                lists: None,
+                choices: goodfetch_clean_up_rules::matching::Choices::default(),
+                work: goodfetch_counted_work::CountedWork::default(),
+            },
+            run: RunPowers::new(
+                live.run.identity.clone(),
+                live.run.state.clone(),
+                live.run.trace.clone(),
+                live.run.warnings.clone(),
+                live.run.keys.secrets().clone(),
+                live.run.governor.clone(),
+            ),
+            trace: live.run.trace.clone(),
+        }
+    }
+
+    fn worker_context(
+        &self,
+        session_id: &str,
+        caching: Arc<Caching>,
+        driver: &PageDriver,
+    ) -> (SessionInterception, Arc<PageContext>) {
+        let session = SessionInterception::new(
+            goodfetch_protocol::page::SessionId(session_id.to_owned()),
+            None,
+            None,
+            false,
+            false,
+            goodfetch_engine::settings::Values::default(),
+        )
+        .with_caching(Some(caching));
+        let state = crate::interception::worker_page_state(
+            &self.interception.shared,
+            &session,
+            &self.run,
+            &self.policy,
+            &self.blocking,
+        );
+        let ctx = Arc::new(PageContext::new(
+            driver.clone(),
+            Sender::ServiceWorker {
+                session: goodfetch_protocol::page::SessionId(session_id.to_owned()),
+                log: Arc::new(goodfetch_engine::run_trace::RequestLog::new(&self.trace)),
+                pending: Arc::default(),
+            },
+            state,
+            Answers::default(),
+            self.policy.clone(),
+            self.blocking.clone(),
+            Refusals::default(),
+            self.run.clone(),
+        ));
+        (session, ctx)
+    }
+}
+
+#[test]
+fn in_flight_warm_up_worker_requests_never_leak_into_response_cache_after_guard_drop() {
+    use goodfetch_engine::response_cache::{
+        CacheRequest, Capture, Lookup, Partition, ResponseCache, ResponseSource,
+    };
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::response_cache::CacheMode;
+
+    use crate::cdp::ContinueRequest;
+
+    let plain_continue = |id| ContinueRequest {
+        id,
+        url: None,
+        method: None,
+        post_data: None,
+        headers: None,
+        intercept_response: false,
+    };
+
+    runtime().block_on(async {
+        async fn answer_cookies(played: &mut Played) {
+            let cmd = played.command().await;
+            assert_eq!(cmd["method"], "Network.getCookies");
+            assert!(played.send(&[answer(&cmd, json!({ "cookies": [] }))]).await);
+        }
+
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let cache_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let cache = ResponseCache::of(
+            env.home().join("cache-b2-inflight"),
+            None,
+            Arc::clone(&cache_owner),
+            goodfetch_counted_work::CountedWork::default(),
+        );
+        let partition = Partition {
+            person: "test".to_owned(),
+            ..Partition::default()
+        };
+        let fixture = WarmUpWorkerFixture::new(&live);
+        let (worker_driver, mut worker_played, mut worker_conn) = played_page();
+        let worker_cdp = CdpPage::of(&worker_driver);
+
+        let run_case = async {
+            // 1. Recording mode: worker request starts while `NoCacheStoreGuard`
+            //    is armed, enters `storing` for recording, guard drops BEFORE
+            //    the 200 OK arrives -> response MUST still be recorded, MUST
+            //    NOT be written to ResponseCache.
+            let captured = Arc::new(WarmUpRecordedUrls::default());
+            let rec_caching = Caching::of(
+                ResponseSource::of(&cache, CacheMode::Revalidate)
+                    .capturing(Arc::clone(&captured) as Arc<dyn Capture>),
+                "test",
+                live.run.identity.id().clone(),
+                live.run.identity.clock(),
+            )
+            .expect("recording + revalidate caching enabled");
+            let (rec_session, rec_worker_ctx) =
+                fixture.worker_context("s-b2-rec", rec_caching, &worker_driver);
+
+            let rec_guard = rec_session.suppress_cache_stores();
+            let held_rec = Held {
+                paused: send_paused(
+                    &worker_cdp,
+                    &mut worker_played,
+                    paused_subresource_params(
+                        "r-b2-rec",
+                        "n-b2-rec",
+                        "https://site.test/sw-inflight-rec",
+                        "Fetch",
+                    ),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_rec = plain_continue(held_rec.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                rec_worker_ctx.served_from_cache(&held_rec, &mut cmd_rec),
+                answer_cookies(&mut worker_played),
+            );
+            assert!(!served.unwrap());
+            assert!(cmd_rec.intercept_response);
+            assert!(super::in_flight::tests::has_storing(
+                &rec_worker_ctx.in_flight,
+                held_rec.paused.id()
+            ));
+
+            // Warm-up finishes and drops its guard while the worker fetch is in flight.
+            drop(rec_guard);
+
+            let paused_rec_resp = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_response_params(
+                    "r-b2-rec",
+                    "n-b2-rec",
+                    replay::FRAME,
+                    "https://site.test/sw-inflight-rec",
+                    200,
+                    &[
+                        ("content-type", "text/plain"),
+                        ("cache-control", "public, max-age=3600"),
+                    ],
+                ),
+            )
+            .await;
+            tokio::join!(rec_worker_ctx.responded(&paused_rec_resp), async {
+                let get_body = worker_played.command().await;
+                assert_eq!(get_body["method"], "Fetch.getResponseBody");
+                assert!(
+                    worker_played
+                        .send(&[answer(
+                            &get_body,
+                            json!({
+                                "body": BASE64.encode(b"sw-inflight-warm-body"),
+                                "base64Encoded": true,
+                            }),
+                        )])
+                        .await
+                );
+                ack_command(&mut worker_played, "Fetch.continueResponse").await;
+            });
+
+            assert_eq!(
+                lock(&captured.0).clone(),
+                vec![(
+                    "https://site.test/sw-inflight-rec".to_owned(),
+                    b"sw-inflight-warm-body".to_vec(),
+                )],
+                "recording must still capture in-flight warm-up worker response"
+            );
+            let rec_check = CacheRequest::new(
+                "GET",
+                &"https://site.test/sw-inflight-rec".parse().unwrap(),
+                &[],
+                Bytes::new(),
+            );
+            let rec_lookup = cache
+                .lookup(&partition, &rec_check, live.run.identity.clock().wall())
+                .await;
+            assert!(
+                matches!(rec_lookup, Lookup::Miss),
+                "in-flight warm-up worker request must not write to ResponseCache after guard drops"
+            );
+
+            // 2. Plain CacheMode::Revalidate + pre-seeded stale entry: worker
+            //    request starts during warm-up and its 200 OK arrives after
+            //    guard drops -> must NOT inject conditional headers or write
+            //    the unjudged 200 OK body into ResponseCache.
+            let plain_caching = Caching::of(
+                ResponseSource::of(&cache, CacheMode::Revalidate),
+                "test",
+                live.run.identity.id().clone(),
+                live.run.identity.clock(),
+            )
+            .expect("revalidate caching enabled");
+            let stale_url = "https://site.test/sw-stale.js";
+            let stale_req = CacheRequest::new("GET", &stale_url.parse().unwrap(), &[], Bytes::new());
+            plain_caching
+                .store(
+                    &stale_req,
+                    &ResponseHead {
+                        status: 200,
+                        headers: vec![
+                            ("content-type".to_owned(), "application/javascript".to_owned()),
+                            ("cache-control".to_owned(), "public, max-age=0".to_owned()),
+                            ("etag".to_owned(), "\"v1\"".to_owned()),
+                        ],
+                    },
+                    Bytes::from_static(b"stale-v1"),
+                )
+                .await;
+            assert!(matches!(
+                cache
+                    .lookup(&partition, &stale_req, live.run.identity.clock().wall())
+                    .await,
+                Lookup::Stale(_)
+            ));
+
+            let (plain_session, plain_worker_ctx) =
+                fixture.worker_context("s-b2-plain", Arc::clone(&plain_caching), &worker_driver);
+
+            let stale_guard = plain_session.suppress_cache_stores();
+            let held_stale = Held {
+                paused: send_paused(
+                    &worker_cdp,
+                    &mut worker_played,
+                    paused_subresource_params("r-b2-stale", "n-b2-stale", stale_url, "Other"),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_stale = plain_continue(held_stale.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                plain_worker_ctx.served_from_cache(&held_stale, &mut cmd_stale),
+                answer_cookies(&mut worker_played),
+            );
+            assert!(!served.unwrap());
+            drop(stale_guard);
+
+            if cmd_stale.intercept_response {
+                let paused_stale_resp = send_paused(
+                    &worker_cdp,
+                    &mut worker_played,
+                    paused_response_params(
+                        "r-b2-stale",
+                        "n-b2-stale",
+                        replay::FRAME,
+                        stale_url,
+                        200,
+                        &[
+                            ("content-type", "application/javascript"),
+                            ("cache-control", "public, max-age=3600"),
+                            ("etag", "\"v2\""),
+                        ],
+                    ),
+                )
+                .await;
+                tokio::join!(plain_worker_ctx.responded(&paused_stale_resp), async {
+                    let get_body = worker_played.command().await;
+                    assert_eq!(get_body["method"], "Fetch.getResponseBody");
+                    assert!(
+                        worker_played
+                            .send(&[answer(
+                                &get_body,
+                                json!({
+                                    "body": BASE64.encode(b"unjudged-warm-v2"),
+                                    "base64Encoded": true,
+                                }),
+                            )])
+                            .await
+                    );
+                    ack_command(&mut worker_played, "Fetch.continueResponse").await;
+                });
+            }
+            assert!(
+                cmd_stale.headers.is_none() && !cmd_stale.intercept_response,
+                "stale warm-up request must not inject conditional revalidation headers or intercept response when not recording"
+            );
+            assert!(
+                matches!(
+                    cache
+                        .lookup(&partition, &stale_req, live.run.identity.clock().wall())
+                        .await,
+                    Lookup::Stale(_)
+                ),
+                "stale entry must remain stale and never be overwritten by unjudged warm-up 200 OK"
+            );
+
+            // 3. Defense-in-depth on `answered_from_store` for 304: if a stale
+            //    conditional request is in flight and `no_cache_store` is armed
+            //    before its 304 arrives, `caching.revalidated()` MUST be
+            //    suppressed so the unjudged 304 never freshens ResponseCache.
+            let stale_304_url = "https://site.test/sw-stale-304.js";
+            let stale_304_req =
+                CacheRequest::new("GET", &stale_304_url.parse().unwrap(), &[], Bytes::new());
+            plain_caching
+                .store(
+                    &stale_304_req,
+                    &ResponseHead {
+                        status: 200,
+                        headers: vec![
+                            ("content-type".to_owned(), "application/javascript".to_owned()),
+                            ("cache-control".to_owned(), "public, max-age=0".to_owned()),
+                            ("etag".to_owned(), "\"v1\"".to_owned()),
+                        ],
+                    },
+                    Bytes::from_static(b"stale-304-v1"),
+                )
+                .await;
+            let held_304 = Held {
+                paused: send_paused(
+                    &worker_cdp,
+                    &mut worker_played,
+                    paused_subresource_params("r-b2-304", "n-b2-304", stale_304_url, "Other"),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_304 = plain_continue(held_304.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                plain_worker_ctx.served_from_cache(&held_304, &mut cmd_304),
+                answer_cookies(&mut worker_played),
+            );
+            assert!(!served.unwrap());
+            assert!(cmd_304.intercept_response);
+
+            let guard_304 = plain_session.suppress_cache_stores();
+            let paused_304_resp = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_response_params(
+                    "r-b2-304",
+                    "n-b2-304",
+                    replay::FRAME,
+                    stale_304_url,
+                    304,
+                    &[
+                        ("cache-control", "public, max-age=3600"),
+                        ("etag", "\"v1\""),
+                    ],
+                ),
+            )
+            .await;
+            let mut method_seen = String::new();
+            tokio::join!(plain_worker_ctx.responded(&paused_304_resp), async {
+                let cmd = worker_played.command().await;
+                method_seen = cmd["method"].as_str().unwrap_or_default().to_owned();
+                assert!(worker_played.send(&[answer(&cmd, json!({}))]).await);
+            });
+            drop(guard_304);
+            assert_eq!(
+                method_seen, "Fetch.continueResponse",
+                "suppressed 304 must not revalidate and fulfill from cache"
+            );
+            assert!(
+                matches!(
+                    cache
+                        .lookup(&partition, &stale_304_req, live.run.identity.clock().wall())
+                        .await,
+                    Lookup::Stale(_)
+                ),
+                "suppressed 304 must not freshen stale entry in ResponseCache"
+            );
+
+            // 4. Snapshot before `.await`: a worker request entering
+            //    `served_from_cache` while `no_cache_store` is armed stays
+            //    suppressed even if the guard drops while awaiting cookies.
+            let mid_guard = plain_session.suppress_cache_stores();
+            let held_mid = Held {
+                paused: send_paused(
+                    &worker_cdp,
+                    &mut worker_played,
+                    paused_subresource_params(
+                        "r-b2-mid",
+                        "n-b2-mid",
+                        "https://site.test/sw-mid-await.js",
+                        "Other",
+                    ),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: false,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut cmd_mid = plain_continue(held_mid.paused.id().clone());
+            let (served, ()) = tokio::join!(
+                plain_worker_ctx.served_from_cache(&held_mid, &mut cmd_mid),
+                async {
+                    let cmd = worker_played.command().await;
+                    assert_eq!(cmd["method"], "Network.getCookies");
+                    drop(mid_guard);
+                    assert!(
+                        worker_played
+                            .send(&[answer(&cmd, json!({ "cookies": [] }))])
+                            .await
+                    );
+                }
+            );
+            assert!(!served.unwrap());
+            assert!(
+                !cmd_mid.intercept_response,
+                "request started while guard was armed must stay suppressed if guard drops mid-await"
+            );
+            assert!(super::in_flight::tests::storing_is_empty(
+                &plain_worker_ctx.in_flight
+            ));
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut worker_conn => panic!("worker connection ended before test"),
+        }
+        cache_owner.stop().await;
+        drop((worker_cdp, worker_driver, live));
+        tokio::join!(engine, worker_conn);
+    });
+}
+
+#[test]
+fn dispatch_paused_snapshots_no_cache_store_before_answering_and_step_five() {
+    use goodfetch_engine::response_cache::{
+        CacheRequest, Capture, Lookup, Partition, ResponseCache, ResponseSource,
+    };
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::response_cache::CacheMode;
+
+    runtime().block_on(async {
+        async fn answer_cookies_and_continue(played: &mut Played) -> Value {
+            let cookies_cmd = played.command().await;
+            assert_eq!(cookies_cmd["method"], "Network.getCookies");
+            assert!(
+                played
+                    .send(&[answer(&cookies_cmd, json!({ "cookies": [] }))])
+                    .await
+            );
+            let cont = played.command().await;
+            assert_eq!(cont["method"], "Fetch.continueRequest");
+            assert!(played.send(&[answer(&cont, json!({}))]).await);
+            cont
+        }
+
+        async fn answer_body_and_continue_response(played: &mut Played, body: &[u8]) {
+            let get_body = played.command().await;
+            assert_eq!(get_body["method"], "Fetch.getResponseBody");
+            assert!(
+                played
+                    .send(&[answer(
+                        &get_body,
+                        json!({
+                            "body": BASE64.encode(body),
+                            "base64Encoded": true,
+                        }),
+                    )])
+                    .await
+            );
+            ack_command(played, "Fetch.continueResponse").await;
+        }
+
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let cache_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let cache = ResponseCache::of(
+            env.home().join("cache-r5-b3-dispatch"),
+            None,
+            Arc::clone(&cache_owner),
+            goodfetch_counted_work::CountedWork::default(),
+        );
+        let partition = Partition {
+            person: "test".to_owned(),
+            ..Partition::default()
+        };
+        let fixture = WarmUpWorkerFixture::new(&live);
+        let (worker_driver, mut worker_played, mut worker_conn) = played_page();
+        let worker_cdp = CdpPage::of(&worker_driver);
+
+        let run_case = async {
+            // 1. Plain CacheMode::Revalidate: `dispatch_paused` queues
+            //    `context.intercept(paused)` in `Answering` while
+            //    `NoCacheStoreGuard` is armed, then the guard drops BEFORE
+            //    `answering.drain()` polls `intercept` (and before Step 5).
+            //    The queued warm-up SW request must stay suppressed: no
+            //    `interceptResponse: true`, no `storing` entry.
+            let plain_caching = Caching::of(
+                ResponseSource::of(&cache, CacheMode::Revalidate),
+                "test",
+                live.run.identity.id().clone(),
+                live.run.identity.clock(),
+            )
+            .expect("revalidate caching enabled");
+            let (plain_session, plain_worker_ctx) =
+                fixture.worker_context("s-r5-b3-plain", Arc::clone(&plain_caching), &worker_driver);
+            let mut answering = super::Answering::new(live.run.identity.clone());
+
+            let plain_guard = plain_session.suppress_cache_stores();
+            let queued_req = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_subresource_params(
+                    "r-r5-b3-plain",
+                    "n-r5-b3-plain",
+                    "https://site.test/sw-r5-b3-plain.js",
+                    "Other",
+                ),
+            )
+            .await;
+            plain_worker_ctx.dispatch_paused(queued_req, &mut answering);
+            // Drop guard BEFORE `answering` ever polls `intercept`!
+            drop(plain_guard);
+            let ((), plain_cont) = tokio::join!(
+                answering.drain(),
+                answer_cookies_and_continue(&mut worker_played),
+            );
+            assert_ne!(
+                plain_cont["params"]["interceptResponse"],
+                json!(true),
+                "warm-up SW request queued in dispatch_paused must stay suppressed after guard drops"
+            );
+            assert!(super::in_flight::tests::storing_is_empty(
+                &plain_worker_ctx.in_flight
+            ));
+
+            // 1b. Pre-seeded stale entry with the same dispatch_paused -> drop
+            //     -> drain ordering: must not inject conditional headers or
+            //     intercept response, and must leave the stale entry untouched.
+            let stale_url = "https://site.test/sw-r5-b3-stale.js";
+            let stale_req =
+                CacheRequest::new("GET", &stale_url.parse().unwrap(), &[], Bytes::new());
+            plain_caching
+                .store(
+                    &stale_req,
+                    &ResponseHead {
+                        status: 200,
+                        headers: vec![
+                            ("content-type".to_owned(), "application/javascript".to_owned()),
+                            ("cache-control".to_owned(), "public, max-age=0".to_owned()),
+                            ("etag".to_owned(), "\"stale-v1\"".to_owned()),
+                        ],
+                    },
+                    Bytes::from_static(b"stale-v1"),
+                )
+                .await;
+            let stale_guard = plain_session.suppress_cache_stores();
+            let queued_stale = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_subresource_params("r-r5-b3-stale", "n-r5-b3-stale", stale_url, "Other"),
+            )
+            .await;
+            plain_worker_ctx.dispatch_paused(queued_stale, &mut answering);
+            drop(stale_guard);
+            let ((), stale_cont) = tokio::join!(
+                answering.drain(),
+                answer_cookies_and_continue(&mut worker_played),
+            );
+            assert_ne!(
+                stale_cont["params"]["interceptResponse"],
+                json!(true),
+                "stale SW request queued during suppression must not intercept response after guard drops"
+            );
+            assert!(
+                stale_cont["params"]["headers"].is_null(),
+                "stale SW request queued during suppression must not inject conditional headers"
+            );
+            assert!(super::in_flight::tests::storing_is_empty(
+                &plain_worker_ctx.in_flight
+            ));
+
+            // 2. Recording + CacheMode::Revalidate: `dispatch_paused` queues
+            //    while guard is armed, guard drops BEFORE `answering.drain()`,
+            //    then 200 OK arrives -> must record into Response recording
+            //    AND must NOT write into ResponseCache.
+            let captured = Arc::new(WarmUpRecordedUrls::default());
+            let rec_caching = Caching::of(
+                ResponseSource::of(&cache, CacheMode::Revalidate)
+                    .capturing(Arc::clone(&captured) as Arc<dyn Capture>),
+                "test",
+                live.run.identity.id().clone(),
+                live.run.identity.clock(),
+            )
+            .expect("recording + revalidate caching enabled");
+            let (rec_session, rec_worker_ctx) =
+                fixture.worker_context("s-r5-b3-rec", rec_caching, &worker_driver);
+            let rec_url = "https://site.test/sw-r5-b3-rec.js";
+            let rec_guard = rec_session.suppress_cache_stores();
+            let recording_paused = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_subresource_params("r-r5-b3-rec", "n-r5-b3-rec", rec_url, "Fetch"),
+            )
+            .await;
+            rec_worker_ctx.dispatch_paused(recording_paused, &mut answering);
+            drop(rec_guard);
+            let ((), rec_cont) = tokio::join!(
+                answering.drain(),
+                answer_cookies_and_continue(&mut worker_played),
+            );
+            assert_eq!(
+                rec_cont["params"]["interceptResponse"],
+                json!(true),
+                "recording mode must still intercept response"
+            );
+            let paused_rec_resp = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_response_params(
+                    "r-r5-b3-rec",
+                    "n-r5-b3-rec",
+                    replay::FRAME,
+                    rec_url,
+                    200,
+                    &[
+                        ("content-type", "text/plain"),
+                        ("cache-control", "public, max-age=3600"),
+                    ],
+                ),
+            )
+            .await;
+            rec_worker_ctx.dispatch_paused(paused_rec_resp, &mut answering);
+            tokio::join!(
+                answering.drain(),
+                answer_body_and_continue_response(&mut worker_played, b"r5-b3-rec-body"),
+            );
+            assert_eq!(
+                lock(&captured.0).clone(),
+                vec![(rec_url.to_owned(), b"r5-b3-rec-body".to_vec())],
+                "recording must still capture queued warm-up SW response"
+            );
+            let rec_check = CacheRequest::new("GET", &rec_url.parse().unwrap(), &[], Bytes::new());
+            assert!(
+                matches!(
+                    cache
+                        .lookup(&partition, &rec_check, live.run.identity.clock().wall())
+                        .await,
+                    Lookup::Miss
+                ),
+                "queued warm-up SW response must not write into ResponseCache after guard drops"
+            );
+
+            // 3. Control: a request dispatched AFTER `NoCacheStoreGuard` drops
+            //    MUST still intercept and store into ResponseCache normally.
+            let post_url = "https://site.test/sw-r5-b3-post.js";
+            let post_req = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_subresource_params("r-r5-b3-post", "n-r5-b3-post", post_url, "Other"),
+            )
+            .await;
+            plain_worker_ctx.dispatch_paused(post_req, &mut answering);
+            let ((), post_cont) = tokio::join!(
+                answering.drain(),
+                answer_cookies_and_continue(&mut worker_played),
+            );
+            assert_eq!(post_cont["params"]["interceptResponse"], json!(true));
+            let post_resp = send_paused(
+                &worker_cdp,
+                &mut worker_played,
+                paused_response_params(
+                    "r-r5-b3-post",
+                    "n-r5-b3-post",
+                    replay::FRAME,
+                    post_url,
+                    200,
+                    &[
+                        ("content-type", "application/javascript"),
+                        ("cache-control", "public, max-age=3600"),
+                    ],
+                ),
+            )
+            .await;
+            plain_worker_ctx.dispatch_paused(post_resp, &mut answering);
+            tokio::join!(
+                answering.drain(),
+                answer_body_and_continue_response(&mut worker_played, b"post-warm-body"),
+            );
+            let post_check =
+                CacheRequest::new("GET", &post_url.parse().unwrap(), &[], Bytes::new());
+            assert!(
+                matches!(
+                    cache
+                        .lookup(&partition, &post_check, live.run.identity.clock().wall())
+                        .await,
+                    Lookup::Fresh(_)
+                ),
+                "post-warm-up SW response must store normally into ResponseCache"
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut worker_conn => panic!("worker connection ended before test"),
+        }
+        cache_owner.stop().await;
+        drop((worker_cdp, worker_driver, live));
+        tokio::join!(engine, worker_conn);
+    });
+}
+
+/// Cached/replayed main-frame navigations (`serve_with_observation` with
+/// `held.navigation == true`) clear the previous document's
+/// `document_list_blocks` while leaving `lists_blocked` monotonic, whereas
+/// cached subresources (`held.navigation == false`) preserve the current
+/// document's marks (Blocker #5; ADR 0047, ticket #1065).
+#[test]
+fn cached_main_frame_navigation_clears_document_list_blocks_while_subresource_keeps_them() {
+    use goodfetch_clean_up_rules::list::List;
+
+    with_harness(Map::new(), false, false, |mut h| async move {
+        let head = ResponseHead {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+        };
+
+        h.context.state.blocked_by_lists_with_origin(
+            "https://tracker.test/old.js",
+            List::Trackers,
+            &crate::interception::ListBlockOrigin::default(),
+        );
+        assert_eq!(h.context.state.document_list_blocks(None).len(), 1);
+        assert_eq!(
+            h.context
+                .state
+                .lists_blocked
+                .load(crate::sync::Ordering::Acquire),
+            1
+        );
+
+        // Serving a cached subresource does NOT clear the document's list blocks.
+        let held_subresource = Held {
+            paused: h
+                .paused(
+                    "f-sub",
+                    "n-sub",
+                    replay::FRAME,
+                    "https://site.test/sub.js",
+                    200,
+                    &[],
+                )
+                .await,
+            overrides: Overrides::default(),
+            navigation: false,
+            own_fetch: false,
+            no_cache_store: false,
+        };
+        let (served_sub, ()) = tokio::join!(
+            h.context.serve(&held_subresource, head.clone(), b"void 0;"),
+            ack_command(&mut h.played, "Fetch.fulfillRequest"),
+        );
+        assert!(served_sub);
+        assert_eq!(
+            h.context.state.document_list_blocks(None).len(),
+            1,
+            "cached subresource must not clear the document's Filter-list-blocked marks"
+        );
+
+        // Serving a cached/replayed 200 main-frame navigation starts pending
+        // tracking and clears prior document marks on commit while keeping
+        // page-lifetime `lists_blocked` monotonic.
+        let held_nav = Held {
+            paused: h
+                .paused(
+                    "f-nav",
+                    "n-nav",
+                    replay::FRAME,
+                    "https://site.test/next-page",
+                    200,
+                    &[],
+                )
+                .await,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+            no_cache_store: false,
+        };
+        let (served_nav, ()) = tokio::join!(
+            h.context
+                .serve(&held_nav, head, b"<html><body>Next</body></html>"),
+            ack_command(&mut h.played, "Fetch.fulfillRequest"),
+        );
+        assert!(served_nav);
+        h.context
+            .state
+            .commit_document_list_blocks("n-nav", "https://site.test/next-page");
+        assert!(
+            h.context.state.document_list_blocks(None).is_empty(),
+            "cached/replayed main-frame navigation must clear prior document_list_blocks on commit"
+        );
+        assert_eq!(
+            h.context
+                .state
+                .lists_blocked
+                .load(crate::sync::Ordering::Acquire),
+            1,
+            "lists_blocked must remain monotonic across cached main-frame navigations"
+        );
+
+        (h, ())
+    });
+}
+
+/// Non-committing main-frame navigations (`204 No Content`, `Page.downloadWillBegin`,
+/// and `Network.loadingFailed`) preserve the committed document's blocks,
+/// `top_document`, `in_flight.document`, and ADR 0047 cross-origin iframe
+/// `lists_off`, while a subsequent committing cached `200` navigation clears
+/// prior blocks and advances `top_document` without resetting `lists_blocked`
+/// (B1 + S8; ticket #1065).
+#[test]
+fn non_committing_204_download_and_aborted_nav_preserve_committed_document_state() {
+    use goodfetch_clean_up_rules::list::List;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-b1".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let events = cdp.paused_events(true);
+
+        let base = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        // Build a PageState with `lists_on: true` so `lists_off` exercises the
+        // ADR 0047 cross-origin iframe `top_document` check.
+        let state = Arc::new(PageState {
+            routes: Arc::default(),
+            session: Arc::clone(&base.state.session),
+            own_settings: base.state.own_settings.clone(),
+            failure: LeftFailure::default(),
+            session_failure: Arc::clone(&base.state.session_failure),
+            cosmetic: None,
+            engine_requests: base.state.engine_requests.clone(),
+            navigation: PendingNavigation::default(),
+            navigating: None,
+            files: Mutex::new(None),
+            own: Mutex::new(None),
+            lists_on: true,
+            filter_lists_off: AtomicBool::new(false),
+            lists_version: None,
+            scriptlets: None,
+            retrying: AtomicBool::new(false),
+            navigation_cache_hit: AtomicBool::new(false),
+            navigation_observations: Mutex::new(std::collections::VecDeque::new()),
+            lists_blocked: AtomicU64::new(0),
+            lists_blocked_watermark: AtomicU64::new(0),
+            document_list_blocks: Mutex::new(crate::interception::DocumentListBlocks::new()),
+            has_document_list_blocks: AtomicBool::new(false),
+            reset_generation: AtomicU64::new(0),
+            lists_blocked_wall: AtomicU64::new(0),
+            removed_fields: StaticAtomicU16::new(0),
+            learned: Arc::new(Learned::default()),
+            hook_blocked: Mutex::new(Vec::new()),
+            has_hook_blocks: AtomicBool::new(false),
+            on_document: None,
+            charset_refetch: None,
+            bodies: page_events.bodies(),
+            discovery: Mutex::new(None),
+            caching: None,
+            pending_cache: Mutex::new(None),
+            wall_refetch: Mutex::new(None),
+            set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+            blocks: Arc::new(crate::blocks::NoBlocks),
+            fetch_wanted: AtomicBool::new(true),
+            fetch_active: tokio::sync::OnceCell::from(()),
+            deferred_driver: Mutex::new(None),
+            deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+                fetch_enabled: true,
+                frames: Vec::new(),
+            }),
+            suppress_favicon: false,
+            no_cache_store: Arc::clone(&base.state.no_cache_store),
+            closed: tokio_util::sync::CancellationToken::new(),
+            routed: Arc::new(watch::Sender::new(0)),
+        });
+        let ctx = Arc::new(PageContext::new(
+            driver.clone(),
+            Sender::Page(cell.subscribe()),
+            Arc::clone(&state),
+            Answers::default(),
+            base.policy.clone(),
+            base.blocking.clone(),
+            Refusals::default(),
+            base.run.clone(),
+        ));
+        base.clear_on_close();
+        live.run.identity.spawn(Arc::clone(&ctx).dispatch(events));
+
+        let wait_doc = |expected: &'static str| {
+            let ctx = Arc::clone(&ctx);
+            async move {
+                for _ in 0..200 {
+                    if &*ctx.in_flight.document() == expected
+                        && &*crate::interception::lock(&ctx.state.document_list_blocks)
+                            .top_document()
+                            == expected
+                    {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                panic!(
+                    "timed out waiting for document={expected}; in_flight={}, top={}",
+                    ctx.in_flight.document(),
+                    crate::interception::lock(&ctx.state.document_list_blocks).top_document()
+                );
+            }
+        };
+
+        let run_case = async {
+            // 1. Commit D1 (`L1`, `https://clean-up.test/doc`), record 1 block,
+            //    and learn `clean-up.test` off.
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frame": {
+                                "id": replay::FRAME,
+                                "loaderId": "L1",
+                                "url": "https://clean-up.test/doc",
+                                "domainAndRegistry": "clean-up.test",
+                                "securityOrigin": "https://clean-up.test",
+                                "mimeType": "text/html",
+                                "adFrameStatus": { "adFrameType": "none" },
+                                "secureContextType": "Secure",
+                                "crossOriginIsolatedContextType": "NotIsolated",
+                                "gatedAPIFeatures": []
+                            },
+                            "type": "Navigation"
+                        }
+                    })])
+                    .await
+            );
+            wait_doc("https://clean-up.test/doc").await;
+            state.blocked_by_lists_with_origin(
+                "https://clean-up.test/js/adobe-analytics.js",
+                List::Trackers,
+                &crate::interception::ListBlockOrigin {
+                    network_id: Some("n-d1"),
+                    loader_id: Some("L1"),
+                    is_main_frame: true,
+                    ..crate::interception::ListBlockOrigin::default()
+                },
+            );
+            crate::interception::lock(&state.learned.local).insert("clean-up.test".to_owned());
+            state
+                .learned
+                .has_local
+                .store(true, crate::sync::Ordering::Release);
+            assert_eq!(state.document_list_blocks(None).len(), 1);
+            assert!(state.lists_off("https://clean-up-frame.test/frame", true));
+
+            // 2. Serve cached 204 main-frame nav -> D1 stays completely intact.
+            let paused_204 = PausedRequest::of(
+                serde_json::from_value(paused_response_params(
+                    "f-204",
+                    "L-204",
+                    replay::FRAME,
+                    "https://other.test/noop-204",
+                    204,
+                    &[],
+                ))
+                .expect("valid paused request"),
+            );
+            let held_204 = Held {
+                paused: paused_204,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let response_head_204 = ResponseHead {
+                status: 204,
+                headers: Vec::new(),
+            };
+            let (served_204, ()) = tokio::join!(
+                ctx.serve(&held_204, response_head_204, b""),
+                ack_command(&mut played, "Fetch.fulfillRequest"),
+            );
+            assert!(served_204);
+            assert_eq!(state.document_list_blocks(None).len(), 1);
+            assert_eq!(&*ctx.in_flight.document(), "https://clean-up.test/doc");
+            assert_eq!(
+                &*crate::interception::lock(&state.document_list_blocks).top_document(),
+                "https://clean-up.test/doc"
+            );
+            assert!(state.lists_off("https://clean-up-frame.test/frame", true));
+
+            // 3. Pending nav L2 turned into download via `Page.downloadWillBegin`
+            //    restores `in_flight.document` and keeps D1 intact.
+            ctx.in_flight.set_document("https://other.test/report.bin");
+            state.begin_navigation_list_blocks("https://other.test/report.bin", Some("L2"));
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.downloadWillBegin",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "guid": "dl-1",
+                            "url": "https://other.test/report.bin",
+                            "suggestedFilename": "report.bin"
+                        }
+                    })])
+                    .await
+            );
+            wait_doc("https://clean-up.test/doc").await;
+            assert_eq!(state.document_list_blocks(None).len(), 1);
+            assert!(state.lists_off("https://clean-up-frame.test/frame", true));
+
+            // 4. Pending nav L2b aborted via `Network.loadingFailed(Document)`
+            //    restores `in_flight.document` and keeps D1 intact.
+            ctx.in_flight.set_document("https://other.test/aborted");
+            state.begin_navigation_list_blocks("https://other.test/aborted", Some("L2b"));
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Network.loadingFailed",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "requestId": "L2b",
+                            "timestamp": 2.0,
+                            "type": "Document",
+                            "errorText": "net::ERR_ABORTED"
+                        }
+                    })])
+                    .await
+            );
+            wait_doc("https://clean-up.test/doc").await;
+            assert_eq!(state.document_list_blocks(None).len(), 1);
+            assert!(state.lists_off("https://clean-up-frame.test/frame", true));
+
+            // 5. Serve cached 200 main-frame nav L3 + `Page.frameNavigated(L3)`
+            //    clears D1's blocks and advances top_document while keeping
+            //    `lists_blocked` monotonic.
+            let paused_200 = PausedRequest::of(
+                serde_json::from_value(paused_response_params(
+                    "f-200",
+                    "L3",
+                    replay::FRAME,
+                    "https://other.test/next-page",
+                    200,
+                    &[("content-type", "text/html")],
+                ))
+                .expect("valid paused request"),
+            );
+            let held_200 = Held {
+                paused: paused_200,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let response_head_200 = ResponseHead {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+            };
+            let (served_200, ()) = tokio::join!(
+                ctx.serve(
+                    &held_200,
+                    response_head_200,
+                    b"<html><body>Next</body></html>"
+                ),
+                ack_command(&mut played, "Fetch.fulfillRequest"),
+            );
+            assert!(served_200);
+            // Still committed to D1 until FrameNavigated commits L3.
+            assert_eq!(state.document_list_blocks(None).len(), 1);
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frame": {
+                                "id": replay::FRAME,
+                                "loaderId": "L3",
+                                "url": "https://other.test/next-page",
+                                "domainAndRegistry": "other.test",
+                                "securityOrigin": "https://other.test",
+                                "mimeType": "text/html",
+                                "adFrameStatus": { "adFrameType": "none" },
+                                "secureContextType": "Secure",
+                                "crossOriginIsolatedContextType": "NotIsolated",
+                                "gatedAPIFeatures": []
+                            },
+                            "type": "Navigation"
+                        }
+                    })])
+                    .await
+            );
+            wait_doc("https://other.test/next-page").await;
+            assert_eq!(state.document_list_blocks(None), Vec::new());
+            assert!(!state.lists_off("https://clean-up-frame.test/frame", true));
+            assert_eq!(state.lists_blocked.load(crate::sync::Ordering::Acquire), 1);
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(played);
+        drop(ctx);
+        drop(base);
+        drop(page_events);
+        drop(driver);
+        drop(live);
+        tokio::join!(engine, connection);
+    });
+}
+
+fn assert_redirect_hop2_restored_d1(ctx: &PageContext, state: &PageState, loader_id: &str) {
+    assert_eq!(
+        &*ctx.page_document(),
+        "https://clean-up.test/doc",
+        "in_flight.document must be restored to D1 after {loader_id}"
+    );
+    assert_eq!(
+        state.cancel_pending_navigation_list_blocks(Some(loader_id)),
+        super::CancelOutcome::NotMatched,
+        "pending navigation {loader_id} must already be cleared"
+    );
+    assert_eq!(
+        state.document_list_blocks(None).len(),
+        1,
+        "D1's committed block must remain intact after {loader_id}"
+    );
+    assert!(
+        !state.lists_off(&ctx.page_document(), true),
+        "D1's no-referrer subresources must not inherit other.test's lists_off after {loader_id}"
+    );
+}
+
+async fn assert_route_fulfill_restores_d1(
+    ctx: &PageContext,
+    state: &PageState,
+    played: &mut Played,
+    route_id: &RouteId,
+    loader: &str,
+    status: u16,
+) {
+    ctx.in_flight.set_document("https://other.test/redir");
+    state.begin_navigation_list_blocks("https://other.test/redir", Some(loader));
+    assert!(state.lists_off(&ctx.in_flight.document(), true));
+    let req = PausedRequest::of(
+        serde_json::from_value(paused_request_params(
+            &format!("req-{loader}"),
+            loader,
+            "https://other.test/noop",
+        ))
+        .expect("valid paused request"),
+    );
+    let mut held = Held {
+        paused: req,
+        overrides: Overrides::default(),
+        navigation: true,
+        own_fetch: false,
+        no_cache_store: false,
+    };
+    let mut route_stage = Stage::Unanswered;
+    let ((reply, _), ()) = tokio::join!(
+        ctx.act(
+            &mut held,
+            route_id,
+            &mut route_stage,
+            Answer::Fulfill(super::Fulfillment {
+                status,
+                headers: std::collections::BTreeMap::new(),
+                body: String::new(),
+            }),
+        ),
+        ack_command(played, "Fetch.fulfillRequest"),
+    );
+    assert!(reply.is_ok(), "route.fulfill({status}) failed: {reply:?}");
+    assert_redirect_hop2_restored_d1(ctx, state, loader);
+}
+
+async fn assert_cached_serve_restores_d1(
+    ctx: &PageContext,
+    state: &PageState,
+    played: &mut Played,
+    loader: &str,
+    status: u16,
+) {
+    ctx.in_flight.set_document("https://other.test/redir");
+    state.begin_navigation_list_blocks("https://other.test/redir", Some(loader));
+    let paused = PausedRequest::of(
+        serde_json::from_value(paused_request_params(
+            &format!("req-{loader}"),
+            loader,
+            "https://other.test/noop-cached",
+        ))
+        .expect("valid paused request"),
+    );
+    let held = Held {
+        paused,
+        overrides: Overrides::default(),
+        navigation: true,
+        own_fetch: false,
+        no_cache_store: false,
+    };
+    let response_head = ResponseHead {
+        status,
+        headers: Vec::new(),
+    };
+    let (served, ()) = tokio::join!(
+        ctx.serve(&held, response_head, b""),
+        ack_command(played, "Fetch.fulfillRequest"),
+    );
+    assert!(served, "serve({status}) must succeed");
+    assert_redirect_hop2_restored_d1(ctx, state, loader);
+}
+
+/// Regression for #1065 R3 Blocker B3: when Redirect Hop 1 sets `pending(L2)`
+/// and `in_flight.document` to a learned-off host (`other.test/redir`) and Hop 2
+/// terminates without committing (`route.fulfill(204/205)` in `Stage::Unanswered`,
+/// Response cache/recording `serve` `204`/`205`, `route.abort` in
+/// `Stage::Unanswered`, or `send_on` returning `Err`), `pending(L2)` is cancelled
+/// and `in_flight.document` is restored synchronously to the committed document
+/// `D1`, so `D1`'s no-referrer subresources do not inherit `other.test`'s
+/// `lists_off == true`.
+#[test]
+fn redirect_hop2_204_205_abort_and_send_on_err_cancel_pending_and_restore_document() {
+    use goodfetch_clean_up_rules::list::List;
+    use goodfetch_protocol::page::route::AbortReason;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-b3".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let events = cdp.paused_events(true);
+
+        let base = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        let state = Arc::new(PageState {
+            routes: Arc::default(),
+            session: Arc::clone(&base.state.session),
+            own_settings: base.state.own_settings.clone(),
+            failure: LeftFailure::default(),
+            session_failure: Arc::clone(&base.state.session_failure),
+            cosmetic: None,
+            engine_requests: base.state.engine_requests.clone(),
+            navigation: PendingNavigation::default(),
+            navigating: None,
+            files: Mutex::new(None),
+            own: Mutex::new(None),
+            lists_on: true,
+            filter_lists_off: AtomicBool::new(false),
+            lists_version: None,
+            scriptlets: None,
+            retrying: AtomicBool::new(false),
+            navigation_cache_hit: AtomicBool::new(false),
+            navigation_observations: Mutex::new(std::collections::VecDeque::new()),
+            lists_blocked: AtomicU64::new(0),
+            lists_blocked_watermark: AtomicU64::new(0),
+            document_list_blocks: Mutex::new(crate::interception::DocumentListBlocks::new()),
+            has_document_list_blocks: AtomicBool::new(false),
+            reset_generation: AtomicU64::new(0),
+            lists_blocked_wall: AtomicU64::new(0),
+            removed_fields: StaticAtomicU16::new(0),
+            learned: Arc::new(Learned::default()),
+            hook_blocked: Mutex::new(Vec::new()),
+            has_hook_blocks: AtomicBool::new(false),
+            on_document: None,
+            charset_refetch: None,
+            bodies: page_events.bodies(),
+            discovery: Mutex::new(None),
+            caching: None,
+            pending_cache: Mutex::new(None),
+            wall_refetch: Mutex::new(None),
+            set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+            blocks: Arc::new(crate::blocks::NoBlocks),
+            fetch_wanted: AtomicBool::new(true),
+            fetch_active: tokio::sync::OnceCell::from(()),
+            deferred_driver: Mutex::new(None),
+            deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+                fetch_enabled: true,
+                frames: Vec::new(),
+            }),
+            suppress_favicon: false,
+            no_cache_store: Arc::clone(&base.state.no_cache_store),
+            closed: tokio_util::sync::CancellationToken::new(),
+            routed: Arc::new(watch::Sender::new(0)),
+        });
+        let ctx = Arc::new(PageContext::new(
+            driver.clone(),
+            Sender::Page(cell.subscribe()),
+            Arc::clone(&state),
+            Answers::default(),
+            base.policy.clone(),
+            base.blocking.clone(),
+            Refusals::default(),
+            base.run.clone(),
+        ));
+        base.clear_on_close();
+        live.run.identity.spawn(Arc::clone(&ctx).dispatch(events));
+
+        let wait_doc = |expected: &'static str| {
+            let ctx = Arc::clone(&ctx);
+            async move {
+                for _ in 0..200 {
+                    if &*ctx.in_flight.document() == expected
+                        && &*crate::interception::lock(&ctx.state.document_list_blocks)
+                            .top_document()
+                            == expected
+                    {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                panic!(
+                    "timed out waiting for document={expected}; in_flight={}, top={}",
+                    ctx.in_flight.document(),
+                    crate::interception::lock(&ctx.state.document_list_blocks).top_document()
+                );
+            }
+        };
+
+        let run_case = async {
+            // 1. Commit D1 (`L1`, `https://clean-up.test/doc`, NOT learned off),
+            //    record 1 block on D1, and learn `other.test` off.
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frame": {
+                                "id": replay::FRAME,
+                                "loaderId": "L1",
+                                "url": "https://clean-up.test/doc",
+                                "domainAndRegistry": "clean-up.test",
+                                "securityOrigin": "https://clean-up.test",
+                                "mimeType": "text/html",
+                                "adFrameStatus": { "adFrameType": "none" },
+                                "secureContextType": "Secure",
+                                "crossOriginIsolatedContextType": "NotIsolated",
+                                "gatedAPIFeatures": []
+                            },
+                            "type": "Navigation"
+                        }
+                    })])
+                    .await
+            );
+            wait_doc("https://clean-up.test/doc").await;
+            state.blocked_by_lists_with_origin(
+                "https://clean-up.test/js/adobe-analytics.js",
+                List::Trackers,
+                &crate::interception::ListBlockOrigin {
+                    network_id: Some("n-d1"),
+                    loader_id: Some("L1"),
+                    is_main_frame: true,
+                    ..crate::interception::ListBlockOrigin::default()
+                },
+            );
+            crate::interception::lock(&state.learned.local).insert("other.test".to_owned());
+            state
+                .learned
+                .has_local
+                .store(true, crate::sync::Ordering::Release);
+            assert!(!state.lists_off(&ctx.in_flight.document(), true));
+
+            let route_id = RouteId("route-b3".to_owned());
+
+            // 2. Hop 1 sets pending + in_flight.document = other.test/redir;
+            //    Hop 2 route.fulfill(204/205) in Stage::Unanswered restores D1.
+            assert_route_fulfill_restores_d1(
+                &ctx,
+                &state,
+                &mut played,
+                &route_id,
+                "L2-route-204",
+                204,
+            )
+            .await;
+            assert_route_fulfill_restores_d1(
+                &ctx,
+                &state,
+                &mut played,
+                &route_id,
+                "L2-route-205",
+                205,
+            )
+            .await;
+
+            // 3. Hop 1 sets pending + in_flight.document = other.test/redir;
+            //    Hop 2 served from cache/recording with 204/205 restores D1.
+            assert_cached_serve_restores_d1(&ctx, &state, &mut played, "L2-cache-204", 204).await;
+            assert_cached_serve_restores_d1(&ctx, &state, &mut played, "L2-cache-205", 205).await;
+
+            // 4. Hop 1 sets pending(L2c) + in_flight.document = other.test/redir;
+            //    Hop 2 route.abort() in Stage::Unanswered restores D1 synchronously.
+            ctx.in_flight.set_document("https://other.test/redir");
+            state.begin_navigation_list_blocks("https://other.test/redir", Some("L2-abort"));
+            let abort_req = PausedRequest::of(
+                serde_json::from_value(paused_request_params(
+                    "req-abort",
+                    "L2-abort",
+                    "https://other.test/aborted-hop2",
+                ))
+                .expect("valid paused request"),
+            );
+            let mut abort_held = Held {
+                paused: abort_req,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut abort_stage = Stage::Unanswered;
+            let ((abort_reply, _), ()) = tokio::join!(
+                ctx.act(
+                    &mut abort_held,
+                    &route_id,
+                    &mut abort_stage,
+                    Answer::Abort(AbortReason::Aborted),
+                ),
+                ack_command(&mut played, "Fetch.failRequest"),
+            );
+            assert!(abort_reply.is_ok(), "route.abort failed: {abort_reply:?}");
+            assert_redirect_hop2_restored_d1(&ctx, &state, "L2-abort");
+
+            // 5. Hop 1 sets pending(L2d) + in_flight.document = other.test/redir;
+            //    Hop 2 refused by egress policy in send_on restores D1 synchronously.
+            ctx.in_flight.set_document("https://other.test/redir");
+            state.begin_navigation_list_blocks("https://other.test/redir", Some("L2-err"));
+            let err_req = PausedRequest::of(
+                serde_json::from_value(paused_request_params(
+                    "req-err",
+                    "L2-err",
+                    "file:///etc/passwd",
+                ))
+                .expect("valid paused request"),
+            );
+            let err_held = Held {
+                paused: err_req,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let (send_outcome, ()) = tokio::join!(
+                ctx.send_on(&err_held, false),
+                ack_command(&mut played, "Fetch.failRequest"),
+            );
+            assert!(
+                send_outcome.is_err(),
+                "file:// hop2 must be refused by send_on"
+            );
+            assert_redirect_hop2_restored_d1(&ctx, &state, "L2-err");
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(played);
+        drop(ctx);
+        drop(base);
+        drop(page_events);
+        drop(driver);
+        drop(live);
+        tokio::join!(engine, connection);
+    });
+}
+
+fn frame_navigated_event(
+    frame_id: &str,
+    parent_id: Option<&str>,
+    loader_id: &str,
+    url: &str,
+) -> Value {
+    let mut frame = json!({
+        "id": frame_id,
+        "loaderId": loader_id,
+        "url": url,
+        "domainAndRegistry": "clean-up.test",
+        "securityOrigin": "https://clean-up.test",
+        "mimeType": "text/html",
+        "adFrameStatus": { "adFrameType": "none" },
+        "secureContextType": "Secure",
+        "crossOriginIsolatedContextType": "NotIsolated",
+        "gatedAPIFeatures": []
+    });
+    if let Some(parent) = parent_id {
+        frame["parentId"] = json!(parent);
+    }
+    json!({
+        "method": "Page.frameNavigated",
+        "sessionId": replay::SESSION,
+        "params": {
+            "frame": frame,
+            "type": "Navigation"
+        }
+    })
+}
+
+fn navigated_within_document_event(frame_id: &str, url: &str) -> Value {
+    json!({
+        "method": "Page.navigatedWithinDocument",
+        "sessionId": replay::SESSION,
+        "params": {
+            "frameId": frame_id,
+            "url": url,
+            "navigationType": "historyApi"
+        }
+    })
+}
+
+fn lists_on_page_state(base: &PageContext, page_events: &PageEvents) -> Arc<PageState> {
+    Arc::new(PageState {
+        routes: Arc::default(),
+        session: Arc::clone(&base.state.session),
+        own_settings: base.state.own_settings.clone(),
+        failure: LeftFailure::default(),
+        session_failure: Arc::clone(&base.state.session_failure),
+        cosmetic: None,
+        engine_requests: base.state.engine_requests.clone(),
+        navigation: PendingNavigation::default(),
+        navigating: None,
+        files: Mutex::new(None),
+        own: Mutex::new(None),
+        lists_on: true,
+        filter_lists_off: AtomicBool::new(false),
+        lists_version: None,
+        scriptlets: None,
+        retrying: AtomicBool::new(false),
+        navigation_cache_hit: AtomicBool::new(false),
+        navigation_observations: Mutex::new(std::collections::VecDeque::new()),
+        lists_blocked: AtomicU64::new(0),
+        lists_blocked_watermark: AtomicU64::new(0),
+        document_list_blocks: Mutex::new(crate::interception::DocumentListBlocks::new()),
+        has_document_list_blocks: AtomicBool::new(false),
+        reset_generation: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: StaticAtomicU16::new(0),
+        learned: Arc::new(Learned::default()),
+        hook_blocked: Mutex::new(Vec::new()),
+        has_hook_blocks: AtomicBool::new(false),
+        on_document: None,
+        charset_refetch: None,
+        bodies: page_events.bodies(),
+        discovery: Mutex::new(None),
+        caching: None,
+        pending_cache: Mutex::new(None),
+        wall_refetch: Mutex::new(None),
+        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
+        blocks: Arc::new(crate::blocks::NoBlocks),
+        fetch_wanted: AtomicBool::new(true),
+        fetch_active: tokio::sync::OnceCell::from(()),
+        deferred_driver: Mutex::new(None),
+        deferred_frames: Mutex::new(crate::interception::DeferredFrames {
+            fetch_enabled: true,
+            frames: Vec::new(),
+        }),
+        suppress_favicon: false,
+        no_cache_store: Arc::clone(&base.state.no_cache_store),
+        closed: tokio_util::sync::CancellationToken::new(),
+        routed: Arc::new(watch::Sender::new(0)),
+    })
+}
+
+async fn wait_page_document(ctx: &PageContext, expected: &str) {
+    for _ in 0..200 {
+        if &*ctx.page_document() == expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!(
+        "timed out waiting for page_document={expected:?}, actual={:?}",
+        ctx.page_document()
+    );
+}
+
+async fn assert_parked_fulfill_restores_empty(
+    ctx: &PageContext,
+    state: &PageState,
+    played: &mut Played,
+    route_id: &RouteId,
+    status: u16,
+) {
+    let loader = format!("L-parked-{status}");
+    ctx.set_page_document("https://learned.test/parked-noop");
+    state.begin_navigation_list_blocks("https://learned.test/parked-noop", Some(&loader));
+    let req = PausedRequest::of(
+        serde_json::from_value(paused_request_params(
+            &format!("req-{loader}"),
+            &loader,
+            "https://learned.test/parked-noop",
+        ))
+        .expect("valid paused request"),
+    );
+    let mut held = Held {
+        paused: req,
+        overrides: Overrides::default(),
+        navigation: true,
+        own_fetch: false,
+        no_cache_store: false,
+    };
+    let mut route_stage = Stage::Unanswered;
+    let ((reply, _), ()) = tokio::join!(
+        ctx.act(
+            &mut held,
+            route_id,
+            &mut route_stage,
+            Answer::Fulfill(super::Fulfillment {
+                status,
+                headers: std::collections::BTreeMap::new(),
+                body: String::new(),
+            }),
+        ),
+        ack_command(played, "Fetch.fulfillRequest"),
+    );
+    assert!(reply.is_ok());
+    assert_eq!(&*ctx.page_document(), "");
+}
+
+/// Regression for #1065 R4 B4 + S7:
+/// - `replace_request()` under `SparePageMode::Live` immediately invalidates
+///   `page_document()` to `""` so Request-1's learned-off URL cannot leak;
+/// - parked `Page.navigatedWithinDocument` is ignored and never overwrites
+///   `page_document()`;
+/// - `204`, `205`, `DownloadWillBegin`, `LoadingFailed`, and `route.abort` on
+///   both `FreshInitial` and `ParkedAfterReset` restore `page_document()` to `""`;
+/// - `pushState` while `pending` is active does not clobber `page_document()`
+///   before `loading_failed`, and restores to the updated `pushState` URL on cancel.
+#[test]
+fn replace_request_clears_page_document_ignores_parked_pushstate_and_restores_empty_on_cancel() {
+    use goodfetch_protocol::page::route::AbortReason;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-b4-s7".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let events = cdp.paused_events(true);
+
+        let base = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        let state = lists_on_page_state(&base, &page_events);
+        let session = crate::interception::tests::session_side();
+        let page_interception = crate::interception::PageInterception::joined(
+            &cell.subscribe(),
+            &session.pending,
+            &state,
+        );
+        let ctx = Arc::new(PageContext::new(
+            driver.clone(),
+            Sender::Page(cell.subscribe()),
+            Arc::clone(&state),
+            Answers::default(),
+            base.policy.clone(),
+            base.blocking.clone(),
+            Refusals::default(),
+            base.run.clone(),
+        ));
+        base.clear_on_close();
+        live.run.identity.spawn(Arc::clone(&ctx).dispatch(events));
+
+        let run_case = async {
+            let route_id = RouteId("route-b4-s7".to_owned());
+            crate::interception::lock(&state.learned.local).insert("learned.test".to_owned());
+            state
+                .learned
+                .has_local
+                .store(true, crate::sync::Ordering::Release);
+
+            // 1. FreshInitial: 204 and DownloadWillBegin restore page_document() to "".
+            ctx.set_page_document("https://learned.test/init-204");
+            state.begin_navigation_list_blocks("https://learned.test/init-204", Some("L-init-204"));
+            ctx.cancel_pending_navigation(Some("L-init-204"));
+            assert_eq!(&*ctx.page_document(), "");
+
+            ctx.set_page_document("https://learned.test/init-dl");
+            state.begin_navigation_list_blocks("https://learned.test/init-dl", Some("L-init-dl"));
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.downloadWillBegin",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "guid": "dl-init",
+                            "url": "https://learned.test/init-dl",
+                            "suggestedFilename": "a.bin"
+                        }
+                    })])
+                    .await
+            );
+            wait_page_document(&ctx, "").await;
+
+            // 2. Commit D1 on learned.test, then replace_request() (SparePageMode::Live).
+            assert!(
+                played
+                    .send(&[frame_navigated_event(
+                        replay::FRAME,
+                        None,
+                        "L1",
+                        "https://learned.test/doc1"
+                    )])
+                    .await
+            );
+            wait_page_document(&ctx, "https://learned.test/doc1").await;
+
+            page_interception.replace_request();
+            assert_eq!(
+                &*ctx.page_document(),
+                "",
+                "replace_request() must invalidate Request-1 page_document() immediately"
+            );
+            assert!(
+                !state.lists_off(&ctx.page_document(), true),
+                "stale Request-1 learned-off URL must not leak into Request-2"
+            );
+
+            // Parked NavigatedWithinDocument must NOT overwrite page_document().
+            assert!(
+                played
+                    .send(&[navigated_within_document_event(
+                        replay::FRAME,
+                        "https://learned.test/doc1#spa"
+                    )])
+                    .await
+            );
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.downloadWillBegin",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "guid": "dl-unmatched",
+                            "url": "https://unmatched.test/x",
+                            "suggestedFilename": "x.bin"
+                        }
+                    })])
+                    .await
+            );
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                &*ctx.page_document(),
+                "",
+                "parked NavigatedWithinDocument must not leak Request-1 URL"
+            );
+
+            // 3. ParkedAfterReset: 204, 205, DownloadWillBegin, LoadingFailed,
+            //    and route.abort all restore page_document() to "".
+            assert_parked_fulfill_restores_empty(&ctx, &state, &mut played, &route_id, 204).await;
+            assert_parked_fulfill_restores_empty(&ctx, &state, &mut played, &route_id, 205).await;
+
+            ctx.set_page_document("https://learned.test/parked-dl");
+            state.begin_navigation_list_blocks(
+                "https://learned.test/parked-dl",
+                Some("L-parked-dl"),
+            );
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Page.downloadWillBegin",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "frameId": replay::FRAME,
+                            "guid": "dl-parked",
+                            "url": "https://learned.test/parked-dl",
+                            "suggestedFilename": "p.bin"
+                        }
+                    })])
+                    .await
+            );
+            wait_page_document(&ctx, "").await;
+
+            ctx.set_page_document("https://learned.test/parked-fail");
+            state.begin_navigation_list_blocks(
+                "https://learned.test/parked-fail",
+                Some("L-parked-fail"),
+            );
+            assert!(
+                played
+                    .send(&[json!({
+                        "method": "Network.loadingFailed",
+                        "sessionId": replay::SESSION,
+                        "params": {
+                            "requestId": "L-parked-fail",
+                            "timestamp": 1.0,
+                            "type": "Document",
+                            "errorText": "net::ERR_ABORTED"
+                        }
+                    })])
+                    .await
+            );
+            wait_page_document(&ctx, "").await;
+
+            ctx.set_page_document("https://learned.test/parked-abort");
+            state.begin_navigation_list_blocks(
+                "https://learned.test/parked-abort",
+                Some("L-parked-abort"),
+            );
+            let abort_req = PausedRequest::of(
+                serde_json::from_value(paused_request_params(
+                    "req-parked-abort",
+                    "L-parked-abort",
+                    "https://learned.test/parked-abort",
+                ))
+                .expect("valid paused request"),
+            );
+            let mut abort_held = Held {
+                paused: abort_req,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut abort_stage = Stage::Unanswered;
+            let ((abort_reply, _), ()) = tokio::join!(
+                ctx.act(
+                    &mut abort_held,
+                    &route_id,
+                    &mut abort_stage,
+                    Answer::Abort(AbortReason::Aborted),
+                ),
+                ack_command(&mut played, "Fetch.failRequest"),
+            );
+            assert!(abort_reply.is_ok());
+            assert_eq!(&*ctx.page_document(), "");
+
+            // 4. Committed + pending: pushState does NOT overwrite pending page_document(),
+            //    and cancelling pending restores to the updated pushState URL.
+            assert!(
+                played
+                    .send(&[frame_navigated_event(
+                        replay::FRAME,
+                        None,
+                        "L2",
+                        "https://spa.test/v1"
+                    )])
+                    .await
+            );
+            wait_page_document(&ctx, "https://spa.test/v1").await;
+
+            ctx.set_page_document("https://other.test/next");
+            state.begin_navigation_list_blocks("https://other.test/next", Some("L3"));
+            assert!(
+                played
+                    .send(&[navigated_within_document_event(
+                        replay::FRAME,
+                        "https://spa.test/v2"
+                    )])
+                    .await
+            );
+            for _ in 0..50 {
+                if &*crate::interception::lock(&state.document_list_blocks).top_document()
+                    == "https://spa.test/v2"
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                &*ctx.page_document(),
+                "https://other.test/next",
+                "pushState during pending nav must not clobber loading_failed's pending URL"
+            );
+            ctx.cancel_pending_navigation(Some("L3"));
+            assert_eq!(
+                &*ctx.page_document(),
+                "https://spa.test/v2",
+                "cancelling pending nav restores the updated pushState URL"
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(played);
+        drop(ctx);
+        drop(base);
+        drop(page_events);
+        drop(driver);
+        drop(live);
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for #1065 R4 B1 + B3 + S1 + S5: full `dispatch` replay of
+/// `Page.frameAttached(parentFrameId)`, `Page.frameDetached(remove|swap)`,
+/// `Page.frameDetached(main_frame)` (never retires `main_frame`), and
+/// `Network.requestWillBeSent(type="Document")` for a late retired-parent child
+/// (must NOT register without `Page.frameAttached`).
+#[test]
+fn dispatch_frame_lifecycle_guards_main_frame_retires_late_children_and_ignores_request_sent() {
+    use goodfetch_clean_up_rules::list::List;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-frame-life".to_owned()));
+        let page_events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+        let events = cdp.paused_events(true);
+
+        let base = page_context(&live, &driver, &page_events, cell.subscribe(), None);
+        let state = lists_on_page_state(&base, &page_events);
+        let ctx = Arc::new(PageContext::new(
+            driver.clone(),
+            Sender::Page(cell.subscribe()),
+            Arc::clone(&state),
+            Answers::default(),
+            base.policy.clone(),
+            base.blocking.clone(),
+            Refusals::default(),
+            base.run.clone(),
+        ));
+        base.clear_on_close();
+        live.run.identity.spawn(Arc::clone(&ctx).dispatch(events));
+
+        let run_case = async {
+            // 1. Commit D1 with `sub-d1`, then commit D2 so `sub-d1` enters `departing_frames`.
+            assert!(
+                played
+                    .send(&[
+                        frame_navigated_event(
+                            replay::FRAME,
+                            None,
+                            "L1",
+                            "https://clean-up.test/d1"
+                        ),
+                        json!({
+                            "method": "Page.frameAttached",
+                            "sessionId": replay::SESSION,
+                            "params": {
+                                "frameId": "sub-d1",
+                                "parentFrameId": replay::FRAME
+                            }
+                        }),
+                        frame_navigated_event(
+                            replay::FRAME,
+                            None,
+                            "L2",
+                            "https://clean-up.test/d2"
+                        ),
+                    ])
+                    .await
+            );
+            wait_page_document(&ctx, "https://clean-up.test/d2").await;
+
+            // 2. S5: Page.frameDetached on main_frame (swap + remove) must NEVER retire main_frame.
+            //    Attach `sub-live` + `sub-swap`, swap `sub-swap` out and back, churn 65 transient
+            //    iframes, replay late child of `sub-d1` (B3), and replay RequestWillBeSent(Document)
+            //    for an unattached `sub-race` (S1).
+            let mut batch = vec![
+                json!({
+                    "method": "Page.frameDetached",
+                    "sessionId": replay::SESSION,
+                    "params": { "frameId": replay::FRAME, "reason": "swap" }
+                }),
+                json!({
+                    "method": "Page.frameDetached",
+                    "sessionId": replay::SESSION,
+                    "params": { "frameId": replay::FRAME, "reason": "remove" }
+                }),
+                json!({
+                    "method": "Page.frameAttached",
+                    "sessionId": replay::SESSION,
+                    "params": { "frameId": "sub-live", "parentFrameId": replay::FRAME }
+                }),
+                json!({
+                    "method": "Page.frameAttached",
+                    "sessionId": replay::SESSION,
+                    "params": { "frameId": "sub-swap", "parentFrameId": replay::FRAME }
+                }),
+                json!({
+                    "method": "Page.frameDetached",
+                    "sessionId": replay::SESSION,
+                    "params": { "frameId": "sub-swap", "reason": "swap" }
+                }),
+                frame_navigated_event(
+                    "sub-swap",
+                    Some(replay::FRAME),
+                    "L-swap-back",
+                    "https://clean-up.test/swapped-back",
+                ),
+            ];
+            for idx in 0..65_u32 {
+                let tmp = format!("tmp-{idx}");
+                batch.push(json!({
+                    "method": "Page.frameAttached",
+                    "sessionId": replay::SESSION,
+                    "params": { "frameId": tmp, "parentFrameId": replay::FRAME }
+                }));
+                batch.push(json!({
+                    "method": "Page.frameDetached",
+                    "sessionId": replay::SESSION,
+                    "params": { "frameId": tmp, "reason": "remove" }
+                }));
+            }
+            // B3: late child of retired `sub-d1`.
+            batch.push(json!({
+                "method": "Page.frameAttached",
+                "sessionId": replay::SESSION,
+                "params": { "frameId": "sub-late-child", "parentFrameId": "sub-d1" }
+            }));
+            // S1: Network.requestWillBeSent(Document) for `sub-race` without FrameAttached.
+            batch.push(json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": replay::SESSION,
+                "params": {
+                    "requestId": "req-sub-race",
+                    "loaderId": "L-sub-race",
+                    "documentURL": "https://clean-up.test/d1",
+                    "request": {
+                        "url": "https://clean-up.test/d1",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "High",
+                        "referrerPolicy": "strict-origin-when-cross-origin"
+                    },
+                    "timestamp": 1.0,
+                    "wallTime": 1.0,
+                    "initiator": { "type": "other" },
+                    "type": "Document",
+                    "frameId": "sub-race"
+                }
+            }));
+            // Sentinel pushState to synchronize dispatch completion of the entire batch.
+            batch.push(navigated_within_document_event(
+                replay::FRAME,
+                "https://clean-up.test/d2#synced",
+            ));
+            assert!(played.send(&batch).await);
+            wait_page_document(&ctx, "https://clean-up.test/d2#synced").await;
+
+            // S5 + B1: `sub-live` and swapped-back `sub-swap` confirm even with D1's departing Referer.
+            state.blocked_by_lists_with_origin(
+                "https://clean-up.test/js/live.js",
+                List::Trackers,
+                &crate::interception::ListBlockOrigin {
+                    frame_id: Some("sub-live"),
+                    referer: Some("https://clean-up.test/d1"),
+                    is_main_frame: false,
+                    ..crate::interception::ListBlockOrigin::default()
+                },
+            );
+            state.blocked_by_lists_with_origin(
+                "https://clean-up.test/js/swapped-back.js",
+                List::Trackers,
+                &crate::interception::ListBlockOrigin {
+                    frame_id: Some("sub-swap"),
+                    referer: Some("https://clean-up.test/d1"),
+                    is_main_frame: false,
+                    ..crate::interception::ListBlockOrigin::default()
+                },
+            );
+            // B3: `sub-late-child` (attached to retired `sub-d1`) is rejected.
+            state.blocked_by_lists_with_origin(
+                "https://clean-up.test/js/late-child.js",
+                List::Trackers,
+                &crate::interception::ListBlockOrigin {
+                    frame_id: Some("sub-late-child"),
+                    referer: Some("https://clean-up.test/d1"),
+                    is_main_frame: false,
+                    ..crate::interception::ListBlockOrigin::default()
+                },
+            );
+            // S1: `sub-race` was NOT registered by RequestWillBeSent(Document), so departing Referer rejects it.
+            state.blocked_by_lists_with_origin(
+                "https://clean-up.test/js/sub-race.js",
+                List::Trackers,
+                &crate::interception::ListBlockOrigin {
+                    frame_id: Some("sub-race"),
+                    referer: Some("https://clean-up.test/d1"),
+                    is_main_frame: false,
+                    ..crate::interception::ListBlockOrigin::default()
+                },
+            );
+            // S2: `sub-d1` was NOT evicted by 65 transient removals.
+            state.blocked_by_lists_with_origin(
+                "https://clean-up.test/js/sub-d1.js",
+                List::Trackers,
+                &crate::interception::ListBlockOrigin {
+                    frame_id: Some("sub-d1"),
+                    is_main_frame: false,
+                    ..crate::interception::ListBlockOrigin::default()
+                },
+            );
+
+            let blocks = state.document_list_blocks(None);
+            let urls: Vec<&str> = blocks.iter().map(|b| &*b.url).collect();
+            assert_eq!(
+                urls,
+                vec![
+                    "https://clean-up.test/js/live.js",
+                    "https://clean-up.test/js/swapped-back.js",
+                ]
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(played);
+        drop(ctx);
+        drop(base);
+        drop(page_events);
+        drop(driver);
+        drop(live);
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for #1065 R4 S10:
+/// - failed `Fetch.fulfillRequest` on `Reading::Stop` and `fulfill_stand_in`
+///   cancels the pending navigation and restores `page_document()` to D1;
+/// - `fetch_from_recording` + `send_on_fetched(Taken::Body)` tracks pending
+///   navigation + `page_document()` on 200 and restores D1 when fulfillment fails.
+#[test]
+fn failed_fulfill_on_reading_stop_and_stand_in_and_recording_taken_body_cancel_cleanly() {
+    use goodfetch_clean_up_rules::list::List;
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_engine::response_cache::ResponseSource;
+    use goodfetch_engine::response_recording::Replayed;
+
+    use crate::cdp::Fulfill;
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-s10".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+
+        let replayed = Arc::new(Replayed::empty(Masks::new()).with_saved_document(
+            &url::Url::parse("https://site.test/recorded-doc").unwrap(),
+            200,
+            vec![("content-type".to_owned(), "text/html".to_owned())],
+            Bytes::from_static(b"<html><body>Recorded</body></html>"),
+        ));
+        let caching = Caching::of(
+            ResponseSource::default().recording(replayed),
+            "test",
+            live.run.identity.id().clone(),
+            live.run.identity.clock(),
+        );
+        let ctx = page_context(&live, &driver, &events, cell.subscribe(), caching);
+
+        let run_case = async {
+            // Establish committed D1.
+            ctx.set_page_document("https://clean-up.test/d1");
+            ctx.state
+                .commit_document_list_blocks("L1", "https://clean-up.test/d1");
+
+            // 1. Failed fulfill on Reading::Stop cancels pending and restores D1.
+            ctx.set_page_document("https://other.test/stop");
+            ctx.state
+                .begin_navigation_list_blocks("https://other.test/stop", Some("L-stop"));
+            let stop_reader = Reader::new(ScriptedReader {
+                after_body: Reading::Stop,
+            });
+            let stop_paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "f-stop",
+                    "L-stop",
+                    replay::FRAME,
+                    "https://other.test/stop",
+                    200,
+                    &[("Content-Type", "application/octet-stream")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                ctx.read_document(&stop_reader, &stop_paused, 200, false, None, None),
+                async {
+                    let read = played.command().await;
+                    assert_eq!(read["method"], "Fetch.getResponseBody");
+                    assert!(
+                        played
+                            .send(&[answer(
+                                &read,
+                                json!({ "body": BASE64.encode(b"ok"), "base64Encoded": true })
+                            )])
+                            .await
+                    );
+                    let fulfill = played.command().await;
+                    assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                    assert!(
+                        played
+                            .send(&[cdp_error(&fulfill, "Invalid InterceptionId")])
+                            .await
+                    );
+                }
+            );
+            assert_eq!(&*ctx.page_document(), "https://clean-up.test/d1");
+            assert_eq!(
+                ctx.state
+                    .cancel_pending_navigation_list_blocks(Some("L-stop")),
+                super::CancelOutcome::NotMatched
+            );
+
+            // 2. Failed fulfill_stand_in on a main-frame navigation cancels pending and restores D1.
+            ctx.set_page_document("https://other.test/stand-in");
+            ctx.state
+                .begin_navigation_list_blocks("https://other.test/stand-in", Some("L-standin"));
+            let standin_paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_request_params("f-standin", "L-standin", "https://other.test/stand-in"),
+            )
+            .await;
+            let standin_held = Held {
+                paused: standin_paused,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let stand_in = Fulfill {
+                id: standin_held.paused.id().clone(),
+                status: 200,
+                headers: Vec::new(),
+                body: String::new(),
+            };
+            tokio::join!(
+                ctx.fulfill_stand_in(&standin_held, stand_in, List::Trackers),
+                async {
+                    let fulfill = played.command().await;
+                    assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                    assert!(
+                        played
+                            .send(&[cdp_error(&fulfill, "Invalid InterceptionId")])
+                            .await
+                    );
+                }
+            );
+            assert_eq!(&*ctx.page_document(), "https://clean-up.test/d1");
+            assert_eq!(
+                ctx.state
+                    .cancel_pending_navigation_list_blocks(Some("L-standin")),
+                super::CancelOutcome::NotMatched
+            );
+
+            // 3. fetch_from_recording + send_on_fetched(Taken::Body):
+            //    (a) on successful fulfill, sets pending + page_document to recorded URL;
+            let rec_ok_held = Held {
+                paused: send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params("f-rec-ok", "L-rec-ok", "https://site.test/recorded-doc"),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut stage_ok = Stage::Unanswered;
+            let (reply_ok, routed_ok) = ctx.fetch_from_recording(&rec_ok_held, &mut stage_ok).await;
+            assert!(reply_ok.is_ok());
+            assert!(routed_ok.is_none());
+            let Stage::Fetched { taken, .. } = &stage_ok else {
+                panic!("expected Stage::Fetched from fetch_from_recording");
+            };
+            tokio::join!(
+                ctx.send_on_fetched(&rec_ok_held, taken, None),
+                ack_command(&mut played, "Fetch.fulfillRequest"),
+            );
+            assert_eq!(&*ctx.page_document(), "https://site.test/recorded-doc");
+            assert_eq!(
+                ctx.state
+                    .cancel_pending_navigation_list_blocks(Some("L-rec-ok")),
+                super::CancelOutcome::Cancelled {
+                    restored_url: Arc::from("https://clean-up.test/d1"),
+                }
+            );
+            ctx.set_page_document("https://clean-up.test/d1");
+
+            //    (b) on failed fulfill, cancels pending and restores page_document to D1.
+            let rec_fail_held = Held {
+                paused: send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_request_params(
+                        "f-rec-fail",
+                        "L-rec-fail",
+                        "https://site.test/recorded-doc",
+                    ),
+                )
+                .await,
+                overrides: Overrides::default(),
+                navigation: true,
+                own_fetch: false,
+                no_cache_store: false,
+            };
+            let mut stage_fail = Stage::Unanswered;
+            let (reply_fail, _) = ctx
+                .fetch_from_recording(&rec_fail_held, &mut stage_fail)
+                .await;
+            assert!(reply_fail.is_ok());
+            let Stage::Fetched { taken, .. } = &stage_fail else {
+                panic!("expected Stage::Fetched from fetch_from_recording");
+            };
+            tokio::join!(ctx.send_on_fetched(&rec_fail_held, taken, None), async {
+                let fulfill = played.command().await;
+                assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                assert!(
+                    played
+                        .send(&[cdp_error(&fulfill, "Invalid InterceptionId")])
+                        .await
+                );
+            });
+            assert_eq!(&*ctx.page_document(), "https://clean-up.test/d1");
+            assert_eq!(
+                ctx.state
+                    .cancel_pending_navigation_list_blocks(Some("L-rec-fail")),
+                super::CancelOutcome::NotMatched
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(played);
+        drop(ctx);
+        drop(events);
+        drop(driver);
+        drop(live);
+        tokio::join!(engine, connection);
+    });
+}
+
+/// Regression for #1065 R5 B1 (+ B2 `PageState::has_document_list_blocks` check):
+/// failing `Fetch.continueResponse` (`Invalid InterceptionId`) on a 200 OK
+/// main-frame navigation across `stored_or_sent_on` (both direct send-on and
+/// `StoreOutcome::ReadBody`), `apply_reading(Reading::AsItCame)`, and
+/// `send_on_fetched(Taken::Nothing)` cancels the pending navigation and restores
+/// `page_document()` and `top_document()` on `FreshInitial` and
+/// `ParkedAfterReset`, while a failing `continueResponse` on a subframe leaves
+/// the pending main-frame navigation intact.
+#[test]
+fn failed_continue_response_cancels_pending_navigation_and_restores_document_state() {
+    use goodfetch_clean_up_rules::list::List;
+
+    let mut settings = Map::new();
+    settings.insert("cache".to_owned(), json!({ "mode": "revalidate" }));
+
+    with_harness(settings, false, true, |mut h| async move {
+        async fn fail_continue_response(played: &mut Played) {
+            let mut cmd = played.command().await;
+            if cmd["method"] == "Fetch.getResponseBody" {
+                assert!(
+                    played
+                        .send(&[answer(
+                            &cmd,
+                            json!({ "body": BASE64.encode(b"<html>ok</html>"), "base64Encoded": true })
+                        )])
+                        .await
+                );
+                cmd = played.command().await;
+            }
+            assert_eq!(cmd["method"], "Fetch.continueResponse");
+            assert!(
+                played
+                    .send(&[cdp_error(&cmd, "Invalid InterceptionId")])
+                    .await
+            );
+        }
+
+        let top_doc = |ctx: &PageContext| lock(&ctx.state.document_list_blocks).top_document();
+
+        // 1. FreshInitial + stored_or_sent_on (no storing): failed continueResponse
+        //    restores both page_document() and top_document() to "".
+        let fresh_url = "https://learned.test/fresh-200";
+        h.context.set_page_document(fresh_url);
+        h.context
+            .state
+            .begin_navigation_list_blocks(fresh_url, Some("L-fresh"));
+        let fresh_paused = h
+            .paused("f-fresh", "L-fresh", replay::FRAME, fresh_url, 200, &[])
+            .await;
+        tokio::join!(
+            h.context.stored_or_sent_on(&fresh_paused, None, None),
+            fail_continue_response(&mut h.played),
+        );
+        assert_eq!(&*h.context.page_document(), "");
+        assert_eq!(&*top_doc(&h.context), "");
+        assert_eq!(
+            h.context
+                .state
+                .cancel_pending_navigation_list_blocks(Some("L-fresh")),
+            super::CancelOutcome::NotMatched
+        );
+
+        // Transition to ParkedAfterReset (commit D1, then reset + bump generation).
+        h.context.set_page_document("https://clean-up.test/d1");
+        h.context
+            .state
+            .commit_document_list_blocks("L1", "https://clean-up.test/d1");
+        h.context.state.reset_document_list_blocks();
+        h.context
+            .state
+            .reset_generation
+            .fetch_add(1, crate::sync::Ordering::AcqRel);
+        assert_eq!(&*h.context.page_document(), "");
+
+        // 2. ParkedAfterReset + stored_or_sent_on (StoreOutcome::ReadBody) with a
+        //    buffered unconfirmed block: failed continueResponse restores "" and
+        //    clears `has_document_list_blocks` to false (B1 + B2).
+        let store_url = "https://learned.test/parked-store";
+        h.context.set_page_document(store_url);
+        h.context
+            .state
+            .begin_navigation_list_blocks(store_url, Some("L-store"));
+        h.context.state.blocked_by_lists_with_origin(
+            "https://learned.test/js/ambig.js",
+            List::Trackers,
+            &crate::interception::ListBlockOrigin {
+                network_id: Some("net-ambig-parked"),
+                is_main_frame: true,
+                ..crate::interception::ListBlockOrigin::default()
+            },
+        );
+        assert!(
+            h.context
+                .state
+                .has_document_list_blocks
+                .load(crate::sync::Ordering::Acquire)
+        );
+        let store_paused = h
+            .paused(
+                "f-store",
+                "L-store",
+                replay::FRAME,
+                store_url,
+                200,
+                &[
+                    ("Content-Type", "text/html"),
+                    ("Cache-Control", "max-age=60"),
+                ],
+            )
+            .await;
+        let storing = Storing {
+            network_id: store_paused.network_id().cloned(),
+            request: goodfetch_engine::response_cache::CacheRequest::new(
+                "GET",
+                &url::Url::parse(store_url).expect("valid url"),
+                &[],
+                Bytes::new(),
+            ),
+            kept_out: None,
+            stale: None,
+            navigation: true,
+            scope: EntryScope::default(),
+            no_cache_store: false,
+        };
+        tokio::join!(
+            h.context.stored_or_sent_on(
+                &store_paused,
+                Some(storing),
+                Some(super::ReadBody::Whole(Bytes::from_static(
+                    b"<html>ok</html>"
+                ))),
+            ),
+            fail_continue_response(&mut h.played),
+        );
+        assert_eq!(&*h.context.page_document(), "");
+        assert_eq!(&*top_doc(&h.context), "");
+        assert!(
+            !h.context
+                .state
+                .has_document_list_blocks
+                .load(crate::sync::Ordering::Acquire),
+            "cancelling pending nav on ParkedAfterReset must clear has_document_list_blocks"
+        );
+
+        // 3. ParkedAfterReset + apply_reading(Reading::AsItCame): failed continueResponse
+        //    restores both page_document() and top_document() to "".
+        let reader_url = "https://learned.test/parked-reader";
+        h.context.set_page_document(reader_url);
+        h.context
+            .state
+            .begin_navigation_list_blocks(reader_url, Some("L-reader"));
+        let reader = Reader::new(ScriptedReader {
+            after_body: Reading::AsItCame,
+        });
+        let reader_paused = h
+            .paused(
+                "f-reader",
+                "L-reader",
+                replay::FRAME,
+                reader_url,
+                200,
+                &[("Content-Type", "text/html")],
+            )
+            .await;
+        tokio::join!(
+            h.context
+                .read_document(&reader, &reader_paused, 200, false, None, None),
+            fail_continue_response(&mut h.played),
+        );
+        assert_eq!(&*h.context.page_document(), "");
+        assert_eq!(&*top_doc(&h.context), "");
+
+        // 4. ParkedAfterReset + send_on_fetched(Taken::Nothing(None)): failed continueResponse
+        //    restores both page_document() and top_document() to "".
+        let fetched_url = "https://learned.test/parked-fetched";
+        h.context.set_page_document(fetched_url);
+        h.context
+            .state
+            .begin_navigation_list_blocks(fetched_url, Some("L-fetched"));
+        let fetched_paused = h
+            .paused(
+                "f-fetched",
+                "L-fetched",
+                replay::FRAME,
+                fetched_url,
+                200,
+                &[],
+            )
+            .await;
+        let fetched_held = Held {
+            paused: fetched_paused,
+            overrides: Overrides::default(),
+            navigation: true,
+            own_fetch: false,
+            no_cache_store: false,
+        };
+        tokio::join!(
+            h.context
+                .send_on_fetched(&fetched_held, &Taken::Nothing(None), None),
+            fail_continue_response(&mut h.played),
+        );
+        assert_eq!(&*h.context.page_document(), "");
+        assert_eq!(&*top_doc(&h.context), "");
+
+        // 5. Non-main-frame (subframe) failing continueResponse must NOT cancel an
+        //    active pending main-frame navigation.
+        let main_pending_url = "https://site.test/main-pending";
+        h.context.set_page_document(main_pending_url);
+        h.context
+            .state
+            .begin_navigation_list_blocks(main_pending_url, Some("L-main-live"));
+        let sub_paused = h
+            .paused(
+                "f-sub",
+                "L-main-live",
+                "sub-frame-1",
+                "https://site.test/sub",
+                200,
+                &[],
+            )
+            .await;
+        tokio::join!(
+            h.context.stored_or_sent_on(&sub_paused, None, None),
+            fail_continue_response(&mut h.played),
+        );
+        assert_eq!(&*h.context.page_document(), main_pending_url);
+        assert_eq!(&*top_doc(&h.context), main_pending_url);
+
+        (h, ())
+    });
+}
+
+/// Synchronous `dispatch_paused` admission for Wall refetch (I1 S1/S3/S4/S5):
+/// - pre-clear `SuppressingReloads` suppresses main-frame reloads inline
+///   (zero `C5.spawns`, skipping armed routes);
+/// - `begin_refetching()` admits only the first non-redirect request and its
+///   3xx redirect chain (matching `network_id` or `last_paused_id`), while
+///   suppressing stray pre-refetch redirects, 2nd non-redirect navigations
+///   (`location.reload`, `<meta refresh>`, `Refresh:`, `form.submit`), and
+///   unrelated redirects inline with zero `C5.spawns`;
+/// - child frames and subresources are never suppressed;
+/// - `Restoring` fulfills the first-served URL locally and suppresses any
+///   mismatched URL inline (ADR 0052; #1071).
+#[test]
+fn wall_refetch_dispatch_paused_admits_single_request_and_redirect_chain_and_suppresses_reloads_inline()
+ {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use goodfetch_protocol::page::route::UrlMatcher;
+
+    use super::Answering;
+    use crate::interception::{Interception, PageInterception, Scope};
+
+    with_harness(Map::new(), false, false, |mut h| async move {
+        let page_id = PageId("page-wall-refetch-dispatch".to_owned());
+        let cell = watch::Sender::new(page_id);
+        let session = crate::interception::tests::session_side();
+        let page_interception =
+            PageInterception::joined(&cell.subscribe(), &session.pending, &h.context.state);
+        // Arm a catch-all route so `request_waits` would return `true` (spawning
+        // a task) if `dispatch_paused` did not short-circuit Wall refetch actions.
+        let _route = Interception::arm(
+            Scope::Page(&page_interception),
+            &UrlMatcher::Glob {
+                pattern: "**/*".to_owned(),
+            },
+            &h.live.client,
+            &RequestId::Number(99),
+        )
+        .expect("route arms");
+
+        let ctx = Arc::new(h.context);
+        let mut answering = Answering::new(h.live.run.identity.clone());
+        let spawns = || {
+            h.live
+                .run
+                .identity
+                .metrics()
+                .counted_work()
+                .read(Row::InterceptedSpawns)
+        };
+
+        let guard = page_interception.wall_refetch("news.test");
+
+        // 1. S1: Before `begin_refetching()`, pre-clear timers are suppressed inline.
+        let pre_clear = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_request_params("r-pre", "net-pre", "https://news.test/article"),
+        )
+        .await;
+        ctx.dispatch_paused(pre_clear, &mut answering);
+        assert!(
+            !answering.is_empty(),
+            "suppressed pre-clear request must run inline on answering (waits = false)"
+        );
+        let ((), ()) = tokio::join!(
+            answering.drain(),
+            expect_fail_request(&mut h.played, "Aborted")
+        );
+        assert_eq!(spawns(), 0, "pre-clear suppression must spawn zero tasks");
+
+        // 2. Open single refetch slot (`Refetching { admitted: None }`).
+        guard.begin_refetching();
+
+        // Stray pre-refetch redirect before initial request is admitted -> suppressed inline.
+        let stray_pre_redir = send_paused(
+            &h.cdp,
+            &mut h.played,
+            json!({
+                "requestId": "r-stray-pre",
+                "networkId": "net-old",
+                "redirectedRequestId": "r-old-0",
+                "frameId": replay::FRAME,
+                "resourceType": "Document",
+                "request": {
+                    "url": "https://news.test/old-redirect",
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+            }),
+        )
+        .await;
+        ctx.dispatch_paused(stray_pre_redir, &mut answering);
+        let ((), ()) = tokio::join!(
+            answering.drain(),
+            expect_fail_request(&mut h.played, "Aborted")
+        );
+        assert_eq!(
+            spawns(),
+            0,
+            "stray pre-refetch redirect must spawn zero tasks"
+        );
+
+        // 3. First non-redirect main-frame request is ADMITTED (`wall_refetch_action == None`).
+        let first = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_request_params("r-1", "net-1", "https://news.test/article"),
+        )
+        .await;
+        assert!(
+            ctx.state.wall_refetch_action(&first).is_none(),
+            "first non-redirect refetch request must be admitted"
+        );
+
+        // 4. 3xx redirect hop 1 matching `network_id` & `last_paused_id` is ADMITTED.
+        let hop1 = send_paused(
+            &h.cdp,
+            &mut h.played,
+            json!({
+                "requestId": "r-2",
+                "networkId": "net-1",
+                "redirectedRequestId": "r-1",
+                "frameId": replay::FRAME,
+                "resourceType": "Document",
+                "request": {
+                    "url": "https://edge.news.test/step1",
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+            }),
+        )
+        .await;
+        assert!(
+            ctx.state.wall_refetch_action(&hop1).is_none(),
+            "3xx redirect hop matching network_id / last_paused_id must be admitted"
+        );
+
+        // 5. 3xx redirect hop 2 matching updated `last_paused_id` (even without `networkId`) is ADMITTED.
+        let hop2 = send_paused(
+            &h.cdp,
+            &mut h.played,
+            json!({
+                "requestId": "r-3",
+                "redirectedRequestId": "r-2",
+                "frameId": replay::FRAME,
+                "resourceType": "Document",
+                "request": {
+                    "url": "https://edge.news.test/final",
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+            }),
+        )
+        .await;
+        assert!(
+            ctx.state.wall_refetch_action(&hop2).is_none(),
+            "chained 3xx redirect hop matching updated last_paused_id must be admitted"
+        );
+
+        // 6. 2nd non-redirect main-frame request (location.reload / meta-refresh / Refresh: / form.submit POST)
+        //    is SUPPRESSED inline with zero `C5.spawns`.
+        for (req_id, net_id, method, url) in [
+            ("r-reload", "net-2", "GET", "https://news.test/article"),
+            ("r-meta", "net-3", "GET", "https://news.test/refresh"),
+            ("r-form", "net-4", "POST", "https://news.test/submit"),
+        ] {
+            let extra = send_paused(
+                &h.cdp,
+                &mut h.played,
+                json!({
+                    "requestId": req_id,
+                    "networkId": net_id,
+                    "frameId": replay::FRAME,
+                    "resourceType": "Document",
+                    "request": {
+                        "url": url,
+                        "method": method,
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "strict-origin-when-cross-origin",
+                    },
+                }),
+            )
+            .await;
+            ctx.dispatch_paused(extra, &mut answering);
+            let ((), ()) = tokio::join!(
+                answering.drain(),
+                expect_fail_request(&mut h.played, "Aborted")
+            );
+        }
+        assert_eq!(
+            spawns(),
+            0,
+            "suppressed 2nd navigations must spawn zero tasks"
+        );
+
+        // Unrelated redirect from another network_id + redirectedRequestId is SUPPRESSED inline.
+        let stray_redir = send_paused(
+            &h.cdp,
+            &mut h.played,
+            json!({
+                "requestId": "r-stray-2",
+                "networkId": "net-unrelated",
+                "redirectedRequestId": "r-unrelated",
+                "frameId": replay::FRAME,
+                "resourceType": "Document",
+                "request": {
+                    "url": "https://news.test/stray",
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+            }),
+        )
+        .await;
+        ctx.dispatch_paused(stray_redir, &mut answering);
+        let ((), ()) = tokio::join!(
+            answering.drain(),
+            expect_fail_request(&mut h.played, "Aborted")
+        );
+        assert_eq!(spawns(), 0);
+
+        // 7. Subresources and child frames have `main_document == false` and are never suppressed.
+        let child_doc = send_paused(
+            &h.cdp,
+            &mut h.played,
+            json!({
+                "requestId": "r-child",
+                "networkId": "net-child",
+                "frameId": "child-frame-1",
+                "resourceType": "Document",
+                "request": {
+                    "url": "https://cmp.test/frame",
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "High",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+            }),
+        )
+        .await;
+        assert!(!ctx.main_document(&child_doc));
+        let subresource = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_subresource_params("r-sub", "net-sub", "https://news.test/app.js", "Script"),
+        )
+        .await;
+        assert!(!ctx.main_document(&subresource));
+
+        // 8. `Restoring` fulfills matching first-served URL locally and suppresses mismatched URLs inline.
+        assert!(guard.begin_restore(
+            "https://news.test/article",
+            200,
+            "text/html; charset=utf-8".to_owned(),
+            b"<html><title>Short paywall</title></html>",
+        ));
+        let mismatch = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_request_params("r-mismatch", "net-mismatch", "https://news.test/challenged"),
+        )
+        .await;
+        ctx.dispatch_paused(mismatch, &mut answering);
+        let ((), ()) = tokio::join!(
+            answering.drain(),
+            expect_fail_request(&mut h.played, "Aborted")
+        );
+
+        let restore_req = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_request_params("r-rest", "net-rest", "https://news.test/article"),
+        )
+        .await;
+        ctx.dispatch_paused(restore_req, &mut answering);
+        let ((), ()) = tokio::join!(answering.drain(), async {
+            let fulfill = h.played.command().await;
+            assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+            assert_eq!(fulfill["params"]["responseCode"], json!(200));
+            assert!(h.played.send(&[answer(&fulfill, json!({}))]).await);
+        });
+        assert_eq!(
+            spawns(),
+            0,
+            "restore fulfill and mismatch suppress must spawn zero tasks"
+        );
+
+        drop(guard);
+        let after = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_request_params("r-after", "net-after", "https://news.test/article"),
+        )
+        .await;
+        assert!(ctx.state.wall_refetch_action(&after).is_none());
+
+        h.context = Arc::try_unwrap(ctx).ok().expect("only test holds ctx");
+        (h, ())
+    });
+}
+
+/// `PageContext::scheduled` must not leave `egress_refused` in
+/// `PageState.failure` while `wall_refetch` is in `SuppressingReloads` or
+/// `Restoring`, and must resume leaving `egress_refused` once the guard drops
+/// (ADR 0052; #1071).
+#[test]
+fn wall_refetch_scheduled_disallowed_scheme_ignored_while_suppressing_or_restoring() {
+    use crate::interception::PageInterception;
+
+    with_harness(Map::new(), false, false, |h| async move {
+        let page_id = PageId("page-wall-refetch-scheduled".to_owned());
+        let cell = watch::Sender::new(page_id);
+        let session = crate::interception::tests::session_side();
+        let page_interception =
+            PageInterception::joined(&cell.subscribe(), &session.pending, &h.context.state);
+
+        // Starts in `SuppressingReloads`: scheduled `data:` navigation must be ignored.
+        let guard = page_interception.wall_refetch("news.test");
+        h.context
+            .scheduled(replay::FRAME, "data:text/html,<h1>x</h1>");
+        assert!(
+            page_interception.take_failure().is_none(),
+            "scheduled disallowed scheme must be ignored during SuppressingReloads"
+        );
+
+        // During `Restoring`: scheduled `data:` navigation must be ignored.
+        assert!(guard.begin_restore(
+            "https://news.test/article",
+            200,
+            "text/html".to_owned(),
+            b"<html>Short paywall</html>",
+        ));
+        h.context
+            .scheduled(replay::FRAME, "data:text/html,<h1>y</h1>");
+        assert!(
+            page_interception.take_failure().is_none(),
+            "scheduled disallowed scheme must be ignored during Restoring"
+        );
+
+        // During `Refetching`: scheduled `data:` leaves `egress_refused` (so a
+        // non-refused refetch never silently drops a violation), and
+        // `clear_refetch_failure()` clears it cleanly on refusal teardown.
+        guard.begin_refetching();
+        h.context
+            .scheduled(replay::FRAME, "data:text/html,<h1>z</h1>");
+        guard.clear_refetch_failure();
+        assert!(
+            page_interception.take_failure().is_none(),
+            "clear_refetch_failure must clear egress_refused accrued during Refetching"
+        );
+
+        // Once the guard drops, scheduled disallowed schemes leave `egress_refused` again.
+        drop(guard);
+        h.context
+            .scheduled(replay::FRAME, "data:text/html,<h1>after</h1>");
+        let after = page_interception
+            .take_failure()
+            .expect("scheduled disallowed scheme must leave egress_refused after guard drops");
+        assert_eq!(after.code(), "egress_refused");
+
+        (h, ())
+    });
+}
+
+/// During `Refetching`, `stage_read_paused_with_headers` retains the decoded
+/// main-frame response body on `WallRefetchGuard` across `suppress_reloads()`
+/// (including `#hop` request IDs) and drops it on `begin_restore()` so S6/S7
+/// classification never loses the body to `about:blank`/`blob:`/`data:`
+/// eviction (ADR 0052; #1071).
+#[test]
+fn wall_refetch_retains_fetch_staged_body_across_suppress_reloads_and_releases_on_restore() {
+    use crate::interception::PageInterception;
+
+    with_harness(Map::new(), false, false, |mut h| async move {
+        let page_id = PageId("page-wall-refetch-body".to_owned());
+        let cell = watch::Sender::new(page_id);
+        let session = crate::interception::tests::session_side();
+        let page_interception =
+            PageInterception::joined(&cell.subscribe(), &session.pending, &h.context.state);
+
+        let guard = page_interception.wall_refetch("anubis.test");
+        guard.begin_refetching();
+
+        let paused = h
+            .paused(
+                "fetch-refetch-1",
+                "net-refetch-1",
+                replay::FRAME,
+                "https://anubis.test/article",
+                200,
+                &[("Content-Type", "text/html")],
+            )
+            .await;
+        let body_bytes = Bytes::from_static(
+            b"<html><script src=\"/.within.website/x/cmd/anubis/static/js/main.mjs\"></script></html>",
+        );
+        h.context
+            .stage_read_paused(&paused, &super::ReadBody::Whole(body_bytes));
+
+        assert!(
+            guard
+                .response_body_text("net-refetch-1#1")
+                .is_some_and(|text| text.contains("anubis/static/js/main.mjs")),
+            "Refetching must retain staged main-frame body keyed by base request_id"
+        );
+        assert!(guard.response_body_text("other-loader").is_none());
+
+        guard.suppress_reloads();
+        assert!(
+            guard
+                .response_body_text("net-refetch-1")
+                .is_some_and(|text| text.contains("anubis/static/js/main.mjs")),
+            "suppress_reloads must preserve the staged refetch body for classify_reloaded_block"
+        );
+
+        assert!(guard.begin_restore(
+            "https://anubis.test/article",
+            200,
+            "text/html".to_owned(),
+            b"<html>Short paywall</html>",
+        ));
+        assert!(
+            guard.response_body_text("net-refetch-1").is_none(),
+            "begin_restore must release the staged refetch body"
         );
 
         (h, ())

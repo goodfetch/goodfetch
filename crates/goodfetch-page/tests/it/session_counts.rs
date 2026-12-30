@@ -178,20 +178,22 @@ fn each_event_visits_one_reader_of_the_connection_with_a_route_and_a_listener_on
 }
 
 /// On each of the three documents with actions, a click, two fills sent at
-/// once, a press and a scroll collection each wait for one check, which sends
-/// one command on the document's kept guard bundle handle (`objectId`) and
-/// sends no script source (`C3.script_sends == 0`, #1893). The guard bundle is
-/// evaluated once per document (four times across the four non-blocked
-/// documents), and neither `check.js`, `disarm.js`, nor `set_value.js` is sent
-/// again. Each kind's commands: the click checks, moves, presses and releases
-/// the pointer and disarms; each fill checks and inserts its text, the second
-/// in its turn after the first, which costs it no command more; the press
-/// checks, sends its key down and up, and waits for the renderer; each scroll
-/// collection's scroll checks and scrolls the last match in one command (#807).
-/// With Run trace Timeline capture active by default (#1026), each guarded
-/// action also sends `Page.captureScreenshot` and `DOMSnapshot.captureSnapshot`
-/// inside the guard (+2 commands per attempt); under `trace.keep: "never"`
-/// (`trace_off`), each kind returns to its non-trace baseline `[15, 12, 12, 3]`.
+/// once, a press, a scroll collection and a discovery click-to-enqueue each
+/// wait for one check, which sends one command on the document's kept guard
+/// bundle handle (`objectId`) and sends no script source (`C3.script_sends == 0`,
+/// #1893). The guard bundle is evaluated once per document (four times across
+/// the four non-blocked documents), and neither `check.js`, `disarm.js`, nor
+/// `set_value.js` is sent again. Each kind's commands: the click checks,
+/// moves, presses and releases the pointer and disarms; each fill checks and
+/// inserts its text, the second in its turn after the first, which costs it no
+/// command more; the press checks, sends its key down and up, and waits for
+/// the renderer; each scroll collection's scroll checks and scrolls the last
+/// match in one command (#807); each discovery click-to-enqueue checks, moves,
+/// presses and releases the pointer and disarms (#1475). With Run trace
+/// Timeline capture active by default (#1026), each guarded action also sends
+/// `Page.captureScreenshot` and `DOMSnapshot.captureSnapshot` inside the guard
+/// (+2 commands per attempt); under `trace.keep: "never"` (`trace_off`), each
+/// kind returns to its non-trace baseline `[15, 12, 12, 3, 15]`.
 #[test]
 fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
     let counted = run(None);
@@ -201,12 +203,13 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
         counted.attempts,
         BTreeMap::from([
             ("click", 3),
+            ("click_to_enqueue", 3),
             ("fill", 6),
             ("press", 3),
-            ("scroll_collect", 3)
+            ("scroll_collect", 3),
         ])
     );
-    assert_eq!(checks, 15);
+    assert_eq!(checks, 18);
     assert_eq!(counted.count(Row::ActionScriptSends), 0);
     assert_eq!(counted.count(Row::ActionCheckCommands), checks);
     assert_eq!(counted.guard_installs, counted.documents);
@@ -217,12 +220,13 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
             Row::ActionFillCommands,
             Row::ActionPressCommands,
             Row::ActionScrollCollectCommands,
+            Row::ActionClickToEnqueueCommands,
         ]
         .map(|row| counted.count(row)),
-        [21, 24, 18, 9]
+        [21, 24, 18, 9, 21]
     );
     // Each attempt asks its Page's owner for its turn, once.
-    assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 15);
+    assert_eq!(counted.count(Row::ActionOwnerRoundTrips), 18);
 
     let trace_off = run_with(
         Map::from_iter([("trace".to_owned(), json!({ "keep": "never" }))]),
@@ -234,11 +238,68 @@ fn a_sessions_actions_count_each_check_and_their_commands_by_kind() {
             Row::ActionFillCommands,
             Row::ActionPressCommands,
             Row::ActionScrollCollectCommands,
+            Row::ActionClickToEnqueueCommands,
         ]
         .map(|row| trace_off.count(row)),
-        [15, 12, 12, 3]
+        [15, 12, 12, 3, 15]
     );
-    assert_eq!(trace_off.count(Row::ActionOwnerRoundTrips), 15);
+    assert_eq!(trace_off.count(Row::ActionOwnerRoundTrips), 18);
+}
+
+/// With a `page.add_locator_handler` registered on the page, every guarded
+/// action's `Turn::check` checks the handler inline inside the kept guard
+/// bundle handle (`PageWorlds`), keeping `C2.commands`, `C2.world_creations`,
+/// `C3.script_sends`, `C3.check_commands`, `C3.commands.*`, and
+/// `C3.owner_round_trips` identical to a page with no handler registered
+/// (ADR 0140, #3283).
+/// Covers: `story:5-54`, `operation:page.add_locator_handler`
+#[test]
+fn a_registered_locator_handler_keeps_c2_and_c3_counts_at_register_figures() {
+    let _env = goodfetch_test_support::TestEnv::new();
+    let without = run(None);
+    let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
+    let metrics = Metrics::none();
+    let with_handler = counted(
+        (Browsers::Borrowed, Armed::LocatorHandler, Viewer::Off),
+        home.path(),
+        metrics,
+        Map::new(),
+        None,
+    );
+
+    assert_eq!(without.locator_handler_checks, 0);
+    assert_eq!(with_handler.locator_handler_checks, with_handler.checks);
+    assert_eq!(with_handler.checks, without.checks);
+    assert_eq!(with_handler.guard_installs, with_handler.documents);
+    assert_eq!(with_handler.guard_source_sends, with_handler.guard_installs);
+    assert_eq!(with_handler.count(Row::ActionScriptSends), 0);
+    assert_eq!(with_handler.count(Row::PageReadWorldCreations), 0);
+    assert_eq!(
+        with_handler.count(Row::PageReadCommands),
+        without.count(Row::PageReadCommands)
+    );
+    assert_eq!(
+        with_handler.count(Row::ActionCheckCommands),
+        without.count(Row::ActionCheckCommands)
+    );
+    assert_eq!(
+        [
+            Row::ActionClickCommands,
+            Row::ActionFillCommands,
+            Row::ActionPressCommands,
+            Row::ActionScrollCollectCommands,
+            Row::ActionOwnerRoundTrips,
+        ]
+        .map(|row| with_handler.count(row)),
+        [
+            Row::ActionClickCommands,
+            Row::ActionFillCommands,
+            Row::ActionPressCommands,
+            Row::ActionScrollCollectCommands,
+            Row::ActionOwnerRoundTrips,
+        ]
+        .map(|row| without.count(row))
+    );
 }
 
 /// A page with no `page.on` listener formats no page event even when every
@@ -343,17 +404,21 @@ fn a_planted_encode_adds_one_a_command() {
 }
 
 /// Each engine read in a frame (locator wait, default-mode `page.aria_snapshot`,
-/// or isolated-world page function) sends one command in the kept isolated world
-/// of that frame's document, making no world once the document's world was made,
-/// once its Page's owner answered its one ask (ADR 0146): every command sent
-/// while the program read is a read's, and five reads (two locator waits, one
-/// default-mode `page.aria_snapshot`, and two isolated evaluates) ran in each of
-/// the four non-blocked documents.
+/// 200-cell table `locator.all_text_contents`, or isolated-world page function)
+/// sends one command in the kept isolated world of that frame's document, making
+/// no world once the document's world was made, once its Page's owner answered
+/// its one ask (ADR 0146): every command sent while the program read is a
+/// read's, and six reads (two locator waits, one default-mode
+/// `page.aria_snapshot`, one 200-cell `locator.all_text_contents`, and two
+/// isolated evaluates) ran in each of the four non-blocked documents (#3281).
+///
+/// Covers: `story:5-32`, `story:5-33`
 #[test]
 fn each_read_counts_its_commands_its_world_and_its_ask() {
     let counted = run(None);
 
-    assert_eq!((counted.reads, counted.documents), (20, 4));
+    assert_eq!((counted.reads, counted.documents), (24, 4));
+    assert_eq!(counted.table_reads, 4);
     assert_eq!(
         READ_ROWS.map(|row| counted.count(row)),
         [counted.reads, 0, 0, counted.reads]
@@ -462,6 +527,7 @@ fn a_planted_unit_adds_one_a_read(#[case] row: Row, #[case] per_read: u64) {
 #[case::fill_commands(Row::ActionFillCommands)]
 #[case::press_commands(Row::ActionPressCommands)]
 #[case::scroll_collect_commands(Row::ActionScrollCollectCommands)]
+#[case::click_to_enqueue_commands(Row::ActionClickToEnqueueCommands)]
 #[case::owner_round_trips(Row::ActionOwnerRoundTrips)]
 fn a_planted_unit_adds_one_a_command_to_an_actions_row(#[case] row: Row) {
     let unplanted = run(None);
@@ -1333,19 +1399,20 @@ fn stealth_with_human_input_off_keeps_standard_c3_action_figures() {
             Row::ActionFillCommands,
             Row::ActionPressCommands,
             Row::ActionHumanInputCommands,
+            Row::ActionHumanTypingCommands,
         ]
         .map(|row| counted.count(row)),
-        [21, 24, 18, 0]
+        [21, 24, 18, 0, 0]
     );
 }
 
 /// In a `stealth` Session with `stealth.human_input` on, the engine's
-/// human-like clicks and fills count on human-like input's own
-/// `C3.commands` action kind, bounded by `EVENTS_PER_GESTURE` per gesture,
-/// while direct `Action::Press` keeps its standard `C3.commands.press` row
-/// (ADR 0140, #1018).
+/// human-like clicks and scrolls count on `C3.commands.human_input`, human-like
+/// typing (`fill` / `press_sequentially`) counts on `C3.commands.human_typing`
+/// bounded per character, and direct `Action::Press` keeps its standard
+/// `C3.commands.press` row (ADR 0140, #1018, #1022).
 ///
-/// Covers: `story:8-42`, `setting:stealth.human_input`
+/// Covers: `story:8-42`, `story:8-44`, `setting:stealth.human_input`
 #[test]
 fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
@@ -1373,11 +1440,19 @@ fn stealth_with_human_input_on_counts_on_its_own_c3_action_kind() {
         [0, 0, 18]
     );
     let human = counted.count(Row::ActionHumanInputCommands);
-    // Three clicks (<= 100 moves + press/release + check + disarm + 2 trace capture each) and
-    // six 5-char fills (<= 3 keystrokes * 2 events + check + verify + 2 trace capture each).
+    let typing = counted.count(Row::ActionHumanTypingCommands);
+    // Three clicks (<= 100 moves + press/release + check + disarm + 2 trace capture each) plus
+    // three scroll-collect attempts.
     assert!(
-        human > 39 && human <= 3 * 107 + 6 * 38,
-        "unexpected human-like input C3.commands count: {human}"
+        human > 6 && human <= 3 * 107 + 3 * 107,
+        "unexpected human-like input C3.commands.human_input count: {human}"
+    );
+    // Six 5-char fills (30 chars; <= 3 keystrokes * 2 events per char + check + verify + 2 trace capture per fill).
+    assert_eq!(counted.human_typing_chars, 30);
+    assert!(
+        typing >= counted.human_typing_chars * 2 && typing <= 6 * 38,
+        "unexpected human-like typing C3.commands.human_typing count: {typing} for {} chars",
+        counted.human_typing_chars
     );
     #[expect(
         clippy::disallowed_methods,

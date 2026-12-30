@@ -32,7 +32,8 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
 use goodfetch_protocol::page::{
-    BodyHandle, PageAttempt, PageId, PageResponse, ResponseRedirect, SessionId,
+    BodyHandle, DEFAULT_TEST_ID_ATTRIBUTE, LOCATOR_TEST_ID_ATTRIBUTE, PageAttempt, PageId,
+    PageResponse, ResponseRedirect, SessionId,
 };
 use goodfetch_protocol::run::RunId;
 use tokio::sync::oneshot;
@@ -1046,14 +1047,19 @@ impl Served {
     pub(super) fn open_for_links(
         &self,
         page_id: &PageId,
-    ) -> Option<(Arc<ServedDocument>, &'static Encoding, Arc<untouched::Read>)> {
+    ) -> Option<(Arc<ServedPage>, &'static Encoding)> {
         let tables = lock(&self.tables);
         let doc = tables.pages.get(page_id)?.as_document()?;
-        Some((
-            Arc::clone(&doc.page.document),
-            doc.encoding,
-            Arc::clone(&doc.page.untouched),
-        ))
+        Some((Arc::clone(&doc.page), doc.encoding))
+    }
+
+    pub(super) fn browser_not_document(&self, page_id: &PageId) -> Option<String> {
+        lock(&self.tables)
+            .pages
+            .get(page_id)
+            .and_then(PageState::browser_read)
+            .and_then(|read| read.not_document.as_ref())
+            .map(|doc| doc.content_type().to_owned())
     }
 
     pub(super) fn open_for_fields(
@@ -1105,13 +1111,6 @@ impl Served {
             kept,
             cursor,
         }));
-    }
-
-    pub(super) fn is_served_page(&self, page_id: &PageId) -> bool {
-        lock(&self.tables)
-            .pages
-            .get(page_id)
-            .is_some_and(|state| matches!(state, PageState::Document(_)))
     }
 
     pub(super) fn is_light_page(&self, page_id: &PageId) -> bool {
@@ -1258,6 +1257,7 @@ impl Served {
             .get(page_id)
             .and_then(PageState::as_document)
             .map(|doc| Arc::clone(&doc.page.hand_over))?;
+        hand_over.lease.check().ok()?;
         hand_over.lease.enclosing()
     }
 
@@ -2805,6 +2805,28 @@ impl ServedPage {
         &self.document
     }
 
+    /// Resolves `locator.test_id_attribute` for this served page: the Label's
+    /// override when set, else the Run's resolved setting, else `data-testid`.
+    pub(in crate::tiers) fn test_id_attribute(&self) -> String {
+        if let Some(value) = self
+            .hand_over
+            .label_settings
+            .get(LOCATOR_TEST_ID_ATTRIBUTE.name)
+            .and_then(serde_json::Value::as_str)
+        {
+            return value.to_owned();
+        }
+        self.document.run.identity.settings().map_or_else(
+            || DEFAULT_TEST_ID_ATTRIBUTE.to_owned(),
+            |settings| {
+                settings
+                    .resolved()
+                    .get::<&str>(&LOCATOR_TEST_ID_ATTRIBUTE)
+                    .to_owned()
+            },
+        )
+    }
+
     pub(in crate::tiers) fn observed_at(&self) -> Option<std::time::SystemTime> {
         self.observed_at
     }
@@ -2919,12 +2941,14 @@ mod test_helpers {
     use crate::use_signals::UseSignals;
 
     impl Served {
-        pub(in crate::tiers) fn insert_test_discovered_api_page(
+        fn insert_test_document_page(
             &self,
             page_id: &PageId,
             document: Arc<ServedDocument>,
             http: HttpTier,
+            choice: TierChoice,
             hand_over: Arc<HandOver>,
+            url: String,
         ) {
             lock(&self.tables).pages.insert(
                 page_id.clone(),
@@ -2933,17 +2957,11 @@ mod test_helpers {
                         document,
                         status: 200,
                         http,
-                        choice: TierChoice {
-                            tier: FetchTier::DiscoveredApi,
-                            forced: Some(crate::choice::Forced {
-                                label: None,
-                                strict_http: false,
-                            }),
-                        },
+                        choice,
                         escalated: None,
                         requests: 0,
                         bodies: BTreeMap::new(),
-                        history: vec!["http://127.0.0.1/feed".to_owned()],
+                        history: vec![url],
                         at: 0,
                         not_document: None,
                         selected_doc: None,
@@ -2965,6 +2983,41 @@ mod test_helpers {
                     replay: None,
                     pending_bytes: None,
                 }),
+            );
+        }
+
+        pub(in crate::tiers) fn insert_test_http_page(
+            &self,
+            page_id: &PageId,
+            document: Arc<ServedDocument>,
+            http: HttpTier,
+            choice: TierChoice,
+            hand_over: Arc<HandOver>,
+        ) {
+            let url = document.url.as_str().to_owned();
+            self.insert_test_document_page(page_id, document, http, choice, hand_over, url);
+        }
+
+        pub(in crate::tiers) fn insert_test_discovered_api_page(
+            &self,
+            page_id: &PageId,
+            document: Arc<ServedDocument>,
+            http: HttpTier,
+            hand_over: Arc<HandOver>,
+        ) {
+            self.insert_test_document_page(
+                page_id,
+                document,
+                http,
+                TierChoice {
+                    tier: FetchTier::DiscoveredApi,
+                    forced: Some(crate::choice::Forced {
+                        label: None,
+                        strict_http: false,
+                    }),
+                },
+                hand_over,
+                "http://127.0.0.1/feed".to_owned(),
             );
         }
     }

@@ -211,6 +211,9 @@ pub enum ElementState {
     Visible,
     /// No element matches, or the one that does is not visible.
     Hidden,
+    /// One element matches and is enabled (not `:disabled` or
+    /// `aria-disabled="true"`, following `<label>` to its control).
+    Enabled,
 }
 
 /// What `locator.wait_for` takes: the locator and the state of its element.
@@ -249,6 +252,23 @@ pub struct Count {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub max: Option<u64>,
+}
+
+impl Count {
+    /// An exact match count (`min == max == Some(n)`).
+    #[must_use]
+    pub const fn exact(n: u64) -> Self {
+        Self {
+            min: Some(n),
+            max: Some(n),
+        }
+    }
+}
+
+impl From<u64> for Count {
+    fn from(n: u64) -> Self {
+        Self::exact(n)
+    }
 }
 
 /// What `locator.wait_for_count` takes: the locator and the count its
@@ -393,7 +413,7 @@ pub const LOCATOR_WAIT_FOR_FUNCTION: Operation = Operation {
 /// `locator.wait_for`.
 pub const LOCATOR_WAIT_FOR: Operation = Operation {
     name: "locator.wait_for",
-    description: "Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.",
+    description: "Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.",
     class: OperationClass::Read,
     kind: OperationKind::Waiter,
     reach: Reach::AllSurfaces,
@@ -425,3 +445,49 @@ pub const LOCATOR_WAIT_FOR_COUNT: Operation = Operation {
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{ElementState, LOCATOR_WAIT_FOR, LocatorWaitForParams};
+    use crate::page::{Locator, PageId};
+
+    #[test]
+    fn element_state_enabled_round_trips_on_the_wire_and_default_remains_visible() {
+        assert_eq!(ElementState::default(), ElementState::Visible);
+        assert_eq!(
+            serde_json::to_value(ElementState::Enabled).unwrap(),
+            json!("enabled")
+        );
+        assert_eq!(
+            serde_json::from_value::<ElementState>(json!("enabled")).unwrap(),
+            ElementState::Enabled
+        );
+
+        let params: LocatorWaitForParams = serde_json::from_value(json!({
+            "locator": { "page_id": "p-1", "selector": "#save" },
+            "state": "enabled",
+        }))
+        .unwrap();
+        assert_eq!(
+            params,
+            LocatorWaitForParams {
+                locator: Locator::new(PageId("p-1".to_owned()), "#save"),
+                state: Some(ElementState::Enabled),
+                timeout: None,
+            }
+        );
+
+        let mut generator = schemars::SchemaGenerator::default();
+        let schema = serde_json::to_value((LOCATOR_WAIT_FOR.params)(&mut generator)).unwrap();
+        let defs = serde_json::to_value(generator.definitions()).unwrap();
+        let variants = defs["ElementState"]["oneOf"]
+            .as_array()
+            .expect("ElementState schema variants");
+        assert!(
+            variants.iter().any(|entry| entry["const"] == "enabled"),
+            "ElementState schema must include \"enabled\": {schema} {defs}"
+        );
+    }
+}

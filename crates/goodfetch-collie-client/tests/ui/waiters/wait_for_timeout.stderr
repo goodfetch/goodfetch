@@ -1,0 +1,83 @@
+warning: use of deprecated method `goodfetch_collie_client::page_waiters::<impl goodfetch_collie_client::Page>::wait_for_timeout`: Fixed sleeps are removed (ADR 0080): use an app-state wait (`wait_for_url`, `wait_for_response`, `wait_for_request`, `wait_for_request_finished`, `wait_for_load_state`, `wait_for_function`, `wait_for_event`, `locator.wait_for`, `locator.wait_for_count`), or the host's own timer (`tokio::time::sleep` / `std::thread::sleep`).
+ --> tests/ui/waiters/wait_for_timeout.rs:5:18
+  |
+5 |     let _ = page.wait_for_timeout(100);
+  |                  ^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(deprecated)]` on by default
+
+error[E0308]: mismatched types
+ --> tests/ui/waiters/wait_for_timeout.rs:5:35
+  |
+5 |     let _ = page.wait_for_timeout(100);
+  |                  ---------------- ^^^ expected `Infallible`, found integer
+  |                  |
+  |                  arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/page_waiters.rs
+  |
+  |     pub fn wait_for_timeout(&self, never: Infallible) -> ! {
+  |            ^^^^^^^^^^^^^^^^
+
+warning: unreachable statement
+ --> tests/ui/waiters/wait_for_timeout.rs:6:5
+  |
+5 |     let _ = page.wait_for_timeout(100);
+  |             -------------------------- any code following this expression is unreachable
+6 |     let _ = page.off("console", || ());
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+  |
+  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+error[E0599]: no method named `off` found for reference `&goodfetch_collie_client::Page` in the current scope
+ --> tests/ui/waiters/wait_for_timeout.rs:6:18
+  |
+6 |     let _ = page.off("console", || ());
+  |                  ^^^ method not found in `&goodfetch_collie_client::Page`
+
+error[E0599]: no method named `once` found for reference `&goodfetch_collie_client::Page` in the current scope
+ --> tests/ui/waiters/wait_for_timeout.rs:7:18
+  |
+7 |     let _ = page.once("console", || ());
+  |                  ^^^^ method not found in `&goodfetch_collie_client::Page`
+
+warning: use of deprecated method `goodfetch_collie_client::blocking::waiter::<impl goodfetch_collie_client::blocking::Page>::wait_for_timeout`: Fixed sleeps are removed (ADR 0080): use an app-state wait (`wait_for_url`, `wait_for_response`, `wait_for_request`, `wait_for_request_finished`, `wait_for_load_state`, `wait_for_function`, `wait_for_event`, `locator.wait_for`, `locator.wait_for_count`), or the host's own timer (`std::thread::sleep`).
+  --> tests/ui/waiters/wait_for_timeout.rs:11:18
+   |
+11 |     let _ = page.wait_for_timeout(100);
+   |                  ^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/waiters/wait_for_timeout.rs:11:35
+   |
+11 |     let _ = page.wait_for_timeout(100);
+   |                  ---------------- ^^^ expected `Infallible`, found integer
+   |                  |
+   |                  arguments to this method are incorrect
+   |
+note: method defined here
+  --> src/blocking/waiter.rs
+   |
+   |     pub fn wait_for_timeout(&self, never: Infallible) -> ! {
+   |            ^^^^^^^^^^^^^^^^
+
+warning: unreachable statement
+  --> tests/ui/waiters/wait_for_timeout.rs:12:5
+   |
+11 |     let _ = page.wait_for_timeout(100);
+   |             -------------------------- any code following this expression is unreachable
+12 |     let _ = page.off("console", || ());
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+
+error[E0599]: no method named `off` found for reference `&goodfetch_collie_client::blocking::Page` in the current scope
+  --> tests/ui/waiters/wait_for_timeout.rs:12:18
+   |
+12 |     let _ = page.off("console", || ());
+   |                  ^^^ method not found in `&goodfetch_collie_client::blocking::Page`
+
+error[E0599]: no method named `once` found for reference `&goodfetch_collie_client::blocking::Page` in the current scope
+  --> tests/ui/waiters/wait_for_timeout.rs:13:18
+   |
+13 |     let _ = page.once("console", || ());
+   |                  ^^^^ method not found in `&goodfetch_collie_client::blocking::Page`

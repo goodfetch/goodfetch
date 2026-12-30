@@ -10,6 +10,7 @@ import {
   ArtifactDownloadFailedError,
   BlockedError,
   CallCancelledError,
+  ChallengeUnsolvedError,
   collieErrorClasses,
   errorGroupClasses,
   HookFailedError,
@@ -396,6 +397,53 @@ describe("errorOfReply", () => {
       sent: error.details["retry_after"],
     }).toEqual({ retryAfter, sent });
   });
+
+  // ADRs 0035, 0079 and 0092: `challenge_unsolved` is a `PageError` whose
+  // typed details carry its Block cause (kept as received when unknown),
+  // status and ladder `steps`.
+  test.for([
+    { blockCause: "challenge", status: 403 },
+    { blockCause: "captcha", status: 200 },
+    { blockCause: "vendor_puzzle", status: 403 },
+  ])(
+    "reads challenge_unsolved's typed details for $blockCause",
+    { tags: ["story:11-102", "error:challenge_unsolved"] },
+    ({ blockCause, status }) => {
+      const steps = [
+        { step: "filter_retry", outcome: "skipped", reason: "no_filter_hit" },
+        { step: "timed_wait", outcome: "timed_out", reason: "timeout.challenge_wait" },
+      ] as const;
+      const error = errorOfReply(
+        {
+          code: -32003,
+          message: "the Challenge ladder did not pass the challenge",
+          data: {
+            code: "challenge_unsolved",
+            retryable: false,
+            block_cause: blockCause,
+            url: "https://shop.test/interstitial",
+            status,
+            steps,
+          },
+        },
+        collieErrorClasses,
+      );
+
+      expect(error).toBeInstanceOf(ChallengeUnsolvedError);
+      expect(error).toBeInstanceOf(PageError);
+      expect(error).toMatchObject({
+        code: "challenge_unsolved",
+        group: "page",
+        retryable: false,
+        url: "https://shop.test/interstitial",
+        typedDetails: {
+          blockCause,
+          status,
+          steps,
+        },
+      });
+    },
+  );
 
   // ADRs 0080 and 0101: `model_unavailable`'s `retry_after` is how long the
   // Model provider asks to wait, a duration in milliseconds, never a point

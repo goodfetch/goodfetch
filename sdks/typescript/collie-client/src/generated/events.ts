@@ -70,7 +70,7 @@ export interface CollieEventPayloads {
    */
   "page.dom_content_loaded": PageFired;
   /**
-   * A navigation of the page reached a file the browser downloads instead of showing, such as a PDF: the navigation answers no response and the page keeps its document. Names the page, the file's URL and the name the browser suggests.
+   * A navigation, action, or external library on a Lent page started a download the engine keeps with the Run: names the page, its Run-scoped Download ID, the file's URL and the name the browser suggests. Sent on each `page.on` call that listens to `download`, and published on the Run's event stream when a navigation turns into a download or a Lent page completes one.
    *
    * @experimental
    */

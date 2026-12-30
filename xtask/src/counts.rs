@@ -279,7 +279,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 198] = [
+static ROWS: [Row; 200] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -1434,9 +1434,23 @@ static ROWS: [Row; 198] = [
         valgrind: None,
     },
     Row {
+        name: "C3.commands.human_typing",
+        family: "B2",
+        unit: "human_typing_chars",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
         name: "C3.commands.scroll_collect",
         family: "B2",
         unit: "scroll_collect_attempts",
+        happens: true,
+        valgrind: None,
+    },
+    Row {
+        name: "C3.commands.click_to_enqueue",
+        family: "B2",
+        unit: "click_to_enqueue_attempts",
         happens: true,
         valgrind: None,
     },

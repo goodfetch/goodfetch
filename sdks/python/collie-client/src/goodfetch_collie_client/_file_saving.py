@@ -407,7 +407,15 @@ def _prepare_staging_path(kind: _SaveKind, given: str, call: str) -> tuple[Path,
         )
     except OSError as error:
         _raise(kind, _failure_of(error, mkdir_action), given, call)
-    return target, folder / f".{target.name}.{secrets.token_hex(6)}.partial"
+    token = secrets.token_hex(6)
+    # Bound the hidden sibling name to <= 255 bytes (`NAME_MAX`) so long
+    # destination filenames never fail with `ENAMETOOLONG` (#3288).
+    # Overhead for `.` + `.` + 12 hex chars + `.partial` is 22 bytes.
+    if len(os.fsencode(target.name)) + 22 <= 255:
+        partial_name = f".{target.name}.{token}.partial"
+    else:
+        partial_name = f".gf.{token}.partial"
+    return target, folder / partial_name
 
 
 def _hide_staging(

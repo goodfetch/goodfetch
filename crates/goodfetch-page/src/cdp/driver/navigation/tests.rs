@@ -849,3 +849,177 @@ fn a_renderer_crash_before_navigate_answers_ends_follow_with_crashed() {
         );
     });
 }
+
+/// Under `finish_on_stopped()` (Wall refetch), a suppressed mid-`<head>`
+/// `location.reload()` (`later_aborted`) must NOT settle the navigation before
+/// `DOMContentLoaded` fires (while remaining response chunks containing `<body>`
+/// are still in flight); once `DOMContentLoaded` fires, `later_aborted` settles
+/// immediately with `settled_early == true`, whereas reaching `WaitUntil::Load`
+/// reports `settled_early == false` (ADR 0052; #1071).
+#[test]
+fn finish_on_stopped_does_not_settle_on_later_aborted_before_dom_content_loaded() {
+    let url = "https://chunked-head.test/article";
+    let mut navigation = Navigation::of(FRAME.to_owned()).finish_on_stopped();
+    let initial_events = [
+        event(
+            "Page.frameStartedNavigating",
+            json!({
+                "frameId": FRAME,
+                "url": url,
+                "loaderId": "loader-1",
+                "navigationType": "differentDocument",
+            }),
+        ),
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "loader-1",
+                "loaderId": "loader-1",
+                "documentURL": url,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.0,
+                "wallTime": 1.0,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": FRAME,
+            }),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({
+                "requestId": "loader-1",
+                "loaderId": "loader-1",
+                "timestamp": 1.1,
+                "type": "Document",
+                "response": {
+                    "url": url,
+                    "status": 200,
+                    "statusText": "OK",
+                    "headers": { "content-type": "text/html" },
+                    "mimeType": "text/html",
+                    "charset": "utf-8",
+                    "connectionReused": false,
+                    "connectionId": 1.0,
+                    "encodedDataLength": 64.0,
+                    "securityState": "neutral",
+                    "fromDiskCache": false,
+                    "fromServiceWorker": false,
+                },
+                "hasExtraInfo": false,
+                "frameId": FRAME,
+            }),
+        ),
+        event(
+            "Page.frameNavigated",
+            json!({
+                "frame": {
+                    "id": FRAME,
+                    "loaderId": "loader-1",
+                    "url": url,
+                    "domainAndRegistry": "chunked-head.test",
+                    "securityOrigin": "https://chunked-head.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                },
+                "type": "Navigation",
+            }),
+        ),
+        // Chunk 1 `<head><script>location.reload()</script></head>` starts
+        // `loader-2`, which Wall refetch suppresses with `ERR_ABORTED`.
+        event(
+            "Page.frameStartedNavigating",
+            json!({
+                "frameId": FRAME,
+                "url": url,
+                "loaderId": "loader-2",
+                "navigationType": "differentDocument",
+            }),
+        ),
+        event(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "loader-2",
+                "loaderId": "loader-2",
+                "documentURL": url,
+                "request": {
+                    "url": url,
+                    "method": "GET",
+                    "headers": {},
+                    "initialPriority": "VeryHigh",
+                    "referrerPolicy": "strict-origin-when-cross-origin",
+                },
+                "timestamp": 1.2,
+                "wallTime": 1.2,
+                "initiator": { "type": "other" },
+                "redirectHasExtraInfo": false,
+                "type": "Document",
+                "frameId": FRAME,
+            }),
+        ),
+        event(
+            "Network.loadingFailed",
+            json!({
+                "requestId": "loader-2",
+                "timestamp": 1.25,
+                "type": "Document",
+                "errorText": "net::ERR_ABORTED",
+                "canceled": true,
+            }),
+        ),
+    ];
+    for ev in &initial_events {
+        navigation.feed(ev);
+    }
+
+    assert_eq!(
+        navigation.outcome(&Expected::FirstStarted, WaitUntil::Load, false),
+        None,
+        "aborted mid-<head> reload must not settle before DOMContentLoaded"
+    );
+
+    navigation.feed(&event(
+        "Page.lifecycleEvent",
+        json!({
+            "frameId": FRAME,
+            "loaderId": "loader-1",
+            "name": "DOMContentLoaded",
+            "timestamp": 1.5,
+        }),
+    ));
+    let settled = navigation.outcome(&Expected::FirstStarted, WaitUntil::Load, false);
+    assert!(
+        matches!(
+            &settled,
+            Some(Ok(Arrived::Document(Some(doc))))
+                if doc.loader.as_deref() == Some("loader-1") && doc.settled_early
+        ),
+        "once DOMContentLoaded fires, later_aborted must settle early: {settled:?}"
+    );
+
+    navigation.feed(&event(
+        "Page.lifecycleEvent",
+        json!({
+            "frameId": FRAME,
+            "loaderId": "loader-1",
+            "name": "load",
+            "timestamp": 1.6,
+        }),
+    ));
+    let loaded = navigation.outcome(&Expected::FirstStarted, WaitUntil::Load, false);
+    assert!(
+        matches!(
+            &loaded,
+            Some(Ok(Arrived::Document(Some(doc)))) if !doc.settled_early
+        ),
+        "once WaitUntil::Load is reached, settled_early must be false: {loaded:?}"
+    );
+}

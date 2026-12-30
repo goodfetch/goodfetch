@@ -147,6 +147,19 @@ async def test_replaces_a_file_at_the_path_whole_from_parts(tmp_path: Path) -> N
     assert names_in(tmp_path) == ["data.csv"]
 
 
+async def test_bounds_partial_sibling_name_for_245_byte_filename(
+    tmp_path: Path,
+) -> None:
+    """A 245-byte filename falls back to `.gf.<hex>.partial` to stay <= 255 bytes."""
+    long_name = f"{'a' * 245}.bin"
+    path = tmp_path / long_name
+
+    await write_file_whole(path, b"long-name-bytes", call="save_as")
+
+    assert path.read_bytes() == b"long-name-bytes"
+    assert names_in(tmp_path) == [long_name]
+
+
 @pytest.mark.skipif(
     RUNS_AS_ROOT or sys.platform == "win32", reason="permissions bind a user, not root"
 )

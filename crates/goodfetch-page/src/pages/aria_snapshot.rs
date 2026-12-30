@@ -25,8 +25,9 @@ use goodfetch_protocol::page::aria_snapshot::{
 };
 
 use super::{Pages, in_call};
-use crate::aria_snapshot::{self, AmbiguousMatch, LocatorAnswer, PageAnswer};
-use crate::cdp::CdpPage;
+use crate::aria_snapshot::{self, AmbiguousMatch, LocatorAnswer, LocatorReply, PageAnswer};
+use crate::cdp::{CdpPage, SyncMode, SyncResult};
+use crate::errors::Call;
 use crate::locator::{self, LocatorRef};
 use crate::sessions::PageEvent;
 
@@ -61,6 +62,85 @@ pub(super) fn with_aria_snapshot_handlers(
         ))
 }
 
+/// Synchronizes closed author shadow roots for `page.aria_snapshot`,
+/// optionally resetting the guard world's singleton shadow observer right
+/// before `DOM.getDocument(pierce: true)` so subsequent static snapshots do
+/// not re-probe, retrying once on `ContextGone`, and failing closed on any
+/// remaining guard-world or sync error.
+async fn sync_page_aria_closed_roots(
+    cdp: &CdpPage,
+    mode: SyncMode,
+    reset_observer: bool,
+) -> Result<bool, CallError> {
+    let call = Call::Action {
+        operation: PAGE_ARIA_SNAPSHOT.name,
+    };
+    for attempt in 0..2 {
+        let ctx = match cdp.main_guard_world().await {
+            Ok(ctx) => ctx,
+            Err(not_taken) if not_taken.context_gone() && attempt == 0 => continue,
+            Err(not_taken) => return Err(cdp.raised(&call, &not_taken).await),
+        };
+        let synced = if reset_observer {
+            cdp.sync_main_closed_shadow_roots_reset_observer(ctx, mode)
+                .await
+        } else {
+            cdp.sync_main_closed_shadow_roots(ctx, mode).await
+        };
+        if synced.failed_sync() {
+            if synced.context_gone() && attempt == 0 {
+                cdp.worlds().forget_main_guard(cdp.main_frame(), ctx);
+                continue;
+            }
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "closed shadow-root synchronization failed during `{}`",
+                    PAGE_ARIA_SNAPSHOT.name
+                ),
+            ));
+        }
+        return Ok(synced.present() || attempt > 0);
+    }
+    unreachable!("invariant: loop always returns within two attempts")
+}
+
+/// Resyncs closed author shadow roots after `page.aria_snapshot` observes
+/// `dom_mutated` on a closed-shadow or dirtied document, draining the guard
+/// world's shadow observer right before `AfterMiss` `DOM.getDocument(pierce: true)`
+/// and failing closed if the refreshed snapshot returns `Ok(None)`.
+async fn refresh_page_aria_closed_roots(
+    cdp: &CdpPage,
+    reading: &crate::page_reads::Reads,
+    argument: &aria_snapshot::PageArgument,
+    tree: aria_snapshot::AriaNode,
+) -> Result<aria_snapshot::AriaNode, CallError> {
+    cdp.note_dom_mutation(None);
+    let needs_refresh = sync_page_aria_closed_roots(cdp, SyncMode::AfterMiss, true).await?;
+    if !needs_refresh {
+        return Ok(tree);
+    }
+    let PageAnswer::Ok {
+        tree: refreshed, ..
+    } = reading
+        .in_page_typed::<_, PageAnswer>(
+            aria_snapshot::PAGE_SCRIPT,
+            argument,
+            PAGE_ARIA_SNAPSHOT.name,
+        )
+        .await?
+        .ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "The page's document went, or `{}` threw, while refreshing closed shadow roots.",
+                    PAGE_ARIA_SNAPSHOT.name
+                ),
+            )
+        })?;
+    Ok(refreshed)
+}
+
 /// Last unresolved locator observation kept for the deadline error.
 enum Pending {
     Missing,
@@ -88,7 +168,21 @@ impl Pages {
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let read_event = PageEvent::read(context.acts_for_model());
+        let cdp = CdpPage::of(&page.driver);
         let reading = page.life.call(read_event, page.owner.reads()).await?;
+        // Spec #4662: keep unprobed normal documents at zero closed-shadow CDP
+        // overhead (`C2.commands == 1`, `examples/counts.rs` `(0, 0, 0)`), while
+        // syncing closed author shadow roots into the guard world whenever they
+        // are known on this document or dirtied by a main-world script /
+        // `DOM.shadowRootPushed`.
+        if cdp.main_closed_roots_cached_present() || cdp.main_closed_roots_dirty() {
+            page.life
+                .call(
+                    read_event,
+                    sync_page_aria_closed_roots(&cdp, SyncMode::Cached, false),
+                )
+                .await?;
+        }
         let argument = aria_snapshot::page_argument(params.boxes.unwrap_or(false));
         let mut answer = None;
         for _ in 0..2 {
@@ -107,7 +201,10 @@ impl Pages {
                 break;
             }
         }
-        let PageAnswer::Ok { tree } = answer.ok_or_else(|| {
+        let PageAnswer::Ok {
+            mut tree,
+            dom_mutated,
+        } = answer.ok_or_else(|| {
             CallError::protocol(
                 ProtocolFailure::InternalError,
                 format!(
@@ -116,6 +213,16 @@ impl Pages {
                 ),
             )
         })?;
+        if dom_mutated && (cdp.main_closed_roots_cached_present() || cdp.main_closed_roots_dirty())
+        {
+            tree = page
+                .life
+                .call(
+                    read_event,
+                    refresh_page_aria_closed_roots(&cdp, &reading, &argument, tree),
+                )
+                .await?;
+        }
         let snapshot =
             aria_snapshot::render(&tree, page.run.keys.secrets().mask().masks(), params.depth);
         Ok(AriaSnapshot { snapshot })
@@ -179,6 +286,7 @@ enum LocatorProbe {
     Missing,
     Ambiguous(Vec<AmbiguousMatch>),
     AmbiguousFormatted(Vec<String>),
+    Retry,
 }
 
 /// Polls `locator_script` (main frame or resolved frame chain) until the
@@ -210,8 +318,16 @@ async fn poll_locator_tree(
             biased;
             res = page.life.call(read_event, async {
                 if locator_ref.frames.is_empty() {
-                    probe_main_locator_once(page, reading, script, argument, do_sync, sync_mode)
-                        .await
+                    probe_main_locator_once(
+                        page,
+                        reading,
+                        script,
+                        argument,
+                        !locator::is_pure_xpath(locator_ref),
+                        do_sync,
+                        sync_mode,
+                    )
+                    .await
                 } else {
                     Box::pin(probe_frame_locator_once(
                         page,
@@ -242,6 +358,10 @@ async fn poll_locator_tree(
             LocatorProbe::AmbiguousFormatted(matches) => {
                 pending = Pending::AmbiguousFormatted(matches);
             }
+            LocatorProbe::Retry => {
+                sync_closed_roots = true;
+                sync_mode = SyncMode::AfterMiss;
+            }
         }
 
         if remaining.is_zero() {
@@ -264,42 +384,99 @@ async fn poll_locator_tree(
 }
 
 /// Runs one main-frame `locator.aria_snapshot` probe, syncing closed author
-/// shadow roots first when `sync_closed_roots` is set.
+/// shadow roots first when `sync_closed` and either `do_sync` is set or the
+/// main document is not cleanly cached as closed-root-free (dirty, positively
+/// cached, or unprobed), and rechecking on any observed DOM/shadow mutation,
+/// context replacement, or sync failure without adding extra CDP commands on
+/// static documents (ADR 0121).
 async fn probe_main_locator_once(
     page: &crate::sessions::OpenPage,
     reading: &crate::page_reads::Reads,
     script: &str,
     argument: &serde_json::Value,
-    sync_closed_roots: bool,
-    sync_mode: crate::cdp::SyncMode,
-) -> Result<LocatorProbe, CallError> {
-    if sync_closed_roots {
-        let cdp = CdpPage::of(&page.driver);
-        if let Ok(ctx) = cdp.main_guard_world().await {
-            let _ = cdp.sync_main_closed_shadow_roots(ctx, sync_mode).await;
-        }
-    }
-    let answer = reading
-        .in_page_typed::<_, LocatorAnswer>(script, argument, LOCATOR_ARIA_SNAPSHOT.name)
-        .await?;
-    decode_locator_answer(answer)
-}
-
-/// Resolves `locator_ref.frames` strictly and runs `locator_script` inside the
-/// matched child frame (syncing closed author shadow roots in that frame on a
-/// miss), never falling back to the main frame.
-async fn probe_frame_locator_once(
-    page: &crate::sessions::OpenPage,
-    reading: &crate::page_reads::Reads,
-    script: &str,
-    argument: &serde_json::Value,
-    locator_ref: LocatorRef<'_>,
-    sync_mode: crate::cdp::SyncMode,
+    sync_closed: bool,
+    do_sync: bool,
+    sync_mode: SyncMode,
 ) -> Result<LocatorProbe, CallError> {
     let cdp = CdpPage::of(&page.driver);
-    let test_id_attribute = page.test_id_attribute.as_ref();
+    let need_sync = sync_closed && (do_sync || !cdp.main_closed_roots_cached_none());
+    let (pre_ctx, pre_sync) = if need_sync {
+        let Ok(ctx) = cdp.main_guard_world().await else {
+            return Ok(LocatorProbe::Retry);
+        };
+        let effective_mode = if do_sync { sync_mode } else { SyncMode::Cached };
+        (
+            Some(ctx),
+            cdp.sync_main_closed_shadow_roots_result(ctx, effective_mode)
+                .await,
+        )
+    } else {
+        (
+            cdp.worlds().main_guard_bundle(cdp.main_frame()).0,
+            SyncResult::unprobed(cdp.closed_shadow_epoch(None)),
+        )
+    };
+    let Some(mut reply) = reading
+        .in_page_typed::<_, LocatorReply>(script, argument, LOCATOR_ARIA_SNAPSHOT.name)
+        .await?
+    else {
+        return Ok(LocatorProbe::Missing);
+    };
+    if !sync_closed || matches!(reply.answer, LocatorAnswer::Invalid { .. }) {
+        if reply.dom_mutated {
+            cdp.invalidate_closed_shadow_roots(None);
+        }
+        return decode_locator_answer(Some(reply.answer));
+    }
+    let ctx_changed = cdp.worlds().main_guard_bundle(cdp.main_frame()).0 != pre_ctx;
+    let mutated_since = ctx_changed
+        || pre_sync.failed_sync()
+        || reply.dom_mutated
+        || pre_sync.epoch != cdp.closed_shadow_epoch(None);
+    if mutated_since {
+        cdp.note_dom_mutation(None);
+        let Ok(ctx) = cdp.main_guard_world().await else {
+            return Ok(LocatorProbe::Retry);
+        };
+        let recheck = cdp
+            .sync_main_closed_shadow_roots_result(ctx, SyncMode::AfterMiss)
+            .await;
+        if recheck.failed_sync() {
+            return Ok(LocatorProbe::Retry);
+        }
+        if recheck.present() {
+            let Some(rechecked) = reading
+                .in_page_typed::<_, LocatorReply>(script, argument, LOCATOR_ARIA_SNAPSHOT.name)
+                .await?
+            else {
+                return Ok(LocatorProbe::Retry);
+            };
+            if matches!(rechecked.answer, LocatorAnswer::Ok { .. })
+                && (rechecked.dom_mutated || recheck.epoch != cdp.closed_shadow_epoch(None))
+            {
+                cdp.note_dom_mutation(None);
+                return Ok(LocatorProbe::Retry);
+            }
+            reply = rechecked;
+        }
+    }
+    decode_locator_answer(Some(reply.answer))
+}
+
+enum FrameResolution {
+    Target(crate::cdp::ChildFrameTarget),
+    Done(LocatorProbe),
+}
+
+async fn resolve_aria_locator_frame(
+    cdp: &CdpPage,
+    reading: &crate::page_reads::Reads,
+    locator_ref: LocatorRef<'_>,
+    test_id_attribute: &str,
+    sync_mode: crate::cdp::SyncMode,
+) -> Result<FrameResolution, CallError> {
     let frames = match crate::guard::frames::resolve(
-        &cdp,
+        cdp,
         reading,
         locator_ref.frames,
         test_id_attribute,
@@ -313,72 +490,160 @@ async fn probe_frame_locator_once(
             return Err(locator::unparsed(selector.as_deref(), &message));
         }
         crate::guard::frames::FrameTargets::Ambiguous(matches) => {
-            return Ok(LocatorProbe::AmbiguousFormatted(matches));
+            return Ok(FrameResolution::Done(LocatorProbe::AmbiguousFormatted(
+                matches,
+            )));
         }
-        crate::guard::frames::FrameTargets::Empty(_) => return Ok(LocatorProbe::Missing),
+        crate::guard::frames::FrameTargets::Empty(_) => {
+            return Ok(FrameResolution::Done(LocatorProbe::Missing));
+        }
         crate::guard::frames::FrameTargets::Frames(frames) => frames,
     };
 
-    let target = if frames.len() == 1 {
-        frames[0].clone()
-    } else {
-        let matched = crate::guard::frames::matching_frames(
-            &cdp,
+    if frames.len() == 1 {
+        return Ok(FrameResolution::Target(frames[0].clone()));
+    }
+    let matched = crate::guard::frames::matching_frames(
+        cdp,
+        reading,
+        &frames,
+        locator_ref,
+        test_id_attribute,
+        LOCATOR_ARIA_SNAPSHOT.name,
+        sync_mode,
+    )
+    .await?;
+    let total: u64 = matched.iter().map(|(_, count)| *count).sum();
+    if total == 0 {
+        return Ok(FrameResolution::Done(LocatorProbe::Missing));
+    }
+    if total > 1 {
+        let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
+        let descriptions = crate::guard::frames::describe_across(
             reading,
-            &frames,
+            &matching_list,
             locator_ref,
             test_id_attribute,
             LOCATOR_ARIA_SNAPSHOT.name,
-            sync_mode,
         )
         .await?;
-        let total: u64 = matched.iter().map(|(_, count)| *count).sum();
-        if total == 0 {
-            return Ok(LocatorProbe::Missing);
-        }
-        if total > 1 {
-            let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
-            let descriptions = crate::guard::frames::describe_across(
-                reading,
-                &matching_list,
-                locator_ref,
-                test_id_attribute,
-                LOCATOR_ARIA_SNAPSHOT.name,
-            )
-            .await?;
-            return Ok(LocatorProbe::AmbiguousFormatted(descriptions));
-        }
+        return Ok(FrameResolution::Done(LocatorProbe::AmbiguousFormatted(
+            descriptions,
+        )));
+    }
+    Ok(FrameResolution::Target(
         matched
             .into_iter()
             .next()
             .expect("invariant: total == 1 implies one matching frame")
-            .0
+            .0,
+    ))
+}
+
+/// Resolves `locator_ref.frames` strictly and runs `locator_script` inside the
+/// matched child frame (syncing closed author shadow roots in that frame
+/// before checking and on DOM/shadow mutation or sync failure), never falling
+/// back to the main frame.
+async fn probe_frame_locator_once(
+    page: &crate::sessions::OpenPage,
+    reading: &crate::page_reads::Reads,
+    script: &str,
+    argument: &serde_json::Value,
+    locator_ref: LocatorRef<'_>,
+    sync_mode: crate::cdp::SyncMode,
+) -> Result<LocatorProbe, CallError> {
+    let cdp = CdpPage::of(&page.driver);
+    let target = match resolve_aria_locator_frame(
+        &cdp,
+        reading,
+        locator_ref,
+        page.test_id_attribute.as_ref(),
+        sync_mode,
+    )
+    .await?
+    {
+        FrameResolution::Target(target) => target,
+        FrameResolution::Done(probe) => return Ok(probe),
     };
 
-    let mut answer = reading
-        .in_target_frame_typed::<_, LocatorAnswer>(
+    let sync_closed = !locator::is_pure_xpath(locator_ref);
+    let (pre_ctx, pre_sync) = if sync_closed {
+        let Ok(ctx) = cdp
+            .guard_world_on((&target.session, &target.frame_id))
+            .await
+        else {
+            return Ok(LocatorProbe::Retry);
+        };
+        (
+            Some(ctx),
+            cdp.sync_frame_closed_shadow_roots(&target.session, &target.frame_id, ctx, sync_mode)
+                .await,
+        )
+    } else {
+        (
+            None,
+            SyncResult::unprobed(cdp.closed_shadow_epoch(Some(&target.session))),
+        )
+    };
+    let Some((frame_ctx, mut reply)) = reading
+        .in_target_frame_typed::<_, LocatorReply>(
             (&target.session, &target.frame_id),
             script,
             argument,
             LOCATOR_ARIA_SNAPSHOT.name,
         )
-        .await?;
-    if let Some((ctx, LocatorAnswer::Missing)) = answer
-        && cdp
-            .sync_closed_shadow_roots(&target.session, ctx, sync_mode)
-            .await
-    {
-        answer = reading
-            .in_target_frame_typed::<_, LocatorAnswer>(
-                (&target.session, &target.frame_id),
-                script,
-                argument,
-                LOCATOR_ARIA_SNAPSHOT.name,
+        .await?
+    else {
+        return Ok(LocatorProbe::Missing);
+    };
+    if !sync_closed || matches!(reply.answer, LocatorAnswer::Invalid { .. }) {
+        if reply.dom_mutated {
+            cdp.invalidate_closed_shadow_roots(Some(&target.session));
+        }
+        return decode_locator_answer(Some(reply.answer));
+    }
+    let ctx_changed = pre_ctx.is_some_and(|ctx| frame_ctx != ctx);
+    let mutated_since = ctx_changed
+        || pre_sync.failed_sync()
+        || reply.dom_mutated
+        || pre_sync.epoch != cdp.closed_shadow_epoch(Some(&target.session));
+    if mutated_since {
+        cdp.note_dom_mutation(Some(&target.session));
+        let recheck = cdp
+            .sync_frame_closed_shadow_roots(
+                &target.session,
+                &target.frame_id,
+                frame_ctx,
+                SyncMode::AfterMiss,
             )
-            .await?;
+            .await;
+        if recheck.failed_sync() {
+            return Ok(LocatorProbe::Retry);
+        }
+        if recheck.present() {
+            let Some((_, rechecked)) = reading
+                .in_target_frame_typed::<_, LocatorReply>(
+                    (&target.session, &target.frame_id),
+                    script,
+                    argument,
+                    LOCATOR_ARIA_SNAPSHOT.name,
+                )
+                .await?
+            else {
+                return Ok(LocatorProbe::Retry);
+            };
+            if matches!(rechecked.answer, LocatorAnswer::Ok { .. })
+                && (rechecked.dom_mutated
+                    || recheck.epoch != cdp.closed_shadow_epoch(Some(&target.session)))
+            {
+                cdp.note_dom_mutation(Some(&target.session));
+                return Ok(LocatorProbe::Retry);
+            }
+            reply = rechecked;
+        }
     }
 
-    decode_locator_answer(answer.map(|(_, value)| value))
+    decode_locator_answer(Some(reply.answer))
 }
 
 fn decode_locator_answer(answer: Option<LocatorAnswer>) -> Result<LocatorProbe, CallError> {
@@ -447,5 +712,203 @@ fn locator_deadline_error(
                 },
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::cdp::driver::replay;
+    use crate::live_run::played_page;
+    use crate::page_reads::Reads;
+
+    fn cdp_error(command: &Value, message: &str) -> Value {
+        json!({
+            "id": command["id"],
+            "sessionId": replay::SESSION,
+            "error": { "code": -32000, "message": message }
+        })
+    }
+
+    async fn drive_with<F, T, H>(
+        played: &mut replay::Played,
+        connection: &mut crate::live_run::Served,
+        work: F,
+        mut handle: H,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+        H: FnMut(&Value) -> Value,
+    {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut work => return out,
+                () = &mut *connection => panic!("scripted page connection ended early"),
+                cmd = played.command() => {
+                    let reply = handle(&cmd);
+                    played.send(&[reply]).await;
+                }
+            }
+        }
+    }
+
+    /// R6-B3 regression: `sync_page_aria_closed_roots` must fail closed (never
+    /// return `Ok(false)`) when `main_guard_world()` fails with a protocol
+    /// error or repeated `ContextGone`.
+    #[rstest::rstest]
+    #[case::context_gone_twice("Cannot find context with specified id", 2)]
+    #[case::protocol_error("Internal frame creation error", 1)]
+    fn sync_page_aria_closed_roots_fails_closed_when_guard_world_fails(
+        #[case] err_msg: &str,
+        #[case] expected_attempts: usize,
+    ) {
+        let runtime = goodfetch_test_support::runtime();
+        runtime.block_on(async {
+            let (driver, mut played, mut connection) = played_page();
+            let cdp = CdpPage::of(&driver);
+            let mut world_attempts = 0usize;
+            let res = drive_with(
+                &mut played,
+                &mut connection,
+                sync_page_aria_closed_roots(&cdp, SyncMode::Cached, false),
+                |cmd| {
+                    assert_eq!(cmd["method"].as_str(), Some("Page.createIsolatedWorld"));
+                    world_attempts += 1;
+                    cdp_error(cmd, err_msg)
+                },
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "main_guard_world failure ({err_msg}) must fail closed, not Ok(false): {res:?}"
+            );
+            assert_eq!(world_attempts, expected_attempts);
+            drop((cdp, driver, played));
+            connection.await;
+        });
+    }
+
+    /// R6-B3 regression: `refresh_page_aria_closed_roots` must reset the guard
+    /// world's singleton `shadowObserver` right before `DOM.getDocument(pierce: true)`
+    /// (working without `GUARD_BUNDLE`) and fail closed when the refreshed
+    /// `PAGE_SCRIPT` read returns `Ok(None)` instead of returning stale `tree`.
+    #[test]
+    fn refresh_page_aria_closed_roots_resets_observer_and_fails_closed_on_none() {
+        let runtime = goodfetch_test_support::runtime();
+        runtime.block_on(async {
+            let (driver, mut played, mut connection) = played_page();
+            let cdp = CdpPage::of(&driver);
+            let reading = Reads::of(cdp.clone());
+            let argument = aria_snapshot::page_argument(false);
+            let stale = aria_snapshot::AriaNode {
+                role: "fragment".to_owned(),
+                name: "stale".to_owned(),
+                ..aria_snapshot::AriaNode::default()
+            };
+            let mut trace: Vec<&'static str> = Vec::new();
+            let mut next_ctx = 10i64;
+            let res = drive_with(
+                &mut played,
+                &mut connection,
+                refresh_page_aria_closed_roots(&cdp, &reading, &argument, stale),
+                |cmd| match cmd["method"].as_str().unwrap_or_default() {
+                    "Page.createIsolatedWorld" => {
+                        next_ctx += 1;
+                        trace.push("createWorld");
+                        replay::answer(cmd, json!({ "executionContextId": next_ctx }))
+                    }
+                    "DOM.getDocument" => {
+                        trace.push("getDocument");
+                        replay::answer(
+                            cmd,
+                            json!({
+                                "root": {
+                                    "nodeId": 1,
+                                    "backendNodeId": 1,
+                                    "nodeType": 9,
+                                    "nodeName": "#document",
+                                    "localName": "",
+                                    "nodeValue": "",
+                                    "children": [{
+                                        "nodeId": 2,
+                                        "backendNodeId": 10,
+                                        "nodeType": 1,
+                                        "nodeName": "DIV",
+                                        "localName": "div",
+                                        "nodeValue": "",
+                                        "shadowRoots": [{
+                                            "nodeId": 3,
+                                            "backendNodeId": 101,
+                                            "nodeType": 11,
+                                            "nodeName": "#document-fragment",
+                                            "localName": "",
+                                            "nodeValue": "",
+                                            "shadowRootType": "closed"
+                                        }]
+                                    }]
+                                }
+                            }),
+                        )
+                    }
+                    "DOM.resolveNode" => {
+                        trace.push("resolveNode");
+                        replay::answer(
+                            cmd,
+                            json!({ "object": { "type": "object", "objectId": "closed-101" } }),
+                        )
+                    }
+                    "Runtime.releaseObjectGroup" => replay::answer(cmd, json!({})),
+                    "Runtime.callFunctionOn" => {
+                        let func = cmd["params"]["functionDeclaration"]
+                            .as_str()
+                            .unwrap_or_default();
+                        if func.contains("goodfetch.guard.shadowObserver") {
+                            trace.push("resetObserver");
+                            replay::answer(cmd, json!({ "result": { "type": "undefined" } }))
+                        } else if cmd["params"].get("objectId").is_some()
+                            && func.contains("goodfetch.guard.closedRoots")
+                        {
+                            trace.push("register");
+                            replay::answer(cmd, json!({ "result": { "type": "undefined" } }))
+                        } else {
+                            // Refreshed PAGE_SCRIPT read returns `undefined` -> Ok(None).
+                            trace.push("pageScript");
+                            replay::answer(cmd, json!({ "result": { "type": "undefined" } }))
+                        }
+                    }
+                    other => panic!("unexpected CDP method: {other}"),
+                },
+            )
+            .await;
+
+            let Err(err) = res else {
+                panic!("refreshed PAGE_SCRIPT Ok(None) must fail closed, not return stale tree");
+            };
+            assert_eq!(err.code(), "internal_error", "{err:?}");
+            let reset_pos = trace
+                .iter()
+                .position(|&s| s == "resetObserver")
+                .expect("shadowObserver reset must run");
+            let doc_pos = trace
+                .iter()
+                .position(|&s| s == "getDocument")
+                .expect("DOM.getDocument must run");
+            assert_eq!(
+                reset_pos + 1,
+                doc_pos,
+                "shadowObserver reset must immediately precede DOM.getDocument: {trace:?}"
+            );
+            assert!(
+                trace.contains(&"pageScript"),
+                "refreshed PAGE_SCRIPT must run after resync: {trace:?}"
+            );
+
+            drop((reading, cdp, driver, played));
+            connection.await;
+        });
     }
 }

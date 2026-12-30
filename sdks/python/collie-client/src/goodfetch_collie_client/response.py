@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
     from goodfetch_collie_client.json_values import JSONValue
 
-__all__ = ["AsyncResponse", "Response"]
+__all__ = ["AsyncExchange", "AsyncResponse", "Exchange", "Response"]
 
 _BODY = "response.body"
 _PAGE_BODY = "page.body"
@@ -554,3 +554,71 @@ class Response(_ResponseHead):
             ResponseNotJSONError: The body is not JSON.
         """
         return self._json(self.body())
+
+
+class AsyncExchange:
+    """A page request and its response, in the async API (ADRs 0080 and 0085).
+
+    Answered by `page.wait_for_response`, `page.expect_response`,
+    `page.wait_for_request_finished`, and `page.expect_request_finished`.
+    Its `response` reads its body as any `AsyncResponse` does, and one from
+    `wait_for_request_finished` or `expect_request_finished` reads it whole
+    even once the page has moved on.
+    """
+
+    def __init__(
+        self, host: AsyncHandleHost[models.PageId], exchange: models.PageExchange
+    ) -> None:
+        """Takes its page's host and the exchange; a program never constructs one."""
+        self._request = exchange.request
+        self._response = AsyncResponse(host, exchange.response)
+
+    @property
+    def request(self) -> models.PageRequest:
+        """The request, as the browser sent it."""
+        return self._request
+
+    @property
+    def response(self) -> AsyncResponse:
+        """The response it got."""
+        return self._response
+
+    def __repr__(self) -> str:
+        """Its status and URL."""
+        url = self._response.url
+        status = self._response.status
+        return f"<{type(self).__name__} url={url!r} status={status}>"
+
+
+class Exchange:
+    """A page request and its response, in the sync API (ADRs 0080 and 0085).
+
+    Answered by `page.wait_for_response`, `page.expect_response`,
+    `page.wait_for_request_finished`, and `page.expect_request_finished`.
+    Its `response` reads its body as any `Response` does, and one from
+    `wait_for_request_finished` or `expect_request_finished` reads it whole
+    even once the page has moved on.
+    """
+
+    def __init__(
+        self, host: HandleHost[models.PageId], exchange: models.PageExchange
+    ) -> None:
+        """Takes its page's host and the exchange; a program never constructs one."""
+        self._request = exchange.request
+        self._response = Response(host, exchange.response)
+
+    @property
+    def request(self) -> models.PageRequest:
+        """The request, as the browser sent it."""
+        return self._request
+
+    @property
+    def response(self) -> Response:
+        """The response it got."""
+        return self._response
+
+    def __repr__(self) -> str:
+        """Its status and URL."""
+        url = self._response.url
+        status = self._response.status
+        return f"<{type(self).__name__} url={url!r} status={status}>"

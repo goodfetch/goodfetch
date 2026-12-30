@@ -63,6 +63,7 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"crawl_start\":\n    {\
               "encoding": "UTF-8",
               "source": "header"
             },
+            "purpose": "search",
             "request_id": "<request_id>",
             "tier": {
               "chosen": "forced",
@@ -84,6 +85,6 @@ expression: "serde_json::to_string_pretty(&json!({\n    \"crawl_start\":\n    {\
         }
       ]
     },
-    "redacted_bytes": 731
+    "redacted_bytes": 750
   }
 }

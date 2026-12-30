@@ -242,6 +242,14 @@ impl Navigating {
                 if let Some(site) = site {
                     doc.response.headers = site.headers;
                 }
+                if let Some(committed) = doc.committed_response.as_mut()
+                    && let Some(committed_site) = self
+                        .page
+                        .reader()
+                        .and_then(|reader| reader.site(&committed.request_id))
+                {
+                    committed.headers = committed_site.headers;
+                }
                 (Ok(Ok(Arrived::Document(Some(doc)))), stopped)
             }
             other => (other, false),

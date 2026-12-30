@@ -50,7 +50,7 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 pub(crate) use crate::navigation_provenance::{
-    DeferredOrdinary, NavigationKey, build_weakly_checked_entry,
+    DeferredOrdinary, NavigationKey, SitePreferencesNote, build_weakly_checked_entry,
 };
 use crate::noindex;
 use crate::page_reads::Reads;
@@ -351,6 +351,10 @@ pub(crate) struct DetectionPlan<'a> {
     pub(crate) consent: ConsentCheck<'a>,
     pub(crate) read_encoding: bool,
     pub(crate) loader: Option<&'a str>,
+    /// When set, restricts the in-memory Filter-list-blocked request mark read
+    /// with this navigation to blocks strictly after this sequence number
+    /// (ADR 0047, ADR 0140 C4/C5; ticket #1065).
+    pub(crate) blocked_since: Option<u64>,
 }
 
 /// The result of a navigation's one composed detection read (ADR 0140's C4).
@@ -363,6 +367,9 @@ pub(crate) struct NavigationRead {
     /// consumer. When `false` (`ConsentCheck::Off`), `by_built_in` must never
     /// defer `pending_ordinary` because no verdict consumer will flush it.
     check_consent: bool,
+    /// Requests of this document that Filter lists blocked in memory, read
+    /// alongside the navigation's single detection read (ADR 0047, ADR 0140 C4).
+    list_blocks: Vec<crate::interception::ListBlockedRequest>,
 }
 
 impl NavigationRead {
@@ -390,6 +397,12 @@ impl NavigationRead {
     /// inside the composed read, if requested and available.
     pub(crate) fn take_encoding(&mut self) -> Option<String> {
         self.read.encoding.take()
+    }
+
+    /// Takes the in-memory Filter-list-blocked requests observed for this
+    /// document during the detection read (ADR 0047, ADR 0140 C4; ticket #1065).
+    pub(crate) fn take_list_blocks(&mut self) -> Vec<crate::interception::ListBlockedRequest> {
+        std::mem::take(&mut self.list_blocks)
     }
 }
 
@@ -457,11 +470,13 @@ pub(crate) async fn detect(
         })
         .map_or_else(|| response.request_id.clone(), str::to_owned);
     if !needs_detection && !plan.read_encoding {
+        let list_blocks = judging.owner.document_list_blocks(plan.blocked_since);
         return Ok(NavigationRead {
             read: Read::default(),
             ran: false,
             loader,
             check_consent,
+            list_blocks,
         });
     }
     if let ConsentCheck::On {
@@ -511,11 +526,13 @@ pub(crate) async fn detect(
         (Err(failure), Some(_)) => return Err(failure),
         (Err(_), None) => Read::default(),
     };
+    let list_blocks = judging.owner.document_list_blocks(plan.blocked_since);
     Ok(NavigationRead {
         read,
         ran: true,
         loader,
         check_consent,
+        list_blocks,
     })
 }
 
@@ -599,6 +616,7 @@ pub(crate) async fn declared_page_check_status(
             consent: ConsentCheck::Off,
             read_encoding: false,
             loader: None,
+            blocked_since: None,
         },
     )
     .await
@@ -698,6 +716,18 @@ async fn by_built_in(
     let consent_detected = detected.check_consent
         && (detected.consent_detected() || judging.owner.has_pending_consent());
     let key = NavigationKey::new(judging.page_id.clone(), detected.loader);
+    judging
+        .run
+        .navigation_provenance
+        .attach_site_preferences_if_absent(&key, || {
+            SitePreferencesNote::from_response(
+                judging.run.purpose,
+                response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )
+        });
     let deferred = DeferredOrdinary {
         session_id: judging.session.0.clone(),
         url: response.url.clone(),
@@ -829,25 +859,18 @@ async fn observe_detected_wall(
     .await;
 }
 
-/// Ends Wall refetching for `response`'s domain when this Session previously
-/// cleared site data for that domain and later hit a login page (ADR 0052).
+/// Ends Wall refetching for any cleared domain across `response.url` and its
+/// `response.redirect_chain` hops when this Session previously cleared site
+/// data for that domain and later hit a login page (ADR 0052; #1071).
 async fn stop_refetch_if_cleared(judging: &Judging<'_>, response: &PageResponse, cause: &str) {
-    let Some(domain) = crate::interception::domain_key(&response.url) else {
-        return;
-    };
-    if judging.run.walls.session_cleared(judging.session, &domain)
-        && !judging.run.walls.is_stopped(&domain)
-    {
-        walls::record_refetch_stop(
-            judging.run,
-            judging.session,
-            judging.page_id,
-            &response.url,
-            &domain,
-            cause,
-        )
-        .await;
-    }
+    walls::stop_refetch_if_session_cleared(
+        judging.run,
+        judging.session,
+        judging.page_id,
+        response,
+        cause,
+    )
+    .await;
 }
 
 /// Checks whether a document returned by a Wall refetch is a login page

@@ -61,6 +61,8 @@ pub enum PageEventName {
     Close,
     /// `page.popup`.
     Popup,
+    /// `page.download`.
+    Download,
     /// `page.file_chooser`.
     FileChooser,
 }

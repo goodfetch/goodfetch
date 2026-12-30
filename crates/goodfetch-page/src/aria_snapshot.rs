@@ -20,7 +20,7 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::locator::{LocatorRef, wrap_call_function};
+use crate::locator::LocatorRef;
 
 /// Canonical JS source shared by [`PAGE_SCRIPT`] and [`locator_script`].
 const RAW_SCRIPT: &str = include_str!("aria_snapshot/snapshot.js");
@@ -46,12 +46,19 @@ const MAX_DATA_URL_CHARS: usize = 256;
 /// `target_not_unique` error description (applied *after* Secret masking).
 const MAX_AMBIGUOUS_TEXT_CHARS: usize = 40;
 
-/// `Runtime.callFunctionOn` declaration for `locator.aria_snapshot`, wrapped
-/// with the canonical `resolveLocator` helper so composed locators, `getBy*`,
-/// XPath, and open/closed shadow roots resolve identically to every other
-/// locator call.
+/// `Runtime.callFunctionOn` declaration for `locator.aria_snapshot`, installing
+/// the per-world singleton `SHADOW_OBSERVER_JS` and wrapping the canonical
+/// `resolveLocator` helper so composed locators, `getBy*`, XPath, and
+/// open/closed shadow roots resolve identically to every other locator call
+/// even before `GUARD_BUNDLE` is installed.
 pub(crate) fn locator_script() -> &'static str {
-    static WRAPPED: LazyLock<String> = LazyLock::new(|| wrap_call_function(RAW_SCRIPT));
+    static WRAPPED: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "function(arg) {{ ({})(); return ({RAW_SCRIPT})(arg, {}); }}",
+            crate::locator::SHADOW_OBSERVER_JS,
+            crate::locator::RESOLVE_JS,
+        )
+    });
     WRAPPED.as_str()
 }
 
@@ -75,7 +82,7 @@ pub(crate) fn locator_argument(
     test_id_attribute: &str,
     boxes: bool,
 ) -> Value {
-    json!({
+    let mut arg = json!({
         "locator": {
             "selector": locator.selector,
             "by": locator.by,
@@ -83,7 +90,13 @@ pub(crate) fn locator_argument(
         },
         "test_id_attribute": test_id_attribute,
         "boxes": boxes,
-    })
+    });
+    if crate::locator::is_pure_xpath(locator)
+        && let Some(map) = arg.as_object_mut()
+    {
+        map.insert("preserve_mutated".to_owned(), Value::Bool(true));
+    }
+    arg
 }
 
 /// Tri-state ARIA attribute (`checked` or `pressed`) decoded from `snapshot.js`.
@@ -234,7 +247,21 @@ pub(crate) struct AmbiguousMatch {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum PageAnswer {
     /// Accessibility tree captured successfully.
-    Ok { tree: AriaNode },
+    Ok {
+        tree: AriaNode,
+        #[serde(default)]
+        dom_mutated: bool,
+    },
+}
+
+/// Wire reply of [`locator_script`], pairing [`LocatorAnswer`] with whether
+/// the guard world's shadow-aware `MutationObserver` flagged a DOM mutation.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct LocatorReply {
+    #[serde(flatten)]
+    pub(crate) answer: LocatorAnswer,
+    #[serde(default)]
+    pub(crate) dom_mutated: bool,
 }
 
 /// Decoded answer of [`locator_script`].
@@ -763,6 +790,9 @@ mod tests {
         let script = locator_script();
         assert!(script.contains("function ariaSnapshot"));
         assert!(script.contains("function resolveLocator"));
+        assert!(script.contains("goodfetch.guard."));
+        assert!(script.contains("shadowObserver"));
+        assert!(script.contains("withMut({\n        status: \"invalid\""));
     }
 
     #[test]

@@ -11,7 +11,7 @@ import inspect
 
 import goodfetch_collie
 import pytest
-from goodfetch_collie_client.generated import errors
+from goodfetch_collie_client.generated import errors, models
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
 
 
@@ -36,3 +36,20 @@ def test_re_exports_every_generated_error_class() -> None:
     assert missing == []
     for name, value in classes.items():
         assert getattr(goodfetch_collie, name) is value
+
+
+@pytest.mark.covers("story:11-102")
+def test_re_exports_blocked_and_challenge_unsolved_types() -> None:
+    """Typed detail and Block cause models are re-exported from `goodfetch_collie`."""
+    expected = [
+        "BlockCause",
+        "BlockedDetails",
+        "ChallengeStep",
+        "ChallengeStepOutcome",
+        "ChallengeStepRecord",
+        "ChallengeUnsolvedDetails",
+    ]
+    missing = [name for name in expected if name not in goodfetch_collie.__all__]
+    assert missing == []
+    for name in expected:
+        assert getattr(goodfetch_collie, name) is getattr(models, name)

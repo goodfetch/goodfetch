@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
-    WaitInputs, Waits, audit_prune_every, browser_cache_clean_up_cadence, wal_switch_pause,
+    WaitInputs, Waits, audit_prune_every, browser_cache_clean_up_cadence,
+    saved_identity_sweep_every, wal_switch_pause,
 };
 
 /// Non-waited domain, cache-TTL, cryptography, arithmetic-ceiling, and
@@ -54,6 +55,7 @@ fn catalog_defaults_preserve_every_existing_wait_duration() {
     assert_eq!(waits.connection_linger, Duration::from_secs(2));
     assert_eq!(waits.live_view_start_within, Duration::from_secs(10));
     assert_eq!(waits.audit_prune_every, Duration::from_hours(24));
+    assert_eq!(waits.saved_identity_sweep_every, Duration::from_hours(24));
     assert_eq!(
         browser_cache_clean_up_cadence(Duration::from_hours(30 * 24)),
         Duration::from_hours(24)
@@ -120,6 +122,7 @@ fn shortened_settings_scale_derived_waits() {
         timeout_plugin: Duration::from_millis(900),
         timeout_first_byte: Duration::from_millis(600),
         max_unused_age: Some(Duration::from_secs(30)),
+        saved_identity_max_unused_age: Some(Duration::from_millis(500)),
         audit_retention: Some(Duration::from_millis(500)),
         governor_sample_interval: Duration::from_millis(100),
         politeness_degraded_max: Duration::from_secs(6),
@@ -135,6 +138,16 @@ fn shortened_settings_scale_derived_waits() {
         Duration::from_millis(200)
     );
     assert_eq!(waits.audit_prune_every, Duration::from_millis(500));
+    assert_eq!(waits.saved_identity_sweep_every, Duration::from_millis(500));
+    assert_eq!(
+        saved_identity_sweep_every(Some(Duration::from_hours(48))),
+        Duration::from_hours(24)
+    );
+    assert_eq!(
+        saved_identity_sweep_every(Some(Duration::from_hours(6))),
+        Duration::from_hours(6)
+    );
+    assert_eq!(saved_identity_sweep_every(None), Duration::from_hours(24));
     assert_eq!(
         browser_cache_clean_up_cadence(Duration::from_secs(30)),
         Duration::from_secs(1)
@@ -191,6 +204,7 @@ fn zero_duration_inputs_clamp_to_at_least_one_ms_and_preserve_initial_le_max() {
         timeout_plugin: Duration::ZERO,
         timeout_first_byte: Duration::ZERO,
         max_unused_age: Some(Duration::ZERO),
+        saved_identity_max_unused_age: Some(Duration::ZERO),
         audit_retention: Some(Duration::ZERO),
         governor_sample_interval: Duration::ZERO,
         politeness_degraded_max: Duration::ZERO,
@@ -212,6 +226,7 @@ fn zero_duration_inputs_clamp_to_at_least_one_ms_and_preserve_initial_le_max() {
         waits.connection_linger,
         waits.live_view_start_within,
         waits.audit_prune_every,
+        waits.saved_identity_sweep_every,
         waits.task_stop_told_after,
         waits.cpu_pool_keep_alive,
         waits.run_poll,
@@ -272,6 +287,7 @@ fn extreme_large_duration_inputs_do_not_panic() {
         timeout_plugin: huge,
         timeout_first_byte: huge,
         max_unused_age: Some(huge),
+        saved_identity_max_unused_age: Some(huge),
         audit_retention: Some(huge),
         governor_sample_interval: huge,
         politeness_degraded_max: huge,

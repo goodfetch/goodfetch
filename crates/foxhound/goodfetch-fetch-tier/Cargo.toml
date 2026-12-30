@@ -40,8 +40,10 @@ quick-xml.workspace = true
 rcgen = { workspace = true, features = ["ring"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 secrecy.workspace = true
+selectors.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
 # The transports' sockets keep the libraries' TCP keepalive and user
 # timeout, and bind the Session's interface (ADR 0044, ADR 0118).
 socket2 = { workspace = true, features = ["all"] }

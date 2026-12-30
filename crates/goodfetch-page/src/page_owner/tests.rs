@@ -618,9 +618,9 @@ fn owner_backed_reads_and_guard_turn_count_once_and_propagate_owner_end() {
             };
             assert_eq!(value, Some(json!("owner-ok")));
 
-            // 2. `owner.guard_turn(...)` counts 1 C3 round trip and returns a usable Turn.
+            // 2. `owner.guard_turn_at(...)` counts 1 C3 round trip and returns a usable Turn.
             let turn = owner
-                .guard_turn("locator.click")
+                .guard_turn_at("locator.click", 0)
                 .await
                 .expect("live owner grants guard turn");
             assert_eq!(work.read(Row::ActionOwnerRoundTrips), 1);
@@ -643,10 +643,10 @@ fn owner_backed_reads_and_guard_turn_count_once_and_propagate_owner_end() {
             );
 
             let turn_err = owner
-                .guard_turn("locator.click")
+                .guard_turn_at("locator.click", 0)
                 .await
                 .err()
-                .expect("panicked owner must refuse guard_turn");
+                .expect("panicked owner must refuse guard_turn_at");
             assert_eq!(turn_err.code(), "engine_panicked");
 
             root.stop().await;
@@ -682,10 +682,10 @@ fn owner_backed_reads_and_guard_turn_count_once_and_propagate_owner_end() {
             .expect("closed owner must refuse reads");
         assert_eq!(read_err.code(), "closed");
         let turn_err = owner
-            .guard_turn("locator.click")
+            .guard_turn_at("locator.click", 0)
             .await
             .err()
-            .expect("closed owner must refuse guard_turn");
+            .expect("closed owner must refuse guard_turn_at");
         assert_eq!(turn_err.code(), "closed");
         session.stop().await;
     }));
@@ -904,4 +904,144 @@ fn in_flight_gestures_track_overlapping_guards_reset_on_spare_reuse_and_cost_zer
 
         session.stop().await;
     }));
+}
+
+/// Area 1 invariants S3/S4/S6 on `PageOwner` + `GestureOrder::new().0` (with
+/// `PointerAsks` dropped):
+/// - `times: 1` handler removed by `record_locator_handler_success` still keeps
+///   pre-queued gestures deferred while `ActiveLocatorHandlerGuard` is alive
+///   (covering `wait_until_hidden`);
+/// - `resume_handler_turn` succeeds immediately under the active odd epoch;
+/// - dropping `ActiveLocatorHandlerGuard` (as on error, timeout, or `$/cancel`)
+///   advances the epoch to even and immediately unblocks deferred pre-queued
+///   waiters without hanging or busy-looping.
+#[test]
+fn locator_handler_epoch_keeps_times_one_deferral_through_wait_and_unblocks_on_drop() {
+    use std::time::Duration;
+
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use goodfetch_protocol::page::Locator;
+    use goodfetch_protocol::page::locator_handler::PageAddLocatorHandlerParams;
+
+    let page_id = PageId("page-handler-epoch".to_owned());
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let page_parts = parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+
+        let body = async {
+            let session = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session, session.child()),
+                &tracing::Span::none(),
+                (page_parts, GestureOrder::new().0),
+                page_closed(&page_id),
+                &Metrics::default(),
+            );
+
+            // Arm a `times: 1` handler.
+            let _armed = owner
+                .arm_locator_handler(
+                    PageAddLocatorHandlerParams {
+                        page_id: page_id.clone(),
+                        locator: Locator::new(page_id.clone(), "#modal"),
+                        times: Some(1),
+                        no_wait_after: None,
+                    },
+                    &live.client,
+                    &RequestId::Number(1),
+                )
+                .expect("times=1 handler arms");
+            let handler = owner
+                .locator_handlers_snapshot()
+                .pop()
+                .expect("handler present");
+            assert_eq!(owner.locator_handler_epoch(), 0);
+
+            // G1 acquires turn at epoch 0; G2 queues at arrival_epoch 0.
+            let g1_turn = owner
+                .guard_turn_at("locator.click", 0)
+                .await
+                .expect("G1 acquires turn");
+            let g2_fut = owner.guard_turn_at("locator.click", 0);
+            tokio::pin!(g2_fut);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut g2_fut)
+                    .await
+                    .is_err(),
+                "G2 must register behind G1 while G1 holds the turn"
+            );
+
+            // Enter handler (epoch 0 -> 1) and drop G1's turn.
+            let active = owner
+                .enter_locator_handler()
+                .expect("enter_locator_handler succeeds");
+            assert_eq!(active.epoch(), 1);
+            assert_eq!(owner.locator_handler_epoch(), 1);
+            drop(g1_turn);
+
+            // Exhaust `times: 1`: `has_locator_handlers()` is now false, yet
+            // `epoch` is still odd (1), so G2 MUST remain deferred (S6).
+            owner.record_locator_handler_success(&handler);
+            assert!(!owner.has_locator_handlers());
+            assert!(owner.is_locator_handler_running());
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut g2_fut)
+                    .await
+                    .is_err(),
+                "pre-queued G2 must remain deferred after times=1 removal while guard is active"
+            );
+
+            // S3: `resume_handler_turn` succeeds immediately under active epoch 1.
+            let resumed = tokio::time::timeout(
+                Duration::from_millis(200),
+                owner.resume_handler_turn("locator.click", active.epoch()),
+            )
+            .await
+            .expect("resume_handler_turn must not deadlock")
+            .expect("resume_handler_turn succeeds");
+            drop(resumed);
+
+            // G2 still stays deferred until `active` drops (simulating
+            // wait_until_hidden / handler error / timeout / cancel drop).
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut g2_fut)
+                    .await
+                    .is_err(),
+                "G2 must stay deferred until ActiveLocatorHandlerGuard drops"
+            );
+
+            // S4: Dropping `active` advances epoch 1 -> 2 and unblocks G2.
+            drop(active);
+            assert_eq!(owner.locator_handler_epoch(), 2);
+            let g2_turn = tokio::time::timeout(Duration::from_secs(1), &mut g2_fut)
+                .await
+                .expect("G2 must unblock promptly once ActiveLocatorHandlerGuard drops")
+                .expect("G2 acquires turn");
+            drop(g2_turn);
+
+            session.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = body => {}
+            () = &mut engine => panic!("engine ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(live);
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
 }

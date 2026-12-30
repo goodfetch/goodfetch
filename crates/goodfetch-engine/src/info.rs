@@ -29,19 +29,24 @@ use crate::{
     signing_key_operations, usage,
 };
 
-/// What the engine adds to a Browser host's composition (ADRs 0022 and 0096):
-/// `engine.info`, the streaming/log RPC handlers (`events.subscribe`,
-/// `page.body`, `connection.set_log_level`), minimal Run lifecycle
-/// (`run.start`, `run.finish`, `run.abort`) and security controls, with no
-/// Daemon, HTTP listener, Run index, Schedule, Usage or Needs-you operations.
+/// What the engine adds to a Browser host's composition (ADRs 0022, 0085 and
+/// 0096): `engine.info`, the streaming/log RPC handlers (`events.subscribe`,
+/// `page.body`, `connection.set_log_level`), download handlers and tables
+/// (`download.save_as`, `run.downloads`, `run_files::TABLES`) so downloads on
+/// the Browser host can be replicated to the driving Run, minimal Run
+/// lifecycle (`run.start`, `run.finish`, `run.abort`) and security controls,
+/// with no Daemon, HTTP listener, Run index, Schedule, Usage or Needs-you
+/// operations.
 pub fn browser_host_contribution() -> Contribution {
     let contribution = run::browser_host_handlers()
         .into_iter()
         .chain(rpc::handlers())
+        .chain(run_files_operations::browser_host_handlers())
         .fold(
             Contribution::new("goodfetch-engine-browser-host")
                 .with_handler(Handler::new(&ENGINE_INFO, engine_info))
                 .with_run_state_tables(robots_txt::TABLES)
+                .with_run_state_tables(run_files::TABLES)
                 .with_run_state_tables(run_trace::TABLES),
             Contribution::with_handler,
         );

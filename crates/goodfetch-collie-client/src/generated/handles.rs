@@ -97,6 +97,31 @@ impl Run {
         call.map(|result| result.run_id)
     }
 
+    /// Lists a Run's Downloads in bounded pages by stable position, recovering Download IDs, states, known sizes and SHA-256 digests after missed events, Page closure or Checkpoint restoration without copying file bytes. Snapshots `upper_bound` on the first page so concurrent additions do not duplicate or shift later pages; rechecks caller authority on every page.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn downloads(
+        &self,
+    ) -> crate::Call<
+        crate::Answer<::goodfetch_protocol::download::RunDownloadsResult>,
+        ::goodfetch_protocol::download::RunDownloadsParams,
+    > {
+        crate::markers::warn("run.downloads", true, None);
+        self.host.call(
+            "run.downloads",
+            ::goodfetch_protocol::download::RunDownloadsParams {
+                run_id: self.host.id().clone(),
+                after: None,
+                upper_bound: None,
+                limit: None,
+            },
+        )
+    }
+
     /// Lets a Run finish and answers its Run report: a Run its program drives ends at once, `finished` and `complete`; a crawl ends once its work items are done, and a keep-alive crawl (`crawl.keep_alive`), which waits for new work while nothing is left, ends once this call lets it and its work items are done. A Run something stopped first answers its report saying `stopped`. A Run that ended `failed` fails the call with the error that failed it, and a write at its end that failed, such as its Plan file's, with that write's error. Cancelling the call, or its `timeout` passing, which fails it with `deadline_exceeded`, ends only the wait.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1216,7 +1241,7 @@ impl Page {
         call.wire_timeout("timeout.navigation").map(move |result| {
             result
                 .response
-                .map(|response| crate::Response::new(host, response))
+                .map(|response| crate::Response::new(host.clone(), response))
         })
     }
 
@@ -1245,7 +1270,7 @@ impl Page {
         call.wire_timeout("timeout.navigation").map(move |result| {
             result
                 .response
-                .map(|response| crate::Response::new(host, response))
+                .map(|response| crate::Response::new(host.clone(), response))
         })
     }
 
@@ -1277,7 +1302,7 @@ impl Page {
         call.wire_timeout("timeout.navigation").map(move |result| {
             result
                 .response
-                .map(|response| crate::Response::new(host, response))
+                .map(|response| crate::Response::new(host.clone(), response))
         })
     }
 
@@ -1463,7 +1488,7 @@ impl Page {
         call.wire_timeout("timeout.navigation").map(move |result| {
             result
                 .response
-                .map(|response| crate::Response::new(host, response))
+                .map(|response| crate::Response::new(host.clone(), response))
         })
     }
 
@@ -1496,7 +1521,7 @@ impl Page {
                 json_secrets: None,
             },
         );
-        call.map(move |result| crate::Response::new(host, result))
+        call.map(move |result| crate::Response::new(host.clone(), result))
     }
 
     /// Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
@@ -1565,15 +1590,15 @@ impl Page {
     pub fn wait_for_function(
         &self,
         function: impl Into<String>,
-    ) -> crate::Call<
+    ) -> crate::Waiter<
         Option<::serde_json::Value>,
         ::goodfetch_protocol::page::waits::WaitForFunctionParams,
     > {
         crate::markers::warn("page.wait_for_function", true, None);
-        let call: crate::Call<
+        let call: crate::Waiter<
             ::goodfetch_protocol::page::functions::Evaluated,
             ::goodfetch_protocol::page::waits::WaitForFunctionParams,
-        > = self.host.call(
+        > = self.host.waiter(
             "page.wait_for_function",
             ::goodfetch_protocol::page::waits::WaitForFunctionParams {
                 page_id: self.host.id().clone(),
@@ -1596,13 +1621,13 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_load_state(
         &self,
-    ) -> crate::Call<
+    ) -> crate::Waiter<
         crate::Answer<::goodfetch_protocol::page::waits::Reached>,
         ::goodfetch_protocol::page::waits::WaitForLoadStateParams,
     > {
         crate::markers::warn("page.wait_for_load_state", true, None);
         self.host
-            .call(
+            .waiter(
                 "page.wait_for_load_state",
                 ::goodfetch_protocol::page::waits::WaitForLoadStateParams {
                     page_id: self.host.id().clone(),
@@ -1622,17 +1647,18 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_request(
         &self,
-    ) -> crate::Call<
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::Waiter<
         crate::Answer<::goodfetch_protocol::page::events::PageRequest>,
         ::goodfetch_protocol::page::waits::WaitForExchangeParams,
     > {
         crate::markers::warn("page.wait_for_request", true, None);
         self.host
-            .call(
+            .waiter(
                 "page.wait_for_request",
                 ::goodfetch_protocol::page::waits::WaitForExchangeParams {
                     page_id: self.host.id().clone(),
-                    url: None,
+                    url: Some(url.into()),
                     timeout: None,
                 },
             )
@@ -1648,25 +1674,26 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_request_finished(
         &self,
-    ) -> crate::Call<
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::Waiter<
         crate::Exchange,
         ::goodfetch_protocol::page::events::WaitForRequestFinishedParams,
     > {
         crate::markers::warn("page.wait_for_request_finished", true, None);
         let host = self.host.clone();
-        let call: crate::Call<
+        let call: crate::Waiter<
             ::goodfetch_protocol::page::events::PageExchange,
             ::goodfetch_protocol::page::events::WaitForRequestFinishedParams,
-        > = self.host.call(
+        > = self.host.waiter(
             "page.wait_for_request_finished",
             ::goodfetch_protocol::page::events::WaitForRequestFinishedParams {
                 page_id: self.host.id().clone(),
-                url: None,
+                url: Some(url.into()),
                 timeout: None,
             },
         );
         call.wire_timeout("timeout.wait")
-            .map(move |result| crate::Exchange::new(host, result))
+            .map(move |result| crate::Exchange::new(host.clone(), result))
     }
 
     /// Waits, armed when the call arrives, until a request of the page whose URL matches gets its response, a redirect's included, and answers both, so a response an action triggers is caught by a waiter sent before the action, even one that arrives before the program awaits it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1678,23 +1705,24 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_response(
         &self,
-    ) -> crate::Call<crate::Exchange, ::goodfetch_protocol::page::waits::WaitForExchangeParams>
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::Waiter<crate::Exchange, ::goodfetch_protocol::page::waits::WaitForExchangeParams>
     {
         crate::markers::warn("page.wait_for_response", true, None);
         let host = self.host.clone();
-        let call: crate::Call<
+        let call: crate::Waiter<
             ::goodfetch_protocol::page::events::PageExchange,
             ::goodfetch_protocol::page::waits::WaitForExchangeParams,
-        > = self.host.call(
+        > = self.host.waiter(
             "page.wait_for_response",
             ::goodfetch_protocol::page::waits::WaitForExchangeParams {
                 page_id: self.host.id().clone(),
-                url: None,
+                url: Some(url.into()),
                 timeout: None,
             },
         );
         call.wire_timeout("timeout.wait")
-            .map(move |result| crate::Exchange::new(host, result))
+            .map(move |result| crate::Exchange::new(host.clone(), result))
     }
 
     /// Waits, armed when the call arrives, until the page's URL matches: at once when it already does, else on a committed navigation, then until its document reaches `wait_until`, or on a change within the document, a `pushState`, a `replaceState` or a hash change. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1706,18 +1734,18 @@ impl Page {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_url(
         &self,
-        url: ::goodfetch_protocol::page::route::UrlMatcher,
-    ) -> crate::Call<
+        url: impl Into<::goodfetch_protocol::page::route::UrlMatcher>,
+    ) -> crate::Waiter<
         crate::Answer<::goodfetch_protocol::page::waits::Reached>,
         ::goodfetch_protocol::page::waits::WaitForUrlParams,
     > {
         crate::markers::warn("page.wait_for_url", true, None);
         self.host
-            .call(
+            .waiter(
                 "page.wait_for_url",
                 ::goodfetch_protocol::page::waits::WaitForUrlParams {
                     page_id: self.host.id().clone(),
-                    url,
+                    url: url.into(),
                     wait_until: None,
                     timeout: None,
                 },
@@ -1829,6 +1857,52 @@ impl Locator {
         self.host.raw(operation, "locator", "locator")
     }
 
+    /// Answers immediately, without waiting, with `HTMLElement.innerText` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn all_inner_texts(
+        &self,
+    ) -> crate::Query<Vec<String>, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.all_inner_texts", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::locator_reads::LocatorStrings,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.all_inner_texts",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.values)
+    }
+
+    /// Answers immediately, without waiting, with `Node.textContent` for every element the locator currently matches in one round trip (`[]` when nothing matches; never raises `target_not_unique`; ADR 0085). A read never scrolls, so a virtualized list returns only its rendered rows (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, and `internal` when its answer does not fit its type.
+    pub fn all_text_contents(
+        &self,
+    ) -> crate::Query<Vec<String>, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.all_text_contents", true, None);
+        let query: crate::Query<
+            ::goodfetch_protocol::page::locator_reads::LocatorStrings,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.query(
+            "locator.all_text_contents",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        query.map(|result| result.values)
+    }
+
     /// Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -1876,6 +1950,32 @@ impl Locator {
                 locator: self.host.id().clone(),
             },
         )
+    }
+
+    /// Reads the viewport bounding box (`x`, `y`, `width`, `height`) of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the element is not rendered or has no box (ADR 0085). A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn bounding_box(
+        &self,
+    ) -> crate::Call<
+        Option<::goodfetch_protocol::page::locator_reads::BoundingBox>,
+        ::goodfetch_protocol::page::LocatorQueryParams,
+    > {
+        crate::markers::warn("locator.bounding_box", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::locator_reads::LocatorBoundingBox,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.bounding_box",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
     }
 
     /// Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
@@ -2021,6 +2121,36 @@ impl Locator {
         )
     }
 
+    /// Waits until the locator matches one attached element under `timeout.action`, then runs a page function, as `page.evaluate` does, with that element first and its one JSON argument second, in the main world or an isolated world, and answers its result, awaited, as JSON; on Chromium, closed author shadow roots are reached without exposing `element.shadowRoot` to the page. Ambiguous matches raise `target_not_unique`, a missing target `deadline_exceeded`, a value outside JSON `page_value_invalid`, a selector the page does not parse `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn evaluate(
+        &self,
+        function: impl Into<String>,
+    ) -> crate::Call<
+        Option<::serde_json::Value>,
+        ::goodfetch_protocol::page::functions::LocatorEvaluateParams,
+    > {
+        crate::markers::warn("locator.evaluate", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::functions::Evaluated,
+            ::goodfetch_protocol::page::functions::LocatorEvaluateParams,
+        > = self.host.call(
+            "locator.evaluate",
+            ::goodfetch_protocol::page::functions::LocatorEvaluateParams {
+                locator: self.host.id().clone(),
+                function: function.into(),
+                arg: None,
+                world: None,
+            },
+        );
+        call.map(|result| result.value)
+    }
+
     /// Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -2099,6 +2229,34 @@ impl Locator {
         )
     }
 
+    /// Reads attribute `name` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action`, and answers `null` when the attribute is absent (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when no element matches. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn get_attribute(
+        &self,
+        name: impl Into<String>,
+    ) -> crate::Call<
+        Option<String>,
+        ::goodfetch_protocol::page::locator_reads::LocatorAttributeParams,
+    > {
+        crate::markers::warn("locator.get_attribute", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::locator_reads::LocatorOptionalString,
+            ::goodfetch_protocol::page::locator_reads::LocatorAttributeParams,
+        > = self.host.call(
+            "locator.get_attribute",
+            ::goodfetch_protocol::page::locator_reads::LocatorAttributeParams {
+                locator: self.host.id().clone(),
+                name: name.into(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
     /// Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -2120,6 +2278,159 @@ impl Locator {
                 force: None,
             },
         )
+    }
+
+    /// Reads `Element.innerHTML` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn inner_html(
+        &self,
+    ) -> crate::Call<String, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.inner_html", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::locator_reads::LocatorString,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.inner_html",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
+    /// Reads `HTMLElement.innerText` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn inner_text(
+        &self,
+    ) -> crate::Call<String, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.inner_text", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::locator_reads::LocatorString,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.inner_text",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
+    /// Reads the current `.value` of the `<input>`, `<textarea>`, or `<select>` element the locator matches (following a `<label>` to its control) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on any other element kind. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn input_value(
+        &self,
+    ) -> crate::Call<String, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.input_value", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::locator_reads::LocatorString,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.input_value",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
+    /// Answers whether the checkbox, radio input, or ARIA checkable element the locator matches (following a `<label>` to its control) is checked in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Fails at once with `target_unsupported` on a non-checkable element. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn is_checked(&self) -> crate::Call<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_checked", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.is_checked",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
+    /// Answers whether the element the locator matches (following a `<label>` to its control) is disabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn is_disabled(&self) -> crate::Call<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_disabled", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.is_disabled",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
+    /// Answers whether the element the locator matches (following a `<label>` to its control) is editable (enabled and non-read-only text/picked input, textarea, or contenteditable) in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn is_editable(&self) -> crate::Call<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_editable", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.is_editable",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
+    /// Answers whether the element the locator matches (following a `<label>` to its control) is enabled in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn is_enabled(&self) -> crate::Call<bool, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.is_enabled", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::LocatorBool,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.is_enabled",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
     }
 
     /// Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
@@ -2392,6 +2703,29 @@ impl Locator {
         )
     }
 
+    /// Reads `Node.textContent` of the element the locator matches in one round trip, waiting for a unique match under `timeout.action` (ADR 0085). Raises `target_not_unique` on persistent ambiguity and `deadline_exceeded` when absent. A read never scrolls (ADR 0121).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn text_content(
+        &self,
+    ) -> crate::Call<Option<String>, ::goodfetch_protocol::page::LocatorQueryParams> {
+        crate::markers::warn("locator.text_content", true, None);
+        let call: crate::Call<
+            ::goodfetch_protocol::page::locator_reads::LocatorOptionalString,
+            ::goodfetch_protocol::page::LocatorQueryParams,
+        > = self.host.call(
+            "locator.text_content",
+            ::goodfetch_protocol::page::LocatorQueryParams {
+                locator: self.host.id().clone(),
+            },
+        );
+        call.map(|result| result.value)
+    }
+
     /// Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -2415,7 +2749,7 @@ impl Locator {
         )
     }
 
-    /// Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
+    /// Waits until the element the locator matches is in the state: attached, visible, or enabled, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -2424,13 +2758,13 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for(
         &self,
-    ) -> crate::Call<
+    ) -> crate::Waiter<
         crate::Answer<::goodfetch_protocol::page::waits::Reached>,
         ::goodfetch_protocol::page::waits::LocatorWaitForParams,
     > {
         crate::markers::warn("locator.wait_for", true, None);
         self.host
-            .call(
+            .waiter(
                 "locator.wait_for",
                 ::goodfetch_protocol::page::waits::LocatorWaitForParams {
                     locator: self.host.id().clone(),
@@ -2450,17 +2784,17 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn wait_for_count(
         &self,
-        count: ::goodfetch_protocol::page::waits::Count,
-    ) -> crate::Call<u64, ::goodfetch_protocol::page::waits::WaitForCountParams> {
+        count: impl Into<::goodfetch_protocol::page::waits::Count>,
+    ) -> crate::Waiter<u64, ::goodfetch_protocol::page::waits::WaitForCountParams> {
         crate::markers::warn("locator.wait_for_count", true, None);
-        let call: crate::Call<
+        let call: crate::Waiter<
             ::goodfetch_protocol::page::waits::Counted,
             ::goodfetch_protocol::page::waits::WaitForCountParams,
-        > = self.host.call(
+        > = self.host.waiter(
             "locator.wait_for_count",
             ::goodfetch_protocol::page::waits::WaitForCountParams {
                 locator: self.host.id().clone(),
-                count,
+                count: count.into(),
                 timeout: None,
             },
         );
@@ -2477,15 +2811,15 @@ impl Locator {
     pub fn wait_for_function(
         &self,
         function: impl Into<String>,
-    ) -> crate::Call<
+    ) -> crate::Waiter<
         Option<::serde_json::Value>,
         ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams,
     > {
         crate::markers::warn("locator.wait_for_function", true, None);
-        let call: crate::Call<
+        let call: crate::Waiter<
             ::goodfetch_protocol::page::functions::Evaluated,
             ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams,
-        > = self.host.call(
+        > = self.host.waiter(
             "locator.wait_for_function",
             ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams {
                 locator: self.host.id().clone(),
@@ -2653,6 +2987,28 @@ impl<T> crate::Call<T, ::goodfetch_protocol::checkpoint::RunMigrateParams> {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn location(self, location: impl Into<String>) -> Self {
         self.edit(move |request| request.location = Some(location.into()))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::download::RunDownloadsParams> {
+    /// Exclusive position cursor: return only Downloads with `position > after`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn after(self, after: u64) -> Self {
+        self.edit(move |request| request.after = Some(after))
+    }
+    /// Maximum entries returned in this page (default 50, max 200).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn limit(self, limit: u32) -> Self {
+        self.edit(move |request| request.limit = Some(limit))
+    }
+    /// Inclusive upper position bound fixed at the start of a paged scan; when
+    /// absent, the engine snapshots the Run's current highest position.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn upper_bound(self, upper_bound: u64) -> Self {
+        self.edit(move |request| request.upper_bound = Some(upper_bound))
     }
 }
 
@@ -2926,15 +3282,6 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::cdp_session::CdpSessionSendPa
     }
 }
 
-impl<T> crate::Call<T, ::goodfetch_protocol::page::events::WaitForRequestFinishedParams> {
-    /// The URLs it waits for.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
-        self.edit(move |request| request.url = Some(url))
-    }
-}
-
 impl<T> crate::Call<T, ::goodfetch_protocol::page::functions::EvaluateParams> {
     /// Its one argument, JSON; absent for none.
     ///
@@ -2951,6 +3298,21 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::functions::EvaluateParams> {
 }
 
 impl<T> crate::Call<T, ::goodfetch_protocol::page::functions::LocatorEvaluateAllParams> {
+    /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn arg(self, arg: ::serde_json::Value) -> Self {
+        self.edit(move |request| request.arg = Some(arg))
+    }
+    /// Where it runs; the main world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
+        self.edit(move |request| request.world = Some(world))
+    }
+}
+
+impl<T> crate::Call<T, ::goodfetch_protocol::page::functions::LocatorEvaluateParams> {
     /// Its one argument, JSON; absent for none.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -3259,87 +3621,6 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::storage::SessionCookiesParams
     }
 }
 
-impl<T> crate::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams> {
-    /// Its one argument, JSON; absent for none.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |request| request.arg = Some(arg))
-    }
-    /// The milliseconds between two checks, at least 1; absent, about one
-    /// frame's, 16.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn polling_interval(self, polling_interval: u64) -> Self {
-        self.edit(move |request| request.polling_interval = Some(polling_interval))
-    }
-    /// Where it runs; the main world when absent.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |request| request.world = Some(world))
-    }
-}
-
-impl<T> crate::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForParams> {
-    /// The state; `visible` when absent.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn state(self, state: ::goodfetch_protocol::page::waits::ElementState) -> Self {
-        self.edit(move |request| request.state = Some(state))
-    }
-}
-
-impl<T> crate::Call<T, ::goodfetch_protocol::page::waits::WaitForExchangeParams> {
-    /// The URLs it waits for.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
-        self.edit(move |request| request.url = Some(url))
-    }
-}
-
-impl<T> crate::Call<T, ::goodfetch_protocol::page::waits::WaitForFunctionParams> {
-    /// Its one argument, JSON; absent for none.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |request| request.arg = Some(arg))
-    }
-    /// The milliseconds between two checks, at least 1; absent, about one
-    /// frame's, 16.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn polling_interval(self, polling_interval: u64) -> Self {
-        self.edit(move |request| request.polling_interval = Some(polling_interval))
-    }
-    /// Where it runs; the main world when absent.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |request| request.world = Some(world))
-    }
-}
-
-impl<T> crate::Call<T, ::goodfetch_protocol::page::waits::WaitForLoadStateParams> {
-    /// The state; `load` when absent.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn state(self, state: ::goodfetch_protocol::page::waits::LoadState) -> Self {
-        self.edit(move |request| request.state = Some(state))
-    }
-}
-
-impl<T> crate::Call<T, ::goodfetch_protocol::page::waits::WaitForUrlParams> {
-    /// The state a new document at that URL must reach; `load` when
-    /// absent. A change within the document waits for none.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::waits::LoadState) -> Self {
-        self.edit(move |request| request.wait_until = Some(wait_until))
-    }
-}
-
 impl<T> crate::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     /// Set by an engine that forwards the abort to the owner the Run index
     /// names (ADR 0031): an engine that does not own the Run then answers
@@ -3493,5 +3774,77 @@ impl<T> crate::Query<T, ::goodfetch_protocol::page::selectors::SuggestRelatedPar
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn subtree_scope(self, subtree_scope: impl Into<String>) -> Self {
         self.edit(move |request| request.subtree_scope = Some(subtree_scope.into()))
+    }
+}
+
+impl<T> crate::Waiter<T, ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams> {
+    /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn arg(self, arg: ::serde_json::Value) -> Self {
+        self.edit(move |request| request.arg = Some(arg))
+    }
+    /// The milliseconds between two checks, at least 1; absent, about one
+    /// frame's, 16.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn polling_interval(self, polling_interval: u64) -> Self {
+        self.edit(move |request| request.polling_interval = Some(polling_interval))
+    }
+    /// Where it runs; the main world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
+        self.edit(move |request| request.world = Some(world))
+    }
+}
+
+impl<T> crate::Waiter<T, ::goodfetch_protocol::page::waits::LocatorWaitForParams> {
+    /// The state; `visible` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn state(self, state: ::goodfetch_protocol::page::waits::ElementState) -> Self {
+        self.edit(move |request| request.state = Some(state))
+    }
+}
+
+impl<T> crate::Waiter<T, ::goodfetch_protocol::page::waits::WaitForFunctionParams> {
+    /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn arg(self, arg: ::serde_json::Value) -> Self {
+        self.edit(move |request| request.arg = Some(arg))
+    }
+    /// The milliseconds between two checks, at least 1; absent, about one
+    /// frame's, 16.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn polling_interval(self, polling_interval: u64) -> Self {
+        self.edit(move |request| request.polling_interval = Some(polling_interval))
+    }
+    /// Where it runs; the main world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
+        self.edit(move |request| request.world = Some(world))
+    }
+}
+
+impl<T> crate::Waiter<T, ::goodfetch_protocol::page::waits::WaitForLoadStateParams> {
+    /// The state; `load` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn state(self, state: ::goodfetch_protocol::page::waits::LoadState) -> Self {
+        self.edit(move |request| request.state = Some(state))
+    }
+}
+
+impl<T> crate::Waiter<T, ::goodfetch_protocol::page::waits::WaitForUrlParams> {
+    /// The state a new document at that URL must reach; `load` when
+    /// absent. A change within the document waits for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::waits::LoadState) -> Self {
+        self.edit(move |request| request.wait_until = Some(wait_until))
     }
 }

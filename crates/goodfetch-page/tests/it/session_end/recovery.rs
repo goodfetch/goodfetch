@@ -1546,8 +1546,8 @@ fn block_precedes_page_check_for_429_rate_limit_challenge_unsolved_and_logged_ou
 }
 
 /// Recipe/model bound Session (`requires_human_approval=true`) resumed via
-/// `run.resume` navigating to an unlisted domain raises an `approval_requested`
-/// Human pause (NOT immediate `domain_not_allowed`), approves via
+/// `run.resume` navigating to an unlisted domain raises a `human_pause`
+/// approval (NOT immediate `domain_not_allowed`), approves via
 /// `needs_you.answer_approval`, widens `source_domains`, and persists the
 /// widened domain across a 2nd engine restart (#4748, #4784).
 #[test]
@@ -1766,6 +1766,7 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                     approve_next_pending(&mut person, "import_login", "approve"),
                 );
                 assert_eq!(open_approval["kind"], json!("human_pause"));
+                assert_eq!(open_approval["details"]["action"], json!("import_login"));
                 assert!(opened.get("result").is_some(), "run.new_session: {opened}");
                 let sid = opened["result"]["session_id"].as_str().unwrap().to_owned();
                 *sid_out.lock().unwrap() = sid.clone();
@@ -1792,7 +1793,7 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
     let sid = sid_holder.lock().unwrap().clone();
 
     // Phase 2: Fresh engine resumes, opens page on reopened Session, navigates to unlisted
-    // `1.access.test` -> must raise `approval_requested` Human pause (NOT immediate
+    // `1.access.test` -> must raise a `human_pause` approval (NOT immediate
     // `domain_not_allowed`), approve, widen `source_domains`, and persist across restart.
     {
         let settings_p2 = settings.clone();
@@ -1821,7 +1822,12 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                 assert_eq!(
                     nav_approval["kind"],
                     json!("human_pause"),
-                    "resumed Recipe bound Session must raise human_pause: {nav_approval}"
+                    "resumed Recipe bound Session must raise human_pause approval: {nav_approval}"
+                );
+                assert_eq!(
+                    nav_approval["details"]["action"],
+                    json!("navigate_unlisted_domain"),
+                    "approval must be for unlisted domain navigation: {nav_approval}"
                 );
                 assert_eq!(
                     nav_approval["details"]["target_domain"],

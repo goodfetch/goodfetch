@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};
+use goodfetch_clean_up_rules::list::List;
 use goodfetch_clean_up_rules::matching::{self, Choices, ResourceKind, Verdict};
 use goodfetch_clean_up_rules::never_block::NeverBlock;
 use goodfetch_clean_up_rules::rules::FilterLists;
@@ -101,8 +102,9 @@ pub(crate) struct Paused<'a> {
 pub(crate) enum Sent {
     /// Step 8's command: on to the network.
     Continue(ContinueRequest),
-    /// A redirect rule's stand-in answers it, as the browser takes it.
-    StandIn(Fulfill),
+    /// A redirect rule's stand-in answers it, as the browser takes it,
+    /// naming the Filter list whose rule stood in for it.
+    StandIn { fulfill: Fulfill, list: List },
 }
 
 /// Why a request goes no further.
@@ -110,9 +112,9 @@ pub(crate) enum Sent {
 pub(crate) enum Stopped {
     /// The domain policy refused it (step 3).
     Refused(Refused),
-    /// A Filter list, when `by_list`, or `browser.block_resources` blocked
-    /// it (step 4): it fails as `BlockedByClient`.
-    Blocked { by_list: bool },
+    /// A Filter list (`Some(list)`) or `browser.block_resources` (`None`)
+    /// blocked it (step 4): it fails as `BlockedByClient`.
+    Blocked { by_list: Option<List> },
 }
 
 /// Step 7's engine-owned additions, applied after every route ran: a Borrowed
@@ -217,26 +219,32 @@ fn send_on_with<'url, 'policy>(
         &blocking.choices,
     );
     match verdict {
-        Verdict::StandIn { mime, body, .. } if !fetch => {
+        Verdict::StandIn { list, mime, body } if !fetch => {
             return Ok((
-                Sent::StandIn(Fulfill {
-                    id: paused.id.clone(),
-                    status: 200,
-                    headers: vec![Header {
-                        name: "Content-Type".to_owned(),
-                        value: mime,
-                    }],
-                    body,
-                }),
+                Sent::StandIn {
+                    fulfill: Fulfill {
+                        id: paused.id.clone(),
+                        status: 200,
+                        headers: vec![Header {
+                            name: "Content-Type".to_owned(),
+                            value: mime,
+                        }],
+                        body,
+                    },
+                    list,
+                },
                 judged,
             ));
         }
-        verdict if !verdict.sends_on() => {
+        Verdict::Blocked(list) | Verdict::StandIn { list, .. } => {
             return Err(Stopped::Blocked {
-                by_list: !matches!(verdict, Verdict::ResourceBlocked),
+                by_list: Some(list),
             });
         }
-        _ => {}
+        Verdict::ResourceBlocked => {
+            return Err(Stopped::Blocked { by_list: None });
+        }
+        Verdict::Allowed | Verdict::NeverBlocked => {}
     }
     // Step 5: the Response cache and a replaying Run's Response recording
     // (area 6).

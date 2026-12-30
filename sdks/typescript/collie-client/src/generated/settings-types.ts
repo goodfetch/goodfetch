@@ -925,6 +925,14 @@ export interface Settings {
      * `session.source`.
      */
     readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path?: string | null; readonly upload?: string | null } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly warmUp?: {
+      /**
+       * URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+       *
+       * `session.warm_up.urls`.
+       */
+      readonly urls?: readonly string[];
+    };
   };
   readonly sitePreferences?: {
     /**
@@ -2057,6 +2065,14 @@ export interface RunSettings {
      * `session.source`.
      */
     readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path?: string | null; readonly upload?: string | null } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly warmUp?: {
+      /**
+       * URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+       *
+       * `session.warm_up.urls`.
+       */
+      readonly urls?: readonly string[];
+    };
   };
   readonly sitePreferences?: {
     /**
@@ -2590,6 +2606,14 @@ export interface SessionSettings {
        * `session.recovery.refresh`.
        */
       readonly refresh?: { readonly method: "GET" | "POST"; readonly url: string } | null;
+    };
+    readonly warmUp?: {
+      /**
+       * URLs a Session browses in order when it opens and before any program work, so a new identity carries browsing history and cookies into the target site. Empty by default.
+       *
+       * `session.warm_up.urls`.
+       */
+      readonly urls?: readonly string[];
     };
   };
   readonly stealth?: {

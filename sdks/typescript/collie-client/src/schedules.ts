@@ -213,5 +213,6 @@ function scheduleHost(
     close: () => nothingHeld("has no close()"),
     listen: () => nothingHeld("has no listener"),
     listenPublished: () => nothingHeld("has no listener"),
+    waitEvent: () => nothingHeld("has no listener"),
   };
 }

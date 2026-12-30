@@ -12,6 +12,10 @@
 //! `RunSessions`, governor `Permit`, `InBrowser`) always run strictly outside
 //! all locks.
 
+mod held;
+
+pub(super) use held::HeldPages;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -60,7 +64,7 @@ pub(super) struct RunEnded {
 #[derive(Default)]
 pub(super) struct Entries {
     pub(super) runs: BTreeMap<RunId, RunSessions>,
-    sessions: BTreeMap<SessionId, Arc<Session>>,
+    pub(super) sessions: BTreeMap<SessionId, Arc<Session>>,
     /// Each open page, by its Session, which holds the [`OpenPage`] itself.
     pages: BTreeMap<PageId, Arc<Session>>,
     /// The crashed pages a close released, and those the Resource governor
@@ -240,6 +244,14 @@ impl Index {
     /// Whether `run_id` has already been reached in this membership table.
     pub(super) fn has_run(&self, run_id: &RunId) -> bool {
         self.entries().runs.contains_key(run_id)
+    }
+
+    /// Shared per-Run Wall allowance state for `run_id`, once reached.
+    pub(super) fn run_walls(&self, run_id: &RunId) -> Option<crate::wall_state::RunWalls> {
+        self.entries()
+            .runs
+            .get(run_id)
+            .map(|runs| runs.walls.clone())
     }
 
     /// Whether `position` of `run_id` is recorded as a closed Session.
@@ -558,18 +570,20 @@ impl Index {
         open: &Session,
         borrowed_key: Option<String>,
         record_closed: bool,
-    ) {
+    ) -> bool {
         open.live_view_control.release();
         let (removed_session, removed_holders) = {
             let mut entries = self.entries();
             entries.finish_session(session, open, borrowed_key, record_closed)
         };
-        if removed_session.is_some() {
+        let removed = removed_session.is_some();
+        if removed {
             self.watched.session_closed(session);
         }
         // Dropped strictly outside the lock.
         drop(removed_holders);
         drop(removed_session);
+        removed
     }
 
     /// Like [`Self::session_ended`], for `Drop` clean-up guards: skips table
@@ -855,137 +869,5 @@ impl Index {
         }
         drop(holder);
         removed
-    }
-}
-
-/// The pages a Session holds, by ID, until it ends.
-pub(super) struct HeldPages {
-    held: crate::sync::Mutex<Held>,
-    /// Whether this Session holds a login for ADR 0006's built-in detector
-    /// (ticket #2447), shared by every page of the Session.
-    login: Arc<crate::recovery::LoginState>,
-}
-
-#[derive(Default)]
-struct Held {
-    pages: BTreeMap<PageId, OpenPage>,
-    /// Open page IDs in insertion order (oldest first, newest last).
-    order: Vec<PageId>,
-    /// Set once the Session ended: it takes in no page after.
-    ended: bool,
-}
-
-impl HeldPages {
-    /// An empty table of a Session's pages whose lock notifies `owner` on
-    /// panic (ADR 0148).
-    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
-        Self {
-            held: crate::sync::Mutex::owned(Held::default(), owner),
-            login: Arc::default(),
-        }
-    }
-
-    /// Marks that the Session holds a login, for ADR 0006's built-in
-    /// detector.
-    pub(super) fn mark_login_held(&self) {
-        self.login.mark_held();
-    }
-
-    /// Whether the Session currently holds a login (#4784).
-    pub(super) fn holds_login(&self) -> bool {
-        self.login.holds_login()
-    }
-
-    /// The Session's shared login state for one page's built-in detector,
-    /// marked held first when `held`.
-    pub(super) fn login_for_page(&self, held: bool) -> Arc<crate::recovery::LoginState> {
-        if held {
-            self.login.mark_held();
-        }
-        Arc::clone(&self.login)
-    }
-
-    /// The pages, for one operation.
-    fn held(&self) -> crate::sync::MutexGuard<'_, Held> {
-        self.held.lock()
-    }
-
-    /// Whether the Session has not ended yet.
-    pub(super) fn open(&self) -> bool {
-        !self.held().ended
-    }
-
-    /// Holds the page `page`, `opened`, unless the Session ended: whether
-    /// it did.
-    #[must_use]
-    pub(super) fn hold(&self, page: PageId, opened: OpenPage) -> bool {
-        let mut held = self.held();
-        if held.ended {
-            drop(held);
-            // Dropped outside the lock, as a page that goes is.
-            drop(opened);
-            return false;
-        }
-        if held.pages.insert(page.clone(), opened).is_none() {
-            held.order.push(page);
-        }
-        true
-    }
-
-    /// The page `page`.
-    pub(super) fn get(&self, page: &PageId) -> Option<OpenPage> {
-        self.held().pages.get(page).cloned()
-    }
-
-    /// The most recently opened page still held, in insertion order.
-    pub(super) fn newest(&self) -> Option<(PageId, OpenPage)> {
-        let held = self.held();
-        held.order
-            .iter()
-            .rev()
-            .find_map(|id| held.pages.get(id).map(|page| (id.clone(), page.clone())))
-    }
-
-    /// Every page, by ID.
-    pub(super) fn all(&self) -> Vec<(PageId, OpenPage)> {
-        self.held()
-            .pages
-            .iter()
-            .map(|(page_id, page)| (page_id.clone(), page.clone()))
-            .collect()
-    }
-
-    /// Every page's ID.
-    pub(super) fn ids(&self) -> Vec<PageId> {
-        self.held().pages.keys().cloned().collect()
-    }
-
-    /// The first page `found` finds, by ID.
-    pub(super) fn find(&self, found: impl Fn(&OpenPage) -> bool) -> Option<(PageId, OpenPage)> {
-        self.held()
-            .pages
-            .iter()
-            .find(|(_, page)| found(page))
-            .map(|(page_id, page)| (page_id.clone(), page.clone()))
-    }
-
-    /// The page `page` goes.
-    pub(super) fn remove(&self, page: &PageId) -> Option<OpenPage> {
-        let mut held = self.held();
-        held.order.retain(|id| id != page);
-        held.pages.remove(page)
-    }
-
-    /// The Session ends: it takes in no page after, and every page it held
-    /// goes, returned to the caller so Page-parts teardown and handle drops
-    /// (`Permit`, `InBrowser`) run strictly outside every lock.
-    pub(super) fn end(&self) -> Vec<(PageId, OpenPage)> {
-        let pages = {
-            let mut held = self.held();
-            held.ended = true;
-            held.order.clear();
-            std::mem::take(&mut held.pages)
-        };
-        pages.into_iter().collect()
     }
 }

@@ -227,6 +227,7 @@ struct RpcClient {
     reader: BufReader<ConnectionReader>,
     writer: ConnectionWriter,
     next_id: u64,
+    events: Vec<Value>,
 }
 
 impl RpcClient {
@@ -240,6 +241,7 @@ impl RpcClient {
             reader: BufReader::new(read),
             writer: write,
             next_id: 1,
+            events: Vec::new(),
         };
         let hello = client
             .call(
@@ -273,11 +275,11 @@ impl RpcClient {
         id
     }
 
-    async fn send_cancel(&mut self, target_id: u64) {
+    async fn send_notification(&mut self, method: &str, params: Value) {
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
-            "method": "$/cancel",
-            "params": { "id": target_id },
+            "method": method,
+            "params": params,
         }))
         .unwrap();
         self.writer
@@ -286,17 +288,59 @@ impl RpcClient {
             .unwrap();
     }
 
-    async fn read_next_response(&mut self) -> Value {
+    async fn send_cancel(&mut self, target_id: u64) {
+        self.send_notification("$/cancel", json!({ "id": target_id }))
+            .await;
+    }
+
+    async fn read_next_message(&mut self) -> Value {
         let mut buf = String::new();
+        let n = self.reader.read_line(&mut buf).await.unwrap();
+        assert!(n > 0, "connection closed waiting for JSON-RPC message");
+        serde_json::from_str(&buf).unwrap()
+    }
+
+    fn push_events_from(&mut self, msg: &Value) {
+        if msg.get("method").and_then(Value::as_str) == Some("$/events")
+            && let Some(batch) = msg["params"]["events"].as_array()
+        {
+            self.events.extend(batch.iter().cloned());
+        }
+    }
+
+    async fn read_next_response(&mut self) -> Value {
         loop {
-            buf.clear();
-            let n = self.reader.read_line(&mut buf).await.unwrap();
-            assert!(n > 0, "connection closed waiting for JSON-RPC response");
-            let msg: Value = serde_json::from_str(&buf).unwrap();
+            let msg = self.read_next_message().await;
             if msg.get("id").is_some() {
                 return msg;
             }
+            self.push_events_from(&msg);
         }
+    }
+
+    async fn next_event(&mut self, event_name: &str, timeout: Duration) -> Option<Value> {
+        if let Some(pos) = self
+            .events
+            .iter()
+            .position(|e| e["event"].as_str() == Some(event_name))
+        {
+            return Some(self.events.remove(pos)["data"].clone());
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                let msg = self.read_next_message().await;
+                self.push_events_from(&msg);
+                if let Some(pos) = self
+                    .events
+                    .iter()
+                    .position(|e| e["event"].as_str() == Some(event_name))
+                {
+                    return self.events.remove(pos)["data"].clone();
+                }
+            }
+        })
+        .await
+        .ok()
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
@@ -462,6 +506,10 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
             // Lend page 1.
             let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
             assert!(lent.get("result").is_some(), "page.lend failed: {lent}");
+            let ep1 = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
             let url = lent["result"]["url"].as_str().unwrap().to_owned();
             let auth_header = lent["result"]["headers"]["Authorization"]
                 .as_str()
@@ -665,7 +713,9 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
             );
 
             // Verify browser saw Runtime.enable, Runtime.disable, Target.closeTarget(created_tid),
-            // and NEVER saw Browser.close, Browser.setDownloadBehavior, or Extensions.loadUnpacked.
+            // and the engine's own allowAndName download setup + Run-staging restore (#806, #3288),
+            // and NEVER saw Browser.close, the library's Browser.setDownloadBehavior (/tmp/evil),
+            // or Extensions.loadUnpacked.
             {
                 let log = fake.received();
                 assert!(
@@ -689,11 +739,45 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
                             && cmd.params["targetId"] == json!(lent_tid)),
                     "lent page itself must NOT be closed when attach ends"
                 );
+                let dl_cmds: Vec<_> = log
+                    .iter()
+                    .filter(|cmd| cmd.method == "Browser.setDownloadBehavior")
+                    .collect();
+                let lend_dl_suffix = Path::new("downloads").join(&ep1);
+                let run_staging_suffix = Path::new("downloads").join("staging");
+                let lend_idx = dl_cmds
+                    .iter()
+                    .position(|cmd| {
+                        cmd.params["behavior"] == json!("allowAndName")
+                            && cmd.params["eventsEnabled"] == json!(true)
+                            && cmd.params["downloadPath"]
+                                .as_str()
+                                .is_some_and(|p| Path::new(p).ends_with(&lend_dl_suffix))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "engine must configure allowAndName download capture into {lend_dl_suffix:?} on page.lend: {dl_cmds:?}"
+                        )
+                    });
+                let lent_ctx = dl_cmds[lend_idx].params.get("browserContextId").cloned();
+                assert!(
+                    dl_cmds[lend_idx + 1..].iter().any(|cmd| {
+                        cmd.params.get("browserContextId") == lent_ctx.as_ref()
+                            && cmd.params["behavior"] == json!("allowAndName")
+                            && cmd.params["eventsEnabled"] == json!(true)
+                            && cmd.params["downloadPath"]
+                                .as_str()
+                                .is_some_and(|p| Path::new(p).ends_with(&run_staging_suffix))
+                    }),
+                    "engine must restore Run-scoped Browser.setDownloadBehavior(allowAndName, downloads/staging, eventsEnabled: true) on Browser.close (#806, #3288): {dl_cmds:?}"
+                );
                 assert!(
                     !log.iter().any(|cmd| {
                         cmd.method == "Browser.close"
-                            || cmd.method == "Browser.setDownloadBehavior"
                             || cmd.method == "Extensions.loadUnpacked"
+                            || (cmd.method == "Browser.setDownloadBehavior"
+                                && (cmd.params["downloadPath"] == json!("/tmp/evil")
+                                    || cmd.params["behavior"] == json!("allow")))
                     }),
                     "refused/noop/Browser.close commands must never reach the browser"
                 );
@@ -2337,4 +2421,4076 @@ fn reconciled_get_targets_popup_auto_attaches_and_announces_once_without_duplica
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
     fake.shutdown();
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous fake CDP hook writes staged download files outside any async worker"
+)]
+fn write_staged_download(dir: &str, filename: &str, bytes: &[u8]) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let staged = Path::new(dir).join(filename);
+    std::fs::write(&staged, bytes).unwrap();
+    staged
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test reads back a small saved download file from its temp folder"
+)]
+fn read_saved_download(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap()
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test cleans up a small staging blocker fixture file in its temp folder"
+)]
+fn remove_test_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `operation:run.discard`, `event:page.download`
+#[test]
+fn lent_page_download_is_kept_with_run_saved_after_close_and_deleted_on_discard() {
+    const PAYLOAD: &[u8] = b"id,value\n1,lent-download\n";
+    const GUID: &str = "lent-dl-guid-001";
+    const DOWNLOAD_URL: &str = "https://files.test/files/export.csv";
+    const SUGGESTED_NAME: &str = "export.csv";
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                let behavior = cmd.params["behavior"].as_str();
+                let path = cmd.params["downloadPath"].as_str().map(str::to_owned);
+                let events_enabled = cmd.params["eventsEnabled"].as_bool();
+                if behavior == Some("allowAndName") && events_enabled == Some(true) {
+                    *download_dir_hook.lock().unwrap() = path;
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__triggerLentDownload()")
+            {
+                let dir = download_dir_hook
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("engine must configure Browser.setDownloadBehavior(allowAndName) with downloadPath before download");
+                let staged = write_staged_download(&dir, GUID, PAYLOAD);
+                let frame_id = lent_target_id_hook
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("lent target id captured");
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": GUID,
+                                "url": DOWNLOAD_URL,
+                                "suggestedFilename": SUGGESTED_NAME,
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": GUID,
+                                "totalBytes": PAYLOAD.len(),
+                                "receivedBytes": PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let saved_path = env.folder().join("saved-lent-export.csv");
+    let after_discard_path = env.folder().join("after-discard-export.csv");
+
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth_header = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut ws = ws_connect(&url, Some(&auth_header), None)
+                .await
+                .expect("valid lent connection must succeed");
+
+            // Library tries to hijack downloadPath; endpoint must answer no-op without changing engine's path.
+            let (dl_noop, _) = ws_send_and_recv(
+                &mut ws,
+                1,
+                "Browser.setDownloadBehavior",
+                None,
+                json!({ "behavior": "allow", "downloadPath": "/tmp/library-hijack", "eventsEnabled": true }),
+            )
+            .await;
+            assert!(dl_noop.get("result").is_some(), "noop reply: {dl_noop}");
+
+            let (targets_resp, _) =
+                ws_send_and_recv(&mut ws, 2, "Target.getTargets", None, json!({})).await;
+            let tid = targets_resp["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(tid.clone());
+
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            // Library triggers a download on the lent page.
+            let (eval_resp, _) = ws_send_and_recv(
+                &mut ws,
+                4,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__triggerLentDownload()" }),
+            )
+            .await;
+            assert!(eval_resp.get("result").is_some(), "eval: {eval_resp}");
+
+            // Library closes its lent connection (like Playwright browser.close()).
+            let (close_resp, _) =
+                ws_send_and_recv(&mut ws, 5, "Browser.close", None, json!({})).await;
+            assert!(close_resp.get("result").is_some(), "close: {close_resp}");
+            drop(ws);
+
+            // The Run's program receives `page.download` carrying `download_id`.
+            let download_evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("Run must emit page.download for the lent page's download");
+            assert_eq!(download_evt["page_id"], json!(page_id));
+            assert_eq!(download_evt["url"], json!(DOWNLOAD_URL));
+            assert_eq!(download_evt["suggested_filename"], json!(SUGGESTED_NAME));
+            let download_id = download_evt["download_id"]
+                .as_str()
+                .expect("page.download must include download_id")
+                .to_owned();
+
+            // Save the download whole AFTER the lent connection has closed.
+            let saved = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": download_id,
+                        "path": saved_path.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved.get("result").is_some(), "download.save_as: {saved}");
+            assert_eq!(saved["result"]["written"], json!(true));
+            assert_eq!(
+                saved["result"]["size"],
+                json!(u64::try_from(PAYLOAD.len()).unwrap())
+            );
+            assert_eq!(read_saved_download(&saved_path), PAYLOAD);
+
+            // Staging copy must have been removed after keeping into run_files.
+            let staged_dir = download_dir.lock().unwrap().clone().unwrap();
+            assert!(
+                !Path::new(&staged_dir).join(GUID).exists(),
+                "staging file must be cleaned up after Run keeps download"
+            );
+
+            // Finish and discard the Run: the lent page's Download must be deleted with it.
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            let discarded = rpc.call("run.discard", json!({ "run_id": RUN })).await;
+            assert!(discarded.get("result").is_some(), "run.discard: {discarded}");
+
+            let after_discard = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": download_id,
+                        "path": after_discard_path.display().to_string(),
+                    }),
+                )
+                .await;
+            assert_eq!(
+                after_discard["error"]["data"]["code"],
+                json!("run_not_found"),
+                "discarded Run's lent download must be gone: {after_discard}"
+            );
+            assert!(!after_discard_path.exists());
+
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// An in-flight download that begins while lent and completes only AFTER the
+/// lent WebSocket has closed still completes on the Run-owned watcher, is kept
+/// in `run_files`, and can be saved whole via `download.save_as` (#806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn lent_page_download_in_flight_completes_after_ws_close_and_is_kept_with_run() {
+    const PAYLOAD: &[u8] = b"slow,download\n42,finished-after-ws-close\n";
+    const GUID: &str = "lent-dl-inflight-001";
+    const DOWNLOAD_URL: &str = "https://files.test/files/slow.csv";
+    const SUGGESTED_NAME: &str = "slow.csv";
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let in_flight_dir: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let in_flight_dir_hook = Arc::clone(&in_flight_dir);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+    let ready_to_complete = Arc::new(AtomicBool::new(false));
+    let ready_to_complete_hook = Arc::clone(&ready_to_complete);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName")
+                    && cmd.params["eventsEnabled"].as_bool() == Some(true)
+                {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__startSlowDownload()")
+            {
+                // Mirror Chromium: a download binds its staging dir when
+                // downloadWillBegin fires, even if Browser.setDownloadBehavior
+                // later restores the Run's staging dir on Browser.close.
+                *in_flight_dir_hook.lock().unwrap() = download_dir_hook.lock().unwrap().clone();
+                let frame_id = lent_target_id_hook
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("lent target id captured");
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": GUID,
+                                "url": DOWNLOAD_URL,
+                                "suggestedFilename": SUGGESTED_NAME,
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": GUID,
+                                "totalBytes": PAYLOAD.len(),
+                                "receivedBytes": 4,
+                                "state": "inProgress",
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            if ready_to_complete_hook.swap(false, Ordering::AcqRel)
+                && matches!(
+                    cmd.method.as_str(),
+                    "Runtime.callFunctionOn" | "Runtime.evaluate"
+                )
+            {
+                let dir = in_flight_dir_hook.lock().unwrap().clone().unwrap();
+                let staged = write_staged_download(&dir, GUID, PAYLOAD);
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(
+                            cmd,
+                            &json!({ "result": { "type": "string", "value": "ok" } }),
+                        ),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": GUID,
+                                "totalBytes": PAYLOAD.len(),
+                                "receivedBytes": PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let saved_path = env.folder().join("saved-inflight.csv");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(tid.clone());
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            // Start the download; it stays inProgress across Browser.close.
+            let _ = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__startSlowDownload()" }),
+            )
+            .await;
+            let (close_resp, _) =
+                ws_send_and_recv(&mut ws, 4, "Browser.close", None, json!({})).await;
+            assert!(close_resp.get("result").is_some(), "close: {close_resp}");
+            drop(ws);
+
+            // Download finishes AFTER the lent WebSocket has closed.
+            ready_to_complete.store(true, Ordering::Release);
+            let _ = rpc
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_id, "function": "() => 'tick'" }),
+                )
+                .await;
+
+            let evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("in-flight download must still emit page.download after WS close");
+            assert_eq!(evt["suggested_filename"], json!(SUGGESTED_NAME));
+            let download_id = evt["download_id"].as_str().unwrap().to_owned();
+
+            let saved = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": download_id,
+                        "path": saved_path.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved.get("result").is_some(), "save_as: {saved}");
+            assert_eq!(read_saved_download(&saved_path), PAYLOAD);
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// A download initiated from a tab the library created via `Target.createTarget`
+/// is captured under the Run, survives closing that tab during lend teardown,
+/// and is saved whole via `download.save_as` (#806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn lent_page_download_from_library_created_tab_is_kept_with_run() {
+    const PAYLOAD: &[u8] = b"tab,payload\n2,created-tab\n";
+    const GUID: &str = "lent-dl-created-tab-001";
+    const DOWNLOAD_URL: &str = "https://files.test/files/tab-export.csv";
+    const SUGGESTED_NAME: &str = "tab-export.csv";
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let created_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let created_target_id_hook = Arc::clone(&created_target_id);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName")
+                    && cmd.params["eventsEnabled"].as_bool() == Some(true)
+                {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__downloadInCreatedTab()")
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let staged = write_staged_download(&dir, GUID, PAYLOAD);
+                let frame_id = created_target_id_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": GUID,
+                                "url": DOWNLOAD_URL,
+                                "suggestedFilename": SUGGESTED_NAME,
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": GUID,
+                                "totalBytes": PAYLOAD.len(),
+                                "receivedBytes": PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let saved_path = env.folder().join("saved-created-tab.csv");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+
+            let (created, _) = ws_send_and_recv(
+                &mut ws,
+                1,
+                "Target.createTarget",
+                None,
+                json!({ "url": "about:blank" }),
+            )
+            .await;
+            let created_tid = created["result"]["targetId"].as_str().unwrap().to_owned();
+            *created_target_id.lock().unwrap() = Some(created_tid.clone());
+
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": created_tid, "flatten": true }),
+            )
+            .await;
+            let tab_session_id = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let _ = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Runtime.evaluate",
+                Some(&tab_session_id),
+                json!({ "expression": "window.__downloadInCreatedTab()" }),
+            )
+            .await;
+            let (close_resp, _) =
+                ws_send_and_recv(&mut ws, 4, "Browser.close", None, json!({})).await;
+            assert!(close_resp.get("result").is_some(), "close: {close_resp}");
+            drop(ws);
+
+            let evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("library-created tab download must emit page.download");
+            assert_eq!(evt["page_id"], json!(page_id));
+            assert_eq!(evt["suggested_filename"], json!(SUGGESTED_NAME));
+            let download_id = evt["download_id"].as_str().unwrap().to_owned();
+
+            let saved = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": download_id,
+                        "path": saved_path.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved.get("result").is_some(), "save_as: {saved}");
+            assert_eq!(read_saved_download(&saved_path), PAYLOAD);
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Downloads in another Session on the same browser are ignored by a lent
+/// page's watcher and never forwarded to its lent client, while the lent
+/// page's own `Browser.downloadProgress` has `filePath` stripped before
+/// forwarding to the lent client (#806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn lent_page_downloads_stay_isolated_across_sessions_and_strip_file_path() {
+    const OWNED_PAYLOAD: &[u8] = b"owned,ok\n";
+    const OWNED_GUID: &str = "owned-dl-guid-001";
+    const FOREIGN_GUID: &str = "foreign-dl-guid-999";
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName")
+                    && cmd.params["eventsEnabled"].as_bool() == Some(true)
+                {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__triggerBothDownloads()")
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let owned_staged = write_staged_download(&dir, OWNED_GUID, OWNED_PAYLOAD);
+                let owned_frame = lent_target_id_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        // Foreign Session's download: must be ignored by watcher & never forwarded.
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": "OTHER-SESSION-TARGET",
+                                "guid": FOREIGN_GUID,
+                                "url": "https://other.test/secret.csv",
+                                "suggestedFilename": "foreign-secret.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": FOREIGN_GUID,
+                                "totalBytes": 16,
+                                "receivedBytes": 16,
+                                "state": "completed",
+                                "filePath": "/tmp/other-session/secret.csv",
+                            }
+                        }),
+                        // Owned lent page download: kept by Run; forwarded with filePath stripped.
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": owned_frame,
+                                "guid": OWNED_GUID,
+                                "url": "https://files.test/files/owned.csv",
+                                "suggestedFilename": "owned.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": OWNED_GUID,
+                                "totalBytes": OWNED_PAYLOAD.len(),
+                                "receivedBytes": OWNED_PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": owned_staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let saved_path = env.folder().join("saved-owned.csv");
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+
+            // Open a second Session in the same browser to confirm cross-Session isolation.
+            let other_session = rpc.call("run.new_session", json!({ "run_id": RUN })).await;
+            let other_sid = other_session["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let _ = rpc
+                .call("session.new_page", json!({ "session_id": other_sid }))
+                .await;
+
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(tid.clone());
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let (_, mut ws_events) = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__triggerBothDownloads()" }),
+            )
+            .await;
+            // Collect any trailing browser events before Browser.close.
+            let (_, more_events) =
+                ws_send_and_recv(&mut ws, 4, "Browser.getVersion", None, json!({})).await;
+            ws_events.extend(more_events);
+
+            assert!(
+                !ws_events
+                    .iter()
+                    .any(|e| e["params"]["guid"] == json!(FOREIGN_GUID)),
+                "foreign Session download events must never reach the lent client: {ws_events:?}"
+            );
+            for evt in ws_events
+                .iter()
+                .filter(|e| e["method"] == json!("Browser.downloadProgress"))
+            {
+                assert!(
+                    evt["params"].get("filePath").is_none(),
+                    "filePath must be stripped before forwarding downloadProgress: {evt}"
+                );
+            }
+
+            let _ = ws_send_and_recv(&mut ws, 5, "Browser.close", None, json!({})).await;
+            drop(ws);
+
+            let download_evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("owned download must emit page.download");
+            assert_eq!(download_evt["suggested_filename"], json!("owned.csv"));
+            let download_id = download_evt["download_id"].as_str().unwrap().to_owned();
+
+            // No second page.download event for the foreign download.
+            let extra = rpc
+                .next_event("page.download", Duration::from_millis(300))
+                .await;
+            assert!(
+                extra.is_none(),
+                "foreign Session download must not emit page.download: {extra:?}"
+            );
+
+            let saved = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": download_id,
+                        "path": saved_path.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved.get("result").is_some(), "save_as: {saved}");
+            assert_eq!(read_saved_download(&saved_path), OWNED_PAYLOAD);
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// A canceled download on a lent page is NOT kept in `run_files`, emits no
+/// `page.download` event, and removes any partial staging file (#806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`
+#[test]
+fn lent_page_canceled_download_is_not_kept_and_cleans_staging() {
+    const GUID: &str = "lent-dl-canceled-001";
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName")
+                    && cmd.params["eventsEnabled"].as_bool() == Some(true)
+                {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__cancelDownload()")
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let _ = write_staged_download(&dir, &format!("{GUID}.crdownload"), b"part");
+                let frame_id = lent_target_id_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": GUID,
+                                "url": "https://files.test/files/aborted.bin",
+                                "suggestedFilename": "aborted.bin",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": GUID,
+                                "totalBytes": 1000,
+                                "receivedBytes": 4,
+                                "state": "canceled",
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(tid.clone());
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let _ = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__cancelDownload()" }),
+            )
+            .await;
+            let _ = ws_send_and_recv(&mut ws, 4, "Browser.close", None, json!({})).await;
+            drop(ws);
+
+            let evt = rpc
+                .next_event("page.download", Duration::from_millis(300))
+                .await;
+            assert!(
+                evt.is_none(),
+                "canceled download must not emit page.download: {evt:?}"
+            );
+
+            let staged_dir = download_dir.lock().unwrap().clone().unwrap();
+            assert!(
+                !Path::new(&staged_dir)
+                    .join(format!("{GUID}.crdownload"))
+                    .exists(),
+                "partial staging file must be cleaned up when download is canceled"
+            );
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Helper building a minimal valid CDP `Frame` object for `Page.getFrameTree`
+/// replies in fake-CDP integration tests.
+fn fake_frame_json(id: &str, parent_id: Option<&str>, url: &str) -> Value {
+    let mut obj = json!({
+        "id": id,
+        "loaderId": format!("loader-{id}"),
+        "url": url,
+        "domainAndRegistry": "files.test",
+        "securityOrigin": "https://files.test",
+        "mimeType": "text/html",
+        "secureContextType": "Secure",
+        "crossOriginIsolatedContextType": "NotIsolated",
+        "gatedAPIFeatures": [],
+    });
+    if let Some(parent) = parent_id {
+        obj["parentId"] = json!(parent);
+    }
+    obj
+}
+
+/// Downloads initiated from (a) a same-origin iframe inside the lent page,
+/// (b) a cross-origin OOPIF (`parentFrameId` = same-origin iframe) and a
+/// nested same-origin iframe inside that OOPIF, (c) a same-origin iframe
+/// inside a `Target.createTarget` tab, and (d) an auto-closing popup opened
+/// from an iframe (`openerFrameId`, destroyed before `Browser.downloadWillBegin`)
+/// are ALL both forwarded to the lent WS (with `filePath` stripped) AND kept
+/// in `run_files` (`page.download { download_id }`) and saved whole via
+/// `download.save_as` (B1, S2-S5; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn lent_page_download_from_oopif_nested_iframe_and_created_tab_iframe_is_kept_and_forwarded() {
+    const IFRAME_FRAME: &str = "SAME-ORIGIN-IFRAME";
+    const OOPIF_TARGET: &str = "OOPIF-TARGET";
+    const OOPIF_SESSION: &str = "OOPIF-SESSION";
+    const NESTED_IN_OOPIF: &str = "NESTED-IN-OOPIF";
+    const TAB_IFRAME: &str = "CREATED-TAB-IFRAME";
+    const IFRAME_POPUP: &str = "AUTO-CLOSED-IFRAME-POPUP";
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+    let created_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let created_target_id_hook = Arc::clone(&created_target_id);
+    let created_session_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let created_session_id_hook = Arc::clone(&created_session_id);
+    let ctx_id_cell: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let ctx_id_hook = Arc::clone(&ctx_id_cell);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName")
+                    && cmd.params["eventsEnabled"].as_bool() == Some(true)
+                {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                    *ctx_id_hook.lock().unwrap() =
+                        cmd.params["browserContextId"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Page.getFrameTree" {
+                let sid = cmd.session_id.as_deref().unwrap_or("");
+                if sid == OOPIF_SESSION {
+                    return CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(
+                            cmd,
+                            &json!({
+                                "frameTree": {
+                                    "frame": fake_frame_json(OOPIF_TARGET, None, "https://cross.test/oopif"),
+                                    "childFrames": [{
+                                        "frame": fake_frame_json(NESTED_IN_OOPIF, Some(OOPIF_TARGET), "https://cross.test/nested")
+                                    }]
+                                }
+                            }),
+                        )],
+                        close_transport: false,
+                    };
+                }
+                if created_session_id_hook.lock().unwrap().as_deref() == Some(sid)
+                    && let Some(tab_tid) = created_target_id_hook.lock().unwrap().clone()
+                {
+                    return CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(
+                            cmd,
+                            &json!({
+                                "frameTree": {
+                                    "frame": fake_frame_json(&tab_tid, None, "https://files.test/tab"),
+                                    "childFrames": [{
+                                        "frame": fake_frame_json(TAB_IFRAME, Some(&tab_tid), "https://files.test/tab-iframe")
+                                    }]
+                                }
+                            }),
+                        )],
+                        close_transport: false,
+                    };
+                }
+                if let Some(main_tid) = lent_target_id_hook.lock().unwrap().clone() {
+                    return CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(
+                            cmd,
+                            &json!({
+                                "frameTree": {
+                                    "frame": fake_frame_json(&main_tid, None, "https://files.test/main"),
+                                    "childFrames": [{
+                                        "frame": fake_frame_json(IFRAME_FRAME, Some(&main_tid), "https://files.test/iframe")
+                                    }]
+                                }
+                            }),
+                        )],
+                        close_transport: false,
+                    };
+                }
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__triggerNestedDownloads()")
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let ctx = ctx_id_hook.lock().unwrap().clone().unwrap_or_default();
+                let mut messages = vec![
+                    cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                    json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": OOPIF_SESSION,
+                            "waitingForDebugger": false,
+                            "targetInfo": {
+                                "targetId": OOPIF_TARGET,
+                                "type": "iframe",
+                                "title": "",
+                                "url": "https://cross.test/oopif",
+                                "attached": true,
+                                "canAccessOpener": false,
+                                "browserContextId": ctx,
+                                "parentFrameId": IFRAME_FRAME,
+                            }
+                        }
+                    }),
+                    json!({
+                        "method": "Target.targetCreated",
+                        "params": {
+                            "targetInfo": {
+                                "targetId": IFRAME_POPUP,
+                                "type": "page",
+                                "title": "",
+                                "url": "https://files.test/popup-export.csv",
+                                "attached": false,
+                                "canAccessOpener": true,
+                                "browserContextId": ctx,
+                                "openerFrameId": IFRAME_FRAME,
+                            }
+                        }
+                    }),
+                    json!({
+                        "method": "Target.targetDestroyed",
+                        "params": { "targetId": IFRAME_POPUP }
+                    }),
+                ];
+
+                let cases = [
+                    (
+                        "dl-same-origin-iframe",
+                        IFRAME_FRAME,
+                        "iframe.csv",
+                        b"from-iframe\n".as_slice(),
+                    ),
+                    (
+                        "dl-oopif",
+                        OOPIF_TARGET,
+                        "oopif.csv",
+                        b"from-oopif\n".as_slice(),
+                    ),
+                    (
+                        "dl-nested-in-oopif",
+                        NESTED_IN_OOPIF,
+                        "nested.csv",
+                        b"from-nested-oopif\n".as_slice(),
+                    ),
+                    (
+                        "dl-tab-iframe",
+                        TAB_IFRAME,
+                        "tab-iframe.csv",
+                        b"from-tab-iframe\n".as_slice(),
+                    ),
+                    (
+                        "dl-auto-closed-popup",
+                        IFRAME_POPUP,
+                        "popup.csv",
+                        b"from-auto-closed-popup\n".as_slice(),
+                    ),
+                ];
+                for (guid, frame_id, name, payload) in cases {
+                    let staged = write_staged_download(&dir, guid, payload);
+                    messages.push(json!({
+                        "method": "Browser.downloadWillBegin",
+                        "params": {
+                            "frameId": frame_id,
+                            "guid": guid,
+                            "url": format!("https://files.test/{name}"),
+                            "suggestedFilename": name,
+                        }
+                    }));
+                    messages.push(json!({
+                        "method": "Browser.downloadProgress",
+                        "params": {
+                            "guid": guid,
+                            "totalBytes": payload.len(),
+                            "receivedBytes": payload.len(),
+                            "state": "completed",
+                            "filePath": staged.display().to_string(),
+                        }
+                    }));
+                }
+                return CdpPipeAction::Respond {
+                    messages,
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(lent_tid.clone());
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": lent_tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let (created, _) = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Target.createTarget",
+                None,
+                json!({ "url": "about:blank" }),
+            )
+            .await;
+            let tab_tid = created["result"]["targetId"].as_str().unwrap().to_owned();
+            *created_target_id.lock().unwrap() = Some(tab_tid.clone());
+            let (tab_attached, _) = ws_send_and_recv(
+                &mut ws,
+                4,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tab_tid, "flatten": true }),
+            )
+            .await;
+            let created_tab_session = tab_attached["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *created_session_id.lock().unwrap() = Some(created_tab_session);
+
+            let (_, mut ws_events) = ws_send_and_recv(
+                &mut ws,
+                5,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__triggerNestedDownloads()" }),
+            )
+            .await;
+            let (_, more) =
+                ws_send_and_recv(&mut ws, 6, "Browser.getVersion", None, json!({})).await;
+            ws_events.extend(more);
+
+            let expected = [
+                ("dl-same-origin-iframe", "iframe.csv", b"from-iframe\n".as_slice()),
+                ("dl-oopif", "oopif.csv", b"from-oopif\n".as_slice()),
+                ("dl-nested-in-oopif", "nested.csv", b"from-nested-oopif\n".as_slice()),
+                ("dl-tab-iframe", "tab-iframe.csv", b"from-tab-iframe\n".as_slice()),
+                ("dl-auto-closed-popup", "popup.csv", b"from-auto-closed-popup\n".as_slice()),
+            ];
+
+            for (guid, _, _) in expected {
+                assert!(
+                    ws_events.iter().any(|e| {
+                        e["method"] == json!("Browser.downloadWillBegin")
+                            && e["params"]["guid"] == json!(guid)
+                    }),
+                    "lent WS must receive Browser.downloadWillBegin for {guid}: {ws_events:?}"
+                );
+                let progress = ws_events
+                    .iter()
+                    .find(|e| {
+                        e["method"] == json!("Browser.downloadProgress")
+                            && e["params"]["guid"] == json!(guid)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("lent WS must receive Browser.downloadProgress for {guid}: {ws_events:?}")
+                    });
+                assert!(
+                    progress["params"].get("filePath").is_none(),
+                    "forwarded Browser.downloadProgress must strip filePath: {progress}"
+                );
+            }
+
+            let (closed, _) =
+                ws_send_and_recv(&mut ws, 7, "Browser.close", None, json!({})).await;
+            assert!(closed.get("result").is_some(), "close: {closed}");
+            drop(ws);
+
+            let mut received = std::collections::BTreeMap::new();
+            for _ in 0..expected.len() {
+                let evt = rpc
+                    .next_event("page.download", Duration::from_secs(5))
+                    .await
+                    .expect("expected 5 kept page.download events");
+                let name = evt["suggested_filename"].as_str().unwrap().to_owned();
+                let dl_id = evt["download_id"]
+                    .as_str()
+                    .expect("download_id present")
+                    .to_owned();
+                received.insert(name, dl_id);
+            }
+
+            for (_, name, payload) in expected {
+                let dl_id = received
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing page.download for {name}: {received:?}"));
+                let out_path = env.folder().join(format!("saved-{name}"));
+                let saved = rpc
+                    .call(
+                        "download.save_as",
+                        json!({
+                            "download_id": dl_id,
+                            "path": out_path.display().to_string(),
+                        }),
+                    )
+                    .await;
+                assert!(saved.get("result").is_some(), "save_as {name}: {saved}");
+                assert_eq!(read_saved_download(&out_path), payload);
+            }
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// A stalled `Page.getFrameTree` reply during unknown-frame download lookup
+/// must be cancelled promptly when the Run stops rather than hanging shutdown
+/// (`B2`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:run.finish`
+#[test]
+fn lent_page_frame_tree_lookup_stalled_does_not_hang_run_stop() {
+    let stall_frame_tree = Arc::new(AtomicBool::new(false));
+    let stall_hook = Arc::clone(&stall_frame_tree);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Page.getFrameTree" && stall_hook.load(Ordering::Acquire) {
+                return CdpPipeAction::Withhold;
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__unknownFrameDownload()")
+            {
+                stall_hook.store(true, Ordering::Release);
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": "UNKNOWN-STALLED-FRAME",
+                                "guid": "stalled-dl-001",
+                                "url": "https://files.test/stalled.bin",
+                                "suggestedFilename": "stalled.bin",
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    let clock = Clock::system();
+    let started_at = clock.now();
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let _ = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__unknownFrameDownload()" }),
+            )
+            .await;
+            drop(ws);
+
+            let finished = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            assert!(finished.get("result").is_some(), "run.finish: {finished}");
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+    let elapsed = clock.now().saturating_duration_since(started_at);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "stalled Page.getFrameTree must not hang run_stop (took {elapsed:?})"
+    );
+}
+
+/// Restoring `Browser.setDownloadBehavior` on `Browser.close` and 0-client
+/// `cdp_endpoint.close` prevents post-lend duplicate `page.download` events
+/// and cleans up any stray file a non-lent sibling page staged during an
+/// active lend (`B3`, `S7`, `S9`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:cdp_endpoint.close`, `operation:page.goto`, `event:page.download`
+#[test]
+fn lent_page_download_restores_behavior_and_prevents_post_lend_duplicate_and_sibling_leak() {
+    const SIBLING_GUID: &str = "sibling-stray-guid-001";
+    const POST_LEND_GUID: &str = "post-lend-pdf-guid-001";
+
+    type BehaviorHistory = Arc<std::sync::Mutex<Vec<(String, Option<bool>)>>>;
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let current_behavior: Arc<std::sync::Mutex<String>> =
+        Arc::new(std::sync::Mutex::new("default".to_owned()));
+    let current_behavior_hook = Arc::clone(&current_behavior);
+    let behavior_history: BehaviorHistory = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let behavior_history_hook = Arc::clone(&behavior_history);
+    let sibling_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let sibling_target_id_hook = Arc::clone(&sibling_target_id);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                let behavior = cmd.params["behavior"].as_str().unwrap_or("").to_owned();
+                let events_enabled = cmd.params["eventsEnabled"].as_bool();
+                *current_behavior_hook.lock().unwrap() = behavior.clone();
+                behavior_history_hook
+                    .lock()
+                    .unwrap()
+                    .push((behavior.clone(), events_enabled));
+                if behavior == "allowAndName" {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__triggerSiblingStray()")
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let stray = write_staged_download(&dir, SIBLING_GUID, b"sibling-stray");
+                let sibling_tid = sibling_target_id_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": sibling_tid,
+                                "guid": SIBLING_GUID,
+                                "url": "https://files.test/sibling.bin",
+                                "suggestedFilename": "sibling.bin",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": SIBLING_GUID,
+                                "totalBytes": 13,
+                                "receivedBytes": 13,
+                                "state": "completed",
+                                "filePath": stray.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Page.navigate"
+                && cmd.params["url"].as_str() == Some("https://files.test/files/report.pdf")
+            {
+                let frame_id = lent_target_id_hook.lock().unwrap().clone().unwrap();
+                let mut messages = vec![
+                    json!({
+                        "sessionId": cmd.session_id,
+                        "method": "Page.downloadWillBegin",
+                        "params": {
+                            "frameId": frame_id,
+                            "guid": POST_LEND_GUID,
+                            "url": "https://files.test/files/report.pdf",
+                            "suggestedFilename": "report.pdf",
+                        }
+                    }),
+                    cdp_ok_reply(
+                        cmd,
+                        &json!({
+                            "frameId": frame_id,
+                            "errorText": "net::ERR_ABORTED",
+                            "isDownload": true,
+                        }),
+                    ),
+                ];
+                if *current_behavior_hook.lock().unwrap() == "allowAndName" {
+                    let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                    let leaked = write_staged_download(&dir, POST_LEND_GUID, b"%PDF-1.4");
+                    messages.push(json!({
+                        "method": "Browser.downloadWillBegin",
+                        "params": {
+                            "frameId": frame_id,
+                            "guid": POST_LEND_GUID,
+                            "url": "https://files.test/files/report.pdf",
+                            "suggestedFilename": "report.pdf",
+                        }
+                    }));
+                    messages.push(json!({
+                        "method": "Browser.downloadProgress",
+                        "params": {
+                            "guid": POST_LEND_GUID,
+                            "totalBytes": 8,
+                            "receivedBytes": 8,
+                            "state": "completed",
+                            "filePath": leaked.display().to_string(),
+                        }
+                    }));
+                }
+                return CdpPipeAction::Respond {
+                    messages,
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let default_fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_url = fake.url();
+    let launcher = Launcher::cdp_endpoint(default_fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+
+            let session = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": borrowed_url,
+                            "exclusive": true
+                        }
+                    }),
+                )
+                .await;
+            let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+            let p1 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 0-client cdp_endpoint.close must restore default before returning.
+            let ep_zero = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            let ep_zero_id = ep_zero["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let closed_zero = rpc
+                .call(
+                    "cdp_endpoint.close",
+                    json!({ "cdp_endpoint_id": ep_zero_id }),
+                )
+                .await;
+            assert!(
+                closed_zero.get("result").is_some(),
+                "0-client cdp_endpoint.close: {closed_zero}"
+            );
+            assert_eq!(
+                *current_behavior.lock().unwrap(),
+                "default",
+                "0-client cdp_endpoint.close must restore default before returning"
+            );
+
+            {
+                let created_targets: Vec<String> = fake
+                    .received()
+                    .iter()
+                    .filter(|c| c.method == "Target.attachToTarget")
+                    .filter_map(|c| c.params["targetId"].as_str().map(str::to_owned))
+                    .collect();
+                *sibling_target_id.lock().unwrap() = created_targets.last().cloned();
+            }
+
+            let lent = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(tid.clone());
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let _ = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__triggerSiblingStray()" }),
+            )
+            .await;
+            let (closed, _) = ws_send_and_recv(&mut ws, 4, "Browser.close", None, json!({})).await;
+            assert!(closed.get("result").is_some(), "Browser.close: {closed}");
+            drop(ws);
+
+            assert_eq!(
+                *current_behavior.lock().unwrap(),
+                "default",
+                "Browser.close must restore Browser.setDownloadBehavior before returning"
+            );
+            assert!(
+                behavior_history
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|(b, ev)| b == "default" && *ev == Some(false)),
+                "last restore must be (default, eventsEnabled=false): {:?}",
+                *behavior_history.lock().unwrap()
+            );
+
+            let staging = download_dir.lock().unwrap().clone().unwrap();
+            assert!(
+                !Path::new(&staging).join(SIBLING_GUID).exists(),
+                "sibling page stray file inside staging dir must be removed"
+            );
+
+            let goto = rpc
+                .call(
+                    "page.goto",
+                    json!({ "page_id": p1, "url": "https://files.test/files/report.pdf" }),
+                )
+                .await;
+            assert!(goto.get("result").is_some(), "post-lend goto: {goto}");
+            assert_eq!(goto["result"]["response"], Value::Null);
+
+            let pdf_evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("post-lend PDF goto must emit page.download");
+            assert_eq!(pdf_evt["page_id"], json!(p1));
+            assert_eq!(
+                pdf_evt["download_id"],
+                json!(POST_LEND_GUID),
+                "post-lend navigation download on a Borrowed browser must emit its guid download_id: {pdf_evt}"
+            );
+            let dup = rpc
+                .next_event("page.download", Duration::from_millis(300))
+                .await;
+            assert!(
+                dup.is_none(),
+                "post-lend PDF goto must NOT emit a duplicate page.download: {dup:?}"
+            );
+            assert!(
+                !Path::new(&staging).join(POST_LEND_GUID).exists(),
+                "post-lend download must leave zero files in staging dir"
+            );
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+    default_fake.shutdown();
+}
+
+/// Lending sibling `page2` in the same Session while `page1`'s post-close
+/// in-flight download `D1` is still completing preserves `page1`'s watcher,
+/// does NOT clobber `page2`'s active `AllowAndName` when `page1`'s watcher
+/// exits, keeps BOTH `D1` and `D2`, and restores `Browser.setDownloadBehavior`
+/// when `page2` finishes (`B5`, `S8b`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn sibling_page_lend_in_same_session_preserves_first_pages_active_grace_watcher_and_does_not_clobber_behavior()
+ {
+    const D1_PAYLOAD: &[u8] = b"d1,from-page1\n";
+    const D2_PAYLOAD: &[u8] = b"d2,from-page2\n";
+    const D1_GUID: &str = "sibling-d1-guid";
+    const D2_GUID: &str = "sibling-d2-guid";
+
+    type BehaviorLog = Arc<std::sync::Mutex<Vec<(String, Option<bool>)>>>;
+
+    let staging_dirs: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let staging_dirs_hook = Arc::clone(&staging_dirs);
+    let behavior_log: BehaviorLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let behavior_log_hook = Arc::clone(&behavior_log);
+    let page1_tid: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let page1_tid_hook = Arc::clone(&page1_tid);
+    let page2_tid: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let page2_tid_hook = Arc::clone(&page2_tid);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                let behavior = cmd.params["behavior"].as_str().unwrap_or("").to_owned();
+                let events_enabled = cmd.params["eventsEnabled"].as_bool();
+                behavior_log_hook
+                    .lock()
+                    .unwrap()
+                    .push((behavior.clone(), events_enabled));
+                if behavior == "allowAndName"
+                    && let Some(path) = cmd.params["downloadPath"].as_str()
+                {
+                    staging_dirs_hook.lock().unwrap().push(path.to_owned());
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__startD1()")
+            {
+                let tid = page1_tid_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": tid,
+                                "guid": D1_GUID,
+                                "url": "https://files.test/d1.csv",
+                                "suggestedFilename": "d1.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": D1_GUID,
+                                "totalBytes": D1_PAYLOAD.len(),
+                                "receivedBytes": 2,
+                                "state": "inProgress",
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__completeD1AndRunD2()")
+            {
+                let dirs = staging_dirs_hook.lock().unwrap().clone();
+                let d1_staged = write_staged_download(&dirs[0], D1_GUID, D1_PAYLOAD);
+                let d2_staged = write_staged_download(&dirs[1], D2_GUID, D2_PAYLOAD);
+                let tid2 = page2_tid_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": D1_GUID,
+                                "totalBytes": D1_PAYLOAD.len(),
+                                "receivedBytes": D1_PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": d1_staged.display().to_string(),
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": tid2,
+                                "guid": D2_GUID,
+                                "url": "https://files.test/d2.csv",
+                                "suggestedFilename": "d2.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": D2_GUID,
+                                "totalBytes": D2_PAYLOAD.len(),
+                                "receivedBytes": D2_PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": d2_staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let default_fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_url = fake.url();
+    let launcher = Launcher::cdp_endpoint(default_fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+
+            let session = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": borrowed_url,
+                            "exclusive": true
+                        }
+                    }),
+                )
+                .await;
+            let session_id = session["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let p1 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let mut ws1 = ws_connect(
+                lent1["result"]["url"].as_str().unwrap(),
+                Some(lent1["result"]["headers"]["Authorization"].as_str().unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (t1, _) =
+                ws_send_and_recv(&mut ws1, 1, "Target.getTargets", None, json!({})).await;
+            let tid1 = t1["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *page1_tid.lock().unwrap() = Some(tid1.clone());
+            let (a1, _) = ws_send_and_recv(
+                &mut ws1,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid1, "flatten": true }),
+            )
+            .await;
+            let sid1 = a1["result"]["sessionId"].as_str().unwrap().to_owned();
+            let _ = ws_send_and_recv(
+                &mut ws1,
+                3,
+                "Runtime.evaluate",
+                Some(&sid1),
+                json!({ "expression": "window.__startD1()" }),
+            )
+            .await;
+            let (close1, _) =
+                ws_send_and_recv(&mut ws1, 4, "Browser.close", None, json!({})).await;
+            assert!(close1.get("result").is_some(), "close1: {close1}");
+            drop(ws1);
+
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            assert!(lent2.get("result").is_some(), "page2 lend: {lent2}");
+            let log_len_after_ep2_enable = behavior_log.lock().unwrap().len();
+            let mut ws2 = ws_connect(
+                lent2["result"]["url"].as_str().unwrap(),
+                Some(lent2["result"]["headers"]["Authorization"].as_str().unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (t2, _) =
+                ws_send_and_recv(&mut ws2, 1, "Target.getTargets", None, json!({})).await;
+            let tid2 = t2["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *page2_tid.lock().unwrap() = Some(tid2.clone());
+            let (a2, _) = ws_send_and_recv(
+                &mut ws2,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid2, "flatten": true }),
+            )
+            .await;
+            let sid2 = a2["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let _ = ws_send_and_recv(
+                &mut ws2,
+                3,
+                "Runtime.evaluate",
+                Some(&sid2),
+                json!({ "expression": "window.__completeD1AndRunD2()" }),
+            )
+            .await;
+
+            let mut downloads = std::collections::BTreeMap::new();
+            for _ in 0..2 {
+                let evt = rpc
+                    .next_event("page.download", Duration::from_secs(5))
+                    .await
+                    .expect("both D1 and D2 must emit page.download");
+                downloads.insert(
+                    evt["page_id"].as_str().unwrap().to_owned(),
+                    evt["download_id"].as_str().unwrap().to_owned(),
+                );
+            }
+            assert!(downloads.contains_key(&p1), "D1 missing: {downloads:?}");
+            assert!(downloads.contains_key(&p2), "D2 missing: {downloads:?}");
+            assert_eq!(
+                behavior_log.lock().unwrap().len(),
+                log_len_after_ep2_enable,
+                "ep1 exiting while ep2 is active must NOT clobber ep2's Browser.setDownloadBehavior: {:?}",
+                *behavior_log.lock().unwrap()
+            );
+
+            let (close2, _) =
+                ws_send_and_recv(&mut ws2, 4, "Browser.close", None, json!({})).await;
+            assert!(close2.get("result").is_some(), "close2: {close2}");
+            drop(ws2);
+            assert_eq!(
+                behavior_log.lock().unwrap().last().cloned(),
+                Some(("default".to_owned(), Some(false))),
+                "ep2 must restore default + eventsEnabled=false on close: {:?}",
+                *behavior_log.lock().unwrap()
+            );
+
+            let outputs = [
+                (&p1, D1_PAYLOAD, "saved-d1.csv"),
+                (&p2, D2_PAYLOAD, "saved-d2.csv"),
+            ];
+            for (page_key, expected_bytes, fname) in outputs {
+                let out = env.folder().join(fname);
+                let saved = rpc
+                    .call(
+                        "download.save_as",
+                        json!({
+                            "download_id": downloads[page_key],
+                            "path": out.display().to_string(),
+                        }),
+                    )
+                    .await;
+                assert!(saved.get("result").is_some(), "save_as {fname}: {saved}");
+                assert_eq!(read_saved_download(&out), expected_bytes);
+            }
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+    default_fake.shutdown();
+}
+
+/// Partial `.crdownload` / `Unconfirmed *.crdownload` staging files are
+/// removed both on `Canceled` (respecting staging containment so an outside
+/// `filePath` is never touched) and on abrupt browser crash / pipe disconnect
+/// without `Completed` or `Canceled` (`B6`, `S10`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`
+#[test]
+fn lent_page_download_crash_and_commands_closed_clean_crdownload_partials() {
+    const CANCEL_GUID: &str = "lent-dl-cancel-custom-001";
+    const CRASH_GUID: &str = "lent-dl-crash-partial-002";
+
+    let env = TestEnv::new();
+    let outside_file = env.folder().join("must-not-delete.txt");
+    write_staged_download(
+        env.folder().to_str().unwrap(),
+        "must-not-delete.txt",
+        b"untouched",
+    );
+    let outside_path_str = outside_file.display().to_string();
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+    let outside_hook = outside_path_str.clone();
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName") {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__cancelWithCustomPath()")
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let unconfirmed =
+                    write_staged_download(&dir, "Unconfirmed 99.crdownload", b"part-cancel");
+                let _ =
+                    write_staged_download(&dir, &format!("{CANCEL_GUID}.crdownload"), b"part-guid");
+                let frame_id = lent_target_id_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": CANCEL_GUID,
+                                "url": "https://files.test/cancel.bin",
+                                "suggestedFilename": "cancel.bin",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": CANCEL_GUID,
+                                "totalBytes": 100,
+                                "receivedBytes": 11,
+                                "state": "inProgress",
+                                "filePath": unconfirmed.display().to_string(),
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": CANCEL_GUID,
+                                "totalBytes": 100,
+                                "receivedBytes": 11,
+                                "state": "canceled",
+                                "filePath": outside_hook,
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__startAndCrash()")
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let unconfirmed =
+                    write_staged_download(&dir, "Unconfirmed 77.crdownload", b"part-crash");
+                let _ =
+                    write_staged_download(&dir, &format!("{CRASH_GUID}.crdownload"), b"part-guid2");
+                let frame_id = lent_target_id_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": CRASH_GUID,
+                                "url": "https://files.test/crash.bin",
+                                "suggestedFilename": "crash.bin",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": CRASH_GUID,
+                                "totalBytes": 100,
+                                "receivedBytes": 10,
+                                "state": "inProgress",
+                                "filePath": unconfirmed.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: true,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(tid.clone());
+            let (attached, _) = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+            let sid = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+
+            let _ = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__cancelWithCustomPath()" }),
+            )
+            .await;
+            let _ = ws_send_and_recv(&mut ws, 4, "Browser.getVersion", None, json!({})).await;
+
+            // Verify Canceled itself deleted both partial files BEFORE the
+            // crash triggers cleanup_staging_dir, while leaving outside_file intact.
+            let mid_dir = download_dir.lock().unwrap().clone().unwrap();
+            let mid_path = Path::new(&mid_dir);
+            let wait_clock = Clock::system();
+            let deadline = wait_clock.now() + Duration::from_secs(2);
+            while (mid_path.join("Unconfirmed 99.crdownload").exists()
+                || mid_path.join(format!("{CANCEL_GUID}.crdownload")).exists())
+                && wait_clock.now() < deadline
+            {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !mid_path.join("Unconfirmed 99.crdownload").exists(),
+                "Canceled must immediately delete its InProgress Unconfirmed 99.crdownload before crash"
+            );
+            assert!(
+                !mid_path.join(format!("{CANCEL_GUID}.crdownload")).exists(),
+                "Canceled must immediately delete its guid.crdownload before crash"
+            );
+            assert_eq!(
+                read_saved_download(&outside_file),
+                b"untouched",
+                "outside filePath reported by Canceled must remain untouched"
+            );
+
+            let _ = ws_send_and_recv(
+                &mut ws,
+                5,
+                "Runtime.evaluate",
+                Some(&sid),
+                json!({ "expression": "window.__startAndCrash()" }),
+            )
+            .await;
+            drop(ws);
+
+            let evt = rpc
+                .next_event("page.download", Duration::from_millis(300))
+                .await;
+            assert!(
+                evt.is_none(),
+                "canceled and crashed downloads must not emit page.download: {evt:?}"
+            );
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+
+    let staged_dir = download_dir.lock().unwrap().clone().unwrap();
+    let staged_path = Path::new(&staged_dir);
+    assert!(
+        !staged_path.join("Unconfirmed 99.crdownload").exists(),
+        "canceled Unconfirmed 99.crdownload must be removed"
+    );
+    assert!(
+        !staged_path
+            .join(format!("{CANCEL_GUID}.crdownload"))
+            .exists(),
+        "canceled guid.crdownload must be removed"
+    );
+    assert!(
+        !staged_path.join("Unconfirmed 77.crdownload").exists(),
+        "crashed Unconfirmed 77.crdownload must be removed"
+    );
+    assert!(
+        !staged_path
+            .join(format!("{CRASH_GUID}.crdownload"))
+            .exists(),
+        "crashed guid.crdownload must be removed"
+    );
+    assert!(
+        !staged_path.exists(),
+        "staging dir must be removed after crash cleanup"
+    );
+    assert_eq!(
+        read_saved_download(&outside_file),
+        b"untouched",
+        "outside filePath reported by Canceled must NEVER be deleted"
+    );
+}
+
+/// A late `Browser.downloadWillBegin` arriving after normal `Browser.close`
+/// (once `lending::start` drops its `LentDownloads` sender) must still be
+/// accepted during `LATE_DOWNLOAD_GRACE` with the staging directory intact,
+/// kept in `run.files`, and saved via `download.save_as` (R2 `B1`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn lent_page_download_arriving_during_late_grace_after_close_is_kept_with_run() {
+    const LATE_GUID: &str = "lent-dl-late-grace-001";
+    const LATE_PAYLOAD: &[u8] = b"late,grace,payload\n";
+
+    let download_dir: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_dir_hook = Arc::clone(&download_dir);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+    let emit_late = Arc::new(AtomicBool::new(false));
+    let emit_late_hook = Arc::clone(&emit_late);
+    let staging_existed_before_late = Arc::new(AtomicBool::new(false));
+    let staging_existed_hook = Arc::clone(&staging_existed_before_late);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName") {
+                    *download_dir_hook.lock().unwrap() =
+                        cmd.params["downloadPath"].as_str().map(str::to_owned);
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if matches!(
+                cmd.method.as_str(),
+                "Runtime.callFunctionOn" | "Runtime.evaluate"
+            ) && emit_late_hook.swap(false, Ordering::AcqRel)
+            {
+                let dir = download_dir_hook.lock().unwrap().clone().unwrap();
+                let existed = Path::new(&dir).exists();
+                staging_existed_hook.store(existed, Ordering::Release);
+                let staged = write_staged_download(&dir, LATE_GUID, LATE_PAYLOAD);
+                let frame_id = lent_target_id_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(
+                            cmd,
+                            &json!({ "result": { "type": "string", "value": "late" } }),
+                        ),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": LATE_GUID,
+                                "url": "https://files.test/late-after-close.csv",
+                                "suggestedFilename": "late-after-close.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": LATE_GUID,
+                                "totalBytes": LATE_PAYLOAD.len(),
+                                "receivedBytes": LATE_PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let saved_path = env.folder().join("late-after-close.csv");
+    let default_fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_url = fake.url();
+    let launcher = Launcher::cdp_endpoint(default_fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let session = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": borrowed_url,
+                            "exclusive": true
+                        }
+                    }),
+                )
+                .await;
+            let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+            let opened = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut ws = ws_connect(&url, Some(&auth), None).await.unwrap();
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *lent_target_id.lock().unwrap() = Some(tid.clone());
+            let _ = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid, "flatten": true }),
+            )
+            .await;
+
+            // Normal close with zero in-flight downloads.
+            let (closed, _) = ws_send_and_recv(&mut ws, 3, "Browser.close", None, json!({})).await;
+            assert!(closed.get("result").is_some(), "Browser.close: {closed}");
+            // Drain WS close frame + EOF so `lending::start` finishes and drops
+            // its `LentDownloads` sender (`commands.recv() => None`).
+            while let Some(Ok(frame)) = ws.next().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+            drop(ws);
+
+            // Round-trip once after WS EOF so the watcher task has polled
+            // `commands.recv() => None`.
+            let _ = rpc
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_id, "function": "() => 'sync'" }),
+                )
+                .await;
+
+            // Now emit a late download within `LATE_DOWNLOAD_GRACE` (2s).
+            emit_late.store(true, Ordering::Release);
+            let _ = rpc
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_id, "function": "() => 'late'" }),
+                )
+                .await;
+
+            assert!(
+                staging_existed_before_late.load(Ordering::Acquire),
+                "staging dir must remain intact during LATE_DOWNLOAD_GRACE after Browser.close"
+            );
+            let evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("late download during LATE_DOWNLOAD_GRACE must emit page.download");
+            assert_eq!(evt["suggested_filename"], json!("late-after-close.csv"));
+            let download_id = evt["download_id"]
+                .as_str()
+                .expect("late download must have download_id")
+                .to_owned();
+
+            let saved = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": download_id,
+                        "path": saved_path.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved.get("result").is_some(), "save_as: {saved}");
+            assert_eq!(read_saved_download(&saved_path), LATE_PAYLOAD);
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+    default_fake.shutdown();
+    let staged_dir = download_dir.lock().unwrap().clone().unwrap();
+    assert!(
+        !Path::new(&staged_dir).exists(),
+        "staging dir must be cleaned up when Run finishes"
+    );
+}
+
+/// First download starting inside a nested iframe of a pending OOPIF
+/// (`main -> F1 -> OOPIF(parentFrameId: F1) -> F2`) or a pending
+/// iframe-opened popup (`main -> F1 -> Popup(openerFrameId: F1) -> F3`) must
+/// resolve on the very first download via bounded fixed-point probing without
+/// re-probing `main` after round 0 (R2 `B2`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn lent_page_first_download_from_nested_iframe_in_pending_oopif_or_popup_is_kept() {
+    const F1_OOPIF: &str = "B2-F1-OOPIF";
+    const OOPIF_TID: &str = "B2-OOPIF-TARGET";
+    const OOPIF_SID: &str = "B2-OOPIF-SESSION";
+    const F2_IN_OOPIF: &str = "B2-NESTED-IN-OOPIF";
+
+    const F1_POPUP: &str = "B2-F1-POPUP";
+    const POPUP_TID: &str = "B2-POPUP-TARGET";
+    const POPUP_SID: &str = "B2-POPUP-SESSION";
+    const F3_IN_POPUP: &str = "B2-NESTED-IN-POPUP";
+
+    let download_dirs: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let download_dirs_hook = Arc::clone(&download_dirs);
+    let ctx_id_cell: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let ctx_id_hook = Arc::clone(&ctx_id_cell);
+    let page1_tid: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let page1_tid_hook = Arc::clone(&page1_tid);
+    let page2_tid: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let page2_tid_hook = Arc::clone(&page2_tid);
+    let active_phase: Arc<std::sync::Mutex<u8>> = Arc::new(std::sync::Mutex::new(1));
+    let active_phase_hook = Arc::clone(&active_phase);
+    let frame_tree_counts: Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let frame_tree_counts_hook = Arc::clone(&frame_tree_counts);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                if cmd.params["behavior"].as_str() == Some("allowAndName") {
+                    if let Some(path) = cmd.params["downloadPath"].as_str() {
+                        download_dirs_hook.lock().unwrap().push(path.to_owned());
+                    }
+                    if let Some(ctx) = cmd.params["browserContextId"].as_str() {
+                        *ctx_id_hook.lock().unwrap() = Some(ctx.to_owned());
+                    }
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Page.getFrameTree" {
+                let sid = cmd.session_id.as_deref().unwrap_or("").to_owned();
+                *frame_tree_counts_hook
+                    .lock()
+                    .unwrap()
+                    .entry(sid.clone())
+                    .or_insert(0) += 1;
+                if sid == OOPIF_SID {
+                    return CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(
+                            cmd,
+                            &json!({
+                                "frameTree": {
+                                    "frame": fake_frame_json(OOPIF_TID, None, "https://cross.test/oopif"),
+                                    "childFrames": [{
+                                        "frame": fake_frame_json(F2_IN_OOPIF, Some(OOPIF_TID), "https://cross.test/f2")
+                                    }]
+                                }
+                            }),
+                        )],
+                        close_transport: false,
+                    };
+                }
+                if sid == POPUP_SID {
+                    return CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(
+                            cmd,
+                            &json!({
+                                "frameTree": {
+                                    "frame": fake_frame_json(POPUP_TID, None, "https://files.test/popup"),
+                                    "childFrames": [{
+                                        "frame": fake_frame_json(F3_IN_POPUP, Some(POPUP_TID), "https://files.test/f3")
+                                    }]
+                                }
+                            }),
+                        )],
+                        close_transport: false,
+                    };
+                }
+                let phase = *active_phase_hook.lock().unwrap();
+                let (main_tid, child_fid) = if phase == 1 {
+                    (page1_tid_hook.lock().unwrap().clone(), F1_OOPIF)
+                } else {
+                    (page2_tid_hook.lock().unwrap().clone(), F1_POPUP)
+                };
+                if let Some(main_tid) = main_tid {
+                    return CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(
+                            cmd,
+                            &json!({
+                                "frameTree": {
+                                    "frame": fake_frame_json(&main_tid, None, "https://files.test/main"),
+                                    "childFrames": [{
+                                        "frame": fake_frame_json(child_fid, Some(&main_tid), "https://files.test/f1")
+                                    }]
+                                }
+                            }),
+                        )],
+                        close_transport: false,
+                    };
+                }
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__firstDownloadNestedOopif()")
+            {
+                let dir = download_dirs_hook.lock().unwrap().last().cloned().unwrap();
+                let ctx = ctx_id_hook.lock().unwrap().clone().unwrap_or_default();
+                let payload = b"first-from-nested-oopif\n";
+                let staged = write_staged_download(&dir, "b2-nested-oopif", payload);
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": OOPIF_SID,
+                                "waitingForDebugger": false,
+                                "targetInfo": {
+                                    "targetId": OOPIF_TID,
+                                    "type": "iframe",
+                                    "title": "",
+                                    "url": "https://cross.test/oopif",
+                                    "attached": true,
+                                    "canAccessOpener": false,
+                                    "browserContextId": ctx,
+                                    "parentFrameId": F1_OOPIF,
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": F2_IN_OOPIF,
+                                "guid": "b2-nested-oopif",
+                                "url": "https://cross.test/oopif-nested.csv",
+                                "suggestedFilename": "oopif-nested.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": "b2-nested-oopif",
+                                "totalBytes": payload.len(),
+                                "receivedBytes": payload.len(),
+                                "state": "completed",
+                                "filePath": staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__firstDownloadNestedPopup()")
+            {
+                let dir = download_dirs_hook.lock().unwrap().last().cloned().unwrap();
+                let ctx = ctx_id_hook.lock().unwrap().clone().unwrap_or_default();
+                let payload = b"first-from-nested-popup\n";
+                let staged = write_staged_download(&dir, "b2-nested-popup", payload);
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": POPUP_SID,
+                                "waitingForDebugger": false,
+                                "targetInfo": {
+                                    "targetId": POPUP_TID,
+                                    "type": "page",
+                                    "title": "",
+                                    "url": "https://files.test/popup",
+                                    "attached": true,
+                                    "canAccessOpener": true,
+                                    "browserContextId": ctx,
+                                    "openerFrameId": F1_POPUP,
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": F3_IN_POPUP,
+                                "guid": "b2-nested-popup",
+                                "url": "https://files.test/popup-nested.csv",
+                                "suggestedFilename": "popup-nested.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": "b2-nested-popup",
+                                "totalBytes": payload.len(),
+                                "receivedBytes": payload.len(),
+                                "state": "completed",
+                                "filePath": staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let session = rpc.call("run.new_session", json!({ "run_id": RUN })).await;
+            let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+            let p1 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Subcase 2a: first download from nested iframe inside pending OOPIF.
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let mut ws1 = ws_connect(
+                lent1["result"]["url"].as_str().unwrap(),
+                Some(lent1["result"]["headers"]["Authorization"].as_str().unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (t1, _) =
+                ws_send_and_recv(&mut ws1, 1, "Target.getTargets", None, json!({})).await;
+            let tid1 = t1["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *page1_tid.lock().unwrap() = Some(tid1.clone());
+            let (a1, _) = ws_send_and_recv(
+                &mut ws1,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid1, "flatten": true }),
+            )
+            .await;
+            let sid1 = a1["result"]["sessionId"].as_str().unwrap().to_owned();
+            let (_, mut ev1) = ws_send_and_recv(
+                &mut ws1,
+                3,
+                "Runtime.evaluate",
+                Some(&sid1),
+                json!({ "expression": "window.__firstDownloadNestedOopif()" }),
+            )
+            .await;
+            let (_, more1) =
+                ws_send_and_recv(&mut ws1, 4, "Browser.getVersion", None, json!({})).await;
+            ev1.extend(more1);
+            assert!(
+                ev1.iter().any(|e| {
+                    e["method"] == json!("Browser.downloadWillBegin")
+                        && e["params"]["guid"] == json!("b2-nested-oopif")
+                }),
+                "first nested OOPIF download must be forwarded to lent WS: {ev1:?}"
+            );
+            let (close1, _) =
+                ws_send_and_recv(&mut ws1, 5, "Browser.close", None, json!({})).await;
+            assert!(close1.get("result").is_some());
+            drop(ws1);
+
+            let dl1 = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("first nested OOPIF download must emit page.download");
+            assert_eq!(dl1["suggested_filename"], json!("oopif-nested.csv"));
+            let out1 = env.folder().join("oopif-nested.csv");
+            let saved1 = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": dl1["download_id"].as_str().unwrap(),
+                        "path": out1.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved1.get("result").is_some(), "save_as 1: {saved1}");
+            assert_eq!(read_saved_download(&out1), b"first-from-nested-oopif\n");
+
+            // Subcase 2b: first download from nested iframe inside pending iframe-opened popup.
+            *active_phase.lock().unwrap() = 2;
+            frame_tree_counts.lock().unwrap().clear();
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            let mut ws2 = ws_connect(
+                lent2["result"]["url"].as_str().unwrap(),
+                Some(lent2["result"]["headers"]["Authorization"].as_str().unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (t2, _) =
+                ws_send_and_recv(&mut ws2, 1, "Target.getTargets", None, json!({})).await;
+            let tid2 = t2["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *page2_tid.lock().unwrap() = Some(tid2.clone());
+            let (a2, _) = ws_send_and_recv(
+                &mut ws2,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid2, "flatten": true }),
+            )
+            .await;
+            let sid2 = a2["result"]["sessionId"].as_str().unwrap().to_owned();
+            let (_, mut ev2) = ws_send_and_recv(
+                &mut ws2,
+                3,
+                "Runtime.evaluate",
+                Some(&sid2),
+                json!({ "expression": "window.__firstDownloadNestedPopup()" }),
+            )
+            .await;
+            let (_, more2) =
+                ws_send_and_recv(&mut ws2, 4, "Browser.getVersion", None, json!({})).await;
+            ev2.extend(more2);
+            assert!(
+                ev2.iter().any(|e| {
+                    e["method"] == json!("Browser.downloadWillBegin")
+                        && e["params"]["guid"] == json!("b2-nested-popup")
+                }),
+                "first nested popup download must be forwarded to lent WS: {ev2:?}"
+            );
+            let (close2, _) =
+                ws_send_and_recv(&mut ws2, 5, "Browser.close", None, json!({})).await;
+            assert!(close2.get("result").is_some());
+            drop(ws2);
+
+            let dl2 = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("first nested popup download must emit page.download");
+            assert_eq!(dl2["suggested_filename"], json!("popup-nested.csv"));
+            let out2 = env.folder().join("popup-nested.csv");
+            let saved2 = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": dl2["download_id"].as_str().unwrap(),
+                        "path": out2.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved2.get("result").is_some(), "save_as 2: {saved2}");
+            assert_eq!(read_saved_download(&out2), b"first-from-nested-popup\n");
+
+            // Confirm no session was probed twice in round 1 (only round 0 probes main).
+            let counts = frame_tree_counts.lock().unwrap().clone();
+            assert!(
+                counts.get(POPUP_SID).copied().unwrap_or(0) >= 1,
+                "popup session must have been probed: {counts:?}"
+            );
+            for (sid, count) in &counts {
+                if sid != POPUP_SID {
+                    assert!(
+                        *count <= 2,
+                        "main session {sid} probed too many times ({count}) across WS + watcher: {counts:?}"
+                    );
+                }
+            }
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Closing or aborting a sibling lend on the same browser context while an
+/// earlier lend's download `D1` is still in flight must keep
+/// `eventsEnabled: true` so `D1`'s progress events are never silenced, and the
+/// last in-flight watcher must restore `("default", Some(false))` once `D1`
+/// settles (R2 `B3a`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:cdp_endpoint.close`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn sibling_lend_close_or_abort_preserves_in_flight_events_until_last_download_settles() {
+    const D1_GUID: &str = "b3a-slow-d1-guid";
+    const D1_PAYLOAD: &[u8] = b"b3a,slow,download\n";
+
+    type BehaviorLog = Arc<std::sync::Mutex<Vec<(String, Option<bool>)>>>;
+
+    let staging_dirs: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let staging_dirs_hook = Arc::clone(&staging_dirs);
+    let behavior_log: BehaviorLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let behavior_log_hook = Arc::clone(&behavior_log);
+    let events_enabled = Arc::new(AtomicBool::new(false));
+    let events_enabled_hook = Arc::clone(&events_enabled);
+    let page1_tid: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let page1_tid_hook = Arc::clone(&page1_tid);
+    let complete_d1 = Arc::new(AtomicBool::new(false));
+    let complete_d1_hook = Arc::clone(&complete_d1);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                let behavior = cmd.params["behavior"].as_str().unwrap_or("").to_owned();
+                let ev = cmd.params["eventsEnabled"].as_bool();
+                behavior_log_hook
+                    .lock()
+                    .unwrap()
+                    .push((behavior.clone(), ev));
+                if let Some(enabled) = ev {
+                    events_enabled_hook.store(enabled, Ordering::Release);
+                }
+                if behavior == "allowAndName"
+                    && let Some(path) = cmd.params["downloadPath"].as_str()
+                {
+                    staging_dirs_hook.lock().unwrap().push(path.to_owned());
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__startSlowD1()")
+            {
+                let tid = page1_tid_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": tid,
+                                "guid": D1_GUID,
+                                "url": "https://files.test/slow-d1.csv",
+                                "suggestedFilename": "slow-d1.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": D1_GUID,
+                                "totalBytes": D1_PAYLOAD.len(),
+                                "receivedBytes": 3,
+                                "state": "inProgress",
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            if matches!(
+                cmd.method.as_str(),
+                "Runtime.callFunctionOn" | "Runtime.evaluate"
+            ) && complete_d1_hook.swap(false, Ordering::AcqRel)
+            {
+                let mut messages = vec![cdp_ok_reply(
+                    cmd,
+                    &json!({ "result": { "type": "string", "value": "done" } }),
+                )];
+                // Mirror real Full/Borrowed Chrome: if eventsEnabled was turned
+                // off, Browser.downloadProgress is silenced and never delivered.
+                if events_enabled_hook.load(Ordering::Acquire) {
+                    let dir = staging_dirs_hook.lock().unwrap()[0].clone();
+                    let staged = write_staged_download(&dir, D1_GUID, D1_PAYLOAD);
+                    messages.push(json!({
+                        "method": "Browser.downloadProgress",
+                        "params": {
+                            "guid": D1_GUID,
+                            "totalBytes": D1_PAYLOAD.len(),
+                            "receivedBytes": D1_PAYLOAD.len(),
+                            "state": "completed",
+                            "filePath": staged.display().to_string(),
+                        }
+                    }));
+                }
+                return CdpPipeAction::Respond {
+                    messages,
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let default_fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_url = fake.url();
+    let launcher = Launcher::cdp_endpoint(default_fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let session = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": borrowed_url,
+                            "exclusive": true
+                        }
+                    }),
+                )
+                .await;
+            let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+            let p1 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 1. ep1 starts slow in-flight D1 and closes.
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let mut ws1 = ws_connect(
+                lent1["result"]["url"].as_str().unwrap(),
+                Some(
+                    lent1["result"]["headers"]["Authorization"]
+                        .as_str()
+                        .unwrap(),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+            let (t1, _) = ws_send_and_recv(&mut ws1, 1, "Target.getTargets", None, json!({})).await;
+            let tid1 = t1["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *page1_tid.lock().unwrap() = Some(tid1.clone());
+            let (a1, _) = ws_send_and_recv(
+                &mut ws1,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid1, "flatten": true }),
+            )
+            .await;
+            let sid1 = a1["result"]["sessionId"].as_str().unwrap().to_owned();
+            let _ = ws_send_and_recv(
+                &mut ws1,
+                3,
+                "Runtime.evaluate",
+                Some(&sid1),
+                json!({ "expression": "window.__startSlowD1()" }),
+            )
+            .await;
+            let (close1, _) = ws_send_and_recv(&mut ws1, 4, "Browser.close", None, json!({})).await;
+            assert!(close1.get("result").is_some());
+            drop(ws1);
+
+            // 2. Sibling ep2 lends and closes quickly with zero downloads while D1 is still in flight.
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            let mut ws2 = ws_connect(
+                lent2["result"]["url"].as_str().unwrap(),
+                Some(
+                    lent2["result"]["headers"]["Authorization"]
+                        .as_str()
+                        .unwrap(),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+            let (close2, _) = ws_send_and_recv(&mut ws2, 1, "Browser.close", None, json!({})).await;
+            assert!(close2.get("result").is_some());
+            drop(ws2);
+            assert!(
+                events_enabled.load(Ordering::Acquire),
+                "closing sibling ep2 while D1 is in flight must keep eventsEnabled=true: {:?}",
+                *behavior_log.lock().unwrap()
+            );
+            assert_eq!(
+                behavior_log.lock().unwrap().last().cloned(),
+                Some(("default".to_owned(), Some(true))),
+                "closing sibling ep2 must restore (default, true), not (default, false)"
+            );
+
+            // 3. Sibling ep3 lends and aborts immediately via 0-client cdp_endpoint.close.
+            let lent3 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            let ep3_id = lent3["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let close3 = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep3_id }))
+                .await;
+            assert!(close3.get("result").is_some(), "close3: {close3}");
+            assert!(
+                events_enabled.load(Ordering::Acquire),
+                "aborting sibling ep3 while D1 is in flight must keep eventsEnabled=true: {:?}",
+                *behavior_log.lock().unwrap()
+            );
+            assert_eq!(
+                behavior_log.lock().unwrap().last().cloned(),
+                Some(("default".to_owned(), Some(true))),
+                "aborting sibling ep3 must restore (default, true), not (default, false)"
+            );
+
+            // 4. D1 finally completes; ep1 commits D1 AND restores (default, false).
+            complete_d1.store(true, Ordering::Release);
+            let _ = rpc
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": p1, "function": "() => 'complete-d1'" }),
+                )
+                .await;
+
+            let evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("D1 must not be silenced by sibling lend close/abort");
+            assert_eq!(evt["suggested_filename"], json!("slow-d1.csv"));
+            let out = env.folder().join("slow-d1.csv");
+            let saved = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": evt["download_id"].as_str().unwrap(),
+                        "path": out.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved.get("result").is_some(), "save_as: {saved}");
+            assert_eq!(read_saved_download(&out), D1_PAYLOAD);
+
+            let wait_clock = Clock::system();
+            let deadline = wait_clock.now() + Duration::from_secs(2);
+            while events_enabled.load(Ordering::Acquire) && wait_clock.now() < deadline {
+                wait_clock.sleep(Duration::from_millis(10)).await;
+            }
+            let log_after_d1 = behavior_log.lock().unwrap().clone();
+            assert_eq!(
+                log_after_d1.last().cloned(),
+                Some(("default".to_owned(), Some(false))),
+                "last settling in-flight watcher must restore (default, false): {log_after_d1:?}"
+            );
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+    default_fake.shutdown();
+}
+
+/// If a sibling `page.lend` fails before `mark_behavior_attempted()` (e.g.
+/// staging directory creation fails), it must NOT advance the context behavior
+/// generation or stop an earlier watcher with in-flight downloads from
+/// restoring `Browser.setDownloadBehavior` when its download settles
+/// (R2 `B3b`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:download.save_as`, `event:page.download`
+#[test]
+fn failed_sibling_lend_before_behavior_enable_does_not_leak_owner_generation() {
+    const D1_GUID: &str = "b3b-slow-d1-guid";
+    const D1_PAYLOAD: &[u8] = b"b3b,owner,preserved\n";
+
+    type BehaviorLog = Arc<std::sync::Mutex<Vec<(String, Option<bool>)>>>;
+
+    let staging_dir_1: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let staging_dir_1_hook = Arc::clone(&staging_dir_1);
+    let behavior_log: BehaviorLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let behavior_log_hook = Arc::clone(&behavior_log);
+    let page1_tid: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let page1_tid_hook = Arc::clone(&page1_tid);
+    let complete_d1 = Arc::new(AtomicBool::new(false));
+    let complete_d1_hook = Arc::clone(&complete_d1);
+
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                let behavior = cmd.params["behavior"].as_str().unwrap_or("").to_owned();
+                let ev = cmd.params["eventsEnabled"].as_bool();
+                behavior_log_hook
+                    .lock()
+                    .unwrap()
+                    .push((behavior.clone(), ev));
+                if behavior == "allowAndName"
+                    && let Some(path) = cmd.params["downloadPath"].as_str()
+                {
+                    *staging_dir_1_hook.lock().unwrap() = Some(path.to_owned());
+                }
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__startSlowD1B3b()")
+            {
+                let tid = page1_tid_hook.lock().unwrap().clone().unwrap();
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": tid,
+                                "guid": D1_GUID,
+                                "url": "https://files.test/b3b-d1.csv",
+                                "suggestedFilename": "b3b-d1.csv",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": D1_GUID,
+                                "totalBytes": D1_PAYLOAD.len(),
+                                "receivedBytes": 3,
+                                "state": "inProgress",
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            if matches!(
+                cmd.method.as_str(),
+                "Runtime.callFunctionOn" | "Runtime.evaluate"
+            ) && complete_d1_hook.swap(false, Ordering::AcqRel)
+            {
+                let dir = staging_dir_1_hook.lock().unwrap().clone().unwrap();
+                let staged = write_staged_download(&dir, D1_GUID, D1_PAYLOAD);
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(
+                            cmd,
+                            &json!({ "result": { "type": "string", "value": "done" } }),
+                        ),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": D1_GUID,
+                                "totalBytes": D1_PAYLOAD.len(),
+                                "receivedBytes": D1_PAYLOAD.len(),
+                                "state": "completed",
+                                "filePath": staged.display().to_string(),
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let default_fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_url = fake.url();
+    let launcher = Launcher::cdp_endpoint(default_fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            let sub_id = rpc.send_request("events.subscribe", json!({})).await;
+            rpc.send_notification("$/credit", json!({ "id": sub_id, "credits": 64 }))
+                .await;
+            let session = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": borrowed_url,
+                            "exclusive": true
+                        }
+                    }),
+                )
+                .await;
+            let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+            let p1 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session_id }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 1. ep1 lends, starts slow in-flight D1, and closes (keeping eventsEnabled=true).
+            let lent1 = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            assert!(lent1.get("result").is_some(), "lent1: {lent1}");
+            let mut ws1 = ws_connect(
+                lent1["result"]["url"].as_str().unwrap(),
+                Some(lent1["result"]["headers"]["Authorization"].as_str().unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (t1, _) =
+                ws_send_and_recv(&mut ws1, 1, "Target.getTargets", None, json!({})).await;
+            let tid1 = t1["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *page1_tid.lock().unwrap() = Some(tid1.clone());
+            let (a1, _) = ws_send_and_recv(
+                &mut ws1,
+                2,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": tid1, "flatten": true }),
+            )
+            .await;
+            let sid1 = a1["result"]["sessionId"].as_str().unwrap().to_owned();
+            let _ = ws_send_and_recv(
+                &mut ws1,
+                3,
+                "Runtime.evaluate",
+                Some(&sid1),
+                json!({ "expression": "window.__startSlowD1B3b()" }),
+            )
+            .await;
+            let (close1, _) =
+                ws_send_and_recv(&mut ws1, 4, "Browser.close", None, json!({})).await;
+            assert!(close1.get("result").is_some(), "close1: {close1}");
+            drop(ws1);
+            assert_eq!(
+                behavior_log.lock().unwrap().last().cloned(),
+                Some(("default".to_owned(), Some(true))),
+                "ep1 close with in-flight D1 leaves (default, true)"
+            );
+
+            // 2. Block ep2's staging directory with a regular file so ep2 fails
+            //    during `LentDownloads::start` BEFORE `mark_behavior_attempted()`.
+            let ep1_dir = staging_dir_1.lock().unwrap().clone().unwrap();
+            let downloads_root = Path::new(&ep1_dir).parent().unwrap().to_path_buf();
+            let ep2_blocker = write_staged_download(
+                downloads_root.to_str().unwrap(),
+                &format!("{p2}.lend-2"),
+                b"block-dir-create",
+            );
+
+            let lent2 = rpc.call("page.lend", json!({ "page_id": p2 })).await;
+            assert_eq!(
+                lent2["error"]["data"]["kind"],
+                json!("lent_download_staging_failed"),
+                "ep2 must fail staging creation before mark_behavior_attempted: {lent2}"
+            );
+            remove_test_file(&ep2_blocker);
+
+            // 3. Complete D1 on ep1: ep1 must still own the context generation
+            //    and restore (default, false) once D1 settles.
+            complete_d1.store(true, Ordering::Release);
+            let _ = rpc
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": p1, "function": "() => 'complete-b3b'" }),
+                )
+                .await;
+            let evt = rpc
+                .next_event("page.download", Duration::from_secs(5))
+                .await
+                .expect("D1 must emit page.download");
+            let out = env.folder().join("b3b-d1.csv");
+            let saved = rpc
+                .call(
+                    "download.save_as",
+                    json!({
+                        "download_id": evt["download_id"].as_str().unwrap(),
+                        "path": out.display().to_string(),
+                    }),
+                )
+                .await;
+            assert!(saved.get("result").is_some(), "save_as: {saved}");
+            assert_eq!(read_saved_download(&out), D1_PAYLOAD);
+
+            let wait_clock = Clock::system();
+            let deadline = wait_clock.now() + Duration::from_secs(2);
+            while behavior_log.lock().unwrap().last()
+                != Some(&("default".to_owned(), Some(false)))
+                && wait_clock.now() < deadline
+            {
+                wait_clock.sleep(Duration::from_millis(10)).await;
+            }
+            let log_after_b3b = behavior_log.lock().unwrap().clone();
+            assert_eq!(
+                log_after_b3b.last().cloned(),
+                Some(("default".to_owned(), Some(false))),
+                "ep1 must still restore (default, false) after failed sibling lend: {log_after_b3b:?}"
+            );
+
+            rpc.send_cancel(sub_id).await;
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+    default_fake.shutdown();
+}
+
+/// Calling `run.finish` or `run.abort` (+ `run.discard`) while a Borrowed
+/// browser page is actively lent must still restore
+/// `Browser.setDownloadBehavior` to `("default", eventsEnabled: false)` before
+/// disconnecting the Borrowed browser (R2 `B4`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:run.finish`, `operation:run.abort`, `operation:run.discard`
+#[test]
+fn borrowed_browser_restores_download_behavior_on_run_finish_and_run_discard_while_lent() {
+    type BehaviorRecord = (String, Option<bool>, Option<String>);
+
+    let behavior_log: Arc<std::sync::Mutex<Vec<BehaviorRecord>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let behavior_log_hook = Arc::clone(&behavior_log);
+    let staging_dirs: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let staging_dirs_hook = Arc::clone(&staging_dirs);
+
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                let behavior = cmd.params["behavior"].as_str().unwrap_or("").to_owned();
+                let ev = cmd.params["eventsEnabled"].as_bool();
+                let path = cmd.params["downloadPath"].as_str().map(str::to_owned);
+                if behavior == "allowAndName"
+                    && let Some(dir) = path.as_ref()
+                {
+                    staging_dirs_hook.lock().unwrap().push(dir.clone());
+                }
+                behavior_log_hook.lock().unwrap().push((behavior, ev, path));
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let borrowed_url = borrowed_fake.url();
+            let scenarios = [
+                ("b4-borrowed-finish", "run.finish", false),
+                ("b4-borrowed-abort-discard", "run.abort", true),
+            ];
+            for (run_id, end_op, discard_after) in scenarios {
+                behavior_log.lock().unwrap().clear();
+                let started = rpc
+                    .call(
+                        "run.start",
+                        json!({ "run_id": run_id, "settings": headful_run_settings() }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "start {run_id}: {started}");
+                let borrowed_s = rpc
+                    .call(
+                        "run.new_session",
+                        json!({
+                            "run_id": run_id,
+                            "source": {
+                                "kind": "cdp_url",
+                                "url": borrowed_url,
+                                "exclusive": true
+                            }
+                        }),
+                    )
+                    .await;
+                assert!(
+                    borrowed_s.get("result").is_some(),
+                    "borrowed session {run_id}: {borrowed_s}"
+                );
+                let session_id = borrowed_s["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let page_id = rpc
+                    .call("session.new_page", json!({ "session_id": session_id }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+                assert!(lent.get("result").is_some(), "lend {run_id}: {lent}");
+                let mut ws = ws_connect(
+                    lent["result"]["url"].as_str().unwrap(),
+                    Some(lent["result"]["headers"]["Authorization"].as_str().unwrap()),
+                    None,
+                )
+                .await
+                .unwrap();
+                let (targets, _) =
+                    ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+                let tid = targets["result"]["targetInfos"][0]["targetId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let _ = ws_send_and_recv(
+                    &mut ws,
+                    2,
+                    "Target.attachToTarget",
+                    None,
+                    json!({ "targetId": tid, "flatten": true }),
+                )
+                .await;
+
+                // Verify allowAndName is active before ending the Run while lent.
+                assert!(
+                    behavior_log
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .is_some_and(|(b, ev, p)| b == "allowAndName"
+                            && *ev == Some(true)
+                            && p.is_some()),
+                    "{run_id}: allowAndName must be active before {end_op}: {:?}",
+                    *behavior_log.lock().unwrap()
+                );
+
+                let ended = rpc.call(end_op, json!({ "run_id": run_id })).await;
+                assert!(ended.get("result").is_some(), "{end_op} {run_id}: {ended}");
+                drop(ws);
+
+                let log_after_end = behavior_log.lock().unwrap().clone();
+                assert_eq!(
+                    log_after_end.last().cloned(),
+                    Some(("default".to_owned(), Some(false), None)),
+                    "{end_op} while lent on a Borrowed browser must restore (default, false) before disconnecting: {log_after_end:?}"
+                );
+                if discard_after {
+                    let discarded = rpc.call("run.discard", json!({ "run_id": run_id })).await;
+                    assert!(
+                        discarded.get("result").is_some(),
+                        "run.discard {run_id}: {discarded}"
+                    );
+                }
+            }
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    borrowed_fake.shutdown();
+    fake.shutdown();
+    for dir in staging_dirs.lock().unwrap().iter() {
+        assert!(
+            !Path::new(dir).exists(),
+            "staging dir {dir} must be removed on run end"
+        );
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test writes DevToolsActivePort fixture for running_browser Borrowed IT"
+)]
+fn write_running_browser_active_port(profile_dir: &Path, ws_url: &str) {
+    std::fs::create_dir_all(profile_dir).unwrap();
+    let rest = ws_url
+        .strip_prefix("ws://127.0.0.1:")
+        .expect("loopback CertifiedFakeCdpWs URL");
+    let slash = rest.find('/').expect("WebSocket path in fake URL");
+    let port = &rest[..slash];
+    let ws_path = &rest[slash..];
+    std::fs::write(
+        profile_dir.join("DevToolsActivePort"),
+        format!("{port}\n{ws_path}\n"),
+    )
+    .unwrap();
+}
+
+/// Closing a Borrowed-browser Session while a lent-page download (`D1`) is
+/// still in flight removes the Session from the live index while leaving the
+/// Run-owned download watcher active on Run-lived Borrowed browsers
+/// (`running_browser`) with `("default", eventsEnabled: true)`; calling
+/// `run.finish` must still drain the Run's download watchers and restore
+/// `Browser.setDownloadBehavior` to `("default", eventsEnabled: false)` before
+/// `pool.stop()` disconnects the Borrowed browser. Single-Session `cdp_url`
+/// closes must likewise restore `("default", eventsEnabled: false)` before
+/// disconnecting the WebSocket (R3 `B4-R3`; #806).
+///
+/// Covers: `story:6-21`, `operation:page.lend`, `operation:session.close`, `operation:run.finish`
+#[test]
+fn borrowed_browser_restores_download_behavior_on_run_finish_after_session_close_with_in_flight_download()
+ {
+    const D1_GUID: &str = "b4r3-slow-d1-guid";
+    type BehaviorRecord = (String, Option<bool>, Option<String>);
+
+    let behavior_log: Arc<std::sync::Mutex<Vec<BehaviorRecord>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let behavior_log_hook = Arc::clone(&behavior_log);
+    let staging_dirs: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let staging_dirs_hook = Arc::clone(&staging_dirs);
+    let lent_target_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let lent_target_id_hook = Arc::clone(&lent_target_id);
+
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _fake| {
+            if cmd.method == "Browser.setDownloadBehavior" {
+                let behavior = cmd.params["behavior"].as_str().unwrap_or("").to_owned();
+                let ev = cmd.params["eventsEnabled"].as_bool();
+                let path = cmd.params["downloadPath"].as_str().map(str::to_owned);
+                if behavior == "allowAndName"
+                    && let Some(dir) = path.as_ref()
+                {
+                    staging_dirs_hook.lock().unwrap().push(dir.clone());
+                }
+                behavior_log_hook.lock().unwrap().push((behavior, ev, path));
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                    close_transport: false,
+                };
+            }
+            if cmd.method == "Runtime.evaluate"
+                && cmd.params["expression"].as_str() == Some("window.__startSlowD1()")
+            {
+                let frame_id = lent_target_id_hook
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("lent target id captured");
+                return CdpPipeAction::Respond {
+                    messages: vec![
+                        cdp_ok_reply(cmd, &json!({ "result": { "type": "undefined" } })),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": frame_id,
+                                "guid": D1_GUID,
+                                "url": "https://files.test/slow-d1.bin",
+                                "suggestedFilename": "slow-d1.bin",
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": D1_GUID,
+                                "totalBytes": 1024,
+                                "receivedBytes": 16,
+                                "state": "inProgress",
+                            }
+                        }),
+                    ],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+
+    let env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let running_profile = env.folder().join("b4r3-running-browser");
+    write_running_browser_active_port(&running_profile, borrowed_fake.url());
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let eng = engine(Metrics::default(), launcher);
+    let (network, dialer) = transport::in_memory();
+
+    live_runtime().block_on(async {
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let borrowed_url = borrowed_fake.url().to_owned();
+            let scenarios = [
+                (
+                    "b4r3-running-browser-session-close-finish",
+                    json!({
+                        "kind": "running_browser",
+                        "browser": "chrome",
+                        "domains": ["files.test"],
+                        "path": running_profile.display().to_string(),
+                    }),
+                    true,
+                ),
+                (
+                    "b4r3-cdp-url-session-close-finish",
+                    json!({
+                        "kind": "cdp_url",
+                        "url": borrowed_url,
+                        "exclusive": true,
+                    }),
+                    false,
+                ),
+            ];
+
+            for (run_id, source, outlives_session_close) in scenarios {
+                behavior_log.lock().unwrap().clear();
+                let staging_before = staging_dirs.lock().unwrap().len();
+
+                let started = rpc
+                    .call(
+                        "run.start",
+                        json!({ "run_id": run_id, "settings": headful_run_settings() }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "start {run_id}: {started}");
+
+                let borrowed_s = rpc
+                    .call(
+                        "run.new_session",
+                        json!({ "run_id": run_id, "source": source }),
+                    )
+                    .await;
+                assert!(
+                    borrowed_s.get("result").is_some(),
+                    "borrowed session {run_id}: {borrowed_s}"
+                );
+                let session_id = borrowed_s["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let page_id = rpc
+                    .call("session.new_page", json!({ "session_id": session_id }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let lent = rpc.call("page.lend", json!({ "page_id": page_id })).await;
+                assert!(lent.get("result").is_some(), "lend {run_id}: {lent}");
+                let mut ws = ws_connect(
+                    lent["result"]["url"].as_str().unwrap(),
+                    Some(lent["result"]["headers"]["Authorization"].as_str().unwrap()),
+                    None,
+                )
+                .await
+                .unwrap();
+                let (targets, _) =
+                    ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+                let tid = targets["result"]["targetInfos"][0]["targetId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                *lent_target_id.lock().unwrap() = Some(tid.clone());
+                let (attached, _) = ws_send_and_recv(
+                    &mut ws,
+                    2,
+                    "Target.attachToTarget",
+                    None,
+                    json!({ "targetId": tid, "flatten": true }),
+                )
+                .await;
+                let cdp_session_id = attached["result"]["sessionId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                // Start slow in-flight D1 that does not finish before session.close or run.finish.
+                let eval = ws_send_and_recv(
+                    &mut ws,
+                    3,
+                    "Runtime.evaluate",
+                    Some(&cdp_session_id),
+                    json!({ "expression": "window.__startSlowD1()" }),
+                )
+                .await;
+                assert!(eval.0.get("result").is_some(), "{run_id} start D1: {}", eval.0);
+
+                // Close the Session while D1 is still in flight.
+                let closed = rpc
+                    .call("session.close", json!({ "session_id": session_id }))
+                    .await;
+                assert!(
+                    closed.get("result").is_some(),
+                    "{run_id} session.close: {closed}"
+                );
+                drop(ws);
+
+                let current_staging = staging_dirs.lock().unwrap()[staging_before..].to_vec();
+                assert_eq!(
+                    current_staging.len(),
+                    1,
+                    "{run_id}: expected one staging dir: {current_staging:?}"
+                );
+                let log_after_session_close = behavior_log.lock().unwrap().clone();
+                if outlives_session_close {
+                    // Run-lived Borrowed browser (`running_browser`) keeps its
+                    // connection and download watcher alive after session.close.
+                    assert_eq!(
+                        log_after_session_close.last().cloned(),
+                        Some(("default".to_owned(), Some(true), None)),
+                        "{run_id}: session.close with slow in-flight D1 must keep eventsEnabled=true while watcher stays alive: {log_after_session_close:?}"
+                    );
+                    assert!(
+                        Path::new(&current_staging[0]).exists(),
+                        "{run_id}: Run-owned download watcher must stay alive after session.close"
+                    );
+                } else {
+                    // Single-Session `cdp_url` closes its WebSocket on session.close
+                    // and must restore (default, false) before disconnecting.
+                    assert_eq!(
+                        log_after_session_close.last().cloned(),
+                        Some(("default".to_owned(), Some(false), None)),
+                        "{run_id}: cdp_url session.close with slow in-flight D1 must restore (default, false) before closing WebSocket: {log_after_session_close:?}"
+                    );
+                }
+
+                // Finishing the Run must drain Run-scoped download watchers
+                // before `pool.stop()` disconnects the Borrowed browser.
+                let finished = rpc.call("run.finish", json!({ "run_id": run_id })).await;
+                assert!(
+                    finished.get("result").is_some(),
+                    "{run_id} run.finish: {finished}"
+                );
+
+                let log_after_finish = behavior_log.lock().unwrap().clone();
+                assert_eq!(
+                    log_after_finish.last().cloned(),
+                    Some(("default".to_owned(), Some(false), None)),
+                    "{run_id}: run.finish after session.close with in-flight D1 must restore (default, false) before disconnecting Borrowed browser: {log_after_finish:?}"
+                );
+                assert!(
+                    !Path::new(&current_staging[0]).exists(),
+                    "{run_id}: staging dir {} must be removed on run end",
+                    current_staging[0]
+                );
+            }
+
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    borrowed_fake.shutdown();
+    fake.shutdown();
+    assert_eq!(
+        staging_dirs.lock().unwrap().len(),
+        2,
+        "expected lent download staging dirs for both Borrowed scenarios"
+    );
+    for dir in staging_dirs.lock().unwrap().iter() {
+        assert!(
+            !Path::new(dir).exists(),
+            "staging dir {dir} must be removed on run end"
+        );
+    }
 }

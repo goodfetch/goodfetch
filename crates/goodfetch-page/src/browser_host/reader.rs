@@ -18,6 +18,7 @@ use goodfetch_engine::response_cache::remote::{
     RemoteCacheScope, handle_remote_request, is_cache_method,
 };
 use goodfetch_engine::response_cache::{Bounds, DomainList, WallAllowance};
+use goodfetch_engine::run_files::DOWNLOAD_STARTED_NOTIFICATION;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::{RUN_TRACE_NOTIFICATION, RunTrace};
 use goodfetch_engine::runs::{
@@ -33,7 +34,9 @@ use goodfetch_protocol::events::EVENTS;
 use goodfetch_protocol::jsonrpc::{
     ErrorObject, ErrorResponse, META, ProtocolFailure, RequestId, Version,
 };
+use goodfetch_protocol::page::CHUNK;
 use goodfetch_protocol::page::dialog::DIALOG_HANDLE;
+use goodfetch_protocol::page::locator_handler::LOCATOR_HANDLER_HANDLE;
 use goodfetch_protocol::page::recovery::SESSION_LOGIN_HANDLE;
 use goodfetch_protocol::page::route::ROUTE_HANDLE;
 use goodfetch_protocol::run::{HumanPause, RunId, RunWarning};
@@ -248,23 +251,14 @@ impl LinkReader {
 
     async fn dispatch_notification(&self, notification: &goodfetch_engine::framing::Call) {
         let method = notification.method();
-        if method == EVENTS
-            && let Some(raw) = notification.params()
-            && let Ok(batch) = serde_json::from_str::<Value>(raw)
-            && let Some(id_val) = batch.get("id")
-            && let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone())
-            && let Some(events) = batch.get("events").and_then(Value::as_array)
-        {
-            let sender = self
-                .calls
-                .lock()
-                .streams
-                .get(&id)
-                .filter(|(generation, _)| *generation == self.generation)
-                .map(|(_, tx)| tx.clone());
-            if let Some(sender) = sender {
-                let _ = sender.send(events.clone()).await;
-            }
+        if method == EVENTS {
+            self.dispatch_events_notification(notification.params())
+                .await;
+        } else if method == CHUNK {
+            self.dispatch_chunk_notification(notification.params())
+                .await;
+        } else if method == DOWNLOAD_STARTED_NOTIFICATION {
+            self.dispatch_download_started(notification.params());
         } else if method == CANCEL
             && let Some(raw) = notification.params()
             && let Ok(CancelParams { id }) = serde_json::from_str::<CancelParams>(raw)
@@ -373,6 +367,114 @@ impl LinkReader {
             link.handle_attach_cut(self.generation, remote_eid, local_eid, notice)
                 .await;
         }
+    }
+
+    async fn dispatch_events_notification(&self, raw: Option<&str>) {
+        let Some(raw) = raw else {
+            return;
+        };
+        let Ok(batch) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let Some(id_val) = batch.get("id") else {
+            return;
+        };
+        let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone()) else {
+            return;
+        };
+        let Some(events) = batch.get("events").and_then(Value::as_array) else {
+            return;
+        };
+        let sender = self
+            .calls
+            .lock()
+            .streams
+            .get(&id)
+            .filter(|(generation, _)| *generation == self.generation)
+            .map(|(_, tx)| tx.clone());
+        if let Some(sender) = sender {
+            let _ = sender.send(events.clone()).await;
+        }
+    }
+
+    async fn dispatch_chunk_notification(&self, raw: Option<&str>) {
+        let Some(raw) = raw else {
+            return;
+        };
+        let Ok(chunk) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let Some(id_val) = chunk.get("id") else {
+            return;
+        };
+        let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone()) else {
+            return;
+        };
+        let Some(data_b64) = chunk.get("data").and_then(Value::as_str) else {
+            return;
+        };
+        let Ok(bytes) = data_encoding::BASE64.decode(data_b64.as_bytes()) else {
+            return;
+        };
+        let sender = self
+            .calls
+            .lock()
+            .chunks
+            .get(&id)
+            .filter(|(generation, _)| *generation == self.generation)
+            .map(|(_, tx)| tx.clone());
+        if let Some(sender) = sender {
+            let _ = sender.send(bytes).await;
+        }
+    }
+
+    fn dispatch_download_started(&self, raw: Option<&str>) {
+        let Some(raw) = raw else {
+            return;
+        };
+        let Ok(entry) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let Some(remote_download_id) = entry
+            .get("download_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(url) = entry.get("url").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let Some(suggested_filename) = entry
+            .get("suggested_filename")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(link) = self.link.upgrade() else {
+            return;
+        };
+        // Reject unready, offline, shutting-down, or stale-generation frames
+        // before locking `remote.state` (drop `link.calls` first so lock order
+        // stays `remote.state -> link.calls`, never reverse). Omit
+        // `tracker.is_closed()` so teardown-window frames during
+        // `finish_and_close` still register and drain cleanly.
+        let ready = !link.shutdown.is_cancelled()
+            && !link.tracker.is_offline()
+            && link.calls.lock().is_generation_ready(self.generation);
+        if !ready {
+            return;
+        }
+        let remote_page_id = entry.get("page_id").and_then(Value::as_str);
+        let _ = self.remote.start_download_replication(
+            &link,
+            self.generation,
+            remote_download_id,
+            remote_page_id,
+            url,
+            suggested_filename,
+        );
     }
 
     fn handle_mirrored_pause_started(&self, entry: &Value) {
@@ -636,6 +738,8 @@ fn handler_request_for_method(
         Some(&ROUTE_HANDLE)
     } else if method == DIALOG_HANDLE.name {
         Some(&DIALOG_HANDLE)
+    } else if method == LOCATOR_HANDLER_HANDLE.name {
+        Some(&LOCATOR_HANDLER_HANDLE)
     } else if method == SESSION_LOGIN_HANDLE.name {
         Some(&SESSION_LOGIN_HANDLE)
     } else {

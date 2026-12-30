@@ -84,6 +84,25 @@ pub(crate) fn install_walker(
     }
 }
 
+/// How the isolated page-function walker handles its passive `MutationObserver`
+/// flag for one invocation (ADR 0121).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkerDomMode {
+    /// Plain evaluation: neither bails on prior DOM mutations nor clears them.
+    Plain = 0,
+    /// Locator evaluation whose closed-shadow cache was not freshly probed:
+    /// bail before invoking the user callback if DOM mutations occurred.
+    BailIfMutated = 1,
+    /// Locator evaluation immediately after a closed-shadow sync: clear prior
+    /// DOM mutations before invoking the user callback once.
+    AfterSync = 2,
+}
+
+#[derive(Serialize)]
+struct ModeArgument {
+    value: u8,
+}
+
 /// Borrowed `Runtime.callFunctionOn` params that invoke a prepared page
 /// function on the context's installed walker handle (`objectId`).
 #[derive(Serialize)]
@@ -91,6 +110,8 @@ pub(crate) fn install_walker(
 pub(crate) struct HandleCall<'a> {
     function_declaration: &'a str,
     object_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<[ModeArgument; 1]>,
     silent: bool,
     return_by_value: bool,
     await_promise: bool,
@@ -104,10 +125,21 @@ impl Command for HandleCall<'_> {
 /// The command that runs `function_declaration` with `this` bound to the
 /// installed walker handle `object_id`, awaiting its promise and returning
 /// the walked JSON value.
-pub(crate) fn call_walker<'a>(object_id: &'a str, function_declaration: &'a str) -> HandleCall<'a> {
+pub(crate) fn call_walker<'a>(
+    object_id: &'a str,
+    function_declaration: &'a str,
+    dom_mode: WalkerDomMode,
+) -> HandleCall<'a> {
+    let arguments = match dom_mode {
+        WalkerDomMode::Plain => None,
+        WalkerDomMode::BailIfMutated | WalkerDomMode::AfterSync => Some([ModeArgument {
+            value: dom_mode as u8,
+        }]),
+    };
     HandleCall {
         function_declaration,
         object_id,
+        arguments,
         silent: true,
         return_by_value: true,
         await_promise: true,

@@ -18,6 +18,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::{Progress, ReportWarnings, RunKeys, RunParts, RunSendWindow};
+use goodfetch_protocol::site_preferences::{Purpose, SITE_PREFERENCES_PURPOSE};
 
 /// A live Run, as the page crate holds it: no method of its own reaches a
 /// power, each field is the power's value (ADR 0145).
@@ -55,6 +56,9 @@ pub struct BrowserRun {
     pub walls: crate::wall_state::RunWalls,
     /// Canonical per-navigation C4 Provenance ledger (ADR 0140 Q4; spec #4751).
     pub navigation_provenance: crate::navigation_provenance::NavigationProvenance,
+    /// The Run's declared `site_preferences.purpose`, read once from resolved
+    /// settings at Run start (ADR 0016, ADR 0140).
+    pub purpose: Purpose,
     /// The engine's context: its sandbox probe, its Audit log, its
     /// known-certificates store and where its listeners record refusals.
     pub engine: EngineContext,
@@ -64,6 +68,13 @@ impl BrowserRun {
     /// The page crate's record of the Run whose `parts` the registry handed
     /// out, reading the engine's `engine`.
     pub fn of(parts: &RunParts, engine: &EngineContext) -> Arc<Self> {
+        let purpose = parts
+            .identity
+            .settings()
+            .and_then(|settings| {
+                Purpose::named(settings.resolved().get::<&str>(&SITE_PREFERENCES_PURPOSE))
+            })
+            .unwrap_or_default();
         Arc::new(Self {
             identity: parts.identity.clone(),
             state: parts.state.clone(),
@@ -81,7 +92,33 @@ impl BrowserRun {
             plugins: Arc::clone(&parts.plugins),
             walls: crate::wall_state::RunWalls::default(),
             navigation_provenance: crate::navigation_provenance::NavigationProvenance::new(),
+            purpose,
             engine: engine.clone(),
+        })
+    }
+
+    /// Returns a handle to this live Run sharing `walls` across every Session
+    /// opened for the Run (ADR 0052).
+    pub(crate) fn with_walls(&self, walls: crate::wall_state::RunWalls) -> Arc<Self> {
+        Arc::new(Self {
+            identity: self.identity.clone(),
+            state: self.state.clone(),
+            charging: self.charging.clone(),
+            keys: self.keys.clone(),
+            warnings: self.warnings.clone(),
+            governor: self.governor.clone(),
+            entropy: self.entropy.clone(),
+            politeness: self.politeness.clone(),
+            own_robots_txt: self.own_robots_txt.clone(),
+            files: self.files.clone(),
+            trace: self.trace.clone(),
+            progress: self.progress.clone(),
+            send_window: self.send_window.clone(),
+            plugins: Arc::clone(&self.plugins),
+            walls,
+            navigation_provenance: self.navigation_provenance.clone(),
+            purpose: self.purpose,
+            engine: self.engine.clone(),
         })
     }
 }

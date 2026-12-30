@@ -16,7 +16,7 @@
 //!    raises `challenge_unsolved` with `block_cause`, `url`, `status` and
 //!    `steps` when the ladder ends without passing.
 
-use std::sync::Arc;
+mod cancel_trace;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
@@ -24,9 +24,7 @@ use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, DEADLINE_EXCEEDED, 
 use goodfetch_protocol::page::challenge::{ChallengeStep, ChallengeStepOutcome};
 use goodfetch_protocol::page::pause::{HUMAN_PAUSE_DECLINED, PagePauseParams};
 use goodfetch_protocol::page::waits::LoadState;
-use goodfetch_protocol::page::{
-    Navigated, PAGE_CRASHED, PageId, PageResponse, SessionId, WaitUntil,
-};
+use goodfetch_protocol::page::{Navigated, PAGE_CRASHED, PageId, PageResponse, WaitUntil};
 use goodfetch_protocol::run::{EngineStep, PauseOrigin};
 
 use super::arrival;
@@ -34,18 +32,19 @@ use super::blocked;
 use super::blocking_off::ChallengeRetryResult;
 use super::{ConsentObserved, Pages};
 use crate::blocks::Block;
-use crate::browser_run::BrowserRun;
-use crate::cdp::driver::{Arrived, ArrivedDocument};
+use crate::cdp::driver::Arrived;
 use crate::challenge_ladder::{
     BoundedWindow, ChallengeLadder, ChallengeTimeouts, LadderEvent, LadderState, PresentSteps,
+    deferred_learned_step, effective_learned_step, learned_step, record_learned_step,
     resolve_human_pause_present,
 };
-use crate::interception::Lists;
+use crate::interception::{ListBlockedRequest, Lists};
 use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination};
 use crate::recovery;
 use crate::sessions::{OpenPage, PageEvent};
 use crate::trace;
+use cancel_trace::CancelTrace;
 
 /// The challenged document that triggered the Challenge ladder.
 pub(super) struct ChallengeInitial {
@@ -53,82 +52,10 @@ pub(super) struct ChallengeInitial {
     pub(super) response: PageResponse,
     /// Its Block classification (`BlockCause::Challenge` or `BlockCause::Captcha`).
     pub(super) block: Block,
-    /// Whether Filter lists blocked any request during its navigation.
-    pub(super) touched: bool,
-}
-
-/// Records a `cancelled` step in the Run trace if the ladder future is dropped
-/// by `$/cancel` before completing.
-struct CancelTrace {
-    run: Arc<BrowserRun>,
-    page_id: PageId,
-    session_id: SessionId,
-    url: String,
-    status: u16,
-    block_cause: String,
-    step: ChallengeStep,
-    finished: bool,
-}
-
-impl CancelTrace {
-    fn new(page: &OpenPage, page_id: &PageId, ladder: &ChallengeLadder) -> Self {
-        Self {
-            run: Arc::clone(&page.run),
-            page_id: page_id.clone(),
-            session_id: page.session.clone(),
-            url: ladder.url().to_owned(),
-            status: ladder.status(),
-            block_cause: ladder.block_cause().as_str().to_owned(),
-            step: ChallengeStep::FilterRetry,
-            finished: false,
-        }
-    }
-
-    fn set_step(&mut self, step: ChallengeStep, ladder: &ChallengeLadder) {
-        self.step = step;
-        ladder.url().clone_into(&mut self.url);
-        self.status = ladder.status();
-        ladder
-            .block_cause()
-            .as_str()
-            .clone_into(&mut self.block_cause);
-    }
-
-    fn finish(&mut self) {
-        self.finished = true;
-    }
-}
-
-impl Drop for CancelTrace {
-    fn drop(&mut self) {
-        if self.finished || !self.run.trace.logs_provenance() {
-            return;
-        }
-        let page_id = self.page_id.clone();
-        let session_id = self.session_id.clone();
-        let url = self.url.clone();
-        let status = self.status;
-        let block_cause = self.block_cause.clone();
-        let step = self.step;
-        let trace = self.run.trace.clone();
-        self.run.identity.spawn(async move {
-            trace::provenance_with(&trace, || {
-                serde_json::json!({
-                    "action": crate::challenge_ladder::TRACE_ACTION,
-                    "page_id": page_id,
-                    "session_id": session_id,
-                    "url": url,
-                    "status": status,
-                    "block_cause": block_cause,
-                    "state": LadderState::Cancelled.as_str(),
-                    "step": step.as_str(),
-                    "outcome": ChallengeStepOutcome::Cancelled.as_str(),
-                    "reason": "call_cancelled",
-                })
-            })
-            .await;
-        });
-    }
+    /// Requests of this document that Filter lists blocked in memory, read
+    /// alongside `recovery`'s composed detection read (ADR 0047, ADR 0140 C4/C5;
+    /// ticket #1065). Non-empty iff Filter lists touched the challenge.
+    pub(super) blocked_requests: Vec<ListBlockedRequest>,
 }
 
 fn load_state_for(wait_until: WaitUntil) -> LoadState {
@@ -138,12 +65,24 @@ fn load_state_for(wait_until: WaitUntil) -> LoadState {
     }
 }
 
+/// Wait condition used for ADR 0047's Filter-list retry in `run_filter_retry`:
+/// upgrades `WaitUntil::Commit` to `WaitUntil::DomContentLoaded` (matching
+/// [`load_state_for`]) so `wait_until: commit` callers let unblocked challenge
+/// scripts parse, run, and trigger script-driven reloads before re-judging.
+fn retry_wait_until(wait_until: WaitUntil) -> WaitUntil {
+    match wait_until {
+        WaitUntil::Commit | WaitUntil::DomContentLoaded => WaitUntil::DomContentLoaded,
+        WaitUntil::Load => WaitUntil::Load,
+    }
+}
+
 /// Target navigation and initial challenge metadata for [`Pages::run_filter_retry`].
 struct FilterRetryTarget<'a> {
     destination: Destination<'a>,
     wait_until: WaitUntil,
     initial_url: &'a str,
     block: &'a Block,
+    blocked_requests: &'a [ListBlockedRequest],
 }
 
 /// Mutable Challenge ladder tracking references threaded across ladder steps.
@@ -167,6 +106,87 @@ struct LadderNavTarget<'a> {
     wait_until: WaitUntil,
 }
 
+/// Records a step outcome, applies `event` to `ladder`, and logs the
+/// Provenance entry.
+async fn record_step(
+    page_id: &PageId,
+    page: &OpenPage,
+    ladder: &mut ChallengeLadder,
+    step: ChallengeStep,
+    outcome: ChallengeStepOutcome,
+    reason: &str,
+    event: LadderEvent,
+) -> Result<(), CallError> {
+    let record = ladder.record_step(step, outcome, reason);
+    let _ = ladder.apply(event)?;
+    trace::provenance_with(&page.run.trace, || {
+        ladder.trace_entry(page_id, &page.session, &record)
+    })
+    .await;
+    Ok(())
+}
+
+/// Records an uncleared `FilterRetry` outcome and advances `ladder`.
+async fn end_filter_retry(
+    page_id: &PageId,
+    page: &OpenPage,
+    ladder: &mut ChallengeLadder,
+    reason: &str,
+) -> Result<(), CallError> {
+    record_step(
+        page_id,
+        page,
+        ladder,
+        ChallengeStep::FilterRetry,
+        ChallengeStepOutcome::NotCleared,
+        reason,
+        LadderEvent::FilterRetryEnded,
+    )
+    .await
+}
+
+/// Records an uncleared `HumanPause` outcome and advances `ladder`.
+async fn end_human_pause(
+    page_id: &PageId,
+    page: &OpenPage,
+    ladder: &mut ChallengeLadder,
+    reason: &str,
+) -> Result<(), CallError> {
+    record_step(
+        page_id,
+        page,
+        ladder,
+        ChallengeStep::HumanPause,
+        ChallengeStepOutcome::NotCleared,
+        reason,
+        LadderEvent::HumanPauseEnded,
+    )
+    .await
+}
+
+/// Records `skipped` as skipped with `"learned_step_absent"` when `ladder`
+/// ended `Unsolved` because the learned clearing step is absent on this Session.
+async fn record_skipped_learned_step(
+    page_id: &PageId,
+    page: &OpenPage,
+    ladder: &mut ChallengeLadder,
+    skipped: Option<ChallengeStep>,
+) {
+    if ladder.state() == LadderState::Unsolved
+        && let Some(skipped) = skipped
+    {
+        let record = ladder.record_step(
+            skipped,
+            ChallengeStepOutcome::Skipped,
+            "learned_step_absent",
+        );
+        trace::provenance_with(&page.run.trace, || {
+            ladder.trace_entry(page_id, &page.session, &record)
+        })
+        .await;
+    }
+}
+
 /// Event stream and call form context for [`Pages::run_human_pause`].
 #[derive(Clone, Copy)]
 struct HumanPauseContext<'a> {
@@ -175,9 +195,20 @@ struct HumanPauseContext<'a> {
 }
 
 impl Pages {
-    /// Constructs a [`ChallengeLadder`] configured from the Session's and Run's
-    /// settings for `initial` on `page`.
-    fn new_challenge_ladder(&self, page: &OpenPage, initial: &ChallengeInitial) -> ChallengeLadder {
+    /// Loads any per-domain learned clearing step from run state, constructs
+    /// the [`ChallengeLadder`] for `initial` on `page`, and records a skipped
+    /// step when the learned step is absent for this Session (#1071).
+    async fn start_challenge_ladder(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        initial: &ChallengeInitial,
+    ) -> (Option<String>, ChallengeLadder) {
+        let domain = crate::interception::domain_key(&initial.response.url);
+        let learned = match domain.as_deref() {
+            Some(key) => learned_step(&page.run.state, key).await,
+            None => None,
+        };
         let session_own = self
             .sessions
             .own_settings(&page.session)
@@ -193,14 +224,30 @@ impl Pages {
             ),
             ..PresentSteps::default()
         };
-        ChallengeLadder::new(
+        let filter_retry_needed = !initial.blocked_requests.is_empty()
+            && page.owner.filter_lists_for(&initial.response.url) == Lists::On;
+        let effective_learned = effective_learned_step(learned, filter_retry_needed);
+        let learned_after_detected = deferred_learned_step(learned, filter_retry_needed);
+        let mut ladder = ChallengeLadder::new_starting_at(
             initial.block.cause.clone(),
             initial.response.url.clone(),
             initial.response.status,
             present,
             timeouts,
             page.clock,
+            effective_learned,
         )
+        .with_learned_after_detected(learned_after_detected);
+        record_skipped_learned_step(page_id, page, &mut ladder, effective_learned).await;
+        (domain, ladder)
+    }
+
+    /// Persists `step` as the learned clearing step for `domain` in this Run's
+    /// run state (ADRs 0004 and 0035; #1071).
+    async fn learn_clearing_step(page: &OpenPage, domain: Option<&str>, step: ChallengeStep) {
+        if let Some(key) = domain {
+            record_learned_step(&page.run.state, key, step).await;
+        }
     }
 
     /// Runs the Challenge ladder for `initial` on `page_id`, returning the
@@ -230,37 +277,45 @@ impl Pages {
         };
         let _excluded_wait = page.driver.begin_excluded_wait(&initial.response.url);
 
-        let mut ladder = self.new_challenge_ladder(page, &initial);
+        let (domain, mut ladder) = self.start_challenge_ladder(page_id, page, &initial).await;
         let mut cancel_trace = CancelTrace::new(page, page_id, &ladder);
-
         let initial_url = initial.response.url;
         let mut seen_loader = PageEvents::loader_of(&initial.response.request_id).to_owned();
 
         // Step 1 (`detected`): ADR 0047 Filter-list retry when lists blocked a request.
-        if initial.touched && page.owner.filter_lists_for(&initial_url) == Lists::On {
-            if let Some(cleared) = Box::pin(self.run_filter_retry(
-                page_id,
-                page,
-                FilterRetryTarget {
-                    destination,
-                    wait_until,
-                    initial_url: &initial_url,
-                    block: &initial.block,
-                },
-                events,
-                LadderStateRefs {
-                    ladder: &mut ladder,
-                    seen_loader: &mut seen_loader,
-                    cancel_trace: &mut cancel_trace,
-                },
-            ))
-            .await?
+        if ladder.state() == LadderState::Detected {
+            if !initial.blocked_requests.is_empty()
+                && page.owner.filter_lists_for(&initial_url) == Lists::On
             {
-                cancel_trace.finish();
-                return Ok(cleared);
+                if let Some(cleared) = Box::pin(self.run_filter_retry(
+                    page_id,
+                    page,
+                    FilterRetryTarget {
+                        destination,
+                        wait_until,
+                        initial_url: &initial_url,
+                        block: &initial.block,
+                        blocked_requests: &initial.blocked_requests,
+                    },
+                    events,
+                    LadderStateRefs {
+                        ladder: &mut ladder,
+                        seen_loader: &mut seen_loader,
+                        cancel_trace: &mut cancel_trace,
+                    },
+                ))
+                .await?
+                {
+                    cancel_trace.finish();
+                    Self::learn_clearing_step(page, domain.as_deref(), ChallengeStep::FilterRetry)
+                        .await;
+                    return Ok(cleared);
+                }
+            } else {
+                let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
             }
-        } else {
-            let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
+            let skipped = ladder.learned_after_detected();
+            record_skipped_learned_step(page_id, page, &mut ladder, skipped).await;
         }
 
         // Step 2 (`waiting`): timed wait for an invisible challenge to clear
@@ -280,6 +335,7 @@ impl Pages {
                 .await?;
             if let Some(passed) = outcome {
                 cancel_trace.finish();
+                Self::learn_clearing_step(page, domain.as_deref(), ChallengeStep::TimedWait).await;
                 return Ok(passed);
             }
         }
@@ -304,6 +360,7 @@ impl Pages {
                 .await?
             {
                 cancel_trace.finish();
+                Self::learn_clearing_step(page, domain.as_deref(), ChallengeStep::HumanPause).await;
                 return Ok(passed);
             }
         }
@@ -333,6 +390,7 @@ impl Pages {
             wait_until,
             initial_url,
             block,
+            blocked_requests,
         } = target;
         let LadderStateRefs {
             ladder,
@@ -374,10 +432,11 @@ impl Pages {
                 page,
                 super::blocking_off::RetryTarget {
                     destination,
-                    wait_until,
+                    wait_until: retry_wait_until(wait_until),
                 },
                 initial_url,
                 block,
+                blocked_requests,
                 events,
             ) => result,
         };
@@ -386,16 +445,16 @@ impl Pages {
                 response,
                 consent_observed,
             }) => {
-                let record = ladder.record_step(
+                record_step(
+                    page_id,
+                    page,
+                    ladder,
                     ChallengeStep::FilterRetry,
                     ChallengeStepOutcome::Passed,
                     "filter_retry_cleared",
-                );
-                let _ = ladder.apply(LadderEvent::FilterRetryCleared)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                    LadderEvent::FilterRetryCleared,
+                )
+                .await?;
                 Ok(Some((
                     Navigated {
                         response: Some(response),
@@ -432,42 +491,15 @@ impl Pages {
                 } else {
                     "filter_retry_ended".to_owned()
                 };
-                let record = ladder.record_step(
-                    ChallengeStep::FilterRetry,
-                    ChallengeStepOutcome::NotCleared,
-                    reason,
-                );
-                let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                end_filter_retry(page_id, page, ladder, &reason).await?;
                 Ok(None)
             }
             Ok(ChallengeRetryResult::NoDocument) => {
-                let record = ladder.record_step(
-                    ChallengeStep::FilterRetry,
-                    ChallengeStepOutcome::NotCleared,
-                    "no_document",
-                );
-                let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                end_filter_retry(page_id, page, ladder, "no_document").await?;
                 Ok(None)
             }
             Err(error) => {
-                let record = ladder.record_step(
-                    ChallengeStep::FilterRetry,
-                    ChallengeStepOutcome::NotCleared,
-                    error.code(),
-                );
-                let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                end_filter_retry(page_id, page, ladder, error.code()).await?;
                 Ok(None)
             }
         }
@@ -610,16 +642,16 @@ impl Pages {
         }
         let judged = recovery::judge_with_read(&judging, &new_response, read).await;
         if judged.is_ok() {
-            let record = ladder.record_step(
+            record_step(
+                page_id,
+                page,
+                ladder,
                 ChallengeStep::TimedWait,
                 ChallengeStepOutcome::Passed,
                 "page_check_passed",
-            );
-            let _ = ladder.apply(LadderEvent::PageCheckPassed)?;
-            trace::provenance_with(&page.run.trace, || {
-                ladder.trace_entry(page_id, &page.session, &record)
-            })
-            .await;
+                LadderEvent::PageCheckPassed,
+            )
+            .await?;
             return Ok(Some((
                 Navigated {
                     response: Some(new_response),
@@ -643,17 +675,16 @@ impl Pages {
             BoundedWindow::Step(_) => (LadderEvent::WaitEnded, "timeout.challenge_wait"),
             BoundedWindow::Ladder(_) => (LadderEvent::LadderDeadline, "timeout.challenge"),
         };
-        let record = ladder.record_step(
+        record_step(
+            page_id,
+            page,
+            ladder,
             ChallengeStep::TimedWait,
             ChallengeStepOutcome::TimedOut,
             reason,
-        );
-        let _ = ladder.apply(event)?;
-        trace::provenance_with(&page.run.trace, || {
-            ladder.trace_entry(page_id, &page.session, &record)
-        })
-        .await;
-        Ok(())
+            event,
+        )
+        .await
     }
 
     /// Runs step 6 (`human_paused`): raises a Human pause shown in "Needs you"
@@ -694,29 +725,20 @@ impl Pages {
                     .await
             }
             Err(error) if error.code() == DEADLINE_EXCEEDED.name => {
-                let record = ladder.record_step(
+                record_step(
+                    page_id,
+                    page,
+                    ladder,
                     ChallengeStep::HumanPause,
                     ChallengeStepOutcome::TimedOut,
                     "timeout.human_pause",
-                );
-                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                    LadderEvent::HumanPauseEnded,
+                )
+                .await?;
                 Ok(None)
             }
             Err(error) if error.code() == HUMAN_PAUSE_DECLINED.name => {
-                let record = ladder.record_step(
-                    ChallengeStep::HumanPause,
-                    ChallengeStepOutcome::NotCleared,
-                    HUMAN_PAUSE_DECLINED.name,
-                );
-                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                end_human_pause(page_id, page, ladder, HUMAN_PAUSE_DECLINED.name).await?;
                 Ok(None)
             }
             Err(error) => Err(Self::cancel_step(
@@ -812,47 +834,36 @@ impl Pages {
                         .await);
                     }
                     Err(error) => {
-                        let record = ladder.record_step(
-                            ChallengeStep::HumanPause,
-                            ChallengeStepOutcome::NotCleared,
-                            error.code(),
-                        );
-                        let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                        trace::provenance_with(&page.run.trace, || {
-                            ladder.trace_entry(page_id, &page.session, &record)
-                        })
-                        .await;
+                        end_human_pause(page_id, page, ladder, error.code()).await?;
                         return Ok(None);
                     }
                 };
                 let arrived_doc = match events {
                     Some(events) => {
-                        arrival::arrived(page.run.identity.id(), page_id, arrived, events).await
+                        arrival::arrived(
+                            page.run.identity.id(),
+                            page_id,
+                            &page.driver,
+                            arrived,
+                            events,
+                        )
+                        .await
                     }
                     None => match arrived {
                         Arrived::Document(doc) => doc.map(|doc| *doc),
                         Arrived::Download { .. } => None,
                     },
                 };
-                let Some(ArrivedDocument { response, loader }) = arrived_doc else {
-                    let record = ladder.record_step(
-                        ChallengeStep::HumanPause,
-                        ChallengeStepOutcome::NotCleared,
-                        "no_document",
-                    );
-                    let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                    trace::provenance_with(&page.run.trace, || {
-                        ladder.trace_entry(page_id, &page.session, &record)
-                    })
-                    .await;
+                let Some(doc) = arrived_doc else {
+                    end_human_pause(page_id, page, ladder, "no_document").await?;
                     return Ok(None);
                 };
-                page.owner.mark_document_judged(&response.request_id);
+                page.owner.mark_document_judged(&doc.response.request_id);
                 let received = page
                     .owner
-                    .response_answered_at(&response.request_id)
+                    .response_answered_at(&doc.response.request_id)
                     .unwrap_or_else(|| page.clock.wall());
-                (response, loader, received, read_encoding)
+                (doc.response, doc.loader, received, read_encoding)
             };
 
         super::record_navigation_observation(
@@ -887,18 +898,9 @@ impl Pages {
         };
         if let Some(new_block) = block {
             if new_block.checks_the_browser() {
-                let cause_name = new_block.cause.as_str().to_owned();
+                let reason = format!("still_{}", new_block.cause.as_str());
                 ladder.update_document(new_block.cause, response.url.clone(), response.status);
-                let record = ladder.record_step(
-                    ChallengeStep::HumanPause,
-                    ChallengeStepOutcome::NotCleared,
-                    format!("still_{cause_name}"),
-                );
-                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                end_human_pause(page_id, page, ladder, &reason).await?;
                 return Ok(None);
             }
             cancel_trace.finish();
@@ -908,16 +910,16 @@ impl Pages {
 
         match recovery::judge_with_read(&judging, &response, read).await {
             Ok(()) => {
-                let record = ladder.record_step(
+                record_step(
+                    page_id,
+                    page,
+                    ladder,
                     ChallengeStep::HumanPause,
                     ChallengeStepOutcome::Passed,
                     "page_check_passed",
-                );
-                let _ = ladder.apply(LadderEvent::PageCheckPassed)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                    LadderEvent::PageCheckPassed,
+                )
+                .await?;
                 Ok(Some((
                     Navigated {
                         response: Some(response),
@@ -926,16 +928,8 @@ impl Pages {
                 )))
             }
             Err(error) => {
-                let record = ladder.record_step(
-                    ChallengeStep::HumanPause,
-                    ChallengeStepOutcome::NotCleared,
-                    format!("page_check_{}", error.code()),
-                );
-                let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance_with(&page.run.trace, || {
-                    ladder.trace_entry(page_id, &page.session, &record)
-                })
-                .await;
+                let reason = format!("page_check_{}", error.code());
+                end_human_pause(page_id, page, ladder, &reason).await?;
                 Ok(None)
             }
         }
@@ -945,4 +939,24 @@ impl Pages {
 fn is_fatal_lifecycle_error(error: &CallError) -> bool {
     let code = error.code();
     code == CALL_CANCELLED.name || code == PAGE_CRASHED.name || code == CLOSED.name
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::page::WaitUntil;
+
+    use super::retry_wait_until;
+
+    #[test]
+    fn retry_wait_until_upgrades_commit_to_dom_content_loaded_and_preserves_stronger_waits() {
+        assert_eq!(
+            retry_wait_until(WaitUntil::Commit),
+            WaitUntil::DomContentLoaded
+        );
+        assert_eq!(
+            retry_wait_until(WaitUntil::DomContentLoaded),
+            WaitUntil::DomContentLoaded
+        );
+        assert_eq!(retry_wait_until(WaitUntil::Load), WaitUntil::Load);
+    }
 }

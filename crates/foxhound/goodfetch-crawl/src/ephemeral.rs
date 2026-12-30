@@ -232,6 +232,7 @@ pub(crate) async fn prepare_ephemeral_setup(
     let dataset_list: Vec<_> = datasets_map.values().cloned().collect();
     let crate::preflight::ValidatedPreflight {
         label_settings,
+        label_pools,
         labels: declared_labels,
         datasets,
         invariants,
@@ -252,6 +253,16 @@ pub(crate) async fn prepare_ephemeral_setup(
 
     let run_tier = FetchTiers::run_tier(settings.resolved());
     let (effective_tier, choice) = resolve_tier(&label_settings, label, run_tier, requested_tier)?;
+    if effective_tier == FetchTier::LightBrowser
+        && let Some(login_key) =
+            crate::servable::label_login_key(settings.resolved(), &label_pools, label)
+    {
+        return Err(goodfetch_fetch_tier::forced_light_on_login_pool(
+            SettingsLayer::Run,
+            Some(label),
+            login_key,
+        ));
+    }
 
     Ok(EphemeralSetup {
         parsed_url,

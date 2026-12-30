@@ -6886,12 +6886,7 @@ impl Registry {
             &warnings,
         );
         let governor = self.setup.governor.join_run(share, folder.to_owned());
-        let files = RunFiles::new(
-            identity.clone(),
-            self.setup.governor.clone(),
-            args.state.clone(),
-            self.setup.masks.clone(),
-        );
+        let files = self.build_run_files(&identity, &args.state);
         let plugins = self.plugins(RunPluginsArgs {
             secrets: keys.secrets(),
             identity: &identity,
@@ -6928,6 +6923,26 @@ impl Registry {
             engine: self.setup.engine.clone(),
         };
         (run, let_finish)
+    }
+
+    /// Builds a live Run's [`RunFiles`] with optional Browser-host mirroring.
+    fn build_run_files(&self, identity: &RunIdentity, state: &RunState) -> RunFiles {
+        let mirror =
+            self.setup
+                .trace_mirror
+                .clone()
+                .map(|mirror| -> crate::run_files::DownloadMirror {
+                    Arc::new(move |method, payload| {
+                        mirror.send_notification_reliable(method, payload);
+                    })
+                });
+        RunFiles::new(
+            identity.clone(),
+            self.setup.governor.clone(),
+            state.clone(),
+            self.setup.masks.clone(),
+            mirror,
+        )
     }
 
     /// Builds a live Run's finish trigger, [`RunEnd`], and [`RunSendWindow`].

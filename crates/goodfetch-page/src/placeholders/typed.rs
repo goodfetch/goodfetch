@@ -147,6 +147,14 @@ impl BoundSecret {
         })
     }
 
+    /// The Secret placeholder name (without `%…%` delimiters) bound here.
+    pub(crate) fn placeholder(&self) -> &str {
+        match &self.target {
+            SecretTarget::Reference(bound) => &bound.placeholder,
+            SecretTarget::CodeSource { placeholder, .. } => placeholder,
+        }
+    }
+
     /// Checks whether the target frame at `frame_url` on `page` may receive
     /// this Secret, before resolving its value: refuses with
     /// `secret_input_refused` when other code may read `page` or when

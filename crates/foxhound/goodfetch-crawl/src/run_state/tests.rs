@@ -71,7 +71,16 @@ const SAMPLING: Sampling = Sampling {
 /// The plan of the request of the Label `static` at `/products/{page}`.
 fn plan(learned: &mut Learned, page: u32) -> AttemptPlan {
     let url = format!("http://tiers.test/products/{page}");
-    learned.serve("static", KEY, &url, (HttpFrom::Browser, NOW))
+    learned.serve(
+        "static",
+        KEY,
+        &url,
+        crate::tier_choice::ServeAttempt {
+            http_from: HttpFrom::Browser,
+            holds_login: false,
+            now: NOW,
+        },
+    )
 }
 
 /// The tier that plan is on, `None` for a sample.
@@ -393,9 +402,16 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
             let mut choices = TierChoices::default().sampled_as(SAMPLING);
             for page in 1..=3 {
                 let url = format!("http://tiers.test/products/{page}");
-                let (AttemptPlan::Sample(sampled), _) =
-                    choices.serve_attempt("static", KEY, &url, HttpFrom::Browser, NOW)
-                else {
+                let (AttemptPlan::Sample(sampled), _) = choices.serve_attempt(
+                    "static",
+                    KEY,
+                    &url,
+                    crate::tier_choice::ServeAttempt {
+                        http_from: HttpFrom::Browser,
+                        holds_login: false,
+                        now: NOW,
+                    },
+                ) else {
                     panic!("expected sample for page {page}");
                 };
                 choices.classify(&sampled, Weighed::Matched, false, NOW);

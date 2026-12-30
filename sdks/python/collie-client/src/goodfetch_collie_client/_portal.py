@@ -14,7 +14,7 @@ import threading
 from collections.abc import Awaitable
 from contextvars import Context, ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import anyio
 from anyio.from_thread import BlockingPortal
@@ -176,6 +176,46 @@ def start_private_portal(
     return thread, holder[0]
 
 
+class _Unset:
+    """Sentinel for an armed call whose result has not been collected yet."""
+
+
+_UNSET = _Unset()
+
+
+class ArmedCall(Generic[_T]):
+    """An already-armed call running on a `PrivateLoop`, awaited or cancelled later."""
+
+    def __init__(
+        self,
+        await_result: Callable[[], _T],
+        cancel: Callable[[], None],
+    ) -> None:
+        """Takes the await and cancel callbacks; a program never constructs one."""
+        self._await_result = await_result
+        self._cancel = cancel
+        self._value: _T | _Unset = _UNSET
+        self._error: BaseException | None = None
+
+    def wait(self) -> _T:
+        """Waits for the armed call to finish and returns its result; idempotent."""
+        if self._error is not None:
+            raise self._error
+        if not isinstance(self._value, _Unset):
+            return self._value
+        try:
+            value = self._await_result()
+        except BaseException as error:
+            self._error = error
+            raise
+        self._value = value
+        return value
+
+    def cancel(self) -> None:
+        """Cancels the armed call if it has not already settled."""
+        self._cancel()
+
+
 class PrivateLoop:
     """An event loop on a daemon thread of its own."""
 
@@ -253,15 +293,122 @@ class PrivateLoop:
                 future = self._portal.start_task_soon(kept)
             except RuntimeError as stopped:
                 raise LoopStopped from stopped
-            while not future.done():
-                concurrent.futures.wait((future,), timeout=WAIT_STEP_SECONDS)
-            result = future.result()
+            return self._await_future(future, interruption)
+        except LoopStopped:
+            raise
+        except BaseException:
+            if future is None:
+                self._interrupt(None, interruption)
+            raise
+
+    def start_armed(
+        self,
+        function: Callable[[Callable[[], None]], Awaitable[_T]],
+    ) -> ArmedCall[_T]:
+        """Starts `function(on_armed)` on the loop and blocks until `on_armed` fires.
+
+        Used by sync `expect_*` context managers (ADRs 0080 and 0081): the
+        arming request is written to the wire before this method returns,
+        while the task keeps waiting for the engine's answer on the private
+        loop until `ArmedCall.wait()` or `ArmedCall.cancel()`.
+
+        Raises:
+            LoopStopped: The loop has stopped, so its Connection is closed.
+            ConnectionForkedError: Another process made the call.
+            Exception: Any error raised before `on_armed` fired.
+            BaseGoodfetchError: Any error outside `Exception` raised before
+                `on_armed` fired.
+        """
+        self._opener.ensure_current()
+        interruption = Interruption()
+        armed = threading.Event()
+        dispatched = False
+
+        def mark_armed() -> None:
+            nonlocal dispatched
+            dispatched = True
+            armed.set()
+
+        pending: Callable[[Callable[[], None]], Awaitable[_T]] | None = function
+
+        async def kept() -> _T | _Raised | _Cancelled:
+            nonlocal pending
+            target = pending
+            pending = None
+            if target is None:
+                message = "invariant: PrivateLoop.start_armed's task runs once"
+                raise RuntimeError(message)
+            try:
+                with anyio.CancelScope() as scope:
+                    unheard = interruption.add(scope.cancel)
+                    try:
+                        if scope.cancel_called:
+                            return _CANCELLED
+                        interruption.govern()
+                        group = _bound_group.get()
+                        try:
+                            fn = target
+                            target = None
+                            awaitable = (
+                                fn(mark_armed)
+                                if group is None
+                                else group.run(lambda: fn(mark_armed))
+                            )
+                            outcome = await awaitable
+                            del awaitable
+                            return outcome
+                        except BaseGoodfetchError as error:
+                            if isinstance(error, Exception):
+                                raise
+                            return _Raised(error)
+                    finally:
+                        unheard()
+                return _CANCELLED
+            finally:
+                armed.set()
+
+        future: concurrent.futures.Future[_T | _Raised | _Cancelled] | None = None
+        try:
+            try:
+                future = self._portal.start_task_soon(kept)
+            except RuntimeError as stopped:
+                raise LoopStopped from stopped
+            while not armed.is_set() and not future.done():
+                armed.wait(timeout=WAIT_STEP_SECONDS)
         except LoopStopped:
             raise
         except BaseException:
             if future is None or not future.done():
                 self._interrupt(future, interruption)
             raise
+        if not dispatched:
+            self._await_future(future, interruption)
+        active = future
+        return ArmedCall(
+            lambda: self._await_future(active, interruption),
+            lambda: None if active.done() else self._interrupt(active, interruption),
+        )
+
+    def _await_future(
+        self,
+        future: concurrent.futures.Future[_T | _Raised | _Cancelled],
+        interruption: Interruption,
+    ) -> _T:
+        """Waits for `future` in interruptible steps and unwraps its outcome."""
+        try:
+            while not future.done():
+                concurrent.futures.wait((future,), timeout=WAIT_STEP_SECONDS)
+            return self._unwrap_future(future)
+        except BaseException:
+            if not future.done():
+                self._interrupt(future, interruption)
+            raise
+
+    @staticmethod
+    def _unwrap_future(
+        future: concurrent.futures.Future[_T | _Raised | _Cancelled],
+    ) -> _T:
+        result = future.result()
         if isinstance(result, _Raised):
             raise result.error
         if isinstance(result, _Cancelled):

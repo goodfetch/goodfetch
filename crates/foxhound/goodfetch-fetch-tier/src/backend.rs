@@ -2519,7 +2519,9 @@ mod tests {
 
     #[test]
     fn fetch_backend_driver_records_handler_failure_on_sdk_exception_and_malformed() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
+
+        use crate::sync::Mutex;
 
         use goodfetch_engine::plugin_kinds::Accounts;
         use goodfetch_protocol::foxhound::fetch::FETCH_REQUEST;
@@ -2545,11 +2547,11 @@ mod tests {
                 Box::pin(async { Ok(()) })
             }
 
-            fn record_handler_failure<'call>(
-                &'call self,
+            fn record_handler_failure(
+                &self,
                 entry: goodfetch_engine::run_trace::HandlerFailureEntry,
-            ) -> super::BackendFuture<'call, ()> {
-                self.recorded.lock().unwrap().push(entry);
+            ) -> super::BackendFuture<'_, ()> {
+                self.recorded.lock().push(entry);
                 Box::pin(async {})
             }
         }
@@ -2622,7 +2624,7 @@ mod tests {
                 .await
                 .unwrap_err();
 
-            let entries = recorded.lock().unwrap();
+            let entries = recorded.lock();
             assert_eq!(entries.len(), 2, "{entries:?}");
             assert_eq!(entries[0].name.as_deref(), Some("sdk-fetch"));
             assert_eq!(entries[0].operation.as_deref(), Some(FETCH_REQUEST));

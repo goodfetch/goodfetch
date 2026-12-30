@@ -332,7 +332,7 @@ fn sdk_notification_clean_outcomes_report_no_uncertain() {
 
 #[test]
 fn notification_driver_records_handler_failure_on_sdk_exception_and_malformed() {
-    use std::sync::Mutex;
+    use crate::sync::Mutex;
 
     struct RecordingAccounts {
         recorded: Arc<Mutex<Vec<crate::run_trace::HandlerFailureEntry>>>,
@@ -353,11 +353,11 @@ fn notification_driver_records_handler_failure_on_sdk_exception_and_malformed() 
             Box::pin(async { Ok(()) })
         }
 
-        fn record_handler_failure<'call>(
-            &'call self,
+        fn record_handler_failure(
+            &self,
             entry: crate::run_trace::HandlerFailureEntry,
-        ) -> BoxFuture<'call, ()> {
-            self.recorded.lock().unwrap().push(entry);
+        ) -> BoxFuture<'_, ()> {
+            self.recorded.lock().push(entry);
             Box::pin(async {})
         }
     }
@@ -416,7 +416,7 @@ fn notification_driver_records_handler_failure_on_sdk_exception_and_malformed() 
         let _ = driver.send(&params).await.unwrap_err();
         bad_task.await.unwrap();
 
-        let entries = recorded.lock().unwrap();
+        let entries = recorded.lock();
         assert_eq!(entries.len(), 2, "{entries:?}");
         assert_eq!(entries[0].name.as_deref(), Some("pager"));
         assert_eq!(

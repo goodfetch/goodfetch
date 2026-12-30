@@ -443,6 +443,93 @@ fn configured_driver(
     Ok((configuration, driver))
 }
 
+/// Builds a `proxy_handler_failed` error for SDK Proxy provider `name`.
+fn sdk_proxy_handler_failed(name: &str, reason: &str) -> CallError {
+    CallError::new(
+        &PROXY_HANDLER_FAILED,
+        format!("Proxy provider SDK handler `{name}` failed: {reason}"),
+        &ProxyHandlerFailedDetails {
+            handler: name.to_owned(),
+            exception_type: None,
+            exception_message: Some(reason.to_owned()),
+            exception_stack: None,
+        },
+    )
+}
+
+/// Calls a registered SDK Proxy provider's `proxy.acquire` handler and records
+/// any handler exception or malformed reply on the Run's Timeline.
+async fn acquire_sdk_proxy(
+    settings: &Resolved,
+    run: &RunPowers,
+    opening: &Opening<'_>,
+    name: &str,
+    client: &Client,
+    clock: &Clock,
+) -> Result<ProxyAcquireResult, CallError> {
+    let params = ProxyAcquireParams {
+        session_id: opening.session.0.clone(),
+        domain: None,
+        replacing: None,
+        handler: Some(name.to_owned()),
+    };
+    let deadline = Deadline::of_resolved(Some(settings), &TIMEOUT_PLUGIN);
+    let unavailable = || {
+        CallError::new(
+            &PROXY_PROVIDER_UNAVAILABLE,
+            format!("SDK proxy provider handler `{name}` is unavailable"),
+            &ProxyProviderUnavailableDetails {
+                provider: name.to_owned(),
+                proxy: String::new(),
+                url: None,
+                failure: ProxyProviderFailure::Unrecognized,
+            },
+        )
+    };
+    let received = match call_sdk_handler(
+        client,
+        clock,
+        PROXY_ACQUIRE,
+        &params,
+        (Some((&deadline, WaitedFor::PLUGIN_ANSWER)), None),
+        unavailable,
+        (PROXY_HANDLER_FAILED.name, &[("handler", name)]),
+    )
+    .await
+    {
+        Ok(received) => received,
+        Err(failure) => {
+            let plugin_failure = PluginFailure::of(failure, || {
+                sdk_proxy_handler_failed(name, "handler returned an unrecognized failure")
+            });
+            record_sdk_proxy_failure(run, name, &plugin_failure).await;
+            return Err(plugin_failure.into_error());
+        }
+    };
+    match received.read() {
+        Ok(acquired) => Ok(acquired),
+        Err(error) => {
+            tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid shape");
+            let err = sdk_proxy_handler_failed(name, "invalid `proxy.acquire` answer shape");
+            let plugin_failure = PluginFailure::Malformed(err.clone());
+            record_sdk_proxy_failure(run, name, &plugin_failure).await;
+            Err(err)
+        }
+    }
+}
+
+async fn record_sdk_proxy_failure(run: &RunPowers, name: &str, failure: &PluginFailure) {
+    if let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
+        name,
+        PROXY_ACQUIRE,
+        None,
+        failure,
+        PROXY_HANDLER_FAILED.name,
+    ) {
+        let _ = run.trace.record_handler_failure(entry).await;
+    }
+}
+
 /// Parses and validates an SDK Proxy provider's `server` URL (`http://`,
 /// `https://`, `socks5://` or `socks5h://`).
 fn parse_sdk_proxy_server(
@@ -768,90 +855,16 @@ impl SessionProxy {
         client: Client,
         clock: Clock,
     ) -> Result<Self, CallError> {
-        let params = ProxyAcquireParams {
-            session_id: opening.session.0.clone(),
-            domain: None,
-            replacing: None,
-            handler: Some(name.to_owned()),
-        };
-        let deadline = Deadline::of_resolved(Some(settings), &TIMEOUT_PLUGIN);
-        let unavailable = || {
-            CallError::new(
-                &PROXY_PROVIDER_UNAVAILABLE,
-                format!("SDK proxy provider handler `{name}` is unavailable"),
-                &ProxyProviderUnavailableDetails {
-                    provider: name.to_owned(),
-                    proxy: String::new(),
-                    url: None,
-                    failure: ProxyProviderFailure::Unrecognized,
-                },
-            )
-        };
-        let handler_failed = |reason: &str| {
-            CallError::new(
-                &PROXY_HANDLER_FAILED,
-                format!("Proxy provider SDK handler `{name}` failed: {reason}"),
-                &ProxyHandlerFailedDetails {
-                    handler: name.to_owned(),
-                    exception_type: None,
-                    exception_message: Some(reason.to_owned()),
-                    exception_stack: None,
-                },
-            )
-        };
-        let received = match call_sdk_handler(
-            &client,
-            &clock,
-            PROXY_ACQUIRE,
-            &params,
-            (Some((&deadline, WaitedFor::PLUGIN_ANSWER)), None),
-            unavailable,
-            (PROXY_HANDLER_FAILED.name, &[("handler", name)]),
-        )
-        .await
-        {
-            Ok(received) => received,
-            Err(failure) => {
-                let plugin_failure = PluginFailure::of(failure, || {
-                    handler_failed("handler returned an unrecognized failure")
-                });
-                if let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
-                    name,
-                    PROXY_ACQUIRE,
-                    None,
-                    &plugin_failure,
-                    PROXY_HANDLER_FAILED.name,
-                ) {
-                    let _ = run.trace.record_handler_failure(entry).await;
-                }
-                return Err(plugin_failure.into_error());
-            }
-        };
-        let acquired: ProxyAcquireResult = match received.read() {
-            Ok(acquired) => acquired,
-            Err(error) => {
-                tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid shape");
-                let err = handler_failed("invalid `proxy.acquire` answer shape");
-                let plugin_failure = PluginFailure::Malformed(err.clone());
-                if let Some(entry) = goodfetch_engine::plugin_kinds::handler_failure_entry(
-                    name,
-                    PROXY_ACQUIRE,
-                    None,
-                    &plugin_failure,
-                    PROXY_HANDLER_FAILED.name,
-                ) {
-                    let _ = run.trace.record_handler_failure(entry).await;
-                }
-                return Err(err);
-            }
-        };
+        let acquired = acquire_sdk_proxy(settings, run, opening, name, &client, &clock).await?;
         let password = acquired.password.map(SecretString::from);
         if let Some(secret) = password.as_ref() {
             run.secrets
                 .mask()
                 .join(PROXY_PASSWORD.name, secret, Reach::Value);
         }
-        let server = parse_sdk_proxy_server(name, &acquired.server, &handler_failed)?;
+        let server = parse_sdk_proxy_server(name, &acquired.server, &|reason| {
+            sdk_proxy_handler_failed(name, reason)
+        })?;
         let judged = EndpointPolicy::of(settings);
         let addresses =
             proxy_addresses(&server, judged, true, || lookup(&server, settings)).await?;

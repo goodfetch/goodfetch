@@ -176,7 +176,7 @@ impl Collection<'_> {
     /// Scrolls the last match into view through the guard, a gesture under
     /// the Run's `timeout.action`.
     async fn scroll(&self) -> Result<(), CallError> {
-        gesture(
+        Box::pin(gesture(
             self.page,
             LOCATOR_SCROLL_COLLECT.name,
             self.locator,
@@ -185,7 +185,7 @@ impl Collection<'_> {
             Duration::ZERO,
             self.form,
             GestureTrace::AfterGesture,
-        )
+        ))
         .await
         .map(|_| ())
     }

@@ -60,7 +60,7 @@ use goodfetch_engine::settings::{RunSettings, SettingsError};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{
     CallContext, CallError, CallTarget, Contribution, Enclose, Guard, Handler, RunOfCall,
-    SessionSettingsAnswer, named,
+    SessionSettingsAnswer, TargetRunAnswer, named,
 };
 use goodfetch_extractor::{BuiltIn, Serialization};
 use goodfetch_protocol::connection::{Form, WaitedFor};
@@ -358,12 +358,7 @@ impl RunOfCall for PageRuns {
         self.sessions.session_run(session_id)
     }
 
-    fn target_run<'a>(
-        &'a self,
-        target: CallTarget<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>,
-    > {
+    fn target_run<'a>(&'a self, target: CallTarget<'a>) -> TargetRunAnswer<'a> {
         Box::pin(async move {
             match target {
                 CallTarget::Route(id) => self.interception.route_run(id),
@@ -3542,27 +3537,8 @@ impl Pages {
         forced_guard.disarm();
         let final_outcome = match outcome {
             Ok(acted) => {
-                let paused = if let Some(pending) = acted.needs_human_pause.clone() {
-                    self.run_code_source_pause(&locator.page_id, pending, context)
-                        .await
-                } else {
-                    Ok(())
-                };
-                match paused {
-                    Ok(()) => {
-                        if acted.password_filled {
-                            page.page_check.login.note_password_filled();
-                        }
-                        self.sessions
-                            .persist_page_state(
-                                &page,
-                                crate::sessions::PersistContext::after_input(operation),
-                            )
-                            .await
-                            .map(|()| acted)
-                    }
-                    Err(error) => Err(error),
-                }
+                self.finish_acted_outcome(&page, &locator.page_id, operation, acted, context)
+                    .await
             }
             Err(error) => Err(error),
         };
@@ -3588,6 +3564,30 @@ impl Pages {
             }
         }
         final_outcome
+    }
+
+    async fn finish_acted_outcome(
+        &self,
+        page: &OpenPage,
+        page_id: &PageId,
+        operation: &'static str,
+        acted: guard::Acted,
+        context: &CallContext,
+    ) -> Result<guard::Acted, CallError> {
+        if let Some(pending) = acted.needs_human_pause.clone() {
+            self.run_code_source_pause(page_id, pending, context)
+                .await?;
+        }
+        if acted.password_filled {
+            page.page_check.login.note_password_filled();
+        }
+        self.sessions
+            .persist_page_state(
+                page,
+                crate::sessions::PersistContext::after_input(operation),
+            )
+            .await
+            .map(|()| acted)
     }
 
     async fn run_code_source_pause(

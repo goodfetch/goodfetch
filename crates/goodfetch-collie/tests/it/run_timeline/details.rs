@@ -939,10 +939,10 @@ fn timeline_records_resumed_settings_lent_page_refused_ungated_and_seeded_entrie
 }
 
 /// End-to-end regression test for R2 blockers:
-/// - Guarded `page.click` whose dialog handler throws does NOT log `outcome: "ok"`,
+/// - Guarded `locator.click` whose dialog handler throws does NOT log `outcome: "ok"`,
 ///   and the dialog handler failure awaits and records `TimelineKind::Handler`.
 /// - Secondary handle IDs (`cdp_session_id`, `dialog_id`) resolve their Run on the
-///   Timeline, while read-only `run.details` / `run.usage` never mutate it.
+///   Timeline, while read-only `run.progress` / `run.usage` / `run.list` never mutate it.
 /// - Closing a `cdp_session` clears `fetch_expected` so subsequent normal Collie
 ///   navigations do NOT leak `ungated: true`.
 ///
@@ -1011,7 +1011,7 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
         "page.evaluate",
         &json!({
             "page_id": page.page_id,
-            "expression": "(() => { const b = document.createElement('button'); b.id = 'dlg-trigger'; b.textContent = 'Trigger'; b.onclick = () => window.alert('r2-dialog'); document.body.appendChild(b); return true; })()",
+            "function": "() => { const b = document.createElement('button'); b.id = 'dlg-trigger'; b.textContent = 'Trigger'; b.onclick = () => window.alert('r2-dialog'); document.body.appendChild(b); return true; }",
         }),
     );
     assert!(eval.get("result").is_some(), "{eval}");
@@ -1028,13 +1028,18 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
     client.send(&json!({
         "jsonrpc": "2.0",
         "id": 11,
-        "method": "page.click",
-        "params": { "page_id": page.page_id, "selector": "#dlg-trigger" },
+        "method": "locator.click",
+        "params": { "locator": { "page_id": page.page_id, "selector": "#dlg-trigger" } },
     }));
     loop {
         let msg = dialog_client
             .next()
             .expect("expected dialog.handle request");
+        assert_ne!(
+            msg.get("id"),
+            Some(&json!(10)),
+            "page.on_dialog ended before dialog.handle: {msg}"
+        );
         if msg.get("method") == Some(&json!("dialog.handle")) {
             let req_id = msg["id"].clone();
             dialog_client.send(&json!({
@@ -1107,17 +1112,17 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
     assert!(progress.get("result").is_some(), "{progress}");
     let usage = client.call(17, "run.usage", &json!({ "run_id": "r2-run" }));
     assert!(usage.get("result").is_some(), "{usage}");
-    let started_as = client.call(18, "run.started_as", &json!({ "run_id": "r2-run" }));
-    assert!(started_as.get("result").is_some(), "{started_as}");
+    let listed = client.call(18, "run.list", &json!({}));
+    assert!(listed.get("result").is_some(), "{listed}");
 
     let mut call_id = 30;
     let steps = read_all_steps(&mut client, &mut call_id, "r2-run");
 
-    // 1. `page.click` must NOT be recorded with `outcome: "ok"`.
+    // 1. `locator.click` must NOT be recorded with `outcome: "ok"`.
     assert!(
         !steps.iter().any(|s| {
             s["kind"] == json!("action")
-                && s["operation"] == json!("page.click")
+                && s["operation"] == json!("locator.click")
                 && s["outcome"] == json!("ok")
         }),
         "failed dialog click must NOT record outcome:ok: {steps:?}"
@@ -1125,7 +1130,7 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
     assert!(
         steps.iter().any(|s| {
             s["kind"] == json!("action")
-                && s["operation"] == json!("page.click")
+                && s["operation"] == json!("locator.click")
                 && s["outcome"] == json!("page_handler_failed")
         }),
         "expected action step with outcome:page_handler_failed: {steps:?}"
@@ -1175,13 +1180,16 @@ fn timeline_dialog_failure_no_ok_action_post_detach_ungated_and_secondary_ids() 
         "post-detach Collie navigation must not leak ungated:true: {post_detach_net}"
     );
 
-    // 5. Read-only `run.progress` / `run.usage` / `run.started_as` must not appear on the Timeline.
-    for excluded in ["run.progress", "run.usage", "run.started_as"] {
-        assert!(
-            steps.iter().all(|s| s["operation"] != json!(excluded)),
-            "read-only `{excluded}` must not appear on Timeline: {steps:?}"
-        );
-    }
+    // 5. Read-only `run.progress` / `run.usage` / `run.list` / `run.timeline` must not appear on the Timeline.
+    assert!(
+        steps.iter().all(|s| {
+            !matches!(
+                s["operation"].as_str(),
+                Some("run.progress" | "run.usage" | "run.list" | "run.timeline")
+            )
+        }),
+        "read-only run inspection calls must not appear on Timeline: {steps:?}"
+    );
 
     let finished = client.call(call_id, "run.finish", &json!({ "run_id": "r2-run" }));
     assert_eq!(

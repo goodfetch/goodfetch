@@ -158,7 +158,7 @@ pub use composition::{
     GroupMembershipContext, GroupMembershipHook, GroupRuntimeHandles, Guard, GuardAnswer, Handler,
     LimitScopeReader, LocalRunCoordinator, Params, PeerExtensionAnswer, PeerExtensionHandler,
     ReadParams, RunAdoptHook, RunOfCall, SampledFolderResolver, SessionSettingsAnswer,
-    SessionSettingsInfo, StorageHolds,
+    SessionSettingsInfo, StorageHolds, TargetRunAnswer,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
 pub use engine_context::{

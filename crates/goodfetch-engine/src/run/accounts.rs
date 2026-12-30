@@ -56,10 +56,10 @@ impl Accounts for RunAccounts<'_> {
         })
     }
 
-    fn record_handler_failure<'call>(
-        &'call self,
+    fn record_handler_failure(
+        &self,
         entry: crate::run_trace::HandlerFailureEntry,
-    ) -> BoxFuture<'call, ()> {
+    ) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if self.trace.is_timeline_active()
                 && let Err(error) = self.trace.record_handler_failure(entry).await

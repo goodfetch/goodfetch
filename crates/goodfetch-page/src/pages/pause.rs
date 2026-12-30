@@ -691,17 +691,15 @@ impl Pages {
                 person,
                 waited,
             }) => {
-                let end = match answer {
-                    PauseAnswer::Done => PauseEnd::Done { person: &person },
-                    PauseAnswer::HandBack => PauseEnd::HandBack { person: &person },
-                    PauseAnswer::Decline => PauseEnd::Declined {
-                        person: &person,
-                        note: None,
-                    },
-                };
-                self.record_person_end(ctx, end, waited, &person, None, &mut cancel_trace)
-                    .await;
-                self.judge_after_pause(&page, &page_id).await?;
+                self.finish_person_pause(
+                    ctx,
+                    answer,
+                    &person,
+                    waited,
+                    PauseJudge::AfterPause,
+                    &mut cancel_trace,
+                )
+                .await?;
                 Ok(AgentPauseOutcome::Answered {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),
@@ -787,10 +785,6 @@ impl Pages {
             .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper assembling wait state and armed CancelTrace"
-    )]
     async fn run_pause_wait(
         &self,
         params: PagePauseParams,
@@ -908,6 +902,28 @@ impl Pages {
         .await;
     }
 
+    async fn finish_person_pause(
+        &self,
+        ctx: PauseTraceCtx<'_>,
+        answer: PauseAnswer,
+        person: &str,
+        waited: u64,
+        judge: PauseJudge,
+        cancel_trace: &mut CancelTrace,
+    ) -> Result<(), CallError> {
+        let end = match answer {
+            PauseAnswer::Done => PauseEnd::Done { person },
+            PauseAnswer::HandBack => PauseEnd::HandBack { person },
+            PauseAnswer::Decline => PauseEnd::Declined { person, note: None },
+        };
+        self.record_person_end(ctx, end, waited, person, None, cancel_trace)
+            .await;
+        if judge == PauseJudge::AfterPause {
+            Box::pin(self.judge_after_pause(ctx.page, ctx.page_id)).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_pause(
         &self,
         ctx: PauseTraceCtx<'_>,
@@ -933,19 +949,8 @@ impl Pages {
                 person,
                 waited,
             }) => {
-                let end = match answer {
-                    PauseAnswer::Done => PauseEnd::Done { person: &person },
-                    PauseAnswer::HandBack => PauseEnd::HandBack { person: &person },
-                    PauseAnswer::Decline => PauseEnd::Declined {
-                        person: &person,
-                        note: None,
-                    },
-                };
-                self.record_person_end(ctx, end, waited, &person, None, cancel_trace)
-                    .await;
-                if judge == PauseJudge::AfterPause {
-                    self.judge_after_pause(ctx.page, ctx.page_id).await?;
-                }
+                self.finish_person_pause(ctx, answer, &person, waited, judge, cancel_trace)
+                    .await?;
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),

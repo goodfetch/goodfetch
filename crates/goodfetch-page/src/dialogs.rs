@@ -659,7 +659,7 @@ mod tests {
     use serde_json::{Map, Value};
     use tokio::sync::watch;
 
-    use super::{Dialogs, OfPage, PageDialogs};
+    use super::{AtomicU32, Dialogs, OfPage, PageDialogs};
     use crate::sync::Mutex;
 
     #[test]
@@ -698,7 +698,7 @@ mod tests {
                     page_id,
                     handlers: Mutex::owned(Vec::new(), state_owner.clone()),
                     failure: Mutex::owned(None, state_owner),
-                    open_dialogs: std::sync::atomic::AtomicU32::new(0),
+                    open_dialogs: AtomicU32::new(0),
                     closed: watch::Sender::new(false),
                     trace: Some(trace.clone()),
                 }),

@@ -779,6 +779,11 @@ pub struct SessionSettingsInfo {
 pub type SessionSettingsAnswer<'a> =
     Pin<Box<dyn Future<Output = Option<Result<SessionSettingsInfo, CallError>>> + Send + 'a>>;
 
+/// The boxed answer of [`RunOfCall::target_run`]: the owning Run and optional
+/// Page ID resolved from a [`CallTarget`].
+pub type TargetRunAnswer<'a> =
+    Pin<Box<dyn Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>>;
+
 /// Target handle IDs belonging to a page or its interception/dialog/lending
 /// state, used to resolve the owning Run of operations that carry no
 /// `run_id`, `session_id`, or `page_id` parameter (such as `route.*`,
@@ -815,10 +820,7 @@ pub trait RunOfCall: Send + Sync {
     /// Resolves the Run (and optional Page ID) owning a target handle ID
     /// (`route_id`, `dialog_id`, `cdp_session_id`, `cdp_endpoint_id`, or
     /// `file_chooser_id`).
-    fn target_run<'a>(
-        &'a self,
-        _target: CallTarget<'a>,
-    ) -> Pin<Box<dyn Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>> {
+    fn target_run<'a>(&'a self, _target: CallTarget<'a>) -> TargetRunAnswer<'a> {
         Box::pin(std::future::ready(None))
     }
 

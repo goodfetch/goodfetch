@@ -225,10 +225,10 @@ pub trait Accounts: Send + Sync {
 
     /// Records a failed program/SDK handler call on the Run's Timeline when
     /// this accounting target owns a Run trace (ADRs 0079 and 0104).
-    fn record_handler_failure<'call>(
-        &'call self,
+    fn record_handler_failure(
+        &self,
         _entry: crate::run_trace::HandlerFailureEntry,
-    ) -> BoxFuture<'call, ()> {
+    ) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 }

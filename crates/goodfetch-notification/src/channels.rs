@@ -845,10 +845,10 @@ impl Accounts for PostRunAccounts {
         Box::pin(async { Ok(()) })
     }
 
-    fn record_handler_failure<'call>(
-        &'call self,
+    fn record_handler_failure(
+        &self,
         entry: goodfetch_engine::run_trace::HandlerFailureEntry,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'call>> {
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             if let Some(trace) = &self.trace {
                 let _ = trace.record_handler_failure(entry).await;

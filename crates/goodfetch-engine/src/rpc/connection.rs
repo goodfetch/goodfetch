@@ -4995,11 +4995,7 @@ mod tests {
                 Box::pin(async { None })
             }
 
-            fn target_run<'a>(
-                &'a self,
-                target: CallTarget<'a>,
-            ) -> Pin<Box<dyn Future<Output = Option<(RunId, Option<String>)>> + Send + 'a>>
-            {
+            fn target_run<'a>(&'a self, target: CallTarget<'a>) -> crate::TargetRunAnswer<'a> {
                 let run_id = self.run_id.clone();
                 let resolved = match target {
                     CallTarget::Route("route-1") => Some((run_id, Some("page-route".to_owned()))),

@@ -525,11 +525,7 @@ impl Pages {
                 .take_grant(&params.page_id.0, &cdp_endpoint_id.0);
         }
 
-        let work_item_id = reservation
-            .as_ref()
-            .map(|r| r.work_item_id.clone())
-            .filter(|id| !id.is_empty());
-        let lease_signal = reservation.as_ref().map(|r| r.signal.clone());
+        let (work_item_id, lease_signal) = reservation_metadata(reservation.as_ref());
         let shared_host = !context.navigator(&page.run.identity).reads_files();
 
         let endpoint = self
@@ -551,7 +547,6 @@ impl Pages {
         // The listener's existing tracked owner handles teardown even if a
         // caller disappears during the write or the audit, before publication.
         let unpublished = lend_shutdown.clone().drop_guard();
-        let restore_cancel = CancellationToken::new();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
             page_id: params.page_id.clone(),
@@ -565,7 +560,7 @@ impl Pages {
         });
         if !self
             .lends
-            .insert_unless_finalized(Arc::clone(&open), restore_cancel)
+            .insert_unless_finalized(Arc::clone(&open), CancellationToken::new())
         {
             drop(open);
             return Err(crate::errors::page_closed(&params.page_id));
@@ -928,6 +923,18 @@ async fn record_lent_page_ended(
         Some(reason),
     )
     .await;
+}
+
+type LeaseSignalRx = tokio::sync::watch::Receiver<goodfetch_engine::lease::AttachLeaseSignal>;
+
+fn reservation_metadata(
+    reservation: Option<&AttachReservation>,
+) -> (Option<String>, Option<LeaseSignalRx>) {
+    let work_item_id = reservation
+        .map(|r| r.work_item_id.clone())
+        .filter(|id| !id.is_empty());
+    let lease_signal = reservation.map(|r| r.signal.clone());
+    (work_item_id, lease_signal)
 }
 
 async fn record_lend_opened(

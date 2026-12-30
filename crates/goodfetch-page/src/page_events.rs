@@ -2629,18 +2629,31 @@ fn file_chooser_opened(
     }
 }
 
-/// Shared builder for `TimelineKind::Network` records across finished,
-/// redirected-hop, and failed browser requests.
-fn build_timeline_network_record(
-    shared: &Shared,
-    request: &PageRequest,
-    response: Option<&PageResponse>,
+struct TimelineNetworkInput<'a> {
+    request: &'a PageRequest,
+    response: Option<&'a PageResponse>,
     started_at: tokio::time::Instant,
     received: u64,
     ungated: bool,
     outcome: Option<String>,
     message: Option<String>,
+}
+
+/// Shared builder for `TimelineKind::Network` records across finished,
+/// redirected-hop, and failed browser requests.
+fn build_timeline_network_record(
+    shared: &Shared,
+    input: TimelineNetworkInput<'_>,
 ) -> TimelineRecord {
+    let TimelineNetworkInput {
+        request,
+        response,
+        started_at,
+        received,
+        ungated,
+        outcome,
+        message,
+    } = input;
     let status = response.map(|resp| resp.status);
     let mime_type = response.and_then(|resp| {
         resp.headers
@@ -2715,13 +2728,15 @@ fn timeline_network_record(shared: &Shared, network_id: &str, tracked: &Tracked)
         .filter(|text| !text.is_empty());
     build_timeline_network_record(
         shared,
-        &tracked.request,
-        tracked.response.as_ref(),
-        tracked.started_at,
-        tracked.received,
-        ungated,
-        outcome,
-        None,
+        TimelineNetworkInput {
+            request: &tracked.request,
+            response: tracked.response.as_ref(),
+            started_at: tracked.started_at,
+            received: tracked.received,
+            ungated,
+            outcome,
+            message: None,
+        },
     )
 }
 
@@ -2745,13 +2760,15 @@ fn timeline_failed_network_record(
     let outcome = Some(refusal.map_or_else(|| error.name().to_owned(), |(e, _)| e.code.clone()));
     build_timeline_network_record(
         shared,
-        &tracked.request,
-        tracked.response.as_ref(),
-        tracked.started_at,
-        tracked.received,
-        ungated,
-        outcome,
-        Some(error.name().to_owned()),
+        TimelineNetworkInput {
+            request: &tracked.request,
+            response: tracked.response.as_ref(),
+            started_at: tracked.started_at,
+            received: tracked.received,
+            ungated,
+            outcome,
+            message: Some(error.name().to_owned()),
+        },
     )
 }
 
@@ -2893,13 +2910,15 @@ fn finish_redirected_hop(
         let outcome = (!response.status_text.is_empty()).then(|| response.status_text.clone());
         Some(build_timeline_network_record(
             shared,
-            &prior.request,
-            Some(&response),
-            prior.started_at,
-            0,
-            ungated,
-            outcome,
-            None,
+            TimelineNetworkInput {
+                request: &prior.request,
+                response: Some(&response),
+                started_at: prior.started_at,
+                received: 0,
+                ungated,
+                outcome,
+                message: None,
+            },
         ))
     } else {
         None
@@ -3066,14 +3085,10 @@ fn failed_request(
     how: HowItFailed,
 ) -> Option<TimelineRecord> {
     let HowItFailed { refusal, error } = how;
-    if state.requests.get(failed.network_id()).is_none() {
-        return None;
-    }
+    state.requests.get(failed.network_id())?;
     let record_trace = matches!(&refusal, Some((_, true)));
     let emit_failed = will_emit(state, PageEventName::RequestFailed);
-    let Some(tracked) = state.requests.get_mut(failed.network_id()) else {
-        return None;
-    };
+    let tracked = state.requests.get_mut(failed.network_id())?;
     let trace_record = shared.run.trace.is_timeline_active().then(|| {
         timeline_failed_network_record(
             shared,

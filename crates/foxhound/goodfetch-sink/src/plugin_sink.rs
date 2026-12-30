@@ -992,11 +992,16 @@ mod tests {
                         trace: run.trace.clone(),
                     };
                     let plugin_owner = TaskOwner::root(BlockingPolicy::Inline);
-                    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let call_count = Arc::new(crate::sync::Mutex::new(0usize));
                     let counter = Arc::clone(&call_count);
                     let instance = start_in_memory_sink(&plugin_owner, clock, move |msg| {
                         if msg["method"].as_str() == Some("sink.deliver") {
-                            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let n = {
+                                let mut count = counter.lock();
+                                let cur = *count;
+                                *count += 1;
+                                cur
+                            };
                             if n == 0 {
                                 return Some(json!({
                                     "error": {

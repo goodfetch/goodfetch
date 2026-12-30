@@ -401,6 +401,8 @@ impl GatedNavs {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::{GATED_NAV_LIMIT, GatedNavs, UngatedHop};
     use crate::cdp::RedirectHop;
 
@@ -832,24 +834,6 @@ mod tests {
             None
         );
 
-        // Bonus A1-rev (Case 2D): HSTS 307 + reversed LIFO rewrite (`F` and `T`)
-        // must not have Hop 1 steal Hop 2's rewrite pause.
-        for (id, redir) in [("n-a1-rev-f", false), ("n-a1-rev-t", true)] {
-            assert_eq!(
-                navs.note_sent(id, "http://site.test/hsts", "GET", None),
-                None
-            );
-            navs.note_paused(id, "https://site.test/hsts-rw", redir);
-            assert_eq!(
-                navs.note_sent(id, "https://site.test/hsts", "GET", Some(&hsts)),
-                None
-            );
-            assert_eq!(
-                navs.finish_response(id, "https://site.test/hsts", true),
-                None
-            );
-        }
-
         // Repro A2: ungated Hop 1 -> 302 -> normal-order LIFO-rewritten Hop 2
         // with `redirected: false` reports ONLY Hop 1, not Hop 2.
         let redir_12 = redirect_hop(
@@ -932,25 +916,40 @@ mod tests {
         );
     }
 
+    // Bonus A1-rev (Case 2D): HSTS 307 + reversed LIFO rewrite (`F` and `T`)
+    // must not have Hop 1 steal Hop 2's rewrite pause.
+    #[rstest]
+    #[case::redirected_false(false)]
+    #[case::redirected_true(true)]
+    fn hsts_reversed_lifo_rewrite_does_not_steal_hop2_pause(#[case] redirected: bool) {
+        let mut navs = GatedNavs::default();
+        let hsts = redirect_hop(
+            "http://site.test/hsts",
+            "https://site.test/hsts",
+            307,
+            false,
+        );
+
+        assert_eq!(
+            navs.note_sent("n-a1-rev", "http://site.test/hsts", "GET", None),
+            None
+        );
+        navs.note_paused("n-a1-rev", "https://site.test/hsts-rw", redirected);
+        assert_eq!(
+            navs.note_sent("n-a1-rev", "https://site.test/hsts", "GET", Some(&hsts)),
+            None
+        );
+        assert_eq!(
+            navs.finish_response("n-a1-rev", "https://site.test/hsts", true),
+            None
+        );
+    }
+
     #[test]
     fn same_url_rewrite_redirect_chains_handle_repros_b1_and_b2() {
         let mut navs = GatedNavs::default();
         let ab = redirect_hop("https://site.test/a", "https://site.test/b", 302, true);
         let bc = redirect_hop("https://site.test/b", "https://site.test/c", 302, true);
-
-        // Repro B1(a): normal-order LIFO rewrite `/a -> /b`, 302 `/b` (and `/b#frag`),
-        // gated Hop 2 `/b` -> zero ungated hops.
-        for (id, hop2_url) in [
-            ("n-b1a", "https://site.test/b"),
-            ("n-b1a-frag", "https://site.test/b#frag"),
-        ] {
-            let redir = redirect_hop("https://site.test/a", hop2_url, 302, true);
-            assert_eq!(navs.note_sent(id, "https://site.test/a", "GET", None), None);
-            navs.note_paused(id, "https://site.test/b", false);
-            assert_eq!(navs.note_sent(id, hop2_url, "GET", Some(&redir)), None);
-            navs.note_paused(id, "https://site.test/b", true);
-            assert_eq!(navs.finish_response(id, "https://site.test/b", true), None);
-        }
 
         // B1(a)-rev: reversed Hop 1 or reversed Hop 2 on same-URL rewrite+302 -> None.
         navs.note_paused("n-b1a-rev1", "https://site.test/b", false);
@@ -1046,6 +1045,28 @@ mod tests {
                 url: "https://site.test/c".to_owned(),
                 method: "GET".to_owned(),
             })
+        );
+    }
+
+    // Repro B1(a): normal-order LIFO rewrite `/a -> /b`, 302 `/b` (and `/b#frag`),
+    // gated Hop 2 `/b` -> zero ungated hops.
+    #[rstest]
+    #[case::plain("https://site.test/b")]
+    #[case::with_fragment("https://site.test/b#frag")]
+    fn same_url_rewrite_then_gated_redirect_reports_no_ungated_hop(#[case] hop2_url: &str) {
+        let mut navs = GatedNavs::default();
+        let redir = redirect_hop("https://site.test/a", hop2_url, 302, true);
+
+        assert_eq!(
+            navs.note_sent("n-b1a", "https://site.test/a", "GET", None),
+            None
+        );
+        navs.note_paused("n-b1a", "https://site.test/b", false);
+        assert_eq!(navs.note_sent("n-b1a", hop2_url, "GET", Some(&redir)), None);
+        navs.note_paused("n-b1a", "https://site.test/b", true);
+        assert_eq!(
+            navs.finish_response("n-b1a", "https://site.test/b", true),
+            None
         );
     }
 

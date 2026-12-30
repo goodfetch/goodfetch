@@ -71,7 +71,7 @@ impl Drop for RelayedBrowserClaim {
 }
 
 /// RAII guard unregistering a relayed `BorrowedBrowser` from its Session's
-/// `Seat::relayed_browsers` if `setup_borrow` fails or is cancelled after
+/// `Seat::relayed_browsers` if borrow setup fails or is cancelled after
 /// `open_relayed_session` registered it.
 struct RelayedBrowserRegistration {
     sessions: crate::sessions::Sessions,
@@ -118,7 +118,7 @@ struct SetupBorrow {
 }
 
 /// Live Run, external-driver guard, and wired CDP relay ready for
-/// `Pages::setup_borrow`, or an early `BorrowEnded` if `$/cancel` or Run end
+/// `Pages::borrow`, or an early `BorrowEnded` if `$/cancel` or Run end
 /// arrived before setup began.
 enum PreparedBorrow {
     Ready(Box<BorrowRelay>),

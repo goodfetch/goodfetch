@@ -132,8 +132,7 @@ impl Sessions {
                 return false;
             }
         };
-        let applied = open.life.apply(event, exit);
-        open.seat.seal_relayed();
+        let applied = open.seat.seal_relayed_with(|| open.life.apply(event, exit));
         match applied {
             Ok(SessionEffect::Quit) => true,
             Ok(SessionEffect::Crash) => {
@@ -177,15 +176,17 @@ impl Sessions {
                 &session,
                 open.owner.panicked_crash_report(),
             );
-            // Record the panic and transition `life` before sealing the seat
-            // so a concurrent `seal_if_borrowed_stopped` cannot observe
-            // `sealed` while `life` is still `Open` and quit the Session first,
-            // and a call that no longer finds it raises the panic.
+            // Record the panic before transitioning `life` and sealing the seat
+            // atomically via `seal_relayed_with` so a call that no longer finds
+            // the Session raises the panic and no concurrent join or
+            // `BrowserQuit` can observe an unsealed closing Session.
             open.life.panicked(error.clone());
             sessions.index.panicked(&session, &open, error.clone());
-            let ended = match open.life.apply(SessionEvent::Close, None) {
+            let ended = match open
+                .seat
+                .seal_relayed_with(|| open.life.apply(SessionEvent::Close, None))
+            {
                 Ok(effect) => {
-                    open.seat.seal_relayed();
                     sessions
                         .end_session_with(&open, &session, effect, &Ending::Panicked(error))
                         .await

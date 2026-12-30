@@ -4626,8 +4626,9 @@ impl Sessions {
                 };
             }
         };
-        let effect = open.life.apply(SessionEvent::Close, None)?;
-        open.seat.seal_relayed();
+        let effect = open
+            .seat
+            .seal_relayed_with(|| open.life.apply(SessionEvent::Close, None))?;
         self.end_session(&open, session, effect, context).await
     }
 

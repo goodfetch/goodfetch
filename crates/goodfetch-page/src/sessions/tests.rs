@@ -231,6 +231,18 @@ const STALE_BROWSER_QUIT_NEVER_STEALS_TEARDOWN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const RELAYED_TRY_ADD_CLOSING_NO_SPECULATIVE_ENTRY: Operation = Operation {
+    name: "test.relayed_try_add_closing_no_speculative_entry",
+    description: "Verifies try_add_relayed_browser cannot join an already-Closing Session and holds relayed_browsers across still_serving without speculative active entries.",
+    ..STOPPED_OPEN
+};
+
+const BORROWED_CLOSE_AND_SIBLING_CANCEL_NO_TAB_LEAK: Operation = Operation {
+    name: "test.borrowed_close_and_sibling_cancel_no_tab_leak",
+    description: "Verifies Sessions::close + sibling cancel + concurrent joiner never leaks Collie tabs via a speculative active entry.",
+    ..STOPPED_OPEN
+};
+
 const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
     name: "test.teardown_flushes_late_failed",
     description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
@@ -990,6 +1002,14 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &STALE_BROWSER_QUIT_NEVER_STEALS_TEARDOWN,
                     stale_browser_quit_never_steals_teardown,
+                ))
+                .with_handler(Handler::new(
+                    &RELAYED_TRY_ADD_CLOSING_NO_SPECULATIVE_ENTRY,
+                    relayed_try_add_closing_no_speculative_entry,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_CLOSE_AND_SIBLING_CANCEL_NO_TAB_LEAK,
+                    borrowed_close_and_sibling_cancel_no_tab_leak,
                 ))
                 .with_handler(Handler::new(
                     &TEARDOWN_FLUSHES_LATE_FAILED,
@@ -5205,6 +5225,434 @@ fn stale_browser_quit_never_steals_teardown_from_live_cancelling_relay() {
     assert_eq!(r["det_closed"], json!(true), "{reply}");
     assert_eq!(r["b2_closed_tabs_total"], r["rounds"], "{reply}");
     assert_eq!(r["all_rounds_closed"], json!(true), "{reply}");
+}
+
+async fn relayed_try_add_closing_no_speculative_entry(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use crate::pool::BorrowedQuitDecision;
+
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    // Case A: `open.life` is already `Closing` while `relayed.seal` is still
+    // `Open`. `try_add_relayed_browser` must hold `relayed_browsers` across
+    // `still_serving()` and reject without inserting any speculative active
+    // entry that a concurrent `release_and_try_seal_for_close` could observe.
+    let (b1, _) = spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let (b2, _) = spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let s_a = sessions
+        .open_relayed_session(
+            &run_id,
+            Arc::clone(&b1),
+            "CTX-R9-I4-CLOSING".to_owned(),
+            true,
+            &context,
+        )
+        .await?;
+    let open_a = sessions.index.session(&s_a).expect("s_a indexed");
+    let _ = open_a.life.apply(super::SessionEvent::Close, None)?;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+    let joiner = tokio::task::spawn_blocking({
+        let open_a = Arc::clone(&open_a);
+        let b2 = Arc::clone(&b2);
+        move || {
+            open_a.seat.try_add_relayed_browser(&b2, || {
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.recv();
+                open_a.life.serves()
+            })
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("joiner entered still_serving")
+        .expect("entered_tx open");
+
+    let releaser = tokio::task::spawn_blocking({
+        let open_a = Arc::clone(&open_a);
+        let b1 = Arc::clone(&b1);
+        move || {
+            open_a
+                .seat
+                .release_and_try_seal_for_close(Some(&b1), || open_a.life.state())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = proceed_tx.send(());
+
+    let joined_closing = tokio::time::timeout(Duration::from_secs(5), joiner)
+        .await
+        .expect("joiner completed")
+        .expect("joiner did not panic");
+    let release_saw_closing = tokio::time::timeout(Duration::from_secs(5), releaser)
+        .await
+        .expect("releaser completed")
+        .expect("releaser did not panic")
+        == Some(super::SessionState::Closing);
+    let quit_after_release_keep = open_a.seat.release_and_try_seal_for_quit(None, || true)
+        == BorrowedQuitDecision::KeepSession;
+
+    let _ = open_a.life.apply(super::SessionEvent::ChildrenClosed, None);
+    let _ = sessions.session_ended(&open_a, &s_a).await;
+    open_a.owner.stop().await;
+    b1.stop().await;
+    b2.stop().await;
+
+    // Case B: `seal_relayed_with` atomically applies `SessionEvent::Close` and
+    // seals `Open -> Closing`, rejecting `try_add_relayed_browser` even if
+    // `still_serving` returned `true` and preventing `BrowserQuit` from
+    // stealing teardown.
+    let (bs1, _) = spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let (bs2, _) = spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let s_b = sessions
+        .open_relayed_session(
+            &run_id,
+            Arc::clone(&bs1),
+            "CTX-R9-I4-SEAL-WITH".to_owned(),
+            true,
+            &context,
+        )
+        .await?;
+    let open_b = sessions.index.session(&s_b).expect("s_b indexed");
+    let seal_effect = open_b
+        .seat
+        .seal_relayed_with(|| open_b.life.apply(super::SessionEvent::Close, None))?;
+    let seal_with_closed_and_sealed = seal_effect == super::SessionEffect::CloseChildren
+        && open_b.life.state() == super::SessionState::Closing
+        && open_b.seat.is_borrowed_stopped()
+        && !open_b.seat.try_add_relayed_browser(&bs2, || true)
+        && !open_b
+            .seat
+            .try_add_relayed_browser(&bs2, || open_b.life.serves())
+        && open_b.seat.release_and_try_seal_for_quit(None, || true)
+            == BorrowedQuitDecision::KeepSession;
+    let _ = open_b.life.apply(super::SessionEvent::ChildrenClosed, None);
+    let _ = sessions.session_ended(&open_b, &s_b).await;
+    open_b.owner.stop().await;
+    bs1.stop().await;
+    bs2.stop().await;
+
+    // Case C: `seal_relayed_with` preserves `RelayedSeal::Quit` once a quit
+    // won the seat.
+    let (bq1, _) = spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let s_c = sessions
+        .open_relayed_session(
+            &run_id,
+            Arc::clone(&bq1),
+            "CTX-R9-I4-PRESERVE-QUIT".to_owned(),
+            true,
+            &context,
+        )
+        .await?;
+    let open_c = sessions.index.session(&s_c).expect("s_c indexed");
+    let won_quit = open_c.seat.release_and_try_seal_for_quit(Some(&bq1), || {
+        matches!(
+            open_c.life.apply(super::SessionEvent::BrowserQuit, None),
+            Ok(super::SessionEffect::Quit)
+        )
+    }) == BorrowedQuitDecision::WonQuit;
+    let _ = open_c
+        .seat
+        .seal_relayed_with(|| open_c.life.apply(super::SessionEvent::Close, None))?;
+    let quit_seal_preserved = won_quit
+        && open_c.seat.release_and_try_seal_for_quit(None, || true)
+            == BorrowedQuitDecision::AlreadyQuitting;
+    let _ = sessions.session_ended(&open_c, &s_c).await;
+    open_c.owner.stop().await;
+    bq1.stop().await;
+
+    let_go(&run).await;
+    Ok(json!({
+        "joined_closing": joined_closing,
+        "release_saw_closing": release_saw_closing,
+        "quit_after_release_keep": quit_after_release_keep,
+        "seal_with_closed_and_sealed": seal_with_closed_and_sealed,
+        "quit_seal_preserved": quit_seal_preserved,
+    }))
+}
+
+/// Regression for #1329 R9 I4(a):
+/// `Seat::try_add_relayed_browser` cannot join an already-`Closing` Session and
+/// holds `relayed_browsers` across `still_serving()` so no concurrent cancel
+/// can observe a speculative active entry, while `Seat::seal_relayed_with`
+/// transitions `SessionLife` and `RelayedSeal` atomically.
+///
+/// Covers: `story:5-70`
+#[test]
+fn relayed_try_add_cannot_join_closing_session_without_speculative_entry() {
+    let env = TestEnv::new();
+    let reply = call_multi_thread(
+        &env,
+        "test.relayed_try_add_closing_no_speculative_entry",
+        json!({ "run": "relayed-try-add-closing-r9-i4a" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["joined_closing"], json!(false), "{reply}");
+    assert_eq!(r["release_saw_closing"], json!(true), "{reply}");
+    assert_eq!(r["quit_after_release_keep"], json!(true), "{reply}");
+    assert_eq!(r["seal_with_closed_and_sealed"], json!(true), "{reply}");
+    assert_eq!(r["quit_seal_preserved"], json!(true), "{reply}");
+}
+
+async fn borrowed_close_and_sibling_cancel_no_tab_leak(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use crate::sync::Ordering;
+
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+    let clock = browser_run.identity.clock();
+    let close_limit = Duration::from_secs(2);
+
+    // Phase 1: Deterministic proof that a failing `try_add_relayed_browser`
+    // never leaves a speculative entry in `relayed_browsers.active` that causes
+    // a cancelling sibling (`b1`) + `Sessions::close` to drop `b1` early and
+    // leak Collie-opened tabs.
+    let (b1, b1_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let (b2, b2_closes) =
+        spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+    let s_det = sessions
+        .open_relayed_session(
+            &run_id,
+            Arc::clone(&b1),
+            "CTX-R9-I4-DET-LEAK".to_owned(),
+            true,
+            &context,
+        )
+        .await?;
+    let _ = sessions
+        .new_page(
+            &s_det,
+            &Map::new(),
+            &HeldPlace::default(),
+            crate::page_value::PageOpening::Program,
+            &context,
+        )
+        .await?;
+    let open_det = sessions.index.session(&s_det).expect("s_det indexed");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+    let joiner = tokio::task::spawn_blocking({
+        let open_det = Arc::clone(&open_det);
+        let b2 = Arc::clone(&b2);
+        move || {
+            open_det.seat.try_add_relayed_browser(&b2, || {
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.recv();
+                false
+            })
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("joiner entered still_serving")
+        .expect("entered_tx open");
+
+    let relay_ended = tokio_util::sync::CancellationToken::new();
+    let cancel_task = tokio::spawn({
+        let sessions = sessions.clone();
+        let s_det = s_det.clone();
+        let b1 = Arc::clone(&b1);
+        let relay_ended = relay_ended.clone();
+        async move {
+            let stopped = sessions
+                .close_if_borrowed_stopped_bounded(&s_det, &b1, &relay_ended, clock, close_limit)
+                .await;
+            if !stopped {
+                b1.stop().await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = proceed_tx.send(());
+
+    let det_joined = tokio::time::timeout(Duration::from_secs(5), joiner)
+        .await
+        .expect("joiner completed")
+        .expect("joiner did not panic");
+    sessions.close(&s_det, &context).await?;
+    tokio::time::timeout(Duration::from_secs(5), cancel_task)
+        .await
+        .expect("cancel_task completed")
+        .expect("cancel_task did not panic");
+    let det_b1_closes = b1_closes.load(Ordering::SeqCst);
+    let det_b2_closes = b2_closes.load(Ordering::SeqCst);
+    let det_closed = open_det.life.state() == super::SessionState::Closed
+        && sessions.index.session(&s_det).is_none();
+    b1.stop().await;
+    b2.stop().await;
+
+    // Phase 2: Multi-threaded 3-way race across `Sessions::close`, sibling `b1`
+    // cancel (`close_if_borrowed_stopped_bounded` + `stop`), and concurrent
+    // `open_relayed_session` for `b2`.
+    let rounds = 32usize;
+    let mut race_leaked_tabs = 0usize;
+    let mut race_bad_rounds = 0usize;
+    for round in 0..rounds {
+        let (race_primary, primary_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+        let (race_joiner, joiner_closes) =
+            spawn_counted_relayed_browser(&browser_run, CloseTargetBehavior::Answer).await?;
+        let ctx_r = format!("CTX-R9-I4-RACE-{round}");
+        let sid = sessions
+            .open_relayed_session(
+                &run_id,
+                Arc::clone(&race_primary),
+                ctx_r.clone(),
+                true,
+                &context,
+            )
+            .await?;
+        let _ = sessions
+            .new_page(
+                &sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                crate::page_value::PageOpening::Program,
+                &context,
+            )
+            .await?;
+        let open_r = sessions.index.session(&sid).expect("sid indexed");
+        let relay_ended_r = tokio_util::sync::CancellationToken::new();
+
+        let close_task = tokio::spawn({
+            let sessions = sessions.clone();
+            let sid = sid.clone();
+            let context = context.clone();
+            async move { sessions.close(&sid, &context).await }
+        });
+        let cancel_task = tokio::spawn({
+            let sessions = sessions.clone();
+            let sid = sid.clone();
+            let race_primary = Arc::clone(&race_primary);
+            let relay_ended = relay_ended_r.clone();
+            async move {
+                let stopped = sessions
+                    .close_if_borrowed_stopped_bounded(
+                        &sid,
+                        &race_primary,
+                        &relay_ended,
+                        clock,
+                        close_limit,
+                    )
+                    .await;
+                if !stopped {
+                    race_primary.stop().await;
+                }
+            }
+        });
+        let join_task = tokio::spawn({
+            let sessions = sessions.clone();
+            let run_id = run_id.clone();
+            let race_joiner = Arc::clone(&race_joiner);
+            let ctx_r = ctx_r.clone();
+            let context = context.clone();
+            async move {
+                sessions
+                    .open_relayed_session(&run_id, race_joiner, ctx_r, true, &context)
+                    .await
+            }
+        });
+
+        let close_res = tokio::time::timeout(Duration::from_secs(5), close_task)
+            .await
+            .expect("race close completes")
+            .expect("race close did not panic");
+        tokio::time::timeout(Duration::from_secs(5), cancel_task)
+            .await
+            .expect("race cancel completes")
+            .expect("race cancel did not panic");
+        let join_res = tokio::time::timeout(Duration::from_secs(5), join_task)
+            .await
+            .expect("race join completes")
+            .expect("race join did not panic");
+
+        let c1 = primary_closes.load(Ordering::SeqCst);
+        let c2 = joiner_closes.load(Ordering::SeqCst);
+        if c1 + c2 != 1 {
+            race_leaked_tabs += 1;
+        }
+        let sid_closed = close_res.is_ok()
+            && open_r.life.state() == super::SessionState::Closed
+            && sessions.index.session(&sid).is_none();
+        match join_res {
+            Ok(opened_sid) if opened_sid == sid => {
+                if !sid_closed {
+                    race_bad_rounds += 1;
+                }
+                sessions.release_relayed_browser(&sid, &race_joiner);
+            }
+            Ok(opened_sid) => {
+                let fresh_ok = sid_closed
+                    && c1 == 1
+                    && c2 == 0
+                    && sessions.index.session(&opened_sid).is_some_and(|open| {
+                        open.life.state() == super::SessionState::Open
+                            && !open.seat.is_borrowed_stopped()
+                    });
+                if !fresh_ok {
+                    race_bad_rounds += 1;
+                }
+                sessions.release_relayed_browser(&opened_sid, &race_joiner);
+                sessions.close_if_borrowed_stopped(&opened_sid).await;
+            }
+            Err(_) => {
+                race_bad_rounds += 1;
+            }
+        }
+        race_primary.stop().await;
+        race_joiner.stop().await;
+    }
+
+    let leaked_sessions = sessions.index.sessions_of(&run_id).len();
+    let_go(&run).await;
+    Ok(json!({
+        "det_joined": det_joined,
+        "det_b1_closes": det_b1_closes,
+        "det_b2_closes": det_b2_closes,
+        "det_closed": det_closed,
+        "race_leaked_tabs": race_leaked_tabs,
+        "race_bad_rounds": race_bad_rounds,
+        "leaked_sessions": leaked_sessions,
+    }))
+}
+
+/// Regression for #1329 R9 I4(b):
+/// `Sessions::close` + sibling cancel + concurrent joiner never leaks Collie
+/// tabs because `Seat::try_add_relayed_browser` never inserts a speculative
+/// active entry and `Seat::seal_relayed_with` seals atomically with
+/// `SessionLife::apply`.
+///
+/// Covers: `story:5-70`
+#[test]
+fn borrowed_close_and_sibling_cancel_never_leaks_collie_tabs() {
+    let env = TestEnv::new();
+    let reply = call_multi_thread(
+        &env,
+        "test.borrowed_close_and_sibling_cancel_no_tab_leak",
+        json!({ "run": "borrowed-close-cancel-no-leak-r9-i4b" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["det_joined"], json!(false), "{reply}");
+    assert_eq!(r["det_b1_closes"], json!(1), "{reply}");
+    assert_eq!(r["det_b2_closes"], json!(0), "{reply}");
+    assert_eq!(r["det_closed"], json!(true), "{reply}");
+    assert_eq!(r["race_leaked_tabs"], json!(0), "{reply}");
+    assert_eq!(r["race_bad_rounds"], json!(0), "{reply}");
+    assert_eq!(r["leaked_sessions"], json!(0), "{reply}");
 }
 
 /// `cdp_url_is_exclusive` enforces ADR 0056's layer, model, and Recipe rules:

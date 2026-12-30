@@ -1410,7 +1410,8 @@ struct SeatShared {
     borrowed: Option<Arc<BorrowedBrowser>>,
     /// Active `run.borrow()` relayed browsers sharing this Session's context
     /// so ending one borrow leaves sibling borrows alive (ADR 0056, D36),
-    /// paired with a seal bit set atomically when the Session closes or quits.
+    /// paired with [`RelayedSeal`] (`Open`, `Closing`, `Quit`) transitioned
+    /// atomically with `SessionLife` when the Session closes or quits.
     relayed_browsers: SyncMutex<RelayedBrowsers>,
     /// Collie-opened page targets in a Borrowed browser context, shared across
     /// every `SessionDriver` this Seat creates so targets opened on an earlier
@@ -1919,6 +1920,24 @@ impl Seat {
         }
     }
 
+    /// Atomically executes `apply` (which must only take leaf locks such as
+    /// `SessionLife`, preserving the `relayed_browsers -> SessionLife` lock
+    /// order) and transitions `RelayedSeal::Open -> RelayedSeal::Closing`
+    /// under one `relayed_browsers` lock so no concurrent
+    /// [`Self::try_add_relayed_browser`] or `BrowserQuit` can observe a
+    /// non-serving `SessionLife` alongside an unsealed seat (#1329).
+    pub(crate) fn seal_relayed_with<T>(&self, apply: impl FnOnce() -> T) -> T {
+        if self.shared.borrowed.is_none() {
+            return apply();
+        }
+        let mut relayed = lock(&self.shared.relayed_browsers);
+        let result = apply();
+        if relayed.seal == RelayedSeal::Open {
+            relayed.seal = RelayedSeal::Closing;
+        }
+        result
+    }
+
     /// Unconditionally seals this Seat's relayed-browser list as `Closing` (if
     /// still `Open`) from `Drop` without panicking on an interrupted lock
     /// (ADR 0148).
@@ -2007,38 +2026,26 @@ impl Seat {
         }
     }
 
-    /// Atomically registers an additional `run.borrow()` relayed browser
-    /// sharing this Session's context if the seat has not stopped or been
-    /// sealed for close/quit, then re-checks `still_serving` (and the seal
-    /// state) before registering pool loss-following so a racing Session close
-    /// never leaves `browser` joined to a closing Session or burns its
-    /// `followed` guard before retrying.
+    /// Atomically checks under one `relayed_browsers` lock that this Seat is
+    /// still `RelayedSeal::Open`, has a live active relay, and `still_serving()`
+    /// holds (strict `relayed_browsers -> SessionLife` lock order) before
+    /// pushing `browser` into `relayed_browsers.active` — never inserting a
+    /// speculative entry a racing cancel/quit could observe — and then
+    /// registers pool loss-following outside the lock (#1329).
     pub(crate) fn try_add_relayed_browser(
         &self,
         browser: &Arc<BorrowedBrowser>,
         still_serving: impl FnOnce() -> bool,
     ) -> bool {
-        let added = {
+        {
             let mut relayed = lock(&self.shared.relayed_browsers);
             if relayed.seal != RelayedSeal::Open
                 || relayed.active.iter().all(|existing| existing.is_lost())
+                || !still_serving()
             {
-                false
-            } else {
-                relayed.active.push(Arc::clone(browser));
-                true
+                return false;
             }
-        };
-        if !added {
-            return false;
-        }
-        let confirmed =
-            still_serving() && lock(&self.shared.relayed_browsers).seal == RelayedSeal::Open;
-        if !confirmed {
-            lock(&self.shared.relayed_browsers)
-                .active
-                .retain(|b| !Arc::ptr_eq(b, browser));
-            return false;
+            relayed.active.push(Arc::clone(browser));
         }
         self.shared.pool.register_borrowed(Arc::clone(browser));
         if browser.is_connected() {

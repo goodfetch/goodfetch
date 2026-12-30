@@ -1021,23 +1021,33 @@ fn apply_trace_storage_level(
     clock: Clock,
 ) {
     if level == StorageLevel::Critical {
-        if !run.shared.trace.is_stopped() {
+        let stopped_at = clock.point_in_time();
+        if let Some(stopped_at_iso) = run
+            .shared
+            .trace
+            .mark_stopped_for_storage(&trace_folder, stopped_at)
+        {
             let trace = run.shared.trace.clone();
             let warnings = run.shared.warnings.clone();
+            let state = run.state.clone();
             let run_id = run.identity.id().clone();
-            let stopped_at = clock.point_in_time();
             run.identity.spawn(async move {
-                trace
-                    .stop_for_storage(trace_folder.clone(), stopped_at)
+                let info = trace
+                    .finish_stop_for_storage(trace_folder, stopped_at_iso)
                     .await;
-                let warning = match trace.stopped_info() {
-                    Some(info) => report::no_trace_warning(info),
-                    None => report::no_trace_warning(
-                        &run_trace::TraceStopped::storage_critical_fallback(&trace_folder),
-                    ),
-                };
+                let warning = report::no_trace_warning(&info);
                 if let Err(error) = warnings.warn_once(warning).await {
                     tracing::warn!(%error, %run_id, "the Run's `no_trace` warning was not kept");
+                }
+                let keep = trace.keep();
+                let mark = info.to_no_trace_mark();
+                if let Err(error) = state
+                    .write(move |connection| {
+                        run_trace::index::record_no_trace(connection, keep, &mark)
+                    })
+                    .await
+                {
+                    tracing::warn!(%error, %run_id, "the Run's `no_trace` stop mark was not persisted");
                 }
             });
         }
@@ -1885,6 +1895,8 @@ struct NewResumedRun {
     extra_limit_scopes: Vec<LimitScope>,
     run_instance: Option<RunInstance>,
     initial_trace_seq: u64,
+    initial_trace_storage: Option<StorageLevel>,
+    trace_resume: run_trace::TraceResumeInit,
 }
 
 /// Inputs that build a resumed Run's [`Live`] entry inside the registry loop.
@@ -1901,7 +1913,6 @@ struct PrepareResumedLive {
     lock: File,
     connection: Option<ConnectionId>,
     lifecycle: Lifecycle,
-    initial_trace_storage: Option<StorageLevel>,
 }
 
 /// What a [`Decision::PrepareStarted`] or [`Decision::PrepareResumedLive`] returns.
@@ -3977,17 +3988,22 @@ impl Runs {
         };
         let (plan_only, max_size, gaps) = if let Ok(live) = self.live(run_id.clone()).await {
             let max_size = live.trace.max_size();
-            let gaps = live.trace.gaps_snapshot();
             if live.trace.keep() == TraceKeep::Never {
                 (true, max_size, Vec::new())
             } else {
                 let _ = live.trace.flush_segments_snapshot().await;
-                (false, max_size, gaps)
+                let mut gaps = live
+                    .state
+                    .read(run_trace::index::read_gaps)
+                    .await
+                    .unwrap_or_default();
+                gaps.extend(live.trace.gaps_snapshot());
+                (false, max_size, run_trace::normalize_gaps(gaps))
             }
         } else if let Ok(mut reader) = self.reader(run_id.clone()).await {
             match reader
                 .read(|connection| {
-                    let meta = run_trace::index::read_meta_full(connection)?;
+                    let meta = run_trace::index::read_meta(connection)?;
                     let gaps = run_trace::index::read_gaps(connection)?;
                     let report_max_size = read_report_trace_max_size(connection);
                     Ok((meta, gaps, report_max_size))
@@ -5589,14 +5605,33 @@ async fn applied(
     recorded: &folder::Recorded,
     settings: Option<&RunSettings>,
     state: &RunState,
+    run_folder: &Path,
 ) -> Result<(Vec<WeakenedSetting>, Vec<ChangedSetting>), RunStateError> {
     let weakened = joined_weakened(&recorded.weakened, settings, state).await?;
     let resumed = ChangeableSettings::of(settings);
     let changed = resumed.changed(&recorded.setting_digests, state.epoch());
     if !changed.is_empty() {
         let kept = resumed.kept();
+        let trace_keep_changed = changed.iter().any(|change| change.key == TRACE_KEEP.name);
+        let new_trace_keep = settings
+            .and_then(|s| TraceKeep::parse(s.resolved().get::<&str>(&TRACE_KEEP)))
+            .unwrap_or(TraceKeep::WhenNeeded);
+        let trace_folder = run_folder.join("trace");
         state
-            .write(move |connection| folder::record_setting_digests(connection, &kept))
+            .write(move |connection| {
+                folder::record_setting_digests(connection, &kept)?;
+                if trace_keep_changed {
+                    let no_trace = (new_trace_keep == TraceKeep::Never).then(|| {
+                        run_trace::TraceStopped::kept_never(&trace_folder).to_no_trace_mark()
+                    });
+                    run_trace::index::record_initial_meta(
+                        connection,
+                        new_trace_keep,
+                        no_trace.as_ref(),
+                    )?;
+                }
+                Ok(())
+            })
             .await?;
     }
     Ok((weakened, changed))
@@ -7021,15 +7056,13 @@ impl Registry {
     /// reads them next.
     fn new_run(&mut self, args: NewRunArgs<'_>) -> (LiveRun, watch::Sender<bool>) {
         let folder = &self.folder(args.run_id);
-        let progress = self.progress(
-            args.run_id,
-            Progressing::live(
-                args.state.epoch(),
-                Lifecycle::Running,
-                None,
-                args.run_instance,
-            ),
+        let live_progress = Progressing::live(
+            args.state.epoch(),
+            Lifecycle::Running,
+            None,
+            args.run_instance,
         );
+        let progress = self.progress(args.run_id, live_progress);
         let resolved = args.settings.as_ref().map(RunSettings::resolved);
         let share = get_or_default(resolved, &RUN_SHARE);
         let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
@@ -7046,6 +7079,7 @@ impl Registry {
             warnings: &warnings,
             state: &args.state,
             initial_seq: args.initial_trace_seq,
+            resume: args.trace_resume,
         });
         let (identity, stop) = self.build_run_identity(
             args.run_id,
@@ -7095,24 +7129,25 @@ impl Registry {
             sdk_handlers: self.sdk_handlers.get(&args.connection).cloned(),
             behind_gateway: args.behind_gateway,
         });
+        let shared = Arc::new(Shared {
+            stop,
+            essential_write_failed,
+            end,
+            plugins,
+            charging,
+            keys,
+            warnings,
+            governor,
+            progress,
+            politeness,
+            own_robots_txt: OwnCopies::new(args.state.clone()),
+            files,
+            trace,
+            entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
+            send_window,
+        });
         let run = LiveRun {
-            shared: Arc::new(Shared {
-                stop,
-                essential_write_failed,
-                end,
-                plugins,
-                charging,
-                keys,
-                warnings,
-                governor,
-                progress,
-                politeness,
-                own_robots_txt: OwnCopies::new(args.state.clone()),
-                files,
-                trace,
-                entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
-                send_window,
-            }),
+            shared,
             identity,
             state: args.state,
             owner,
@@ -7265,14 +7300,25 @@ impl Registry {
         let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
         let warn_owner = Arc::clone(args.run_owner);
         let warn_sink = args.warnings.clone();
+        let warn_state = args.state.clone();
         let warn_run_id = args.run_id.clone();
         let on_stopped = run_trace::OnTraceStopped::new(move |info| {
             let warnings = warn_sink.clone();
+            let state = warn_state.clone();
             let run_id = warn_run_id.clone();
             warn_owner.spawn(async move {
                 let warning = report::no_trace_warning(&info);
                 if let Err(error) = warnings.warn_once(warning).await {
                     tracing::warn!(%error, %run_id, "the Run's `no_trace` warning was not kept");
+                }
+                let mark = info.to_no_trace_mark();
+                if let Err(error) = state
+                    .write(move |connection| {
+                        run_trace::index::record_no_trace(connection, trace_keep, &mark)
+                    })
+                    .await
+                {
+                    tracing::warn!(%error, %run_id, "the Run's `no_trace` stop mark was not persisted");
                 }
             });
         });
@@ -7290,12 +7336,33 @@ impl Registry {
                             &update.upserted,
                             &update.removed_ids,
                             &update.gaps,
+                            update.replace_gaps,
                         )
                     })
                     .await
                 {
                     tracing::warn!(%error, %run_id, "the closed trace segment metadata was not indexed");
                 }
+            });
+        });
+        let takeover_owner = Arc::clone(args.run_owner);
+        let takeover_state = args.state.clone();
+        let takeover_run_id = args.run_id.clone();
+        let takeover_folder = args.folder.join("trace");
+        let on_takeover = run_trace::OnTakeover::new(move |persisted| {
+            let state = takeover_state.clone();
+            let run_id = takeover_run_id.clone();
+            let folder = takeover_folder.clone();
+            takeover_owner.spawn(async move {
+                if let Err(error) = state
+                    .write(move |connection| {
+                        run_trace::index::record_takeover(connection, trace_keep, &folder)
+                    })
+                    .await
+                {
+                    tracing::warn!(%error, %run_id, "the Run's takeover trace flag was not persisted");
+                }
+                let _ = persisted.send(true);
             });
         });
         let trace = run_trace::RunTrace::new_for_run(run_trace::RunTraceParts {
@@ -7312,6 +7379,8 @@ impl Registry {
             clock: self.setup.engine.clock(),
             on_stopped: Some(on_stopped),
             on_segment_closed: Some(on_segment_closed),
+            on_takeover: Some(on_takeover),
+            resume: args.resume,
         });
         (trace_owner, trace)
     }
@@ -8493,6 +8562,7 @@ impl Registry {
             extra_limit_scopes: &extra_limit_scopes,
             run_instance: run_instance.clone(),
             initial_trace_seq: 1,
+            trace_resume: None,
         });
         if let Some(level) = initial_trace_storage {
             apply_trace_storage_level(&run, folder.join("trace"), level, self.setup.engine.clock());
@@ -8559,11 +8629,7 @@ impl Registry {
             lock,
             connection,
             lifecycle,
-            initial_trace_storage,
         } = params;
-        if let Some(level) = initial_trace_storage {
-            apply_trace_storage_level(&run, folder.join("trace"), level, self.setup.engine.clock());
-        }
         let trace_sampled = self.setup.governor.sample(folder.join("trace"));
         let kind = recorded.kind;
         let live = Live {
@@ -8714,6 +8780,7 @@ impl Registry {
         &mut self,
         params: NewResumedRun,
     ) -> (LiveRun, watch::Sender<bool>, Arc<TaskOwner>) {
+        let trace_folder = self.folder(&params.run_id).join("trace");
         let (run, let_finish) = self.new_run(NewRunArgs {
             run_id: &params.run_id,
             kind: params.kind,
@@ -8728,7 +8795,11 @@ impl Registry {
             extra_limit_scopes: &params.extra_limit_scopes,
             run_instance: params.run_instance,
             initial_trace_seq: params.initial_trace_seq,
+            trace_resume: Some(params.trace_resume),
         });
+        if let Some(level) = params.initial_trace_storage {
+            apply_trace_storage_level(&run, trace_folder, level, self.setup.engine.clock());
+        }
         (run, let_finish, Arc::clone(&self.disk))
     }
 }
@@ -8747,6 +8818,7 @@ struct NewRunArgs<'a> {
     extra_limit_scopes: &'a [LimitScope],
     run_instance: Option<RunInstance>,
     initial_trace_seq: u64,
+    trace_resume: Option<run_trace::TraceResumeInit>,
 }
 
 struct RunChargingArgs<'a> {
@@ -8769,6 +8841,7 @@ struct NewTraceArgs<'a> {
     warnings: &'a ReportWarnings,
     state: &'a RunState,
     initial_seq: u64,
+    resume: Option<run_trace::TraceResumeInit>,
 }
 
 /// The registry's loop is gone: the engine stops, and so does the work
@@ -9013,15 +9086,12 @@ impl Decisions {
             timeout,
             checkpoint_interval,
             initial_trace_storage,
+            initial_trace_seq,
+            trace_resume,
         } = activation;
         let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
         let (recipe, recording) = parse_recorded_inputs(&recorded.inputs).unwrap_or_default();
         let strict_replay = is_strict_replay(recording.as_ref());
-        let initial_trace_seq = state
-            .read(run_trace::index::max_last_seq)
-            .await
-            .unwrap_or(0)
-            .saturating_add(1);
         let (run, let_finish, disk_owner) = self
             .ask(|answer| Decision::NewResumedRun {
                 params: Box::new(NewResumedRun {
@@ -9038,6 +9108,8 @@ impl Decisions {
                     extra_limit_scopes,
                     run_instance: recorded.run_instance.clone(),
                     initial_trace_seq,
+                    initial_trace_storage,
+                    trace_resume,
                 }),
                 answer,
             })
@@ -9067,7 +9139,6 @@ impl Decisions {
                     // stops it (ADR 0102).
                     connection: connection.filter(|_| !detached),
                     lifecycle,
-                    initial_trace_storage,
                 }),
                 answer,
             })
@@ -9872,7 +9943,10 @@ impl Closing {
             self.run.identity.id().clone(),
             self.run.identity.folder().to_owned(),
         );
-        let end_snapshot = trace.finalize_for_end().await.unwrap_or_default();
+        let (end_snapshot, finalize_error) = trace.finalize_for_end_with_partial().await;
+        if let Some(error) = finalize_error {
+            tracing::warn!(%error, %run_id, "the Run trace failed during end finalization and stopped with write_failed");
+        }
         let no_trace = trace.stopped_info().cloned().or_else(|| {
             trace
                 .is_stopped()
@@ -10143,14 +10217,14 @@ enum WriteEnd {
     Failed(RunStateError),
 }
 
-struct TraceEndIndex {
-    segments: Vec<run_trace::SegmentMeta>,
-    gaps: Vec<TraceGap>,
-    cap_mutated: bool,
-    keep: TraceKeep,
-    no_trace: Option<NoTraceMark>,
-    had_takeover: bool,
-    had_effect: bool,
+pub(super) struct TraceEndIndex {
+    pub(super) segments: Vec<run_trace::SegmentMeta>,
+    pub(super) gaps: Vec<TraceGap>,
+    pub(super) cap_mutated: bool,
+    pub(super) keep: TraceKeep,
+    pub(super) no_trace: Option<NoTraceMark>,
+    pub(super) had_takeover: bool,
+    pub(super) had_effect: bool,
 }
 
 struct RunEndNotificationInputs<'a> {
@@ -10167,12 +10241,12 @@ struct RunEndNotificationInputs<'a> {
 /// commits `trace_segments`, `trace_gaps`, and `trace_meta` inside the Run's
 /// end transaction. Returns whether unretained diagnostic segments must be
 /// pruned from disk once the trace actor stops.
-fn commit_run_end_trace_index(
+pub(super) fn commit_run_end_trace_index(
     connection: &Connection,
     report: &RunReport,
     trace_end: &TraceEndIndex,
 ) -> rusqlite::Result<bool> {
-    let prior_meta = run_trace::index::read_meta_full(connection)?;
+    let prior_meta = run_trace::index::read_meta(connection)?;
     let had_takeover =
         trace_end.had_takeover || prior_meta.as_ref().is_some_and(|meta| meta.had_takeover);
     let had_effect = trace_end.had_effect
@@ -10188,14 +10262,24 @@ fn commit_run_end_trace_index(
                 || had_effect
         }
     };
-    let meta_no_trace = trace_end.no_trace.clone().or_else(|| {
-        (!should_retain).then(|| NoTraceMark {
-            mark: "no_trace".to_owned(),
-            reason: "not_needed".to_owned(),
-            folder: None,
-            stopped_at: None,
+    let meta_no_trace = trace_end
+        .no_trace
+        .clone()
+        .or_else(|| {
+            prior_meta
+                .as_ref()
+                .and_then(|meta| meta.no_trace.as_ref())
+                .filter(|mark| matches!(mark.reason.as_str(), "storage_critical" | "write_failed"))
+                .cloned()
         })
-    });
+        .or_else(|| {
+            (!should_retain).then(|| NoTraceMark {
+                mark: "no_trace".to_owned(),
+                reason: "not_needed".to_owned(),
+                folder: None,
+                stopped_at: None,
+            })
+        });
     let meta = run_trace::TraceMetaRecord {
         keep: trace_end.keep,
         no_trace: meta_no_trace,
@@ -10206,18 +10290,8 @@ fn commit_run_end_trace_index(
     if should_retain {
         let mut merged_gaps = run_trace::index::read_gaps(connection)?;
         merged_gaps.extend(trace_end.gaps.iter().cloned());
-        merged_gaps.sort_by(|left, right| {
-            left.from_seq
-                .cmp(&right.from_seq)
-                .then_with(|| left.to_seq.cmp(&right.to_seq))
-                .then_with(|| left.reason.cmp(&right.reason))
-        });
-        merged_gaps.dedup_by(|left, right| {
-            left.from_seq == right.from_seq
-                && left.to_seq == right.to_seq
-                && left.reason == right.reason
-        });
-        run_trace::index::write_run_end_index_full(
+        let merged_gaps = run_trace::normalize_gaps(merged_gaps);
+        run_trace::index::write_run_end_index(
             connection,
             &trace_end.segments,
             &merged_gaps,
@@ -10225,7 +10299,7 @@ fn commit_run_end_trace_index(
             trace_end.cap_mutated,
         )?;
     } else {
-        run_trace::index::write_run_end_index_full(connection, &[], &[], &meta, true)?;
+        run_trace::index::write_run_end_index(connection, &[], &[], &meta, true)?;
     }
     Ok(!should_retain && trace_end.keep == TraceKeep::WhenNeeded)
 }

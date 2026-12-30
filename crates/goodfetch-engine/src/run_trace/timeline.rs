@@ -259,6 +259,144 @@ pub struct TimelineRead<'a> {
     pub kinds: Option<&'a [TimelineKind]>,
 }
 
+/// Maximum number of gap entries retained in `GapState` so long Continuous
+/// crawls or repeated evictions keep gap memory and SQLite rows bounded
+/// (`STYLE.md`).
+pub const MAX_TRACE_GAPS: usize = 256;
+
+const fn is_coalescible_gap_reason(reason: &TraceGapReason) -> bool {
+    matches!(
+        reason,
+        TraceGapReason::FramesEvicted
+            | TraceGapReason::SegmentsEvicted
+            | TraceGapReason::OversizedEntry
+    )
+}
+
+fn sum_opt(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn max_opt(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn merge_spanning_gap(left: &mut TraceGap, right: TraceGap) {
+    left.from_seq = left.from_seq.min(right.from_seq);
+    left.to_seq = left.to_seq.max(right.to_seq);
+    left.dropped_entries = sum_opt(left.dropped_entries, right.dropped_entries);
+    left.evicted_bytes = sum_opt(left.evicted_bytes, right.evicted_bytes);
+    if right.recorded_at.is_some() {
+        left.recorded_at = right.recorded_at;
+    }
+}
+
+/// Sorts, deduplicates, and coalesces contiguous same-reason gaps
+/// (`FramesEvicted`, `SegmentsEvicted`, `OversizedEntry`) into canonical
+/// sequence order. Contained sub-ranges of the same coalescible reason are
+/// folded without double-counting when merging SQLite rows with live
+/// `GapState` snapshots.
+#[must_use]
+pub fn normalize_gaps(mut gaps: Vec<TraceGap>) -> Vec<TraceGap> {
+    if gaps.len() <= 1 {
+        return gaps;
+    }
+    gaps.sort_by(|left, right| {
+        left.reason
+            .cmp(&right.reason)
+            .then_with(|| left.from_seq.cmp(&right.from_seq))
+            .then_with(|| right.to_seq.cmp(&left.to_seq))
+    });
+    let mut merged: Vec<TraceGap> = Vec::with_capacity(gaps.len());
+    for gap in gaps {
+        if let Some(prev) = merged.last_mut()
+            && prev.reason == gap.reason
+        {
+            if prev.from_seq == gap.from_seq && prev.to_seq == gap.to_seq {
+                prev.dropped_entries = max_opt(prev.dropped_entries, gap.dropped_entries);
+                prev.evicted_bytes = max_opt(prev.evicted_bytes, gap.evicted_bytes);
+                if prev.recorded_at.is_none() {
+                    prev.recorded_at = gap.recorded_at;
+                }
+                continue;
+            }
+            if is_coalescible_gap_reason(&gap.reason) {
+                if gap.to_seq <= prev.to_seq {
+                    continue;
+                }
+                if gap.from_seq == prev.to_seq.saturating_add(1) {
+                    merge_spanning_gap(prev, gap);
+                    continue;
+                }
+                if gap.from_seq <= prev.to_seq {
+                    prev.to_seq = prev.to_seq.max(gap.to_seq);
+                    prev.dropped_entries = max_opt(prev.dropped_entries, gap.dropped_entries);
+                    prev.evicted_bytes = max_opt(prev.evicted_bytes, gap.evicted_bytes);
+                    if gap.recorded_at.is_some() {
+                        prev.recorded_at = gap.recorded_at;
+                    }
+                    continue;
+                }
+            }
+        }
+        merged.push(gap);
+    }
+    merged.sort_by(|left, right| {
+        left.from_seq
+            .cmp(&right.from_seq)
+            .then_with(|| left.to_seq.cmp(&right.to_seq))
+            .then_with(|| left.reason.cmp(&right.reason))
+    });
+    merged
+}
+
+/// Inserts `incoming` into `gaps`, coalescing contiguous/overlapping
+/// same-reason eviction/bounding gaps and enforcing [`MAX_TRACE_GAPS`] by
+/// folding the two oldest gaps of a coalescible reason when exceeded.
+pub(super) fn coalesce_gap_into_list(gaps: &mut Vec<TraceGap>, incoming: TraceGap) {
+    if is_coalescible_gap_reason(&incoming.reason) {
+        if let Some(last) = gaps.last_mut()
+            && last.reason == incoming.reason
+            && incoming.from_seq == last.to_seq.saturating_add(1)
+        {
+            merge_spanning_gap(last, incoming);
+            return;
+        }
+        gaps.push(incoming);
+        *gaps = normalize_gaps(std::mem::take(gaps));
+    } else {
+        gaps.push(incoming);
+    }
+    while gaps.len() > MAX_TRACE_GAPS {
+        let Some((first_idx, second_idx)) = find_oldest_coalescible_pair(gaps) else {
+            break;
+        };
+        let second = gaps.remove(second_idx);
+        merge_spanning_gap(&mut gaps[first_idx], second);
+    }
+}
+
+fn find_oldest_coalescible_pair(gaps: &[TraceGap]) -> Option<(usize, usize)> {
+    for first in 0..gaps.len() {
+        let reason = &gaps[first].reason;
+        if !is_coalescible_gap_reason(reason) {
+            continue;
+        }
+        for (offset, candidate) in gaps[(first + 1)..].iter().enumerate() {
+            if &candidate.reason == reason {
+                return Some((first, first + 1 + offset));
+            }
+        }
+    }
+    None
+}
+
 fn merge_gaps(
     indexed: &[TraceGap],
     no_trace: Option<&NoTraceMark>,
@@ -285,18 +423,7 @@ fn merge_gaps(
             });
         }
     }
-    gaps.sort_by(|left, right| {
-        left.from_seq
-            .cmp(&right.from_seq)
-            .then_with(|| left.to_seq.cmp(&right.to_seq))
-            .then_with(|| left.reason.cmp(&right.reason))
-    });
-    gaps.dedup_by(|left, right| {
-        left.from_seq == right.from_seq
-            && left.to_seq == right.to_seq
-            && left.reason == right.reason
-    });
-    gaps
+    normalize_gaps(gaps)
 }
 
 /// Reads one paged slice of the Run's Timeline from segments + `requests.jsonl`.
@@ -496,13 +623,12 @@ pub(super) fn collect_segment_files(
     clippy::disallowed_methods,
     reason = "runs on the engine TaskOwner blocking policy"
 )]
-fn read_stopped_mark(run_folder: &Path) -> Option<NoTraceMark> {
+pub(super) fn read_stopped_file(run_folder: &Path) -> Option<TraceStopped> {
     let bytes = std::fs::read(run_folder.join(RUN_TRACE_STOPPED)).ok()?;
-    let stopped: TraceStopped = serde_json::from_slice(&bytes).ok()?;
-    Some(NoTraceMark {
-        mark: stopped.mark,
-        reason: stopped.reason,
-        folder: Some(stopped.folder),
-        stopped_at: (!stopped.stopped_at.is_empty()).then_some(stopped.stopped_at),
-    })
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn read_stopped_mark(run_folder: &Path) -> Option<NoTraceMark> {
+    let stopped = read_stopped_file(run_folder)?;
+    Some(stopped.to_no_trace_mark())
 }

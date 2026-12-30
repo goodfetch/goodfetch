@@ -25,16 +25,19 @@ use zip::ZipArchive;
 use super::disk_view::DiskView;
 use super::run::{call, run_folder};
 use super::storage::configure;
-use super::{Client, attached_on, engine_with, hello};
+use super::{Client, attached_on, dependencies, engine_with, hello};
 use crate::audit::AuditLog;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::engine::Engine;
 use crate::home::Home;
 use crate::metrics::{METER, Metrics};
+use crate::run_state::RUN_FILE;
 use crate::run_trace::{StoredArtifact, TimelineRecord};
 use crate::runs::{Ending, ReportPart};
 use crate::tasks::{BlockingPolicy, TaskOwner};
+use crate::transport::{self, Network};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 const MB: u64 = 1_000_000;
 const LEVELS: &str = "storage.low_free = 2000000\nstorage.critical_free = 1000000\n";
@@ -88,9 +91,24 @@ async fn trace_act(params: Value, context: CallContext) -> Result<Value, CallErr
             let name = params["name"].as_str().unwrap_or("click").to_owned();
             let with_frame = params["frame"].as_bool().unwrap_or(true);
             let with_dom = params["dom"].as_bool().unwrap_or(true);
-            let frame = with_frame.then(|| StoredArtifact::from_bytes("image/jpeg", b"\xff\xd8f"));
-            let dom_snapshot = with_dom
-                .then(|| StoredArtifact::from_bytes("application/json", br#"{"dom":true}"#));
+            let frame_len =
+                usize::try_from(params["frame_bytes"].as_u64().unwrap_or(0)).unwrap_or(0);
+            let dom_len = usize::try_from(params["dom_bytes"].as_u64().unwrap_or(0)).unwrap_or(0);
+            let frame = with_frame.then(|| {
+                if frame_len > 0 {
+                    StoredArtifact::from_bytes("image/jpeg", &vec![0xaa_u8; frame_len])
+                } else {
+                    StoredArtifact::from_bytes("image/jpeg", b"\xff\xd8f")
+                }
+            });
+            let dom_snapshot = with_dom.then(|| {
+                if dom_len > 0 {
+                    StoredArtifact::from_bytes("application/json", &vec![b'x'; dom_len])
+                } else {
+                    StoredArtifact::from_bytes("application/json", br#"{"dom":true}"#)
+                }
+            });
+            let with_network = params["network"].as_bool().unwrap_or(true);
             run.trace
                 .timeline_append(TimelineRecord {
                     page_id: Some("p1".to_owned()),
@@ -101,17 +119,19 @@ async fn trace_act(params: Value, context: CallContext) -> Result<Value, CallErr
                 })
                 .await
                 .unwrap();
-            run.trace
-                .timeline_append(TimelineRecord {
-                    page_id: Some("p1".to_owned()),
-                    name: Some("network".to_owned()),
-                    url: Some("https://example.test/api".to_owned()),
-                    status: Some(200),
-                    method: Some("GET".to_owned()),
-                    ..TimelineRecord::new(TimelineKind::Network)
-                })
-                .await
-                .unwrap();
+            if with_network {
+                run.trace
+                    .timeline_append(TimelineRecord {
+                        page_id: Some("p1".to_owned()),
+                        name: Some("network".to_owned()),
+                        url: Some("https://example.test/api".to_owned()),
+                        status: Some(200),
+                        method: Some("GET".to_owned()),
+                        ..TimelineRecord::new(TimelineKind::Network)
+                    })
+                    .await
+                    .unwrap();
+            }
         }
         "frame_only" => {
             run.trace
@@ -131,7 +151,7 @@ async fn trace_act(params: Value, context: CallContext) -> Result<Value, CallErr
                 .unwrap();
         }
         "takeover" => {
-            run.trace.mark_takeover();
+            run.trace.mark_takeover_durable().await;
         }
         "fail" => {
             run.end
@@ -896,5 +916,785 @@ fn trace_never_and_default_cap_hold_e5_counted_work_limits() {
         ],
         [0, 0, 0, 0, 0],
         "trace.keep=never must open zero files, spawn zero tasks, and format nothing"
+    );
+}
+
+/// Runs `calls` against a fresh `retention_engine()` on `env`, then kills the
+/// engine immediately (dropping the runtime with live Runs still `running`).
+fn killed_retention_after(env: &TestEnv, calls: &[(&str, Value)]) {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let engine = retention_engine();
+        let serving = engine.run_attached(Network::InMemory(network), dependencies(env));
+        let talk = async {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Client {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            open_client(&mut client).await;
+            for (id, (method, params)) in (1_i64..).zip(calls) {
+                let reply = call(&mut client, id, method, params.clone()).await;
+                assert!(reply.get("result").is_some(), "{method} failed: {reply}");
+            }
+        };
+        tokio::select! {
+            served = serving => panic!("engine ended unexpectedly: {served:?}"),
+            () = talk => {}
+        }
+    });
+}
+
+fn read_zip_member(path: &str, member: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let bytes = std::fs::read(path).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut file = archive.by_name(member).ok()?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out).unwrap();
+    Some(out)
+}
+
+/// B4 end-to-end regression (`runs.rs:9875`): a cap-rewrite I/O failure during
+/// `run.finish` must propagate `write_failed` (`no_trace` warning on report,
+/// `no_trace.reason == "write_failed"` on Timeline, `WriteFailed` gap, and
+/// preserved partial cap eviction mutations) without failing the Run.
+#[cfg(target_os = "linux")]
+#[test]
+fn finalize_for_end_io_failure_propagates_write_failed_and_preserves_partial_cap_state() {
+    let env = TestEnv::new();
+    let id = "b4-finalize-io";
+
+    // Epoch 1: write 9 frame+DOM steps across >= 3 segments under a 48 KiB cap, then pause.
+    attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.start",
+            json!({
+                "run_id": id,
+                "settings": { "trace": { "keep": "always", "max_size": 49_152 } },
+            }),
+        )
+        .await;
+        for i in 1..=9_i64 {
+            call(
+                &mut client,
+                i + 1,
+                "test.trace_act",
+                json!({
+                    "run_id": id,
+                    "op": "step",
+                    "name": format!("f-{i}"),
+                    "frame_bytes": 3_000,
+                    "network": false,
+                }),
+            )
+            .await;
+        }
+        call(&mut client, 20, "run.pause", json!({ "run_id": id })).await;
+    });
+
+    let folder = run_folder(&env, id);
+    let mut segs = segment_files_in(&folder);
+    segs.sort();
+    assert!(segs.len() >= 3, "need >= 3 segments, got {segs:?}");
+
+    // Replace segment 2 with a directory so stripping segment 1 succeeds while
+    // reading segment 2 fails with `EISDIR` during `run.finish`.
+    let second_segment_path = folder.join("trace").join(&segs[1]);
+    std::fs::remove_file(&second_segment_path).unwrap();
+    std::fs::create_dir_all(&second_segment_path).unwrap();
+
+    let (finished, report) = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.resume",
+            json!({
+                "run_id": id,
+                "settings": { "trace": { "keep": "always", "max_size": 4_096 } },
+            }),
+        )
+        .await;
+        // Write one tiny step so the trace writer actor is started in epoch 2.
+        call(
+            &mut client,
+            2,
+            "test.trace_act",
+            json!({
+                "run_id": id,
+                "op": "step",
+                "name": "epoch2-trigger",
+                "frame": false,
+                "network": false,
+            }),
+        )
+        .await;
+        let finished = call(&mut client, 3, "run.finish", json!({ "run_id": id })).await;
+        let report = call(&mut client, 4, "run.report", json!({ "run_id": id })).await;
+        (finished, report)
+    });
+
+    // Clear the synthetic fault directory so post-finish `run.timeline` can
+    // read surviving segments and verify SQLite + Timeline state agree.
+    std::fs::remove_dir_all(&second_segment_path).unwrap();
+    let timeline = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.timeline",
+            json!({ "run_id": id, "limit": 500 }),
+        )
+        .await
+    });
+
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "diagnostic trace write failure must never fail the Run: {finished}"
+    );
+    let warnings = report["result"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == json!("no_trace")
+                && w["details"]["reason"] == json!("write_failed")),
+        "run.report must carry no_trace(write_failed) warning: {report}"
+    );
+    assert_eq!(
+        timeline["result"]["no_trace"]["reason"],
+        json!("write_failed"),
+        "run.timeline must report no_trace write_failed: {timeline}"
+    );
+    let gaps = timeline["result"]["gaps"].as_array().unwrap();
+    assert!(
+        gaps.iter()
+            .any(|g| g["reason"] == json!(TraceGapReason::FramesEvicted.as_str())),
+        "partial FramesEvicted gap from segment 1 must be preserved: {gaps:?}"
+    );
+    assert!(
+        gaps.iter()
+            .any(|g| g["reason"] == json!(TraceGapReason::WriteFailed.as_str())),
+        "WriteFailed gap must be present: {gaps:?}"
+    );
+}
+
+/// B5 regression: crashing uncleanly BEFORE the first segment rollover leaves
+/// `trace_segments` empty in SQLite while `trace/segment-000001.jsonl` holds
+/// `seq 1..=N` on disk. Resuming must compute `initial_trace_seq` from
+/// `max(sqlite_max_last_seq, disk_max_seq) + 1` so epoch 2 never reuses
+/// overlapping `seq` numbers.
+#[test]
+fn unclean_crash_resume_before_first_rollover_never_reuses_seq_numbers() {
+    let env = TestEnv::new();
+    let id = "b5-crash-seq";
+
+    killed_retention_after(
+        &env,
+        &[
+            (
+                "run.start",
+                json!({ "run_id": id, "settings": { "trace": { "keep": "always" } } }),
+            ),
+            (
+                "test.trace_act",
+                json!({ "run_id": id, "op": "step", "name": "epoch1-a" }),
+            ),
+            (
+                "test.trace_act",
+                json!({ "run_id": id, "op": "step", "name": "epoch1-b" }),
+            ),
+        ],
+    );
+
+    // Precondition: SQLite `trace_segments` has 0 rows (no rollover / clean end),
+    // while `trace/segment-000001.jsonl` already has seq 1..=4 on disk.
+    let folder = run_folder(&env, id);
+    let db = Connection::open(folder.join(RUN_FILE)).unwrap();
+    let seg_rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM trace_segments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seg_rows, 0, "precondition: no segment indexed before crash");
+    drop(db);
+
+    let timeline = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.resume",
+            json!({ "run_id": id, "settings": { "trace": { "keep": "always" } } }),
+        )
+        .await;
+        call(
+            &mut client,
+            2,
+            "test.trace_act",
+            json!({ "run_id": id, "op": "step", "name": "epoch2-a" }),
+        )
+        .await;
+        call(&mut client, 3, "run.finish", json!({ "run_id": id })).await;
+        call(
+            &mut client,
+            4,
+            "run.timeline",
+            json!({ "run_id": id, "limit": 50 }),
+        )
+        .await
+    });
+
+    // Verify raw segment files on disk have strictly disjoint, increasing `seq` values.
+    let seg1_seqs: Vec<u64> = std::fs::read_to_string(folder.join("trace/segment-000001.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    let seg2_seqs: Vec<u64> = std::fs::read_to_string(folder.join("trace/segment-000002.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seg1_seqs, vec![1, 2, 3, 4]);
+    assert!(
+        seg2_seqs.first().copied().unwrap() > *seg1_seqs.last().unwrap(),
+        "epoch 2 seqs ({seg2_seqs:?}) must not overlap epoch 1 seqs ({seg1_seqs:?})"
+    );
+    let steps = timeline["result"]["steps"].as_array().unwrap();
+    let step_ids: Vec<u64> = steps
+        .iter()
+        .map(|s| s["step_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(step_ids, vec![1, 2, 3, 4, 5, 6]);
+}
+
+/// B6a regression: `had_takeover` is persisted durably on takeover, so crashing
+/// uncleanly after a takeover, resuming, and finishing cleanly as `verified`
+/// under `trace.keep: when_needed` still retains the takeover trace instead of
+/// pruning it as `not_needed`.
+#[test]
+fn takeover_persists_durably_across_unclean_crash_and_resume_under_when_needed() {
+    let env = TestEnv::new();
+    let id = "b6-crash-takeover";
+
+    killed_retention_after(
+        &env,
+        &[
+            ("run.start", json!({ "run_id": id })),
+            (
+                "test.trace_act",
+                json!({ "run_id": id, "op": "step", "name": "before-crash" }),
+            ),
+            ("test.trace_act", json!({ "run_id": id, "op": "takeover" })),
+        ],
+    );
+
+    let (timeline, trace_reply) = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        call(&mut client, 1, "run.resume", json!({ "run_id": id })).await;
+        call(
+            &mut client,
+            2,
+            "test.trace_act",
+            json!({ "run_id": id, "op": "step", "name": "after-resume" }),
+        )
+        .await;
+        call(&mut client, 3, "run.finish", json!({ "run_id": id })).await;
+        let timeline = call(
+            &mut client,
+            4,
+            "run.timeline",
+            json!({ "run_id": id, "limit": 50 }),
+        )
+        .await;
+        let trace_reply = call(&mut client, 5, "run.trace", json!({ "run_id": id })).await;
+        (timeline, trace_reply)
+    });
+
+    assert!(
+        timeline["result"]["no_trace"].is_null(),
+        "takeover trace must be retained across crash+resume: {timeline}"
+    );
+    let steps = timeline["result"]["steps"].as_array().unwrap();
+    assert!(
+        steps.iter().any(|s| s["name"] == json!("before-crash"))
+            && steps.iter().any(|s| s["name"] == json!("after-resume")),
+        "steps from both epochs must survive: {timeline}"
+    );
+    assert!(trace_reply["result"]["trace"].is_object());
+    let db = Connection::open(run_folder(&env, id).join(RUN_FILE)).unwrap();
+    let had_takeover: i64 = db
+        .query_row(
+            "SELECT had_takeover FROM trace_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(had_takeover, 1);
+}
+
+/// B6b regression: dead-owner `run.abort` (`TakeOver::stop`) on a Run started
+/// with `trace.keep: never` passes the actual `no_trace` reason (`never`) and
+/// commits `trace_meta` so `run.report` and `run.timeline` agree.
+#[test]
+fn dead_owner_abort_on_trace_keep_never_commits_no_trace_on_report_and_timeline() {
+    let env = TestEnv::new();
+    let id = "b6-dead-never";
+
+    killed_retention_after(
+        &env,
+        &[(
+            "run.start",
+            json!({ "run_id": id, "settings": { "trace": { "keep": "never" } } }),
+        )],
+    );
+
+    let (aborted, report, timeline) =
+        attached_on(&retention_engine(), &env, |mut client| async move {
+            open_client(&mut client).await;
+            let aborted = call(&mut client, 1, "run.abort", json!({ "run_id": id })).await;
+            let report = call(&mut client, 2, "run.report", json!({ "run_id": id })).await;
+            let timeline = call(&mut client, 3, "run.timeline", json!({ "run_id": id })).await;
+            (aborted, report, timeline)
+        });
+
+    assert_eq!(aborted["result"]["lifecycle"], json!("stopped"));
+    let warnings = report["result"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == json!("no_trace") && w["details"]["reason"] == json!("never")),
+        "dead-owner abort report must include no_trace(never): {report}"
+    );
+    assert_eq!(
+        timeline["result"]["no_trace"]["mark"],
+        json!("no_trace"),
+        "{timeline}"
+    );
+    assert_eq!(
+        timeline["result"]["no_trace"]["reason"],
+        json!("never"),
+        "{timeline}"
+    );
+    assert_eq!(timeline["result"]["steps"], json!([]));
+
+    let db = Connection::open(run_folder(&env, id).join(RUN_FILE)).unwrap();
+    let (keep, reason, retained): (String, Option<String>, i64) = db
+        .query_row(
+            "SELECT trace_keep, no_trace_reason, retained FROM trace_meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(keep, "never");
+    assert_eq!(reason.as_deref(), Some("never"));
+    assert_eq!(retained, 0);
+}
+
+/// B7a + B7b + B7c regression:
+/// 1. Starting on an already-`critical` trace mount synchronously marks the
+///    trace stopped and records `CriticalStorage` even though the writer never
+///    starts.
+/// 2. Resuming after a prior `storage_critical` stop stays stopped (no
+///    post-stop steps, no `trace/settings.jsonl`, and `trace_meta.no_trace_reason`
+///    stays `"storage_critical"`, never cleared to `NULL`).
+/// 3. Resuming onto a `critical` trace mount applies `apply_trace_storage_level`
+///    synchronously BEFORE `trace_changes`, so `trace/settings.jsonl` is never
+///    written to the critical disk.
+#[test]
+fn critical_storage_start_and_resume_stay_stopped_never_write_settings_and_record_gap() {
+    let long_interval = "version = \"0.1\"\n\n[settings]\ngovernor.sample_interval = 60000\nstorage.low_free = 2000000\nstorage.critical_free = 1000000\n";
+
+    // Part 1: Start on already-critical trace mount -> CriticalStorage gap without starting writer.
+    let env1 = TestEnv::new();
+    std::fs::create_dir_all(env1.home().join("1")).unwrap();
+    std::fs::write(env1.home().join("1/configuration.toml"), long_interval).unwrap();
+    let view1 = DiskView::default();
+    view1.mount(env1.home(), 100 * MB, 50 * MB);
+    view1.mount(
+        &run_folder(&env1, "b7-start-crit").join("trace"),
+        100 * MB,
+        MB / 2,
+    );
+
+    let (status1, report1, timeline1) = attached_on(
+        &retention_engine().with_governor(view1.system()),
+        &env1,
+        |mut client| async move {
+            open_client(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": "b7-start-crit",
+                    "settings": { "trace": { "keep": "always" } },
+                }),
+            )
+            .await;
+            let status = call(
+                &mut client,
+                2,
+                "test.trace_act",
+                json!({ "run_id": "b7-start-crit", "op": "status" }),
+            )
+            .await;
+            call(
+                &mut client,
+                3,
+                "test.trace_act",
+                json!({ "run_id": "b7-start-crit", "op": "step", "name": "blocked-step" }),
+            )
+            .await;
+            call(
+                &mut client,
+                4,
+                "run.finish",
+                json!({ "run_id": "b7-start-crit" }),
+            )
+            .await;
+            let report = call(
+                &mut client,
+                5,
+                "run.report",
+                json!({ "run_id": "b7-start-crit" }),
+            )
+            .await;
+            let timeline = call(
+                &mut client,
+                6,
+                "run.timeline",
+                json!({ "run_id": "b7-start-crit" }),
+            )
+            .await;
+            (status, report, timeline)
+        },
+    );
+    assert_eq!(status1["result"]["stopped"], json!(true));
+    assert_eq!(
+        segment_files_in(&run_folder(&env1, "b7-start-crit")),
+        Vec::<String>::new()
+    );
+    assert!(
+        report1["result"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == json!("no_trace")
+                && w["details"]["reason"] == json!("storage_critical")),
+        "{report1}"
+    );
+    assert_eq!(
+        timeline1["result"]["no_trace"]["reason"],
+        json!("storage_critical")
+    );
+    assert!(
+        timeline1["result"]["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["reason"] == json!(TraceGapReason::CriticalStorage.as_str())),
+        "CriticalStorage gap must be recorded even when writer never started: {timeline1}"
+    );
+
+    // Part 2: Resume after prior `storage_critical` stop stays stopped even on healthy disk.
+    let env2 = TestEnv::new();
+    configure(&env2, LEVELS);
+    let view2 = DiskView::default();
+    view2.mount(env2.home(), 100 * MB, 50 * MB);
+    let trace_disk2 = view2.mount(
+        &run_folder(&env2, "b7-resume-prior").join("trace"),
+        100 * MB,
+        50 * MB,
+    );
+    let ctl2 = view2.clone();
+
+    let (resumed_status, report2, timeline2) = attached_on(
+        &retention_engine().with_governor(view2.system()),
+        &env2,
+        |mut client| async move {
+            open_client(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": "b7-resume-prior",
+                    "settings": { "trace": { "keep": "always" } },
+                }),
+            )
+            .await;
+            call(
+                &mut client,
+                2,
+                "test.trace_act",
+                json!({ "run_id": "b7-resume-prior", "op": "step", "name": "before-stop" }),
+            )
+            .await;
+            // Drop trace disk into `critical` so trace stops and writes `trace/stopped.json`.
+            ctl2.set_free(trace_disk2, MB / 2);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            call(
+                &mut client,
+                3,
+                "run.pause",
+                json!({ "run_id": "b7-resume-prior" }),
+            )
+            .await;
+
+            // Recover trace disk to `normal`, resume with a changed setting, try to log a step, finish.
+            ctl2.set_free(trace_disk2, 50 * MB);
+            call(
+                &mut client,
+                4,
+                "run.resume",
+                json!({
+                    "run_id": "b7-resume-prior",
+                    "settings": { "trace": { "keep": "always", "frame_interval": 2500 } },
+                }),
+            )
+            .await;
+            let status = call(
+                &mut client,
+                5,
+                "test.trace_act",
+                json!({ "run_id": "b7-resume-prior", "op": "status" }),
+            )
+            .await;
+            call(
+                &mut client,
+                6,
+                "test.trace_act",
+                json!({ "run_id": "b7-resume-prior", "op": "step", "name": "post-stop-must-skip" }),
+            )
+            .await;
+            call(
+                &mut client,
+                7,
+                "run.finish",
+                json!({ "run_id": "b7-resume-prior" }),
+            )
+            .await;
+            let report = call(
+                &mut client,
+                8,
+                "run.report",
+                json!({ "run_id": "b7-resume-prior" }),
+            )
+            .await;
+            let timeline = call(
+                &mut client,
+                9,
+                "run.timeline",
+                json!({ "run_id": "b7-resume-prior", "limit": 50 }),
+            )
+            .await;
+            (status, report, timeline)
+        },
+    );
+    let folder2 = run_folder(&env2, "b7-resume-prior");
+    assert_eq!(resumed_status["result"]["stopped"], json!(true));
+    assert!(!folder2.join("trace/settings.jsonl").exists());
+    let steps2 = timeline2["result"]["steps"].as_array().unwrap();
+    assert!(
+        steps2
+            .iter()
+            .all(|s| s["name"] != json!("post-stop-must-skip")),
+        "resumed stopped trace must never write post-stop steps: {timeline2}"
+    );
+    assert_eq!(
+        timeline2["result"]["no_trace"]["reason"],
+        json!("storage_critical")
+    );
+    assert!(
+        report2["result"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == json!("no_trace")
+                && w["details"]["reason"] == json!("storage_critical")),
+        "{report2}"
+    );
+    let db2 = Connection::open(folder2.join(RUN_FILE)).unwrap();
+    let reason2: Option<String> = db2
+        .query_row(
+            "SELECT no_trace_reason FROM trace_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason2.as_deref(), Some("storage_critical"));
+
+    // Part 3: Resuming onto a newly critical trace mount must stop BEFORE `trace/settings.jsonl`.
+    let env3 = TestEnv::new();
+    std::fs::create_dir_all(env3.home().join("1")).unwrap();
+    std::fs::write(env3.home().join("1/configuration.toml"), long_interval).unwrap();
+    let view3 = DiskView::default();
+    view3.mount(env3.home(), 100 * MB, 50 * MB);
+    let trace_disk3 = view3.mount(
+        &run_folder(&env3, "b7-crit-settings").join("trace"),
+        100 * MB,
+        50 * MB,
+    );
+    let ctl3 = view3.clone();
+
+    attached_on(
+        &retention_engine().with_governor(view3.system()),
+        &env3,
+        |mut client| async move {
+            open_client(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": "b7-crit-settings",
+                    "settings": { "trace": { "keep": "always" } },
+                }),
+            )
+            .await;
+            call(
+                &mut client,
+                2,
+                "run.pause",
+                json!({ "run_id": "b7-crit-settings" }),
+            )
+            .await;
+            // Drop trace mount to `critical` BEFORE resume with changed setting.
+            ctl3.set_free(trace_disk3, MB / 2);
+            call(
+                &mut client,
+                3,
+                "run.resume",
+                json!({
+                    "run_id": "b7-crit-settings",
+                    "settings": { "trace": { "keep": "always", "frame_interval": 3000 } },
+                }),
+            )
+            .await;
+            call(
+                &mut client,
+                4,
+                "run.finish",
+                json!({ "run_id": "b7-crit-settings" }),
+            )
+            .await;
+        },
+    );
+    assert!(
+        !run_folder(&env3, "b7-crit-settings")
+            .join("trace/settings.jsonl")
+            .exists(),
+        "trace/settings.jsonl must NOT be written on a critical trace mount during resume"
+    );
+}
+
+/// Non-blocking #1 regression: `keep_trace_copy` (`run.trace`) on a live
+/// resumed Run snapshots gaps AFTER `flush_segments_snapshot().await` and
+/// merges prior-epoch SQLite `trace_gaps`.
+#[test]
+fn live_keep_trace_copy_after_resume_includes_prior_epoch_and_post_flush_gaps() {
+    let env = TestEnv::new();
+    let id = "nb1-live-gaps";
+
+    let trace_reply = attached_on(&retention_engine(), &env, |mut client| async move {
+        open_client(&mut client).await;
+        // Epoch 1: produce an OversizedEntry gap under a 4 KiB cap, then pause.
+        call(
+            &mut client,
+            1,
+            "run.start",
+            json!({
+                "run_id": id,
+                "settings": { "trace": { "keep": "always", "max_size": 4_096 } },
+            }),
+        )
+        .await;
+        call(
+            &mut client,
+            2,
+            "test.trace_act",
+            json!({
+                "run_id": id,
+                "op": "step",
+                "name": "e1-oversized",
+                "frame": false,
+                "dom_bytes": 10_000,
+                "network": false,
+            }),
+        )
+        .await;
+        call(&mut client, 3, "run.pause", json!({ "run_id": id })).await;
+
+        // Epoch 2: resume, append a normal step and another oversized step, then call `run.trace` LIVE.
+        call(
+            &mut client,
+            4,
+            "run.resume",
+            json!({
+                "run_id": id,
+                "settings": { "trace": { "keep": "always", "max_size": 4_096 } },
+            }),
+        )
+        .await;
+        call(
+            &mut client,
+            5,
+            "test.trace_act",
+            json!({
+                "run_id": id,
+                "op": "step",
+                "name": "e2-normal",
+                "frame": false,
+                "network": false,
+            }),
+        )
+        .await;
+        call(
+            &mut client,
+            6,
+            "test.trace_act",
+            json!({
+                "run_id": id,
+                "op": "step",
+                "name": "e2-oversized",
+                "frame": false,
+                "dom_bytes": 10_000,
+                "network": false,
+            }),
+        )
+        .await;
+        let trace_reply = call(&mut client, 7, "run.trace", json!({ "run_id": id })).await;
+        call(&mut client, 8, "run.finish", json!({ "run_id": id })).await;
+        trace_reply
+    });
+
+    let location = trace_reply["result"]["trace"]["location"]
+        .as_str()
+        .expect("live run.trace must produce a ZIP");
+    let gaps_raw =
+        read_zip_member(location, "gaps.json").expect("live run.trace ZIP must contain gaps.json");
+    let gaps: Vec<Value> = serde_json::from_slice(&gaps_raw).unwrap();
+    assert!(
+        gaps.iter()
+            .any(|g| g["from_seq"] == json!(1) && g["reason"] == json!("oversized_entry")),
+        "live gaps.json must include epoch-1 SQLite gap (seq 1): {gaps:?}"
+    );
+    assert!(
+        gaps.iter()
+            .any(|g| g["from_seq"] == json!(3) && g["reason"] == json!("oversized_entry")),
+        "live gaps.json must include epoch-2 live gap (seq 3): {gaps:?}"
     );
 }

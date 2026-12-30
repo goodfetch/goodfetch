@@ -18,7 +18,9 @@ use std::time::SystemTime;
 use goodfetch_protocol::home::{RUN_TRACE_PLAN, RUN_TRACE_STOPPED};
 use goodfetch_protocol::run_trace::{TimelineKind, TraceGap, TraceGapReason};
 
-use super::segments::{SEGMENT_MAX_BYTES, SegmentMeta, TimelineRecord, parse_segment_id};
+use super::segments::{
+    SEGMENT_MAX_BYTES, SegmentMeta, SegmentWriter, TimelineRecord, parse_segment_id,
+};
 use crate::durable;
 
 /// Minimum segment rollover size when `trace.max_size` is configured small
@@ -127,6 +129,12 @@ pub(super) fn bound_timeline_record(
         return Ok(BoundedRecord::Dropped { gap: make_gap(0) });
     }
 
+    // Pure `Frame` records have no meaningful payload once their visual frame
+    // is stripped: drop cleanly rather than emitting a hollow `Frame` step.
+    if record.kind == TimelineKind::Frame {
+        return Ok(BoundedRecord::Dropped { gap: make_gap(0) });
+    }
+
     // 1. Strip visual frame first (preserves DOM snapshot & step metadata).
     if record.frame.take().is_some() {
         let line = encode_jsonl(record)?;
@@ -189,7 +197,7 @@ pub(super) fn bound_timeline_record(
     Ok(BoundedRecord::Dropped { gap: make_gap(0) })
 }
 
-/// Summary of mutations performed by [`enforce_cap_on_closed_segments`] so
+/// Summary of mutations performed by [`enforce_cap_on_segments`] so
 /// SQLite `trace_segments` and `trace_gaps` stay in lockstep with disk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapOutcome {
@@ -201,54 +209,47 @@ pub struct CapOutcome {
     pub gaps: Vec<TraceGap>,
 }
 
-/// Enforces `max_size` across all diagnostic representations in `run_folder`
-/// (closed `segment-*.jsonl`, active segment bytes, ancillary diagnostic logs
-/// excluding `trace/plan.json` and `trace/stopped.json`, and `trace-copies/`).
-///
-/// Called strictly at segment close or Run end, never per entry (ADR 0140's E5).
-///
-/// # Errors
-///
-/// Returns an I/O error if reading, rewriting, or removing a diagnostic file
-/// fails unexpectedly.
-pub(super) fn enforce_cap_on_closed_segments(
-    run_folder: &Path,
-    closed: &mut Vec<SegmentMeta>,
-    active_bytes: u64,
-    ancillary_bytes: u64,
+/// Result of one cap-enforcement pass: always preserves partial [`CapOutcome`]
+/// mutations already committed to disk even when a later file encounters an
+/// I/O error (e.g. `ENOSPC`).
+pub(super) struct CapRunResult {
+    pub(super) outcome: CapOutcome,
+    pub(super) error: Option<io::Error>,
+}
+
+struct CapContext<'a> {
+    run_folder: &'a Path,
     max_size: u64,
-    recorded_at: &str,
-) -> io::Result<CapOutcome> {
-    let mut outcome = CapOutcome::default();
-    let closed_bytes: u64 = closed.iter().map(|s| s.bytes).sum();
-    let copies_bytes = trace_copies_total_bytes(run_folder);
-    let mut total = closed_bytes
-        .saturating_add(active_bytes)
-        .saturating_add(ancillary_bytes)
-        .saturating_add(copies_bytes);
+    recorded_at: &'a str,
+}
 
-    if total <= max_size {
-        return Ok(outcome);
-    }
-
-    // Phase 1: Evict oldest video/frames first while preserving DOM snapshots,
-    // actions, Effects, console messages, and the network log.
-    let mut idx = 0;
-    while idx < closed.len() && total > max_size {
+fn strip_closed_frames_from(
+    ctx: &CapContext<'_>,
+    closed: &mut Vec<SegmentMeta>,
+    start_idx: usize,
+    total: &mut u64,
+    outcome: &mut CapOutcome,
+    record_unchanged: bool,
+) -> io::Result<()> {
+    let mut idx = start_idx;
+    while idx < closed.len() && *total > ctx.max_size {
         if !closed[idx].has_frames {
             idx += 1;
             continue;
         }
         let seg = &closed[idx];
-        let seg_path = run_folder.join(&seg.filename);
-        match strip_frames_from_segment(&seg_path, seg, recorded_at)? {
+        let seg_path = ctx.run_folder.join(&seg.filename);
+        match strip_frames_from_segment(&seg_path, seg, ctx.recorded_at)? {
             StripResult::Unchanged => {
                 closed[idx].has_frames = false;
+                if record_unchanged {
+                    outcome.updated_segments.push(closed[idx].clone());
+                }
                 idx += 1;
             }
             StripResult::Removed { removed_bytes, gap } => {
                 let removed = closed.remove(idx);
-                total = total.saturating_sub(removed_bytes);
+                *total = total.saturating_sub(removed_bytes);
                 outcome.removed_segment_ids.push(removed.segment_id);
                 if let Some(gap) = gap {
                     outcome.gaps.push(gap);
@@ -259,7 +260,7 @@ pub(super) fn enforce_cap_on_closed_segments(
                 reclaimed_bytes,
                 gap,
             } => {
-                total = total.saturating_sub(reclaimed_bytes);
+                *total = total.saturating_sub(reclaimed_bytes);
                 closed[idx] = updated.clone();
                 outcome.updated_segments.push(updated);
                 if let Some(gap) = gap {
@@ -269,35 +270,24 @@ pub(super) fn enforce_cap_on_closed_segments(
             }
         }
     }
+    Ok(())
+}
 
-    if total <= max_size {
-        return Ok(outcome);
-    }
-
-    // Phase 2a: Reclaim stale cached `trace-copies/` ZIPs oldest-first before
-    // dropping live diagnostic segments.
-    if copies_bytes > 0 {
-        let reclaimed = evict_trace_copies(run_folder, total.saturating_sub(max_size), None)?;
-        total = total.saturating_sub(reclaimed);
-    }
-
-    if total <= max_size {
-        return Ok(outcome);
-    }
-
-    // Phase 2b: Non-video diagnostic data alone exceeds `max_size`. Evict
-    // oldest closed segments whole so the most recent segments survive, and
-    // mark every missing range.
-    while total > max_size && !closed.is_empty() {
-        // At Run end (`active_bytes == 0`), if only one segment remains and
-        // trimming its oldest entries can keep the newest steps inside
-        // `max_size`, trim instead of deleting the whole final segment.
+fn evict_non_video_segments(
+    ctx: &CapContext<'_>,
+    closed: &mut Vec<SegmentMeta>,
+    active_bytes: u64,
+    ancillary_bytes: u64,
+    total: &mut u64,
+    outcome: &mut CapOutcome,
+) -> io::Result<()> {
+    while *total > ctx.max_size && !closed.is_empty() {
         if closed.len() == 1 && active_bytes == 0 {
-            let budget = max_size.saturating_sub(ancillary_bytes);
+            let budget = ctx.max_size.saturating_sub(ancillary_bytes);
             if budget > 0 {
                 let seg = &closed[0];
-                let seg_path = run_folder.join(&seg.filename);
-                match trim_oldest_entries(&seg_path, seg, budget, recorded_at)? {
+                let seg_path = ctx.run_folder.join(&seg.filename);
+                match trim_oldest_entries(&seg_path, seg, budget, ctx.recorded_at)? {
                     TrimResult::Rewritten { updated, gap } => {
                         closed[0] = updated.clone();
                         outcome.updated_segments.push(updated);
@@ -310,10 +300,10 @@ pub(super) fn enforce_cap_on_closed_segments(
                 }
             }
         }
+        let seg_path = ctx.run_folder.join(&closed[0].filename);
+        remove_if_exists(&seg_path)?;
         let oldest = closed.remove(0);
-        let seg_path = run_folder.join(&oldest.filename);
-        let _ = remove_if_exists(&seg_path);
-        total = total.saturating_sub(oldest.bytes);
+        *total = total.saturating_sub(oldest.bytes);
         outcome.removed_segment_ids.push(oldest.segment_id);
         outcome.gaps.push(TraceGap {
             from_seq: oldest.first_seq,
@@ -321,11 +311,110 @@ pub(super) fn enforce_cap_on_closed_segments(
             reason: TraceGapReason::SegmentsEvicted,
             dropped_entries: Some(oldest.entry_count),
             evicted_bytes: Some(oldest.bytes),
-            recorded_at: (!recorded_at.is_empty()).then(|| recorded_at.to_owned()),
+            recorded_at: (!ctx.recorded_at.is_empty()).then(|| ctx.recorded_at.to_owned()),
         });
     }
+    Ok(())
+}
 
-    Ok(outcome)
+/// Enforces `max_size` across all diagnostic representations in `run_folder`
+/// (closed `segment-*.jsonl`, active segment bytes, ancillary diagnostic logs
+/// excluding `trace/plan.json` and `trace/stopped.json`, and `trace-copies/`).
+///
+/// Always evicts video/frames FIRST (including active-segment frames when
+/// rollover alone would otherwise evict non-video segments), and always
+/// preserves partial [`CapOutcome`] mutations committed to disk before any
+/// I/O error. Called strictly at segment close or Run end, never per entry
+/// (ADR 0140's E5).
+pub(super) fn enforce_cap_on_segments(
+    run_folder: &Path,
+    segments: &mut SegmentWriter,
+    ancillary_bytes: u64,
+    max_size: u64,
+    recorded_at: &str,
+) -> CapRunResult {
+    let ctx = CapContext {
+        run_folder,
+        max_size,
+        recorded_at,
+    };
+    let mut outcome = CapOutcome::default();
+    let closed_bytes: u64 = segments.completed().iter().map(|s| s.bytes).sum();
+    let mut active_bytes = segments.active_bytes();
+    let copies_bytes = trace_copies_total_bytes(run_folder);
+    let mut total = closed_bytes
+        .saturating_add(active_bytes)
+        .saturating_add(ancillary_bytes)
+        .saturating_add(copies_bytes);
+
+    let finish = |outcome: CapOutcome, error: Option<io::Error>| CapRunResult { outcome, error };
+    if total <= max_size {
+        return finish(outcome, None);
+    }
+
+    // Phase 1a: Evict oldest video/frames from closed segments first.
+    if let Err(error) = strip_closed_frames_from(
+        &ctx,
+        segments.completed_mut(),
+        0,
+        &mut total,
+        &mut outcome,
+        false,
+    ) {
+        return finish(outcome, Some(error));
+    }
+
+    // Phase 1b: If the active segment itself holds visual frames and total
+    // still exceeds `max_size`, close it and strip its frames BEFORE evicting
+    // cached copies or non-video segments so video ALWAYS goes first.
+    if total > max_size && segments.active_has_frames() {
+        let start_idx = segments.completed().len();
+        match segments.close_active_for_end() {
+            Ok(Some(_)) => {
+                active_bytes = 0;
+                if let Err(error) = strip_closed_frames_from(
+                    &ctx,
+                    segments.completed_mut(),
+                    start_idx,
+                    &mut total,
+                    &mut outcome,
+                    true,
+                ) {
+                    return finish(outcome, Some(error));
+                }
+            }
+            Ok(None) => active_bytes = 0,
+            Err(error) => return finish(outcome, Some(error)),
+        }
+    }
+
+    if total <= max_size {
+        return finish(outcome, None);
+    }
+
+    // Phase 2a: Reclaim stale cached `trace-copies/` ZIPs oldest-first.
+    if copies_bytes > 0 {
+        match evict_trace_copies(run_folder, total.saturating_sub(max_size), None) {
+            Ok(reclaimed) => total = total.saturating_sub(reclaimed),
+            Err(error) => return finish(outcome, Some(error)),
+        }
+    }
+
+    if total <= max_size {
+        return finish(outcome, None);
+    }
+
+    // Phase 2b: Evict oldest non-video closed segments so the newest survive.
+    let err = evict_non_video_segments(
+        &ctx,
+        segments.completed_mut(),
+        active_bytes,
+        ancillary_bytes,
+        &mut total,
+        &mut outcome,
+    )
+    .err();
+    finish(outcome, err)
 }
 
 enum StripResult {
@@ -635,9 +724,8 @@ fn evict_trace_copies(
         if reclaimed >= bytes_to_reclaim {
             break;
         }
-        if remove_if_exists(&path).is_ok() {
-            reclaimed = reclaimed.saturating_add(size);
-        }
+        remove_if_exists(&path)?;
+        reclaimed = reclaimed.saturating_add(size);
     }
     Ok(reclaimed)
 }
@@ -663,15 +751,29 @@ pub fn prune_trace_copies_to_cap(
     Ok(())
 }
 
+/// Computes total bytes of ancillary diagnostic files inside
+/// `<run_folder>/trace/` (excluding `segment-*.jsonl`, required Plan-only
+/// evidence `trace/plan.json`, `trace/stopped.json`, and hidden temporary
+/// files) so resumed Runs account for prior-epoch ancillary logs under
+/// `trace.max_size`.
+#[must_use]
+pub(super) fn ancillary_trace_bytes_on_disk(run_folder: &Path) -> u64 {
+    trace_diagnostic_bytes_filtered(run_folder, false)
+}
+
 /// Computes total diagnostic bytes inside `<run_folder>/trace/`, excluding
 /// required Plan-only evidence (`trace/plan.json`) and the stop marker
 /// (`trace/stopped.json`).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on blocking thread during cap enforcement or tests"
-)]
 #[must_use]
 pub fn total_diagnostic_trace_bytes(run_folder: &Path) -> u64 {
+    trace_diagnostic_bytes_filtered(run_folder, true)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on blocking thread during cap enforcement, resume, or tests"
+)]
+fn trace_diagnostic_bytes_filtered(run_folder: &Path, include_segments: bool) -> u64 {
     let trace_dir = run_folder.join("trace");
     let Ok(entries) = fs::read_dir(&trace_dir) else {
         return 0;
@@ -689,6 +791,9 @@ pub fn total_diagnostic_trace_bytes(run_folder: &Path) -> u64 {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == plan_name || name_str == stopped_name || name_str.starts_with('.') {
+            continue;
+        }
+        if !include_segments && parse_segment_id(&name_str).is_some() {
             continue;
         }
         if let Ok(meta) = entry.metadata()

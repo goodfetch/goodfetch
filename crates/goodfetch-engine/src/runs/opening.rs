@@ -115,6 +115,8 @@ pub(super) struct ResumedActivation {
     pub(super) timeout: Option<Duration>,
     pub(super) checkpoint_interval: Option<Duration>,
     pub(super) initial_trace_storage: Option<StorageLevel>,
+    pub(super) initial_trace_seq: u64,
+    pub(super) trace_resume: crate::run_trace::TraceResumeInit,
 }
 
 /// Inputs that build a [`Disk`].
@@ -916,7 +918,16 @@ impl Opening {
         row.started_at = self.disk.point_in_time();
         let (started_at, inputs) = (row.started_at, row.inputs.clone());
         let fixed_settings = row.fixed_settings.clone();
-        self.write_initial_rows(&state, syncing, row, &tags, initialize)
+        let trace_keep = settings
+            .as_ref()
+            .and_then(|s| {
+                goodfetch_protocol::run_trace::TraceKeep::parse(
+                    s.resolved()
+                        .get::<&str>(&goodfetch_protocol::run_trace::TRACE_KEEP),
+                )
+            })
+            .unwrap_or(goodfetch_protocol::run_trace::TraceKeep::WhenNeeded);
+        self.write_initial_rows(&state, syncing, row, &tags, initialize, trace_keep)
             .await?;
         let run = self
             .host
@@ -1182,13 +1193,14 @@ impl Opening {
             .as_deref()
             .and_then(ProgressMessage::parse);
         let listed = recorded.weakened.clone();
-        let (weakened, changed) = applied(&recorded, settings.as_ref(), &state)
+        let (weakened, changed) = applied(&recorded, settings.as_ref(), &state, &folder)
             .await
             .map_err(|error| RunError::of_state(&run_id, &folder, error))?;
         let keys = unlocked.keys(&weakened);
         let extra_limit_scopes = self
             .read_extra_limit_scopes(&state, &run_id, &folder)
             .await?;
+        let (initial_trace_seq, trace_resume) = self.read_trace_resume_state(&state, &folder).await;
         let (kind, needs) = (recorded.kind, recorded.needs);
         let run = self
             .host
@@ -1214,6 +1226,8 @@ impl Opening {
                 timeout,
                 checkpoint_interval,
                 initial_trace_storage,
+                initial_trace_seq,
+                trace_resume,
             })
             .await?;
         Ok(Resumed::New {
@@ -1246,8 +1260,10 @@ impl Opening {
         row: RunRow,
         tags: &goodfetch_protocol::run::Tags,
         initialize: Option<super::Initialize>,
+        trace_keep: goodfetch_protocol::run_trace::TraceKeep,
     ) -> Result<(), StartError> {
         let written = tags.clone();
+        let trace_folder = self.folder.join("trace");
         state
             .write_with(syncing, move |connection| {
                 row.insert(connection)?;
@@ -1256,6 +1272,18 @@ impl Opening {
                         .prepare_cached("INSERT INTO tags (position, tag) VALUES (?1, ?2)")?
                         .execute((i64::try_from(position).unwrap_or(i64::MAX), tag.as_str()))?;
                 }
+                if trace_keep != goodfetch_protocol::run_trace::TraceKeep::WhenNeeded {
+                    let no_trace = (trace_keep == goodfetch_protocol::run_trace::TraceKeep::Never)
+                        .then(|| {
+                            crate::run_trace::TraceStopped::kept_never(&trace_folder)
+                                .to_no_trace_mark()
+                        });
+                    crate::run_trace::index::record_initial_meta(
+                        connection,
+                        trace_keep,
+                        no_trace.as_ref(),
+                    )?;
+                }
                 match initialize {
                     Some(initialize) => initialize(connection),
                     None => Ok(()),
@@ -1263,6 +1291,66 @@ impl Opening {
             })
             .await
             .map_err(|error| self.disk.unavailable(error.to_string()))
+    }
+
+    /// Reads prior-epoch trace state once from SQLite and `<folder>/trace/` on
+    /// resume so sequence numbering stays monotonic across crash-before-rollover,
+    /// segment IDs stay monotonic after seg-1 eviction, `ancillary_bytes` carries
+    /// across epochs, and permanent `storage_critical` / `write_failed` stops stay
+    /// stopped across resume (ADRs 0031 and 0122).
+    async fn read_trace_resume_state(
+        &self,
+        state: &RunState,
+        folder: &Path,
+    ) -> (u64, crate::run_trace::TraceResumeInit) {
+        let (sqlite_max_seq, sqlite_max_segment_id, prior_meta, prior_gaps) = state
+            .read(|connection| {
+                let last_seq = crate::run_trace::index::max_last_seq(connection)?;
+                let highest_segment_id = crate::run_trace::index::max_segment_id(connection)?;
+                let meta = crate::run_trace::index::read_meta(connection)?;
+                let gaps = crate::run_trace::index::read_gaps(connection)?;
+                Ok((last_seq, highest_segment_id, meta, gaps))
+            })
+            .await
+            .unwrap_or_else(|_| (0, 0, None, Vec::new()));
+        let scan_folder = folder.to_owned();
+        let disk = self
+            .disk
+            .owner
+            .blocking(move || crate::run_trace::scan_disk_resume_state(&scan_folder))
+            .await;
+        let max_seq = sqlite_max_seq.max(disk.max_seq);
+        let initial_seq = max_seq.saturating_add(1);
+        let disk_max_seg = disk.segments.last().map_or(0, |seg| seg.segment_id);
+        let min_next_segment_id = sqlite_max_segment_id.max(disk_max_seg).saturating_add(1);
+        let trace_folder = folder.join("trace");
+        let prior_stopped = disk
+            .stopped
+            .filter(|stopped| {
+                matches!(stopped.reason.as_str(), "storage_critical" | "write_failed")
+            })
+            .or_else(|| {
+                prior_meta
+                    .as_ref()
+                    .and_then(|meta| meta.no_trace.as_ref())
+                    .filter(|mark| {
+                        matches!(mark.reason.as_str(), "storage_critical" | "write_failed")
+                    })
+                    .map(|mark| {
+                        crate::run_trace::TraceStopped::from_no_trace_mark(mark, &trace_folder)
+                    })
+            });
+        let init = crate::run_trace::TraceResumeInit {
+            segments: Some(disk.segments),
+            min_next_segment_id,
+            last_written_seq: max_seq,
+            ancillary_bytes: Some(disk.ancillary_bytes),
+            prior_gaps,
+            prior_stopped,
+            had_takeover: prior_meta.as_ref().is_some_and(|meta| meta.had_takeover),
+            had_effect: prior_meta.as_ref().is_some_and(|meta| meta.had_effect),
+        };
+        (initial_seq, init)
     }
 
     async fn forget_ended(&self, run_id: &RunId) -> Result<Option<RedoneReport>, RunError> {

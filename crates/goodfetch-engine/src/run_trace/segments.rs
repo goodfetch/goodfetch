@@ -258,7 +258,23 @@ impl TimelineRecord {
 
 struct OpenSegment {
     meta: SegmentMeta,
+    flushed_meta: Option<SegmentMeta>,
     writer: BufWriter<File>,
+}
+
+/// How [`SegmentWriter`] initializes segment numbering on a Run.
+pub(super) enum SegmentResumeMode {
+    /// Fresh Run: starts at segment 1 with zero directory scans (`E5`).
+    Fresh,
+    /// Resumed Run without pre-scanned disk metadata: scans `<run_folder>/trace/`
+    /// for all surviving `segment-*.jsonl` files on first write or end finalization.
+    ScanOnFirstWrite { min_next_segment_id: u64 },
+    /// Resumed Run whose disk segments were already scanned once during open.
+    Preloaded {
+        completed: Vec<SegmentMeta>,
+        min_next_segment_id: u64,
+        last_written_seq: u64,
+    },
 }
 
 /// Single buffered segment writer owned by the Run trace actor (`Files`).
@@ -269,19 +285,55 @@ pub(super) struct SegmentWriter {
     first_open_tried: bool,
     current: Option<OpenSegment>,
     completed: Vec<SegmentMeta>,
+    last_written_seq: u64,
     total_lines: u64,
 }
 
 impl SegmentWriter {
-    pub(super) const fn new(segment_max_bytes: u64) -> Self {
-        Self {
-            next_segment_id: 1,
-            segment_max_bytes,
-            initialized: false,
-            first_open_tried: false,
-            current: None,
-            completed: Vec::new(),
-            total_lines: 0,
+    pub(super) fn new(segment_max_bytes: u64, mode: SegmentResumeMode) -> Self {
+        match mode {
+            SegmentResumeMode::Fresh => Self {
+                next_segment_id: 1,
+                segment_max_bytes,
+                initialized: true,
+                first_open_tried: false,
+                current: None,
+                completed: Vec::new(),
+                last_written_seq: 0,
+                total_lines: 0,
+            },
+            SegmentResumeMode::ScanOnFirstWrite {
+                min_next_segment_id,
+            } => Self {
+                next_segment_id: min_next_segment_id.max(1),
+                segment_max_bytes,
+                initialized: false,
+                first_open_tried: false,
+                current: None,
+                completed: Vec::new(),
+                last_written_seq: 0,
+                total_lines: 0,
+            },
+            SegmentResumeMode::Preloaded {
+                completed,
+                min_next_segment_id,
+                last_written_seq,
+            } => {
+                let disk_next = completed
+                    .last()
+                    .map_or(1, |seg| seg.segment_id.saturating_add(1));
+                let disk_last_seq = completed.last().map_or(0, |seg| seg.last_seq);
+                Self {
+                    next_segment_id: min_next_segment_id.max(disk_next).max(1),
+                    segment_max_bytes,
+                    initialized: true,
+                    first_open_tried: false,
+                    current: None,
+                    completed,
+                    last_written_seq: last_written_seq.max(disk_last_seq),
+                    total_lines: 0,
+                }
+            }
         }
     }
 
@@ -297,47 +349,33 @@ impl SegmentWriter {
         self.current.as_ref().map_or(0, |open| open.meta.bytes)
     }
 
+    pub(super) fn active_has_frames(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|open| open.meta.has_frames)
+    }
+
     pub(super) fn last_seq(&self) -> u64 {
         let active = self.current.as_ref().map_or(0, |open| open.meta.last_seq);
         let closed = self.completed.last().map_or(0, |seg| seg.last_seq);
-        active.max(closed)
+        self.last_written_seq.max(active).max(closed)
     }
 
-    /// Scans `<run_folder>/trace/` once on first write so a resumed Run opens
-    /// the next segment number rather than overwriting an earlier segment.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "runs on the RunTrace blocking actor thread once on first segment open"
-    )]
-    fn discover_next_segment(&mut self, run_folder: &Path) {
+    /// Scans `<run_folder>/trace/` once on a resumed Run that was not preloaded,
+    /// discovering all surviving `segment-*.jsonl` files (even when
+    /// `segment-000001.jsonl` was already evicted by `trace.max_size`).
+    /// Fresh Runs are already `initialized` and perform zero filesystem calls
+    /// (`E5` strace accounting).
+    pub(super) fn ensure_initialized(&mut self, run_folder: &Path) {
         if self.initialized {
             return;
         }
         self.initialized = true;
-        // Fast path for fresh Runs: checking `segment-000001.jsonl` via `stat`
-        // avoids opening the `trace/` directory (`E5` strace accounting).
-        if !run_folder.join(segment_filename(1)).exists() {
-            return;
-        }
-        let trace_dir = run_folder.join("trace");
-        if let Ok(entries) = std::fs::read_dir(&trace_dir) {
-            let mut prior: Vec<(u64, String, std::path::PathBuf, u64)> = Vec::new();
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str()
-                    && let Some(id) = parse_segment_id(name)
-                {
-                    let bytes = entry.metadata().map_or(0, |m| m.len());
-                    prior.push((id, segment_filename(id), entry.path(), bytes));
-                }
-            }
-            prior.sort_by_key(|(id, _, _, _)| *id);
-            if let Some(&(max_id, _, _, _)) = prior.last() {
-                self.next_segment_id = max_id.saturating_add(1);
-                for (segment_id, filename, path, bytes) in prior {
-                    let meta = scan_closed_segment_meta(segment_id, filename, &path, bytes);
-                    self.completed.push(meta);
-                }
-            }
+        let prior = scan_disk_segments(run_folder);
+        if let Some(last) = prior.last() {
+            self.next_segment_id = self.next_segment_id.max(last.segment_id.saturating_add(1));
+            self.last_written_seq = self.last_written_seq.max(last.last_seq);
+            self.completed = prior;
         }
     }
 
@@ -360,19 +398,20 @@ impl SegmentWriter {
     ) -> io::Result<Option<SegmentMeta>> {
         let mut rolled = None;
         let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
-        if let Some(open) = &self.current
+        if let Some(open) = self.current.as_mut()
             && open.meta.entry_count > 0
             && open.meta.bytes.saturating_add(line_len) > self.segment_max_bytes
         {
+            open.writer.flush()?;
             let mut old = self.current.take().expect("invariant: checked Some above");
-            old.writer.flush()?;
             old.meta.closed = true;
+            self.last_written_seq = self.last_written_seq.max(old.meta.last_seq);
             self.completed.push(old.meta.clone());
             rolled = Some(old.meta);
         }
 
         if self.current.is_none() {
-            self.discover_next_segment(run_folder);
+            self.ensure_initialized(run_folder);
             let segment_id = self.next_segment_id;
             self.next_segment_id = self.next_segment_id.saturating_add(1);
             let filename = segment_filename(segment_id);
@@ -401,6 +440,7 @@ impl SegmentWriter {
                     closed: false,
                     has_frames: false,
                 },
+                flushed_meta: None,
                 writer: BufWriter::with_capacity(BUFFER, file),
             });
         }
@@ -421,39 +461,80 @@ impl SegmentWriter {
         Ok(rolled)
     }
 
-    /// Flushes and closes the active segment into `completed` at Run end so
-    /// cap eviction evaluates every segment written during the Run.
-    pub(super) fn close_active_for_end(&mut self) -> io::Result<()> {
-        if let Some(mut open) = self.current.take() {
+    /// Flushes and closes the active segment into `completed` (used at Run end
+    /// and when active-segment frames must be stripped before evicting
+    /// non-video segments).
+    pub(super) fn close_active_for_end(&mut self) -> io::Result<Option<SegmentMeta>> {
+        if let Some(open) = self.current.as_mut() {
             open.writer.flush()?;
+            let mut open = self.current.take().expect("invariant: checked Some above");
             if open.meta.entry_count > 0 {
                 open.meta.closed = true;
+                self.last_written_seq = self.last_written_seq.max(open.meta.last_seq);
+                let closed = open.meta.clone();
                 self.completed.push(open.meta);
+                return Ok(Some(closed));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn flush(&mut self) -> io::Result<()> {
         if let Some(open) = &mut self.current {
             open.writer.flush()?;
+            if open.meta.entry_count > 0 {
+                open.flushed_meta = Some(open.meta.clone());
+                self.last_written_seq = self.last_written_seq.max(open.meta.last_seq);
+            }
         }
         Ok(())
     }
 
+    /// Discards the active buffered writer without flushing unwritten bytes
+    /// after an I/O failure, while preserving any previously flushed non-empty
+    /// segment metadata and `last_written_seq`.
     pub(super) fn discard_current(&mut self) {
         if let Some(open) = self.current.take() {
+            if let Some(mut flushed) = open.flushed_meta {
+                self.last_written_seq = self.last_written_seq.max(flushed.last_seq);
+                if flushed.entry_count > 0 {
+                    flushed.closed = true;
+                    self.completed.push(flushed);
+                }
+            }
             drop(open.writer.into_parts());
         }
     }
 
+    /// Flushes and closes the active segment on a diagnostic trace stop
+    /// (`storage_critical` or `write_failed`), moving any flushed non-empty
+    /// metadata into `completed` so SQLite indexing and stop-gap sequence
+    /// numbers stay accurate.
     pub(super) fn stop_and_close(&mut self) -> Option<(String, u64)> {
-        let open = self.current.take()?;
-        let name = open.meta.filename;
-        let count = open.meta.entry_count;
-        let mut writer = open.writer;
-        let _ = writer.flush();
-        (count > 0).then_some((name, count))
+        let mut open = self.current.take()?;
+        if open.writer.flush().is_ok() {
+            if open.meta.entry_count > 0 {
+                let name = open.meta.filename.clone();
+                let count = open.meta.entry_count;
+                open.meta.closed = true;
+                self.last_written_seq = self.last_written_seq.max(open.meta.last_seq);
+                self.completed.push(open.meta);
+                return Some((name, count));
+            }
+            return None;
+        }
+        drop(open.writer.into_parts());
+        if let Some(mut flushed) = open.flushed_meta {
+            self.last_written_seq = self.last_written_seq.max(flushed.last_seq);
+            if flushed.entry_count > 0 {
+                let name = flushed.filename.clone();
+                let count = flushed.entry_count;
+                flushed.closed = true;
+                self.completed.push(flushed);
+                return Some((name, count));
+            }
+        }
+        None
     }
 
     /// Flushes the active segment and returns metadata for all completed plus
@@ -468,6 +549,36 @@ impl SegmentWriter {
         }
         Ok(out)
     }
+}
+
+/// Scans `<run_folder>/trace/` for all surviving `segment-*.jsonl` files in
+/// ascending `segment_id` order (even when `segment-000001.jsonl` was already
+/// evicted by `trace.max_size`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs under the Run blocking policy or trace actor only on resumed Runs or dead-owner abort"
+)]
+pub(crate) fn scan_disk_segments(run_folder: &Path) -> Vec<SegmentMeta> {
+    let trace_dir = run_folder.join("trace");
+    let Ok(entries) = std::fs::read_dir(&trace_dir) else {
+        return Vec::new();
+    };
+    let mut prior: Vec<(u64, String, std::path::PathBuf, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && let Some(id) = parse_segment_id(name)
+        {
+            let bytes = entry.metadata().map_or(0, |m| m.len());
+            prior.push((id, segment_filename(id), entry.path(), bytes));
+        }
+    }
+    prior.sort_by_key(|(id, _, _, _)| *id);
+    prior
+        .into_iter()
+        .map(|(segment_id, filename, path, bytes)| {
+            scan_closed_segment_meta(segment_id, filename, &path, bytes)
+        })
+        .collect()
 }
 
 /// Scans an existing closed segment file discovered on Run resume so cap

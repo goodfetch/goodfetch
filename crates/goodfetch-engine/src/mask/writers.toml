@@ -366,7 +366,7 @@ how = "holds no value: the per-install layout's copies of run files, masked when
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace.rs"
-how = "masked: the Run trace's one writer: the request log's lines and the Provenance log's pass through the Run's `Mask`, `Scope::KeptOutput`; the CDP command log's hold each command's method alone"
+how = "masked: the Run trace's one writer: the request log's lines, the Provenance log's, Timeline records (`mask_timeline_record`), and `record_plan` (`trace/plan.json`) pass through the Run's `Mask`, `Scope::KeptOutput`; the CDP command log's hold each command's method alone"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace/cap.rs"

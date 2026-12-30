@@ -1466,13 +1466,20 @@ async fn leave_unclean(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             goodfetch_engine::run_trace::index::write_run_end_index(
                 connection,
                 &[],
-                goodfetch_protocol::run_trace::TraceKeep::WhenNeeded,
-                Some(&goodfetch_protocol::run_trace::NoTraceMark {
-                    mark: "no_trace".to_owned(),
-                    reason: "storage_critical".to_owned(),
-                    folder: Some("runs/unclean/trace".to_owned()),
-                    stopped_at: Some("2026-01-01T00:00:00Z".to_owned()),
-                }),
+                &[],
+                &goodfetch_engine::run_trace::TraceMetaRecord {
+                    keep: goodfetch_protocol::run_trace::TraceKeep::WhenNeeded,
+                    no_trace: Some(goodfetch_protocol::run_trace::NoTraceMark {
+                        mark: "no_trace".to_owned(),
+                        reason: "storage_critical".to_owned(),
+                        folder: Some("runs/unclean/trace".to_owned()),
+                        stopped_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                    }),
+                    had_takeover: false,
+                    had_effect: false,
+                    retained: true,
+                },
+                false,
             )?;
             goodfetch_engine::run_trace::index::insert_gap(
                 connection,

@@ -5,12 +5,14 @@
 //! Run's existing end transaction — never per action, and never adding a new
 //! Run start/end SQLite transaction (`F2.syncs.run`).
 
+use std::path::Path;
+
 use goodfetch_protocol::run_trace::{NoTraceMark, TraceGap, TraceGapReason, TraceKeep};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::segments::SegmentMeta;
 use crate::run_state::RunStateTables;
-use crate::sqlite_store::{has_column, has_table};
+use crate::sqlite_store::has_table;
 
 /// Run-state tables owned by `run_trace`, registered in `info.rs`.
 pub const TABLES: RunStateTables = RunStateTables {
@@ -73,53 +75,29 @@ pub fn upsert_segment(connection: &Connection, meta: &SegmentMeta) -> rusqlite::
     if !has_table(connection, "trace_segments")? {
         return Ok(());
     }
-    if has_column(connection, "trace_segments", "has_frames")? {
-        let mut statement = connection.prepare_cached(
-            "INSERT INTO trace_segments (
-                 segment_id, filename, first_seq, last_seq, entry_count, bytes, closed, has_frames
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(segment_id) DO UPDATE SET
-                 filename = excluded.filename,
-                 first_seq = excluded.first_seq,
-                 last_seq = excluded.last_seq,
-                 entry_count = excluded.entry_count,
-                 bytes = excluded.bytes,
-                 closed = excluded.closed,
-                 has_frames = excluded.has_frames",
-        )?;
-        statement.execute(params![
-            i64::try_from(meta.segment_id).unwrap_or(i64::MAX),
-            &meta.filename,
-            i64::try_from(meta.first_seq).unwrap_or(i64::MAX),
-            i64::try_from(meta.last_seq).unwrap_or(i64::MAX),
-            i64::try_from(meta.entry_count).unwrap_or(i64::MAX),
-            i64::try_from(meta.bytes).unwrap_or(i64::MAX),
-            i64::from(meta.closed),
-            i64::from(meta.has_frames),
-        ])?;
-    } else {
-        let mut statement = connection.prepare_cached(
-            "INSERT INTO trace_segments (
-                 segment_id, filename, first_seq, last_seq, entry_count, bytes, closed
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(segment_id) DO UPDATE SET
-                 filename = excluded.filename,
-                 first_seq = excluded.first_seq,
-                 last_seq = excluded.last_seq,
-                 entry_count = excluded.entry_count,
-                 bytes = excluded.bytes,
-                 closed = excluded.closed",
-        )?;
-        statement.execute(params![
-            i64::try_from(meta.segment_id).unwrap_or(i64::MAX),
-            &meta.filename,
-            i64::try_from(meta.first_seq).unwrap_or(i64::MAX),
-            i64::try_from(meta.last_seq).unwrap_or(i64::MAX),
-            i64::try_from(meta.entry_count).unwrap_or(i64::MAX),
-            i64::try_from(meta.bytes).unwrap_or(i64::MAX),
-            i64::from(meta.closed),
-        ])?;
-    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO trace_segments (
+             segment_id, filename, first_seq, last_seq, entry_count, bytes, closed, has_frames
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(segment_id) DO UPDATE SET
+             filename = excluded.filename,
+             first_seq = excluded.first_seq,
+             last_seq = excluded.last_seq,
+             entry_count = excluded.entry_count,
+             bytes = excluded.bytes,
+             closed = excluded.closed,
+             has_frames = excluded.has_frames",
+    )?;
+    statement.execute(params![
+        i64::try_from(meta.segment_id).unwrap_or(i64::MAX),
+        &meta.filename,
+        i64::try_from(meta.first_seq).unwrap_or(i64::MAX),
+        i64::try_from(meta.last_seq).unwrap_or(i64::MAX),
+        i64::try_from(meta.entry_count).unwrap_or(i64::MAX),
+        i64::try_from(meta.bytes).unwrap_or(i64::MAX),
+        i64::from(meta.closed),
+        i64::from(meta.has_frames),
+    ])?;
     Ok(())
 }
 
@@ -151,7 +129,7 @@ pub fn insert_gap(connection: &Connection, gap: &TraceGap) -> rusqlite::Result<(
 }
 
 /// Applies one segment-close update (upserting closed/rewritten segments,
-/// deleting evicted segments, and appending newly recorded gaps) in one
+/// deleting evicted segments, and replacing or appending `trace_gaps`) in one
 /// deferred write transaction (ADR 0140's E5).
 ///
 /// # Errors
@@ -162,6 +140,7 @@ pub fn apply_segment_update(
     upserted: &[SegmentMeta],
     removed_ids: &[u64],
     gaps: &[TraceGap],
+    replace_gaps: bool,
 ) -> rusqlite::Result<()> {
     if has_table(connection, "trace_segments")? {
         for segment in upserted {
@@ -175,48 +154,162 @@ pub fn apply_segment_update(
             }
         }
     }
-    for gap in gaps {
-        insert_gap(connection, gap)?;
+    if has_table(connection, "trace_gaps")? {
+        if replace_gaps {
+            connection
+                .prepare_cached("DELETE FROM trace_gaps")?
+                .execute([])?;
+        }
+        for gap in gaps {
+            insert_gap(connection, gap)?;
+        }
     }
     Ok(())
 }
 
-/// Writes final segment rows, gaps, and `trace_meta` inside the Run's existing
-/// end transaction so `F2.syncs.run` stays unchanged.
+/// Records initial `trace_meta` at Run start or when `trace.keep` changes on
+/// resume (preserving any existing `had_takeover`, `had_effect`, or permanent
+/// mid-Run `storage_critical` / `write_failed` stop reason).
 ///
 /// # Errors
 ///
-/// Returns a SQLite error if any statement fails.
-pub fn write_run_end_index(
+/// Returns a SQLite error if the statement fails.
+pub fn record_initial_meta(
     connection: &Connection,
-    segments: &[SegmentMeta],
     keep: TraceKeep,
     no_trace: Option<&NoTraceMark>,
 ) -> rusqlite::Result<()> {
-    write_run_end_index_full(
-        connection,
-        segments,
-        &[],
-        &TraceMetaRecord {
-            keep,
-            no_trace: no_trace.cloned(),
-            had_takeover: false,
-            had_effect: false,
-            retained: keep != TraceKeep::Never,
-        },
-        false,
-    )
+    if !has_table(connection, "trace_meta")? {
+        return Ok(());
+    }
+    let retained = keep != TraceKeep::Never;
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO trace_meta (
+             id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
+             no_trace_stopped_at, had_takeover, had_effect, retained
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+             trace_keep = excluded.trace_keep,
+             no_trace_mark = CASE
+                 WHEN trace_meta.no_trace_reason IN ('storage_critical', 'write_failed')
+                     THEN trace_meta.no_trace_mark
+                 ELSE excluded.no_trace_mark
+             END,
+             no_trace_reason = CASE
+                 WHEN trace_meta.no_trace_reason IN ('storage_critical', 'write_failed')
+                     THEN trace_meta.no_trace_reason
+                 ELSE excluded.no_trace_reason
+             END,
+             no_trace_folder = CASE
+                 WHEN trace_meta.no_trace_reason IN ('storage_critical', 'write_failed')
+                     THEN trace_meta.no_trace_folder
+                 ELSE excluded.no_trace_folder
+             END,
+             no_trace_stopped_at = CASE
+                 WHEN trace_meta.no_trace_reason IN ('storage_critical', 'write_failed')
+                     THEN trace_meta.no_trace_stopped_at
+                 ELSE excluded.no_trace_stopped_at
+             END,
+             retained = excluded.retained",
+    )?;
+    statement.execute(params![
+        keep.as_str(),
+        no_trace.map(|mark| mark.mark.as_str()),
+        no_trace.map(|mark| mark.reason.as_str()),
+        no_trace.and_then(|mark| mark.folder.as_deref()),
+        no_trace.and_then(|mark| mark.stopped_at.as_deref()),
+        i64::from(retained),
+    ])?;
+    Ok(())
+}
+
+/// Durably marks `trace_meta.had_takeover = 1` when a person takes over a Live
+/// view page so crash + resume + clean `verified` finish under
+/// `trace.keep: when_needed` still retains the Run's trace (ADR 0031).
+///
+/// # Errors
+///
+/// Returns a SQLite error if the statement fails.
+pub fn record_takeover(
+    connection: &Connection,
+    keep: TraceKeep,
+    trace_folder: &Path,
+) -> rusqlite::Result<()> {
+    if !has_table(connection, "trace_meta")? {
+        return Ok(());
+    }
+    let retained = keep != TraceKeep::Never;
+    let folder = trace_folder.display().to_string();
+    let (mark, reason, mark_folder) = if keep == TraceKeep::Never {
+        (Some("no_trace"), Some("never"), Some(folder.as_str()))
+    } else {
+        (None, None, None)
+    };
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO trace_meta (
+             id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
+             no_trace_stopped_at, had_takeover, had_effect, retained
+         ) VALUES (1, ?1, ?2, ?3, ?4, NULL, 1, 0, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+             had_takeover = 1",
+    )?;
+    statement.execute(params![
+        keep.as_str(),
+        mark,
+        reason,
+        mark_folder,
+        i64::from(retained),
+    ])?;
+    Ok(())
+}
+
+/// Durably records a permanent mid-Run `no_trace` stop (`storage_critical` or
+/// `write_failed`) in `trace_meta`, preserving `had_takeover` and `had_effect`
+/// across crash + resume (ADRs 0031 and 0122).
+///
+/// # Errors
+///
+/// Returns a SQLite error if the statement fails.
+pub fn record_no_trace(
+    connection: &Connection,
+    keep: TraceKeep,
+    mark: &NoTraceMark,
+) -> rusqlite::Result<()> {
+    if !has_table(connection, "trace_meta")? {
+        return Ok(());
+    }
+    let retained = keep != TraceKeep::Never;
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO trace_meta (
+             id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
+             no_trace_stopped_at, had_takeover, had_effect, retained
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+             no_trace_mark = excluded.no_trace_mark,
+             no_trace_reason = excluded.no_trace_reason,
+             no_trace_folder = excluded.no_trace_folder,
+             no_trace_stopped_at = excluded.no_trace_stopped_at",
+    )?;
+    statement.execute(params![
+        keep.as_str(),
+        mark.mark.as_str(),
+        mark.reason.as_str(),
+        mark.folder.as_deref(),
+        mark.stopped_at.as_deref(),
+        i64::from(retained),
+    ])?;
+    Ok(())
 }
 
 /// Writes final segment rows (optionally replacing `trace_segments` when
 /// retention or cap eviction changed them), replaces `trace_gaps` with the
 /// merged deduplicated `gaps`, and updates full `trace_meta` inside the Run's
-/// existing end transaction.
+/// existing end transaction so `F2.syncs.run` stays unchanged.
 ///
 /// # Errors
 ///
 /// Returns a SQLite error if any statement fails.
-pub fn write_run_end_index_full(
+pub fn write_run_end_index(
     connection: &Connection,
     segments: &[SegmentMeta],
     gaps: &[TraceGap],
@@ -249,52 +342,31 @@ pub fn write_run_end_index_full(
         return Ok(());
     }
     let no_trace = meta.no_trace.as_ref();
-    if has_column(connection, "trace_meta", "had_takeover")? {
-        let mut statement = connection.prepare_cached(
-            "INSERT INTO trace_meta (
-                 id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
-                 no_trace_stopped_at, had_takeover, had_effect, retained
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET
-                 trace_keep = excluded.trace_keep,
-                 no_trace_mark = excluded.no_trace_mark,
-                 no_trace_reason = excluded.no_trace_reason,
-                 no_trace_folder = excluded.no_trace_folder,
-                 no_trace_stopped_at = excluded.no_trace_stopped_at,
-                 had_takeover = excluded.had_takeover,
-                 had_effect = excluded.had_effect,
-                 retained = excluded.retained",
-        )?;
-        statement.execute(params![
-            meta.keep.as_str(),
-            no_trace.map(|mark| mark.mark.as_str()),
-            no_trace.map(|mark| mark.reason.as_str()),
-            no_trace.and_then(|mark| mark.folder.as_deref()),
-            no_trace.and_then(|mark| mark.stopped_at.as_deref()),
-            i64::from(meta.had_takeover),
-            i64::from(meta.had_effect),
-            i64::from(meta.retained),
-        ])?;
-    } else {
-        let mut statement = connection.prepare_cached(
-            "INSERT INTO trace_meta (
-                 id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET
-                 trace_keep = excluded.trace_keep,
-                 no_trace_mark = excluded.no_trace_mark,
-                 no_trace_reason = excluded.no_trace_reason,
-                 no_trace_folder = excluded.no_trace_folder,
-                 no_trace_stopped_at = excluded.no_trace_stopped_at",
-        )?;
-        statement.execute(params![
-            meta.keep.as_str(),
-            no_trace.map(|mark| mark.mark.as_str()),
-            no_trace.map(|mark| mark.reason.as_str()),
-            no_trace.and_then(|mark| mark.folder.as_deref()),
-            no_trace.and_then(|mark| mark.stopped_at.as_deref()),
-        ])?;
-    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO trace_meta (
+             id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
+             no_trace_stopped_at, had_takeover, had_effect, retained
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+             trace_keep = excluded.trace_keep,
+             no_trace_mark = excluded.no_trace_mark,
+             no_trace_reason = excluded.no_trace_reason,
+             no_trace_folder = excluded.no_trace_folder,
+             no_trace_stopped_at = excluded.no_trace_stopped_at,
+             had_takeover = excluded.had_takeover,
+             had_effect = excluded.had_effect,
+             retained = excluded.retained",
+    )?;
+    statement.execute(params![
+        meta.keep.as_str(),
+        no_trace.map(|mark| mark.mark.as_str()),
+        no_trace.map(|mark| mark.reason.as_str()),
+        no_trace.and_then(|mark| mark.folder.as_deref()),
+        no_trace.and_then(|mark| mark.stopped_at.as_deref()),
+        i64::from(meta.had_takeover),
+        i64::from(meta.had_effect),
+        i64::from(meta.retained),
+    ])?;
     Ok(())
 }
 
@@ -338,6 +410,22 @@ pub fn max_last_seq(connection: &Connection) -> rusqlite::Result<u64> {
     Ok(best)
 }
 
+/// Returns the highest `segment_id` indexed in `trace_segments`, or `0` when
+/// none have been indexed yet.
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying fails.
+pub fn max_segment_id(connection: &Connection) -> rusqlite::Result<u64> {
+    if !has_table(connection, "trace_segments")? {
+        return Ok(0);
+    }
+    let max_id: Option<i64> = connection
+        .prepare_cached("SELECT MAX(segment_id) FROM trace_segments")?
+        .query_row([], |row| row.get(0))?;
+    Ok(max_id.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+}
+
 /// Reads indexed segments from `trace_segments` in segment order.
 /// Returns an empty list if an older run file lacks the table.
 ///
@@ -348,45 +436,24 @@ pub fn read_segments(connection: &Connection) -> rusqlite::Result<Vec<SegmentMet
     if !has_table(connection, "trace_segments")? {
         return Ok(Vec::new());
     }
-    if has_column(connection, "trace_segments", "has_frames")? {
-        let mut statement = connection.prepare_cached(
-            "SELECT segment_id, filename, first_seq, last_seq, entry_count, bytes, closed, has_frames
-             FROM trace_segments
-             ORDER BY segment_id ASC",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(SegmentMeta {
-                segment_id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                filename: row.get(1)?,
-                first_seq: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-                last_seq: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                entry_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                bytes: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
-                closed: row.get::<_, i64>(6)? != 0,
-                has_frames: row.get::<_, i64>(7)? != 0,
-            })
-        })?;
-        rows.collect()
-    } else {
-        let mut statement = connection.prepare_cached(
-            "SELECT segment_id, filename, first_seq, last_seq, entry_count, bytes, closed
-             FROM trace_segments
-             ORDER BY segment_id ASC",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(SegmentMeta {
-                segment_id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                filename: row.get(1)?,
-                first_seq: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-                last_seq: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                entry_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                bytes: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
-                closed: row.get::<_, i64>(6)? != 0,
-                has_frames: false,
-            })
-        })?;
-        rows.collect()
-    }
+    let mut statement = connection.prepare_cached(
+        "SELECT segment_id, filename, first_seq, last_seq, entry_count, bytes, closed, has_frames
+         FROM trace_segments
+         ORDER BY segment_id ASC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(SegmentMeta {
+            segment_id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+            filename: row.get(1)?,
+            first_seq: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+            last_seq: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+            entry_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+            bytes: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+            closed: row.get::<_, i64>(6)? != 0,
+            has_frames: row.get::<_, i64>(7)? != 0,
+        })
+    })?;
+    rows.collect()
 }
 
 /// Reads indexed gaps from `trace_gaps` ordered by sequence position.
@@ -421,10 +488,7 @@ pub fn read_gaps(connection: &Connection) -> rusqlite::Result<Vec<TraceGap>> {
     rows.collect()
 }
 
-fn parse_meta_row(
-    row: &rusqlite::Row<'_>,
-    with_retention: bool,
-) -> rusqlite::Result<TraceMetaRecord> {
+fn parse_meta_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TraceMetaRecord> {
     let keep_raw: String = row.get(0)?;
     let keep = TraceKeep::parse(&keep_raw).unwrap_or(TraceKeep::WhenNeeded);
     let mark: Option<String> = row.get(1)?;
@@ -437,21 +501,12 @@ fn parse_meta_row(
         folder,
         stopped_at,
     });
-    let (had_takeover, had_effect, retained) = if with_retention {
-        (
-            row.get::<_, i64>(5)? != 0,
-            row.get::<_, i64>(6)? != 0,
-            row.get::<_, i64>(7)? != 0,
-        )
-    } else {
-        (false, false, keep != TraceKeep::Never)
-    };
     Ok(TraceMetaRecord {
         keep,
         no_trace,
-        had_takeover,
-        had_effect,
-        retained,
+        had_takeover: row.get::<_, i64>(5)? != 0,
+        had_effect: row.get::<_, i64>(6)? != 0,
+        retained: row.get::<_, i64>(7)? != 0,
     })
 }
 
@@ -461,40 +516,15 @@ fn parse_meta_row(
 /// # Errors
 ///
 /// Returns a SQLite error if querying fails.
-pub fn read_meta_full(connection: &Connection) -> rusqlite::Result<Option<TraceMetaRecord>> {
+pub fn read_meta(connection: &Connection) -> rusqlite::Result<Option<TraceMetaRecord>> {
     if !has_table(connection, "trace_meta")? {
         return Ok(None);
     }
-    if has_column(connection, "trace_meta", "had_takeover")? {
-        let mut statement = connection.prepare_cached(
-            "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
-                    no_trace_stopped_at, had_takeover, had_effect, retained
-             FROM trace_meta
-             WHERE id = 1",
-        )?;
-        statement
-            .query_row([], |row| parse_meta_row(row, true))
-            .optional()
-    } else {
-        let mut statement = connection.prepare_cached(
-            "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at
-             FROM trace_meta
-             WHERE id = 1",
-        )?;
-        statement
-            .query_row([], |row| parse_meta_row(row, false))
-            .optional()
-    }
-}
-
-/// Reads `trace_meta` (`trace.keep` and optional `NoTraceMark`) from the run
-/// file if present.
-///
-/// # Errors
-///
-/// Returns a SQLite error if querying fails.
-pub fn read_meta(
-    connection: &Connection,
-) -> rusqlite::Result<Option<(TraceKeep, Option<NoTraceMark>)>> {
-    Ok(read_meta_full(connection)?.map(|record| (record.keep, record.no_trace)))
+    let mut statement = connection.prepare_cached(
+        "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
+                no_trace_stopped_at, had_takeover, had_effect, retained
+         FROM trace_meta
+         WHERE id = 1",
+    )?;
+    statement.query_row([], parse_meta_row).optional()
 }

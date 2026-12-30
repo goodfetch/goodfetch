@@ -590,7 +590,7 @@ async fn run_timeline(
                 .is_some_and(|l| l != goodfetch_protocol::run::Lifecycle::Running.as_str());
             let segments = crate::run_trace::index::read_segments(connection)?;
             let gaps = crate::run_trace::index::read_gaps(connection)?;
-            let meta = crate::run_trace::index::read_meta_full(connection)?;
+            let meta = crate::run_trace::index::read_meta(connection)?;
             Ok((exists, lifecycle_ended, segments, gaps, meta))
         })
         .await

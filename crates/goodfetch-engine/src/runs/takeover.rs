@@ -8,7 +8,7 @@
 //! is written.
 
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use goodfetch_counted_work::CountedWork;
@@ -16,19 +16,20 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::run::{
     Lifecycle, Presence, RunAxes, RunConflictReason, RunId, RunIndexRow, RunInstance, RunReport,
 };
+use goodfetch_protocol::run_trace::{TRACE_KEEP, TraceGap, TraceGapReason, TraceKeep};
 
 use super::folder::{Recorded, read_recorded, write_end};
 use super::lifecycle::{self, Next, RunEvent};
 use super::report::{self, EndFacts, ReportPart};
 use super::writer::{retried, try_lock};
-use super::{Aborter, Forwarder, RUN_FILE, RunError};
+use super::{Aborter, Forwarder, RUN_FILE, RunError, TraceEndIndex, commit_run_end_trace_index};
 use crate::audit::AuditLog;
 use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::events::Events;
 use crate::run_index::RunIndex;
 use crate::run_state::{self, RunState, RunStateOptions, RunStateTables};
-use crate::run_trace::RunTrace;
+use crate::run_trace::{self, RunTrace, TraceStopped};
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::trace;
 
@@ -323,6 +324,16 @@ impl TakeOver {
                 .as_str()
                 .to_owned()
         });
+        let scan_folder = self.folder.clone();
+        let disk_trace = self
+            .owner
+            .blocking(move || run_trace::scan_disk_resume_state(&scan_folder))
+            .await;
+        let trace_folder = self.folder.join("trace");
+        let weakened_never = recorded
+            .weakened
+            .iter()
+            .any(|w| w.key == TRACE_KEEP.name && w.value.as_str() == Some("never"));
         let facts = EndFacts {
             run_id: self.run_id.clone(),
             kind: recorded.kind,
@@ -343,16 +354,29 @@ impl TakeOver {
         let parts = self.parts.clone();
         let ended = state
             .write(move |connection| {
-                let report = report::assemble(connection, &facts, &parts)?;
-                write_end(connection, &report)?;
-                Ok(report)
+                commit_takeover_abort_end(
+                    connection,
+                    facts,
+                    &parts,
+                    &trace_folder,
+                    weakened_never,
+                    disk_trace,
+                )
             })
             .await;
+        self.write_raw_call_if_marked(&writer, ended.is_ok()).await;
+        drop(state);
+        writer.wait().await;
+        ended.map_err(|error| self.unavailable(&error))
+    }
+
+    async fn write_raw_call_if_marked(&self, writer: &TaskOwner, succeeded: bool) {
         if let Some(meta) = trace::raw_mark().and_then(|mark| mark.meta()) {
-            let outcome = ended
-                .as_ref()
-                .map(|_| ())
-                .map_err(|_| "run_state_unavailable");
+            let outcome = if succeeded {
+                Ok(())
+            } else {
+                Err("run_state_unavailable")
+            };
             if let Err(error) = RunTrace::write_raw_call_once(
                 Arc::new(writer.child_for(OwnerKind::Run)),
                 &self.folder,
@@ -370,8 +394,84 @@ impl TakeOver {
                 );
             }
         }
-        drop(state);
-        writer.wait().await;
-        ended.map_err(|error| self.unavailable(&error))
     }
+}
+
+/// Resolves the dead Run's actual `no_trace` reason (`never`, `storage_critical`,
+/// or `write_failed`), assembles and writes its final report, and commits
+/// `trace_meta` / `trace_segments` / `trace_gaps` in the same SQLite
+/// transaction so `run.report` and `run.timeline` agree.
+fn commit_takeover_abort_end(
+    connection: &rusqlite::Connection,
+    mut facts: EndFacts,
+    parts: &[Arc<dyn ReportPart>],
+    trace_folder: &Path,
+    weakened_never: bool,
+    disk_trace: run_trace::DiskResumeState,
+) -> rusqlite::Result<RunReport> {
+    let prior_meta = run_trace::index::read_meta(connection)?;
+    let keep = prior_meta.as_ref().map_or_else(
+        || {
+            if weakened_never {
+                TraceKeep::Never
+            } else {
+                TraceKeep::WhenNeeded
+            }
+        },
+        |meta| meta.keep,
+    );
+    let no_trace = if keep == TraceKeep::Never {
+        Some(TraceStopped::kept_never(trace_folder))
+    } else if let Some(mark) = prior_meta
+        .as_ref()
+        .and_then(|meta| meta.no_trace.as_ref())
+        .filter(|mark| {
+            matches!(
+                mark.reason.as_str(),
+                "storage_critical" | "write_failed" | "never"
+            )
+        })
+    {
+        Some(TraceStopped::from_no_trace_mark(mark, trace_folder))
+    } else {
+        disk_trace.stopped
+    };
+    facts.no_trace.clone_from(&no_trace);
+    let report = report::assemble(connection, &facts, parts)?;
+    write_end(connection, &report)?;
+    let mut gaps = Vec::new();
+    if let Some(ref stopped) = no_trace {
+        let stop_reason = match stopped.reason.as_str() {
+            "storage_critical" => Some(TraceGapReason::CriticalStorage),
+            "write_failed" => Some(TraceGapReason::WriteFailed),
+            _ => None,
+        };
+        if let Some(reason) = stop_reason {
+            let max_seq = run_trace::index::max_last_seq(connection)?.max(disk_trace.max_seq);
+            let at = max_seq.saturating_add(1);
+            gaps.push(TraceGap {
+                from_seq: at,
+                to_seq: at,
+                reason,
+                dropped_entries: None,
+                evicted_bytes: None,
+                recorded_at: (!stopped.stopped_at.is_empty()).then(|| stopped.stopped_at.clone()),
+            });
+        }
+    }
+    let trace_end = TraceEndIndex {
+        segments: if keep == TraceKeep::Never {
+            Vec::new()
+        } else {
+            disk_trace.segments
+        },
+        gaps,
+        cap_mutated: false,
+        keep,
+        no_trace: no_trace.as_ref().map(TraceStopped::to_no_trace_mark),
+        had_takeover: prior_meta.as_ref().is_some_and(|meta| meta.had_takeover),
+        had_effect: prior_meta.as_ref().is_some_and(|meta| meta.had_effect),
+    };
+    let _ = commit_run_end_trace_index(connection, &report, &trace_end)?;
+    Ok(report)
 }

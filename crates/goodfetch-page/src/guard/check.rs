@@ -25,9 +25,11 @@ const RESOLVE_JS: &str = include_str!("../locator/resolve.js");
 
 /// Prototype-safe `document.cookie` / `localStorage` baseline snapshot & diff
 /// helpers bundled into `GUARD_BUNDLE` (0 extra `C3.script_sends`; #1615).
+/// Fails closed (`true`) when the baseline is absent (`undefined`), unreadable
+/// (`null`), or on an opaque origin (`location.origin === "null"`).
 pub(crate) const STATE_JS: &str = r#"const _SK=Symbol.for("goodfetch.guard.state");
-function _ss(){try{const o=location.origin;return JSON.stringify([o,document.cookie,o&&o!=="null"?Object.entries(localStorage).sort((x,y)=>x[0]<y[0]?-1:1):[]]);}catch{return null;}}
-function _sd(b){if(!arguments.length){b=globalThis[_SK];delete globalThis[_SK];}return b!==undefined&&b!==_ss();}"#;
+function _ss(){try{const o=location.origin;if(!o||o==="null")return null;return JSON.stringify([o,document.cookie,Object.entries(localStorage).sort((x,y)=>x[0]<y[0]?-1:1)]);}catch{return null;}}
+function _sd(b){if(!arguments.length){b=globalThis[_SK];delete globalThis[_SK];}if(b===null||b===undefined)return true;const c=_ss();return c===null||b!==c;}"#;
 
 /// The disarm source bundled into `GUARD_BUNDLE`.
 const DISARM_JS: &str = include_str!("disarm.js");

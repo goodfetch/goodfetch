@@ -695,7 +695,8 @@ impl PendingDisarm {
     /// Awaits `disarm()` on the same document so subsequent non-guard input is
     /// never cancelled after a non-replacing navigation (download, HTTP 204,
     /// `window.stop()`), returning whether `document.cookie` or `localStorage`
-    /// mutated since the guard armed (#1615).
+    /// may have mutated since the guard armed (#1615). Fails closed (`true`)
+    /// unless `disarm()` explicitly confirms `Landed { state_changed: false }`.
     async fn disarm_now(mut self) -> bool {
         let Some(target) = self.target.take() else {
             return false;
@@ -704,20 +705,18 @@ impl PendingDisarm {
             ActiveGuardTarget::Bundle {
                 session: None,
                 object_id,
-            } => match CdpPage::of(&self.page)
-                .call_on_handle_no_args::<DisarmOutcome>(&object_id, CALL_DISARM, false)
-                .await
-            {
+            } => !matches!(
+                CdpPage::of(&self.page)
+                    .call_on_handle_no_args::<DisarmOutcome>(&object_id, CALL_DISARM, false)
+                    .await,
                 Ok(Ok(Some(DisarmOutcome::Landed {
-                    state_changed: true,
-                }))) => true,
-                Err(not_taken) if not_taken.context_gone() => true,
-                _ => false,
-            },
+                    state_changed: false,
+                })))
+            ),
             ActiveGuardTarget::Bundle {
                 session: Some(session),
                 object_id,
-            } => matches!(
+            } => !matches!(
                 self.page
                     .call_handle_no_args_in_typed::<DisarmOutcome>(
                         &session,
@@ -727,16 +726,16 @@ impl PendingDisarm {
                     )
                     .await,
                 Ok(Some(DisarmOutcome::Landed {
-                    state_changed: true
-                })) | Err(Unanswered::WorldGone)
+                    state_changed: false,
+                }))
             ),
-            ActiveGuardTarget::Context { session, context } => matches!(
+            ActiveGuardTarget::Context { session, context } => !matches!(
                 self.page
                     .call_in_typed::<_, DisarmOutcome>(&session, context, &DISARM, &())
                     .await,
                 Ok(Some(DisarmOutcome::Landed {
-                    state_changed: true
-                })) | Err(Unanswered::WorldGone)
+                    state_changed: false,
+                }))
             ),
         }
     }
@@ -839,12 +838,17 @@ impl Default for PoolStateEffect {
 }
 
 impl PoolStateEffect {
+    /// Builds a [`PoolStateEffect`] from an inline diff outcome; actions
+    /// targeting a child frame always fail closed as [`Self::Changed`] so a
+    /// child-frame diff never hides cross-frame (`postMessage` / parent) or
+    /// cross-origin state mutations (#1615).
     pub(super) fn from_inline(
         state_changed: bool,
         checked: bool,
+        child_frame: bool,
         target: Option<Box<ActiveGuardTarget>>,
     ) -> Self {
-        if state_changed {
+        if state_changed || child_frame {
             Self::Changed
         } else if checked {
             Self::Unchanged
@@ -1465,7 +1469,12 @@ async fn attempt(
             Seen::Done { state_changed } => {
                 return Ok((
                     Acted {
-                        pool_state: PoolStateEffect::from_inline(state_changed, true, None),
+                        pool_state: PoolStateEffect::from_inline(
+                            state_changed,
+                            true,
+                            turn.is_child_frame(),
+                            None,
+                        ),
                         ..Acted::default()
                     },
                     None,
@@ -1482,6 +1491,7 @@ async fn attempt(
                     return Err(tracker.map_error(error, &request, budget.spent()));
                 }
                 tracker.mark_irrevocable();
+                let child_frame = turn.is_child_frame();
                 let guard_target = turn.active_guard_target().map(Box::new);
                 let Some(set) = budget
                     .run_before_deadline(turn.set_file_input_files(files))
@@ -1498,7 +1508,12 @@ async fn attempt(
                 if set {
                     return Ok((
                         Acted {
-                            pool_state: PoolStateEffect::Unchecked(guard_target),
+                            pool_state: PoolStateEffect::from_inline(
+                                false,
+                                false,
+                                child_frame,
+                                guard_target,
+                            ),
                             ..Acted::default()
                         },
                         None,
@@ -1512,7 +1527,12 @@ async fn attempt(
                 return Ok((
                     Acted {
                         selected_values: values,
-                        pool_state: PoolStateEffect::from_inline(state_changed, true, None),
+                        pool_state: PoolStateEffect::from_inline(
+                            state_changed,
+                            true,
+                            turn.is_child_frame(),
+                            None,
+                        ),
                         ..Acted::default()
                     },
                     None,
@@ -1576,6 +1596,7 @@ async fn attempt(
                 }
                 let step_end = clock.now() + remaining_after;
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
+                let child_frame = turn.is_child_frame();
                 let guard_target = turn.active_guard_target().map(Box::new);
                 let outcome = match budget
                     .track(perform_pointer(
@@ -1617,6 +1638,7 @@ async fn attempt(
                                 pool_state: PoolStateEffect::from_inline(
                                     state_changed,
                                     checked_state,
+                                    child_frame,
                                     guard_target,
                                 ),
                                 ..Acted::default()
@@ -1643,6 +1665,7 @@ async fn attempt(
                     return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
+                let child_frame = turn.is_child_frame();
                 let guard_target = turn.active_guard_target().map(Box::new);
                 let outcome = match budget
                     .track(Box::pin(perform_focused(
@@ -1669,7 +1692,9 @@ async fn attempt(
                 };
                 match outcome {
                     FocusedOutcome::Done(mut acted) => {
-                        if matches!(acted.pool_state, PoolStateEffect::Unchecked(None)) {
+                        if child_frame && acted.needs_human_pause.is_none() {
+                            acted.pool_state = PoolStateEffect::Changed;
+                        } else if matches!(acted.pool_state, PoolStateEffect::Unchecked(None)) {
                             acted.pool_state = PoolStateEffect::Unchecked(guard_target);
                         }
                         return Ok((acted, None));
@@ -1696,6 +1721,7 @@ async fn attempt(
                                 pool_state: PoolStateEffect::from_inline(
                                     state_changed,
                                     checked_state,
+                                    child_frame,
                                     guard_target,
                                 ),
                                 ..Acted::default()
@@ -1711,7 +1737,12 @@ async fn attempt(
             Seen::Scrolled if matches!(request.action, Action::Scroll) => {
                 return Ok((
                     Acted {
-                        pool_state: PoolStateEffect::Unchanged,
+                        pool_state: PoolStateEffect::from_inline(
+                            false,
+                            true,
+                            turn.is_child_frame(),
+                            None,
+                        ),
                         ..Acted::default()
                     },
                     None,
@@ -2218,7 +2249,12 @@ async fn perform_fill(
         tracker.mark_tentative();
         return match set_picked(turn, value).await? {
             PickedOutcome::Set { state_changed } => Ok(FocusedOutcome::Done(Acted {
-                pool_state: PoolStateEffect::from_inline(state_changed, true, None),
+                pool_state: PoolStateEffect::from_inline(
+                    state_changed,
+                    true,
+                    turn.is_child_frame(),
+                    None,
+                ),
                 ..Acted::default()
             })),
             PickedOutcome::GoneBeforeMutation => Ok(FocusedOutcome::Retry),

@@ -743,6 +743,20 @@ impl PageOwner {
         }
 
         let cdp = &self.parts.browser.cdp;
+        let check_main = async || -> bool {
+            let main_frame = cdp.main_frame();
+            let Some(bundle) = self.parts.browser.worlds.peek_main_guard_bundle(main_frame) else {
+                return true;
+            };
+            !matches!(
+                cdp.call_on_handle_no_args::<Settled>(&bundle, call_settled, false)
+                    .await,
+                Ok(Ok(None
+                    | Some(Settled {
+                        state_changed: false,
+                    })))
+            )
+        };
         let called = match target {
             Some(crate::page_reads::ActiveGuardTarget::Bundle {
                 session: None,
@@ -762,33 +776,25 @@ impl PageOwner {
                 cdp.call_in_world_on::<_, Settled>(session, *context, standalone_settled, &())
                     .await
             }
-            None => {
-                let main_frame = cdp.main_frame();
-                let Some(bundle) = self.parts.browser.worlds.peek_main_guard_bundle(main_frame)
-                else {
-                    return false;
-                };
-                cdp.call_on_handle_no_args::<Settled>(&bundle, call_settled, false)
-                    .await
-            }
+            None => return check_main().await,
         };
-        let target_session = match target {
-            Some(
-                crate::page_reads::ActiveGuardTarget::Bundle {
-                    session: Some(session),
-                    ..
-                }
-                | crate::page_reads::ActiveGuardTarget::Context { session, .. },
-            ) => Some(session),
-            _ => None,
-        };
-        match called {
-            Ok(Ok(Some(Settled {
-                state_changed: true,
-            }))) => true,
-            Err(not_taken) if cdp.is_frame_gone(target_session, &not_taken) => true,
-            _ => false,
+        let target_changed = !matches!(
+            called,
+            Ok(Ok(None
+                | Some(Settled {
+                    state_changed: false,
+                })))
+        );
+        if target_changed {
+            return true;
         }
+        // For child-frame targets, an unchanged child frame alone never proves
+        // the main frame was untouched (e.g. `postMessage` or opaque origins);
+        // also diff the main frame (failing closed if absent or unbaselined).
+        if target.is_some_and(crate::page_reads::ActiveGuardTarget::is_child_frame) {
+            return check_main().await;
+        }
+        false
     }
 
     /// Returns the Consent prompt runner's hidden selectors for extraction.

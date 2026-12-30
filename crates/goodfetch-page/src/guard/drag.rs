@@ -55,7 +55,7 @@ pub(super) async fn run(
     let mut last_source = Seen::waiting(Step::Attached, "the drag source was not checked yet");
     let mut answered_source = false;
     let mut isolated_probed_source = false;
-    let (sx, sy, mut held, source_state_changed) = loop {
+    let (sx, sy, mut held, source_state_changed, source_in_child_frame) = loop {
         if should_yield {
             turn = yield_if_routed(
                 request,
@@ -200,13 +200,20 @@ pub(super) async fn run(
                 };
                 match landed_res {
                     Ok((landed_state, mut pending_disarm)) => {
+                        let source_missing = matches!(landed_state, DisarmOutcome::Missing);
                         match resolve_landed(landed_state, &watch) {
                             Ok(ResolvedOutcome::Landed { state_changed }) => {
                                 tracker.mark_irrevocable();
                                 // Drop `pending_disarm` (if `during_epilogue` yielded early on a
                                 // cross-doc navigation) so `hook.active` is disarmed best-effort.
                                 drop(pending_disarm);
-                                break (x, y, held, state_changed);
+                                break (
+                                    x,
+                                    y,
+                                    held,
+                                    state_changed || source_missing,
+                                    turn.is_child_frame(),
+                                );
                             }
                             Ok(ResolvedOutcome::Suppressed(observed)) => {
                                 if cdp.pointer_up(x, y, &call).await.is_ok() {
@@ -374,6 +381,7 @@ pub(super) async fn run(
             }
         };
 
+        let drop_in_child_frame = turn.is_child_frame();
         let drop_target = turn.active_guard_target().map(Box::new);
         let mut watch = page.watch_gesture();
         Box::pin(watch.during(async {
@@ -391,18 +399,25 @@ pub(super) async fn run(
                 Some(res) => (res?, true),
                 None => (false, false),
             };
-        Ok((watch, drop_state_changed, drop_checked, drop_target))
+        Ok((
+            watch,
+            drop_state_changed,
+            drop_checked,
+            drop_in_child_frame,
+            drop_target,
+        ))
     }
     .await;
 
     match target_result {
-        Ok((watch, drop_state_changed, drop_checked, drop_target)) => {
+        Ok((watch, drop_state_changed, drop_checked, drop_in_child_frame, drop_target)) => {
             drop(turn);
             Ok((
                 Acted {
                     pool_state: super::PoolStateEffect::from_inline(
                         source_state_changed || drop_state_changed,
                         drop_checked,
+                        source_in_child_frame || drop_in_child_frame,
                         drop_target,
                     ),
                     ..Acted::default()

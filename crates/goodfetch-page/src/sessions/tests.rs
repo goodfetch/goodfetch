@@ -328,6 +328,12 @@ const POOL_SESSION_CANCEL_REVERT_AND_CONSENT_SCOPE: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const POOL_SESSION_R4_REGRESSIONS: Operation = Operation {
+    name: "test.pool_session_r4_regressions",
+    description: "Verifies R4 B3a staging across pool persistence siblings, B3b clearing last_visible_cookies on cookie capture, B4a fallback reconciliation on last_durable=None, and N4b write_session_state cancel safety preserving SessionRecoveryReport.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -1050,6 +1056,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &POOL_SESSION_CANCEL_REVERT_AND_CONSENT_SCOPE,
                     pool_session_cancel_revert_and_consent_scope,
+                ))
+                .with_handler(Handler::new(
+                    &POOL_SESSION_R4_REGRESSIONS,
+                    pool_session_r4_regressions,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -10457,6 +10467,576 @@ fn pool_session_cancel_revert_identity_clear_and_unconfirmed_consent_scope() {
         &env,
         "test.pool_session_cancel_revert_and_consent_scope",
         json!({ "run_id": "pool-cancel-revert-consent" }),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");
+}
+
+async fn pool_session_r4_regressions(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::SessionId;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+    let fake = start_fake_storage_cdp("https://app.example");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let carried_cookie = |value: &str| {
+        crate::cdp::carried::Carried::from_imported(crate::state_import::ImportedState {
+            cookies: vec![crate::state_import::ImportedCookie {
+                name: "tok".to_owned(),
+                value: value.to_owned(),
+                domain: "app.example".to_owned(),
+                path: "/".to_owned(),
+                expires: None,
+                http_only: false,
+                secure: false,
+                same_site: None,
+            }],
+            origins: Vec::new(),
+            virtual_authenticators: None,
+        })
+    };
+    let read_pool_persisted = |pool_id: &SessionId| {
+        let state = run.state.clone();
+        let keys = browser.keys.clone();
+        let key = pool_id.0.clone();
+        let key_open = pool_id.0.clone();
+        async move {
+            state.write(|_| Ok(())).await.unwrap();
+            let sealed: Option<super::Sealed> = state
+                .read(move |connection| {
+                    use rusqlite::OptionalExtension as _;
+                    connection
+                        .prepare_cached("SELECT state FROM pool_session_state WHERE pool_id = ?1")?
+                        .query_row(rusqlite::params![key], |row| row.get(0))
+                        .optional()
+                })
+                .await
+                .unwrap();
+            match sealed {
+                None => None,
+                Some(blob) => {
+                    let bytes = keys
+                        .open(&super::POOL_SESSION_STATE, &key_open, &blob)
+                        .await
+                        .unwrap();
+                    let payload: super::PersistedPoolSessionState =
+                        serde_json::from_slice(&bytes).unwrap();
+                    Some(payload)
+                }
+            }
+        }
+    };
+    let read_session_persisted = |position: u32| {
+        let state = run.state.clone();
+        let keys = browser.keys.clone();
+        async move {
+            state.write(|_| Ok(())).await.unwrap();
+            let sealed: Option<super::Sealed> = state
+                .read(move |connection| {
+                    connection
+                        .prepare_cached("SELECT state FROM page_sessions WHERE position = ?1")?
+                        .query_row(rusqlite::params![position], |row| row.get(0))
+                })
+                .await
+                .unwrap();
+            match sealed {
+                None => None,
+                Some(blob) => {
+                    let bytes = keys
+                        .open(&super::SESSION_STATE, &position.to_string(), &blob)
+                        .await
+                        .unwrap();
+                    Some(crate::cdp::carried::Carried::from_bytes(&bytes).unwrap())
+                }
+            }
+        }
+    };
+
+    let outcome: Result<Value, CallError> = async {
+        sessions.reach(&browser, &context).await?;
+        let (identity, emulation) =
+            super::session_plans(&super::Values::default(), &browser.identity, None, &context)?;
+
+        // Pre-warm key sealers so `seal` resolves before SQLite write suspends.
+        let _ = browser
+            .keys
+            .seal(&super::POOL_SESSION_STATE, "warmup", b"{}")
+            .await
+            .unwrap();
+        let _ = browser
+            .keys
+            .seal(&super::SESSION_STATE, "warmup", b"{}")
+            .await
+            .unwrap();
+
+        // 1. B3a: Under unconfirmed consent scope (`finish_pool_state_write` -> false),
+        //    `persist_pool_page_state`, `persist_pool_navigation_state` fallback,
+        //    `persist_pool_session_cookies_for_page`, and `persist_pool_session_cookies`
+        //    must NOT mutate `saved.storage`, `saved.pending_departed`, or
+        //    `saved.latest_observation`; once confirmed, state persists cleanly.
+        let b3a_pool = SessionId("r4-b3a.session-1".to_owned());
+        let b3a_pos = sessions
+            .open_held_with_settings(
+                &browser,
+                &fresh_source(),
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Pool {
+                    id: b3a_pool.clone(),
+                    address_ordinal: None,
+                    proxy_kind: None,
+                    local_cdp: None,
+                },
+                &context,
+            )
+            .await?;
+        let b3a_sid = super::session_id(&run_id, b3a_pos);
+        let b3a_open = sessions.index.session(&b3a_sid).expect("b3a open");
+        let b3a_page_opened = sessions
+            .new_page(
+                &b3a_sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+        // Seed live browser localStorage for `https://departed.example` without
+        // mutating `saved` so draining `pending_departed` produces non-empty items.
+        b3a_open
+            .seat
+            .restore_carried(&crate::cdp::carried::Carried::from_imported(
+                crate::state_import::ImportedState {
+                    cookies: Vec::new(),
+                    origins: vec![crate::state_import::ImportedOrigin {
+                        origin: "https://departed.example".to_owned(),
+                        local_storage: vec![("dep_k".to_owned(), "dep_v".to_owned())],
+                        indexed_db: None,
+                        opfs: None,
+                    }],
+                    virtual_authenticators: None,
+                },
+            ))
+            .await?;
+        {
+            let mut saved = b3a_open.saved_state.lock().await;
+            saved
+                .pending_departed
+                .insert("https://departed.example".to_owned());
+        }
+        b3a_open
+            .accepted_consent
+            .lock()
+            .await
+            .mark_scope_unconfirmed("app.example");
+
+        let assert_b3a_unmodified = |label: &str, open: &super::Session| {
+            let saved = open.saved_state.try_lock().expect("saved lock free");
+            assert!(
+                saved.storage.is_empty(),
+                "B3a ({label}): withheld write must not mutate saved.storage: {:?}",
+                saved.storage
+            );
+            assert!(
+                saved.pending_departed.contains("https://departed.example"),
+                "B3a ({label}): withheld write must not drain saved.pending_departed: {:?}",
+                saved.pending_departed
+            );
+            assert!(
+                saved.latest_observation.is_empty(),
+                "B3a ({label}): withheld write must not mutate saved.latest_observation: {:?}",
+                saved.latest_observation
+            );
+        };
+
+        sessions
+            .persist_pool_page_state(&b3a_page_opened.page_id)
+            .await;
+        assert_b3a_unmodified("persist_pool_page_state", &b3a_open);
+
+        sessions
+            .persist_pool_navigation_state(
+                &b3a_page_opened.page_id,
+                Some("https://app.example/"),
+                super::PoolNavigationObservation {
+                    observed: None,
+                    saw_set_cookie: true,
+                    read_ran: false,
+                    program_navigation: true,
+                },
+            )
+            .await;
+        assert_b3a_unmodified("persist_pool_navigation_state fallback", &b3a_open);
+
+        // Seed a cookie into the fake browser context via CDP without going through
+        // `persist_carried` so cookie-only paths capture non-empty cookies.
+        let b3a_page = sessions.page(&b3a_page_opened.page_id).await?;
+        b3a_open
+            .seat
+            .add_cookies(vec![goodfetch_protocol::page::storage::NewCookie {
+                name: "sid".to_owned(),
+                value: "v1".to_owned(),
+                url: None,
+                domain: Some("app.example".to_owned()),
+                path: Some("/".to_owned()),
+                expires: None,
+                http_only: Some(false),
+                secure: Some(true),
+                same_site: None,
+            }])
+            .await?;
+
+        sessions
+            .persist_pool_session_cookies_for_page(&b3a_page_opened.page_id)
+            .await;
+        assert_b3a_unmodified("persist_pool_session_cookies_for_page", &b3a_open);
+
+        sessions.persist_pool_session_cookies(&b3a_sid).await;
+        assert_b3a_unmodified("persist_pool_session_cookies", &b3a_open);
+
+        assert!(
+            read_pool_persisted(&b3a_pool).await.is_none(),
+            "B3a: withheld writes must leave pool_session_state empty"
+        );
+
+        // Confirm scope and retry `persist_pool_page_state` -> commits storage,
+        // drains `pending_departed`, and updates `latest_observation` + SQLite.
+        *b3a_open.accepted_consent.lock().await =
+            crate::consent_walls::ConsentAcceptedState::default();
+        sessions
+            .persist_pool_page_state(&b3a_page_opened.page_id)
+            .await;
+        {
+            let saved = b3a_open.saved_state.lock().await;
+            assert!(
+                saved.pending_departed.is_empty(),
+                "B3a: confirmed write must drain pending_departed: {:?}",
+                saved.pending_departed
+            );
+            assert!(
+                saved.storage.contains_key("https://app.example")
+                    && saved.storage.contains_key("https://departed.example"),
+                "B3a: confirmed write must commit staged storage: {:?}",
+                saved.storage
+            );
+            assert!(!saved.latest_observation.is_empty());
+        }
+        let b3a_persisted = read_pool_persisted(&b3a_pool)
+            .await
+            .expect("B3a: confirmed persist_pool_page_state wrote SQLite row");
+        assert!(
+            b3a_persisted
+                .carried
+                .storage_map()
+                .contains_key("https://departed.example"),
+            "B3a: departed origin storage must survive withheld write and persist on retry"
+        );
+
+        // 2. B3b: `persist_observed_pool_navigation` must clear stale other-origin
+        //    entries in `last_visible_cookies` whenever cookie capture runs, while
+        //    re-inserting the current origin; localStorage-only writes preserve
+        //    other origins.
+        {
+            let mut saved = b3a_open.saved_state.lock().await;
+            saved
+                .last_visible_cookies
+                .insert("https://a.example".to_owned(), "a=1".to_owned());
+            let handled = super::persist_observed_pool_navigation(
+                &b3a_page,
+                &b3a_open,
+                &mut saved,
+                crate::recovery::ObservedPoolState {
+                    origin: Some("https://b.example".to_owned()),
+                    cookie: "b=1".to_owned(),
+                    items: vec![("k".to_owned(), "v1".to_owned())],
+                },
+                true,
+            )
+            .await;
+            assert!(handled);
+            assert!(
+                !saved.last_visible_cookies.contains_key("https://a.example"),
+                "B3b: cookie capture in persist_observed_pool_navigation must clear stale other-origin entries: {:?}",
+                saved.last_visible_cookies
+            );
+            assert_eq!(
+                saved
+                    .last_visible_cookies
+                    .get("https://b.example")
+                    .map(String::as_str),
+                Some("b=1"),
+                "B3b: current origin must be re-inserted after clearing stale entries"
+            );
+
+            // LocalStorage-only update (`saw_set_cookie=false`, cookie unchanged,
+            // no other departed, durable known) skips cookie capture and preserves
+            // other origins in `last_visible_cookies`.
+            saved
+                .last_visible_cookies
+                .insert("https://keep.example".to_owned(), "k=1".to_owned());
+            let handled_ls_only = super::persist_observed_pool_navigation(
+                &b3a_page,
+                &b3a_open,
+                &mut saved,
+                crate::recovery::ObservedPoolState {
+                    origin: Some("https://b.example".to_owned()),
+                    cookie: "b=1".to_owned(),
+                    items: vec![("k".to_owned(), "v2".to_owned())],
+                },
+                false,
+            )
+            .await;
+            assert!(handled_ls_only);
+            assert_eq!(
+                saved
+                    .last_visible_cookies
+                    .get("https://keep.example")
+                    .map(String::as_str),
+                Some("k=1"),
+                "B3b: localStorage-only path without cookie capture must preserve other origins"
+            );
+        }
+
+        // 3. B4a: When `saved.last_durable` is `None` (e.g. after a cancelled pool
+        //    write), `persist_pool_navigation_state`'s fallback path (`observed: None`,
+        //    `saw_set_cookie: false`, `read_ran: true`, `program_navigation: false`,
+        //    empty `pending_departed`) must NOT short-circuit and must reconcile disk.
+        {
+            let mut saved = b3a_open.saved_state.lock().await;
+            let suspended = {
+                let mut fut = std::pin::pin!(super::write_pool_session_state(
+                    &b3a_open,
+                    carried_cookie("c2-stale"),
+                    &mut saved,
+                ));
+                std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                    Poll::Pending => Poll::Ready(true),
+                    Poll::Ready(_) => Poll::Ready(false),
+                })
+                .await
+            };
+            assert!(suspended, "B4a: expected cancel at write_deferred");
+            assert!(saved.last_durable.is_none());
+            assert!(saved.pending_departed.is_empty());
+        }
+        let stale_row = read_pool_persisted(&b3a_pool)
+            .await
+            .expect("B4a: cancelled write landed on disk");
+        assert_eq!(stale_row.carried, carried_cookie("c2-stale"));
+
+        sessions
+            .persist_pool_navigation_state(
+                &b3a_page_opened.page_id,
+                Some("https://app.example/"),
+                super::PoolNavigationObservation {
+                    observed: None,
+                    saw_set_cookie: false,
+                    read_ran: true,
+                    program_navigation: false,
+                },
+            )
+            .await;
+        {
+            let saved = b3a_open.saved_state.lock().await;
+            assert!(
+                saved.last_durable.is_some(),
+                "B4a: fallback navigation persistence must reconcile when last_durable is None"
+            );
+        }
+        let reconciled = read_pool_persisted(&b3a_pool)
+            .await
+            .expect("B4a: reconciled row exists");
+        assert_ne!(
+            reconciled.carried,
+            carried_cookie("c2-stale"),
+            "B4a: stale cancelled row must be overwritten with live browser state"
+        );
+
+        // 4. N4b: Non-pooled `write_session_state` invalidates `saved.last_durable`
+        //    before awaiting SQLite (so cancel + revert overwrites stale disk state)
+        //    while preserving `SessionRecoveryReport.last_durable` across SQLite
+        //    `Storage` failure.
+        let non_pool_pos = sessions
+            .open_held_with_settings(
+                &browser,
+                &fresh_source(),
+                super::SessionPlans {
+                    identity: &identity,
+                    emulation: &emulation,
+                },
+                super::HeldSettings {
+                    own: &super::Values::default(),
+                    own_source: Some(None),
+                    restored_from_state: false,
+                },
+                super::Opener::Default,
+                &context,
+            )
+            .await?;
+        let non_pool_sid = super::session_id(&run_id, non_pool_pos);
+        let non_pool_open = sessions.index.session(&non_pool_sid).expect("non-pool open");
+        let non_pool_page_opened = sessions
+            .new_page(
+                &non_pool_sid,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?;
+        let non_pool_page = sessions.page(&non_pool_page_opened.page_id).await?;
+
+        let s1 = carried_cookie("s1-durable");
+        let s2 = carried_cookie("s2-cancelled");
+        {
+            let mut saved = non_pool_open.saved_state.lock().await;
+            super::write_session_state(&non_pool_open, s1.clone(), &mut saved)
+                .await
+                .expect("N4b: initial s1 write succeeds");
+        }
+        assert_eq!(read_session_persisted(non_pool_pos).await, Some(s1.clone()));
+
+        // Cancel non-pooled `write_session_state(s2)` mid-await.
+        {
+            let mut saved = non_pool_open.saved_state.lock().await;
+            let suspended = {
+                let mut fut = std::pin::pin!(super::write_session_state(
+                    &non_pool_open,
+                    s2.clone(),
+                    &mut saved,
+                ));
+                std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                    Poll::Pending => Poll::Ready(true),
+                    Poll::Ready(_) => Poll::Ready(false),
+                })
+                .await
+            };
+            assert!(suspended, "N4b: expected non-pooled write to suspend");
+            assert!(
+                saved.last_durable.is_none(),
+                "N4b: write_session_state must clear saved.last_durable before awaiting write"
+            );
+            assert_eq!(
+                saved.last_durable_summary(),
+                s1.summary(),
+                "N4b: last_durable_summary must stay at s1 after cancel for SessionRecoveryReport"
+            );
+        }
+        assert_eq!(
+            read_session_persisted(non_pool_pos).await,
+            Some(s2.clone()),
+            "N4b: cancelled non-pooled UPDATE landed on disk"
+        );
+
+        // Reverting to `s1` must overwrite stale `s2` on disk, not short-circuit.
+        {
+            let mut saved = non_pool_open.saved_state.lock().await;
+            super::write_session_state(&non_pool_open, s1.clone(), &mut saved)
+                .await
+                .expect("N4b: revert to s1 succeeds");
+        }
+        assert_eq!(
+            read_session_persisted(non_pool_pos).await,
+            Some(s1.clone()),
+            "N4b: reverting to s1 after cancelled write must overwrite stale s2 on disk"
+        );
+
+        // Trigger a real SQLite Storage failure during `persist_page_state` and
+        // verify `SessionRecoveryReport.last_durable` still equals `s1.summary()`
+        // while `saved.last_durable` is `None`.
+        run.state
+            .write(|connection| {
+                connection.execute_batch(
+                    "CREATE TRIGGER test_fail_session_state_update \
+                     BEFORE UPDATE OF state ON page_sessions \
+                     BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let persist_err = sessions
+            .persist_page_state(
+                &non_pool_page,
+                super::PersistContext::after_input("page.click"),
+            )
+            .await
+            .expect_err("N4b: SQLite trigger must fail persist_page_state with Storage error");
+        assert_eq!(
+            persist_err.code(),
+            goodfetch_protocol::page::session::SESSION_PERSISTENCE_FAILED.name
+        );
+        {
+            let saved = non_pool_open.saved_state.lock().await;
+            assert!(
+                saved.last_durable.is_none(),
+                "N4b: failed write_session_state must keep last_durable None"
+            );
+        }
+        let reports = sessions.recovery_ledger.for_run(&run_id);
+        let report = reports
+            .iter()
+            .find(|r| r.session_id == non_pool_sid)
+            .expect("N4b: SessionRecoveryReport recorded in ledger");
+        assert_eq!(
+            report.last_durable,
+            s1.summary(),
+            "N4b: SessionRecoveryReport.last_durable must preserve confirmed s1 summary, not empty defaults"
+        );
+
+        Ok(json!({ "ok": true }))
+    }
+    .await;
+
+    let_go(&run).await;
+    fake.shutdown();
+    outcome
+}
+
+/// Regression for R4 B3a, B3b, B4a, and N4b (#1615):
+/// - B3a: `persist_pool_page_state` & siblings stage storage/departed/observation
+///   and commit to `saved` only when `finish_pool_state_write` returns `true`.
+/// - B3b: `persist_observed_pool_navigation` clears stale other-origin entries
+///   in `last_visible_cookies` whenever cookie capture runs.
+/// - B4a: `persist_pool_navigation_state` fallback reconciles disk when
+///   `saved.last_durable` is `None`.
+/// - N4b: non-pooled `write_session_state` invalidates `saved.last_durable`
+///   before awaiting SQLite while preserving `SessionRecoveryReport.last_durable`.
+///
+/// Covers: `story:6-255`
+#[test]
+fn pool_session_r4_staging_cookies_durable_and_non_pool_recovery() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.pool_session_r4_regressions",
+        json!({ "run_id": "pool-r4-regressions" }),
     );
     assert!(reply.get("error").is_none(), "{reply}");
     assert_eq!(reply["result"], json!({ "ok": true }), "{reply}");

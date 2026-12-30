@@ -458,8 +458,13 @@ impl Pages {
                     json!({}),
                 )
                 .await;
-                self.finish_pause_state(&page, &page_id, PauseJudge::AfterPause, true)
-                    .await?;
+                self.finish_pause_state(
+                    &page,
+                    &page_id,
+                    PauseJudge::AfterPause,
+                    super::PoolPersist::Persist,
+                )
+                .await?;
                 Ok(AgentPauseOutcome::Answered {
                     resolved_by: PauseResolvedBy::Condition,
                     person: None,
@@ -474,8 +479,12 @@ impl Pages {
                 let ended = pause_answer_label(answer);
                 self.record_person_end(&page, &page_id, text, ended, waited, &gap, (&person, None))
                     .await;
-                let persist = matches!(answer, PauseAnswer::Done | PauseAnswer::HandBack);
-                self.finish_pause_state(&page, &page_id, PauseJudge::AfterPause, persist)
+                let pool_persist = if matches!(answer, PauseAnswer::Done | PauseAnswer::HandBack) {
+                    super::PoolPersist::Persist
+                } else {
+                    super::PoolPersist::Defer
+                };
+                self.finish_pause_state(&page, &page_id, PauseJudge::AfterPause, pool_persist)
                     .await?;
                 Ok(AgentPauseOutcome::Answered {
                     resolved_by: PauseResolvedBy::Person,
@@ -526,6 +535,11 @@ impl Pages {
         consent_domain: Option<String>,
         judge: PauseJudge,
     ) -> Result<HumanPauseResult, CallError> {
+        let pool_persist = if consent_domain.is_some() {
+            super::PoolPersist::Defer
+        } else {
+            super::PoolPersist::Persist
+        };
         let (page, page_id, reason, until_text, started, gap, call_result) = self
             .run_pause_wait(params, form, raised_by, consent_domain)
             .await?;
@@ -538,6 +552,7 @@ impl Pages {
             &gap,
             call_result,
             judge,
+            pool_persist,
         )
         .await
     }
@@ -688,6 +703,7 @@ impl Pages {
         gap: &PauseGap,
         call_result: Result<PauseOutcome, CallError>,
         judge: PauseJudge,
+        pool_persist: super::PoolPersist,
     ) -> Result<HumanPauseResult, CallError> {
         match call_result {
             Ok(PauseOutcome::Condition { waited }) => {
@@ -702,7 +718,8 @@ impl Pages {
                     json!({}),
                 )
                 .await;
-                self.finish_pause_state(page, page_id, judge, true).await?;
+                self.finish_pause_state(page, page_id, judge, pool_persist)
+                    .await?;
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Condition,
                     person: None,
@@ -724,13 +741,15 @@ impl Pages {
                     (&person, None),
                 )
                 .await;
-                self.finish_pause_state(
-                    page,
-                    page_id,
-                    judge,
-                    matches!(answer, PauseAnswer::Done | PauseAnswer::HandBack),
-                )
-                .await?;
+                let persist_now = if pool_persist == super::PoolPersist::Persist
+                    && matches!(answer, PauseAnswer::Done | PauseAnswer::HandBack)
+                {
+                    super::PoolPersist::Persist
+                } else {
+                    super::PoolPersist::Defer
+                };
+                self.finish_pause_state(page, page_id, judge, persist_now)
+                    .await?;
                 Ok(HumanPauseResult {
                     resolved_by: PauseResolvedBy::Person,
                     person: Some(person),
@@ -777,18 +796,24 @@ impl Pages {
     }
 
     /// Runs any deferred Page check and persists crawl pool Session state
-    /// after a Human pause completes (ADRs 0056 and 0092; #1615).
+    /// after a Human pause completes (ADRs 0056 and 0092; #1615). Skips pool
+    /// persistence (including inside `judge_after_pause`) when `pool_persist`
+    /// is [`super::PoolPersist::Defer`] (e.g. `consent.on_wall: ask` pauses,
+    /// where `consent_verdict` persists only after
+    /// `record_consent_pause_outcome`).
     async fn finish_pause_state(
         &self,
         page: &OpenPage,
         page_id: &PageId,
         judge: PauseJudge,
-        persist_pool: bool,
+        pool_persist: super::PoolPersist,
     ) -> Result<(), CallError> {
         if judge == PauseJudge::AfterPause {
             self.judge_after_pause(page, page_id).await?;
         }
-        if persist_pool && self.sessions.should_persist_pool_session(&page.session) {
+        if pool_persist == super::PoolPersist::Persist
+            && self.sessions.should_persist_pool_session(&page.session)
+        {
             let _ = page.owner.take_set_cookie_observed();
             self.sessions.persist_pool_page_state(page_id).await;
         }
@@ -796,21 +821,28 @@ impl Pages {
     }
 
     /// Runs the deferred Page check on the page left after a Human pause ends
-    /// (ADR 0092).
+    /// (ADR 0092), deferring pool Session persistence to the pause caller so
+    /// consent-wall pauses never persist before `record_consent_pause_outcome`
+    /// and ordinary pauses persist once (#1615).
     async fn judge_after_pause(&self, page: &OpenPage, page_id: &PageId) -> Result<(), CallError> {
-        self.judge_unjudged_once(page, page_id, Some(PAGE_PAUSE.name))
-            .await
-            .map_err(|outcome| match outcome {
-                super::UnjudgedOutcome::Error(error)
-                | super::UnjudgedOutcome::Recoverable { error, .. } => error,
-                super::UnjudgedOutcome::Challenge { initial, .. } => {
-                    let received = page
-                        .owner
-                        .response_answered_at(&initial.response.request_id)
-                        .unwrap_or_else(|| page.clock.wall());
-                    super::blocked::blocked(initial.block, &initial.response, received)
-                }
-            })
+        self.judge_unjudged_once(
+            page,
+            page_id,
+            Some(PAGE_PAUSE.name),
+            super::PoolPersist::Defer,
+        )
+        .await
+        .map_err(|outcome| match outcome {
+            super::UnjudgedOutcome::Error(error)
+            | super::UnjudgedOutcome::Recoverable { error, .. } => error,
+            super::UnjudgedOutcome::Challenge { initial, .. } => {
+                let received = page
+                    .owner
+                    .response_answered_at(&initial.response.request_id)
+                    .unwrap_or_else(|| page.clock.wall());
+                super::blocked::blocked(initial.block, &initial.response, received)
+            }
+        })
     }
 
     /// Delivers a person's answer (`Done`, `HandBack`, or `Decline`) to the

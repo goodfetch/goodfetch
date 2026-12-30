@@ -775,3 +775,88 @@ fn domain_operations_arm_synchronously_and_expose_routed_watch() {
         tokio::join!(engine, connection);
     });
 }
+
+/// R4 B1a + B1b: `PageOwner::pool_state_changed` must fail closed (`true`)
+/// when `peek_main_guard_bundle` returns `None`, and must not return a false
+/// `false` for a child-frame `ActiveGuardTarget` whose own diff saw no change
+/// while the main frame was not confirmed unchanged (#1615).
+#[test]
+fn pool_state_changed_fails_closed_when_bundle_absent_or_child_frame_unchanged() {
+    let page_id = PageId("page-pool-state-b1".to_owned());
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let page_parts = parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+
+        let session = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session, session.child()),
+            &tracing::Span::none(),
+            (page_parts, GestureOrder::new().0),
+            page_closed(&page_id),
+            &Metrics::default(),
+        );
+
+        // B1a: `target == None` with no cached main guard bundle must fail closed (`true`).
+        let missing_main = owner
+            .pool_state_changed(
+                None,
+                crate::guard::CALL_SETTLED,
+                &crate::guard::check::STANDALONE_SETTLED,
+            )
+            .await;
+        assert!(
+            missing_main,
+            "pool_state_changed(None) must fail closed when peek_main_guard_bundle is None"
+        );
+
+        // B1b: child-frame `ActiveGuardTarget` whose own `settled()` returns `undefined`
+        // (unchanged) must still fail closed (`true`) when main frame cannot confirm unchanged.
+        let child_target = crate::page_reads::ActiveGuardTarget::Bundle {
+            session: Some(crate::cdp::TargetSession("child-session".to_owned())),
+            object_id: Arc::from("guard-child"),
+        };
+        let child_changed = {
+            let fut = owner.pool_state_changed(
+                Some(&child_target),
+                crate::guard::CALL_SETTLED,
+                &crate::guard::check::STANDALONE_SETTLED,
+            );
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => break res,
+                    () = &mut engine => panic!("engine ended before test"),
+                    () = &mut connection => panic!("connection ended before test"),
+                    command = played.command() => {
+                        let reply = crate::cdp::driver::replay::answer(
+                            &command,
+                            serde_json::json!({ "result": { "type": "undefined" } }),
+                        );
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+        assert!(
+            child_changed,
+            "pool_state_changed(Some(child)) must fail closed when main frame is not confirmed unchanged"
+        );
+
+        session.stop().await;
+        drop(live);
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}

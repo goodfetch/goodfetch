@@ -47,6 +47,20 @@ pub(crate) enum ActiveGuardTarget {
     },
 }
 
+impl ActiveGuardTarget {
+    /// Whether this target belongs to a child frame rather than the page's main
+    /// frame (#1615).
+    pub(crate) const fn is_child_frame(&self) -> bool {
+        matches!(
+            self,
+            Self::Bundle {
+                session: Some(_),
+                ..
+            } | Self::Context { .. }
+        )
+    }
+}
+
 impl Turn {
     /// The turn `granted` to the Gesture `operation` on the page `cdp`
     /// drives, whose worlds are `worlds`; its failures raise the
@@ -82,6 +96,12 @@ impl Turn {
         context: i64,
     ) {
         self.target_frame = Some((session, frame_id, context));
+    }
+
+    /// Whether this turn is currently focused on a child frame rather than the
+    /// page's main frame (#1615).
+    pub(crate) const fn is_child_frame(&self) -> bool {
+        self.target_frame.is_some()
     }
 
     /// Returns the currently armed guard bundle handle (or child-frame context)

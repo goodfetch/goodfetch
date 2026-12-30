@@ -1225,10 +1225,13 @@ struct SavedState {
     /// `A -> B -> C` chains, tab close, and session-wide captures.
     pending_departed: BTreeSet<String>,
     /// Snapshot last confirmed written to `page_sessions.state` or
-    /// `pool_session_state` in SQLite, or `None` while a deferred pool write
-    /// is in flight or was cancelled/failed with unknown on-disk state
-    /// (#4784, #1615).
+    /// `pool_session_state` in SQLite, or `None` while a write is in flight or
+    /// was cancelled/failed with unknown on-disk state (#4784, #1615).
     last_durable: Option<Carried>,
+    /// Non-sensitive summary of the last snapshot SQLite actually confirmed
+    /// writing, preserved across in-flight, cancelled, or failed writes so
+    /// `SessionRecoveryReport.last_durable` stays truthful (#4785, #1615).
+    last_confirmed_durable_summary: SessionStateSummary,
     /// Latest snapshot observed from the live browser context.
     latest_observation: Carried,
     /// Last `document.cookie` string observed inline per origin on pooled
@@ -1248,6 +1251,7 @@ impl Default for SavedState {
             storage: BTreeMap::new(),
             pending_departed: BTreeSet::new(),
             last_durable: Some(Carried::default()),
+            last_confirmed_durable_summary: SessionStateSummary::default(),
             latest_observation: Carried::default(),
             last_visible_cookies: BTreeMap::new(),
             has_persisted_row: false,
@@ -1257,10 +1261,12 @@ impl Default for SavedState {
 
 impl SavedState {
     fn seeded(initial: Carried) -> Self {
+        let summary = initial.summary();
         Self {
             storage: initial.storage_map(),
             pending_departed: BTreeSet::new(),
             last_durable: Some(initial.clone()),
+            last_confirmed_durable_summary: summary,
             latest_observation: initial,
             last_visible_cookies: BTreeMap::new(),
             has_persisted_row: true,
@@ -1275,16 +1281,35 @@ impl SavedState {
             storage: initial.storage_map(),
             pending_departed: BTreeSet::new(),
             last_durable: Some(Carried::default()),
+            last_confirmed_durable_summary: SessionStateSummary::default(),
             latest_observation: initial,
             last_visible_cookies: BTreeMap::new(),
             has_persisted_row: false,
         }
     }
 
+    /// Invalidates `last_durable` before awaiting a SQLite write so a
+    /// cancelled or failed write never lets a subsequent revert falsely
+    /// short-circuit, while preserving `last_confirmed_durable_summary` for
+    /// `SessionRecoveryReport` (#4785, #1615).
+    fn begin_write(&mut self) {
+        if let Some(previous) = self.last_durable.take() {
+            self.last_confirmed_durable_summary = previous.summary();
+        }
+    }
+
+    /// Records `durable` as the confirmed on-disk snapshot after SQLite
+    /// acknowledges the write (#4785, #1615).
+    fn confirm_write(&mut self, durable: Carried) {
+        self.last_confirmed_durable_summary = durable.summary();
+        self.last_durable = Some(durable);
+    }
+
     fn last_durable_summary(&self) -> SessionStateSummary {
-        self.last_durable
-            .as_ref()
-            .map_or_else(SessionStateSummary::default, Carried::summary)
+        self.last_durable.as_ref().map_or_else(
+            || self.last_confirmed_durable_summary.clone(),
+            Carried::summary,
+        )
     }
 
     fn has_durable_state(&self) -> bool {
@@ -4583,7 +4608,7 @@ async fn write_pool_session_state(
         // Invalidate `last_durable` before awaiting `write_deferred` so a
         // cancelled or failed DELETE never lets a subsequent write falsely
         // short-circuit against stale in-memory state (#1615).
-        saved.last_durable = None;
+        saved.begin_write();
         let pool_key = pool_id.0.clone();
         let written = open
             .run
@@ -4598,7 +4623,7 @@ async fn write_pool_session_state(
         return match written {
             Ok(()) => {
                 saved.has_persisted_row = false;
-                saved.last_durable = Some(to_persist);
+                saved.confirm_write(to_persist);
                 saved.last_visible_cookies.clear();
                 open.pool_has_saved_state
                     .store(false, crate::sync::Ordering::Relaxed);
@@ -4634,7 +4659,7 @@ async fn write_pool_session_state(
     // cancelling the future after `write_deferred` enqueues the INSERT never
     // skips a later DELETE or short-circuits reverting to prior state (#1615).
     saved.has_persisted_row = true;
-    saved.last_durable = None;
+    saved.begin_write();
     open.pool_has_saved_state
         .store(true, crate::sync::Ordering::Relaxed);
     let pool_key = pool_id.0.clone();
@@ -4653,7 +4678,7 @@ async fn write_pool_session_state(
         .await;
     match written {
         Ok(()) => {
-            saved.last_durable = Some(to_persist);
+            saved.confirm_write(to_persist);
             Ok(())
         }
         Err(error) => {
@@ -4701,6 +4726,11 @@ async fn write_session_state(
             .execute(rusqlite::params![sealed, position])
             .map(drop)
     };
+    // Invalidate `last_durable` before awaiting SQLite so a cancelled or
+    // failed write never lets a subsequent revert falsely short-circuit
+    // against stale in-memory state, while preserving
+    // `last_confirmed_durable_summary` for `SessionRecoveryReport` (#1615).
+    saved.begin_write();
     let written = if open.defer_state_writes {
         open.run.state.write_deferred(update).await
     } else {
@@ -4708,7 +4738,7 @@ async fn write_session_state(
     };
     match written {
         Ok(()) => {
-            saved.last_durable = Some(to_persist);
+            saved.confirm_write(to_persist);
             Ok(())
         }
         Err(error) => {
@@ -4884,45 +4914,46 @@ async fn persist_observed_pool_navigation(
         candidate_storage.insert(origin.clone(), items);
     }
     let mut drained_departed = Vec::new();
-    let observed_carried =
-        if !saw_set_cookie && !cookie_changed && !other_pending_departed && durable_known {
-            crate::cdp::carried::Carried::from_captured_storage(
-                saved.latest_observation.clone(),
-                candidate_storage
-                    .iter()
-                    .map(|(o, vals)| (o.clone(), vals.clone()))
-                    .collect(),
-            )
-        } else {
-            let Ok(carried) = page.driver.capture_cookies_only(&candidate_storage).await else {
-                return true;
-            };
-            let pending: Vec<String> = saved
-                .pending_departed
-                .iter()
-                .filter(|departed| departed.as_str() != origin.as_str())
-                .cloned()
-                .collect();
-            let Ok(mut drained) = capture_departed_origins(
-                open,
-                &mut candidate_storage,
-                &pending,
-                &mut drained_departed,
-                carried,
-            )
-            .await
-            else {
-                return true;
-            };
-            drained.inherit_extra_storage_from(&saved.latest_observation);
-            drained
+    let captured_cookies =
+        saw_set_cookie || cookie_changed || other_pending_departed || !durable_known;
+    let observed_carried = if captured_cookies {
+        let Ok(carried) = page.driver.capture_cookies_only(&candidate_storage).await else {
+            return true;
         };
+        let pending: Vec<String> = saved
+            .pending_departed
+            .iter()
+            .filter(|departed| departed.as_str() != origin.as_str())
+            .cloned()
+            .collect();
+        let Ok(mut drained) = capture_departed_origins(
+            open,
+            &mut candidate_storage,
+            &pending,
+            &mut drained_departed,
+            carried,
+        )
+        .await
+        else {
+            return true;
+        };
+        drained.inherit_extra_storage_from(&saved.latest_observation);
+        drained
+    } else {
+        crate::cdp::carried::Carried::from_captured_storage(
+            saved.latest_observation.clone(),
+            candidate_storage
+                .iter()
+                .map(|(o, vals)| (o.clone(), vals.clone()))
+                .collect(),
+        )
+    };
     if finish_pool_state_write(
         open,
         &page.session,
         observed_carried.clone(),
         saved,
-        false,
+        captured_cookies,
         "navigation",
     )
     .await
@@ -4938,16 +4969,95 @@ async fn persist_observed_pool_navigation(
     true
 }
 
-/// Captures `page`'s cookies and current-origin `localStorage`, then records
-/// any departed origin into `saved.pending_departed` and updates
+/// Staged capture for crawl pool Session persistence; committed to [`SavedState`]
+/// only once [`finish_pool_state_write`] confirms SQLite wrote the row (#1615).
+struct StagedPoolCapture {
+    to_persist: Carried,
+    storage: BTreeMap<String, Vec<(String, String)>>,
+    drained_departed: Vec<String>,
+}
+
+/// Captures `page`'s cookies, current-origin `localStorage`, and any pending
+/// departed origins into a staged snapshot without mutating `saved.storage`,
+/// draining `saved.pending_departed`, or updating `saved.latest_observation`
+/// until SQLite confirms the write (#1615).
+async fn capture_pool_page_staged(
+    open: &Session,
+    page: &OpenPage,
+    saved: &mut SavedState,
+) -> Result<StagedPoolCapture, SessionPersistenceStage> {
+    let mut candidate_storage = saved.storage.clone();
+    let (carried, current_origin) =
+        capture_page_and_track_departed(page, &mut candidate_storage, &mut saved.pending_departed)
+            .await?;
+    let mut drained_departed = Vec::new();
+    if let Some(origin) = &current_origin {
+        drained_departed.push(origin.clone());
+    }
+    let pending: Vec<String> = saved
+        .pending_departed
+        .iter()
+        .filter(|departed| current_origin.as_deref() != Some(departed.as_str()))
+        .cloned()
+        .collect();
+    let mut to_persist = capture_departed_origins(
+        open,
+        &mut candidate_storage,
+        &pending,
+        &mut drained_departed,
+        carried,
+    )
+    .await?;
+    to_persist.inherit_extra_storage_from(&saved.latest_observation);
+    Ok(StagedPoolCapture {
+        to_persist,
+        storage: candidate_storage,
+        drained_departed,
+    })
+}
+
+/// Captures and persists a crawl pool page's state using [`StagedPoolCapture`],
+/// committing `saved.storage`, `saved.pending_departed` removals, and
+/// `saved.latest_observation` only when [`finish_pool_state_write`] returns
+/// `true` (#1615).
+async fn persist_staged_pool_page(
+    open: &Session,
+    page: &OpenPage,
+    saved: &mut SavedState,
+    kind: &str,
+) {
+    let Ok(staged) = capture_pool_page_staged(open, page, saved).await else {
+        return;
+    };
+    if finish_pool_state_write(
+        open,
+        &page.session,
+        staged.to_persist.clone(),
+        saved,
+        true,
+        kind,
+    )
+    .await
+    {
+        saved.storage = staged.storage;
+        for departed in staged.drained_departed {
+            saved.pending_departed.remove(&departed);
+        }
+        saved.latest_observation = staged.to_persist;
+    }
+}
+
+/// Captures `page`'s cookies and current-origin `localStorage` into `storage`,
+/// then records any departed origin into `pending_departed` and updates
 /// `page.last_origin` only after the capture succeeds (#4784, #4785).
 async fn capture_page_and_track_departed(
     page: &OpenPage,
-    saved: &mut SavedState,
+    storage: &mut BTreeMap<String, Vec<(String, String)>>,
+    pending_departed: &mut BTreeSet<String>,
 ) -> Result<(Carried, Option<String>), SessionPersistenceStage> {
     let (carried, current_origin) = page
         .driver
-        .capture_page_state_with_origin(&mut saved.storage)
+        .capture_page_state_with_origin(storage)
         .await
         .map_err(|error| {
             tracing::debug!(%error, "could not capture Session cookies and storage");
@@ -4962,7 +5072,7 @@ async fn capture_page_and_track_departed(
     if let Some(departed) = previous_origin
         && current_origin.as_deref() != Some(departed.as_str())
     {
-        saved.pending_departed.insert(departed);
+        pending_departed.insert(departed);
     }
     Ok((carried, current_origin))
 }
@@ -5049,7 +5159,9 @@ async fn capture_page_with_departed(
     page: &OpenPage,
     saved: &mut SavedState,
 ) -> Result<Carried, SessionPersistenceStage> {
-    let (carried, current_origin) = capture_page_and_track_departed(page, saved).await?;
+    let (carried, current_origin) =
+        capture_page_and_track_departed(page, &mut saved.storage, &mut saved.pending_departed)
+            .await?;
     if let Some(origin) = &current_origin {
         saved.pending_departed.remove(origin);
     }
@@ -5075,10 +5187,16 @@ async fn capture_session_carried(open: &Session) -> Result<Carried, SessionPersi
             }
         }
     } else {
+        let saved = &mut *saved;
         let mut latest = saved.latest_observation.clone();
         let mut live_origins = BTreeSet::new();
         for (_, page) in &pages {
-            let (state, current_origin) = capture_page_and_track_departed(page, &mut saved).await?;
+            let (state, current_origin) = capture_page_and_track_departed(
+                page,
+                &mut saved.storage,
+                &mut saved.pending_departed,
+            )
+            .await?;
             if let Some(origin) = current_origin {
                 live_origins.insert(origin);
             }
@@ -5853,22 +5971,12 @@ impl Sessions {
             }
             if !saw_set_cookie
                 && saved.pending_departed.is_empty()
+                && saved.last_durable.is_some()
                 && (read_ran || !program_navigation)
             {
                 return;
             }
-            let Ok(to_persist) = capture_page_with_departed(&open, &page, &mut saved).await else {
-                return;
-            };
-            finish_pool_state_write(
-                &open,
-                &page.session,
-                to_persist,
-                &mut saved,
-                true,
-                "navigation",
-            )
-            .await;
+            persist_staged_pool_page(&open, &page, &mut saved, "navigation").await;
         })
     }
 
@@ -5892,16 +6000,18 @@ impl Sessions {
                 return;
             };
             to_persist.inherit_extra_storage_from(&saved.latest_observation);
-            saved.latest_observation = to_persist.clone();
-            finish_pool_state_write(
+            if finish_pool_state_write(
                 &open,
                 &page.session,
-                to_persist,
+                to_persist.clone(),
                 &mut saved,
                 true,
                 "page cookies",
             )
-            .await;
+            .await
+            {
+                saved.latest_observation = to_persist;
+            }
         })
     }
 
@@ -5923,11 +6033,7 @@ impl Sessions {
             if !open.life.serves() {
                 return;
             }
-            let Ok(to_persist) = capture_page_with_departed(&open, &page, &mut saved).await else {
-                return;
-            };
-            finish_pool_state_write(&open, &page.session, to_persist, &mut saved, true, "page")
-                .await;
+            persist_staged_pool_page(&open, &page, &mut saved, "page").await;
         })
     }
 
@@ -5953,30 +6059,33 @@ impl Sessions {
             let Ok(Some(live)) = open.seat.capture_carried_if_seated().await else {
                 return;
             };
+            let mut candidate_storage = saved.storage.clone();
             for (origin, items) in live.storage_map() {
                 if !items.is_empty() {
-                    saved.storage.insert(origin, items);
+                    candidate_storage.insert(origin, items);
                 }
             }
             let mut to_persist = crate::cdp::carried::Carried::from_captured_storage(
                 live,
-                saved
-                    .storage
+                candidate_storage
                     .iter()
                     .map(|(origin, items)| (origin.clone(), items.clone()))
                     .collect(),
             );
             to_persist.inherit_extra_storage_from(&saved.latest_observation);
-            saved.latest_observation = to_persist.clone();
-            finish_pool_state_write(
+            if finish_pool_state_write(
                 &open,
                 session,
-                to_persist,
+                to_persist.clone(),
                 &mut saved,
                 true,
                 "browser_fetch cookies",
             )
-            .await;
+            .await
+            {
+                saved.storage = candidate_storage;
+                saved.latest_observation = to_persist;
+            }
         })
     }
 
@@ -8035,10 +8144,10 @@ async fn delete_pool_session_state_if_persisted(open: &Session) -> Result<(), Ru
     if !saved.has_persisted_row {
         return Ok(());
     }
-    saved.last_durable = None;
+    saved.begin_write();
     delete_pool_state_row(&open.run, pool_id).await?;
     saved.has_persisted_row = false;
-    saved.last_durable = Some(Carried::default());
+    saved.confirm_write(Carried::default());
     saved.last_visible_cookies.clear();
     open.pool_has_saved_state
         .store(false, crate::sync::Ordering::Relaxed);

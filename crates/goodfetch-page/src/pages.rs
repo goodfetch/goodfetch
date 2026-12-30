@@ -191,6 +191,15 @@ struct DetectedNavigation {
     read: recovery::NavigationRead,
 }
 
+/// Whether [`Pages::judge_unjudged_once`] persists crawl pool Session state
+/// directly or defers persistence to its caller (e.g. `finish_pause_state` or
+/// `consent_verdict` after `record_consent_pause_outcome`; #1615).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PoolPersist {
+    Persist,
+    Defer,
+}
+
 /// Failure outcome from [`Pages::judge_unjudged_once`].
 enum UnjudgedOutcome {
     /// A Challenge or Captcha that enters the Challenge ladder.
@@ -3148,7 +3157,7 @@ impl Pages {
         } = provenance;
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
-        if let Err(error) = self
+        let consent_paused = match self
             .consent_verdict(
                 page_id,
                 page,
@@ -3158,10 +3167,13 @@ impl Pages {
             )
             .await
         {
-            page.owner.discard_cached_navigation();
-            return Err(error);
-        }
-        self.wall_ask_verdict(page_id, page, Some(context)).await?;
+            Ok(paused) => paused,
+            Err(error) => {
+                page.owner.discard_cached_navigation();
+                return Err(error);
+            }
+        };
+        let wall_paused = self.wall_ask_verdict(page_id, page, Some(context)).await?;
         if wait_until == WaitUntil::Commit {
             // `WaitUntil::Commit` returns before the document body finishes
             // transferring; discard any held cache entry so an unfinished or
@@ -3187,12 +3199,20 @@ impl Pages {
             .response
             .as_ref()
             .map(|response| response.url.as_str());
+        // Drop pre-pause inline `pool_state` when a consent/wall Human pause
+        // ran so `persist_pool_navigation_state` never rewinds post-pause
+        // storage back to the pre-pause snapshot (#1615).
+        let observed = if consent_paused || wall_paused {
+            None
+        } else {
+            pool_state
+        };
         self.sessions
             .persist_pool_navigation_state(
                 page_id,
                 page_url,
                 crate::sessions::PoolNavigationObservation {
-                    observed: pool_state,
+                    observed,
                     saw_set_cookie,
                     read_ran,
                     program_navigation,
@@ -4051,30 +4071,32 @@ impl Pages {
                 })
                 .await?;
         }
-        self.consent_verdict(
-            page_id,
-            &page,
-            ConsentObserved::None,
-            ConsentDeadline::start_action(&page),
-            context,
-        )
-        .await?;
+        let _ = self
+            .consent_verdict(
+                page_id,
+                &page,
+                ConsentObserved::None,
+                ConsentDeadline::start_action(&page),
+                context,
+            )
+            .await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
-        self.wall_ask_verdict(page_id, &page, context).await?;
+        let _ = self.wall_ask_verdict(page_id, &page, context).await?;
         page.owner.ensure_fetch_if_wanted().await?;
         Ok(page)
     }
 
     /// Raises a Human pause when `wall.on_wall: ask` detected a Wall on a
-    /// domain outside `wall.domains` (ADR 0052; ticket #757).
+    /// domain outside `wall.domains` (ADR 0052; ticket #757). Returns `true`
+    /// when a Human pause ran.
     async fn wall_ask_verdict(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         context: Option<&CallContext>,
-    ) -> Result<(), CallError> {
+    ) -> Result<bool, CallError> {
         let Some(ask) = page.owner.take_wall_ask() else {
-            return Ok(());
+            return Ok(false);
         };
         let form = context.map_or(Form::Catalog, CallContext::form);
         match Box::pin(self.pause_with_origin(
@@ -4094,7 +4116,7 @@ impl Pages {
         ))
         .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             Err(error)
                 if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
                     || error.code()
@@ -4114,7 +4136,7 @@ impl Pages {
                     })
                 })
                 .await;
-                Ok(())
+                Ok(true)
             }
             Err(error) => Err(error),
         }
@@ -4227,7 +4249,7 @@ impl Pages {
         consent_observed: ConsentObserved,
         deadline: ConsentDeadline,
         context: Option<&CallContext>,
-    ) -> Result<(), CallError> {
+    ) -> Result<bool, CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
         let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
             page.owner
@@ -4257,7 +4279,7 @@ impl Pages {
                 page.life.call(PageEvent::Read, async { Ok(()) }).await?;
                 recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref())
                     .await;
-                return Ok(());
+                return Ok(false);
             }
             VerdictWait::Settled => {}
         }
@@ -4315,9 +4337,18 @@ impl Pages {
                     )
                     .await?;
             }
-            return Ok(());
+            // Persist crawl pool Session state ONLY after
+            // `record_consent_pause_outcome` has recorded any accepted consent
+            // items or marked unconfirmed scope so `finish_pool_state_write`
+            // strips unapproved domains and withholds unconfirmed saves (#1615).
+            if self.sessions.should_persist_pool_session(&page.session) {
+                let _ = page.owner.take_set_cookie_observed();
+                self.sessions.persist_pool_page_state(page_id).await;
+            }
+            return Ok(true);
         }
-        self.consent_wall(page_id)
+        self.consent_wall(page_id)?;
+        Ok(false)
     }
 
     /// Raises the consent wall the Consent prompt runner left in the
@@ -4339,6 +4370,7 @@ impl Pages {
         page: &OpenPage,
         page_id: &PageId,
         waiting: Option<&'static str>,
+        pool_persist: PoolPersist,
     ) -> Result<(), UnjudgedOutcome> {
         let Some((response, received, requested)) = page.owner.take_unjudged_document() else {
             return Ok(());
@@ -4387,7 +4419,9 @@ impl Pages {
                     .await
                     .map_err(UnjudgedOutcome::Error)?;
                 page.owner.commit_cached_navigation().await;
-                if self.sessions.should_persist_pool_session(&page.session) {
+                if pool_persist == PoolPersist::Persist
+                    && self.sessions.should_persist_pool_session(&page.session)
+                {
                     let _ = page.owner.take_set_cookie_observed();
                     self.sessions.persist_pool_page_state(page_id).await;
                 }
@@ -4423,7 +4457,10 @@ impl Pages {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send + 'a>>
     {
         Box::pin(async move {
-            match self.judge_unjudged_once(page, page_id, waiting).await {
+            match self
+                .judge_unjudged_once(page, page_id, waiting, PoolPersist::Persist)
+                .await
+            {
                 Ok(()) => Ok(()),
                 Err(UnjudgedOutcome::Challenge { initial, requested }) => {
                     let events = context.map(CallContext::events);
@@ -4452,6 +4489,10 @@ impl Pages {
                         return Err(error);
                     }
                     page.owner.commit_cached_navigation().await;
+                    if self.sessions.should_persist_pool_session(&page.session) {
+                        let _ = page.owner.take_set_cookie_observed();
+                        self.sessions.persist_pool_page_state(page_id).await;
+                    }
                     Ok(())
                 }
                 Err(UnjudgedOutcome::Recoverable { error, requested }) => {
@@ -4482,6 +4523,10 @@ impl Pages {
                         return Err(error);
                     }
                     page.owner.commit_cached_navigation().await;
+                    if self.sessions.should_persist_pool_session(&page.session) {
+                        let _ = page.owner.take_set_cookie_observed();
+                        self.sessions.persist_pool_page_state(page_id).await;
+                    }
                     Ok(())
                 }
                 Err(UnjudgedOutcome::Error(error)) => Err(error),

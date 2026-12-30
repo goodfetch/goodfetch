@@ -5666,3 +5666,360 @@ fn settled_world_gone_is_conservative_not_unchanged() {
         connection.await;
     });
 }
+
+/// R4 B1a: `PendingDisarm::disarm_now` must fail closed (`true`) whenever
+/// `disarm()` returns `DisarmOutcome::Missing` across main-frame bundle,
+/// child-frame bundle, and child-frame context targets, while still returning
+/// `false` when `Landed { state_changed: false }` confirms no change (#1615).
+#[rstest::rstest]
+#[case::missing(json!({ "state": "missing" }), true)]
+#[case::landed_unchanged(json!({ "state": "landed" }), false)]
+#[case::landed_changed(json!({ "state": "landed", "state_changed": true }), true)]
+fn pending_disarm_missing_outcome_fails_closed_for_all_targets(
+    #[values("main_bundle", "child_bundle", "child_context")] target_kind: &str,
+    #[case] reply_value: Value,
+    #[case] expected: bool,
+) {
+    let target = match target_kind {
+        "main_bundle" => crate::page_reads::ActiveGuardTarget::Bundle {
+            session: None,
+            object_id: Arc::from("guard-main"),
+        },
+        "child_bundle" => crate::page_reads::ActiveGuardTarget::Bundle {
+            session: Some(crate::cdp::TargetSession("child-session".to_owned())),
+            object_id: Arc::from("guard-child"),
+        },
+        "child_context" => crate::page_reads::ActiveGuardTarget::Context {
+            session: crate::cdp::TargetSession("child-session".to_owned()),
+            context: 42,
+        },
+        other => panic!("unexpected target_kind: {other}"),
+    };
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let (driver, mut played, mut connection) = played_page();
+        let disarm = super::PendingDisarm::new(driver.clone(), target);
+        let changed = {
+            let fut = disarm.disarm_now();
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => break res,
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = replay::answer(
+                            &command,
+                            json!({ "result": { "type": "object", "value": reply_value } }),
+                        );
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+        assert_eq!(
+            changed, expected,
+            "disarm_now mismatch for target={target_kind}, reply={reply_value}"
+        );
+        drop((driver, played));
+        connection.await;
+    });
+}
+
+/// R4 B1a + B1b: `STATE_JS` (`_ss`/`_sd`) bundled into `GUARD_BUNDLE`,
+/// `DISARM`, and `STANDALONE_SETTLED` must fail closed when the baseline is
+/// missing (`undefined`), unreadable (`null`), or on an opaque origin
+/// (`location.origin === "null"`) (#1615).
+#[test]
+fn state_js_sd_fails_closed_on_missing_null_and_opaque_origin() {
+    let state = super::check::STATE_JS;
+    assert!(
+        state.contains("b===null||b===undefined") || state.contains("b==null"),
+        "STATE_JS _sd() must fail closed on null or undefined baseline: {state}"
+    );
+    assert!(
+        state.contains("o===\"null\")return null"),
+        "STATE_JS _ss() must return null on opaque origin: {state}"
+    );
+    let settled: &str = &super::check::STANDALONE_SETTLED;
+    assert!(
+        settled.contains("return null") && settled.contains("return true"),
+        "STANDALONE_SETTLED must propagate fail-closed _ss/_sd: {settled}"
+    );
+}
+
+/// R4 B1b: child-frame actions (`Done`, `Selected`, `Click`, `Press`, picked
+/// `Fill`, typed `Fill`, `SetInputFiles`, and `DragTo` touching a child frame)
+/// must never return `PoolStateEffect::Unchanged` solely because the child
+/// frame's own diff saw no change (#1615).
+#[test]
+fn child_frame_actions_never_return_false_unchanged() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let cases: Vec<(&str, Action, Value, Option<Value>)> = vec![
+            (
+                "done_focus",
+                Action::Focus,
+                json!({ "state": "done" }),
+                None,
+            ),
+            (
+                "selected",
+                Action::SelectOption(vec![SelectOption {
+                    value: Some("a".to_owned()),
+                    label: None,
+                    index: None,
+                }]),
+                json!({ "state": "selected", "values": ["a"] }),
+                None,
+            ),
+            (
+                "click_unchanged_in_child",
+                Action::Click(super::ClickOptions::default()),
+                json!({ "state": "armed", "x": 10.0, "y": 10.0, "width": 100.0, "height": 100.0, "forced": false }),
+                Some(json!({ "state": "landed" })),
+            ),
+            (
+                "press_unchanged_in_child",
+                Action::Press {
+                    keys: crate::cdp::keys::keys("Enter").unwrap(),
+                    events: crate::cdp::keys::events("Enter").unwrap(),
+                    delay: Duration::ZERO,
+                },
+                json!({ "state": "focused", "set_value": false, "password": false, "frame_url": "https://child.test/" }),
+                None,
+            ),
+            (
+                "picked_fill_unchanged_in_child",
+                Action::Fill("2026-01-01".to_owned()),
+                json!({ "state": "focused", "set_value": true, "password": false, "frame_url": "https://child.test/" }),
+                Some(json!({ "set": true, "gone": false })),
+            ),
+            (
+                "typed_fill_in_child",
+                Action::Fill("hello".to_owned()),
+                json!({ "state": "focused", "set_value": false, "password": false, "frame_url": "https://child.test/" }),
+                None,
+            ),
+            (
+                "set_input_files_in_child",
+                Action::SetInputFiles(vec!["/tmp/fake.txt".to_owned()]),
+                json!({ "state": "file_input_ready" }),
+                None,
+            ),
+        ];
+
+        for (label, action, check_reply, followup_reply) in cases {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let env = TestEnv::new();
+            let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+            let (driver, mut played, mut connection) = played_page();
+            let metrics = Metrics::default();
+            let (session_tasks, owner, _state, page_id, session_id) =
+                start_guard_owner_with_state(&driver, &live, &metrics);
+            let locator = FrameLocator::new(page_id.clone(), Some("#slot")).locator("#target");
+            let request = frame_request(
+                "locator.test_child_frame",
+                &locator,
+                action,
+                Duration::from_millis(400),
+                &live,
+                &owner,
+                &session_id,
+            );
+            let acted = {
+                let fut = act(&driver, request, &clock);
+                tokio::pin!(fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut fut => break res,
+                        () = &mut engine => panic!("engine ended early"),
+                        () = &mut connection => panic!("connection ended early"),
+                        command = played.command() => {
+                            let method = command["method"].as_str().unwrap_or_default();
+                            let reply = match method {
+                                "Page.createIsolatedWorld" => {
+                                    let ctx = if command["params"]["frameId"] == "child-1" { 2 } else { 1 };
+                                    replay::answer(&command, json!({ "executionContextId": ctx }))
+                                }
+                                "Runtime.evaluate" => {
+                                    let obj = if command["params"]["contextId"] == 2 {
+                                        "guard-child"
+                                    } else {
+                                        "guard-main"
+                                    };
+                                    replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": obj } }),
+                                    )
+                                }
+                                "DOM.describeNode" => replay::answer(&command, frame_owner_node("child-1")),
+                                "DOM.getFrameOwner" => {
+                                    replay::answer(&command, json!({ "backendNodeId": 20 }))
+                                }
+                                "DOM.getBoxModel" => {
+                                    replay::answer(&command, test_box_model(0, 0, 200, 200))
+                                }
+                                "Page.getLayoutMetrics" => {
+                                    replay::answer(&command, test_layout_metrics(800, 600))
+                                }
+                                "Runtime.callFunctionOn" => {
+                                    let func = command["params"]["functionDeclaration"]
+                                        .as_str()
+                                        .unwrap_or_default();
+                                    let obj = command["params"]["objectId"].as_str().unwrap_or_default();
+                                    if func.contains("this.resolve(") {
+                                        replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "objectId": "iframe-el" } }),
+                                        )
+                                    } else if func.contains("this.check(") && obj == "guard-child" {
+                                        replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": check_reply } }),
+                                        )
+                                    } else if func.contains("this.disarm()") || func.contains("this.setValue(") {
+                                        let val = followup_reply.clone().unwrap_or(json!({ "state": "landed" }));
+                                        replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": val } }),
+                                        )
+                                    } else if func.contains("this.settled()") {
+                                        replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )
+                                    } else if func.contains("goodfetch.guard.fileInput") {
+                                        replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "objectId": "file-input-el" } }),
+                                        )
+                                    } else {
+                                        replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )
+                                    }
+                                }
+                                _ => replay::answer(&command, json!({})),
+                            };
+                            played.send(&[reply]).await;
+                        }
+                    }
+                }
+            }
+            .unwrap_or_else(|err| panic!("{label} failed: {err:?}"));
+            assert_eq!(
+                acted.pool_state,
+                super::PoolStateEffect::Changed,
+                "child-frame action `{label}` must never return Unchanged or child-only Unchecked"
+            );
+            session_tasks.cancel();
+            session_tasks.stop().await;
+            drop((owner, live, driver, played));
+            tokio::join!(engine, connection);
+        }
+
+        // Also cover `Action::DragTo` where source is in a child frame and drop target
+        // is in the main frame (both inline diffs report unchanged).
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let source = FrameLocator::new(page_id.clone(), Some("#slot")).locator("#src");
+        let target = Locator::new(page_id.clone(), "#dst");
+        let request = frame_request(
+            "locator.drag_to",
+            &source,
+            Action::DragTo(target),
+            Duration::from_millis(400),
+            &live,
+            &owner,
+            &session_id,
+        );
+        let acted = {
+            let fut = act(&driver, request, &clock);
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        let reply = match method {
+                            "Page.createIsolatedWorld" => {
+                                let ctx = if command["params"]["frameId"] == "child-1" { 2 } else { 1 };
+                                replay::answer(&command, json!({ "executionContextId": ctx }))
+                            }
+                            "Runtime.evaluate" => {
+                                let obj = if command["params"]["contextId"] == 2 {
+                                    "guard-child"
+                                } else {
+                                    "guard-main"
+                                };
+                                replay::answer(
+                                    &command,
+                                    json!({ "result": { "type": "object", "objectId": obj } }),
+                                )
+                            }
+                            "DOM.describeNode" => replay::answer(&command, frame_owner_node("child-1")),
+                            "DOM.getFrameOwner" => {
+                                replay::answer(&command, json!({ "backendNodeId": 20 }))
+                            }
+                            "DOM.getBoxModel" => {
+                                replay::answer(&command, test_box_model(0, 0, 200, 200))
+                            }
+                            "Page.getLayoutMetrics" => {
+                                replay::answer(&command, test_layout_metrics(800, 600))
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.resolve(") {
+                                    replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "iframe-el" } }),
+                                    )
+                                } else if func.contains("this.check(") {
+                                    replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "value": { "state": "armed", "x": 20.0, "y": 20.0, "width": 100.0, "height": 100.0, "forced": false } } }),
+                                    )
+                                } else if func.contains("this.disarm()") {
+                                    replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                    )
+                                } else {
+                                    replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "undefined" } }),
+                                    )
+                                }
+                            }
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        }
+        .expect("drag_to from child frame to main frame succeeds");
+        assert_eq!(
+            acted.pool_state,
+            super::PoolStateEffect::Changed,
+            "drag_to touching a child frame must never return Unchanged"
+        );
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}

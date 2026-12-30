@@ -84,6 +84,7 @@ mod identity_consistency;
 mod invariants;
 mod journey_run;
 mod journey_surfaces;
+pub mod jpeg;
 mod kill;
 mod local_model;
 mod locales;

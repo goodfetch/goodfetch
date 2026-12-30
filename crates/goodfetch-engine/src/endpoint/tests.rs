@@ -9,7 +9,8 @@ use rstest::rstest;
 use std::net::SocketAddr;
 
 use super::{
-    Authorities, Hosts, Origins, Refusal, bearer, names_an_address, new_token, refusal, same_token,
+    Authorities, Hosts, Origins, Refusal, bearer, names_an_address, new_token, refusal,
+    same_basic_authorization, same_token,
 };
 
 /// A token is 64 lowercase hex digits, 256 bits, and no two are alike.
@@ -61,6 +62,26 @@ fn bearer_requires_non_empty_token(#[case] header: &str, #[case] expected: Optio
 #[case::nothing("", false)]
 fn only_the_same_token_is_the_same(#[case] given: &str, #[case] same: bool) {
     assert_eq!(same_token(given, "0123456789abcdef"), same);
+}
+
+/// Basic `Proxy-Authorization` matching normalizes scheme case and arbitrary
+/// ASCII whitespace around the base64 token while comparing the credentials
+/// in constant time (B8).
+#[rstest]
+#[case::canonical("Basic Z29vZGZldGNoOnRva2Vu", true)]
+#[case::lowercase_scheme("basic Z29vZGZldGNoOnRva2Vu", true)]
+#[case::mixed_case_and_tabs("  bAsIc\t\t Z29vZGZldGNoOnRva2Vu  ", true)]
+#[case::wrong_token("Basic Z29vZGZldGNoOndyb25n", false)]
+#[case::wrong_scheme("Bearer Z29vZGZldGNoOnRva2Vu", false)]
+#[case::missing_param("Basic   ", false)]
+fn same_basic_authorization_normalizes_scheme_case_and_whitespace(
+    #[case] header: &str,
+    #[case] expected: bool,
+) {
+    assert_eq!(
+        same_basic_authorization(header, "Basic Z29vZGZldGNoOnRva2Vu"),
+        expected
+    );
 }
 
 /// A `Host` naming an IP address or `localhost` passes, with or without a

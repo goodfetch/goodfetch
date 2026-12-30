@@ -82,7 +82,9 @@ fn a_setting_a_resume_changes_is_a_line_of_the_runs_trace_with_its_layer() {
         (errors(&replies), lines),
         (
             Vec::<&Value>::new(),
-            vec![json!({ "key": "timeout.wait", "layer": "run", "epoch": 2 })]
+            vec![
+                json!({ "key": "timeout.wait", "layer": "run", "epoch": 2, "masking_scope": "masked" })
+            ]
         )
     );
 }
@@ -101,7 +103,9 @@ fn a_setting_a_resume_leaves_out_is_a_line_at_the_layer_it_falls_back_to() {
         (errors(&replies), lines),
         (
             Vec::<&Value>::new(),
-            vec![json!({ "key": "egress.offline", "layer": "default", "epoch": 2 })]
+            vec![
+                json!({ "key": "egress.offline", "layer": "default", "epoch": 2, "masking_scope": "masked" })
+            ]
         )
     );
 }
@@ -129,8 +133,8 @@ fn each_resume_compares_with_the_settings_the_one_before_it_applied() {
         (
             Vec::<&Value>::new(),
             vec![
-                json!({ "key": "timeout.wait", "layer": "run", "epoch": 2 }),
-                json!({ "key": "timeout.wait", "layer": "run", "epoch": 4 }),
+                json!({ "key": "timeout.wait", "layer": "run", "epoch": 2, "masking_scope": "masked" }),
+                json!({ "key": "timeout.wait", "layer": "run", "epoch": 4, "masking_scope": "masked" }),
             ]
         )
     );

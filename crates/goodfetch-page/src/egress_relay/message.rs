@@ -185,7 +185,13 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
                 passed = passed.saturating_add(widened(line.len()));
                 return Ok(passed);
             }
-            validate_trailer_line(&line)?;
+            let trailer_name = validate_trailer_line(&line)?;
+            // Never forward hop-by-hop proxy auth trailers upstream (B8).
+            if trailer_name.eq_ignore_ascii_case(b"proxy-authorization")
+                || trailer_name.eq_ignore_ascii_case(b"proxy-connection")
+            {
+                continue;
+            }
             to.write_all(&line).await?;
             passed = passed.saturating_add(widened(line.len()));
         }
@@ -240,27 +246,29 @@ fn chunk_size(line: &[u8]) -> io::Result<u64> {
     u64::from_str_radix(digits, 16).map_err(|_| invalid())
 }
 
-/// Validates a non-empty chunked trailer field line against bare CR, NUL, and
-/// missing-colon smuggling before forwarding it (ADRs 0067 and 0118).
-fn validate_trailer_line(line: &[u8]) -> io::Result<()> {
+/// Validates a non-empty chunked trailer field line against `obs-fold`
+/// continuations, bare CR/LF, NUL, and missing/invalid header names before
+/// forwarding it (RFC 9112 §§5.2, 7.1.2; ADRs 0067 and 0118; issue #1044 B8).
+/// Returns the validated trailer field name slice.
+fn validate_trailer_line(line: &[u8]) -> io::Result<&[u8]> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-    let content = line
-        .strip_suffix(b"\r\n")
-        .or_else(|| line.strip_suffix(b"\n"))
-        .ok_or_else(invalid)?;
-    if content.is_empty() || content.contains(&b'\r') || content.contains(&0) {
+    let content = line.strip_suffix(b"\r\n").ok_or_else(invalid)?;
+    if content.is_empty()
+        || content.starts_with(b" ")
+        || content.starts_with(b"\t")
+        || content.contains(&b'\r')
+        || content.contains(&0)
+    {
         return Err(invalid());
     }
-    if !content.starts_with(b" ") && !content.starts_with(b"\t") {
-        let colon = content
-            .iter()
-            .position(|b| *b == b':')
-            .ok_or_else(invalid)?;
-        if colon == 0 || content[..colon].iter().any(|b| !is_tchar(*b)) {
-            return Err(invalid());
-        }
+    let colon = content
+        .iter()
+        .position(|b| *b == b':')
+        .ok_or_else(invalid)?;
+    if colon == 0 || content[..colon].iter().any(|b| !is_tchar(*b)) {
+        return Err(invalid());
     }
-    Ok(())
+    Ok(&content[..colon])
 }
 
 /// RFC 9110 §5.6.2 token character (`tchar`).
@@ -287,7 +295,7 @@ fn is_tchar(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::chunk_size;
+    use super::{Incoming, chunk_size, validate_trailer_line};
 
     #[rstest::rstest]
     #[case::a_size(b"1a\r\n", Some(26))]
@@ -301,5 +309,46 @@ mod tests {
     #[case::too_long(b"10000000000000000\r\n", None)]
     fn a_chunk_s_size_is_read_from_its_line_alone(#[case] line: &[u8], #[case] size: Option<u64>) {
         assert_eq!(chunk_size(line).ok(), size);
+    }
+
+    #[test]
+    fn validate_trailer_line_rejects_obs_fold_and_bare_lf() {
+        assert!(validate_trailer_line(b" continued-secret\r\n").is_err());
+        assert!(validate_trailer_line(b"\tcontinued-secret\r\n").is_err());
+        assert!(validate_trailer_line(b"X-Checksum: abc\n").is_err());
+        assert_eq!(
+            validate_trailer_line(b"Proxy-Authorization: Basic secret\r\n").unwrap(),
+            b"Proxy-Authorization"
+        );
+    }
+
+    #[test]
+    fn pass_chunks_strips_proxy_authorization_trailers_and_rejects_obs_fold() {
+        goodfetch_test_support::runtime().block_on(async {
+            // 1. Proxy-Authorization (any case) and Proxy-Connection trailers are stripped while
+            //    legitimate trailers pass through untouched.
+            let wire = b"5\r\nhello\r\n0\r\nX-Good: ok\r\nPROXY-authorization: basic c2VjcmV0\r\nProxy-Connection: keep-alive\r\n\r\n";
+            let mut stream = Incoming::new(&wire[..], Vec::new());
+            let mut out = Vec::new();
+            stream.pass_chunks(&mut out).await.unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("hello"), "{text}");
+            assert!(text.contains("X-Good: ok\r\n"), "{text}");
+            assert!(
+                !text.to_ascii_lowercase().contains("proxy-authorization")
+                    && !text.contains("c2VjcmV0"),
+                "Proxy-Authorization trailer leaked: {text}"
+            );
+            assert!(
+                !text.to_ascii_lowercase().contains("proxy-connection"),
+                "Proxy-Connection trailer leaked: {text}"
+            );
+
+            // 2. obs-fold continuation line in trailers fails closed.
+            let smuggled = b"0\r\nX-A: 1\r\n folded-token\r\n\r\n";
+            let mut bad_stream = Incoming::new(&smuggled[..], Vec::new());
+            let mut bad_out = Vec::new();
+            assert!(bad_stream.pass_chunks(&mut bad_out).await.is_err());
+        });
     }
 }

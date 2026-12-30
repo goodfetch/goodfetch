@@ -64,22 +64,25 @@ pub(super) fn mask_dom_snapshot(
         return masks.apply_json_line(bytes.to_vec(), Scope::KeptOutput);
     }
 
-    let mut secret_masked_indices: HashSet<usize> = HashSet::new();
+    let mut wholly_secret_masked_indices: HashSet<usize> = HashSet::new();
     let mut changed = false;
     if masks.has_masks(Scope::KeptOutput)
         && let Some(strings) = root.get_mut("strings").and_then(Value::as_array_mut)
     {
         for (idx, entry) in strings.iter_mut().enumerate() {
-            if let Some(text) = entry.as_str()
-                && let Cow::Owned(masked) = masks.apply(text, Scope::KeptOutput)
-            {
-                *entry = Value::String(masked);
-                secret_masked_indices.insert(idx);
-                changed = true;
+            if let Some(text) = entry.as_str() {
+                let (masked, wholly) = masks.apply_with_whole_match(text, Scope::KeptOutput);
+                if let Cow::Owned(masked) = masked {
+                    *entry = Value::String(masked);
+                    if wholly {
+                        wholly_secret_masked_indices.insert(idx);
+                    }
+                    changed = true;
+                }
             }
         }
     }
-    changed |= mask_cdp_snapshot_value(&mut root, mask_typed_input, &secret_masked_indices);
+    changed |= mask_cdp_snapshot_value(&mut root, mask_typed_input, &wholly_secret_masked_indices);
 
     if changed {
         serde_json::to_vec(&root).unwrap_or_else(|_| bytes.to_vec())
@@ -325,8 +328,10 @@ where
     let Ok(old_usize) = usize::try_from(old_idx) else {
         return false;
     };
-    // Preserve `%placeholder%` replacements already applied by `Masks` so
-    // Secret-filled inputs read `%name%` rather than `%typed_input%`.
+    // Preserve `%placeholder%` replacements already applied by `Masks` ONLY
+    // when the entire original string was covered by Secret/Variable matches
+    // with zero unmasked surrounding plaintext (B3: partial Secret/OTP
+    // substring matches must never bypass Password or TypedInput masking).
     if secret_masked_indices.contains(&old_usize) {
         return false;
     }
@@ -340,6 +345,57 @@ where
     removed_indices.insert(old_usize);
     *slot = json!(replacement);
     true
+}
+
+/// Marks rendered nodes whose computed `-webkit-user-modify` style is
+/// `"read-write"` or `"read-write-plaintext-only"` (`document.designMode = "on"`
+/// or `[contenteditable]`, B3).
+fn apply_computed_user_modify_masks(
+    doc_obj: &serde_json::Map<String, Value>,
+    node_names: &[i64],
+    strings: &[String],
+    masks: &mut [NodeMask],
+) {
+    let Some(layout) = doc_obj.get("layout").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(layout_nodes) = layout.get("nodeIndex").and_then(Value::as_array) else {
+        return;
+    };
+    let Some(layout_styles) = layout.get("styles").and_then(Value::as_array) else {
+        return;
+    };
+    for (pos, style_arr) in layout_styles.iter().enumerate() {
+        let is_editable_style = style_arr.as_array().is_some_and(|items| {
+            items.iter().any(|v| {
+                v.as_i64()
+                    .and_then(|idx| string_at(strings, idx))
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("read-write")
+                            || s.eq_ignore_ascii_case("read-write-plaintext-only")
+                    })
+            })
+        });
+        if is_editable_style
+            && let Some(node_idx) = layout_nodes
+                .get(pos)
+                .and_then(Value::as_i64)
+                .and_then(|v| usize::try_from(v).ok())
+            && node_idx < masks.len()
+            && masks[node_idx] == NodeMask::None
+        {
+            let name = node_names
+                .get(node_idx)
+                .and_then(|&n| string_at(strings, n))
+                .unwrap_or_default();
+            if !matches!(
+                name.to_ascii_uppercase().as_str(),
+                "HEAD" | "TITLE" | "SCRIPT" | "STYLE"
+            ) {
+                masks[node_idx] = NodeMask::TypedInput;
+            }
+        }
+    }
 }
 
 fn classify_document_nodes(
@@ -362,6 +418,14 @@ fn classify_document_nodes(
     let mut masks = vec![NodeMask::None; count];
     let attrs_list = nodes.get("attributes").and_then(Value::as_array);
 
+    let doc_design_mode_on = mask_typed_input
+        && doc_obj.get("designMode").is_some_and(|v| {
+            v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("on"))
+                || v.as_i64()
+                    .and_then(|idx| string_at(strings, idx))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("on"))
+        });
+
     for (idx, &name_idx) in node_names.iter().enumerate() {
         let name = string_at(strings, name_idx).unwrap_or_default();
         let attrs = attrs_list
@@ -378,16 +442,23 @@ fn classify_document_nodes(
             {
                 masks[idx] = NodeMask::TypedInput;
             }
-        } else if mask_typed_input && name.eq_ignore_ascii_case("textarea") {
-            masks[idx] = NodeMask::TypedInput;
         } else if mask_typed_input
-            && let Some(ce) = find_attr(attrs, strings, "contenteditable")
-            && (ce.is_empty()
-                || ce.eq_ignore_ascii_case("true")
-                || ce.eq_ignore_ascii_case("plaintext-only"))
+            && (name.eq_ignore_ascii_case("textarea")
+                || find_attr(attrs, strings, "contenteditable").is_some_and(|ce| {
+                    ce.is_empty()
+                        || ce.eq_ignore_ascii_case("true")
+                        || ce.eq_ignore_ascii_case("plaintext-only")
+                })
+                || find_attr(attrs, strings, "designmode")
+                    .is_some_and(|dm| dm.eq_ignore_ascii_case("on"))
+                || (doc_design_mode_on && name.eq_ignore_ascii_case("body")))
         {
             masks[idx] = NodeMask::TypedInput;
         }
+    }
+
+    if mask_typed_input {
+        apply_computed_user_modify_masks(doc_obj, &node_names, strings, &mut masks);
     }
 
     // Any node that explicitly carries an `inputValue` in the snapshot is also
@@ -650,6 +721,144 @@ mod tests {
         assert!(
             !text.contains("typed-note-canary-888") && text.contains("%agent_var%"),
             "variables stay masked whatever the setting: {text}"
+        );
+    }
+
+    #[test]
+    fn partial_secret_or_otp_substring_never_bypasses_password_or_typed_input_masking() {
+        let masks = Masks::new();
+        let run = masks.for_run(Redaction::On);
+        run.join("otp", &SecretString::from("4242"), Reach::OneTimeCode);
+        run.join(
+            "exact_secret",
+            &SecretString::from("exact-secret-value-999"),
+            Reach::Value,
+        );
+        let snap = serde_json::to_vec(&json!({
+            "documents": [{
+                "documentURL": 0,
+                "title": 1,
+                "baseURL": 0,
+                "contentLanguage": 2,
+                "encodingName": 2,
+                "publicId": 2,
+                "systemId": 2,
+                "frameId": 2,
+                "nodes": {
+                    "parentIndex": [-1, 0, 0, 0],
+                    "nodeName": [3, 4, 4, 4],
+                    "nodeValue": [2, 2, 2, 2],
+                    "attributes": [
+                        [],
+                        [5, 6, 7, 9],
+                        [5, 8, 7, 10],
+                        [5, 8, 7, 11]
+                    ],
+                    "inputValue": { "index": [1, 2, 3], "value": [9, 10, 11] }
+                },
+                "layout": {
+                    "nodeIndex": [1, 2, 3],
+                    "styles": [[], [], []],
+                    "bounds": [[0, 0, 100, 20], [0, 30, 100, 20], [0, 60, 100, 20]],
+                    "text": [9, 10, 11],
+                    "stackingContexts": { "index": [] }
+                },
+                "textBoxes": { "layoutIndex": [], "bounds": [], "start": [], "length": [] }
+            }],
+            "strings": [
+                "https://example.test/login",
+                "Sign in",
+                "",
+                "BODY",
+                "INPUT",
+                "type",
+                "password",
+                "value",
+                "text",
+                "pw-prefix-4242-pw-suffix",
+                "typed-prefix-4242-typed-suffix",
+                "exact-secret-value-999"
+            ]
+        }))
+        .unwrap();
+
+        let out = mask_dom_snapshot(&snap, &masks, Redaction::On, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("4242"), "OTP leaked: {text}");
+        assert!(
+            !text.contains("pw-prefix") && !text.contains("pw-suffix"),
+            "password surrounding plaintext leaked on partial OTP match: {text}"
+        );
+        assert!(
+            !text.contains("typed-prefix") && !text.contains("typed-suffix"),
+            "typed input surrounding plaintext leaked on partial OTP match: {text}"
+        );
+        assert!(text.contains("%password%"), "{text}");
+        assert!(text.contains("%typed_input%"), "{text}");
+        assert!(
+            text.contains("%exact_secret%"),
+            "exact whole-string Secret input should keep its named placeholder: {text}"
+        );
+    }
+
+    #[test]
+    fn masks_design_mode_documents_via_computed_user_modify_and_design_mode_flag() {
+        let masks = Masks::new();
+        let snap = serde_json::to_vec(&json!({
+            "documents": [{
+                "documentURL": 0,
+                "title": 1,
+                "baseURL": 0,
+                "contentLanguage": 2,
+                "encodingName": 2,
+                "publicId": 2,
+                "systemId": 2,
+                "frameId": 2,
+                "nodes": {
+                    "parentIndex": [-1, 0, 1],
+                    "nodeName": [3, 4, 5],
+                    "nodeValue": [2, 2, 7],
+                    "attributes": [[], [], []]
+                },
+                "layout": {
+                    "nodeIndex": [0, 1, 2],
+                    "styles": [[6], [6], [6]],
+                    "bounds": [[0, 0, 500, 200], [0, 0, 400, 40], [0, 0, 200, 20]],
+                    "text": [2, 2, 7],
+                    "stackingContexts": { "index": [] }
+                },
+                "textBoxes": { "layoutIndex": [], "bounds": [], "start": [], "length": [] }
+            }],
+            "strings": [
+                "https://example.test/editor",
+                "Editor Title",
+                "",
+                "BODY",
+                "P",
+                "#text",
+                "read-write",
+                "design-mode-secret-draft-555"
+            ]
+        }))
+        .unwrap();
+
+        let out_on = mask_dom_snapshot(&snap, &masks, Redaction::On, true);
+        let text_on = String::from_utf8(out_on).unwrap();
+        assert!(
+            !text_on.contains("design-mode-secret-draft-555"),
+            "designMode text must be masked when trace.mask_typed_input=true: {text_on}"
+        );
+        assert!(text_on.contains("%typed_input%"), "{text_on}");
+        assert!(
+            text_on.contains("Editor Title"),
+            "document title stays intact: {text_on}"
+        );
+
+        let out_off = mask_dom_snapshot(&snap, &masks, Redaction::On, false);
+        let text_off = String::from_utf8(out_off).unwrap();
+        assert!(
+            text_off.contains("design-mode-secret-draft-555"),
+            "designMode text stays visible when trace.mask_typed_input=false: {text_off}"
         );
     }
 }

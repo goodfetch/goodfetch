@@ -3330,6 +3330,46 @@ fn an_operator_policy_switches_a_security_control_off(
     assert_eq!(weakened, [(key.to_owned(), SettingsLayer::OperatorPolicy)]);
 }
 
+/// Ticket #1044 (B6): `trace.mask_typed_input` cannot be weakened (`false`) by
+/// a Recipe or a Client acting for a model (`setting_locked`), while keeping
+/// `true` allowed and letting the program's own code or configuration weaken it
+/// (recording `weakened` on the Run report).
+#[rstest]
+#[case::off_from_a_recipe(true, SettingsLayer::Recipe, false, false, None)]
+#[case::off_from_a_model(true, SettingsLayer::Run, true, false, None)]
+#[case::off_from_a_models_project_configuration(
+    true,
+    SettingsLayer::ProjectConfiguration,
+    true,
+    false,
+    None
+)]
+#[case::on_from_a_recipe(false, SettingsLayer::Recipe, false, true, Some(true))]
+#[case::on_from_a_model(false, SettingsLayer::Run, true, true, Some(true))]
+#[case::off_from_the_programs_own_code(true, SettingsLayer::Run, false, false, Some(false))]
+#[case::off_from_user_configuration(
+    true,
+    SettingsLayer::UserConfiguration,
+    false,
+    false,
+    Some(false)
+)]
+fn a_model_and_a_recipe_never_switch_trace_mask_typed_input_off(
+    #[case] configured: bool,
+    #[case] layer: SettingsLayer,
+    #[case] for_model: bool,
+    #[case] value: bool,
+    #[case] taken: Option<bool>,
+) {
+    let key = "trace.mask_typed_input";
+    let resolved = over_configuration(key, &json!(configured), layer, for_model, &json!(value));
+
+    assert_eq!(
+        resolved,
+        taken.map_or_else(|| locked(key), |taken| Ok(json!(taken)))
+    );
+}
+
 /// What `key` resolves to when user configuration optionally sets it to
 /// `configured` and `layer` gives `value`, from a Client acting for a model
 /// where `for_model`: the value taken, or the refusal's code and key.

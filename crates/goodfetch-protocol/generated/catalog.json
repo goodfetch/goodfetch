@@ -24569,11 +24569,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_weakened_by_recipe_or_model",
       "clearable": false,
       "default": true,
       "deprecated": null,
-      "description": "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.",
+      "description": "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report. A Recipe or a Client acting for a model never switches it off: its `false` is `setting_locked`.",
       "fixed_for_run": false,
       "name": "trace.mask_typed_input",
       "product": "collie",

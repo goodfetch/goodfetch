@@ -1473,7 +1473,7 @@ async fn leave_unclean(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     folder: Some("runs/unclean/trace".to_owned()),
                     stopped_at: Some("2026-01-01T00:00:00Z".to_owned()),
                 }),
-                goodfetch_engine::run_trace::TraceMaskingScope::Masked,
+                Some(goodfetch_engine::run_trace::TraceMaskingScope::Masked),
                 true,
             )
         })

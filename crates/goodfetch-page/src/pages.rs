@@ -4603,7 +4603,7 @@ impl Pages {
 
 /// Applies `Masks::apply_typed` over `value` when short Secrets or one-time
 /// codes were typed into `page`'s current document (ADR 0092, issue #1044).
-fn mask_value_typed_secrets(value: &mut Value, page: &OpenPage) {
+pub(super) fn mask_value_typed_secrets(value: &mut Value, page: &OpenPage) {
     let names = page.driver.typed_secret_names();
     if names.is_empty() {
         return;

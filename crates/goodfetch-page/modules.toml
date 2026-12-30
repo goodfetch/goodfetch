@@ -110,6 +110,10 @@ running_browser = ["borrowed"]
 runtime_values = []
 trace_capture = ["driver"]
 
+# Which of `cdp::trace_capture`'s own modules may import which.
+[submodules."cdp::trace_capture"]
+dom_boxes = []
+
 # Which of the CDP module's driver's own modules may import which.
 [submodules."cdp::driver"]
 carry = ["world"]

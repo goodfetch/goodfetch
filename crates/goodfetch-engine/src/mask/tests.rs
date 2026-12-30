@@ -815,7 +815,8 @@ fn capture_time_masking_survives_restart_and_secret_rotation_for_g03_1() {
             px[1] = 20;
             px[2] = 20;
         }
-        let raw_jpeg = crate::frame_mask::encode_baseline_rgb_jpeg(32, 32, &rgb).unwrap();
+        let raw_jpeg =
+            goodfetch_test_support::jpeg::encode_baseline_rgb_jpeg(32, 32, &rgb).unwrap();
         let blanked_frame = crate::frame_mask::blank_jpeg_boxes(
             &raw_jpeg,
             &[crate::frame_mask::ViewportBox {
@@ -884,7 +885,7 @@ fn capture_time_masking_survives_restart_and_secret_rotation_for_g03_1() {
     assert_eq!(canaries.leaks(&outputs).unwrap(), Vec::new());
 
     // Blanked frame still keeps visible top strip and blanks the field box after restart.
-    let decoded = crate::frame_mask::decode_jpeg_rgb(&captured_frame).unwrap();
+    let decoded = goodfetch_test_support::jpeg::decode_jpeg_rgb(&captured_frame).unwrap();
     let [r, g, b] = decoded.pixel(16, 20).unwrap();
     assert!(
         r < 50 && g < 50 && b < 50,

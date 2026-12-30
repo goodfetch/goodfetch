@@ -41,8 +41,9 @@ async function check(
   resolveLocator,
 ) {
   const world = globalThis;
+  const sym = (k) => Symbol.for(`goodfetch.guard.${k}`);
   // The arm's key, in the guard's world's own registry, which no page sees.
-  const ARM = Symbol.for("goodfetch.guard.arm");
+  const ARM = sym("arm");
   // The locator waits' states and non-waiting questions, whose checks arm
   // nothing and leave a gesture's arm in place.
   const WAITS = ["attached", "detached", "visible", "hidden", "count"];
@@ -99,11 +100,13 @@ async function check(
   };
   const query = () => {
     if (handle !== undefined) {
-      const el = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
+      const el = world[sym("targets")]?.get(handle);
       return el?.isConnected ? [el] : [];
     }
     return resolveLocator(document, selector, steps, shown, by, test_id_attribute);
   };
+  const needVis = (e) => waiting("visible", `${describe(e)} is not visible`);
+  const needEn = (e) => waiting("enabled", `${describe(e)} is disabled`);
   const disabled = (el) => el.matches(":disabled") || el.closest('[aria-disabled="true"]') !== null;
   const fillableKind = (el) =>
     el.isContentEditable ||
@@ -351,19 +354,13 @@ async function check(
       return { state: "done" };
     }
     if (action === "set_input_files") {
-      if (!force && disabled(control)) {
-        return waiting("enabled", `${describe(control)} is disabled`);
-      }
-      world[Symbol.for("goodfetch.guard.fileInput")] = control;
+      if (!force && disabled(control)) return needEn(control);
+      world[sym("fileInput")] = control;
       return { state: "file_input_ready" };
     }
     if (action === "select_option") {
-      if (!force && !shown(control)) {
-        return waiting("visible", `${describe(control)} is not visible`);
-      }
-      if (!force && disabled(control)) {
-        return waiting("enabled", `${describe(control)} is disabled`);
-      }
+      if (!force && !shown(control)) return needVis(control);
+      if (!force && disabled(control)) return needEn(control);
       const opts = [...control.options];
       const matched = [];
       for (const wanted of options ?? []) {
@@ -404,83 +401,78 @@ async function check(
     }
 
     // Text / keyboard actions.
-    if (
-      action === "fill" ||
-      action === "clear" ||
-      action === "text" ||
-      action === "press_sequentially"
-    ) {
-      const target = action === "fill" || action === "clear" ? control : element;
+    const fc = action === "fill" || action === "clear";
+    if (fc || action === "text" || action === "press_sequentially") {
+      const target = fc ? control : element;
       if (!force) {
-        if (!shown(target)) return waiting("visible", `${describe(target)} is not visible`);
-        if (disabled(control)) return waiting("enabled", `${describe(control)} is disabled`);
-        if ((action === "fill" || action === "clear") && !editable(target)) {
+        if (!shown(target)) return needVis(target);
+        if (disabled(control)) return needEn(control);
+        if (fc && !editable(target)) {
           return waiting("editable", `${describe(target)} is not editable`);
         }
       }
       target.focus();
+      world[sym("focusedTarget")] = target;
       const frame_url = location.href;
       const password = target.localName === "input" && target.type === "password";
-      const toBox = (r) =>
-        r && r.width > 0 && r.height > 0
-          ? { x: r.left, y: r.top, width: r.width, height: r.height }
-          : null;
-      const box = toBox(firstBox(target));
-      const password_boxes = [...document.querySelectorAll('input[type="password"]')]
-        .map((el) => toBox(firstBox(el)))
-        .filter((b) => b !== null);
-      if (
-        (action === "fill" || action === "clear") &&
-        target.localName === "input" &&
-        PICKED.includes(target.type)
-      ) {
-        world[Symbol.for("goodfetch.guard.fill")] = target;
-        return {
-          state: "focused",
-          set_value: true,
-          frame_url,
-          box,
-          viewport_width: innerWidth,
-          viewport_height: innerHeight,
-          password_boxes,
-        };
-      }
-      if (action === "fill" || action === "clear") {
-        if (target.isContentEditable) {
-          selectContents(target);
-        } else {
-          target.select();
-        }
-        return {
-          state: "focused",
-          password,
-          frame_url,
-          box,
-          viewport_width: innerWidth,
-          viewport_height: innerHeight,
-          password_boxes,
-        };
-      }
-      return {
-        state: "focused",
-        password,
-        frame_url,
-        box,
-        viewport_width: innerWidth,
-        viewport_height: innerHeight,
-        password_boxes,
+      const vv = visualViewport;
+      const vx = vv?.offsetLeft || 0;
+      const vy = vv?.offsetTop || 0;
+      const ab = (e, x = 0, y = 0) => {
+        const g = (r) => r.width > 0 && r.height > 0;
+        const rs = [...e.getClientRects()].filter(g);
+        return (rs.length ? rs : [e.getBoundingClientRect()].filter(g)).map((r) => ({
+          x: r.left + x - vx,
+          y: r.top + y - vy,
+          width: r.width,
+          height: r.height,
+        }));
       };
+      const cp = (n, x = 0, y = 0, d = 0, o = []) => {
+        if (!n || d > 8) return o;
+        for (const e of n.querySelectorAll("*")) {
+          if (e.localName === "input" && e.type === "password") o.push(...ab(e, x, y));
+          if (e.shadowRoot) cp(e.shadowRoot, x, y, d + 1, o);
+          try {
+            const c = e.contentDocument;
+            if (c) {
+              const r = e.getBoundingClientRect();
+              cp(c, x + r.left, y + r.top, d + 1, o);
+            }
+          } catch {
+            /* cross-origin */
+          }
+        }
+        return o;
+      };
+      const base = {
+        state: "focused",
+        frame_url,
+        boxes: ab(target),
+        viewport_width: vv?.width || innerWidth,
+        viewport_height: vv?.height || innerHeight,
+        password_boxes: cp(document),
+      };
+      if (fc && target.localName === "input" && PICKED.includes(target.type)) {
+        world[sym("fill")] = target;
+        return { ...base, set_value: true };
+      }
+      if (fc) {
+        if (target.isContentEditable) selectContents(target);
+        else target.select();
+      }
+      return { ...base, password };
     }
 
     // Pointer actions: `pointer`, `tap`, `hover`, `check`, `uncheck`,
     // `drag_source`, `drag_target`.
     if (!force) {
-      if (!shown(element)) return waiting("visible", `${describe(element)} is not visible`);
+      if (!shown(element)) return needVis(element);
       if (
         (action === "pointer" || action === "tap" || action === "check" || action === "uncheck") &&
         disabled(control)
       ) {
-        return waiting("enabled", `${describe(control)} is disabled`);
+        return needEn(control);
       }
     }
     if (
@@ -591,7 +583,7 @@ async function check(
       nextHost = curRoot.host;
       curRoot = curRoot.host.getRootNode();
     }
-    const hook = world[Symbol.for("goodfetch.guard.hook")];
+    const hook = world[sym("hook")];
     const useHook = Boolean(hook?.early && events.every((t) => hook.types.includes(t)));
     const state = {
       intercepted: null,

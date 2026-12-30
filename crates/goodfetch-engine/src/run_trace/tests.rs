@@ -85,11 +85,11 @@ fn the_request_log_writes_a_resolved_value_only_when_its_runs_redaction_is_off(
 #[rstest]
 #[case::redaction_on(
     Redaction::On,
-    "{\"action\":\"filled\",\"value\":\"%proxy.password%\"}\n"
+    "{\"action\":\"filled\",\"masking_scope\":\"masked\",\"value\":\"%proxy.password%\"}\n"
 )]
 #[case::redaction_off(
     Redaction::Off,
-    "{\"action\":\"filled\",\"value\":\"pa ss\\\"w/rd>?9~\"}\n"
+    "{\"action\":\"filled\",\"masking_scope\":\"redaction_off\",\"value\":\"pa ss\\\"w/rd>?9~\"}\n"
 )]
 fn the_provenance_log_writes_a_resolved_value_only_when_its_runs_redaction_is_off(
     #[case] redaction: Redaction,
@@ -195,9 +195,9 @@ fn the_provenance_log_opens_its_file_once_and_each_entry_is_on_file_once_recorde
         ),
         (
             vec![
-                "{\"action\":\"step\",\"step\":1}\n".to_owned(),
-                "{\"action\":\"step\",\"step\":1}\n{\"action\":\"step\",\"step\":2}\n".to_owned(),
-                "{\"action\":\"step\",\"step\":1}\n{\"action\":\"step\",\"step\":2}\n{\"action\":\"step\",\"step\":3}\n"
+                "{\"action\":\"step\",\"masking_scope\":\"masked\",\"step\":1}\n".to_owned(),
+                "{\"action\":\"step\",\"masking_scope\":\"masked\",\"step\":1}\n{\"action\":\"step\",\"masking_scope\":\"masked\",\"step\":2}\n".to_owned(),
+                "{\"action\":\"step\",\"masking_scope\":\"masked\",\"step\":1}\n{\"action\":\"step\",\"masking_scope\":\"masked\",\"step\":2}\n{\"action\":\"step\",\"masking_scope\":\"masked\",\"step\":3}\n"
                     .to_owned(),
             ],
             [2, 0, 0, 1, 0],
@@ -553,6 +553,8 @@ fn write_failure_on_threads_actor_spawns_on_stopped_safely_and_never_retries_or_
         trace_keep: goodfetch_protocol::run_trace::TraceKeep::WhenNeeded,
         frame_interval: std::time::Duration::from_secs(1),
         mask_typed_input: true,
+        proven_scope: Some(super::TraceMaskingScope::Masked),
+        persisted_mask_typed_input: true,
         initial_seq: 1,
         mirror: None,
         clock: crate::clock::Clock::system(),
@@ -1193,7 +1195,7 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
         &snapshot_metas,
         TraceKeep::WhenNeeded,
         None,
-        super::TraceMaskingScope::Masked,
+        Some(super::TraceMaskingScope::Masked),
         true,
     )
     .unwrap();
@@ -1314,6 +1316,8 @@ fn trace_keep_never_writes_zero_files_and_marks_no_trace() {
         trace_keep: TraceKeep::Never,
         frame_interval: std::time::Duration::from_secs(1),
         mask_typed_input: true,
+        proven_scope: Some(super::TraceMaskingScope::Masked),
+        persisted_mask_typed_input: true,
         initial_seq: 1,
         mirror: None,
         clock: crate::clock::Clock::system(),
@@ -1712,4 +1716,223 @@ fn refuses_trace_outputs_when_capture_time_masking_scope_cannot_be_proven() {
         }),
         Err(super::TraceReadError::MaskingUnproven(_))
     ));
+}
+
+#[test]
+fn b5_verify_trace_files_refuses_rogue_files_trace_har_spoofed_stopped_and_unstamped_logs() {
+    let env = TestEnv::new();
+    let trace_dir = env.folder().join("trace");
+    std::fs::create_dir_all(&trace_dir).unwrap();
+
+    // 1. Rogue arbitrary file under trace/ fails closed.
+    let rogue = trace_dir.join("leaked.txt");
+    std::fs::write(&rogue, b"raw secret").unwrap();
+    assert!(matches!(
+        super::verify_trace_files_masking(
+            env.folder(),
+            Some(super::TraceMaskingScope::Masked),
+            true
+        ),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+    std::fs::remove_file(&rogue).unwrap();
+
+    // 2. Pre-existing unverified trace/trace.har on disk fails closed.
+    let pre_har = trace_dir.join("trace.har");
+    std::fs::write(&pre_har, br#"{"log":{"version":"1.2","entries":[]}}"#).unwrap();
+    assert!(matches!(
+        super::verify_trace_files_masking(
+            env.folder(),
+            Some(super::TraceMaskingScope::Masked),
+            true
+        ),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+    std::fs::remove_file(&pre_har).unwrap();
+
+    // 3. Spoofed `event: "run_trace.stopped"` line carrying raw data or missing `masking_scope` fails closed.
+    let req_path = trace_dir.join("requests.jsonl");
+    std::fs::write(
+        &req_path,
+        "{\"event\":\"run_trace.stopped\",\"mark\":\"no_trace\",\"reason\":\"write_failed\",\"folder\":\"x\",\"stopped_at\":\"2026-01-01T00:00:00Z\",\"secret\":\"LEAK\"}\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        super::verify_trace_files_masking(
+            env.folder(),
+            Some(super::TraceMaskingScope::Masked),
+            true
+        ),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+    // Valid stamped stop marker with canonical keys passes.
+    std::fs::write(
+        &req_path,
+        "{\"event\":\"run_trace.stopped\",\"mark\":\"no_trace\",\"reason\":\"write_failed\",\"folder\":\"x\",\"stopped_at\":\"2026-01-01T00:00:00Z\",\"masking_scope\":\"masked\"}\n",
+    )
+    .unwrap();
+    super::verify_trace_files_masking(env.folder(), Some(super::TraceMaskingScope::Masked), true)
+        .unwrap();
+    std::fs::remove_file(&req_path).unwrap();
+
+    // 4. Unstamped line in any masked trace log fails closed.
+    let assert_unstamped_rejected = |file: &str| {
+        let p = trace_dir.join(file);
+        std::fs::write(&p, "{\"raw\":\"unverified\"}\n").unwrap();
+        assert!(
+            matches!(
+                super::verify_trace_files_masking(
+                    env.folder(),
+                    Some(super::TraceMaskingScope::Masked),
+                    true
+                ),
+                Err(super::TraceReadError::MaskingUnproven(_))
+            ),
+            "unstamped {file} must fail closed"
+        );
+        std::fs::remove_file(&p).unwrap();
+    };
+    assert_unstamped_rejected("provenance.jsonl");
+    assert_unstamped_rejected("pauses.jsonl");
+    assert_unstamped_rejected("settings.jsonl");
+    assert_unstamped_rejected("plugin-calls.jsonl");
+    assert_unstamped_rejected("plugin-streams.jsonl");
+    assert_unstamped_rejected("notifications.jsonl");
+}
+
+#[test]
+fn b5_append_mirrored_rejects_unstamped_or_scope_mismatched_lines() {
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let masked_trace = trace(&owner, &env, Redaction::On, &CountedWork::default());
+
+    goodfetch_test_support::runtime().block_on(async {
+        // Unstamped segment record rejected.
+        let unstamped = br#"{"seq":1,"kind":"action","timestamp":"2026-01-01T00:00:00Z"}"#.to_vec();
+        assert!(
+            masked_trace
+                .append_mirrored(goodfetch_protocol::home::RUN_TRACE_SEGMENT_PREFIX, unstamped)
+                .await
+                .is_err()
+        );
+        // `redaction_off` segment record rejected when host Run requires `masked`.
+        let downgraded = br#"{"seq":1,"kind":"action","timestamp":"2026-01-01T00:00:00Z","masking_scope":"redaction_off"}"#.to_vec();
+        assert!(
+            masked_trace
+                .append_mirrored(goodfetch_protocol::home::RUN_TRACE_SEGMENT_PREFIX, downgraded)
+                .await
+                .is_err()
+        );
+        // Matching `masked` record accepted.
+        let valid = br#"{"seq":1,"kind":"action","timestamp":"2026-01-01T00:00:00Z","masking_scope":"masked"}"#.to_vec();
+        masked_trace
+            .append_mirrored(goodfetch_protocol::home::RUN_TRACE_SEGMENT_PREFIX, valid)
+            .await
+            .unwrap();
+        // Unstamped mirrored request log line rejected.
+        let bad_req = br#"{"event":"page.request_failed","data":{}}"#.to_vec();
+        assert!(
+            masked_trace
+                .append_mirrored(RUN_TRACE_REQUESTS, bad_req)
+                .await
+                .is_err()
+        );
+        owner.stop().await;
+    });
+}
+
+#[test]
+fn b5_persisted_scope_cross_checks_mask_typed_input_and_never_upgrades_redaction_off_on_resume() {
+    use goodfetch_protocol::run_trace::TraceKeep;
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute("CREATE TABLE run (weakened TEXT NOT NULL) STRICT", [])
+        .unwrap();
+    for stmt in super::TABLES.statements {
+        conn.execute(stmt, []).unwrap();
+    }
+    conn.execute("INSERT INTO run (weakened) VALUES ('[]')", [])
+        .unwrap();
+
+    // Tampered `mask_typed_input = 0` without `trace.mask_typed_input` in `run.weakened` fails closed!
+    super::index::write_run_start_meta(
+        &conn,
+        TraceKeep::Always,
+        super::TraceMaskingScope::Masked,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        super::index::read_verified_scope(&conn).unwrap(),
+        None,
+        "mask_typed_input=0 without run.weakened entry must fail closed"
+    );
+
+    // Once `run.weakened` records `trace.mask_typed_input = false`, verified scope succeeds.
+    conn.execute(
+        r#"UPDATE run SET weakened = '[{"key":"trace.mask_typed_input","value":false,"layer":"run"}]'"#,
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        super::index::read_verified_scope(&conn).unwrap(),
+        Some(super::TraceMaskingScope::Masked)
+    );
+
+    // Resume reconciliation: starting `redaction_off` and resuming with `masked` MUST NOT upgrade!
+    conn.execute(
+        r#"UPDATE run SET weakened = '[{"key":"security.redaction","value":false,"layer":"run"}]'"#,
+        [],
+    )
+    .unwrap();
+    super::index::write_run_start_meta(
+        &conn,
+        TraceKeep::Always,
+        super::TraceMaskingScope::RedactionOff,
+        true,
+    )
+    .unwrap();
+    let reconciled = super::index::reconcile_resume_meta(
+        &conn,
+        TraceKeep::Always,
+        super::TraceMaskingScope::Masked,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        reconciled,
+        Some((super::TraceMaskingScope::RedactionOff, true)),
+        "resume must never silently upgrade redaction_off -> masked"
+    );
+    let meta = super::index::read_meta(&conn).unwrap().unwrap();
+    assert_eq!(
+        meta.masking_scope,
+        Some(super::TraceMaskingScope::RedactionOff)
+    );
+
+    // Starting `masked` and resuming with `redaction_off` immediately downgrades `trace_meta`.
+    super::index::write_run_start_meta(
+        &conn,
+        TraceKeep::Always,
+        super::TraceMaskingScope::Masked,
+        true,
+    )
+    .unwrap();
+    let downgraded = super::index::reconcile_resume_meta(
+        &conn,
+        TraceKeep::Always,
+        super::TraceMaskingScope::RedactionOff,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        downgraded,
+        Some((super::TraceMaskingScope::RedactionOff, false))
+    );
+    let meta2 = super::index::read_meta(&conn).unwrap().unwrap();
+    assert_eq!(
+        meta2.masking_scope,
+        Some(super::TraceMaskingScope::RedactionOff)
+    );
+    assert_eq!(meta2.mask_typed_input, Some(false));
 }

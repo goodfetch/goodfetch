@@ -1,6 +1,5 @@
 //! Pure-Rust 8-bit baseline DCT (`SOF0`) JPEG parser, block-level decoder and
-//! Annex K re-encoder used by [`super::blank_jpeg_boxes`] and
-//! [`super::decode_jpeg_rgb`].
+//! Annex K re-encoder used by [`super::blank_jpeg_boxes`].
 
 use super::FrameMaskError;
 
@@ -75,6 +74,9 @@ impl HuffmanEncodeTable {
 pub(super) struct ParsedJpeg<'a> {
     pub(super) width: u32,
     pub(super) height: u32,
+    /// Component ID of the first SOF0 component (luma `Y`), tracked separately
+    /// from `components` because SOS may list components in any order.
+    pub(super) luma_comp_id: u8,
     pub(super) components: Vec<Component>,
     pub(super) quant_tables: [Option<[u16; 64]>; 4],
     pub(super) dc_tables: [Option<HuffmanDecodeTable>; 4],
@@ -175,6 +177,9 @@ pub(super) fn parse_baseline_jpeg(data: &[u8]) -> Result<ParsedJpeg<'_>, FrameMa
                     let qt_id = payload[6 + i * 3 + 2];
                     if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) || qt_id >= 4 {
                         return Err(FrameMaskError::Malformed("invalid SOF0 component sampling"));
+                    }
+                    if components.iter().any(|c| c.id == id) {
+                        return Err(FrameMaskError::Malformed("duplicate component id in SOF0"));
                     }
                     components.push(Component {
                         id,
@@ -278,6 +283,10 @@ pub(super) fn parse_baseline_jpeg(data: &[u8]) -> Result<ParsedJpeg<'_>, FrameMa
                         "only single-scan interleaved baseline JPEG is supported",
                     ));
                 }
+                let luma_comp_id = components
+                    .first()
+                    .ok_or(FrameMaskError::Malformed("SOF0 has no components"))?
+                    .id;
                 let mut ordered = Vec::with_capacity(ns);
                 for i in 0..ns {
                     let cs = payload[1 + i * 2];
@@ -286,6 +295,9 @@ pub(super) fn parse_baseline_jpeg(data: &[u8]) -> Result<ParsedJpeg<'_>, FrameMa
                     let ta = td_ta & 0x0F;
                     if td >= 4 || ta >= 4 {
                         return Err(FrameMaskError::Malformed("invalid SOS Huffman table id"));
+                    }
+                    if ordered.iter().any(|c: &Component| c.id == cs) {
+                        return Err(FrameMaskError::Malformed("duplicate component id in SOS"));
                     }
                     let mut comp = components.iter().find(|c| c.id == cs).cloned().ok_or(
                         FrameMaskError::Malformed("SOS references unknown component"),
@@ -306,6 +318,7 @@ pub(super) fn parse_baseline_jpeg(data: &[u8]) -> Result<ParsedJpeg<'_>, FrameMa
                 return Ok(ParsedJpeg {
                     width,
                     height,
+                    luma_comp_id,
                     components,
                     quant_tables,
                     dc_tables,
@@ -357,11 +370,53 @@ impl<'a> BitReader<'a> {
                 self.pos += 1;
                 return Ok(0xFF);
             }
-            // Marker encountered (e.g., EOI or RST): rewind before `0xFF` and pad zeros.
-            self.pos -= 1;
-            return Ok(0x00);
+            // Any non-stuffed marker (`0xFF <non-0x00>`, e.g. premature EOI or
+            // RST) while more scan bits are still required means the scan is
+            // truncated or malformed: fail closed instead of padding zeros.
+            return Err(FrameMaskError::Malformed(
+                "premature marker in entropy-coded scan",
+            ));
         }
         Ok(byte)
+    }
+
+    /// Verifies that the scan terminates cleanly with an EOI (`0xFF 0xD9`)
+    /// marker (skipping any `0xFF` fill bytes or trailing metadata segments).
+    fn verify_eoi(&mut self) -> Result<(), FrameMaskError> {
+        while self.pos < self.data.len() {
+            if self.data[self.pos] != 0xFF {
+                return Err(FrameMaskError::Malformed(
+                    "unexpected trailing bytes before EOI",
+                ));
+            }
+            self.pos += 1;
+            while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
+                self.pos += 1;
+            }
+            if self.pos >= self.data.len() {
+                return Err(FrameMaskError::Malformed("truncated trailing marker"));
+            }
+            let marker = self.data[self.pos];
+            self.pos += 1;
+            if marker == 0xD9 {
+                return Ok(());
+            }
+            if marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if self.pos + 2 > self.data.len() {
+                return Err(FrameMaskError::Malformed("truncated trailing segment"));
+            }
+            let seg_len = usize::from(u16::from_be_bytes([
+                self.data[self.pos],
+                self.data[self.pos + 1],
+            ]));
+            if seg_len < 2 || self.pos + seg_len > self.data.len() {
+                return Err(FrameMaskError::Malformed("invalid trailing segment length"));
+            }
+            self.pos += seg_len;
+        }
+        Err(FrameMaskError::Malformed("missing EOI marker"))
     }
 
     fn read_bit(&mut self) -> Result<u8, FrameMaskError> {
@@ -530,6 +585,7 @@ pub(super) fn decode_scan_blocks(
         }
     }
 
+    reader.verify_eoi()?;
     Ok(blocks)
 }
 
@@ -636,9 +692,13 @@ pub(super) fn reencode_baseline_jpeg(
     out.extend_from_slice(&[0xFF, 0xDA]);
     out.extend_from_slice(&sos_len.to_be_bytes());
     out.push(ns);
-    for (idx, comp) in parsed.components.iter().enumerate() {
+    for comp in &parsed.components {
         out.push(comp.id);
-        out.push(if idx == 0 { 0x00 } else { 0x11 });
+        out.push(if comp.id == parsed.luma_comp_id {
+            0x00
+        } else {
+            0x11
+        });
     }
     out.extend_from_slice(&[0, 63, 0]);
 
@@ -654,7 +714,7 @@ pub(super) fn reencode_baseline_jpeg(
 
     for _ in 0..total_mcus {
         for (c_idx, comp) in parsed.components.iter().enumerate() {
-            let (dc_tbl, ac_tbl) = if c_idx == 0 {
+            let (dc_tbl, ac_tbl) = if comp.id == parsed.luma_comp_id {
                 (&dc_luma, &ac_luma)
             } else {
                 (&dc_chroma, &ac_chroma)
@@ -706,116 +766,6 @@ pub(super) fn reencode_baseline_jpeg(
     out.extend_from_slice(&writer.finish());
     out.extend_from_slice(&[0xFF, 0xD9]);
     Ok(out)
-}
-
-/// Zigzag index table: `ZIGZAG[zz] = natural_index` (`row * 8 + col`).
-const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
-    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
-    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-];
-
-pub(super) fn idct_8x8(zigzag: &[i16; 64], quant: &[u16; 64]) -> [f32; 64] {
-    let mut coeff = [0.0f32; 64];
-    for i in 0..64 {
-        coeff[ZIGZAG[i]] = f32::from(zigzag[i]) * f32::from(quant[i]);
-    }
-    let mut temp = [0.0f32; 64];
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut sum = 0.0f32;
-            for u in 0..8 {
-                let cu = if u == 0 {
-                    std::f32::consts::FRAC_1_SQRT_2
-                } else {
-                    1.0
-                };
-                #[expect(clippy::cast_precision_loss, reason = "u and x are in 0..8")]
-                let angle = ((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0;
-                sum += cu * coeff[y * 8 + u] * angle.cos();
-            }
-            temp[y * 8 + x] = 0.5 * sum;
-        }
-    }
-    let mut out = [0.0f32; 64];
-    for x in 0..8 {
-        for y in 0..8 {
-            let mut sum = 0.0f32;
-            for v in 0..8 {
-                let cv = if v == 0 {
-                    std::f32::consts::FRAC_1_SQRT_2
-                } else {
-                    1.0
-                };
-                #[expect(clippy::cast_precision_loss, reason = "v and y are in 0..8")]
-                let angle = ((2 * y + 1) * v) as f32 * std::f32::consts::PI / 16.0;
-                sum += cv * temp[v * 8 + x] * angle.cos();
-            }
-            out[y * 8 + x] = 0.5 * sum;
-        }
-    }
-    out
-}
-
-pub(super) fn fdct_8x8_quant(spatial: &[f32; 64], quant: &[u8; 64]) -> [i16; 64] {
-    let mut temp = [0.0f32; 64];
-    for y in 0..8 {
-        for u in 0..8 {
-            let cu = if u == 0 {
-                std::f32::consts::FRAC_1_SQRT_2
-            } else {
-                1.0
-            };
-            let mut sum = 0.0f32;
-            for x in 0..8 {
-                #[expect(clippy::cast_precision_loss, reason = "u and x are in 0..8")]
-                let angle = ((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0;
-                sum += spatial[y * 8 + x] * angle.cos();
-            }
-            temp[y * 8 + u] = 0.5 * cu * sum;
-        }
-    }
-    let mut natural = [0.0f32; 64];
-    for u in 0..8 {
-        for v in 0..8 {
-            let cv = if v == 0 {
-                std::f32::consts::FRAC_1_SQRT_2
-            } else {
-                1.0
-            };
-            let mut sum = 0.0f32;
-            for y in 0..8 {
-                #[expect(clippy::cast_precision_loss, reason = "v and y are in 0..8")]
-                let angle = ((2 * y + 1) * v) as f32 * std::f32::consts::PI / 16.0;
-                sum += temp[y * 8 + u] * angle.cos();
-            }
-            natural[v * 8 + u] = 0.5 * cv * sum;
-        }
-    }
-    let mut zigzag = [0i16; 64];
-    for i in 0..64 {
-        let q = f32::from(quant[i].max(1));
-        let limit = if i == 0 { 2047.0 } else { 1023.0 };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "clamped to [-2047, 2047] before cast"
-        )]
-        {
-            zigzag[i] = (natural[ZIGZAG[i]] / q).round().clamp(-limit, limit) as i16;
-        }
-    }
-    zigzag
-}
-
-pub(super) fn clamp_u8(v: f32) -> u8 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped to [0.0, 255.0]"
-    )]
-    {
-        v.round().clamp(0.0, 255.0) as u8
-    }
 }
 
 // ITU-T T.81 Annex K.3.3 standard baseline Huffman tables.

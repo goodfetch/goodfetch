@@ -180,17 +180,19 @@ pub mod har;
 pub mod index;
 pub mod segments;
 pub mod timeline;
+mod verify;
 mod warc;
 
+pub use har::verify_trace_archive_masking;
 pub use index::{TABLES, TraceMeta};
 pub use segments::{
     NetworkTraceDetail, SEGMENT_MAX_BYTES, SegmentMeta, StoredArtifact, TimelineRecord,
     TraceMaskingScope, parse_segment_id, segment_filename,
 };
 pub use timeline::{
-    ArtifactSlot, ParsedHandle, TimelineRead, TraceReadError, parse_handle, read_step_artifact,
-    read_timeline, verify_trace_files_masking,
+    ArtifactSlot, ParsedHandle, TimelineRead, parse_handle, read_step_artifact, read_timeline,
 };
+pub use verify::{TraceReadError, verify_trace_files_masking};
 pub use warc::{CommittedWarcFile, WarcOutputConfig, warc_filename};
 
 /// How many entries wait for the writer before a sender waits.
@@ -335,6 +337,13 @@ pub(crate) struct RunTraceParts<'a> {
     pub(crate) trace_keep: TraceKeep,
     pub(crate) frame_interval: Duration,
     pub(crate) mask_typed_input: bool,
+    /// Reconciled capture-time scope for the Run as a whole (`None` when a
+    /// resumed Run lacked persisted capture-time scope proof; monotonically
+    /// preserves `RedactionOff` across resumes).
+    pub(crate) proven_scope: Option<TraceMaskingScope>,
+    /// Monotonically reconciled `mask_typed_input` across resumes (persisted
+    /// into `trace_meta` at Run end).
+    pub(crate) persisted_mask_typed_input: bool,
     pub(crate) initial_seq: u64,
     pub(crate) mirror: Option<TraceMirror>,
     pub(crate) clock: Clock,
@@ -360,6 +369,10 @@ struct Trace {
     frame_interval: Duration,
     /// Whether typed input is masked in the Run trace (`trace.mask_typed_input`).
     mask_typed_input: bool,
+    /// Reconciled capture-time scope proven for the Run as a whole.
+    proven_scope: Option<TraceMaskingScope>,
+    /// Monotonically reconciled `mask_typed_input` across resumes.
+    persisted_mask_typed_input: bool,
     /// Monotonic 1-based sequence number for Timeline segment records.
     next_seq: AtomicU64,
     /// The writer's mailbox, once the Run's first entry started it.
@@ -535,6 +548,10 @@ impl RunTrace {
         work: CountedWork,
         logs_provenance: bool,
     ) -> Self {
+        let scope = match mask.redaction() {
+            Redaction::On => TraceMaskingScope::Masked,
+            Redaction::Off => TraceMaskingScope::RedactionOff,
+        };
         Self::new_for_run(RunTraceParts {
             owner,
             run_folder,
@@ -544,6 +561,8 @@ impl RunTrace {
             trace_keep: TraceKeep::WhenNeeded,
             frame_interval: Duration::from_secs(1),
             mask_typed_input: true,
+            proven_scope: Some(scope),
+            persisted_mask_typed_input: true,
             initial_seq: 1,
             mirror: None,
             clock: Clock::system(),
@@ -570,6 +589,8 @@ impl RunTrace {
             keep: parts.trace_keep,
             frame_interval: parts.frame_interval,
             mask_typed_input: parts.mask_typed_input,
+            proven_scope: parts.proven_scope,
+            persisted_mask_typed_input: parts.persisted_mask_typed_input,
             next_seq: AtomicU64::new(parts.initial_seq.max(1)),
             writer: OnceCell::new(),
             tried: AtomicBool::new(false),
@@ -606,8 +627,8 @@ impl RunTrace {
         self.0.mask.redaction()
     }
 
-    /// Capture-time masking scope stamped onto every Timeline record and
-    /// request-log line written by this Run.
+    /// Capture-time masking scope stamped onto every new Timeline record and
+    /// trace log line written by this Run's current epoch.
     #[must_use]
     pub fn masking_scope(&self) -> TraceMaskingScope {
         match self.0.mask.redaction() {
@@ -616,7 +637,22 @@ impl RunTrace {
         }
     }
 
-    /// Joins a literal password-field input (`>= SHORT` characters) into this
+    /// Reconciled capture-time masking scope proven across this Run's full
+    /// lifetime (monotonically preserving `RedactionOff` or `None` across
+    /// resumes; never silently upgrading `RedactionOff` to `Masked`).
+    #[must_use]
+    pub fn proven_scope(&self) -> Option<TraceMaskingScope> {
+        self.0.proven_scope
+    }
+
+    /// Monotonically reconciled `mask_typed_input` flag for persistence into
+    /// `trace_meta` at Run end.
+    #[must_use]
+    pub fn persisted_mask_typed_input(&self) -> bool {
+        self.0.persisted_mask_typed_input
+    }
+
+    /// Joins a literal password-field input (any non-empty string) into this
     /// Run's mask under `%password%` for kept trace/HAR outputs (ADR 0031,
     /// issue #1044).
     pub fn join_password_input(&self, value: &secrecy::SecretString) {
@@ -658,29 +694,37 @@ impl RunTrace {
     }
 
     /// Appends a pre-formatted line mirrored from a Browser host into `file`
-    /// and waits until it is written on disk.
+    /// and waits until it is written on disk, verifying that its capture-time
+    /// `masking_scope` satisfies this Run's current scope before persisting.
     ///
     /// # Errors
     ///
-    /// When the writer cannot start or the file cannot be written.
+    /// When the mirrored line fails capture-time scope verification, the
+    /// writer cannot start, or the file cannot be written.
     pub async fn append_mirrored(&self, file: &str, mut line: Vec<u8>) -> io::Result<()> {
         if self.is_stopped() {
             return Ok(());
         }
+        let required = self.masking_scope();
         if file == RUN_TRACE_SEGMENT_PREFIX {
             if !self.is_timeline_active() {
                 return Ok(());
             }
+            verify::verify_mirrored_segment_line(&line, required)?;
             let seq = self.next_timeline_seq();
             let line = rewrite_mirrored_seq(line, seq);
             return self.write_timeline_line(seq, line, true).await;
         }
         let Some(log) = Log::from_file(file) else {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refused mirrored trace line for unknown file `{file}`"),
+            ));
         };
         if matches!(log, Log::Provenance) && !self.0.logs_provenance {
             return Ok(());
         }
+        verify::verify_mirrored_log_line(log.file(), &line, required)?;
         if matches!(log, Log::Requests) {
             let seq = self.next_timeline_seq();
             line = rewrite_mirrored_seq(line, seq);
@@ -935,6 +979,7 @@ impl RunTrace {
                     on_stopped: self.0.on_stopped.clone(),
                     on_segment_closed: self.0.on_segment_closed.clone(),
                     runtime: tokio::runtime::Handle::try_current().ok(),
+                    masking_scope: self.masking_scope(),
                 });
                 // `get_or_try_init` runs one start at a time.
                 let again = self.0.tried.swap(true, Ordering::Relaxed);
@@ -1113,13 +1158,19 @@ impl RunTrace {
         self.written_masked(Log::Notifications, &mut entry).await
     }
 
-    /// Writes `entry`, masked by the Run's `Mask` as a kept output, as one
-    /// line of `log`.
+    /// Writes `entry`, masked by the Run's `Mask` as a kept output and stamped
+    /// with this Run's capture-time `masking_scope`, as one line of `log`.
     async fn written_masked(&self, log: Log, entry: &mut serde_json::Value) -> io::Result<()> {
         if self.is_stopped() {
             return Ok(());
         }
         self.0.mask.masks().apply_value(entry, Scope::KeptOutput);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert(
+                "masking_scope".to_owned(),
+                serde_json::Value::String(self.masking_scope().as_str().to_owned()),
+            );
+        }
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
         self.written(log, line).await
@@ -1675,8 +1726,8 @@ impl RequestLog {
         /// UTC `timestamp` so `run.timeline` merges `requests.jsonl` with
         /// `segment-*.jsonl` stably on live Runs without shifting cursors.
         #[derive(Serialize)]
-        struct Line<'l, D> {
-            data: &'l D,
+        struct Line<'l> {
+            data: &'l serde_json::value::RawValue,
             event: &'l str,
             masking_scope: TraceMaskingScope,
             seq: u64,
@@ -1686,15 +1737,23 @@ impl RequestLog {
         let seq = self.trace.next_timeline_seq();
         let timestamp = trace.clock.timestamp();
         let masking_scope = self.trace.masking_scope();
+        let raw_data = serde_json::to_vec(data)?;
+        let masked_data = trace
+            .mask
+            .masks()
+            .apply_json_line(raw_data, Scope::KeptOutput);
+        let masked_data = String::from_utf8(masked_data).map_err(|error| {
+            serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+        let raw_value = serde_json::value::RawValue::from_string(masked_data)?;
         let mut line = serde_json::to_vec(&Line {
-            data,
+            data: raw_value.as_ref(),
             event: name,
             masking_scope,
             seq,
             timestamp,
         })?;
         line.push(b'\n');
-        let line = trace.mask.masks().apply_json_line(line, Scope::KeptOutput);
         trace.work.count(Row::InterceptedEntries);
         Ok(line)
     }
@@ -1825,6 +1884,8 @@ struct Files {
     /// WARC 1.1 output writer when `warc.enabled` is true for this Run
     /// (ADRs 0105, 0122 and 0140 D9).
     warc: Option<warc::WarcOutput>,
+    /// Capture-time masking scope stamped on `run_trace.stopped` marker lines.
+    masking_scope: TraceMaskingScope,
 }
 
 /// Per-batch state accumulated while [`Files::write`] processes a drained
@@ -1866,6 +1927,7 @@ struct FilesParts<'a> {
     on_stopped: Option<OnTraceStopped>,
     on_segment_closed: Option<OnSegmentClosed>,
     runtime: Option<tokio::runtime::Handle>,
+    masking_scope: TraceMaskingScope,
 }
 
 impl Files {
@@ -1879,6 +1941,7 @@ impl Files {
             on_stopped: None,
             on_segment_closed: None,
             runtime: None,
+            masking_scope: TraceMaskingScope::Masked,
         })
     }
 
@@ -1900,6 +1963,7 @@ impl Files {
             stopped_local: false,
             segments: segments::SegmentWriter::new(),
             warc: None,
+            masking_scope: parts.masking_scope,
         }
     }
 
@@ -2195,6 +2259,7 @@ impl Files {
             "reason": &info.reason,
             "folder": &info.folder,
             "stopped_at": &info.stopped_at,
+            "masking_scope": self.masking_scope.as_str(),
         });
         if let Ok(mut bytes) = serde_json::to_vec(&marker_line) {
             bytes.push(b'\n');

@@ -2617,3 +2617,229 @@ fn ended_body_resolves_canonical_encoding_from_headers_meta_and_document_encodin
         tokio::join!(engine, connection);
     });
 }
+
+/// `PageEvents` scrubs the Session's internal loopback egress relay's
+/// `Proxy-Authorization` across scheme case/whitespace, `\n`-joined repeated
+/// headers, `Network.requestWillBeSent`, `RequestExtraInfo` arriving before
+/// `RequestWillBeSent`, and removes any pre-existing `proxy-authorization` key
+/// when all values belong to internal relays (B8).
+#[test]
+fn page_events_scrubs_internal_relay_proxy_authorization_across_order_case_whitespace_and_repeats()
+{
+    use std::sync::Arc;
+
+    use crate::egress_relay::{EgressRelay, RelayTls, RunPowers as RelayPowers};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let relay = Arc::new(
+            EgressRelay::open(
+                RelayPowers {
+                    identity: live.run.identity.clone(),
+                    trace: live.run.trace.clone(),
+                    refusals: live.run.engine.refusals(),
+                },
+                None,
+                RelayTls {
+                    authority: None,
+                    exceptions: goodfetch_engine::tls::CertificateExceptions::default(),
+                    trust: goodfetch_engine::tls::Trust::default(),
+                    client_certificates: goodfetch_engine::tls::ClientCertificates::default(),
+                    application_settings: Arc::default(),
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let ep = relay.endpoint();
+        let internal_b64 =
+            data_encoding::BASE64.encode(format!("{}:{}", ep.username, ep.password).as_bytes());
+        let external_auth = "Basic ZXh0ZXJuYWw6cGFzcw==";
+
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_relay(Arc::clone(&relay));
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+
+        let check = async {
+            let mut req_listener = events.listen(PageEventName::Request, false);
+            let mut resp_listener = events.listen(PageEventName::Response, false);
+            let mut loaded = events.listen(PageEventName::Load, false);
+
+            let batch = vec![
+                // Case A: RequestWillBeSent alone with lowercase/tabbed internal Proxy-Authorization.
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-a",
+                        "loaderId": "loader-a",
+                        "documentURL": "https://site.test/a",
+                        "request": {
+                            "url": "https://site.test/a",
+                            "method": "GET",
+                            "headers": {
+                                "Proxy-Authorization": format!("  bAsIc\t\t{internal_b64}  "),
+                                "X-Keep": "a-ok",
+                            },
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 1.0,
+                        "wallTime": 1.0,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Fetch",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                // Case B: RequestExtraInfo arrives BEFORE RequestWillBeSent with `\n`-joined
+                // internal + external Proxy-Authorization headers.
+                event(
+                    "Network.requestWillBeSentExtraInfo",
+                    json!({
+                        "requestId": "req-b",
+                        "associatedCookies": [],
+                        "headers": {
+                            "proxy-authorization": format!("basic {internal_b64}\n{external_auth}"),
+                            "X-Extra": "b-ok",
+                        },
+                        "connectTiming": { "requestTime": 2.0 },
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-b",
+                        "loaderId": "loader-b",
+                        "documentURL": "https://site.test/b",
+                        "request": {
+                            "url": "https://site.test/b",
+                            "method": "GET",
+                            "headers": { "X-Init": "1" },
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 2.0,
+                        "wallTime": 2.0,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Fetch",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                // Case C: RequestWillBeSent has an earlier Proxy-Authorization header, then
+                // RequestExtraInfo replaces it with ONLY internal relay credentials -> key removed!
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-c",
+                        "loaderId": "loader-c",
+                        "documentURL": "https://site.test/c",
+                        "request": {
+                            "url": "https://site.test/c",
+                            "method": "GET",
+                            "headers": { "Proxy-Authorization": "Basic c3RhbGU=" },
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "timestamp": 3.0,
+                        "wallTime": 3.0,
+                        "initiator": { "type": "other" },
+                        "redirectHasExtraInfo": false,
+                        "type": "Fetch",
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event(
+                    "Network.requestWillBeSentExtraInfo",
+                    json!({
+                        "requestId": "req-c",
+                        "associatedCookies": [],
+                        "headers": {
+                            "Proxy-Authorization": format!("BASIC   {internal_b64}"),
+                        },
+                        "connectTiming": { "requestTime": 3.0 },
+                    }),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-c",
+                        "loaderId": "loader-c",
+                        "timestamp": 3.1,
+                        "type": "Fetch",
+                        "response": {
+                            "url": "https://site.test/c",
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": {},
+                            "mimeType": "text/plain",
+                            "charset": "utf-8",
+                            "connectionReused": false,
+                            "connectionId": 1.0,
+                            "encodedDataLength": 10.0,
+                            "securityState": "neutral",
+                        },
+                        "hasExtraInfo": false,
+                        "frameId": replay::FRAME,
+                    }),
+                ),
+                event("Page.loadEventFired", json!({ "timestamp": 4.0 })),
+            ];
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+
+            let (reqs, _) = req_listener.taken();
+            assert_eq!(reqs.len(), 3, "{reqs:?}");
+            // Case A: internal credential stripped from RequestWillBeSent.
+            let headers_a = reqs[0]["headers"].as_object().unwrap();
+            assert!(
+                !headers_a
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("proxy-authorization")),
+                "{headers_a:?}"
+            );
+            assert_eq!(
+                headers_a.get("x-keep").or_else(|| headers_a.get("X-Keep")),
+                Some(&json!("a-ok"))
+            );
+
+            // Case B: pre-arrival RequestExtraInfo merged; internal stripped, external kept.
+            let headers_b = reqs[1]["headers"].as_object().unwrap();
+            let pa_b = headers_b
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
+                .map(|(_, v)| v.as_str().unwrap());
+            assert_eq!(pa_b, Some(external_auth), "{headers_b:?}");
+            assert!(
+                !serde_json::to_string(headers_b)
+                    .unwrap()
+                    .contains(&internal_b64),
+                "internal relay token leaked: {headers_b:?}"
+            );
+
+            // Case C: RequestExtraInfo with only internal credentials REMOVED existing key.
+            let (resps, _) = resp_listener.taken();
+            assert_eq!(resps.len(), 1, "{resps:?}");
+            let headers_c = resps[0]["request"]["headers"].as_object().unwrap();
+            assert!(
+                !headers_c
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("proxy-authorization")),
+                "stale proxy-authorization key survived internal scrubbing: {headers_c:?}"
+            );
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, relay, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}

@@ -76,10 +76,11 @@ async fn kept_trace(
     location: &str,
     context: &CallContext,
 ) -> Result<KeptTrace, CallError> {
+    context.check_authority()?;
     let failed = |error: RunError| run_error(error, context);
     // Verify capture-time masking scope proof before releasing any stored trace copy.
     let scope = if let Ok(live) = context.runs().live(run_id.clone()).await {
-        Some(live.trace.masking_scope())
+        live.trace.proven_scope()
     } else {
         let mut reader = context
             .runs()
@@ -115,6 +116,27 @@ async fn kept_trace(
     let size = kept_size(context, &file)
         .await
         .map_err(|_| no_trace_copy(run_id, location))?;
+    // Re-verify capture-time masking proof on both the Run's trace files and
+    // the kept trace archive itself before releasing any bytes (B5).
+    let verify_folder = folder.clone();
+    let verify_file = file.clone();
+    let verify_digest = digest.to_owned();
+    context
+        .engine()
+        .owner()
+        .blocking(move || {
+            crate::run_trace::verify_trace_files_masking(&verify_folder, scope, false)?;
+            crate::run_trace::verify_trace_archive_masking(&verify_file, &verify_digest, scope)
+        })
+        .await
+        .map_err(|error| {
+            trace_read_error(
+                run_id,
+                &folder,
+                error,
+                "verify capture-time masking on the kept Run trace copy",
+            )
+        })?;
     Ok(KeptTrace {
         folder,
         file,
@@ -127,6 +149,7 @@ pub(super) async fn run_trace(
     params: RunParams,
     context: CallContext,
 ) -> Result<RunTraceResult, CallError> {
+    context.check_authority()?;
     let failed = |error: RunError| run_error(error, &context);
     let folder = context
         .runs()
@@ -187,7 +210,7 @@ pub(super) async fn run_timeline(
             (
                 segments,
                 live.trace.no_trace_mark(),
-                Some(live.trace.masking_scope()),
+                live.trace.proven_scope(),
                 false,
                 Some(live.identity.folder().to_owned()),
             )
@@ -306,7 +329,7 @@ pub(super) async fn trace_step_artifact(
             let _ = live.trace.flush_segments_snapshot().await;
             (
                 Some(live.identity.folder().to_owned()),
-                Some(live.trace.masking_scope()),
+                live.trace.proven_scope(),
             )
         } else {
             (None, None)

@@ -22,8 +22,8 @@ use goodfetch_cdp::generated::input::{
     MouseButton, TouchPoint,
 };
 use goodfetch_cdp::generated::page::{
-    BringToFrontParams, ScreencastFrameAckParams, ScreencastFrameEvent, StartScreencastFormat,
-    StartScreencastParams, StopScreencastParams,
+    BringToFrontParams, ScreencastFrameAckParams, ScreencastFrameEvent, ScreencastFrameMetadata,
+    StartScreencastFormat, StartScreencastParams, StopScreencastParams,
 };
 use goodfetch_cdp::{Failure, Refusal, Subscription, SubscriptionEnd};
 use goodfetch_counted_work::Row;
@@ -77,11 +77,20 @@ pub(crate) trait ScreencastPage: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// Sensitive field bounding boxes (`Password` and `Secret`) that must be
-    /// blanked in Live view frames before forwarding to any viewer (ADRs 0031
-    /// and 0092, issue #1044).
-    fn mask_boxes_for_live_view(&self) -> Vec<ViewportBox> {
-        Vec::new()
+    /// Resolves live sensitive field bounding boxes (`Password` and tracked
+    /// `Secret` controls across main document, Shadow DOM, same-origin
+    /// iframes, and cross-origin OOPIFs) using `metadata` so Live view blanks
+    /// them before forwarding to any viewer (ADRs 0031 and 0092, issue #1044).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with a [`Diagnosis`] whenever live DOM or viewport
+    /// geometry cannot be resolved.
+    fn live_mask_boxes<'a>(
+        &'a self,
+        _metadata: &'a ScreencastFrameMetadata,
+    ) -> Watching<'a, Result<Vec<ViewportBox>, Diagnosis>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -140,8 +149,19 @@ impl ScreencastPage for PageDriver {
         })
     }
 
-    fn mask_boxes_for_live_view(&self) -> Vec<ViewportBox> {
-        PageDriver::mask_boxes_for_live_view(self)
+    fn live_mask_boxes<'a>(
+        &'a self,
+        metadata: &'a ScreencastFrameMetadata,
+    ) -> Watching<'a, Result<Vec<ViewportBox>, Diagnosis>> {
+        Box::pin(async move {
+            super::trace_capture::resolve_live_view_mask_boxes(self, metadata)
+                .await
+                .map_err(|error| {
+                    Diagnosis::new(format!(
+                        "refused to stream Live view frame: cannot resolve sensitive field geometry ({error})"
+                    ))
+                })
+        })
     }
 }
 
@@ -731,12 +751,13 @@ impl FrameSource for Screencast {
                 .taken
                 .take()
                 .expect("invariant: the frame acknowledged is still taken");
-            if capturing.latest.is_active() {
-                capturing.latest.record(Arc::from(frame.data.as_str()));
-            }
-            let live_boxes = capturing.page.mask_boxes_for_live_view();
-            let data = if live_boxes.is_empty() {
-                frame.data
+            let live_boxes = capturing
+                .page
+                .live_mask_boxes(&frame.metadata)
+                .await
+                .map_err(WatchFailure::CaptureRefused)?;
+            let blanked_bytes = if live_boxes.is_empty() {
+                None
             } else {
                 let raw = data_encoding::BASE64
                     .decode(frame.data.as_bytes())
@@ -751,9 +772,25 @@ impl FrameSource for Screencast {
                     )))
                 })?;
                 match blanked {
-                    std::borrow::Cow::Borrowed(_) => frame.data,
-                    std::borrow::Cow::Owned(bytes) => data_encoding::BASE64.encode(&bytes),
+                    std::borrow::Cow::Borrowed(_) => None,
+                    std::borrow::Cow::Owned(bytes) => Some(data_encoding::BASE64.encode(&bytes)),
                 }
+            };
+            let data = if capturing.latest.is_active() {
+                let raw_arc: Arc<str> = Arc::from(frame.data.as_str());
+                let (data, blanked_arc) = match blanked_bytes {
+                    Some(encoded) => {
+                        let blanked_arc: Arc<str> = Arc::from(encoded.as_str());
+                        (encoded, blanked_arc)
+                    }
+                    None => (frame.data, Arc::clone(&raw_arc)),
+                };
+                capturing
+                    .latest
+                    .record(raw_arc, blanked_arc, frame.metadata.clone());
+                data
+            } else {
+                blanked_bytes.unwrap_or(frame.data)
             };
             Ok(SourceFrame {
                 width: frame.metadata.device_width,

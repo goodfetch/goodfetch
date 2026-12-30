@@ -532,17 +532,53 @@ impl CdpPage {
         targets
     }
 
-    /// Reads the main page's CSS layout viewport `(width, height)` in CSS
-    /// pixels via `Page.getLayoutMetrics`.
-    pub(crate) async fn main_viewport_size(&self) -> Option<(f64, f64)> {
+    /// Lists cross-origin OOPIF child frames currently attached to the page
+    /// (excluding same-origin frames in the main session's frame tree, which
+    /// `DOMSnapshot.captureSnapshot` on the main session already includes).
+    pub(crate) async fn oopif_targets(&self) -> Vec<ChildFrameTarget> {
+        let oopif_map = self.oopif_map().await;
+        if oopif_map.is_empty() {
+            return Vec::new();
+        }
+        let mut targets = Vec::with_capacity(oopif_map.len());
+        for (session_key, info) in &oopif_map {
+            let owner_chain = build_oopif_owner_chain(session_key, &oopif_map);
+            targets.push(ChildFrameTarget {
+                session: info.child_session.clone(),
+                frame_id: info.frame_id.clone(),
+                owner_chain,
+            });
+        }
+        targets
+    }
+
+    /// Reads the main page's CSS visual viewport `(client_width, client_height,
+    /// page_x, page_y)` in CSS pixels via `Page.getLayoutMetrics`.
+    pub(crate) async fn visual_viewport_metrics(&self) -> Option<(f64, f64, f64, f64)> {
         let metrics = self
             .page
             .command(&page::GetLayoutMetricsParams {})
             .await
             .ok()?;
-        let width = f64::from(i32::try_from(metrics.css_layout_viewport.client_width).ok()?);
-        let height = f64::from(i32::try_from(metrics.css_layout_viewport.client_height).ok()?);
-        (width > 0.0 && height > 0.0).then_some((width, height))
+        let vv = metrics.css_visual_viewport;
+        if vv.client_width.is_finite()
+            && vv.client_height.is_finite()
+            && vv.page_x.is_finite()
+            && vv.page_y.is_finite()
+            && vv.client_width > 0.0
+            && vv.client_height > 0.0
+        {
+            Some((vv.client_width, vv.client_height, vv.page_x, vv.page_y))
+        } else {
+            None
+        }
+    }
+
+    /// Reads the main page's visible CSS viewport `(width, height)` in CSS
+    /// pixels via `Page.getLayoutMetrics` (accounting for `pageScaleFactor`).
+    pub(crate) async fn main_viewport_size(&self) -> Option<(f64, f64)> {
+        let (width, height, _, _) = self.visual_viewport_metrics().await?;
+        Some((width, height))
     }
 
     /// Computes the cumulative `(x, y)` viewport offset of a child frame in the

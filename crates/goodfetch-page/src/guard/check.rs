@@ -435,13 +435,18 @@ pub(crate) enum Seen {
         /// The focused target's CSS bounding box in its frame's viewport.
         #[serde(default, rename = "box")]
         box_rect: Option<ElementBox>,
+        /// All CSS client-rect boxes of the focused target (e.g., lines 1..N
+        /// of a wrapped multi-line inline `[contenteditable]`, B4).
+        #[serde(default)]
+        boxes: Vec<ElementBox>,
         /// The frame's viewport width in CSS pixels.
         #[serde(default)]
         viewport_width: f64,
         /// The frame's viewport height in CSS pixels.
         #[serde(default)]
         viewport_height: f64,
-        /// Visible `<input type="password">` boxes in the same document.
+        /// Visible `<input type="password">` boxes in the same document
+        /// (including open Shadow DOM and same-origin iframes).
         #[serde(default)]
         password_boxes: Vec<ElementBox>,
     },

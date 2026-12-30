@@ -237,6 +237,7 @@ UNREGISTERED_RESTRICTED_SETTING_KEYS: frozenset[str] = frozenset(
         "timeout.hello",
         "tls.accept_invalid_certs",
         "tls.trusted_cas",
+        "trace.mask_typed_input",
         "usage.ledger_read_interval",
         "usage.thresholds",
         "version.age_notice",

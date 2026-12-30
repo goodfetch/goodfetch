@@ -1028,10 +1028,11 @@ pub(crate) async fn act(
     let total = request.window.duration;
     let progress = request.window.progress.clone();
     let dispatched = AtomicBool::new(false);
+    let saw_password = AtomicBool::new(false);
     let outcome: Result<Acted, CallError> = async {
         let (acted, settle) = tokio::select! {
             biased;
-            acted = Box::pin(attempt(&counted_page, request, clock, &dispatched)) => acted?,
+            acted = Box::pin(attempt(&counted_page, request, clock, &dispatched, &saw_password)) => acted?,
             () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
                 return if dispatched.load(Ordering::Acquire) {
                     Err(uncertain_at(
@@ -1087,6 +1088,7 @@ pub(crate) async fn act(
             started,
             operation,
             trace_preview,
+            saw_password.load(Ordering::Acquire),
             &outcome,
         ))
         .await;
@@ -1119,6 +1121,7 @@ impl ActionTracePreview {
     fn message(
         self,
         outcome: &Result<Acted, CallError>,
+        saw_password: bool,
         stage: &crate::cdp::TraceCaptureStage,
     ) -> Option<String> {
         let redaction_on = stage.redaction() == goodfetch_engine::mask::Redaction::On;
@@ -1126,11 +1129,17 @@ impl ActionTracePreview {
             Self::None => None,
             Self::SecretPlaceholder(name) => Some(format!("%{name}%")),
             Self::Typed(value) => {
-                let password_filled = outcome.as_ref().is_ok_and(|acted| acted.password_filled);
+                let password_filled =
+                    saw_password || outcome.as_ref().is_ok_and(|acted| acted.password_filled);
                 if redaction_on && password_filled {
                     Some("%password%".to_owned())
                 } else if redaction_on && stage.mask_typed_input() {
                     Some("%typed_input%".to_owned())
+                } else if redaction_on && outcome.is_err() {
+                    // A failed fill/press_sequentially may have failed before
+                    // `check.js` proved the target was not `<input type="password">`
+                    // (B4): fail closed instead of recording raw text.
+                    None
                 } else {
                     Some(value)
                 }
@@ -1144,7 +1153,7 @@ impl ActionTracePreview {
 /// outcomes so the caller gets its error at the deadline (ADR 0080).
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper recording action timing, preview, and outcome into Timeline"
+    reason = "internal helper recording action timing, preview, password flag, and outcome into Timeline"
 )]
 async fn record_action_trace(
     trace: TraceAction<'_>,
@@ -1154,6 +1163,7 @@ async fn record_action_trace(
     started: Option<Instant>,
     operation: &str,
     preview: Option<ActionTracePreview>,
+    saw_password: bool,
     outcome: &Result<Acted, CallError>,
 ) {
     let completed_at = clock.now();
@@ -1173,7 +1183,7 @@ async fn record_action_trace(
             )
         }
     };
-    let message = preview.and_then(|p| p.message(outcome, trace.stage));
+    let message = preview.and_then(|p| p.message(outcome, saw_password, trace.stage));
     trace
         .stage
         .record_action(
@@ -1205,6 +1215,7 @@ async fn attempt(
     request: Request<'_>,
     clock: &Clock,
     dispatched: &AtomicBool,
+    saw_password: &AtomicBool,
 ) -> Result<(Acted, Option<PendingSettle>), CallError> {
     let left = request.window.left();
     let progress = request.window.progress.clone();
@@ -1594,10 +1605,14 @@ async fn attempt(
                 password,
                 ref frame_url,
                 box_rect,
+                ref boxes,
                 viewport_width,
                 viewport_height,
                 ref password_boxes,
             } => {
+                if password {
+                    saw_password.store(true, Ordering::Release);
+                }
                 // Record sensitive boxes BEFORE dispatching the first keystroke
                 // so the very first screencast or trace frame blanks them.
                 record_focused_mask_boxes(
@@ -1605,10 +1620,26 @@ async fn attempt(
                     &request.action,
                     password,
                     box_rect,
+                    boxes,
                     viewport_width,
                     viewport_height,
                     password_boxes,
                 );
+                // For Secret fills, resolve the target element's `backendNodeId`
+                // before typing so live `DOMSnapshot` queries track its bounds
+                // across scroll, resize, reflow, and SPA updates (B4).
+                if matches!(
+                    request.action,
+                    Action::FillSecret(_) | Action::PressSequentiallySecret { .. }
+                ) {
+                    if let Some((session_id, backend_node_id)) =
+                        turn.focused_target_backend_node_id().await
+                    {
+                        page.record_secret_node(session_id, backend_node_id);
+                    } else {
+                        page.mark_unresolved_secret_box();
+                    }
+                }
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
                     return Err(tracker.deadline_error(&request, last, budget.spent()));
@@ -1928,11 +1959,16 @@ struct PointerTarget {
 
 /// Records sensitive bounding boxes observed during `check.js` onto `page`
 /// before any character is typed (ADRs 0031 and 0092, issue #1044).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps check.js geometry fields into PageDriver mask state"
+)]
 fn record_focused_mask_boxes(
     page: &PageDriver,
     action: &Action,
     password: bool,
     box_rect: Option<check::ElementBox>,
+    boxes: &[check::ElementBox],
     viewport_width: f64,
     viewport_height: f64,
     password_boxes: &[check::ElementBox],
@@ -1951,21 +1987,25 @@ fn record_focused_mask_boxes(
             crate::cdp::driver::MaskedFieldKind::Password,
         );
     }
-    if let Some(rect) = box_rect {
-        let kind = if password {
-            Some(crate::cdp::driver::MaskedFieldKind::Password)
-        } else {
-            match action {
-                Action::FillSecret(_) | Action::PressSequentiallySecret { .. } => {
-                    Some(crate::cdp::driver::MaskedFieldKind::Secret)
-                }
-                Action::Fill(_) | Action::PressSequentially { .. } => {
-                    Some(crate::cdp::driver::MaskedFieldKind::TypedInput)
-                }
-                _ => None,
+    let kind = if password {
+        Some(crate::cdp::driver::MaskedFieldKind::Password)
+    } else {
+        match action {
+            Action::FillSecret(_) | Action::PressSequentiallySecret { .. } => {
+                Some(crate::cdp::driver::MaskedFieldKind::Secret)
             }
-        };
-        if let Some(kind) = kind {
+            Action::Fill(_) | Action::PressSequentially { .. } => {
+                Some(crate::cdp::driver::MaskedFieldKind::TypedInput)
+            }
+            _ => None,
+        }
+    };
+    if let Some(kind) = kind {
+        if !boxes.is_empty() {
+            for &rect in boxes {
+                page.record_mask_box(to_viewport(rect), kind);
+            }
+        } else if let Some(rect) = box_rect {
             page.record_mask_box(to_viewport(rect), kind);
         }
     }

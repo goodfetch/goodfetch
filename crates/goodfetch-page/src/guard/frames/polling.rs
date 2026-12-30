@@ -360,24 +360,17 @@ pub(in crate::guard) async fn check_action<A: Serialize + Sync>(
             ref mut anchor,
             ..
         } => {
-            let Some(offset) = budget
-                .run_before_deadline(cdp.child_frame_offset(&target.owner_chain))
-                .await
-            else {
-                return Ok(CheckOutcome::TimedOut);
-            };
-            let Some((ox, oy)) = offset else {
-                let _ = budget
-                    .run_before_deadline(sleep_window(clock, progress, RECHECK.min(remaining)))
-                    .await;
-                return Ok(CheckOutcome::Seen(Seen::waiting(
-                    Step::Visible,
-                    "the frame's owner element is not visible",
-                )));
-            };
-            let Some(main_viewport) = budget.run_before_deadline(cdp.main_viewport_size()).await
-            else {
-                return Ok(CheckOutcome::TimedOut);
+            let ((ox, oy), main_viewport) = match resolve_child_offset_and_viewport(
+                &cdp,
+                &target.owner_chain,
+                budget,
+                timing,
+                false,
+            )
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(wait) => return Ok(wait.into_outcome()),
             };
             *anchor = Some(visible_frame_center(
                 (ox, oy),
@@ -391,39 +384,113 @@ pub(in crate::guard) async fn check_action<A: Serialize + Sync>(
         }
         Seen::Focused {
             ref mut box_rect,
+            ref mut boxes,
             ref mut viewport_width,
             ref mut viewport_height,
             ref mut password_boxes,
             ..
-        } => {
-            if let Some(Some((ox, oy))) = budget
-                .run_before_deadline(cdp.child_frame_offset(&target.owner_chain))
-                .await
+        } if box_rect.is_some() || !boxes.is_empty() || !password_boxes.is_empty() => {
+            // Fail closed when child-frame offset or main visual viewport
+            // cannot be resolved (B4): never leave iframe-local coordinates or
+            // synthesize a corrupted viewport size (`+= ox` / `+= oy`).
+            let ((ox, oy), main_viewport) = match resolve_child_offset_and_viewport(
+                &cdp,
+                &target.owner_chain,
+                budget,
+                timing,
+                true,
+            )
+            .await
             {
-                if let Some(rect) = box_rect.as_mut() {
-                    rect.x += ox;
-                    rect.y += oy;
-                }
-                for pw in password_boxes.iter_mut() {
-                    pw.x += ox;
-                    pw.y += oy;
-                }
-                if let Some(Some((mw, mh))) =
-                    budget.run_before_deadline(cdp.main_viewport_size()).await
-                {
-                    *viewport_width = mw;
-                    *viewport_height = mh;
-                } else {
-                    *viewport_width += ox;
-                    *viewport_height += oy;
-                }
+                Ok(resolved) => resolved,
+                Err(wait) => return Ok(wait.into_outcome()),
+            };
+            let (mw, mh) = main_viewport
+                .expect("invariant: require_viewport=true guarantees main_viewport is Some");
+            if let Some(rect) = box_rect.as_mut() {
+                rect.x += ox;
+                rect.y += oy;
             }
+            for rect in boxes.iter_mut() {
+                rect.x += ox;
+                rect.y += oy;
+            }
+            for pw in password_boxes.iter_mut() {
+                pw.x += ox;
+                pw.y += oy;
+            }
+            *viewport_width = mw;
+            *viewport_height = mh;
         }
         _ => {}
     }
 
     turn.focus_child_frame(target.session, target.frame_id, frame_ctx);
     Ok(CheckOutcome::Seen(seen))
+}
+
+/// Compact error outcome when child-frame offset or viewport resolution did
+/// not complete yet.
+#[derive(Clone, Copy)]
+enum ChildOffsetWait {
+    TimedOut,
+    OwnerNotVisible,
+    ViewportUnresolved,
+}
+
+impl ChildOffsetWait {
+    fn into_outcome(self) -> CheckOutcome {
+        match self {
+            Self::TimedOut => CheckOutcome::TimedOut,
+            Self::OwnerNotVisible => CheckOutcome::Seen(Seen::waiting(
+                Step::Visible,
+                "the frame's owner element is not visible",
+            )),
+            Self::ViewportUnresolved => CheckOutcome::Seen(Seen::waiting(
+                Step::Visible,
+                "the main viewport size could not be resolved",
+            )),
+        }
+    }
+}
+
+/// Resolves a child frame's `(ox, oy)` viewport offset and optional main visual
+/// viewport size within `budget`, failing closed when `require_viewport` is
+/// set and either value cannot be obtained.
+async fn resolve_child_offset_and_viewport(
+    cdp: &CdpPage,
+    owner_chain: &[(crate::cdp::TargetSession, String)],
+    budget: &mut ActionBudget,
+    timing: CheckTiming<'_>,
+    require_viewport: bool,
+) -> Result<((f64, f64), Option<(f64, f64)>), ChildOffsetWait> {
+    let CheckTiming {
+        clock,
+        progress,
+        remaining,
+    } = timing;
+    let Some(offset) = budget
+        .run_before_deadline(cdp.child_frame_offset(owner_chain))
+        .await
+    else {
+        return Err(ChildOffsetWait::TimedOut);
+    };
+    let Some((ox, oy)) = offset else {
+        let _ = budget
+            .run_before_deadline(sleep_window(clock, progress, RECHECK.min(remaining)))
+            .await;
+        return Err(ChildOffsetWait::OwnerNotVisible);
+    };
+    let Some(main_viewport) = budget.run_before_deadline(cdp.main_viewport_size()).await else {
+        return Err(ChildOffsetWait::TimedOut);
+    };
+    if require_viewport && main_viewport.is_none() {
+        let _ = budget
+            .run_before_deadline(sleep_window(clock, progress, RECHECK.min(remaining)))
+            .await;
+        return Err(ChildOffsetWait::ViewportUnresolved);
+    }
+    Ok(((ox, oy), main_viewport))
 }
 
 /// Frame-scoped implementation of `guard::wait` (`locator.wait_for` and

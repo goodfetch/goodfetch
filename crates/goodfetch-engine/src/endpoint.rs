@@ -82,6 +82,32 @@ pub fn same_token(given: &str, expected: &str) -> bool {
     bool::from(std::hint::black_box(diff).ct_eq(&0))
 }
 
+/// Whether `given` carries the same HTTP `Basic` authorization credential as
+/// `expected_basic` (`"Basic <base64>"`), normalizing scheme case
+/// (`basic`/`Basic`/`BASIC`) and arbitrary ASCII whitespace around the scheme
+/// and base64 token (RFC 9110 §11.1, issue #1044 B8) while comparing the
+/// base64 token in constant time.
+#[must_use]
+pub fn same_basic_authorization(given: &str, expected_basic: &str) -> bool {
+    let Some((exp_scheme, exp_rest)) = expected_basic
+        .trim_ascii()
+        .split_once(|c: char| c.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    if !exp_scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let exp_token = exp_rest.trim_ascii();
+    let Some((scheme, rest)) = given
+        .trim_ascii()
+        .split_once(|c: char| c.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("basic") && same_token(rest.trim_ascii(), exp_token)
+}
+
 /// The names a listener is reached at, as `host:port`, or `host` for a
 /// default port: a request's `Host` names one of them, and its `Origin`
 /// one of them over `http`, or over `https` on a Connection the listener

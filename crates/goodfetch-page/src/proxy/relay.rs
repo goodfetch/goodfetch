@@ -55,7 +55,7 @@ use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::endpoint::{Refusals, new_token, same_token};
+use goodfetch_engine::endpoint::{Refusals, new_token, same_basic_authorization, same_token};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -272,9 +272,9 @@ impl Relay {
     }
 
     /// Whether `header_value` is this loopback proxy relay's own
-    /// `Proxy-Authorization` credential.
+    /// `Proxy-Authorization` credential (normalizing scheme case and whitespace).
     pub(crate) fn is_own_proxy_authorization(&self, header_value: &str) -> bool {
-        same_token(header_value.trim(), &self.upstream.client)
+        same_basic_authorization(header_value, &self.upstream.client)
     }
 
     /// Whether the proxy refused the Session's credentials on the latest

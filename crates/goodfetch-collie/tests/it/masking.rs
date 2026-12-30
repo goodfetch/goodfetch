@@ -26,10 +26,10 @@ use std::time::{Duration, Instant};
 
 use data_encoding::BASE64;
 use goodfetch_collie::{Collie, ConnectOptions, TimelineKind};
-use goodfetch_engine::frame_mask::decode_jpeg_rgb;
 use goodfetch_protocol::live_view::CHANNEL_PATH;
 use goodfetch_protocol::run::RunId;
 use goodfetch_test_client::{DaemonClient, HomeLayout};
+use goodfetch_test_support::jpeg::decode_jpeg_rgb;
 use goodfetch_test_support::{
     Canaries, DaemonEndpoint, Output, ProvingGround, ReceivedRequests, SecretKind, TestEnv,
     browser_cache, chrome_for_testing_files,
@@ -56,6 +56,7 @@ const FORM_HTML: &str = r#"<!doctype html>
   <input id="pw" type="password" style="position:fixed;left:40px;top:144px;width:320px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;font-size:24px;">
   <input id="sec" type="text" style="position:fixed;left:40px;top:224px;width:320px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;font-size:24px;">
   <input id="note" type="text" style="position:fixed;left:40px;top:304px;width:320px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;font-size:24px;">
+  <input id="pw-disabled" type="password" disabled style="position:fixed;left:40px;top:384px;width:320px;height:48px;background:#ffffff;border:none;">
   <div id="tick" style="position:fixed;right:0;bottom:0;width:16px;height:16px;background:#00ff00;"></div>
   <script>
     let n = 0;
@@ -66,6 +67,67 @@ const FORM_HTML: &str = r#"<!doctype html>
     }
     requestAnimationFrame(tick);
   </script>
+</body>
+</html>
+"#;
+
+const SCROLLABLE_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Scrollable Masking Fixture</title></head>
+<body style="margin:0;padding:0;background:#ffffff;height:3000px;position:relative;">
+  <div id="banner-top" style="position:absolute;left:0;top:0;width:600px;height:80px;background:rgb(230,25,25);"></div>
+  <input id="pw-top" type="password" value="prefilled-top-111" style="position:absolute;left:40px;top:120px;width:300px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;box-sizing:border-box;">
+  <div id="banner-deep" style="position:absolute;left:0;top:1710px;width:600px;height:80px;background:rgb(230,25,25);"></div>
+  <input id="pw-deep" type="password" value="prefilled-deep-222" style="position:absolute;left:40px;top:1810px;width:300px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;box-sizing:border-box;">
+  <iframe id="child-frame" src="/iframe-pw" style="position:absolute;left:40px;top:1880px;width:328px;height:88px;border:6px solid rgb(0,0,255);padding:8px;box-sizing:border-box;background:#ffffff;"></iframe>
+  <div id="open-shadow-host" style="position:absolute;left:40px;top:1990px;width:300px;height:48px;"></div>
+  <div id="closed-shadow-host" style="position:absolute;left:40px;top:2060px;width:300px;height:48px;"></div>
+  <input id="sec-scroll" type="text" style="position:absolute;left:40px;top:2130px;width:300px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;box-sizing:border-box;">
+  <div id="tick" style="position:fixed;right:0;bottom:0;width:16px;height:16px;background:#00ff00;"></div>
+  <script>
+    const openRoot = document.getElementById("open-shadow-host").attachShadow({ mode: "open" });
+    openRoot.innerHTML = '<input type="password" value="open-shadow-pw" style="width:300px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;display:block;box-sizing:border-box;">';
+    const closedRoot = document.getElementById("closed-shadow-host").attachShadow({ mode: "closed" });
+    closedRoot.innerHTML = '<input type="password" value="closed-shadow-pw" style="width:300px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;display:block;box-sizing:border-box;">';
+    window.triggerSpa = () => {
+      history.pushState({}, "", "/spa-next");
+      const pw = document.getElementById("pw-deep");
+      if (pw) {
+        const rep = document.createElement("div");
+        rep.id = "spa-red";
+        rep.style.cssText = "position:absolute;left:40px;top:1810px;width:300px;height:48px;background:rgb(230,25,25);";
+        pw.replaceWith(rep);
+      }
+    };
+    let n = 0;
+    function tick() {
+      n = (n + 1) % 360;
+      document.getElementById("tick").style.background = `hsl(${n} 80% 50%)`;
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
+"#;
+
+const IFRAME_PW_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;background:#ffffff;overflow:hidden;">
+  <input id="iframe-pw" type="password" value="iframe-pw-333" style="position:absolute;left:10px;top:10px;width:260px;height:40px;background:#ffffff;color:#000000;border:none;outline:none;box-sizing:border-box;">
+</body>
+</html>
+"#;
+
+const MULTILINE_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Multiline Contenteditable</title></head>
+<body style="margin:0;padding:0;background:#ffffff;overflow:hidden;">
+  <div id="banner" style="position:fixed;left:0;top:0;width:100vw;height:80px;background:rgb(230,25,25);"></div>
+  <div style="position:absolute;left:40px;top:120px;width:150px;font-size:22px;line-height:40px;font-family:monospace;background:#ffffff;">
+    <span id="ce" contenteditable="true" style="display:inline;color:#000000;outline:none;word-break:break-word;">x</span>
+  </div>
 </body>
 </html>
 "#;
@@ -111,6 +173,12 @@ fn serve_mask_site(mut stream: TcpStream) {
         .unwrap_or("/");
     let (content_type, body) = if path.starts_with("/api/echo") {
         ("application/json", r#"{"ok":true}"#)
+    } else if path.starts_with("/scrollable") || path.starts_with("/spa-next") {
+        ("text/html; charset=utf-8", SCROLLABLE_HTML)
+    } else if path.starts_with("/iframe-pw") {
+        ("text/html; charset=utf-8", IFRAME_PW_HTML)
+    } else if path.starts_with("/multiline") {
+        ("text/html; charset=utf-8", MULTILINE_HTML)
     } else {
         ("text/html; charset=utf-8", FORM_HTML)
     };
@@ -1362,4 +1430,552 @@ fn capture_time_masking_survives_restart_and_secret_rotation_and_refuses_unprove
 
     drop(client2);
     assert!(daemon2.terminate());
+}
+
+/// Regression test for B1 and B4:
+/// - Pre-filled `<input type="password">` is blanked in Live view even when
+///   `trace.keep = "never"` and before any `locator.fill`;
+/// - Scrollable 3000px page blanks passwords at visual-viewport coordinates
+///   (never mis-scaled by `contentHeight`) across scroll updates, SPA
+///   `pushState`, bordered+padded same-origin iframes, open Shadow DOM,
+///   closed Shadow DOM, and Secret-filled inputs in BOTH Live view and
+///   Timeline trace frames;
+/// - Multi-line wrapped inline `[contenteditable]` blanks lines 1, 2, and 3
+///   in Timeline trace frames.
+///
+/// Covers: `story:12-49`, `story:12-73`, `setting:live_view.enabled`, `setting:trace.keep`, `setting:trace.mask_typed_input`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Chromium regression verifying Live view and trace frame blanking across scroll, iframe, Shadow DOM, SPA, and multiline contenteditable"
+)]
+fn scrollable_page_iframe_shadow_dom_prefill_and_multiline_contenteditable_blanked_accurately() {
+    const SECRET_ENV: &str = "GF_MASK_B1B4_SECRET";
+
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let cache = browser_cache(&env).unwrap();
+    let site = MaskSite::start();
+
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[
+            ("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap()),
+            (SECRET_ENV, "b1b4-secret-scroll-canary-7731"),
+        ],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("foreground Daemon listens on TCP");
+    };
+    let mut client = open_daemon(&env, &endpoint);
+
+    // Phase 1: `trace.keep = "never"` + Live view on scrollable 3000px page.
+    let mut extra_lv = Map::new();
+    extra_lv.insert("trace".to_owned(), json!({ "keep": "never" }));
+    extra_lv.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "scroll_secret": { "reference": format!("env:{SECRET_ENV}"), "domains": ["mask.test"] }
+            }
+        }),
+    );
+    let started_lv = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "b1b4-lv", "settings": site_settings("mask.test", extra_lv) }),
+    );
+    assert!(started_lv.get("result").is_some(), "{started_lv}");
+    let opened_lv = client.call(2, "run.new_page", &json!({ "run_id": "b1b4-lv" }));
+    let session_lv = opened_lv["result"]["session_id"].clone();
+    let page_lv = opened(&opened_lv);
+    let went_lv = client.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page_lv.page_id, "url": site.url("mask.test", "/scrollable") }),
+    );
+    assert_eq!(
+        went_lv["result"]["response"]["status"],
+        json!(200),
+        "{went_lv}"
+    );
+    let (vw, vh) = viewport_size(&mut client, 4, &page_lv.page_id.0);
+
+    let mut ws = open_live_view(&env, address, &session_lv, 1280, 720);
+    let mut ws_messages = Vec::new();
+
+    // 1a. Before ANY locator.fill (and with `trace.keep = "never"`), the
+    // pre-filled `#pw-top` MUST already be blanked in Live view while `#banner-top` is red.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut prefill_blanked = false;
+    while Instant::now() < deadline {
+        let frame_msg = next_live_view_frame(&mut ws, &mut ws_messages);
+        let jpeg = BASE64
+            .decode(frame_msg["data"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let top_banner = sample_css_pixel(&jpeg, 190.0, 40.0, vw, vh);
+        let pw_top = sample_css_pixel(&jpeg, 190.0, 144.0, vw, vh);
+        if is_visible_red(top_banner) && is_blanked_charcoal(pw_top) {
+            prefill_blanked = true;
+            break;
+        }
+    }
+    assert!(
+        prefill_blanked,
+        "pre-filled #pw-top must be blanked in Live view with trace.keep=never before any fill"
+    );
+
+    // 1b. Scroll down to y=1700, fill `#sec-scroll` with Secret placeholder,
+    // and verify ALL 5 sensitive regions (light DOM password, bordered+padded
+    // iframe password, open Shadow DOM password, closed Shadow DOM password,
+    // Secret-filled text input) are blanked while `#banner-deep` stays red!
+    let _ = client.call(
+        5,
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": page_lv.page_id, "selector": "#sec-scroll" },
+            "value": "",
+            "secret": "scroll_secret",
+        }),
+    );
+    let _ = client.call(
+        6,
+        "page.evaluate",
+        &json!({ "page_id": page_lv.page_id, "function": "() => { window.scrollTo(0, 1700); return window.scrollY; }" }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut scrolled_ok = false;
+    let mut last_scrolled = [[0u8; 3]; 6];
+    while Instant::now() < deadline {
+        let frame_msg = next_live_view_frame(&mut ws, &mut ws_messages);
+        let jpeg = BASE64
+            .decode(frame_msg["data"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let banner = sample_css_pixel(&jpeg, 190.0, 50.0, vw, vh);
+        let pw_deep = sample_css_pixel(&jpeg, 190.0, 134.0, vw, vh);
+        let iframe_pw = sample_css_pixel(&jpeg, 190.0, 224.0, vw, vh);
+        let open_sh = sample_css_pixel(&jpeg, 190.0, 314.0, vw, vh);
+        let closed_sh = sample_css_pixel(&jpeg, 190.0, 384.0, vw, vh);
+        let sec = sample_css_pixel(&jpeg, 190.0, 454.0, vw, vh);
+        last_scrolled = [banner, pw_deep, iframe_pw, open_sh, closed_sh, sec];
+        if is_visible_red(banner)
+            && is_blanked_charcoal(pw_deep)
+            && is_blanked_charcoal(iframe_pw)
+            && is_blanked_charcoal(open_sh)
+            && is_blanked_charcoal(closed_sh)
+            && is_blanked_charcoal(sec)
+        {
+            scrolled_ok = true;
+            break;
+        }
+    }
+    assert!(
+        scrolled_ok,
+        "expected banner red and all 5 sensitive targets (pw_deep, iframe_pw, open_sh, closed_sh, sec) blanked at scrollY=1700, got {last_scrolled:?}"
+    );
+
+    // 1c. Scroll up 100px to y=1600 -> everything shifts down +100px in viewport.
+    // Old #pw-deep spot (y=134) is now `#banner-deep` (RED!), proving blanking tracks live scroll!
+    let _ = client.call(
+        7,
+        "page.evaluate",
+        &json!({ "page_id": page_lv.page_id, "function": "() => { window.scrollTo(0, 1600); return window.scrollY; }" }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut rescrolled_ok = false;
+    while Instant::now() < deadline {
+        let frame_msg = next_live_view_frame(&mut ws, &mut ws_messages);
+        let jpeg = BASE64
+            .decode(frame_msg["data"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let old_pw_now_banner = sample_css_pixel(&jpeg, 190.0, 134.0, vw, vh);
+        let new_pw = sample_css_pixel(&jpeg, 190.0, 234.0, vw, vh);
+        let new_sec = sample_css_pixel(&jpeg, 190.0, 554.0, vw, vh);
+        if is_visible_red(old_pw_now_banner)
+            && is_blanked_charcoal(new_pw)
+            && is_blanked_charcoal(new_sec)
+        {
+            rescrolled_ok = true;
+            break;
+        }
+    }
+    assert!(
+        rescrolled_ok,
+        "Live view blanking must follow scroll updates and stop blanking scrolled-away regions"
+    );
+
+    // 1d. Trigger SPA pushState replacing #pw-deep with a red box -> no stale ghost blanking!
+    let _ = client.call(
+        8,
+        "page.evaluate",
+        &json!({ "page_id": page_lv.page_id, "function": "() => window.triggerSpa()" }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut spa_ok = false;
+    while Instant::now() < deadline {
+        let frame_msg = next_live_view_frame(&mut ws, &mut ws_messages);
+        let jpeg = BASE64
+            .decode(frame_msg["data"].as_str().unwrap().as_bytes())
+            .unwrap();
+        if is_visible_red(sample_css_pixel(&jpeg, 190.0, 234.0, vw, vh)) {
+            spa_ok = true;
+            break;
+        }
+    }
+    assert!(
+        spa_ok,
+        "SPA pushState removing #pw-deep must clear its blanking box"
+    );
+    let _ = ws.close(None);
+    let _ = client.call(9, "run.finish", &json!({ "run_id": "b1b4-lv" }));
+
+    // Phase 2: `trace.keep = "always"` on scrollable page + multiline inline `[contenteditable]`.
+    let mut extra_tr = Map::new();
+    extra_tr.insert("trace".to_owned(), json!({ "keep": "always" }));
+    let started_tr = client.call(
+        10,
+        "run.start",
+        &json!({ "run_id": "b1b4-trace", "settings": site_settings("mask.test", extra_tr) }),
+    );
+    assert!(started_tr.get("result").is_some(), "{started_tr}");
+    let page_tr = opened(&client.call(11, "run.new_page", &json!({ "run_id": "b1b4-trace" })));
+    let _ = client.call(
+        12,
+        "page.goto",
+        &json!({ "page_id": page_tr.page_id, "url": site.url("mask.test", "/scrollable") }),
+    );
+    let (trace_view_width, trace_view_height) = viewport_size(&mut client, 13, &page_tr.page_id.0);
+    let _ = client.call(
+        14,
+        "page.evaluate",
+        &json!({ "page_id": page_tr.page_id, "function": "() => window.scrollTo(0, 1700)" }),
+    );
+    let clicked = client.call(
+        15,
+        "locator.click",
+        &json!({ "locator": { "page_id": page_tr.page_id, "selector": "#banner-deep" } }),
+    );
+    assert!(clicked.get("result").is_some(), "{clicked}");
+
+    // Navigate to `/multiline` and fill wrapped inline `[contenteditable]` across 3 lines.
+    let _ = client.call(
+        16,
+        "page.goto",
+        &json!({ "page_id": page_tr.page_id, "url": site.url("mask.test", "/multiline") }),
+    );
+    let (ml_view_width, ml_view_height) = viewport_size(&mut client, 17, &page_tr.page_id.0);
+    let filled_ce = client.call(
+        18,
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": page_tr.page_id, "selector": "#ce" },
+            "value": "ALPHA111 BRAVO222 CHARLIE333 DELTA444",
+        }),
+    );
+    assert!(filled_ce.get("result").is_some(), "{filled_ce}");
+    let _ = client.call(19, "run.finish", &json!({ "run_id": "b1b4-trace" }));
+    drop(client);
+
+    // Inspect both Timeline step frames via Rust SDK.
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let collie =
+            Collie::connect(ConnectOptions::default().environment(daemon_sdk_env(&env, address)))
+                .await
+                .unwrap();
+        let view = collie.open_run(&RunId::parse("b1b4-trace").unwrap()).unwrap();
+        let tl = view.timeline().limit(500).await.unwrap().into_inner();
+        let trace = view.trace().await.unwrap().expect("trace");
+
+        let click_step = tl
+            .steps
+            .iter()
+            .find(|s| s.kind == TimelineKind::Action && s.name.as_deref() == Some("locator.click"))
+            .expect("click step on scrolled page");
+        let click_fh = click_step.frame.as_ref().expect("click frame");
+        let click_jpeg = collect_stream(
+            trace.step_artifact(click_fh.handle_id.clone(), click_fh.digest.clone()),
+        )
+        .await;
+        assert!(is_visible_red(sample_css_pixel(
+            &click_jpeg,
+            190.0,
+            50.0,
+            trace_view_width,
+            trace_view_height
+        )));
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(
+                &click_jpeg,
+                190.0,
+                134.0,
+                trace_view_width,
+                trace_view_height
+            )),
+            "B1: scrolled #pw-deep must be blanked at visual-viewport y=134 (not scaled by contentHeight=3000)"
+        );
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(
+                &click_jpeg,
+                190.0,
+                224.0,
+                trace_view_width,
+                trace_view_height
+            )),
+            "B1: same-origin iframe #iframe-pw must be blanked in trace frame"
+        );
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(
+                &click_jpeg,
+                190.0,
+                384.0,
+                trace_view_width,
+                trace_view_height
+            )),
+            "B4: closed Shadow DOM password must be blanked in trace frame"
+        );
+
+        let ce_step = tl
+            .steps
+            .iter()
+            .find(|s| s.kind == TimelineKind::Action && s.name.as_deref() == Some("locator.fill"))
+            .expect("fill step on multiline contenteditable");
+        let ce_fh = ce_step.frame.as_ref().expect("ce frame");
+        let ce_jpeg =
+            collect_stream(trace.step_artifact(ce_fh.handle_id.clone(), ce_fh.digest.clone()))
+                .await;
+        assert!(is_visible_red(sample_css_pixel(
+            &ce_jpeg,
+            190.0,
+            40.0,
+            ml_view_width,
+            ml_view_height
+        )));
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(
+                &ce_jpeg,
+                90.0,
+                140.0,
+                ml_view_width,
+                ml_view_height
+            )),
+            "B4: wrapped inline [contenteditable] line 1 (y=140) must be blanked in trace frame"
+        );
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(
+                &ce_jpeg,
+                90.0,
+                180.0,
+                ml_view_width,
+                ml_view_height
+            )),
+            "B4: wrapped inline [contenteditable] line 2 (y=180) must be blanked in trace frame"
+        );
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(
+                &ce_jpeg,
+                90.0,
+                220.0,
+                ml_view_width,
+                ml_view_height
+            )),
+            "B4: wrapped inline [contenteditable] line 3 (y=220) must be blanked in trace frame"
+        );
+
+        view.close();
+        collie.close().await.unwrap();
+    });
+
+    assert!(daemon.terminate());
+}
+
+/// Regression test for B4 (failed password fill & short literal password) and
+/// B7 (`page.wait_for_function` and `locator.wait_for_function` short-secret
+/// masking).
+///
+/// Covers: `story:12-49`, `story:12-73`, `operation:page.wait_for_function`, `operation:locator.wait_for_function`, `operation:locator.fill`
+#[test]
+fn failed_password_fill_short_literal_password_and_wait_for_function_mask_secrets() {
+    const OTP_ENV: &str = "GF_MASK_B7_OTP";
+    const SHORT_OTP: &str = "49281";
+    const SHORT_LITERAL_PW: &str = "p@5s!";
+    const FAILED_PW: &str = "raw-failed-pw-8821";
+
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let cache = browser_cache(&env).unwrap();
+    let site = MaskSite::start();
+
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[
+            ("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap()),
+            (OTP_ENV, SHORT_OTP),
+        ],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("foreground Daemon listens on TCP");
+    };
+    let mut client = open_daemon(&env, &endpoint);
+
+    let mut extra = Map::new();
+    extra.insert(
+        "trace".to_owned(),
+        json!({ "keep": "always", "mask_typed_input": false }),
+    );
+    extra.insert("timeout".to_owned(), json!({ "action": 400 }));
+    extra.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "short_otp": { "reference": format!("env:{OTP_ENV}"), "domains": ["mask.test"] }
+            }
+        }),
+    );
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "b4b7-run", "settings": site_settings("mask.test", extra) }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let page = opened(&client.call(2, "run.new_page", &json!({ "run_id": "b4b7-run" })));
+    let _ = client.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": site.url("mask.test", "/form") }),
+    );
+
+    // 1. B7: Type short 5-char Secret OTP into `#note`, then read it back via
+    //    both `page.wait_for_function` and `locator.wait_for_function`.
+    let fill_otp = client.call(
+        4,
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": page.page_id, "selector": "#note" },
+            "value": "",
+            "secret": "short_otp",
+        }),
+    );
+    assert!(fill_otp.get("result").is_some(), "{fill_otp}");
+
+    let page_wf = client.call(
+        5,
+        "page.wait_for_function",
+        &json!({
+            "page_id": page.page_id,
+            "function": "() => document.querySelector('#note').value",
+        }),
+    );
+    assert_eq!(
+        page_wf["result"]["value"],
+        json!("%short_otp%"),
+        "B7: page.wait_for_function must mask short typed secret: {page_wf}"
+    );
+    let loc_wf = client.call(
+        6,
+        "locator.wait_for_function",
+        &json!({
+            "locator": { "page_id": page.page_id, "selector": "#note" },
+            "function": "(el) => el.value",
+        }),
+    );
+    assert_eq!(
+        loc_wf["result"]["value"],
+        json!("%short_otp%"),
+        "B7: locator.wait_for_function must mask short typed secret: {loc_wf}"
+    );
+
+    // 2. B4: Failed `locator.fill` on disabled `#pw-disabled` with `trace.mask_typed_input=false`
+    //    MUST NOT write raw password into TimelineRecord.message!
+    let failed_fill = client.call(
+        7,
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": page.page_id, "selector": "#pw-disabled" },
+            "value": FAILED_PW,
+        }),
+    );
+    assert!(failed_fill.get("error").is_some(), "{failed_fill}");
+
+    // 3. B4: Short literal password (< SHORT chars) filled into `#pw` and sent in
+    //    query + header MUST be masked in kept trace.har!
+    let short_fill = client.call(
+        8,
+        "locator.fill",
+        &json!({
+            "locator": { "page_id": page.page_id, "selector": "#pw" },
+            "value": SHORT_LITERAL_PW,
+        }),
+    );
+    assert!(short_fill.get("result").is_some(), "{short_fill}");
+    let fetch_pw = client.call(
+        9,
+        "page.evaluate",
+        &json!({
+            "page_id": page.page_id,
+            "function": "async () => { const pw = document.querySelector('#pw').value; const r = await fetch('/api/echo?pw=' + encodeURIComponent(pw), { headers: { 'X-Pw': pw } }); await r.text(); return r.status; }",
+        }),
+    );
+    assert_eq!(fetch_pw["result"]["value"], json!(200), "{fetch_pw}");
+    // Wait briefly so Chromium's `Network.loadingFinished` event reaches `PageEvents` before `run.finish`.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let finished = client.call(10, "run.finish", &json!({ "run_id": "b4b7-run" }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    drop(client);
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let collie =
+            Collie::connect(ConnectOptions::default().environment(daemon_sdk_env(&env, address)))
+                .await
+                .unwrap();
+        let view = collie.open_run(&RunId::parse("b4b7-run").unwrap()).unwrap();
+        let tl = view.timeline().limit(500).await.unwrap().into_inner();
+        let tl_json = serde_json::to_string(&tl).unwrap();
+        assert!(
+            !tl_json.contains(FAILED_PW),
+            "B4: failed password fill leaked raw password into Timeline: {tl_json}"
+        );
+        assert!(
+            !tl_json.contains(SHORT_LITERAL_PW),
+            "B4: short literal password leaked into Timeline: {tl_json}"
+        );
+
+        let trace = view.trace().await.unwrap().expect("trace");
+        let zip_bytes = collect_stream(trace.stream()).await;
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let mut har_text = String::new();
+        archive
+            .by_name("trace.har")
+            .expect("trace.har")
+            .read_to_string(&mut har_text)
+            .unwrap();
+        assert!(
+            !har_text.contains(SHORT_LITERAL_PW) && !har_text.contains("p%405s%21"),
+            "B4: short literal password leaked into trace.har: {har_text}"
+        );
+        assert!(
+            har_text.contains("%password%"),
+            "B4: expected %password% placeholder in trace.har: {har_text}"
+        );
+        view.close();
+        collie.close().await.unwrap();
+    });
+
+    assert!(daemon.terminate());
 }

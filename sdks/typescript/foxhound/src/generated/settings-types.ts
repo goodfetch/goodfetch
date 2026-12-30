@@ -2066,7 +2066,7 @@ export interface FoxhoundSettings {
      */
     readonly keep?: "when_needed" | "always" | "never";
     /**
-     * Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.
+     * Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report. A Recipe or a Client acting for a model never switches it off: its `false` is `setting_locked`.
      *
      * `trace.mask_typed_input`.
      */
@@ -4160,7 +4160,7 @@ export interface CrawlSettings {
      */
     readonly keep?: "when_needed" | "always" | "never";
     /**
-     * Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.
+     * Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report. A Recipe or a Client acting for a model never switches it off: its `false` is `setting_locked`.
      *
      * `trace.mask_typed_input`.
      */

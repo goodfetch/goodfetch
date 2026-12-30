@@ -19,7 +19,7 @@ use goodfetch_protocol::page::functions::{
     Declared, LOCATOR_SCROLL_COLLECT, ListEnded, LocatorScrollCollectParams, ScrollCollected, World,
 };
 
-use super::{Pages, gesture, in_call};
+use super::{Pages, gesture, in_call, mask_value_typed_secrets};
 use crate::cdp::CdpPage;
 use crate::guard::Action;
 use crate::page_functions::{self, Collected, Injection};
@@ -76,10 +76,11 @@ impl Collection<'_> {
                         .await
                 })
                 .await?;
-            return page_functions::collected(page_functions::answered(
-                returns,
-                (self.form, operation),
-            )?);
+            let mut evaluated = page_functions::answered(returns, (self.form, operation))?;
+            if let Some(val) = evaluated.value.as_mut() {
+                mask_value_typed_secrets(val, self.page);
+            }
+            return page_functions::collected(evaluated);
         }
         let returns = self
             .page
@@ -96,7 +97,11 @@ impl Collection<'_> {
                 declared: None,
             });
         };
-        page_functions::collected(page_functions::answered(returns, (self.form, operation))?)
+        let mut evaluated = page_functions::answered(returns, (self.form, operation))?;
+        if let Some(val) = evaluated.value.as_mut() {
+            mask_value_typed_secrets(val, self.page);
+        }
+        page_functions::collected(evaluated)
     }
 
     async fn read_in_frames(

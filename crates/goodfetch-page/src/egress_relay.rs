@@ -76,7 +76,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::dns::{Dns, HostMapping};
 use goodfetch_engine::egress::{EndpointPolicy, Policy, Refused};
-use goodfetch_engine::endpoint::{REFUSAL_TARGET, Refusals, new_token, same_token};
+use goodfetch_engine::endpoint::{REFUSAL_TARGET, Refusals, new_token, same_basic_authorization};
 use goodfetch_engine::http_client::LocalBinding;
 use goodfetch_engine::known_certificates::ExceptionKind;
 use goodfetch_engine::local_addresses::SessionAddresses;
@@ -485,10 +485,10 @@ impl EgressRelay {
     }
 
     /// Whether `header_value` is this internal loopback relay's own
-    /// `Proxy-Authorization` credential, so trace capture strips internal
-    /// relay tokens rather than logging them as request headers.
+    /// `Proxy-Authorization` credential, normalizing scheme case and
+    /// whitespace so internal relay tokens never leak into traces or HAR files.
     pub(crate) fn is_own_proxy_authorization(&self, header_value: &str) -> bool {
-        same_token(header_value.trim(), &self.authorization)
+        same_basic_authorization(header_value, &self.authorization)
     }
 
     /// The `proxyServer` the Session's browser context takes.

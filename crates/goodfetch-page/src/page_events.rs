@@ -553,6 +553,11 @@ struct State {
     download_started: bool,
     /// The requests, by the browser's ID, each at its latest hop.
     requests: Requests<Tracked, ENDED_LIMIT>,
+    /// Wire headers from `Network.requestWillBeSentExtraInfo` that arrived
+    /// before the matching `Network.requestWillBeSent` (bounded by
+    /// `REQUESTED_LIMIT`; drained in [`sent_request`] and cleared on main-frame
+    /// navigation).
+    pending_extra_info: Latest<BTreeMap<String, String>, REQUESTED_LIMIT>,
     /// The URLs of the latest hops a redirect ended, by the engine's ID
     /// for each.
     redirected: Latest<String, ENDED_LIMIT>,
@@ -2415,39 +2420,91 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
     shared.changed.notify_waiters();
 }
 
+/// Applies `headers` into `target`, scrubbing the Session's internal loopback
+/// relay `Proxy-Authorization` credentials (including case/whitespace variants
+/// and `\n`-joined repeated headers) and REMOVING any existing
+/// `proxy-authorization` key when all values belong to internal relays (B8).
+fn merge_scrubbed_headers(
+    driver: &crate::cdp::driver::PageDriver,
+    target: &mut BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+) {
+    for (name, value) in headers {
+        let existing = target
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&name))
+            .cloned();
+        if name.eq_ignore_ascii_case("proxy-authorization") {
+            match driver.scrub_internal_proxy_authorization(&value) {
+                None => {
+                    if let Some(key) = existing {
+                        target.remove(&key);
+                    }
+                }
+                Some(scrubbed) => {
+                    let key = existing.unwrap_or(name);
+                    target.insert(key, scrubbed);
+                }
+            }
+            continue;
+        }
+        match existing {
+            Some(key) => {
+                target.insert(key, value);
+            }
+            None => {
+                target.insert(name, value);
+            }
+        }
+    }
+}
+
+/// Scrubs internal loopback relay `Proxy-Authorization` values directly from
+/// a request header map (for `Network.requestWillBeSent` headers).
+fn scrub_request_headers(
+    driver: &crate::cdp::driver::PageDriver,
+    headers: &mut BTreeMap<String, String>,
+) {
+    let proxy_auth_keys: Vec<String> = headers
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case("proxy-authorization"))
+        .cloned()
+        .collect();
+    for key in proxy_auth_keys {
+        if let Some(value) = headers.get(&key).cloned() {
+            match driver.scrub_internal_proxy_authorization(&value) {
+                None => {
+                    headers.remove(&key);
+                }
+                Some(scrubbed) => {
+                    headers.insert(key, scrubbed);
+                }
+            }
+        }
+    }
+}
+
 /// Merges wire headers reported by `Network.requestWillBeSentExtraInfo` into
-/// the tracked request, stripping the Session's internal loopback relay
-/// `Proxy-Authorization` credential so internal relay tokens never leak into
-/// traces or HAR files.
+/// the tracked request (or buffers them in `state.pending_extra_info` when
+/// `RequestWillBeSentExtraInfo` arrives before `RequestWillBeSent`), scrubbing
+/// the Session's internal loopback relay `Proxy-Authorization` credentials so
+/// internal relay tokens never leak into traces or HAR files.
 fn merge_request_extra_info(
     shared: &Shared,
     state: &mut State,
     network_id: &str,
     headers: BTreeMap<String, String>,
 ) {
-    let Some(tracked) = state.requests.get_mut(network_id) else {
-        return;
-    };
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("proxy-authorization")
-            && shared.driver.is_internal_relay_proxy_auth(&value)
-        {
-            continue;
+    if let Some(tracked) = state.requests.get_mut(network_id) {
+        merge_scrubbed_headers(&shared.driver, &mut tracked.request.headers, headers);
+    } else if let Some(pending) = state.pending_extra_info.get_mut(network_id) {
+        for (name, value) in headers {
+            pending.insert(name, value);
         }
-        let existing = tracked
-            .request
-            .headers
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(&name))
-            .cloned();
-        match existing {
-            Some(key) => {
-                tracked.request.headers.insert(key, value);
-            }
-            None => {
-                tracked.request.headers.insert(name, value);
-            }
-        }
+    } else {
+        state
+            .pending_extra_info
+            .keep(network_id.to_owned(), headers);
     }
 }
 
@@ -2541,6 +2598,9 @@ fn take_in_locked(
                                 .is_some_and(|tracked| tracked.ended.is_none())
                     });
                     state.file_choosers = Latest::default();
+                    state.pending_extra_info = Latest::default();
+                } else if matches!(event, FollowedEvent::NavigatedWithinDocument { .. }) {
+                    shared.driver.clear_fallback_mask_boxes();
                 }
                 document::take_in(shared, state, event);
             }
@@ -2834,12 +2894,17 @@ fn sent_request(
         job = finish_redirected_hop(shared, state, &sent, &prior_id);
         state.redirected.keep(prior_id, prior_url);
     }
+    let mut request_headers = sent.headers();
+    scrub_request_headers(&shared.driver, &mut request_headers);
+    if let Some(extra_headers) = state.pending_extra_info.remove(sent.network_id()) {
+        merge_scrubbed_headers(&shared.driver, &mut request_headers, extra_headers);
+    }
     let request = PageRequest {
         page_id: shared.page_id(),
         request_id: hop_id(sent.network_id(), chain.len()),
         url: sent.url().to_owned(),
         method: sent.method().to_owned(),
-        headers: sent.headers(),
+        headers: request_headers,
         post_data: sent.post_data(shared.run.secrets.mask().masks()),
         resource_type: sent.resource_type(),
         is_navigation_request: sent.is_navigation(),

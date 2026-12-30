@@ -20,7 +20,7 @@ use goodfetch_protocol::page::waits::{
 };
 use goodfetch_protocol::page::{Locator, PageId};
 
-use super::{Pages, in_call, pattern_of};
+use super::{Pages, in_call, mask_value_typed_secrets, pattern_of};
 use crate::cdp::CdpPage;
 use crate::guard::{self, Awaited, Wait, Waited, Window};
 use crate::locator::LocatorRef;
@@ -352,7 +352,8 @@ impl Pages {
                 .mark(&page.run.trace, &page.session, wait.page_id, injection)
                 .await;
         }
-        page.life
+        let mut evaluated = page
+            .life
             .call(PageEvent::read(context.acts_for_model()), async {
                 let cdp = CdpPage::of(&page.driver);
                 let reads = page.owner.reads().await?;
@@ -384,7 +385,11 @@ impl Pages {
                 ));
                 deadline.within(WaitedFor::FUNCTION, truthy).await?
             })
-            .await
+            .await?;
+        if let Some(val) = evaluated.value.as_mut() {
+            mask_value_typed_secrets(val, &page);
+        }
+        Ok(evaluated)
     }
 
     /// Waits until the matches of `locator` are as `awaited` says, through

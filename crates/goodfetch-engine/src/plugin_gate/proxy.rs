@@ -660,23 +660,35 @@ where
         return;
     };
 
-    let mut authenticated = false;
+    let mut auth_seen = false;
+    let mut auth_ok = true;
     let mut forwarded_headers = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
-                authenticated = verify_basic_auth(&shared.credentials, value.trim());
-                continue;
-            }
-            if name.trim().eq_ignore_ascii_case("proxy-connection") {
-                continue;
-            }
+        // Reject RFC 9112 §5.2 obs-fold continuations and malformed header
+        // lines so folded Proxy-Authorization continuations can never slip into
+        // `forwarded_headers`.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            return;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            return;
+        };
+        if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            auth_seen = true;
+            auth_ok &= verify_basic_auth(&shared.credentials, value.trim());
+            continue;
+        }
+        if name.trim().eq_ignore_ascii_case("proxy-connection") {
+            continue;
         }
         forwarded_headers.push(line);
     }
+    let authenticated = auth_seen && auth_ok;
     if !authenticated {
         let _ = stream
             .write_all(
@@ -941,13 +953,16 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn verify_basic_auth(credentials: &ProxyCredentials, header_value: &str) -> bool {
-    let Some((scheme, encoded)) = header_value.split_once(' ') else {
+    let Some((scheme, encoded)) = header_value
+        .trim_ascii()
+        .split_once(|c: char| c.is_ascii_whitespace())
+    else {
         return false;
     };
     if !scheme.eq_ignore_ascii_case("basic") {
         return false;
     }
-    let Ok(decoded) = data_encoding::BASE64.decode(encoded.trim().as_bytes()) else {
+    let Ok(decoded) = data_encoding::BASE64.decode(encoded.trim_ascii().as_bytes()) else {
         return false;
     };
     let Ok(text) = std::str::from_utf8(&decoded) else {

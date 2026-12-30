@@ -90,6 +90,14 @@ pub(super) struct StartedActivation {
     pub(super) checkpoint_interval: Option<Duration>,
 }
 
+/// Monotonically reconciled capture-time trace masking metadata carried from a
+/// resumed Run into its live [`crate::run_trace::RunTrace`] (B5).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResumedTraceMasking {
+    pub(super) proven_scope: Option<crate::run_trace::TraceMaskingScope>,
+    pub(super) persisted_mask_typed_input: bool,
+}
+
 /// Disk-opened state of a resumed Run ready to go live in the registry.
 pub(super) struct ResumedActivation {
     pub(super) run_id: RunId,
@@ -104,6 +112,7 @@ pub(super) struct ResumedActivation {
     pub(super) fixed_settings: String,
     pub(super) weakened: Vec<WeakenedSetting>,
     pub(super) changed: Vec<ChangedSetting>,
+    pub(super) trace_masking: ResumedTraceMasking,
     pub(super) was_running: bool,
     pub(super) lifecycle: Lifecycle,
     pub(super) progress_message: Option<ProgressMessage>,
@@ -894,28 +903,7 @@ impl Opening {
         row.started_at = self.disk.point_in_time();
         let (started_at, inputs) = (row.started_at, row.inputs.clone());
         let fixed_settings = row.fixed_settings.clone();
-        let trace_start_meta = {
-            let resolved = settings.as_ref().map(RunSettings::resolved);
-            let keep_raw = resolved.map_or("when_needed", |r| {
-                r.get::<&str>(&goodfetch_protocol::run_trace::TRACE_KEEP)
-            });
-            let keep = goodfetch_protocol::run_trace::TraceKeep::parse(keep_raw)
-                .unwrap_or(goodfetch_protocol::run_trace::TraceKeep::WhenNeeded);
-            let redaction_on: bool =
-                resolved.is_none_or(|r| r.get(&goodfetch_protocol::security::SECURITY_REDACTION));
-            let masking_scope = if redaction_on {
-                crate::run_trace::TraceMaskingScope::Masked
-            } else {
-                crate::run_trace::TraceMaskingScope::RedactionOff
-            };
-            let mask_typed_input: bool = resolved
-                .is_none_or(|r| r.get(&goodfetch_protocol::run_trace::TRACE_MASK_TYPED_INPUT));
-            InitialTraceMeta {
-                keep,
-                masking_scope,
-                mask_typed_input,
-            }
-        };
+        let trace_start_meta = InitialTraceMeta::from_settings(settings.as_ref());
         self.write_initial_rows(&state, syncing, row, &tags, trace_start_meta, initialize)
             .await?;
         let run = self
@@ -1181,6 +1169,8 @@ impl Opening {
         let (weakened, changed) = applied(&recorded, settings.as_ref(), &state)
             .await
             .map_err(|error| RunError::of_state(&run_id, &folder, error))?;
+        let trace_masking =
+            reconcile_resumed_trace_masking(&state, &run_id, &folder, settings.as_ref()).await?;
         let keys = unlocked.keys(&weakened);
         let extra_limit_scopes = self
             .read_extra_limit_scopes(&state, &run_id, &folder)
@@ -1201,6 +1191,7 @@ impl Opening {
                 fixed_settings: held.fixed_settings,
                 weakened,
                 changed,
+                trace_masking,
                 was_running: held.lifecycle == Lifecycle::Running,
                 lifecycle,
                 progress_message,
@@ -1433,12 +1424,71 @@ impl Opening {
     }
 }
 
-/// Initial `trace_meta` row fields written inside a Run's opening transaction.
+/// Reconciles `trace_meta` monotonically on resume so flipping
+/// `security.redaction` or `trace.mask_typed_input` never silently upgrades an
+/// earlier weakened Run epoch (B5).
+async fn reconcile_resumed_trace_masking(
+    state: &RunState,
+    run_id: &RunId,
+    folder: &Path,
+    settings: Option<&RunSettings>,
+) -> Result<ResumedTraceMasking, RunError> {
+    let resume_meta = InitialTraceMeta::from_settings(settings);
+    let reconciled = state
+        .write(move |connection| {
+            crate::run_trace::index::reconcile_resume_meta(
+                connection,
+                resume_meta.keep,
+                resume_meta.masking_scope,
+                resume_meta.mask_typed_input,
+            )
+        })
+        .await
+        .map_err(|error| RunError::of_state(run_id, folder, error))?;
+    Ok(match reconciled {
+        Some((scope, persisted_mask_typed_input)) => ResumedTraceMasking {
+            proven_scope: Some(scope),
+            persisted_mask_typed_input,
+        },
+        None => ResumedTraceMasking {
+            proven_scope: None,
+            persisted_mask_typed_input: false,
+        },
+    })
+}
+
+/// Initial `trace_meta` row fields written inside a Run's opening transaction
+/// (and reconciled monotonically on resume).
 #[derive(Clone, Copy)]
 struct InitialTraceMeta {
     keep: goodfetch_protocol::run_trace::TraceKeep,
     masking_scope: crate::run_trace::TraceMaskingScope,
     mask_typed_input: bool,
+}
+
+impl InitialTraceMeta {
+    fn from_settings(settings: Option<&RunSettings>) -> Self {
+        let resolved = settings.map(RunSettings::resolved);
+        let keep_raw = resolved.map_or("when_needed", |r| {
+            r.get::<&str>(&goodfetch_protocol::run_trace::TRACE_KEEP)
+        });
+        let keep = goodfetch_protocol::run_trace::TraceKeep::parse(keep_raw)
+            .unwrap_or(goodfetch_protocol::run_trace::TraceKeep::WhenNeeded);
+        let redaction_on: bool =
+            resolved.is_none_or(|r| r.get(&goodfetch_protocol::security::SECURITY_REDACTION));
+        let masking_scope = if redaction_on {
+            crate::run_trace::TraceMaskingScope::Masked
+        } else {
+            crate::run_trace::TraceMaskingScope::RedactionOff
+        };
+        let mask_typed_input: bool =
+            resolved.is_none_or(|r| r.get(&goodfetch_protocol::run_trace::TRACE_MASK_TYPED_INPUT));
+        Self {
+            keep,
+            masking_scope,
+            mask_typed_input,
+        }
+    }
 }
 
 /// A third-party Plugin digest change explicitly accepted on resume.

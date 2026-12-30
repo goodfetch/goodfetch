@@ -751,6 +751,12 @@ impl PageDriver {
         Arc::make_mut(&mut self.shared).egress.proxy = Some(proxy);
         self
     }
+
+    /// Attaches `relay` to this played test driver's Session egress.
+    pub(crate) fn with_relay(mut self, relay: Arc<EgressRelay>) -> Self {
+        Arc::make_mut(&mut self.shared).egress.relay = Some(relay);
+        self
+    }
 }
 
 impl Browser {
@@ -3929,13 +3935,18 @@ struct TrackedMaskBox {
     kind: MaskedFieldKind,
 }
 
-/// Per-document masking state held on [`PageShared`]: sensitive field boxes
-/// for Live view and trace frame blanking, plus placeholder names of Secrets
-/// typed into the current document (for `Masks::apply_typed` on short secrets
-/// and one-time codes). Cleared on main-frame cross-document navigation.
+/// Per-document masking state held on [`PageShared`]: fallback sensitive field
+/// boxes, `(oopif_session_id, backendNodeId)` pairs of elements filled with a
+/// Secret placeholder (so live `DOMSnapshot` queries track their moving bounds
+/// across scroll, resize, reflow, zoom, and SPA transitions), plus placeholder
+/// names of Secrets typed into the current document (for `Masks::apply_typed`
+/// on short secrets and one-time codes). Cleared on main-frame cross-document
+/// navigation.
 #[derive(Default)]
 struct PageMaskState {
     boxes: Vec<TrackedMaskBox>,
+    secret_nodes: Vec<(Option<String>, i64)>,
+    unresolved_secret_box: bool,
     typed_secret_names: Vec<String>,
 }
 
@@ -3950,6 +3961,8 @@ fn same_viewport_box(
         && (a.y - b.y).abs() < 1.5
         && (a.width - b.width).abs() < 1.5
         && (a.height - b.height).abs() < 1.5
+        && (a.viewport_width - b.viewport_width).abs() < 1.5
+        && (a.viewport_height - b.viewport_height).abs() < 1.5
 }
 
 /// Shared per-page fields of [`PageDriver`], held behind one `Arc` so
@@ -4170,12 +4183,89 @@ impl PageDriver {
             .collect()
     }
 
-    /// Clears per-document tracked field boxes and typed-secret names on a
-    /// main-frame cross-document navigation.
+    /// Records the `(oopif_session_id, backendNodeId)` of an element into which
+    /// a Secret placeholder is being typed so live `DOMSnapshot` queries track
+    /// its rendered bounding box across scroll, resize, reflow, and SPA updates.
+    pub(crate) fn record_secret_node(&self, session: Option<String>, backend_node_id: i64) {
+        let mut state = self.shared.mask_state.lock();
+        if state
+            .secret_nodes
+            .iter()
+            .any(|(s, id)| *id == backend_node_id && *s == session)
+        {
+            return;
+        }
+        if state.secret_nodes.len() >= MAX_MASK_BOXES {
+            state.secret_nodes.remove(0);
+        }
+        state.secret_nodes.push((session, backend_node_id));
+    }
+
+    /// Marks that a Secret placeholder was filled into a control whose
+    /// `backendNodeId` could not be resolved so static fallback `Secret` boxes
+    /// stay active until navigation.
+    pub(crate) fn mark_unresolved_secret_box(&self) {
+        self.shared.mask_state.lock().unresolved_secret_box = true;
+    }
+
+    /// Whether any Secret fill on this document failed `backendNodeId`
+    /// resolution and still requires static fallback `Secret` boxes.
+    pub(crate) fn has_unresolved_secret_box(&self) -> bool {
+        self.shared.mask_state.lock().unresolved_secret_box
+    }
+
+    /// Tracked Secret `backendNodeId`s owned by `session` (`None` for the main
+    /// page session, `Some(id)` for a cross-origin OOPIF session).
+    pub(crate) fn secret_nodes_for_session(
+        &self,
+        session: Option<&str>,
+    ) -> std::collections::BTreeSet<i64> {
+        let state = self.shared.mask_state.lock();
+        state
+            .secret_nodes
+            .iter()
+            .filter(|(s, _)| s.as_deref() == session)
+            .map(|(_, id)| *id)
+            .collect()
+    }
+
+    /// Clears static fallback CSS boxes on same-document SPA navigation
+    /// (`Page.navigatedWithinDocument`) so stale boxes from an earlier SPA view
+    /// never bleed onto the new view, while keeping live `secret_nodes` and
+    /// `typed_secret_names` intact for DOM nodes that stay mounted.
+    pub(crate) fn clear_fallback_mask_boxes(&self) {
+        let mut state = self.shared.mask_state.lock();
+        state.boxes.clear();
+    }
+
+    /// Clears per-document tracked field boxes, Secret nodes, and typed-secret
+    /// names on a main-frame cross-document navigation.
     pub(crate) fn clear_mask_state(&self) {
         let mut state = self.shared.mask_state.lock();
         state.boxes.clear();
+        state.secret_nodes.clear();
+        state.unresolved_secret_box = false;
         state.typed_secret_names.clear();
+    }
+
+    /// Scrubs any lines inside a CDP `Proxy-Authorization` header value (which
+    /// may contain `\n`-joined repeated headers per `cdp_response::headers`)
+    /// matching this Session's internal loopback relays' own credentials.
+    /// Returns `None` when all values were internal relay credentials (meaning
+    /// the header key must be removed completely), or `Some(remaining)` with
+    /// only non-internal values preserved.
+    pub(crate) fn scrub_internal_proxy_authorization(&self, header_value: &str) -> Option<String> {
+        let mut kept = Vec::new();
+        for line in header_value.split('\n') {
+            if !self.is_internal_relay_proxy_auth(line) {
+                kept.push(line);
+            }
+        }
+        if kept.is_empty() {
+            None
+        } else {
+            Some(kept.join("\n"))
+        }
     }
 
     /// Whether `header_value` is one of the Session's internal loopback

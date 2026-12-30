@@ -10,9 +10,10 @@
 //! while preserving every non-overlapping block losslessly, and re-encodes the
 //! entropy stream with ITU-T T.81 Annex K baseline Huffman tables.
 //!
-//! Failure is strictly closed: if `boxes` is non-empty and the frame is not a
-//! valid baseline DCT JPEG (or a 0x0 empty stub frame), [`blank_jpeg_boxes`]
-//! returns an error so unblanked pixels are never forwarded.
+//! Failure is strictly closed: if `boxes` is non-empty and any box has
+//! degenerate/non-finite geometry or the frame is not a valid baseline DCT
+//! JPEG (or a 0x0 empty stub frame), [`blank_jpeg_boxes`] returns an error so
+//! unblanked pixels are never forwarded.
 
 mod codec;
 #[cfg(test)]
@@ -21,10 +22,7 @@ mod tests;
 use std::borrow::Cow;
 use std::fmt;
 
-use self::codec::{
-    Component, ParsedJpeg, clamp_u8, decode_scan_blocks, fdct_8x8_quant, idct_8x8,
-    parse_baseline_jpeg, reencode_baseline_jpeg,
-};
+use self::codec::{decode_scan_blocks, parse_baseline_jpeg, reencode_baseline_jpeg};
 
 /// A CSS-pixel bounding box inside a page's viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,9 +42,28 @@ pub struct ViewportBox {
 }
 
 impl ViewportBox {
+    /// Whether this box has finite coordinates/extents and strictly positive
+    /// box and viewport dimensions.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.viewport_width.is_finite()
+            && self.viewport_height.is_finite()
+            && (self.x + self.width).is_finite()
+            && (self.y + self.height).is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.viewport_width > 0.0
+            && self.viewport_height > 0.0
+    }
+
     /// Maps this CSS-pixel box into pixel coordinates on an image of size
     /// `(image_width, image_height)` with `margin_css` outward padding so
-    /// focus rings and anti-aliased borders never leak.
+    /// focus rings and anti-aliased borders never leak. Returns `None` if the
+    /// box is invalid or lies completely outside the image frame.
     #[must_use]
     pub fn to_pixel_rect(
         self,
@@ -54,19 +71,7 @@ impl ViewportBox {
         image_height: u32,
         margin_css: f64,
     ) -> Option<PixelRect> {
-        if !self.x.is_finite()
-            || !self.y.is_finite()
-            || !self.width.is_finite()
-            || !self.height.is_finite()
-            || !self.viewport_width.is_finite()
-            || !self.viewport_height.is_finite()
-            || self.width <= 0.0
-            || self.height <= 0.0
-            || self.viewport_width <= 0.0
-            || self.viewport_height <= 0.0
-            || image_width == 0
-            || image_height == 0
-        {
+        if !self.is_valid() || !margin_css.is_finite() || image_width == 0 || image_height == 0 {
             return None;
         }
         let scale_x = f64::from(image_width) / self.viewport_width;
@@ -112,30 +117,11 @@ impl PixelRect {
     }
 }
 
-/// Decoded RGB image (`width * height * 3` bytes, row-major R, G, B).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodedRgb {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>,
-}
-
-impl DecodedRgb {
-    /// Returns `(r, g, b)` at `(x, y)` or `None` if out of bounds.
-    #[must_use]
-    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 3]> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        let idx = usize::try_from(y * self.width + x).ok()?.checked_mul(3)?;
-        Some([self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2]])
-    }
-}
-
-/// Why a JPEG frame could not be blanked or decoded.
+/// Why a JPEG frame could not be blanked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameMaskError {
-    /// The byte stream is not a valid JPEG or is truncated.
+    /// The byte stream is not a valid JPEG, is truncated, or a mask box has
+    /// invalid/degenerate geometry.
     Malformed(&'static str),
     /// The JPEG uses a non-baseline SOF (such as progressive DCT) or
     /// unsupported precision/component count.
@@ -158,19 +144,24 @@ impl std::error::Error for FrameMaskError {}
 const BOX_MARGIN_CSS: f64 = 2.0;
 
 /// Blanks every box in `boxes` inside baseline DCT JPEG `jpeg`, returning the
-/// original bytes borrowed when `boxes` is empty or the frame is a 0x0 stub
-/// (`FF D8 FF D9`).
+/// original bytes borrowed when `boxes` is empty, all valid boxes lie outside
+/// the frame, or the frame is a 0x0 stub (`FF D8 FF D9`).
 ///
 /// # Errors
 ///
-/// Returns [`FrameMaskError`] when `boxes` is non-empty and `jpeg` is malformed
-/// or not an 8-bit baseline DCT JPEG (`SOF0`).
+/// Returns [`FrameMaskError`] when `boxes` is non-empty and any box has
+/// invalid/degenerate geometry (`NaN`, non-finite, or `<= 0` dimensions or
+/// viewport), or `jpeg` is malformed/truncated or not an 8-bit baseline DCT
+/// JPEG (`SOF0`).
 pub fn blank_jpeg_boxes<'a>(
     jpeg: &'a [u8],
     boxes: &[ViewportBox],
 ) -> Result<Cow<'a, [u8]>, FrameMaskError> {
     if boxes.is_empty() {
         return Ok(Cow::Borrowed(jpeg));
+    }
+    if boxes.iter().any(|b| !b.is_valid()) {
+        return Err(FrameMaskError::Malformed("invalid mask box geometry"));
     }
     if jpeg == [0xFF, 0xD8, 0xFF, 0xD9] {
         return Ok(Cow::Borrowed(jpeg));
@@ -194,8 +185,13 @@ pub fn blank_jpeg_boxes<'a>(
 
     // Target flat dark charcoal fill for luma (`Y ≈ 28`, level-shifted `-100`).
     // In 8x8 DCT, a flat block of value `v` has unquantized DC = `8 * v`.
+    let luma_comp = parsed
+        .components
+        .iter()
+        .find(|c| c.id == parsed.luma_comp_id)
+        .ok_or(FrameMaskError::Malformed("missing luma component"))?;
     let q_y_dc = i32::from(
-        parsed.quant_tables[usize::from(parsed.components[0].qt_id)]
+        parsed.quant_tables[usize::from(luma_comp.qt_id)]
             .as_ref()
             .ok_or(FrameMaskError::Malformed("missing luma quantization table"))?[0],
     )
@@ -212,23 +208,28 @@ pub fn blank_jpeg_boxes<'a>(
             let mcu_overlaps = rects
                 .iter()
                 .any(|r| r.overlaps(mcu_left, mcu_top, mcu_right, mcu_bottom));
-            for (comp_pos, comp) in parsed.components.iter().enumerate() {
-                for vy in 0..comp.v_samp {
-                    for hx in 0..comp.h_samp {
+            for comp in &parsed.components {
+                let is_luma = comp.id == parsed.luma_comp_id;
+                let h_samp = u32::from(comp.h_samp);
+                let v_samp = u32::from(comp.v_samp);
+                for vy in 0..v_samp {
+                    for hx in 0..h_samp {
                         if mcu_overlaps {
-                            if comp_pos == 0 {
-                                let bx_left = mcu_left + u32::from(hx) * 8;
-                                let by_top = mcu_top + u32::from(vy) * 8;
+                            if is_luma {
+                                let bx_left = mcu_left + (hx * mcu_w) / h_samp;
+                                let bx_right = mcu_left + ((hx + 1) * mcu_w).div_ceil(h_samp);
+                                let by_top = mcu_top + (vy * mcu_h) / v_samp;
+                                let by_bottom = mcu_top + ((vy + 1) * mcu_h).div_ceil(v_samp);
                                 let block_overlaps = rects
                                     .iter()
-                                    .any(|r| r.overlaps(bx_left, by_top, bx_left + 8, by_top + 8));
+                                    .any(|r| r.overlaps(bx_left, by_top, bx_right, by_bottom));
                                 if block_overlaps {
                                     blocks[block_idx] = [0i16; 64];
                                     blocks[block_idx][0] = blank_y_dc;
                                 }
                             } else {
                                 // Neutral chroma across the overlapping MCU so
-                                // 4:2:0 subsampling never bleeds color from the
+                                // subsampling never bleeds color from the
                                 // blanked field.
                                 blocks[block_idx] = [0i16; 64];
                             }
@@ -242,209 +243,4 @@ pub fn blank_jpeg_boxes<'a>(
 
     let encoded = reencode_baseline_jpeg(&parsed, &blocks)?;
     Ok(Cow::Owned(encoded))
-}
-
-/// Decodes a baseline DCT JPEG (`SOF0`) into an RGB image (`DecodedRgb`).
-///
-/// # Errors
-///
-/// Returns [`FrameMaskError`] if `jpeg` is malformed or uses an unsupported
-/// JPEG profile.
-pub fn decode_jpeg_rgb(jpeg: &[u8]) -> Result<DecodedRgb, FrameMaskError> {
-    let parsed = parse_baseline_jpeg(jpeg)?;
-    let blocks = decode_scan_blocks(&parsed)?;
-    let max_h = parsed.max_h();
-    let max_v = parsed.max_v();
-    let mcu_w = usize::from(max_h) * 8;
-    let mcu_h = usize::from(max_v) * 8;
-    let width = usize::try_from(parsed.width).map_err(|_| FrameMaskError::Malformed("width"))?;
-    let height = usize::try_from(parsed.height).map_err(|_| FrameMaskError::Malformed("height"))?;
-    let mcu_cols = width.div_ceil(mcu_w);
-    let mcu_rows = height.div_ceil(mcu_h);
-
-    let total_pixels = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or(FrameMaskError::Malformed("image dimensions overflow"))?;
-    let mut pixels = vec![0u8; total_pixels];
-
-    // Pre-fetch quantization tables for each component.
-    let mut comp_qt = Vec::with_capacity(parsed.components.len());
-    for comp in &parsed.components {
-        let qt = parsed.quant_tables[usize::from(comp.qt_id)]
-            .as_ref()
-            .ok_or(FrameMaskError::Malformed("missing quantization table"))?;
-        comp_qt.push(qt);
-    }
-
-    let mut block_idx = 0usize;
-    let mut mcu_planes: Vec<Vec<f32>> = parsed
-        .components
-        .iter()
-        .map(|c| vec![0.0; usize::from(c.h_samp) * 8 * usize::from(c.v_samp) * 8])
-        .collect();
-
-    for mcu_y in 0..mcu_rows {
-        for mcu_x in 0..mcu_cols {
-            for (c_idx, comp) in parsed.components.iter().enumerate() {
-                let plane_w = usize::from(comp.h_samp) * 8;
-                let qt = comp_qt[c_idx];
-                for vy in 0..usize::from(comp.v_samp) {
-                    for hx in 0..usize::from(comp.h_samp) {
-                        let spatial = idct_8x8(&blocks[block_idx], qt);
-                        block_idx += 1;
-                        for py in 0..8 {
-                            let row_start = (vy * 8 + py) * plane_w + hx * 8;
-                            mcu_planes[c_idx][row_start..row_start + 8]
-                                .copy_from_slice(&spatial[py * 8..py * 8 + 8]);
-                        }
-                    }
-                }
-            }
-
-            let y_base = mcu_y * mcu_h;
-            let x_base = mcu_x * mcu_w;
-            for py in 0..mcu_h {
-                let img_y = y_base + py;
-                if img_y >= height {
-                    break;
-                }
-                for px in 0..mcu_w {
-                    let img_x = x_base + px;
-                    if img_x >= width {
-                        break;
-                    }
-                    let (r, g, b) = if parsed.components.len() == 1 {
-                        let c0 = &parsed.components[0];
-                        let sy = py * usize::from(c0.v_samp) / usize::from(max_v);
-                        let sx = px * usize::from(c0.h_samp) / usize::from(max_h);
-                        let y_val = mcu_planes[0][sy * (usize::from(c0.h_samp) * 8) + sx] + 128.0;
-                        let v = clamp_u8(y_val);
-                        (v, v, v)
-                    } else {
-                        let sample = |comp_idx: usize| -> f32 {
-                            let comp = &parsed.components[comp_idx];
-                            let sy = py * usize::from(comp.v_samp) / usize::from(max_v);
-                            let sx = px * usize::from(comp.h_samp) / usize::from(max_h);
-                            mcu_planes[comp_idx][sy * (usize::from(comp.h_samp) * 8) + sx]
-                        };
-                        let y_val = sample(0) + 128.0;
-                        let cb = sample(1);
-                        let cr = sample(2);
-                        let r = clamp_u8(y_val + 1.402 * cr);
-                        let g = clamp_u8(y_val - 0.344_136 * cb - 0.714_136 * cr);
-                        let b = clamp_u8(y_val + 1.772 * cb);
-                        (r, g, b)
-                    };
-                    let out = (img_y * width + img_x) * 3;
-                    pixels[out] = r;
-                    pixels[out + 1] = g;
-                    pixels[out + 2] = b;
-                }
-            }
-        }
-    }
-
-    Ok(DecodedRgb {
-        width: parsed.width,
-        height: parsed.height,
-        pixels,
-    })
-}
-
-/// Generates a valid 8-bit baseline 4:4:4 JPEG from an RGB buffer (dimensions
-/// must be positive; primarily for tests and synthetic fixtures).
-///
-/// # Errors
-///
-/// Returns [`FrameMaskError`] if dimensions are zero or `rgb.len()` does not
-/// match `width * height * 3`.
-pub fn encode_baseline_rgb_jpeg(
-    width: u16,
-    height: u16,
-    rgb: &[u8],
-) -> Result<Vec<u8>, FrameMaskError> {
-    let width_px = usize::from(width);
-    let height_px = usize::from(height);
-    if width_px == 0 || height_px == 0 || rgb.len() != width_px * height_px * 3 {
-        return Err(FrameMaskError::Malformed("invalid RGB dimensions"));
-    }
-    let mcu_cols = width_px.div_ceil(8);
-    let mcu_rows = height_px.div_ceil(8);
-    let mut blocks = Vec::with_capacity(mcu_cols * mcu_rows * 3);
-
-    // Simple uniform quantization tables (all 1s -> near-lossless 8x8 DCT for crisp tests).
-    let qt_bytes = [1u8; 64];
-    for mcu_row in 0..mcu_rows {
-        for mcu_col in 0..mcu_cols {
-            let mut luma_block = [0.0f32; 64];
-            let mut blue_chroma = [0.0f32; 64];
-            let mut red_chroma = [0.0f32; 64];
-            for row in 0..8 {
-                let src_y = (mcu_row * 8 + row).min(height_px - 1);
-                for col in 0..8 {
-                    let src_x = (mcu_col * 8 + col).min(width_px - 1);
-                    let off = (src_y * width_px + src_x) * 3;
-                    let red = f32::from(rgb[off]);
-                    let green = f32::from(rgb[off + 1]);
-                    let blue = f32::from(rgb[off + 2]);
-                    let idx = row * 8 + col;
-                    luma_block[idx] = (0.299 * red + 0.587 * green + 0.114 * blue) - 128.0;
-                    blue_chroma[idx] = -0.168_736 * red - 0.331_264 * green + 0.5 * blue;
-                    red_chroma[idx] = 0.5 * red - 0.418_688 * green - 0.081_312 * blue;
-                }
-            }
-            blocks.push(fdct_8x8_quant(&luma_block, &qt_bytes));
-            blocks.push(fdct_8x8_quant(&blue_chroma, &qt_bytes));
-            blocks.push(fdct_8x8_quant(&red_chroma, &qt_bytes));
-        }
-    }
-
-    let mut dqt_seg = Vec::with_capacity(2 + 2 + 65);
-    dqt_seg.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
-    dqt_seg.extend_from_slice(&qt_bytes);
-
-    let mut sof_seg = Vec::with_capacity(2 + 17);
-    sof_seg.extend_from_slice(&[0xFF, 0xC0, 0x00, 17, 8]);
-    sof_seg.extend_from_slice(&height.to_be_bytes());
-    sof_seg.extend_from_slice(&width.to_be_bytes());
-    sof_seg.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
-
-    let parsed = ParsedJpeg {
-        width: u32::from(width),
-        height: u32::from(height),
-        components: vec![
-            Component {
-                id: 1,
-                h_samp: 1,
-                v_samp: 1,
-                qt_id: 0,
-                dc_table: 0,
-                ac_table: 0,
-            },
-            Component {
-                id: 2,
-                h_samp: 1,
-                v_samp: 1,
-                qt_id: 0,
-                dc_table: 1,
-                ac_table: 1,
-            },
-            Component {
-                id: 3,
-                h_samp: 1,
-                v_samp: 1,
-                qt_id: 0,
-                dc_table: 1,
-                ac_table: 1,
-            },
-        ],
-        quant_tables: [Some([1u16; 64]), None, None, None],
-        dc_tables: [None, None, None, None],
-        ac_tables: [None, None, None, None],
-        restart_interval: 0,
-        preserved_headers: vec![dqt_seg, sof_seg],
-        scan_data: &[],
-    };
-    reencode_baseline_jpeg(&parsed, &blocks)
 }

@@ -417,3 +417,66 @@ fn is_engine_owned_header_matches_framing_and_proxy_headers_case_insensitively(
 ) {
     assert_eq!(is_engine_owned_header(name), owned, "for header {name:?}");
 }
+
+/// `PluginProxy` rejects RFC 9112 §5.2 `obs-fold` header continuations with
+/// `400 Bad Request` and rejects requests carrying a second invalid
+/// `Proxy-Authorization` header with `407 Proxy Authentication Required` (B8).
+#[test]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback TCP test verifies proxy_tcp HTTP parser hardening"
+)]
+fn plugin_proxy_rejects_obs_fold_and_duplicate_bad_proxy_authorization() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let fetch = Arc::new(configured_fetch());
+        let proxy = super::proxy::PluginProxy::start_loopback(
+            &owner,
+            "kettle",
+            fetch,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let creds = proxy.credentials();
+        let valid_b64 = data_encoding::BASE64
+            .encode(format!("{}:{}", creds.username, creds.password).as_bytes());
+
+        // 1. obs-fold continuation line is rejected with 400 Bad Request.
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        let req1 = format!(
+            "GET http://api.example.com:8443/v1/items HTTP/1.1\r\nHost: api.example.com:8443\r\nProxy-Authorization: Basic {valid_b64}\r\n folded-continuation\r\n\r\n"
+        );
+        s1.write_all(req1.as_bytes()).await.unwrap();
+        let mut resp1 = Vec::new();
+        let _ = s1.read_to_end(&mut resp1).await;
+        let resp1_text = String::from_utf8_lossy(&resp1);
+        assert!(
+            resp1_text.starts_with("HTTP/1.1 400"),
+            "expected 400 Bad Request for obs-fold, got: {resp1_text:?}"
+        );
+
+        // 2. Duplicate Proxy-Authorization with one valid and one invalid fails with 407.
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "GET http://api.example.com:8443/v1/items HTTP/1.1\r\nHost: api.example.com:8443\r\nProxy-Authorization: bAsIc\t{valid_b64}\r\nProxy-Authorization: Basic YmFkOmNyZWRz\r\n\r\n"
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        let _ = s2.read_to_end(&mut resp2).await;
+        let resp2_text = String::from_utf8_lossy(&resp2);
+        assert!(
+            resp2_text.starts_with("HTTP/1.1 407"),
+            "expected 407 for duplicate invalid Proxy-Authorization, got: {resp2_text:?}"
+        );
+
+        proxy.stop();
+        owner.stop().await;
+    });
+}

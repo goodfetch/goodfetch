@@ -1845,6 +1845,7 @@ struct NewResumedRun {
     extra_limit_scopes: Vec<LimitScope>,
     run_instance: Option<RunInstance>,
     initial_trace_seq: u64,
+    trace_masking: opening::ResumedTraceMasking,
 }
 
 /// Inputs that build a resumed Run's [`Live`] entry inside the registry loop.
@@ -3941,7 +3942,7 @@ impl Runs {
                 return Ok(None);
             }
             let _ = live.trace.flush_segments_snapshot().await;
-            Some(live.trace.masking_scope())
+            live.trace.proven_scope()
         } else if let Ok(mut reader) = self.reader(run_id.clone()).await {
             let (meta, verified_scope) = reader
                 .read(|connection| {
@@ -6978,6 +6979,13 @@ impl Registry {
     /// reads them next.
     fn new_run(&mut self, args: NewRunArgs<'_>) -> (LiveRun, watch::Sender<bool>) {
         let folder = &self.folder(args.run_id);
+        let share = get_or_default(
+            args.settings.as_ref().map(RunSettings::resolved),
+            &RUN_SHARE,
+        );
+        let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
+        let (warnings, trace_owner, trace) =
+            self.build_run_trace_and_warnings(folder, &owner, &args);
         let progress = self.progress(
             args.run_id,
             Progressing::live(
@@ -6987,23 +6995,6 @@ impl Registry {
                 args.run_instance,
             ),
         );
-        let resolved = args.settings.as_ref().map(RunSettings::resolved);
-        let share = get_or_default(resolved, &RUN_SHARE);
-        let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        args.keys.secrets.bind_owner(owner.state_owner());
-        let mask = args.keys.secrets.mask().clone();
-        let warnings = self.warnings(&args.state, mask.clone());
-        let (trace_owner, trace) = self.new_trace(NewTraceArgs {
-            kind: args.kind,
-            run_id: args.run_id,
-            folder,
-            resolved,
-            mask,
-            run_owner: &owner,
-            warnings: &warnings,
-            state: &args.state,
-            initial_seq: args.initial_trace_seq,
-        });
         let (identity, stop) = self.build_run_identity(
             args.run_id,
             folder,
@@ -7052,31 +7043,61 @@ impl Registry {
             sdk_handlers: self.sdk_handlers.get(&args.connection).cloned(),
             behind_gateway: args.behind_gateway,
         });
-        let run = LiveRun {
-            shared: Arc::new(Shared {
-                stop,
-                essential_write_failed,
-                end,
-                plugins,
-                charging,
-                keys,
-                warnings,
-                governor,
-                progress,
-                politeness,
-                own_robots_txt: OwnCopies::new(args.state.clone()),
-                files,
-                trace,
-                entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
-                send_window,
-            }),
-            identity,
-            state: args.state,
-            owner,
-            trace_owner,
-            engine: self.setup.engine.clone(),
-        };
-        (run, let_finish)
+        let shared = Arc::new(Shared {
+            stop,
+            essential_write_failed,
+            end,
+            plugins,
+            charging,
+            keys,
+            warnings,
+            governor,
+            progress,
+            politeness,
+            own_robots_txt: OwnCopies::new(args.state.clone()),
+            files,
+            trace,
+            entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
+            send_window,
+        });
+        (
+            LiveRun {
+                shared,
+                identity,
+                state: args.state,
+                owner,
+                trace_owner,
+                engine: self.setup.engine.clone(),
+            },
+            let_finish,
+        )
+    }
+
+    /// Binds Secret masking to the Run owner, builds its warnings sink, and
+    /// opens its Run trace.
+    fn build_run_trace_and_warnings(
+        &self,
+        folder: &Path,
+        owner: &Arc<TaskOwner>,
+        args: &NewRunArgs<'_>,
+    ) -> (ReportWarnings, Arc<TaskOwner>, run_trace::RunTrace) {
+        let resolved = args.settings.as_ref().map(RunSettings::resolved);
+        args.keys.secrets.bind_owner(owner.state_owner());
+        let mask = args.keys.secrets.mask().clone();
+        let warnings = self.warnings(&args.state, mask.clone());
+        let (trace_owner, trace) = self.new_trace(NewTraceArgs {
+            kind: args.kind,
+            run_id: args.run_id,
+            folder,
+            resolved,
+            mask,
+            run_owner: owner,
+            warnings: &warnings,
+            state: &args.state,
+            initial_seq: args.initial_trace_seq,
+            resumed_trace_masking: args.resumed_trace_masking,
+        });
+        (warnings, trace_owner, trace)
     }
 
     /// Builds a live Run's finish trigger, [`RunEnd`], and [`RunSendWindow`].
@@ -7250,6 +7271,17 @@ impl Registry {
                 }
             });
         });
+        let capture_scope = match args.mask.redaction() {
+            crate::mask::Redaction::On => run_trace::TraceMaskingScope::Masked,
+            crate::mask::Redaction::Off => run_trace::TraceMaskingScope::RedactionOff,
+        };
+        let (proven_scope, persisted_mask_typed_input) = match args.resumed_trace_masking {
+            Some(resumed) => (
+                resumed.proven_scope,
+                resumed.persisted_mask_typed_input && mask_typed_input,
+            ),
+            None => (Some(capture_scope), mask_typed_input),
+        };
         let trace = run_trace::RunTrace::new_for_run(run_trace::RunTraceParts {
             owner: Arc::clone(&trace_owner),
             run_folder: args.folder,
@@ -7259,6 +7291,8 @@ impl Registry {
             trace_keep,
             frame_interval,
             mask_typed_input,
+            proven_scope,
+            persisted_mask_typed_input,
             initial_seq: args.initial_seq,
             mirror: self.setup.trace_mirror.clone(),
             clock: self.setup.engine.clock(),
@@ -8444,6 +8478,7 @@ impl Registry {
             extra_limit_scopes: &extra_limit_scopes,
             run_instance: run_instance.clone(),
             initial_trace_seq: 1,
+            resumed_trace_masking: None,
         });
         run.shared.charging.hold(charging);
         let trace_sampled = self.setup.governor.sample(folder.join("trace"));
@@ -8672,6 +8707,7 @@ impl Registry {
             extra_limit_scopes: &params.extra_limit_scopes,
             run_instance: params.run_instance,
             initial_trace_seq: params.initial_trace_seq,
+            resumed_trace_masking: Some(params.trace_masking),
         });
         (run, let_finish, Arc::clone(&self.disk))
     }
@@ -8691,6 +8727,9 @@ struct NewRunArgs<'a> {
     extra_limit_scopes: &'a [LimitScope],
     run_instance: Option<RunInstance>,
     initial_trace_seq: u64,
+    /// `None` on fresh start (derive from current `Mask`); `Some(...)` on
+    /// resume (carrying the monotonically reconciled persisted masking state).
+    resumed_trace_masking: Option<opening::ResumedTraceMasking>,
 }
 
 struct RunChargingArgs<'a> {
@@ -8713,6 +8752,7 @@ struct NewTraceArgs<'a> {
     warnings: &'a ReportWarnings,
     state: &'a RunState,
     initial_seq: u64,
+    resumed_trace_masking: Option<opening::ResumedTraceMasking>,
 }
 
 /// The registry's loop is gone: the engine stops, and so does the work
@@ -8948,6 +8988,7 @@ impl Decisions {
             fixed_settings,
             weakened,
             changed,
+            trace_masking,
             was_running,
             lifecycle,
             progress_message,
@@ -8981,6 +9022,7 @@ impl Decisions {
                     extra_limit_scopes,
                     run_instance: recorded.run_instance.clone(),
                     initial_trace_seq,
+                    trace_masking,
                 }),
                 answer,
             })
@@ -9826,8 +9868,8 @@ impl Closing {
             no_trace: no_trace
                 .as_ref()
                 .map(run_trace::TraceStopped::to_no_trace_mark),
-            masking_scope: trace.masking_scope(),
-            mask_typed_input: trace.mask_typed_input(),
+            masking_scope: trace.proven_scope(),
+            mask_typed_input: trace.persisted_mask_typed_input(),
         };
         let facts = self.build_end_facts(no_trace).await;
         let state = self.run.state.clone();
@@ -10069,7 +10111,7 @@ struct TraceEndIndex {
     segments: Vec<run_trace::SegmentMeta>,
     keep: goodfetch_protocol::run_trace::TraceKeep,
     no_trace: Option<goodfetch_protocol::run_trace::NoTraceMark>,
-    masking_scope: run_trace::TraceMaskingScope,
+    masking_scope: Option<run_trace::TraceMaskingScope>,
     mask_typed_input: bool,
 }
 
@@ -10418,6 +10460,23 @@ pub enum TraceCopyError {
     MaskingUnproven(String),
 }
 
+fn check_critical_storage(folder: &Path, governor: &Governor) -> Result<(), TraceCopyError> {
+    if governor
+        .storage_at(folder)
+        .is_some_and(|filesystem| filesystem.is_critical())
+    {
+        return Err(TraceCopyError::Keep(KeepError::Storage {
+            reason: "storage_full",
+            os_code: None,
+            message: format!(
+                "the filesystem of `{}` is at the critical storage level",
+                folder.display()
+            ),
+        }));
+    }
+    Ok(())
+}
+
 /// Packages `<folder>/trace/` into a deterministic ZIP stored atomically under
 /// `<folder>/trace-copies/<sha256>`, or returns `Ok(None)` when no trace files exist.
 /// Refuses to produce a trace copy when capture-time masking cannot be proven
@@ -10439,6 +10498,9 @@ fn build_trace_copy(
     collect_trace_files(&trace_dir, &trace_dir, &mut files).map_err(|error| {
         TraceCopyError::Keep(KeepError::io(&error, "read the Run trace folder"))
     })?;
+    if !files.is_empty() {
+        check_critical_storage(folder, governor)?;
+    }
     let map_read_err = |error: run_trace::TraceReadError, context: &str| match error {
         run_trace::TraceReadError::MaskingUnproven(reason) => {
             TraceCopyError::MaskingUnproven(reason)
@@ -10454,21 +10516,8 @@ fn build_trace_copy(
     if files.is_empty() && synthesized_har.is_none() {
         return Ok(None);
     }
-    if governor
-        .storage_at(folder)
-        .is_some_and(|filesystem| filesystem.is_critical())
-    {
-        return Err(TraceCopyError::Keep(KeepError::Storage {
-            reason: "storage_full",
-            os_code: None,
-            message: format!(
-                "the filesystem of `{}` is at the critical storage level",
-                folder.display()
-            ),
-        }));
-    }
+    check_critical_storage(folder, governor)?;
     files.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let has_har = files.iter().any(|(name, _)| name == "trace.har");
     let mut buffer = Cursor::new(Vec::new());
     {
         let mut archive = zip::ZipWriter::new(&mut buffer);
@@ -10490,7 +10539,7 @@ fn build_trace_copy(
                 TraceCopyError::Keep(KeepError::io(&error, "write the Run trace archive"))
             })?;
         }
-        if !has_har && let Some(har_bytes) = synthesized_har {
+        if let Some(har_bytes) = synthesized_har {
             archive.start_file("trace.har", options).map_err(|error| {
                 TraceCopyError::Keep(KeepError::Storage {
                     reason: "other",

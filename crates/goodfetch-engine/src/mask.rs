@@ -261,6 +261,31 @@ impl Automaton {
         Cow::Owned(out)
     }
 
+    /// `haystack` with every match replaced, plus whether matches covered the
+    /// entire non-empty `haystack` with zero unmasked bytes remaining.
+    fn replace_with_whole_match<'h>(&self, haystack: &'h [u8]) -> (Cow<'h, [u8]>, bool) {
+        let mut found = self.searcher.find_iter(haystack).peekable();
+        if found.peek().is_none() {
+            return (Cow::Borrowed(haystack), false);
+        }
+        let mut out = Vec::with_capacity(haystack.len());
+        let mut cursor = 0usize;
+        let mut wholly_covered = !haystack.is_empty();
+        for matched in found {
+            if matched.start() > cursor {
+                wholly_covered = false;
+                out.extend_from_slice(&haystack[cursor..matched.start()]);
+            }
+            out.extend_from_slice(self.replacement(matched.pattern()));
+            cursor = matched.end();
+        }
+        if cursor < haystack.len() {
+            wholly_covered = false;
+            out.extend_from_slice(&haystack[cursor..]);
+        }
+        (Cow::Owned(out), wholly_covered)
+    }
+
     /// Appends `haystack` to `out` with every match replaced.
     fn replace_into(&self, haystack: &[u8], out: &mut Vec<u8>) {
         self.replaced(haystack, self.searcher.find_iter(haystack), out);
@@ -407,6 +432,23 @@ impl Masks {
     /// `text` with every value `scope` masks replaced by its `%name%`.
     pub fn apply<'t>(&self, text: &'t str, scope: Scope) -> Cow<'t, str> {
         utf8(self.apply_bytes(text.as_bytes(), scope), text)
+    }
+
+    /// Like [`Self::apply`], also reporting whether masked matches covered the
+    /// entire non-empty `text` with zero unmasked surrounding bytes.
+    pub(crate) fn apply_with_whole_match<'t>(
+        &self,
+        text: &'t str,
+        scope: Scope,
+    ) -> (Cow<'t, str>, bool) {
+        let state = self.read();
+        match state
+            .automaton(scope)
+            .map(|automaton| automaton.replace_with_whole_match(text.as_bytes()))
+        {
+            None | Some((Cow::Borrowed(_), _)) => (Cow::Borrowed(text), false),
+            Some((Cow::Owned(masked), wholly)) => (utf8(Cow::Owned(masked), text), wholly),
+        }
     }
 
     /// As [`Masks::apply`], returning `None` without panicking if an earlier

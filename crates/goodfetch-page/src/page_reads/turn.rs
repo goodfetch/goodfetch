@@ -351,6 +351,23 @@ impl Turn {
         self.cdp.pointer_wheel(anchor, delta, &self.call).await
     }
 
+    /// Resolves the `(oopif_session_id, backendNodeId)` of the element stashed
+    /// by `check.js` under `goodfetch.guard.focusedTarget` so Secret-filled
+    /// elements stay tracked across scroll, resize, reflow, and SPA changes
+    /// via live `DOMSnapshot` queries (B4).
+    pub(crate) async fn focused_target_backend_node_id(&mut self) -> Option<(Option<String>, i64)> {
+        let (session, context) = match self.target_frame.clone() {
+            Some((session, _frame_id, context)) => (Some(session), context),
+            None => match self.guard_world().await {
+                Ok(context) => (None, context),
+                Err(_) => return None,
+            },
+        };
+        self.cdp
+            .take_guard_focused_backend_node_id(session.as_ref(), context)
+            .await
+    }
+
     /// Sets `files` (staged inside the Run's directory) on the
     /// `<input type="file">` stashed by `check.js` in the active target
     /// frame's guard world via `DOM.setFileInputFiles` (ADRs 0056 and 0085).

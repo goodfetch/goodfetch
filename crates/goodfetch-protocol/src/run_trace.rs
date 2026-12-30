@@ -105,11 +105,11 @@ fn is_false(value: &serde_json::Value) -> bool {
 /// `trace.mask_typed_input` (ADR 0031).
 pub const TRACE_MASK_TYPED_INPUT: Setting = Setting {
     name: "trace.mask_typed_input",
-    description: "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.",
+    description: "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report. A Recipe or a Client acting for a model never switches it off: its `false` is `setting_locked`.",
     kind: ValueKind::Boolean,
     default: mask_typed_input_default,
     clearable: false,
-    authority: Authority::Every,
+    authority: Authority::NotWeakenedByRecipeOrModel,
     weakens: Some(is_false),
     fixed_for_run: false,
     unbuilt: None,

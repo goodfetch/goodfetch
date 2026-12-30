@@ -117,8 +117,61 @@ pub fn write_run_start_meta(
     Ok(())
 }
 
+/// Reconciles `trace_meta` on Run resume (B5): never silently upgrades
+/// `redaction_off` to `masked` or `mask_typed_input = false` to `true`, and
+/// never fabricates a scope proof over a missing/unproven `trace_meta` row.
+/// Downgrades `masked` -> `redaction_off` (or `mask_typed_input`: `true` ->
+/// `false`) immediately when the resumed settings weaken masking.
+///
+/// Returns the reconciled `(masking_scope, mask_typed_input)` if a valid prior
+/// scope proof existed, or `None` if capture-time scope proof is missing.
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying or updating fails.
+pub fn reconcile_resume_meta(
+    connection: &Connection,
+    keep: TraceKeep,
+    resumed_scope: TraceMaskingScope,
+    resumed_mask_typed_input: bool,
+) -> rusqlite::Result<Option<(TraceMaskingScope, bool)>> {
+    if !has_table(connection, "trace_meta")? {
+        return Ok(None);
+    }
+    let Some(existing) = read_meta(connection)? else {
+        return Ok(None);
+    };
+    let (Some(prior_scope), Some(prior_mask_typed)) =
+        (existing.masking_scope, existing.mask_typed_input)
+    else {
+        return Ok(None);
+    };
+    let effective_scope = match (prior_scope, resumed_scope) {
+        (TraceMaskingScope::RedactionOff, _) | (_, TraceMaskingScope::RedactionOff) => {
+            TraceMaskingScope::RedactionOff
+        }
+        (TraceMaskingScope::Masked, TraceMaskingScope::Masked) => TraceMaskingScope::Masked,
+    };
+    let effective_mask_typed = prior_mask_typed && resumed_mask_typed_input;
+    let mut statement = connection.prepare_cached(
+        "UPDATE trace_meta
+         SET trace_keep = ?1,
+             masking_scope = ?2,
+             mask_typed_input = ?3
+         WHERE id = 1",
+    )?;
+    statement.execute(params![
+        keep.as_str(),
+        effective_scope.as_str(),
+        i64::from(effective_mask_typed),
+    ])?;
+    Ok(Some((effective_scope, effective_mask_typed)))
+}
+
 /// Writes final segment rows and `trace_meta` inside the Run's existing end
-/// transaction so `F2.syncs.run` stays unchanged.
+/// transaction so `F2.syncs.run` stays unchanged. Preserves monotonic
+/// capture-time scope downgrade (never upgrading `redaction_off` -> `masked`,
+/// `mask_typed_input = false` -> `true`, or a missing `None` scope -> `masked`).
 ///
 /// # Errors
 ///
@@ -128,7 +181,7 @@ pub fn write_run_end_index(
     segments: &[SegmentMeta],
     keep: TraceKeep,
     no_trace: Option<&NoTraceMark>,
-    masking_scope: TraceMaskingScope,
+    masking_scope: Option<TraceMaskingScope>,
     mask_typed_input: bool,
 ) -> rusqlite::Result<()> {
     if has_table(connection, "trace_segments")? {
@@ -141,6 +194,26 @@ pub fn write_run_end_index(
     if !has_table(connection, "trace_meta")? {
         return Ok(());
     }
+    let existing = read_meta(connection)?;
+    let (final_scope, final_mask_typed) = match existing {
+        Some(prior) => {
+            let scope = match (prior.masking_scope, masking_scope) {
+                (None, _) | (_, None) => None,
+                (Some(TraceMaskingScope::RedactionOff), _)
+                | (_, Some(TraceMaskingScope::RedactionOff)) => {
+                    Some(TraceMaskingScope::RedactionOff)
+                }
+                (Some(TraceMaskingScope::Masked), Some(TraceMaskingScope::Masked)) => {
+                    Some(TraceMaskingScope::Masked)
+                }
+            };
+            let typed = prior
+                .mask_typed_input
+                .map(|prior_typed| prior_typed && mask_typed_input);
+            (scope, typed)
+        }
+        None => (masking_scope, masking_scope.map(|_| mask_typed_input)),
+    };
     let mut statement = connection.prepare_cached(
         "INSERT INTO trace_meta (
              id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at,
@@ -161,8 +234,8 @@ pub fn write_run_end_index(
         no_trace.map(|mark| mark.reason.as_str()),
         no_trace.and_then(|mark| mark.folder.as_deref()),
         no_trace.and_then(|mark| mark.stopped_at.as_deref()),
-        masking_scope.as_str(),
-        i64::from(mask_typed_input),
+        final_scope.map(TraceMaskingScope::as_str),
+        final_mask_typed.map(i64::from),
     ])?;
     Ok(())
 }
@@ -292,13 +365,12 @@ pub fn read_meta(connection: &Connection) -> rusqlite::Result<Option<TraceMeta>>
 }
 
 /// Returns whether the Run's committed `run.weakened` column explicitly lists
-/// `security.redaction = false` (cross-checked against `trace_meta.masking_scope`
-/// so tampered `redaction_off` metadata is refused).
+/// `setting_key = false`.
 ///
 /// # Errors
 ///
 /// Returns a SQLite error if querying fails.
-pub fn run_weakened_redaction(connection: &Connection) -> rusqlite::Result<bool> {
+pub fn run_weakened_false(connection: &Connection, setting_key: &str) -> rusqlite::Result<bool> {
     if !has_table(connection, "run")? {
         return Ok(false);
     }
@@ -314,16 +386,17 @@ pub fn run_weakened_redaction(connection: &Connection) -> rusqlite::Result<bool>
     else {
         return Ok(false);
     };
-    Ok(items.iter().any(|item| {
-        item.key == goodfetch_protocol::security::SECURITY_REDACTION.name
-            && item.value == serde_json::Value::Bool(false)
-    }))
+    Ok(items
+        .iter()
+        .any(|item| item.key == setting_key && item.value == serde_json::Value::Bool(false)))
 }
 
 /// Resolves the proven [`TraceMaskingScope`] for an ended or reopened Run from
 /// `trace_meta` cross-checked against `run.weakened`. Returns `None` if the
-/// scope is absent or inconsistent (`redaction_off` without `security.redaction`
-/// weakened), which causes readers and exporters to fail closed.
+/// scope or `mask_typed_input` flag is absent or inconsistent
+/// (`redaction_off` without `security.redaction = false` in `run.weakened`, or
+/// `mask_typed_input = 0` without `trace.mask_typed_input = false` in
+/// `run.weakened`), causing readers and exporters to fail closed.
 ///
 /// # Errors
 ///
@@ -332,13 +405,30 @@ pub fn verified_persisted_scope(
     connection: &Connection,
     meta: Option<&TraceMeta>,
 ) -> rusqlite::Result<Option<TraceMaskingScope>> {
-    let Some(scope) = meta.and_then(|m| m.masking_scope) else {
+    let Some(meta) = meta else {
         return Ok(None);
     };
+    let Some(scope) = meta.masking_scope else {
+        return Ok(None);
+    };
+    let Some(mask_typed_input) = meta.mask_typed_input else {
+        return Ok(None);
+    };
+    if !mask_typed_input
+        && !run_weakened_false(
+            connection,
+            goodfetch_protocol::run_trace::TRACE_MASK_TYPED_INPUT.name,
+        )?
+    {
+        return Ok(None);
+    }
     match scope {
         TraceMaskingScope::Masked => Ok(Some(TraceMaskingScope::Masked)),
         TraceMaskingScope::RedactionOff => {
-            if run_weakened_redaction(connection)? {
+            if run_weakened_false(
+                connection,
+                goodfetch_protocol::security::SECURITY_REDACTION.name,
+            )? {
                 Ok(Some(TraceMaskingScope::RedactionOff))
             } else {
                 Ok(None)

@@ -757,6 +757,10 @@ fn hosted_proxy_debug_and_auth_failed_never_expose_sticky_session_token(
 /// fails with `proxy_handler_failed` AND records a `TimelineKind::Handler`
 /// step (`operation: "proxy.acquire"`, `outcome: "proxy_handler_failed"`).
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test runs on the paused test Clock and seeded Entropy (ADR 0059)"
+)]
 fn sdk_proxy_invalid_server_url_records_timeline_handler_failure() {
     use std::collections::BTreeMap;
     use std::sync::Arc;

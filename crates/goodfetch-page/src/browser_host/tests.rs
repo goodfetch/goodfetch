@@ -5427,8 +5427,8 @@ fn forwarded_calls_propagate_client_form_and_avoid_duplicate_timeline_steps() {
                 let mut peer_lines = BufReader::new(peer_reader).lines();
 
                 // 1. Remote Ok reply.
-                let line1 = peer_lines.next_line().await.unwrap().expect("req 1");
-                let msg1: Value = serde_json::from_str(&line1).unwrap();
+                let first_raw = peer_lines.next_line().await.unwrap().expect("req 1");
+                let msg1: Value = serde_json::from_str(&first_raw).unwrap();
                 observed_forms_bg
                     .lock()
                     .push(msg1["params"]["_meta"]["form"].as_str().map(str::to_owned));
@@ -5444,8 +5444,8 @@ fn forwarded_calls_propagate_client_form_and_avoid_duplicate_timeline_steps() {
                 peer_writer.flush().await.unwrap();
 
                 // 2. Remote wire Err reply.
-                let line2 = peer_lines.next_line().await.unwrap().expect("req 2");
-                let msg2: Value = serde_json::from_str(&line2).unwrap();
+                let second_raw = peer_lines.next_line().await.unwrap().expect("req 2");
+                let msg2: Value = serde_json::from_str(&second_raw).unwrap();
                 observed_forms_bg
                     .lock()
                     .push(msg2["params"]["_meta"]["form"].as_str().map(str::to_owned));
@@ -5465,8 +5465,8 @@ fn forwarded_calls_propagate_client_form_and_avoid_duplicate_timeline_steps() {
                 peer_writer.flush().await.unwrap();
 
                 // 3. Receive request 3 and drop connection without replying -> BROWSER_HOST_UNREACHABLE.
-                let line3 = peer_lines.next_line().await.unwrap().expect("req 3");
-                let msg3: Value = serde_json::from_str(&line3).unwrap();
+                let third_raw = peer_lines.next_line().await.unwrap().expect("req 3");
+                let msg3: Value = serde_json::from_str(&third_raw).unwrap();
                 observed_forms_bg
                     .lock()
                     .push(msg3["params"]["_meta"]["form"].as_str().map(str::to_owned));

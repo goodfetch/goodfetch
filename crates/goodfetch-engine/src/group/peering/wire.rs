@@ -279,45 +279,58 @@ impl PeerDial<'_> {
         method: &str,
         params: &impl Serialize,
     ) -> Result<T, CallError> {
-        match scope {
-            TimeoutScope::FullExchange => {
-                self.with_timeout(async {
-                    let mut stream = self.connect().await?;
-                    let answered = match self.target {
-                        DialTarget::LeadDaemon => {
-                            ask_on(
-                                DialTarget::LeadDaemon,
+        // Boxed: both timeout-scope arms hold a mutual-TLS handshake and
+        // `TlsStream`; boxing keeps `ask_peer`, `forward_peer`, `ask_lead`,
+        // and callers such as `run_daemon_announcing` well under clippy's
+        // `large_futures` limit.
+        Box::pin(async {
+            match scope {
+                TimeoutScope::FullExchange => {
+                    self.with_timeout(async {
+                        let mut stream = self.connect().await?;
+                        let answered = match self.target {
+                            DialTarget::LeadDaemon => {
+                                ask_on(
+                                    DialTarget::LeadDaemon,
+                                    &mut stream,
+                                    self.peer_address,
+                                    method,
+                                    params,
+                                )
+                                .await?
+                            }
+                            DialTarget::GroupMember => {
+                                ask(&mut stream, self.peer_address, method, params).await?
+                            }
+                        };
+                        shutdown_peer(&mut stream).await;
+                        Ok(answered)
+                    })
+                    .await
+                }
+                TimeoutScope::OpeningOnly => {
+                    let mut stream = self
+                        .with_timeout(async {
+                            let mut stream = self.connect().await?;
+                            send_request(
+                                self.target,
                                 &mut stream,
                                 self.peer_address,
                                 method,
                                 params,
                             )
-                            .await?
-                        }
-                        DialTarget::GroupMember => {
-                            ask(&mut stream, self.peer_address, method, params).await?
-                        }
-                    };
+                            .await?;
+                            Ok(stream)
+                        })
+                        .await?;
+                    let answered =
+                        read_reply(self.target, &mut stream, self.peer_address, method).await?;
                     shutdown_peer(&mut stream).await;
                     Ok(answered)
-                })
-                .await
+                }
             }
-            TimeoutScope::OpeningOnly => {
-                let mut stream = self
-                    .with_timeout(async {
-                        let mut stream = self.connect().await?;
-                        send_request(self.target, &mut stream, self.peer_address, method, params)
-                            .await?;
-                        Ok(stream)
-                    })
-                    .await?;
-                let answered =
-                    read_reply(self.target, &mut stream, self.peer_address, method).await?;
-                shutdown_peer(&mut stream).await;
-                Ok(answered)
-            }
-        }
+        })
+        .await
     }
 }
 

@@ -99,16 +99,16 @@ const FIX: &str =
 
 /// A Chrome for Testing the test started with a debugging port, which a
 /// Session borrows through its `cdp_url`.
-struct Lent {
+pub(crate) struct Lent {
     process: Process,
     /// Its browser's own WebSocket address.
-    cdp_url: String,
+    pub(crate) cdp_url: String,
 }
 
 impl Lent {
     /// Starts the browser on a profile of its own in the test's folder,
     /// every name resolved to loopback.
-    fn start(env: &TestEnv, cache: &Path) -> Self {
+    pub(crate) fn start(env: &TestEnv, cache: &Path) -> Self {
         let profile = env.folder().join("lent-browser-profile");
         let mut command = env.process_command(chrome_headless(cache));
         command
@@ -137,7 +137,15 @@ impl Lent {
         }
     }
 
-    fn stop(self) {
+    pub(crate) fn pid(&self) -> u32 {
+        self.process.child().id()
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        matches!(self.process.child().try_wait(), Ok(None))
+    }
+
+    pub(crate) fn stop(self) {
         let _ = self.process.interrupt_and_wait(Duration::from_secs(10));
     }
 }

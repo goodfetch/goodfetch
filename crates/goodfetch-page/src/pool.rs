@@ -38,6 +38,8 @@
 //! one whole operation at a time through one seat actor.
 
 mod rules;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::pin::pin;
@@ -829,11 +831,17 @@ impl Pool {
         let Some(mut browsers) = self.shared.browsers.lock_on_drop() else {
             return;
         };
-        if let Some(pooled) = browsers.list.get_mut(&number) {
+        let released_all = if let Some(pooled) = browsers.list.get_mut(&number) {
             pooled.held -= 1;
             if by == PageHold::Person {
                 pooled.persons -= 1;
             }
+            pooled.held == 0
+        } else {
+            false
+        };
+        if released_all && self.judge_with(&mut browsers, number, true).1 {
+            return;
         }
         self.settle(&mut browsers, number);
     }
@@ -945,18 +953,28 @@ impl Pool {
     /// latest measured footprint once it has served a request and retiring it
     /// if its recycle rule triggers.
     fn judge_in(&self, browsers: &mut Browsers, number: u64) -> Stage {
+        self.judge_with(browsers, number, false).0
+    }
+
+    /// Shared recycle judgment for normal calls (`on_drop = false`) and
+    /// `Drop` hold release (`on_drop = true`, using `lock_on_drop` per ADR
+    /// 0148). Returns `(stage, newly_retired)`.
+    fn judge_with(&self, browsers: &mut Browsers, number: u64, on_drop: bool) -> (Stage, bool) {
         let draining = Self::draining(browsers);
         let Some(pooled) = browsers.list.get_mut(&number) else {
-            return Stage::Closing;
+            return (Stage::Closing, false);
         };
         if pooled.stage != Stage::Serving {
-            return pooled.stage;
+            return (pooled.stage, false);
         }
         if pooled.usage.served() > 0
-            && let Some(footprint) = pooled
-                .governed
-                .as_ref()
-                .and_then(GovernedBrowser::measured_footprint)
+            && let Some(footprint) = pooled.governed.as_ref().and_then(|governed| {
+                if on_drop {
+                    governed.measured_footprint_on_drop()
+                } else {
+                    governed.measured_footprint()
+                }
+            })
         {
             pooled
                 .usage
@@ -968,16 +986,25 @@ impl Pool {
             draining,
             &self.shared.limits,
         ) else {
-            return pooled.stage;
+            return (pooled.stage, false);
         };
         self.retire(browsers, number, why);
-        Stage::Retiring
+        (Stage::Retiring, true)
     }
 
-    /// Records a page of the seat `seat` opening in the browser `number`.
-    fn page_opening_started(&self, number: u64, seat: u64) {
+    /// Records a page of the seat `seat` opening in the browser `number`,
+    /// atomically acquiring `initial_hold` (when set) before `judge_pages`
+    /// runs so a controlled Session's new page never opens an unheld window
+    /// (ADR 0040).
+    fn page_opening_started(&self, number: u64, seat: u64, initial_hold: Option<PageHold>) {
         let mut browsers = lock(&self.shared.browsers);
         if let Some(pooled) = browsers.list.get_mut(&number) {
+            if let Some(by) = initial_hold {
+                pooled.held += 1;
+                if by == PageHold::Person {
+                    pooled.persons += 1;
+                }
+            }
             if pooled.open_pages() == 0 {
                 pooled.busy += 1;
             }
@@ -1014,6 +1041,19 @@ impl Pool {
             .list
             .get(&number)
             .is_some_and(|pooled| pooled.open.contains_key(&seat))
+    }
+
+    /// Detaches an in-place Profile directory browser `number` from the pool
+    /// when its sole Session `seat` leaves it so `seat`'s actor closes and
+    /// awaits its exit before launching a replacement on the same directory
+    /// (ADR 0040).
+    fn detach_profile_browser(&self, number: u64, seat: u64) {
+        let mut browsers = lock(&self.shared.browsers);
+        if let Some(pooled) = browsers.list.get_mut(&number) {
+            pooled.seated.remove(&seat);
+            pooled.stage = Stage::Closing;
+        }
+        browsers.list.remove(&number);
     }
 
     /// The seat `seat` left the browser `number`.
@@ -1229,20 +1269,41 @@ pub(crate) struct InBrowser {
 
 impl InBrowser {
     fn begin(pool: Pool, number: u64, seat: u64) -> Self {
-        pool.page_opening_started(number, seat);
+        Self::begin_with_hold(pool, number, seat, None).0
+    }
+
+    fn begin_with_hold(
+        pool: Pool,
+        number: u64,
+        seat: u64,
+        initial_hold: Option<PageHold>,
+    ) -> (Self, Option<Hold>) {
+        pool.page_opening_started(number, seat, initial_hold);
+        let initial_holds = u32::from(initial_hold.is_some());
+        let initial_persons = usize::from(initial_hold == Some(PageHold::Person));
         #[expect(
             clippy::disallowed_types,
             reason = "active hold count on one page, never paired with any lock (ADR 0060)"
         )]
-        let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let person_holds = Arc::new(crate::sync::AtomicUsize::new(0));
-        Self {
-            pool,
+        let holds = Arc::new(std::sync::atomic::AtomicU32::new(initial_holds));
+        let person_holds = Arc::new(crate::sync::AtomicUsize::new(initial_persons));
+        let hold = initial_hold.map(|by| Hold {
+            pool: pool.clone(),
             number,
-            seat,
-            holds,
-            person_holds,
-        }
+            by,
+            page_holds: Arc::clone(&holds),
+            person_holds: Arc::clone(&person_holds),
+        });
+        (
+            Self {
+                pool,
+                number,
+                seat,
+                holds,
+                person_holds,
+            },
+            hold,
+        )
     }
 
     /// The number of the page's browser in its Run's pool.
@@ -1487,12 +1548,17 @@ enum PlaceCommand {
     /// Whether it is seated in the browser of this number now.
     IsIn(u64, oneshot::Sender<bool>),
     /// Take its browser contexts out of its place, for its closing.
-    Close(oneshot::Sender<Contexts>),
+    Close(oneshot::Sender<ClosedContexts>),
 }
 
-/// A seat's browser contexts: the one it is seated in, and those it left
-/// in recycled browsers.
-type Contexts = (Option<(u64, Driver)>, Vec<(u64, Driver)>);
+/// A seat's browser contexts taken on close: the one it is seated in, those it
+/// left in recycled browsers, and any in-place Profile directory browser still
+/// shutting down.
+struct ClosedContexts {
+    at: Option<(u64, Driver)>,
+    left: Vec<(u64, Driver)>,
+    closing_profile_browser: Option<Arc<LocalBrowser>>,
+}
 
 /// How many asks a seat's place actor holds unread before an asker waits.
 const PLACE_COMMANDS: usize = 16;
@@ -1520,6 +1586,10 @@ struct Place {
     /// Its browser contexts in recycled browsers, which still hold pages it
     /// opened there.
     left: Vec<(u64, Driver)>,
+    /// An in-place Profile directory browser currently closing before its
+    /// replacement may launch on the same directory (ADR 0040); kept on
+    /// [`Place`] so cancellation mid-close still awaits exit on the next open.
+    closing_profile_browser: Option<Arc<LocalBrowser>>,
 }
 
 /// The failure of an ask to a seat its Session closed.
@@ -1789,13 +1859,17 @@ impl Seat {
 
     /// Opens a page of the Session in its browser, of `visibility`,
     /// unless that one is recycled, in which case the Session moves first.
-    /// Non-launch seating work and target creation/preparation share `budget`.
+    /// When `initial_hold` is `Some`, acquires that hold atomically when
+    /// registering the page so a Live-view-controlled Session's new page
+    /// cannot race a recycle sample before adoption (ADR 0040). Non-launch
+    /// seating work and target creation/preparation share `budget`.
     pub(crate) async fn new_page(
         &self,
         visibility: Visibility,
         budget: &mut OpenBudget,
-    ) -> Result<(PageDriver, InBrowser), CallError> {
-        self.page_seated(Opens::ProgramPage, visibility, budget)
+        initial_hold: Option<PageHold>,
+    ) -> Result<(PageDriver, InBrowser, Option<Hold>), CallError> {
+        self.page_seated(Opens::ProgramPage, visibility, budget, initial_hold)
             .await
     }
 
@@ -1812,8 +1886,15 @@ impl Seat {
         races: bool,
         budget: &mut OpenBudget,
     ) -> Result<(PageDriver, InBrowser), CallError> {
-        self.page_seated(Opens::EnginePage { races }, Visibility::Hidden, budget)
-            .await
+        let (page, in_browser, _) = self
+            .page_seated(
+                Opens::EnginePage { races },
+                Visibility::Hidden,
+                budget,
+                None,
+            )
+            .await?;
+        Ok((page, in_browser))
     }
 
     /// Opens the page `opens`, of `visibility`, where the Session is seated,
@@ -1823,9 +1904,15 @@ impl Seat {
         opens: Opens,
         visibility: Visibility,
         budget: &mut OpenBudget,
-    ) -> Result<(PageDriver, InBrowser), CallError> {
+        initial_hold: Option<PageHold>,
+    ) -> Result<(PageDriver, InBrowser, Option<Hold>), CallError> {
         let (number, driver, opening) = self.shared.seated_for_page(opens, budget).await?;
-        let in_browser = InBrowser::begin(self.shared.pool.clone(), number, self.shared.number);
+        let (in_browser, hold) = InBrowser::begin_with_hold(
+            self.shared.pool.clone(),
+            number,
+            self.shared.number,
+            initial_hold,
+        );
         drop(opening);
         let page = match opens {
             Opens::ProgramPage => {
@@ -1836,7 +1923,7 @@ impl Seat {
             Opens::EnginePage { .. } => budget.within(Box::pin(driver.new_engine_page())).await??,
         };
         self.shared.read(&page);
-        Ok((page, in_browser))
+        Ok((page, in_browser, hold))
     }
 
     /// Releases any held cloud-browser provider Politeness Permit synchronously
@@ -2049,7 +2136,12 @@ impl Seat {
         }
         // Its contexts are taken out of its place by its actor, and close
         // here, outside it.
-        let Ok((at, left)) = answered.await else {
+        let Ok(ClosedContexts {
+            at,
+            left,
+            closing_profile_browser,
+        }) = answered.await
+        else {
             return;
         };
         if let Some((number, driver)) = at {
@@ -2058,6 +2150,9 @@ impl Seat {
         }
         for (_, driver) in left {
             driver.close().await;
+        }
+        if let Some(browser) = closing_profile_browser {
+            browser.close().await;
         }
     }
 }
@@ -2258,7 +2353,11 @@ async fn keep_place(
             Input::Command(PlaceCommand::Close(answer)) => {
                 place.closed = true;
                 place.carried = Carried::default();
-                let _ = answer.send((place.at.take(), std::mem::take(&mut place.left)));
+                let _ = answer.send(ClosedContexts {
+                    at: place.at.take(),
+                    left: std::mem::take(&mut place.left),
+                    closing_profile_browser: place.closing_profile_browser.take(),
+                });
             }
             Input::Evacuate(number, answer) => {
                 place.left.retain(|(left, _)| *left != number);
@@ -2303,7 +2402,18 @@ impl SeatShared {
             let Some(opens) = opens.filter(|_| self.borrowed.is_none()) else {
                 return Ok((number, driver, opening));
             };
-            if !rules::leaves(opens, self.pool.judged(number)) {
+            let stage = self.pool.judged(number);
+            if !rules::leaves(opens, stage) {
+                return Ok((number, driver, opening));
+            }
+            // An in-place Profile directory cannot host two Chromium processes
+            // at once (`SingletonLock`): keep serving in the retiring browser
+            // until its open pages finish, then close and relaunch on the same
+            // directory (ADR 0040).
+            if self.placement.profile().is_some()
+                && stage == Stage::Retiring
+                && self.pool.has_pages(number, self.number)
+            {
                 return Ok((number, driver, opening));
             }
             drop(opening);
@@ -2379,6 +2489,10 @@ impl SeatShared {
                 Opening::begin(self.pool.clone(), BORROWED),
             ));
         }
+        if let Some(closing) = place.closing_profile_browser.clone() {
+            closing.close().await;
+            place.closing_profile_browser = None;
+        }
         let evacuator = Evacuator {
             tx: self.evacuate.downgrade(),
         };
@@ -2430,15 +2544,28 @@ impl SeatShared {
             return Ok(());
         };
         // Capture while `place.at` is still intact so expiry or cancellation
-        // during capture leaves the seat consistent.
-        let carried =
+        // during capture leaves the seat consistent. An in-place Profile
+        // directory persists `localStorage`, `IndexedDB`, and persistent
+        // cookies on disk when Chromium exits, so only session cookies need
+        // in-memory carry-over across the in-place relaunch (ADRs 0040, 0056).
+        let is_profile_dir = self.placement.profile().is_some();
+        let carried = if is_profile_dir {
+            match within_budget(budget.as_deref_mut(), driver.capture_session_cookies()).await? {
+                Ok(carried) => carried,
+                Err(error) => {
+                    tracing::warn!(%error, "a Profile directory Session's session cookies are not carried over");
+                    Carried::default()
+                }
+            }
+        } else {
             match within_budget(budget.as_deref_mut(), driver.capture(&self.origins)).await? {
                 Ok(carried) => carried,
                 Err(error) => {
                     tracing::warn!(%error, "a Session's cookies and storage are not carried over");
                     Carried::default()
                 }
-            };
+            }
+        };
         place.at = None;
         place.carried = carried;
         if self.pool.has_pages(number, self.number) {
@@ -2455,7 +2582,16 @@ impl SeatShared {
         );
         within_budget(budget, driver.close()).await?;
         leaving.disarm();
-        self.pool.leave(number, self.number);
+        if is_profile_dir {
+            self.pool.detach_profile_browser(number, self.number);
+            if let Some(browser) = driver.launched_browser() {
+                place.closing_profile_browser = Some(Arc::clone(&browser));
+                browser.close().await;
+                place.closing_profile_browser = None;
+            }
+        } else {
+            self.pool.leave(number, self.number);
+        }
         Ok(())
     }
 }

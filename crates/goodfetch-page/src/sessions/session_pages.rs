@@ -84,6 +84,9 @@ pub(super) struct Adopting {
     pub(super) settings: Values,
     /// When adopting a popup, decrements its opener's `open_popups` count on drop.
     pub(super) popup_of: Option<Arc<super::PopupOfOpener>>,
+    /// Pre-acquired `PageHold::Person` taken atomically when opening a page in
+    /// a Live-view-controlled Session (ADR 0040).
+    pub(super) pre_held: Option<crate::pool::Hold>,
 }
 
 /// A page that has been committed to its Session's tables and watcher and only
@@ -379,6 +382,7 @@ impl Sessions {
             observer,
             settings,
             popup_of,
+            pre_held,
         } = adopting;
         let run = Arc::clone(&open.run);
         let session = super::session_id(run.identity.id(), open.position);
@@ -523,7 +527,8 @@ impl Sessions {
             opened.owner.close_parts();
             return Err(self.closed_session(&session));
         }
-        open.live_view_control.hold_if_controlled(&page, &opened);
+        open.live_view_control
+            .adopt_or_hold(&page, &opened, pre_held);
         if !self.index.kept(&page, (&session, &open)) {
             if let Some(removed) = open.pages.remove(&page) {
                 removed.owner.close_parts();
@@ -818,6 +823,7 @@ impl Sessions {
                 observer: None,
                 settings: Values::default(),
                 popup_of,
+                pre_held: None,
             })
             .await;
         match adopted {

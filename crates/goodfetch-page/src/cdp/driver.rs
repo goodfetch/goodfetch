@@ -2368,6 +2368,14 @@ async fn wait_for_owner_panic(
 }
 
 impl Behind {
+    /// The launched local browser behind this handle, when pooled.
+    pub(crate) fn launched_browser(&self) -> Option<Arc<LocalBrowser>> {
+        match self {
+            Self::Launched(browser) => Some(Arc::clone(browser)),
+            Self::Borrowed(_) => None,
+        }
+    }
+
     /// Whether any task of the browser's owner has panicked (ADR 0148).
     pub(crate) fn has_panicked(&self) -> bool {
         match self {
@@ -3561,6 +3569,13 @@ impl SessionDriver<Behind> {
             Behind::Launched(browser) => browser.is_lost(),
             Behind::Borrowed(_) => false,
         }
+    }
+}
+
+impl SessionDriver<Behind> {
+    /// The launched local browser behind this Session, if any.
+    pub(crate) fn launched_browser(&self) -> Option<Arc<LocalBrowser>> {
+        self.browser.launched_browser()
     }
 }
 

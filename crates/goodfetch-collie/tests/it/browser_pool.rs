@@ -20,6 +20,10 @@
     reason = "the test lists processes and the crash-dump folder on its own thread, never an async worker"
 )]
 
+#[cfg(unix)]
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::page::{PageOpened, SessionId};
@@ -30,6 +34,20 @@ use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
+#[cfg(unix)]
+use crate::COLLIE;
+#[cfg(unix)]
+use crate::borrowed_browser::Lent;
+#[cfg(unix)]
+use crate::daemon_run::{ANY_PORT, Foreground, opened as daemon_opened, token as daemon_token};
+#[cfg(unix)]
+use crate::launch::{IDENTITY_CHECKS, reports_once};
+#[cfg(unix)]
+use crate::needs_you::taking_control::{
+    hand_back_expecting, live_view_addr, open_viewer_with_token, take_control,
+};
+#[cfg(unix)]
+use crate::ops::{get as ops_get, ops_token, series as ops_series, unlabelled as ops_unlabelled};
 use crate::page::{opened, started_with};
 use goodfetch_test_client::Attached;
 
@@ -1129,5 +1147,706 @@ fn each_session_keeps_its_own_identity_seed_in_run_state_across_a_recycle() {
             after == before,
         ),
         (vec![1, 2], true, true)
+    );
+}
+
+/// Top-level browser processes (`!args.contains("--type=")`) belonging to `env`,
+/// returned as `(pid, command_line)`.
+#[cfg(unix)]
+fn main_browsers(env: &TestEnv) -> Vec<(u32, String)> {
+    crate::page::browser_processes(env)
+        .into_iter()
+        .filter(|(_, line)| !line.contains("--type="))
+        .collect()
+}
+
+/// Starts a foreground Collie Daemon with ops listener, fast governor sampling
+/// (100 ms), and Proving ground host routing, returning the Daemon handle, ops
+/// listener address, ops bearer token, protocol client, and Daemon token.
+#[cfg(unix)]
+fn daemon_with_ops_and_site(
+    env: &TestEnv,
+    cache: &std::path::Path,
+    proving_ground: &ProvingGround,
+) -> (
+    Foreground,
+    SocketAddr,
+    String,
+    goodfetch_test_client::DaemonClient,
+    String,
+) {
+    env.user_configuration(&format!(
+        "daemon.address = \"{ANY_PORT}\"\n\
+         ops.address = \"127.0.0.1:0\"\n\
+         governor.sample_interval = 100\n\
+         storage.low_free = 0\n\
+         storage.critical_free = 0\n\
+         {}",
+        proving_ground.reaching_configuration()
+    ));
+    let mut daemon = Foreground::start(
+        env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let ops = daemon.record("the ops listener serves")["address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let endpoint = daemon.serving();
+    let client = daemon_opened(env, &endpoint);
+    let ops_tok = ops_token(env);
+    let auth_tok = daemon_token(env);
+    (daemon, ops, ops_tok, client, auth_tok)
+}
+
+/// Recycled browser count for `reason` from `/metrics` (`0.0` when absent).
+#[cfg(unix)]
+fn recycled_metric(address: SocketAddr, token: &str, reason: &str) -> f64 {
+    let (_, text) = ops_get(address, "/metrics", Some(token));
+    ops_series(&text)
+        .into_iter()
+        .find(|(name, labels, _)| {
+            name == "goodfetch_browser_recycled_total"
+                && labels.iter().any(|(k, v)| k == "reason" && v == reason)
+        })
+        .map_or(0.0, |(_, _, v)| v.parse::<f64>().unwrap())
+}
+
+/// Total recycled browsers across all reasons from `/metrics`.
+#[cfg(unix)]
+fn total_recycled_metric(address: SocketAddr, token: &str) -> f64 {
+    let (_, text) = ops_get(address, "/metrics", Some(token));
+    ops_series(&text)
+        .into_iter()
+        .filter(|(name, _, _)| name == "goodfetch_browser_recycled_total")
+        .map(|(_, _, v)| v.parse::<f64>().unwrap())
+        .sum()
+}
+
+/// A browser past its recycle limit (`recycle_pages` or `memory_cap`) while a
+/// person controls one of its pages in the Live view keeps serving that page
+/// and opens no replacement browser, and is recycled only once control is
+/// handed back (ADR 0040, SA-09).
+///
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `setting:governor.browser.memory_cap`
+#[cfg(unix)]
+#[rstest]
+#[case::after_its_pages(json!({ "recycle_pages": 2 }), "pages")]
+#[case::past_its_memory_cap(json!({ "memory_cap": 1 }), "memory_cap")]
+fn a_browser_held_by_live_view_control_is_recycled_only_after_hand_back(
+    #[case] limit: Value,
+    #[case] expected_reason: &str,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let (mut daemon, ops, ops_tok, mut client, auth_tok) =
+        daemon_with_ops_and_site(&env, &cache, &proving_ground);
+    let lv_addr = live_view_addr(&mut client);
+    let run_id = format!("live-view-hold-{expected_reason}");
+
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": run_id, "settings": pool(limit.clone()) }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let session =
+        client.call(2, "run.new_session", &json!({ "run_id": run_id }))["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let mut viewer = open_viewer_with_token(lv_addr, &auth_tok, &session);
+    // For `memory_cap: 1`, take control right after `run.new_session` (while
+    // `served == 0`) so page 1's opening atomically acquires `PageHold::Person`
+    // before any 100 ms governor sample can judge the browser.
+    if limit.get("memory_cap").is_some() {
+        take_control(&mut viewer);
+    }
+
+    let first =
+        client.call(3, "session.new_page", &json!({ "session_id": session }))["result"]["page_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let pid1 = main_browsers(&env)[0].0;
+    let loaded = client.call(
+        4,
+        "page.goto",
+        &json!({
+            "page_id": first,
+            "url": proving_ground.url("scope.test", "/storage?mark=held"),
+        }),
+    );
+    assert_eq!(
+        loaded["result"]["response"]["status"],
+        json!(200),
+        "{loaded}"
+    );
+
+    // For `recycle_pages: 2`, take control after page 1 (`served = 1`) before
+    // crossing the limit on page 2.
+    if limit.get("memory_cap").is_none() {
+        take_control(&mut viewer);
+    }
+
+    // Cross the recycle limit while control is held.
+    if limit.get("memory_cap").is_some() {
+        let deadline = Instant::now() + SETTLE;
+        while ops_unlabelled(ops, &ops_tok, "goodfetch_browser_memory_bytes")
+            .is_none_or(|bytes| bytes <= 0.0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Let at least two more 100 ms governor samples evaluate the over-cap browser.
+        std::thread::sleep(Duration::from_millis(300));
+    } else {
+        let second = client.call(5, "session.new_page", &json!({ "session_id": session }));
+        assert!(second.get("result").is_some(), "{second}");
+    }
+
+    // Even opening another page while controlled must stay in browser 1, and
+    // page 1 must keep serving with zero browser recycles.
+    let while_held_page = client.call(6, "session.new_page", &json!({ "session_id": session }));
+    assert!(while_held_page.get("result").is_some(), "{while_held_page}");
+    let eval_held = client.call(
+        7,
+        "page.evaluate",
+        &json!({ "page_id": first, "function": "() => localStorage.getItem('mark')" }),
+    );
+    let browsers_while_held = browsers(&env);
+    let recycled_while_held = total_recycled_metric(ops, &ops_tok);
+
+    // Hand back control: browser 1 retires immediately on hold release.
+    hand_back_expecting(&mut viewer, "automation");
+    drop(viewer);
+
+    let deadline = Instant::now() + SETTLE;
+    let recycled_after = loop {
+        let count = recycled_metric(ops, &ops_tok, expected_reason);
+        if count >= 1.0 || Instant::now() >= deadline {
+            break count;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Next page moves to replacement browser 2; closing the Session closes the
+    // retired browser 1 (`pid1`), and finishing the Run closes the replacement.
+    let after_page = client.call(8, "session.new_page", &json!({ "session_id": session }));
+    assert!(after_page.get("result").is_some(), "{after_page}");
+    let browsers_after_move = browsers_once(&env, 2);
+    let _ = client.call(9, "session.close", &json!({ "session_id": session }));
+    let pid1_exited = {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            let gone = !main_browsers(&env).iter().any(|(pid, _)| *pid == pid1);
+            if gone || Instant::now() >= deadline {
+                break gone;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let _ = client.call(10, "run.finish", &json!({ "run_id": run_id }));
+    let browsers_once_finished = browsers_once(&env, 0);
+    drop(client);
+    daemon.terminate();
+
+    assert_eq!(
+        (
+            eval_held["result"]["value"].clone(),
+            browsers_while_held,
+            recycled_while_held == 0.0,
+            recycled_after >= 1.0,
+            browsers_after_move,
+            pid1_exited,
+            browsers_once_finished,
+        ),
+        (json!("held"), 1, true, true, 2, true, 0),
+        "eval={eval_held} while={recycled_while_held} after={recycled_after}"
+    );
+}
+
+/// A Session opened on a Profile directory used in place is relaunched on that
+/// exact same directory (a new browser PID using `--user-data-dir=<profile>`)
+/// when its browser is recycled, and its writes (`localStorage`, `IndexedDB`,
+/// persistent cookies, and session cookies) persist across both the recycle
+/// and a subsequent fresh Run on the same Profile directory (ADR 0040, SA-09).
+///
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `operation:session.new_page`, `operation:page.close`
+#[cfg(unix)]
+#[test]
+fn a_profile_directory_session_relaunches_in_place_when_recycled_and_persists_writes() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let profile_dir = env.folder().join("in-place-profile");
+    let prefs = profile_dir.join("Default").join("Preferences");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, "{}").unwrap();
+    std::fs::write(profile_dir.join("Last Version"), "135.0.0.0").unwrap();
+    let expected_flag = format!("--user-data-dir={}", profile_dir.display());
+
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "profile-relaunch",
+        &pool(json!({ "recycle_pages": 1 })),
+        |_| {},
+    );
+    let session: SessionId = serde_json::from_value(
+        engine.ask(
+            2,
+            "run.new_session",
+            &json!({
+                "run_id": "profile-relaunch",
+                "source": {
+                    "kind": "profile_directory",
+                    "path": profile_dir,
+                    "browser": "chromium",
+                    "domains": ["scope.test"],
+                },
+            }),
+        )["result"]["session_id"]
+            .clone(),
+    )
+    .unwrap();
+
+    let first = page_in(&mut engine, 3, &session);
+    let first_browsers = main_browsers(&env);
+    assert_eq!(first_browsers.len(), 1, "{first_browsers:?}");
+    let (pid1, args1) = &first_browsers[0];
+    assert!(
+        args1.contains(&expected_flag),
+        "expected {expected_flag} in browser 1 args: {args1}"
+    );
+
+    let stored1 = store(&mut engine, 4, &proving_ground, &first, "first");
+    let first_idb = engine.ask(
+        5,
+        "page.evaluate",
+        &json!({
+            "page_id": first.page_id,
+            "function": "async () => { document.cookie = 'persisted=from-first; Max-Age=3600; Path=/'; return await window.indexedDbFound; }",
+        }),
+    )["result"]["value"]
+        .clone();
+
+    // Closing page 1 lets the retiring in-place browser close cleanly; opening
+    // page 2 immediately must serialize behind its exit and relaunch on the
+    // exact same Profile directory with a new browser PID.
+    let closed1 = engine.ask(6, "page.close", &json!({ "page_id": first.page_id }));
+    assert!(closed1.get("result").is_some(), "{closed1}");
+    let second = page_in(&mut engine, 7, &session);
+    let second_browsers = main_browsers(&env);
+    assert_eq!(second_browsers.len(), 1, "{second_browsers:?}");
+    let (pid2, args2) = &second_browsers[0];
+    assert_ne!(pid1, pid2, "recycle must relaunch a new browser process");
+    assert!(
+        args2.contains(&expected_flag),
+        "expected {expected_flag} in browser 2 args: {args2}"
+    );
+
+    let stored2 = store(&mut engine, 8, &proving_ground, &second, "second");
+    let second_idb = engine.ask(
+        9,
+        "page.evaluate",
+        &json!({
+            "page_id": second.page_id,
+            "function": "async () => await window.indexedDbFound",
+        }),
+    )["result"]["value"]
+        .clone();
+    let _ = engine.ask(10, "session.close", &json!({ "session_id": session }));
+    let _ = engine.ask(11, "run.finish", &json!({ "run_id": "profile-relaunch" }));
+    let _ = engine.finish();
+
+    // Reopen the same Profile directory in a fresh Run to confirm writes truly
+    // persisted on disk in the directory rather than living only in memory.
+    let mut engine2 = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "profile-reopen",
+        &Map::new(),
+        |_| {},
+    );
+    let session2: SessionId = serde_json::from_value(
+        engine2.ask(
+            2,
+            "run.new_session",
+            &json!({
+                "run_id": "profile-reopen",
+                "source": {
+                    "kind": "profile_directory",
+                    "path": profile_dir,
+                    "browser": "chromium",
+                    "domains": ["scope.test"],
+                },
+            }),
+        )["result"]["session_id"]
+            .clone(),
+    )
+    .unwrap();
+    let third = page_in(&mut engine2, 3, &session2);
+    let stored3 = store(&mut engine2, 4, &proving_ground, &third, "third");
+    let third_idb = engine2.ask(
+        5,
+        "page.evaluate",
+        &json!({
+            "page_id": third.page_id,
+            "function": "async () => await window.indexedDbFound",
+        }),
+    )["result"]["value"]
+        .clone();
+    let _ = engine2.ask(6, "session.close", &json!({ "session_id": session2 }));
+    let _ = engine2.ask(7, "run.finish", &json!({ "run_id": "profile-reopen" }));
+    let _ = engine2.finish();
+
+    let storage_hits = storage_requests(&proving_ground, "/storage?");
+    let cookies_on = |target: &str| -> BTreeMap<String, String> {
+        storage_hits
+            .iter()
+            .find(|(t, _)| t == target)
+            .and_then(|(_, cookies)| cookies.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| {
+                let arr = pair.as_array()?;
+                Some((arr[0].as_str()?.to_owned(), arr[1].as_str()?.to_owned()))
+            })
+            .collect()
+    };
+    let second_cookies = cookies_on("/storage?mark=second");
+    let third_cookies = cookies_on("/storage?mark=third");
+
+    assert_eq!(
+        (
+            (stored1, stored2, stored3),
+            (first_idb, second_idb, third_idb),
+            storage_requests(&proving_ground, "/storage/found")
+                .into_iter()
+                .map(|(target, _)| target)
+                .collect::<Vec<_>>(),
+            second_cookies.get("mark").map(String::as_str),
+            second_cookies.get("persisted").map(String::as_str),
+            third_cookies.get("persisted").map(String::as_str),
+            prefs.exists(),
+        ),
+        (
+            (json!(200), json!(200), json!(200)),
+            (json!("none"), json!("first"), json!("second")),
+            vec![
+                "/storage/found?mark=none".to_owned(),
+                "/storage/found?mark=first".to_owned(),
+                "/storage/found?mark=second".to_owned(),
+            ],
+            Some("first"),
+            Some("from-first"),
+            Some("from-first"),
+            true,
+        ),
+        "second_cookies={second_cookies:?} third_cookies={third_cookies:?}"
+    );
+}
+
+/// A Borrowed browser (`cdp_url`) past every pool recycle limit
+/// (`recycle_pages`, `memory_cap`, `recycle_idle`, `memory_growth`,
+/// `warm_up_pages`) is neither recycled nor counted by the Resource governor
+/// (`goodfetch_browser_memory_bytes == 0`, zero `goodfetch_browser_recycled_total`,
+/// zero engine-launched pooled browsers, and the Borrowed process stays alive
+/// with the same PID; ADRs 0040 and 0056).
+///
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `setting:governor.browser.memory_cap`, `setting:governor.browser.recycle_idle`
+#[cfg(unix)]
+#[test]
+fn a_borrowed_browser_past_every_recycle_limit_is_neither_recycled_nor_counted_by_the_governor() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let lent_pid = lent.pid();
+
+    let layout = HomeLayout::of(env.home());
+    std::fs::create_dir_all(layout.per_major()).unwrap();
+    std::fs::write(
+        layout.operator_policy(),
+        format!(
+            "version = \"0.1\"\n\n\
+             [settings.session]\n\
+             allowed_sources = [\"saved_identity\", \"state_file\", \"cookie_header\", \"cdp_url\"]\n\n\
+             [settings.session.source]\n\
+             kind = \"cdp_url\"\n\
+             url = {:?}\n",
+            lent.cdp_url
+        ),
+    )
+    .unwrap();
+
+    let (mut daemon, ops, ops_tok, mut client, _) =
+        daemon_with_ops_and_site(&env, &cache, &proving_ground);
+
+    let mut run_settings = pool(json!({
+        "recycle_pages": 1,
+        "memory_cap": 1,
+        "recycle_idle": 50,
+        "memory_growth": 100,
+        "warm_up_pages": 1,
+    }));
+    run_settings.insert(
+        "egress".to_owned(),
+        json!({ "private_ranges": ["scope.test"] }),
+    );
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "borrowed-pool", "settings": run_settings }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let session = client.call(2, "run.new_session", &json!({ "run_id": "borrowed-pool" }));
+    assert!(session.get("result").is_some(), "{session}");
+    let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+
+    // Open two pages (past `recycle_pages: 1` and `warm_up_pages: 1`).
+    let p1 = client.call(3, "session.new_page", &json!({ "session_id": session_id }))["result"]
+        ["page_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r1 = client.call(
+        4,
+        "page.goto",
+        &json!({ "page_id": p1, "url": proving_ground.url("scope.test", "/quiet?mark=one") }),
+    );
+    let p2 = client.call(5, "session.new_page", &json!({ "session_id": session_id }))["result"]
+        ["page_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r2 = client.call(
+        6,
+        "page.goto",
+        &json!({ "page_id": p2, "url": proving_ground.url("scope.test", "/quiet?mark=two") }),
+    );
+
+    // Close both pages and wait past `recycle_idle: 50` and several 100 ms governor samples.
+    let _ = client.call(7, "page.close", &json!({ "page_id": p1 }));
+    let _ = client.call(8, "page.close", &json!({ "page_id": p2 }));
+    std::thread::sleep(Duration::from_millis(350));
+
+    // Open a third page on the exact same Borrowed browser.
+    let p3 = client.call(9, "session.new_page", &json!({ "session_id": session_id }))["result"]
+        ["page_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r3 = client.call(
+        10,
+        "page.goto",
+        &json!({ "page_id": p3, "url": proving_ground.url("scope.test", "/quiet?mark=three") }),
+    );
+
+    // Wait for at least one governor sample to publish `goodfetch_browser_memory_bytes`.
+    let deadline = Instant::now() + SETTLE;
+    let browser_memory = loop {
+        let value = ops_unlabelled(ops, &ops_tok, "goodfetch_browser_memory_bytes");
+        if value.is_some() || Instant::now() >= deadline {
+            break value;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let recycled = total_recycled_metric(ops, &ops_tok);
+    let pooled_launched = main_browsers(&env)
+        .into_iter()
+        .filter(|(_, line)| line.contains("browser-data"))
+        .count();
+    let alive_during_run = lent.is_alive() && lent.pid() == lent_pid;
+
+    let _ = client.call(11, "run.finish", &json!({ "run_id": "borrowed-pool" }));
+    drop(client);
+    daemon.terminate();
+    let alive_after_run = lent.is_alive() && lent.pid() == lent_pid;
+    lent.stop();
+
+    assert_eq!(
+        (
+            r1["result"]["response"]["status"].clone(),
+            r2["result"]["response"]["status"].clone(),
+            r3["result"]["response"]["status"].clone(),
+            alive_during_run,
+            alive_after_run,
+            pooled_launched,
+            browser_memory,
+            recycled == 0.0,
+        ),
+        (
+            json!(200),
+            json!(200),
+            json!(200),
+            true,
+            true,
+            0,
+            Some(0.0),
+            true,
+        ),
+        "r1={r1}\nr2={r2}\nr3={r3}\nrecycled={recycled}"
+    );
+}
+
+/// Fingerprint HTTP headers observed server-side by the Proving ground on
+/// `access.localhost`'s `/reports` POST requests after `Accept-CH`.
+#[cfg(unix)]
+const OBSERVED_FINGERPRINT_HEADERS: [&str; 12] = [
+    "user-agent",
+    "accept-language",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-arch",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-model",
+    "sec-ch-ua-wow64",
+    "sec-ch-ua-form-factors",
+];
+
+#[cfg(unix)]
+fn observed_report_headers(
+    proving_ground: &ProvingGround,
+    skip_requests: usize,
+) -> BTreeMap<String, String> {
+    let wanted: BTreeSet<&str> = OBSERVED_FINGERPRINT_HEADERS.into_iter().collect();
+    let received = proving_ground.received_requests().unwrap();
+    let mut found = BTreeMap::new();
+    for request in received.every().skip(skip_requests).filter(|request| {
+        request.host.starts_with("access.localhost") && request.target == "/reports"
+    }) {
+        for (name, value) in &request.headers {
+            let lower = name.to_ascii_lowercase();
+            if wanted.contains(lower.as_str()) {
+                found.insert(lower, value.clone());
+            }
+        }
+    }
+    found
+}
+
+/// A `stealth` Session's fingerprint seed carries over a browser recycle as
+/// the Proving ground's server-side observations show: the HTTP fingerprint
+/// headers (`User-Agent`, `Accept-Language`, low- and high-entropy `Sec-CH-UA`
+/// client hints) and the 11 `/identity` script reports the site receives are
+/// identical before and after the recycle, alongside `identity_seed` in run
+/// state (ADR 0040, #235/#2358).
+///
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `operation:run.new_session`, `operation:session.new_page`
+#[cfg(unix)]
+#[test]
+fn a_recycled_browser_shows_the_same_fingerprint_to_the_site_before_and_after() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut settings = pool(json!({ "recycle_pages": 1 }));
+    settings.insert(
+        "browser".to_owned(),
+        json!({ "access_mode": "stealth", "headless": true }),
+    );
+    settings.insert(
+        "stealth".to_owned(),
+        json!({
+            "fingerprint_method": "basic",
+            "generated_identity": true,
+            "human_input": false,
+        }),
+    );
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "fingerprint-recycle",
+        &settings,
+        |_| {},
+    );
+    let session = new_session(&mut engine, 2, "fingerprint-recycle");
+    let seed_before = identity_seeds(&env, "fingerprint-recycle");
+    let identity_url = proving_ground.url("access.localhost", "/identity");
+
+    // Load `/identity` before the recycle (browser 1) and collect server-side observations.
+    let first = page_in(&mut engine, 3, &session);
+    let first_status = engine.ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": first.page_id, "url": identity_url }),
+    )["result"]["response"]["status"]
+        .clone();
+    let before_all = reports_once(&proving_ground, "/identity", |seen| {
+        IDENTITY_CHECKS
+            .iter()
+            .all(|check| seen.iter().any(|(name, _)| name == check))
+    });
+    let before_count = before_all.len();
+    let before_reports: BTreeMap<String, String> = before_all
+        .into_iter()
+        .filter(|(name, _)| IDENTITY_CHECKS.contains(&name.as_str()))
+        .collect();
+    let before_headers = observed_report_headers(&proving_ground, 0);
+    let requests_before = proving_ground.received_requests().unwrap().every().count();
+
+    // Open a second page to trigger browser recycle (`recycle_pages: 1`) -> browser 2.
+    let second = page_in(&mut engine, 5, &session);
+    let while_both_open = browsers_once(&env, 2);
+    let second_status = engine.ask(
+        6,
+        "page.goto",
+        &json!({ "page_id": second.page_id, "url": identity_url }),
+    )["result"]["response"]["status"]
+        .clone();
+    let after_all = reports_once(&proving_ground, "/identity", |seen| {
+        seen.len() > before_count
+            && IDENTITY_CHECKS
+                .iter()
+                .all(|check| seen[before_count..].iter().any(|(name, _)| name == check))
+    });
+    let after_reports: BTreeMap<String, String> = after_all[before_count..]
+        .iter()
+        .filter(|(name, _)| IDENTITY_CHECKS.contains(&name.as_str()))
+        .cloned()
+        .collect();
+    let after_headers = observed_report_headers(&proving_ground, requests_before);
+    let seed_after = identity_seeds(&env, "fingerprint-recycle");
+    let _ = engine.ask(7, "run.finish", &json!({ "run_id": "fingerprint-recycle" }));
+    let _ = engine.finish();
+
+    assert_eq!(
+        (
+            first_status,
+            second_status,
+            while_both_open,
+            seed_after == seed_before && seed_before.len() == 1,
+            before_reports.len(),
+            before_reports
+                .get("user_agent")
+                .is_some_and(|ua| !ua.contains("HeadlessChrome")),
+            before_reports == after_reports,
+            before_headers.contains_key("user-agent") && before_headers.contains_key("sec-ch-ua"),
+            before_headers == after_headers,
+        ),
+        (
+            json!(200),
+            json!(200),
+            2,
+            true,
+            IDENTITY_CHECKS.len(),
+            true,
+            true,
+            true,
+            true,
+        ),
+        "before_reports={before_reports:?}\nafter_reports={after_reports:?}\nbefore_headers={before_headers:?}\nafter_headers={after_headers:?}"
     );
 }

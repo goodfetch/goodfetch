@@ -599,13 +599,26 @@ impl SessionLiveViewControl {
         }
     }
 
-    /// Acquires `PageHold::Person` for a newly opened page when a person
-    /// already holds control of this Session.
-    pub(super) fn hold_if_controlled(&self, page_id: &PageId, page: &OpenPage) {
+    /// The initial hold to acquire atomically when opening a page in this
+    /// Session while a person holds Live view control.
+    fn initial_hold(&self) -> Option<PageHold> {
+        self.holder.borrow().is_some().then_some(PageHold::Person)
+    }
+
+    /// Adopts `pre_held` (or acquires `PageHold::Person` when `pre_held` is
+    /// `None`) for a newly opened page while a person holds control of this
+    /// Session; drops `pre_held` if control was released before adoption.
+    pub(super) fn adopt_or_hold(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        pre_held: Option<crate::pool::Hold>,
+    ) {
         if self.holder.borrow().is_none() {
+            drop(pre_held);
             return;
         }
-        let hold = page.hold(PageHold::Person);
+        let hold = pre_held.unwrap_or_else(|| page.hold(PageHold::Person));
         let redundant = {
             let mut guard = self.holds.lock();
             if self.holder.borrow().is_some() {
@@ -2239,27 +2252,12 @@ impl Sessions {
             .handler_pages
             .value(run.identity.id(), session, opening);
         lease_holds(&value)?;
-        if matches!(role, PageRole::Pool { reuse_spare: true }) {
-            let reader = self
-                .handler_pages
-                .reader(run.identity.id(), session, opening);
-            let observer = self
-                .handler_pages
-                .observer(run.identity.id(), session, opening);
-            if let Some(page) = self
-                .try_take_spare_page(session, &open, &value, reader, observer)
+        if matches!(role, PageRole::Pool { reuse_spare: true })
+            && let Some(opened) = self
+                .try_reuse_spare_page(session, &open, &value, opening, held)
                 .await?
-            {
-                // The Spare page already holds its governor admission; drop
-                // any extra pre-admitted permit carried in `held`.
-                drop(held.take());
-                tracing::Span::current().record("page_id", page.0.as_str());
-                mark_egress(&open, session).await;
-                return Ok(PageOpened {
-                    page_id: page,
-                    session_id: session.clone(),
-                });
-            }
+        {
+            return Ok(opened);
         }
         let admission = match held.take() {
             Some(held) => held,
@@ -2282,11 +2280,16 @@ impl Sessions {
         // `timeout.launch` (ADR 0080, #2683, #2813).
         // A Session closed while the page waited, or whose browser went
         // under it, raises what its table says now (#697, S8, S9).
-        let (driver, in_browser) =
-            match Box::pin(open.seat.new_page(Visibility::Visible, &mut budget)).await {
-                Ok(opened) => opened,
-                Err(error) => return Err(open_session.life.settled(error).await),
-            };
+        let (driver, in_browser, pre_held) = match Box::pin(open.seat.new_page(
+            Visibility::Visible,
+            &mut budget,
+            open.live_view_control.initial_hold(),
+        ))
+        .await
+        {
+            Ok(opened) => opened,
+            Err(error) => return Err(open_session.life.settled(error).await),
+        };
         let driver = driver
             .with_value(value, clock)
             .with_progress(run.progress.clone(), clock)
@@ -2305,6 +2308,7 @@ impl Sessions {
             admission,
             events: context.events().clone(),
             popup_of: None,
+            pre_held,
         };
         let adopted = match Box::pin(budget.within(counted_as_opening(
             run.identity.metrics().counted_work(),
@@ -2325,6 +2329,34 @@ impl Sessions {
             page_id: page,
             session_id: session.clone(),
         })
+    }
+
+    async fn try_reuse_spare_page(
+        &self,
+        session: &SessionId,
+        open: &Arc<Session>,
+        value: &PageValue,
+        opening: PageOpening<'_>,
+        held: &HeldPlace,
+    ) -> Result<Option<PageOpened>, CallError> {
+        let run_id = open.run.identity.id();
+        let reader = self.handler_pages.reader(run_id, session, opening);
+        let observer = self.handler_pages.observer(run_id, session, opening);
+        let Some(page) = self
+            .try_take_spare_page(session, open, value, reader, observer)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // The Spare page already holds its governor admission; drop any extra
+        // pre-admitted permit carried in `held`.
+        drop(held.take());
+        tracing::Span::current().record("page_id", page.0.as_str());
+        mark_egress(open, session).await;
+        Ok(Some(PageOpened {
+            page_id: page,
+            session_id: session.clone(),
+        }))
     }
 
     /// Closes the Session `session`: its pages and its browser context
@@ -2423,6 +2455,7 @@ impl Sessions {
                 admission,
                 events: context.events().clone(),
                 popup_of: None,
+                pre_held: None,
             }),
         )
         .await?;

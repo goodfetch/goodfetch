@@ -24,7 +24,7 @@ use crate::page::{browser_command_lines, opened, started_with};
 const SEED: u64 = 696;
 
 /// What the identity page reports, beside that it ran.
-const IDENTITY_CHECKS: [&str; 11] = [
+pub(crate) const IDENTITY_CHECKS: [&str; 11] = [
     "user_agent",
     "brands",
     "full_version_list",
@@ -73,7 +73,7 @@ fn reports(proving_ground: &ProvingGround, path: &str) -> Vec<(String, String)> 
     clippy::disallowed_methods,
     reason = "the test polls the Proving ground on its own thread, never an async worker"
 )]
-fn reports_once(
+pub(crate) fn reports_once(
     proving_ground: &ProvingGround,
     path: &str,
     done: impl Fn(&[(String, String)]) -> bool,

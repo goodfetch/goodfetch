@@ -1129,3 +1129,211 @@ fn remote_browser_host_page_lend_binds_crawl_lease_cuts_on_release_and_records_u
     assert_eq!(verified2["result"]["intact"], json!(true), "{verified2}");
     engine2.finish();
 }
+
+/// Top-level browser processes launched for `env` (excluding Chromium helper
+/// subprocesses with `--type=`).
+#[cfg(unix)]
+fn browser_pids(env: &TestEnv) -> Vec<u32> {
+    let name = env.folder().file_name().unwrap().to_string_lossy();
+    let marker = name.rsplit(' ').next().unwrap().to_owned();
+    let listed = std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid=,args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|line| {
+            line.contains(&marker) && line.contains("--user-data-dir=") && !line.contains("--type=")
+        })
+        .filter_map(|line| line.trim_start().split_once(' ')?.0.parse().ok())
+        .collect()
+}
+
+/// A browser holding a page under a raw CDP attach bound to its work item's
+/// lease (`page.lend()`) is NOT recycled while the attach is open even after
+/// crossing `governor.browser.recycle_pages`, and is recycled once the attach
+/// ends with its work item's lease (ADR 0040, SA-09).
+///
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `operation:page.lend`
+#[test]
+fn a_browser_held_by_a_lease_bound_raw_cdp_attach_is_recycled_only_once_the_attach_ends() {
+    let env = TestEnv::new();
+    let site = LocalSite::start();
+    let mut engine = browser_engine(&env);
+    let run_id = "raw-cdp-pool-hold";
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": [
+                { "url": site.page("/a"), "label": "page" },
+                { "url": site.page("/b"), "label": "page" },
+                { "url": site.page("/c"), "label": "page" },
+                { "url": site.page("/d"), "label": "page" },
+                { "url": site.page("/e"), "label": "page" },
+            ],
+            "settings": site.settings(json!({
+                "browser": { "cdp_command_log": true },
+                "crawl": {
+                    "handler": { "concurrency": 2 },
+                    "browser": { "page_reuse": false },
+                },
+                "governor": {
+                    "browser": {
+                        "contexts_per_process": 8,
+                        "recycle_pages": 3,
+                    }
+                },
+                "session": {
+                    "pool": {
+                        "max_size": 2,
+                        "session_concurrency": 1,
+                        "growth": "on_demand"
+                    }
+                }
+            })),
+            "labels": { "page": {} },
+        }
+    }));
+
+    let next_handler = |engine: &mut Attached| -> Value {
+        loop {
+            let msg = engine.next().expect("engine closed before handler request");
+            if msg.get("id") == Some(&json!("start")) {
+                assert!(msg.get("result").is_some(), "crawl.start failed: {msg}");
+            }
+            if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+                return msg;
+            }
+        }
+    };
+
+    // 1. First two concurrent handlers open on two Sessions sharing browser 1 (`served = 2`).
+    let h1 = next_handler(&mut engine);
+    let h2 = next_handler(&mut engine);
+    let page1 = h1["params"]["page_id"].as_str().unwrap().to_owned();
+    #[cfg(unix)]
+    let pids_initial = browser_pids(&env);
+    #[cfg(unix)]
+    assert_eq!(
+        pids_initial.len(),
+        1,
+        "both Sessions must share browser 1: {pids_initial:?}"
+    );
+
+    // 2. Handler 1 lends its page (bound to its work item's lease) -> `PageHold::Held` on browser 1.
+    let lent = rpc(
+        &mut engine,
+        "lend-hold",
+        "page.lend",
+        &json!({ "page_id": page1 }),
+    );
+    let ws_url = lent["result"]["url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("page.lend must succeed: {lent}"))
+        .to_owned();
+    let auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ws = WsClient::connect(&ws_url, &auth).expect("WebSocket handshake must succeed");
+
+    // 3. Finish handler 2 -> seed 3 opens in browser 1 (`served = 3 >= recycle_pages = 3`),
+    //    then finish handler 3 -> seed 4 ALSO opens in browser 1 because the attach holds it.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": h2["id"],
+        "result": {}
+    }));
+    let h3 = next_handler(&mut engine);
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": h3["id"],
+        "result": {}
+    }));
+    let h4 = next_handler(&mut engine);
+
+    // While the attach holds browser 1 past `recycle_pages = 3`: still only 1 browser
+    // process (no replacement browser launched) and the lent CDP connection stays live.
+    #[cfg(unix)]
+    let pids_while_held = browser_pids(&env);
+    ws.send_text(r#"{"id":1,"method":"Browser.getVersion","params":{}}"#);
+    let (opcode, payload) = ws
+        .read_frame()
+        .expect("lent CDP session must stay live while held past recycle_pages");
+    assert_eq!(opcode, 0x1);
+    let version: Value = serde_json::from_slice(&payload).unwrap();
+    assert!(version.get("result").is_some(), "{version}");
+
+    // 4. Finish handler 1 while handler 4 stays open -> its work item lease ends
+    //    (`lease_released`), cutting the attach and dropping the pool hold so browser 1
+    //    retires immediately. Handler 5 cannot be dispatched until handler 1's teardown
+    //    (including attach teardown and pool-hold release) finishes, so handler 5 opens
+    //    in replacement browser 2 while handler 4 is still open on retiring browser 1.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": h1["id"],
+        "result": {}
+    }));
+    let close_reason = ws
+        .wait_for_close_reason()
+        .expect("WebSocket must close when work item lease ends");
+    assert_eq!(close_reason, "lease_released");
+
+    let h5 = next_handler(&mut engine);
+
+    // 5. Finish handler 4 -> retiring browser 1 has no open pages left and closes,
+    //    leaving only replacement browser 2 serving handler 5.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": h4["id"],
+        "result": {}
+    }));
+    #[cfg(unix)]
+    let pids_after_release = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let pids = browser_pids(&env);
+            if (pids.len() == 1 && pids != pids_initial) || std::time::Instant::now() >= deadline {
+                break pids;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": h5["id"],
+        "result": {}
+    }));
+    let report = rpc(
+        &mut engine,
+        "report",
+        "run.report",
+        &json!({ "run_id": run_id }),
+    );
+    assert_eq!(
+        report["result"]["lifecycle"],
+        json!("finished"),
+        "crawl must finish cleanly: {report}"
+    );
+    engine.finish();
+
+    let contexts_after_release = goodfetch_test_client::contexts_created(&env, run_id);
+    assert!(
+        contexts_after_release >= 3,
+        "after attach ends, browser 1 must recycle and open a replacement context: {contexts_after_release}"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        (
+            pids_while_held == pids_initial,
+            pids_after_release.len(),
+            pids_after_release != pids_initial,
+        ),
+        (true, 1, true),
+        "initial={pids_initial:?} while_held={pids_while_held:?} after_release={pids_after_release:?}"
+    );
+}

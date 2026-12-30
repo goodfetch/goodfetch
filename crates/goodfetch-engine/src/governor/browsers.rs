@@ -254,6 +254,17 @@ impl GovernedBrowser {
             .and_then(|entry| entry.footprint)
     }
 
+    /// As [`Self::measured_footprint`], using [`Mutex::lock_on_drop`] so
+    /// `Drop` clean-up never double-panics while unwinding (ADR 0148).
+    pub fn measured_footprint_on_drop(&self) -> Option<BrowserFootprint> {
+        self.browsers
+            .table
+            .lock_on_drop()?
+            .list
+            .get(&self.id)
+            .and_then(|entry| entry.footprint)
+    }
+
     /// Answers once the governor shed it: the pool closes it when it holds
     /// no open page, and recycles it otherwise. The future holds no borrow
     /// of the browser, so a task may wait on it while the pool keeps it.

@@ -48,7 +48,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 const EXPORT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// The ops token the Daemon of `env` made.
-fn ops_token(env: &TestEnv) -> String {
+pub(crate) fn ops_token(env: &TestEnv) -> String {
     std::fs::read_to_string(HomeLayout::of(env.home()).daemon_file(DaemonFile::OpsToken)).unwrap()
 }
 
@@ -239,7 +239,7 @@ fn metrics_answer_the_ops_token_with_the_runtimes_metrics_under_bounded_labels()
 
 /// The value of the series `name` with no label in the Prometheus text
 /// `/metrics` at `address` answers `token`, if it has one.
-fn unlabelled(address: SocketAddr, token: &str, name: &str) -> Option<f64> {
+pub(crate) fn unlabelled(address: SocketAddr, token: &str, name: &str) -> Option<f64> {
     let (_, text) = get(address, "/metrics", Some(token));
     series(&text)
         .into_iter()

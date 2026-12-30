@@ -602,11 +602,49 @@ struct CapturedOriginStorage {
 }
 
 impl<B: Connect> SessionDriver<B> {
+    /// The `browserContextId` parameter passed to CDP commands that omit it
+    /// for the browser's default context (Borrowed browsers and in-place
+    /// `profile_directory` launches, ADR 0056).
+    fn cdp_context_id(
+        &self,
+        context: &browser::BrowserContextID,
+    ) -> Option<browser::BrowserContextID> {
+        (!self.browser.uses_default_context() || self.explicit_non_default_context)
+            .then(|| context.clone())
+    }
+
     /// The Session's cookies and the `localStorage` and `IndexedDB` databases
     /// of each of `origins`, as its browser context holds them now; nothing
     /// when it has none.
     pub(crate) async fn capture(&self, origins: &Origins) -> Result<Carried, CallError> {
         Ok(self.capture_if_seated(origins).await?.unwrap_or_default())
+    }
+
+    /// Captures only non-persistent session cookies from this Session's
+    /// browser context (used when relaunching an in-place `profile_directory`
+    /// browser, where Chromium itself persists `localStorage`, `IndexedDB`,
+    /// and persistent cookies on disk; ADRs 0040 and 0056).
+    pub(crate) async fn capture_session_cookies(&self) -> Result<Carried, CallError> {
+        let Some(context) = self.context.get() else {
+            return Ok(Carried::default());
+        };
+        let browser = self.browser.connect().await?;
+        let call = browser.opening();
+        let cookies = browser
+            .send(
+                None,
+                &storage::GetCookiesParams {
+                    browser_context_id: self.cdp_context_id(context),
+                },
+                &call,
+            )
+            .await?
+            .cookies
+            .into_iter()
+            .filter(|cookie| cookie.session)
+            .map(cookie_param)
+            .collect();
+        Ok(Carried::from_captured(cookies, Vec::new(), Vec::new()))
     }
 
     /// Captures the Session's live cookies and origin storage when its browser
@@ -622,11 +660,12 @@ impl<B: Connect> SessionDriver<B> {
         };
         let browser = self.browser.connect().await?;
         let call = browser.opening();
+        let context_id = self.cdp_context_id(context);
         let cookies = browser
             .send(
                 None,
                 &storage::GetCookiesParams {
-                    browser_context_id: Some(context.clone()),
+                    browser_context_id: context_id.clone(),
                 },
                 &call,
             )
@@ -641,7 +680,7 @@ impl<B: Connect> SessionDriver<B> {
         let mut stored = Vec::new();
         let mut indexed_db = Vec::new();
         for origin in origins.list() {
-            let captured = read_origin_storage_for(&browser, context, &origin).await?;
+            let captured = read_origin_storage_for(&browser, context_id.as_ref(), &origin).await?;
             if !captured.local_storage.is_empty() {
                 stored.push((origin.clone(), captured.local_storage));
             }
@@ -666,7 +705,8 @@ impl<B: Connect> SessionDriver<B> {
             return Ok(None);
         };
         let browser = self.browser.connect().await?;
-        let captured = read_origin_storage_for(&browser, context, origin).await?;
+        let context_id = self.cdp_context_id(context);
+        let captured = read_origin_storage_for(&browser, context_id.as_ref(), origin).await?;
         Ok(Some(captured.local_storage))
     }
 
@@ -675,6 +715,7 @@ impl<B: Connect> SessionDriver<B> {
     pub(crate) async fn restore(&self, carried: &Carried) -> Result<(), CallError> {
         let browser = self.browser.connect().await?;
         let context = self.context_in(&browser).await?;
+        let context_id = self.cdp_context_id(&context);
         let call = browser.opening();
         if !carried.cookies().is_empty() {
             browser
@@ -682,7 +723,7 @@ impl<B: Connect> SessionDriver<B> {
                     None,
                     &storage::SetCookiesParams {
                         cookies: carried.cookies().to_vec(),
-                        browser_context_id: Some(context.clone()),
+                        browser_context_id: context_id.clone(),
                     },
                     &call,
                 )
@@ -715,7 +756,7 @@ impl<B: Connect> SessionDriver<B> {
                 .push((WRITE_OPFS, files.clone()));
         }
         for (origin, calls) in by_origin {
-            on_origin(&browser, &context, origin, &calls).await?;
+            on_origin(&browser, context_id.as_ref(), origin, &calls).await?;
         }
         if let Some(authenticators) = carried.virtual_authenticators() {
             restore_virtual_authenticators(&browser, &context, authenticators, &call).await?;
@@ -755,7 +796,7 @@ impl<B: Connect> SessionDriver<B> {
             .send(
                 None,
                 &storage::GetCookiesParams {
-                    browser_context_id: Some(context.clone()),
+                    browser_context_id: self.cdp_context_id(context),
                 },
                 &call,
             )
@@ -779,7 +820,7 @@ impl<B: Connect> SessionDriver<B> {
                 None,
                 &storage::SetCookiesParams {
                     cookies: params,
-                    browser_context_id: Some(context),
+                    browser_context_id: self.cdp_context_id(&context),
                 },
                 &call,
             )
@@ -802,12 +843,13 @@ impl<B: Connect> SessionDriver<B> {
         };
         let browser = self.browser.connect().await?;
         let call = browser.opening();
+        let context_id = self.cdp_context_id(context);
         if clear_all {
             browser
                 .send(
                     None,
                     &storage::ClearCookiesParams {
-                        browser_context_id: Some(context.clone()),
+                        browser_context_id: context_id,
                     },
                     &call,
                 )
@@ -818,7 +860,7 @@ impl<B: Connect> SessionDriver<B> {
             .send(
                 None,
                 &storage::GetCookiesParams {
-                    browser_context_id: Some(context.clone()),
+                    browser_context_id: context_id.clone(),
                 },
                 &call,
             )
@@ -835,7 +877,7 @@ impl<B: Connect> SessionDriver<B> {
                 None,
                 &target::CreateTargetParams {
                     url: "about:blank".to_owned(),
-                    browser_context_id: Some(context.clone()),
+                    browser_context_id: context_id,
                     left: None,
                     top: None,
                     width: None,
@@ -1068,7 +1110,7 @@ impl PageDriver {
 /// returns an empty/malformed payload (#4784, #4785).
 async fn read_origin_storage_for(
     browser: &Browser,
-    context: &browser::BrowserContextID,
+    context: Option<&browser::BrowserContextID>,
     origin: &str,
 ) -> Result<CapturedOriginStorage, CallError> {
     let Some(mut values) = on_origin(
@@ -1105,7 +1147,7 @@ async fn read_origin_storage_for(
 /// committing the empty document); the page closes whatever happens.
 async fn on_origin(
     browser: &Browser,
-    context: &browser::BrowserContextID,
+    context: Option<&browser::BrowserContextID>,
     origin: &str,
     calls: &[(&str, Value)],
 ) -> Result<Option<Vec<Value>>, CallError> {
@@ -1115,7 +1157,7 @@ async fn on_origin(
             None,
             &target::CreateTargetParams {
                 url: "about:blank".to_owned(),
-                browser_context_id: Some(context.clone()),
+                browser_context_id: context.cloned(),
                 left: None,
                 top: None,
                 width: None,

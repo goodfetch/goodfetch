@@ -51,7 +51,7 @@ fn open_person_client(found: &RuntimeFile) -> DaemonClient {
     client
 }
 
-fn open_viewer_with_token(
+pub(crate) fn open_viewer_with_token(
     address: SocketAddr,
     auth_token: &str,
     session: &str,
@@ -72,7 +72,7 @@ fn open_viewer_with_token(
     socket
 }
 
-fn live_view_addr(client: &mut DaemonClient) -> SocketAddr {
+pub(crate) fn live_view_addr(client: &mut DaemonClient) -> SocketAddr {
     let status = client.call(900, "daemon.status", &json!({}));
     let addr = status["result"]["live_view"]
         .as_str()
@@ -166,7 +166,7 @@ fn click_at(socket: &mut WebSocket<TcpStream>, x: f64, y: f64) {
     }
 }
 
-fn take_control(socket: &mut WebSocket<TcpStream>) {
+pub(crate) fn take_control(socket: &mut WebSocket<TcpStream>) {
     socket
         .send(Message::text(
             json!({ "kind": "control", "act": "take" }).to_string(),
@@ -182,7 +182,7 @@ fn take_control(socket: &mut WebSocket<TcpStream>) {
     );
 }
 
-fn hand_back_expecting(socket: &mut WebSocket<TcpStream>, expected: &str) {
+pub(crate) fn hand_back_expecting(socket: &mut WebSocket<TcpStream>, expected: &str) {
     socket
         .send(Message::text(
             json!({ "kind": "control", "act": "hand_back" }).to_string(),

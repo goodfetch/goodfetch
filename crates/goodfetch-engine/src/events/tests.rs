@@ -30,11 +30,12 @@ fn waiting_for_a_command_the_stopped_stream_never_read_ends_with_the_stream() {
         permit.send(Command::Publish(Publish {
             event: &SYSTEM_INFO,
             scope: None,
-            data: super::EventData::encode(
+            coalesce_key: None,
+            data: super::NonModelPayload::Encoded(super::EventData::encode(
                 &Value::Null,
                 &goodfetch_counted_work::CountedWork::default(),
-            ),
-            model_data: None,
+            )),
+            model_data: super::ModelPayload::Same,
             fold: None,
             accepted,
         }));
@@ -165,4 +166,209 @@ fn credits_try_spend_returns_zero_when_semaphore_closed_with_permits() {
     // which previously caused an infinite spin loop in `try_spend`.
     credits.0.close();
     assert_eq!(credits.try_spend(2), 0);
+}
+
+/// Regression test for B2 (`publish_with_model_redaction`):
+/// 1. When `!model_subscribed`, `OmitForModels` skips racing `for_model`
+///    subscribers (never falling back to unredacted `data`) with 0 extra encodes.
+/// 2. When ONLY `for_model` subscriber(s) exist, only 1 E1 encode occurs.
+/// 3. `EventClass::Lossless` is explicitly rejected (0 encodes, 0 delivery).
+/// 4. `scope = run_id` matches `subscribe_for_run(Some(run_id))`, while
+///    `coalesce_key = session_id` coalesces per Session within the same Run.
+#[test]
+fn publish_with_model_redaction_prevents_toctou_leak_avoids_double_encode_rejects_lossless_and_matches_run_filter()
+ {
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_protocol::page::PAGE_DOWNLOAD;
+    use goodfetch_protocol::page::attended::SESSION_CONTROL_EVENT;
+    use goodfetch_protocol::run::RunId;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let work = CountedWork::default();
+        let events = Events::start(
+            EventsOptions::default(),
+            EngineInstance::new("0123456789abcdef"),
+            &owner,
+            work.clone(),
+        );
+
+        let run1 = RunId::parse("run-b2-1").unwrap();
+        let run2 = RunId::parse("run-b2-2").unwrap();
+
+        // 1) TOCTOU guard: even if a `for_model` subscriber is present when a
+        // `Publish` with `ModelPayload::OmitForModels` reaches the stream
+        // (simulating a model subscribing between publish-time check and
+        // `Stream::accept_telemetry`), the model subscriber MUST NOT receive
+        // unredacted `data`, while the non-model subscriber receives it.
+        let mut program_run1 = events
+            .subscribe_for_run(None, Some(run1.clone()), false, false)
+            .await
+            .unwrap();
+        let mut racing_model = events
+            .subscribe_for_run(None, Some(run1.clone()), false, true)
+            .await
+            .unwrap();
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        events
+            .commands
+            .send(Command::Publish(Publish {
+                event: &SESSION_CONTROL_EVENT,
+                scope: Some(super::EventScope::Shared(std::sync::Arc::from("run-b2-1"))),
+                coalesce_key: Some(std::sync::Arc::from("s-1")),
+                data: super::NonModelPayload::Encoded(super::EventData::encode(
+                    &serde_json::json!({ "holder": "alice-secret", "acting": "person" }),
+                    &work,
+                )),
+                model_data: super::ModelPayload::OmitForModels,
+                fold: None,
+                accepted: accepted_tx,
+            }))
+            .await
+            .unwrap();
+        accepted_rx.await.unwrap();
+
+        let got_program = program_run1.next(4).await.unwrap();
+        assert_eq!(got_program.len(), 1);
+        assert!(got_program[0].data.json().contains("alice-secret"));
+
+        // Publish a normal redacted event afterwards and verify `racing_model`
+        // NEVER received the omitted unredacted payload before it.
+        events
+            .publish_with_model_redaction(
+                &SESSION_CONTROL_EVENT,
+                Some("run-b2-1"),
+                Some("s-1"),
+                &serde_json::json!({ "holder": "alice-secret", "acting": "person", "pos": 2 }),
+                &serde_json::json!({ "acting": "person", "pos": 2 }),
+            )
+            .await;
+        let got_model = racing_model.next(4).await.unwrap();
+        assert_eq!(got_model.len(), 1);
+        assert!(!got_model[0].data.json().contains("alice-secret"));
+        assert!(got_model[0].data.json().contains("\"pos\":2"));
+        let _ = program_run1.next(4).await.unwrap();
+
+        // 2) Only non-model subscriber: exactly 1 E1 encode (0 extra for model).
+        drop(racing_model);
+        let _ = events.model_subscribed.clone().wait_for(|&sub| !sub).await;
+        let encodes_before = work.read(Row::MessageEncodes);
+        events
+            .publish_with_model_redaction(
+                &SESSION_CONTROL_EVENT,
+                Some("run-b2-1"),
+                Some("s-1"),
+                &serde_json::json!({ "holder": "alice", "pos": 3 }),
+                &serde_json::json!({ "pos": 3 }),
+            )
+            .await;
+        assert_eq!(work.read(Row::MessageEncodes) - encodes_before, 1);
+        let _ = program_run1.next(4).await.unwrap();
+
+        // 3) Only model subscriber: exactly 1 E1 encode (NO double-encode!).
+        drop(program_run1);
+        let _ = events
+            .non_model_subscribed
+            .clone()
+            .wait_for(|&sub| !sub)
+            .await;
+        let mut model_only = events
+            .subscribe_for_run(None, Some(run1.clone()), false, true)
+            .await
+            .unwrap();
+        let encodes_before = work.read(Row::MessageEncodes);
+        events
+            .publish_with_model_redaction(
+                &SESSION_CONTROL_EVENT,
+                Some("run-b2-1"),
+                Some("s-1"),
+                &serde_json::json!({ "holder": "bob-secret", "pos": 4 }),
+                &serde_json::json!({ "acting": "person", "pos": 4 }),
+            )
+            .await;
+        assert_eq!(work.read(Row::MessageEncodes) - encodes_before, 1);
+        let got = model_only.next(4).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].data.json().contains("bob-secret"));
+        assert!(got[0].data.json().contains("\"pos\":4"));
+
+        // 4) Lossless event is explicitly rejected (0 encodes, 0 delivery).
+        let encodes_before = work.read(Row::MessageEncodes);
+        events
+            .publish_with_model_redaction(
+                &PAGE_DOWNLOAD,
+                Some("run-b2-1"),
+                None,
+                &serde_json::json!({ "secret": "leak" }),
+                &serde_json::json!({ "safe": true }),
+            )
+            .await;
+        assert_eq!(work.read(Row::MessageEncodes), encodes_before);
+
+        // 5) `run_id` filter matches `run1`, excludes `run2`, and coalesces per
+        // `session_id` without clobbering another Session in the same Run.
+        let mut sub_run1 = events
+            .subscribe_for_run(None, Some(run1), false, false)
+            .await
+            .unwrap();
+        let mut sub_run2 = events
+            .subscribe_for_run(None, Some(run2), false, false)
+            .await
+            .unwrap();
+        events
+            .publish_with_model_redaction(
+                &SESSION_CONTROL_EVENT,
+                Some("run-b2-1"),
+                Some("s-1"),
+                &serde_json::json!({ "session_id": "s-1", "pos": 10 }),
+                &serde_json::json!({ "session_id": "s-1", "pos": 10 }),
+            )
+            .await;
+        events
+            .publish_with_model_redaction(
+                &SESSION_CONTROL_EVENT,
+                Some("run-b2-1"),
+                Some("s-1"),
+                &serde_json::json!({ "session_id": "s-1", "pos": 11 }),
+                &serde_json::json!({ "session_id": "s-1", "pos": 11 }),
+            )
+            .await;
+        events
+            .publish_with_model_redaction(
+                &SESSION_CONTROL_EVENT,
+                Some("run-b2-1"),
+                Some("s-2"),
+                &serde_json::json!({ "session_id": "s-2", "pos": 1 }),
+                &serde_json::json!({ "session_id": "s-2", "pos": 1 }),
+            )
+            .await;
+        let batch = sub_run1.next(8).await.unwrap();
+        assert_eq!(batch.len(), 2, "two Sessions in one Run must not coalesce");
+        assert!(batch[0].data.json().contains("\"session_id\":\"s-1\""));
+        assert!(batch[0].data.json().contains("\"pos\":11"));
+        assert_eq!(batch[0].dropped, 1);
+        assert!(batch[1].data.json().contains("\"session_id\":\"s-2\""));
+        assert_eq!(batch[1].dropped, 0);
+
+        // `run2` received nothing from `run1`.
+        events
+            .publish_with_model_redaction(
+                &SESSION_CONTROL_EVENT,
+                Some("run-b2-2"),
+                Some("s-other"),
+                &serde_json::json!({ "session_id": "s-other", "pos": 1 }),
+                &serde_json::json!({ "session_id": "s-other", "pos": 1 }),
+            )
+            .await;
+        let run2_batch = sub_run2.next(4).await.unwrap();
+        assert_eq!(run2_batch.len(), 1);
+        assert!(
+            run2_batch[0]
+                .data
+                .json()
+                .contains("\"session_id\":\"s-other\"")
+        );
+
+        owner.stop().await;
+    });
 }

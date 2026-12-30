@@ -68,6 +68,9 @@ function fakeHost(
     listenPublished: () => {
       throw new Error("unexpected listenPublished");
     },
+    follow: () => {
+      throw new Error("unexpected follow");
+    },
   };
 }
 

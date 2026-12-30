@@ -88,6 +88,7 @@ impl Pages {
         first: FirstLoad<'_>,
         consent_deadline: &ConsentDeadline,
         events: &Events,
+        acts_for_model: bool,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let FirstLoad {
             response,
@@ -123,6 +124,7 @@ impl Pages {
                             reason,
                             consent_deadline,
                             events,
+                            acts_for_model,
                         )
                         .await;
                 }
@@ -150,6 +152,10 @@ impl Pages {
     /// recording the `blocking_off` Provenance entry and learning blocking off
     /// for the domain only when the retry clears the challenge and passes the
     /// Page check.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards navigation target, block context, event stream, and model flag to filter-list retry"
+    )]
     pub(super) async fn retry_challenge_without_lists(
         &self,
         page_id: &PageId,
@@ -158,6 +164,7 @@ impl Pages {
         first_url: &str,
         block: &Block,
         events: Option<&Events>,
+        acts_for_model: bool,
     ) -> Result<ChallengeRetryResult, CallError> {
         let RetryTarget {
             destination,
@@ -170,8 +177,9 @@ impl Pages {
         let lists_off = page.owner.suspend_filter_lists();
         let navigated = page
             .life
-            .call(
+            .call_for(
                 PageEvent::Goto,
+                acts_for_model,
                 page_navigation::navigate(
                     &page.owner,
                     page.driver.clone(),
@@ -363,6 +371,10 @@ impl Pages {
     /// a load that failed included, and this load's outcome answers the
     /// call: its document's Block cause, judged as the first's was, raises
     /// `blocked`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards navigation context, retry reason, consent deadline, events, and model flag"
+    )]
     async fn again_without_lists(
         &self,
         page_id: &PageId,
@@ -371,6 +383,7 @@ impl Pages {
         reason: Reason,
         consent_deadline: &ConsentDeadline,
         events: &Events,
+        acts_for_model: bool,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let again = match first.destination {
             Destination::Url(url) => Destination::Url(url),
@@ -380,8 +393,9 @@ impl Pages {
         let lists_off = page.owner.suspend_filter_lists();
         let navigated = page
             .life
-            .call(
+            .call_for(
                 PageEvent::Goto,
+                acts_for_model,
                 page_navigation::navigate(
                     &page.owner,
                     page.driver.clone(),

@@ -23,7 +23,7 @@ use goodfetch_engine::client::{Client, ClientRequestError};
 use goodfetch_engine::events::Events;
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, DEADLINE_EXCEEDED, Form};
+use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, Form};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::page::pause::{HUMAN_PAUSE_DECLINED, PagePauseParams};
 use goodfetch_protocol::page::recovery::{
@@ -31,8 +31,7 @@ use goodfetch_protocol::page::recovery::{
     SessionLoginEnded, SessionLoginHandleParams, SessionLoginHandled, SessionOnLoginParams,
 };
 use goodfetch_protocol::page::{
-    JudgedBy, LOGGED_OUT, LoggedOutDetails, Navigated, PAGE_CRASHED, PageId, PageResponse,
-    SessionId, WaitUntil,
+    JudgedBy, LOGGED_OUT, LoggedOutDetails, Navigated, PageId, PageResponse, SessionId, WaitUntil,
 };
 use goodfetch_protocol::settings::recovery::SessionRecoveryRefresh;
 use goodfetch_protocol::settings::{
@@ -40,7 +39,7 @@ use goodfetch_protocol::settings::{
 };
 use serde_json::{Value, json};
 
-use super::{Pages, arrival, in_call};
+use super::{Pages, arrival, in_call, is_fatal_lifecycle_error};
 use crate::browser_fetch;
 use crate::cdp::driver::{Arrived, ArrivedDocument, PageDriver};
 use crate::page_navigation::{self, Destination};
@@ -98,11 +97,6 @@ impl Drop for LoginHandlerGuard {
 enum RejudgeError {
     StepFailed(String),
     Fatal(CallError),
-}
-
-fn is_fatal_lifecycle_error(error: &CallError) -> bool {
-    let code = error.code();
-    code == CALL_CANCELLED.name || code == PAGE_CRASHED.name || code == CLOSED.name
 }
 
 /// Registers the `session.on_login` handler on `contribution`.
@@ -230,6 +224,7 @@ impl Pages {
             .map(|(_, values)| values)
             .unwrap_or_default();
         let settings = resolve_recovery_settings(page, &session_own);
+        let acts_for_model = context.is_some_and(CallContext::acts_for_model);
         let mut steps: Vec<RecoveryStepRecord> = Vec::new();
         let mut login_error: Option<String> = None;
 
@@ -245,6 +240,7 @@ impl Pages {
                         wait_until,
                         deadline.clone(),
                         events,
+                        acts_for_model,
                     )
                     .await
                 {
@@ -368,6 +364,7 @@ impl Pages {
                                     deadline.clone(),
                                     events,
                                     true,
+                                    acts_for_model,
                                 )
                                 .await
                             {
@@ -495,6 +492,7 @@ impl Pages {
                             deadline.clone(),
                             events,
                             false,
+                            acts_for_model,
                         )
                         .await
                     {
@@ -586,6 +584,7 @@ impl Pages {
             deadline,
             events,
             false,
+            context.acts_for_model(),
         )
         .await
     }
@@ -603,6 +602,7 @@ impl Pages {
         wait_until: WaitUntil,
         deadline: Option<goodfetch_engine::deadline::Deadline>,
         events: Option<&Events>,
+        acts_for_model: bool,
     ) -> Result<Navigated, RejudgeError> {
         let steps = page
             .owner
@@ -651,6 +651,7 @@ impl Pages {
             deadline,
             events,
             false,
+            acts_for_model,
         )
         .await
     }
@@ -668,6 +669,7 @@ impl Pages {
         deadline: Option<goodfetch_engine::deadline::Deadline>,
         events: Option<&Events>,
         allow_current_page: bool,
+        acts_for_model: bool,
     ) -> Result<Navigated, RejudgeError> {
         // If `login` already navigated the page off the login URL to the
         // target destination, judge that page directly; otherwise re-navigate
@@ -686,8 +688,9 @@ impl Pages {
             read_encoding,
         } = page
             .life
-            .call(
+            .call_for(
                 PageEvent::Goto,
+                acts_for_model,
                 page_navigation::navigate(
                     &page.owner,
                     page.driver.clone(),

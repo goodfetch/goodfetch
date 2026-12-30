@@ -12,6 +12,7 @@
 #[cfg(test)]
 mod tests;
 
+use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::live_view::LiveViewReleaseReason;
 
 /// Which connection holds or requests the Control lock: a Live view channel
@@ -26,29 +27,40 @@ pub(crate) enum HolderConnection {
     Rpc(u64),
 }
 
-/// A viewer or RPC connection together with its principal: two distinct
-/// connections of the same OS user are distinct holders, while the principal
-/// names who holds control in `queued` replies, requests, and Audit log entries.
+/// A viewer or RPC connection together with its principal and Audit [`Actor`]:
+/// two distinct connections of the same OS user are distinct holders, while
+/// `principal` names who holds control in `queued` replies and requests and
+/// `actor` records the authenticated Audit actor variant (ADR 0149).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Holder {
     /// The connection holding or requesting control.
     pub(crate) connection: HolderConnection,
-    /// The principal acting on that connection (the OS user or account name).
+    /// The principal acting on that connection (OS user, Named token name, or
+    /// non-person client surface label).
     pub(crate) principal: String,
+    /// The true Audit actor for this holder (`Person`, `NamedToken`, or
+    /// `ClientSurface`).
+    pub(crate) actor: Actor,
 }
 
 impl Holder {
     pub(crate) fn new(connection: u64, principal: impl Into<String>) -> Self {
+        let principal = principal.into();
+        let actor = Actor::Person {
+            name: principal.clone(),
+        };
         Self {
             connection: HolderConnection::LiveView(connection),
-            principal: principal.into(),
+            principal,
+            actor,
         }
     }
 
-    pub(crate) fn rpc(connection: u64, principal: impl Into<String>) -> Self {
+    pub(crate) fn rpc(connection: u64, principal: impl Into<String>, actor: Actor) -> Self {
         Self {
             connection: HolderConnection::Rpc(connection),
             principal: principal.into(),
+            actor,
         }
     }
 }
@@ -474,22 +486,35 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                     Transition::noop(ControlLockState::Contested { holder, requester })
                 }
             }
-            ControlLockEvent::RequestTimeout => Transition::ok(
-                ControlLockState::Held(requester.clone()),
-                vec![
-                    ControlEffect::Released {
-                        to: holder,
-                        reason: LiveViewReleaseReason::Granted,
-                    },
-                    ControlEffect::Granted {
-                        to: requester.clone(),
-                    },
-                    ControlEffect::Audit(ControlAudit::Taken {
-                        holder: requester,
-                        forced: false,
-                    }),
-                ],
-            ),
+            ControlLockEvent::RequestTimeout => {
+                // An RPC holder cannot receive `ShowRequest` or call
+                // `answer_control_request` (deferred to #1962), so a request
+                // timeout must never silently revoke the RPC holder and grant
+                // control to the requester (ADR 0151).
+                if matches!(holder.connection, HolderConnection::Rpc(_)) {
+                    Transition::ok(
+                        ControlLockState::Held(holder),
+                        vec![ControlEffect::RequestDropped { to: requester }],
+                    )
+                } else {
+                    Transition::ok(
+                        ControlLockState::Held(requester.clone()),
+                        vec![
+                            ControlEffect::Released {
+                                to: holder,
+                                reason: LiveViewReleaseReason::Granted,
+                            },
+                            ControlEffect::Granted {
+                                to: requester.clone(),
+                            },
+                            ControlEffect::Audit(ControlAudit::Taken {
+                                holder: requester,
+                                forced: false,
+                            }),
+                        ],
+                    )
+                }
+            }
             ControlLockEvent::Force(o) => {
                 if o == holder {
                     Transition::ok(
@@ -536,22 +561,40 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                     vec![ControlEffect::IdleWarning { to }],
                 )
             }
-            ControlLockEvent::IdleRelease => Transition::ok(
-                ControlLockState::Held(requester.clone()),
-                vec![
-                    ControlEffect::Released {
-                        to: holder,
-                        reason: LiveViewReleaseReason::Idle,
-                    },
-                    ControlEffect::Granted {
-                        to: requester.clone(),
-                    },
-                    ControlEffect::Audit(ControlAudit::Taken {
-                        holder: requester,
-                        forced: false,
-                    }),
-                ],
-            ),
+            ControlLockEvent::IdleRelease => {
+                if matches!(holder.connection, HolderConnection::Rpc(_))
+                    || matches!(requester.connection, HolderConnection::Rpc(_))
+                {
+                    Transition::ok(
+                        ControlLockState::Free,
+                        vec![
+                            ControlEffect::RequestDropped { to: requester },
+                            ControlEffect::Released {
+                                to: holder,
+                                reason: LiveViewReleaseReason::Idle,
+                            },
+                            ControlEffect::ReturnToWaiting,
+                        ],
+                    )
+                } else {
+                    Transition::ok(
+                        ControlLockState::Held(requester.clone()),
+                        vec![
+                            ControlEffect::Released {
+                                to: holder,
+                                reason: LiveViewReleaseReason::Idle,
+                            },
+                            ControlEffect::Granted {
+                                to: requester.clone(),
+                            },
+                            ControlEffect::Audit(ControlAudit::Taken {
+                                holder: requester,
+                                forced: false,
+                            }),
+                        ],
+                    )
+                }
+            }
             ControlLockEvent::HandBack(p) => {
                 if p == holder {
                     Transition::ok(
@@ -582,18 +625,30 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
             ),
             ControlLockEvent::ViewerLeft(p) => {
                 if p == holder {
-                    Transition::ok(
-                        ControlLockState::Held(requester.clone()),
-                        vec![
-                            ControlEffect::Granted {
-                                to: requester.clone(),
-                            },
-                            ControlEffect::Audit(ControlAudit::Taken {
-                                holder: requester,
-                                forced: false,
-                            }),
-                        ],
-                    )
+                    if matches!(holder.connection, HolderConnection::Rpc(_))
+                        || matches!(requester.connection, HolderConnection::Rpc(_))
+                    {
+                        Transition::ok(
+                            ControlLockState::Free,
+                            vec![
+                                ControlEffect::RequestDropped { to: requester },
+                                ControlEffect::ReturnToWaiting,
+                            ],
+                        )
+                    } else {
+                        Transition::ok(
+                            ControlLockState::Held(requester.clone()),
+                            vec![
+                                ControlEffect::Granted {
+                                    to: requester.clone(),
+                                },
+                                ControlEffect::Audit(ControlAudit::Taken {
+                                    holder: requester,
+                                    forced: false,
+                                }),
+                            ],
+                        )
+                    }
                 } else if p == requester {
                     Transition::noop(ControlLockState::Held(holder))
                 } else {

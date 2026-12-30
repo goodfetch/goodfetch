@@ -2774,7 +2774,8 @@ impl Sessions {
             emulation,
         } = plans;
         let HeldSettings { own, own_source } = held_settings;
-        if matches!(opener, Opener::Pool { .. }) && session_attended(own, run) {
+        let (attended, attended_layer) = session_attended_with_layer(own, run);
+        if matches!(opener, Opener::Pool { .. }) && attended {
             return Err(CallError::new(
                 &SETTING_NOT_APPLICABLE,
                 format!(
@@ -2783,7 +2784,7 @@ impl Sessions {
                 ),
                 &SettingNotApplicableDetails {
                     key: SESSION_ATTENDED.name.to_owned(),
-                    layer: SettingsLayer::Run,
+                    layer: attended_layer,
                     fix:
                         "set `session.attended` to `false` for crawl Runs, or open a Collie Session"
                             .to_owned(),
@@ -4672,8 +4673,10 @@ impl Sessions {
                         goodfetch_protocol::page::attended::SESSION_CONTROL.name,
                     ));
                 };
-                if let Err(error) = open.life.call().await
+                if open.life.state() != SessionState::Closing
+                    && let Err(error) = open.life.call().await
                     && !turn.is_ended()
+                    && open.life.state() != SessionState::Closing
                 {
                     return Err(error);
                 }
@@ -5043,6 +5046,10 @@ impl Sessions {
             drop(spare);
         }
         if crashed {
+            open.live_view_control.release();
+            if let Some(turn) = &open.turn {
+                turn.on_session_ended();
+            }
             open.owner.stop().await;
             forget_cached(open, session).await;
             return Ok(Ok(()));
@@ -7734,10 +7741,15 @@ async fn reopened_session(
     })
 }
 
-fn session_attended(settings: &Values, run: &BrowserRun) -> bool {
+fn session_attended_with_layer(settings: &Values, run: &BrowserRun) -> (bool, SettingsLayer) {
     let resolved =
         SessionSettings::new(settings, run.identity.settings().map(RunSettings::resolved));
-    value_as(&SESSION_ATTENDED, resolved.scoped(&SESSION_ATTENDED).0)
+    let (value, scope) = resolved.scoped(&SESSION_ATTENDED);
+    (value_as(&SESSION_ATTENDED, value), scope.layer())
+}
+
+fn session_attended(settings: &Values, run: &BrowserRun) -> bool {
+    session_attended_with_layer(settings, run).0
 }
 
 fn build_session_turn(
@@ -7753,7 +7765,12 @@ fn build_session_turn(
     Some(turn::SessionTurn::new(
         session,
         run.identity.metrics().counted_work().clone(),
-        Some((context.events().clone(), TaskStarter::clone(owner))),
+        Some((
+            run.identity.id().clone(),
+            context.events().clone(),
+            TaskStarter::clone(owner),
+            owner.token().clone(),
+        )),
     ))
 }
 

@@ -2557,3 +2557,491 @@ mod live_view_viewer_message {
         "fuzz/live_view_viewer_message"
     );
 }
+
+#[test]
+fn first_live_view_viewer_notifies_observer_watchers_immediately() {
+    use super::{ControlLockUpdate, ControlLockUpdateKind, LiveViewControlObserver};
+
+    struct RecordingObserver(watch::Sender<Vec<ControlLockUpdate>>);
+
+    impl LiveViewControlObserver for RecordingObserver {
+        fn control_taken(&self, _holder: &str) {}
+        fn control_released(&self) {}
+        fn lock_updated(&self, update: ControlLockUpdate) {
+            self.0.send_modify(|updates| updates.push(update));
+        }
+    }
+
+    struct ObservedSessions {
+        tabs: watch::Sender<Vec<PageId>>,
+        observer: Arc<dyn LiveViewControlObserver>,
+    }
+
+    impl WatchedSessions for ObservedSessions {
+        fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+            if *id != session() {
+                return None;
+            }
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let (_pause_tx, pause) = watch::channel(None);
+            Some(WatchedSession {
+                tabs: self.tabs.subscribe(),
+                sources: vec![Box::new(Source {
+                    name: "s",
+                    log: Arc::new(Mutex::new(Log::default())),
+                    start: Start::Answers,
+                    frames: rx,
+                })],
+                pause,
+                pause_responder: None,
+                input_dispatcher: None,
+                control_timings: None,
+                run_id: None,
+            })
+        }
+
+        fn control_observer(&self, id: &SessionId) -> Option<Arc<dyn LiveViewControlObserver>> {
+            (*id == session()).then(|| Arc::clone(&self.observer))
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let (updates_tx, mut updates_rx) = watch::channel(Vec::new());
+        let observer: Arc<dyn LiveViewControlObserver> = Arc::new(RecordingObserver(updates_tx));
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ObservedSessions {
+            tabs: tabs_tx,
+            observer,
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
+
+        let (s1, mut v1) = socket();
+        let serve1 = super::serve(
+            viewer_channel(&live_view, clock, "first-watcher", ViewerRole::Member),
+            s1,
+            std::future::pending(),
+        );
+        let drive = async {
+            v1.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v1, "opened").await["kind"], "opened");
+            let saw_first = updates_rx
+                .wait_for(|updates| {
+                    updates.iter().any(|u| {
+                        u.kind == ControlLockUpdateKind::MetadataChanged
+                            && u.watchers == vec!["first-watcher".to_owned()]
+                    })
+                })
+                .await
+                .is_ok();
+            assert!(
+                saw_first,
+                "first viewer must emit MetadataChanged naming it in watchers"
+            );
+            drop(v1);
+        };
+        let (res, ()) = tokio::join!(serve1, drive);
+        assert_eq!(res, Ok(()));
+        live_view.stop().await;
+    });
+}
+
+#[test]
+fn rpc_control_audit_records_true_actor_variant_and_requester_surface() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::connection::Surface;
+    use goodfetch_protocol::page::attended::TakeControlOutcome;
+
+    use crate::audit::AuditLog;
+    use crate::home::Home;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let home = Home::new(env.home().to_path_buf());
+        let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ControlSessions {
+            tabs: tabs_tx,
+            dispatcher: Arc::new(RecordingDispatcher(Arc::clone(&dispatched))),
+            timings: ControlTimings::default(),
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None)
+            .with_audit(audit.clone());
+
+        // 1) NamedToken takes & hands back -> Audit records Actor::NamedToken.
+        let named_actor = Actor::NamedToken {
+            name: "ci-bot".to_owned(),
+        };
+        assert_eq!(
+            live_view
+                .take_control(
+                    &session(),
+                    10,
+                    "ci-bot".to_owned(),
+                    named_actor.clone(),
+                    Surface::Rust,
+                )
+                .await
+                .unwrap(),
+            TakeControlOutcome::Granted
+        );
+        live_view
+            .hand_back(
+                &session(),
+                10,
+                "ci-bot".to_owned(),
+                named_actor.clone(),
+                Surface::Rust,
+            )
+            .await
+            .unwrap();
+
+        // 2) Remote TokenHolder takes & hands back -> Audit records Actor::ClientSurface (never OS user!).
+        let token_holder_actor = Actor::ClientSurface {
+            surface: Surface::SdkTypescript,
+        };
+        assert_eq!(
+            live_view
+                .take_control(
+                    &session(),
+                    11,
+                    "sdk_typescript".to_owned(),
+                    token_holder_actor.clone(),
+                    Surface::SdkTypescript,
+                )
+                .await
+                .unwrap(),
+            TakeControlOutcome::Granted
+        );
+        live_view
+            .hand_back(
+                &session(),
+                11,
+                "sdk_typescript".to_owned(),
+                token_holder_actor.clone(),
+                Surface::SdkTypescript,
+            )
+            .await
+            .unwrap();
+
+        // 3) LiveView(Kennel) holds, RPC(Rust) requests -> LiveView grants ->
+        // Audit takeover for RPC MUST record Surface::Rust (requester's surface),
+        // NEVER Surface::Kennel (prior holder's surface).
+        let (s1, mut v1) = socket();
+        let serve1 = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+            s1,
+            std::future::pending(),
+        );
+        let drive = async {
+            v1.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v1, "opened").await["kind"], "opened");
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v1, "control").await["holder"], "you");
+
+            let rpc_actor = Actor::Person {
+                name: "bob".to_owned(),
+            };
+            let queued = live_view
+                .take_control(
+                    &session(),
+                    12,
+                    "bob".to_owned(),
+                    rpc_actor.clone(),
+                    Surface::Rust,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                queued,
+                TakeControlOutcome::Queued {
+                    holder: "alice".to_owned(),
+                }
+            );
+            let req = hear_kind(&mut v1, "control_request").await;
+            assert_eq!(req["requester"], "bob");
+            v1.say(&json!({"kind": "control", "act": "grant"}));
+            let rel = hear_kind(&mut v1, "released").await;
+            assert_eq!(rel["reason"], "granted");
+
+            live_view
+                .hand_back(&session(), 12, "bob".to_owned(), rpc_actor, Surface::Rust)
+                .await
+                .unwrap();
+            drop(v1);
+        };
+        let (res, ()) = tokio::join!(serve1, drive);
+        assert_eq!(res, Ok(()));
+        live_view.stop().await;
+
+        let entries = audit.export().unwrap();
+        let taken: Vec<_> = entries
+            .iter()
+            .filter(|e| e.entry.kind == "live_view_control_taken")
+            .collect();
+        assert_eq!(taken.len(), 4, "expected 4 takeover entries: {taken:#?}");
+        assert_eq!(taken[0].entry.actor, named_actor);
+        assert_eq!(taken[0].entry.surface, Some(Surface::Rust));
+        assert_eq!(taken[1].entry.actor, token_holder_actor);
+        assert_eq!(taken[1].entry.surface, Some(Surface::SdkTypescript));
+        assert_eq!(
+            taken[2].entry.actor,
+            Actor::Person {
+                name: "alice".to_owned()
+            }
+        );
+        assert_eq!(taken[2].entry.surface, Some(Surface::Kennel));
+        assert_eq!(
+            taken[3].entry.actor,
+            Actor::Person {
+                name: "bob".to_owned()
+            }
+        );
+        assert_eq!(
+            taken[3].entry.surface,
+            Some(Surface::Rust),
+            "requester takeover must record requester's surface (Rust), not prior holder's (Kennel)"
+        );
+    });
+}
+
+#[test]
+fn headless_rpc_feed_honors_live_view_tier_survives_no_source_and_audits_capture_lost() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::connection::Surface;
+    use goodfetch_protocol::page::attended::TakeControlOutcome;
+
+    use crate::audit::AuditLog;
+    use crate::home::Home;
+
+    struct TieredSource {
+        tier: LiveViewTier,
+        start: Start,
+        frames: mpsc::UnboundedReceiver<Result<SourceFrame, WatchFailure>>,
+    }
+
+    impl FrameSource for TieredSource {
+        fn tier(&self) -> LiveViewTier {
+            self.tier
+        }
+
+        fn start<'a>(
+            &'a mut self,
+            _page: &'a PageId,
+            _size: FrameSize,
+        ) -> Watching<'a, Result<(), WatchFailure>> {
+            let start = self.start.clone();
+            Box::pin(async move {
+                match start {
+                    Start::Answers => Ok(()),
+                    Start::Fails(f) => Err(f),
+                    Start::Never => std::future::pending().await,
+                }
+            })
+        }
+
+        fn next(&mut self) -> Watching<'_, Result<SourceFrame, WatchFailure>> {
+            Box::pin(async {
+                self.frames
+                    .recv()
+                    .await
+                    .unwrap_or(Err(WatchFailure::BrowserGone))
+            })
+        }
+
+        fn stop(&mut self) -> Watching<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct CustomSessions {
+        tabs: watch::Sender<Vec<PageId>>,
+        mode: &'static str,
+    }
+
+    impl WatchedSessions for CustomSessions {
+        fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+            if *id != session() {
+                return None;
+            }
+            let (_pause_tx, pause) = watch::channel(None);
+            let sources: Vec<Box<dyn FrameSource>> = match self.mode {
+                "window_only" => {
+                    let (_tx, rx) = mpsc::unbounded_channel();
+                    vec![Box::new(TieredSource {
+                        tier: LiveViewTier::Window,
+                        start: Start::Answers,
+                        frames: rx,
+                    })]
+                }
+                "none" => Vec::new(),
+                "capture_lost" => {
+                    let (_tx, rx) = mpsc::unbounded_channel();
+                    vec![Box::new(TieredSource {
+                        tier: LiveViewTier::Screencast,
+                        start: Start::Fails(WatchFailure::BrowserGone),
+                        frames: rx,
+                    })]
+                }
+                _ => unreachable!(),
+            };
+            Some(WatchedSession {
+                tabs: self.tabs.subscribe(),
+                sources,
+                pause,
+                pause_responder: None,
+                input_dispatcher: None,
+                control_timings: None,
+                run_id: None,
+            })
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let actor = Actor::Person {
+            name: "alice".to_owned(),
+        };
+
+        // 1) Headless RPC Feed with `sources: []` refuses WS viewers with
+        // `NotWatched::NoTier` and keeps the active RPC Control lock alive.
+        {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let sessions: Arc<dyn WatchedSessions> = Arc::new(CustomSessions {
+                tabs: tabs_tx,
+                mode: "none",
+            });
+            let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
+            assert_eq!(
+                live_view
+                    .take_control(
+                        &session(),
+                        1,
+                        "alice".to_owned(),
+                        actor.clone(),
+                        Surface::Rust,
+                    )
+                    .await
+                    .unwrap(),
+                TakeControlOutcome::Granted
+            );
+            let watched = live_view.watch(
+                &session(),
+                screen(800, 600, 1.0),
+                4,
+                Tiers::Any,
+                "viewer".to_owned(),
+                ControlTimings::default(),
+            );
+            assert_eq!(watched.err(), Some(NotWatched::NoTier));
+            // Active RPC lock must still be held (hand_back succeeds!).
+            live_view
+                .hand_back(
+                    &session(),
+                    1,
+                    "alice".to_owned(),
+                    actor.clone(),
+                    Surface::Rust,
+                )
+                .await
+                .unwrap();
+            live_view.stop().await;
+        }
+
+        // 2) Existing headless RPC Feed with Window tier refuses WS viewer
+        // requesting `Tiers::Only(Screencast)` with `NotWatched::NoTier`.
+        {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let sessions: Arc<dyn WatchedSessions> = Arc::new(CustomSessions {
+                tabs: tabs_tx,
+                mode: "window_only",
+            });
+            let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
+            assert_eq!(
+                live_view
+                    .take_control(
+                        &session(),
+                        2,
+                        "alice".to_owned(),
+                        actor.clone(),
+                        Surface::Rust,
+                    )
+                    .await
+                    .unwrap(),
+                TakeControlOutcome::Granted
+            );
+            let watched = live_view.watch(
+                &session(),
+                screen(800, 600, 1.0),
+                4,
+                Tiers::Only(LiveViewTier::Screencast),
+                "viewer".to_owned(),
+                ControlTimings::default(),
+            );
+            assert_eq!(watched.err(), Some(NotWatched::NoTier));
+            live_view.stop().await;
+        }
+
+        // 3) Genuine `CaptureLost` while an RPC holder holds Control records
+        // `live_view_control_handed_back` (`reason: "capture_lost"`) in Audit.
+        {
+            let env = goodfetch_test_support::TestEnv::new();
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let home = Home::new(env.home().to_path_buf());
+            let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let sessions: Arc<dyn WatchedSessions> = Arc::new(CustomSessions {
+                tabs: tabs_tx,
+                mode: "capture_lost",
+            });
+            let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None)
+                .with_audit(audit.clone());
+            assert_eq!(
+                live_view
+                    .take_control(
+                        &session(),
+                        3,
+                        "alice".to_owned(),
+                        actor.clone(),
+                        Surface::Rust,
+                    )
+                    .await
+                    .unwrap(),
+                TakeControlOutcome::Granted
+            );
+            let (s1, mut v1) = socket();
+            let serve1 = super::serve(
+                viewer_channel(&live_view, clock, "viewer", ViewerRole::Viewer),
+                s1,
+                std::future::pending(),
+            );
+            let drive = async {
+                v1.say(&open(TOKEN));
+                assert_eq!(hear_kind(&mut v1, "opened").await["kind"], "opened");
+                let ended = hear_kind(&mut v1, "ended").await;
+                assert_eq!(ended["reason"], "capture_lost");
+                drop(v1);
+            };
+            let (res, ()) = tokio::join!(serve1, drive);
+            assert_eq!(res, Ok(()));
+            live_view.stop().await;
+
+            let entries = audit.export().unwrap();
+            let release = entries.iter().find(|e| {
+                e.entry.kind == "live_view_control_handed_back"
+                    && e.entry.details["reason"] == json!("capture_lost")
+            });
+            let release = release.expect("CaptureLost must record Audit release for RPC holder");
+            assert_eq!(release.entry.actor, actor);
+            assert_eq!(release.entry.surface, Some(Surface::Rust));
+        }
+    });
+}

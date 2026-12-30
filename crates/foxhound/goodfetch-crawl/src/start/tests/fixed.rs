@@ -494,3 +494,68 @@ fn crawl_start_refuses_session_attended_on_a_crawls_session_pool() {
         "{refused}"
     );
 }
+
+/// Enabling `session.attended` on `crawl.run_handler` or `crawl.run_hook` is
+/// refused with `setting_not_applicable` naming `session.attended` (ADR 0151).
+#[test]
+fn crawl_run_handler_and_run_hook_refuse_session_attended() {
+    let env = TestEnv::new();
+    let (handler_refused, hook_refused) = crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let handler = client
+                .call(
+                    "crawl.run_handler",
+                    json!({
+                        "url": "https://shop.test/item/1",
+                        "label": "page",
+                        "labels": { "page": {} },
+                        "settings": { "session": { "attended": true } },
+                        "response": {
+                            "status": 200,
+                            "headers": {},
+                            "body": ""
+                        }
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            let hook = client
+                .call(
+                    "crawl.run_hook",
+                    json!({
+                        "hook": "on_page",
+                        "url": "https://shop.test/item/1",
+                        "label": "page",
+                        "labels": { "page": {} },
+                        "hooks": [{ "name": "on_page", "stage": "after_response" }],
+                        "settings": { "session": { "attended": true } },
+                        "response": {
+                            "status": 200,
+                            "headers": {},
+                            "body": ""
+                        }
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            (handler, hook)
+        },
+    );
+    assert_eq!(
+        (
+            &handler_refused["error"]["data"]["code"],
+            &handler_refused["error"]["data"]["key"],
+        ),
+        (&json!("setting_not_applicable"), &json!("session.attended")),
+        "{handler_refused}"
+    );
+    assert_eq!(
+        (
+            &hook_refused["error"]["data"]["code"],
+            &hook_refused["error"]["data"]["key"],
+        ),
+        (&json!("setting_not_applicable"), &json!("session.attended")),
+        "{hook_refused}"
+    );
+}

@@ -477,10 +477,12 @@ function hostIn<Id>(
           const reading = followed<CollieOperationTypes[Name]["result"]>(
             {
               read: async (after, readSignal) => {
-                // Once opened on a live value, subsequent reads stay open while
-                // the Run is open so closing the value lets the follower read
-                // its terminal `last: true` state instead of racing into `closed`.
-                ensureOpen(run, operation);
+                // Once opened on a live handle, subsequent `after` polls stay
+                // open even if the handle or Run closes locally so the follower
+                // receives the engine's terminal `last: true` state cleanly.
+                if (after === undefined) {
+                  ensureOpen(run, operation);
+                }
                 return calls.call(operation, paramsOf(after), { signal: readSignal });
               },
               position,

@@ -20,7 +20,9 @@ use goodfetch_protocol::page::attended::{
     SESSION_ATTENDED, SESSION_CONTROL_EVENT, SESSION_CONTROL_HELD, SessionActing,
     SessionControlHeldDetails, SessionControlState,
 };
+use goodfetch_protocol::run::RunId;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) use self::table::{
     TurnEffect, TurnEvent, TurnRelease, TurnState, TurnWhenHeld, transition,
@@ -110,7 +112,7 @@ impl SessionTurn {
     pub(crate) fn new(
         session_id: SessionId,
         work: CountedWork,
-        publisher: Option<(Events, TaskStarter)>,
+        publisher: Option<(RunId, Events, TaskStarter, CancellationToken)>,
     ) -> Self {
         let initial = TurnSnapshot {
             state: TurnState::Waiting,
@@ -119,14 +121,52 @@ impl SessionTurn {
             pauses: 0,
         };
         let (tx, rx) = watch::channel(initial);
-        if let Some((events, tasks)) = publisher {
+        if let Some((run_id, events, tasks, stopping)) = publisher {
             let id = session_id.clone();
-            tasks.spawn(publish_control_events(id, rx, events));
+            tasks.spawn(publish_control_events(run_id, id, rx, events, stopping));
         }
         Self {
             session_id,
             state: Arc::new(tx),
             work,
+        }
+    }
+
+    /// Read-only pre-flight check for `navigate_with_before`: returns
+    /// `session_control_held` when a person holds control (redacting `holder`
+    /// for model callers) or `closed` when the Session has ended, without
+    /// entering `Automation` yet so refused navigations perform zero pre-turn
+    /// side effects.
+    pub(crate) fn check_automation_allowed(&self, acts_for_model: bool) -> Result<(), CallError> {
+        let snap = self.state.borrow();
+        match transition(
+            snap.state,
+            TurnEvent::AutomationCall {
+                when_held: TurnWhenHeld::Fail,
+            },
+        ) {
+            Ok(_) => Ok(()),
+            Err(invalid) => {
+                let code = match invalid.refusal {
+                    goodfetch_engine::transition::Refusal::Program(code) => code,
+                    goodfetch_engine::transition::Refusal::Internal => "internal",
+                };
+                if code == SESSION_CONTROL_HELD.name {
+                    Err(session_control_held_error(if acts_for_model {
+                        None
+                    } else {
+                        snap.lock.holder.clone()
+                    }))
+                } else if code == goodfetch_protocol::connection::CLOSED.name {
+                    Err(session_closed(&self.session_id))
+                } else {
+                    Err(invalid_transition(
+                        "session_turn",
+                        &format!("{:?}", snap.state),
+                        "AutomationCall",
+                    ))
+                }
+            }
         }
     }
 
@@ -382,11 +422,22 @@ fn session_control_held_error(holder: Option<String>) -> CallError {
 }
 
 async fn publish_control_events(
+    run_id: RunId,
     session_id: SessionId,
     mut changes: watch::Receiver<TurnSnapshot>,
     events: Events,
+    stopping: CancellationToken,
 ) {
-    while changes.changed().await.is_ok() {
+    loop {
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => return,
+            update = changes.changed() => {
+                if update.is_err() {
+                    return;
+                }
+            }
+        }
         let (payloads, last) = {
             let snap = changes.borrow_and_update();
             let last = snap.state == TurnState::Ended;
@@ -402,6 +453,7 @@ async fn publish_control_events(
             events
                 .publish_with_model_redaction(
                     &SESSION_CONTROL_EVENT,
+                    Some(run_id.as_str()),
                     Some(session_id.0.as_str()),
                     &person_state,
                     &model_state,

@@ -12,8 +12,10 @@
 //! `RunSessions`, governor `Permit`, `InBrowser`) always run strictly outside
 //! all locks.
 
+mod ended_turns;
 mod held_pages;
 
+use ended_turns::EndedTurns;
 pub(super) use held_pages::HeldPages;
 
 use std::collections::BTreeMap;
@@ -84,11 +86,11 @@ pub(super) struct Entries {
     /// What a call on a Session a panic of one of its owner's tasks closed
     /// raises, by its ID with its Run's, until its Run ends (ADR 0148).
     panicked: BTreeMap<SessionId, (RunId, CallError)>,
-    /// The ended Attended Session turns of a live Run, retained until their
-    /// Run stops so a `session.control` follower racing with `session.close`
-    /// still receives the terminal `last: true` state instead of `closed`
-    /// (ADR 0151).
-    ended_turns: BTreeMap<SessionId, (RunId, super::turn::SessionTurn)>,
+    /// Bounded cache of recently-ended Attended Session turns, retained across
+    /// `session.close` and `run.stop`/`run.finish` so between-poll
+    /// `session.control(after)` followers receive the terminal `last: true`
+    /// state cleanly instead of `closed` (ADR 0151).
+    ended_turns: EndedTurns,
     /// Borrowed browsers currently held by live Runs, keyed by canonical target
     /// identity (`running_browser` data dir or normalized `cdp_url`), with
     /// `(owning_run_id, open_session_count)` so a second Run is refused with
@@ -434,7 +436,7 @@ impl Index {
         borrowed: Option<&BorrowedTarget>,
         build: impl FnOnce(&RunSessions, Option<String>) -> (Arc<Session>, T),
     ) -> Result<(Arc<Session>, T), CallError> {
-        let result = {
+        let (result, evicted_turn) = {
             let mut entries = self.entries();
             let _ = entries.reached(identity)?;
             let borrowed_browser_key = match borrowed {
@@ -443,9 +445,11 @@ impl Index {
             };
             let runs = entries.reached(identity)?;
             let (open, extra) = build(runs, borrowed_browser_key);
+            let evicted_turn = entries.ended_turns.remove(session);
             entries.sessions.insert(session.clone(), Arc::clone(&open));
-            (open, extra)
+            ((open, extra), evicted_turn)
         };
+        drop(evicted_turn);
         self.notify_session_opened(session, &result.0);
         Ok(result)
     }
@@ -459,7 +463,7 @@ impl Index {
         browser_context_id: String,
         build: impl FnOnce(u32, &SessionId, &RunSessions) -> Arc<Session>,
     ) -> Result<RelayedOpen, CallError> {
-        let outcome = {
+        let (outcome, evicted_turn) = {
             let mut entries = self.entries();
             let existing = entries
                 .reached(identity)?
@@ -480,9 +484,11 @@ impl Index {
             let session = session_id(identity.id(), position);
             let open = build(position, &session, runs);
             runs.borrowed_contexts.insert(browser_context_id, position);
+            let evicted_turn = entries.ended_turns.remove(&session);
             entries.sessions.insert(session.clone(), Arc::clone(&open));
-            RelayedOpen::Opened(session, open)
+            (RelayedOpen::Opened(session, open), evicted_turn)
         };
+        drop(evicted_turn);
         if let RelayedOpen::Opened(session, open) = &outcome {
             self.notify_session_opened(session, open);
         }
@@ -500,7 +506,7 @@ impl Index {
         runs: RunSessions,
         reopened: Vec<Session>,
     ) -> Option<Vec<(SessionId, Arc<Session>, bool)>> {
-        let registered = {
+        let (registered, evicted_turns) = {
             let mut entries = self.entries();
             if entries.runs.contains_key(run_id) {
                 drop(entries);
@@ -510,6 +516,7 @@ impl Index {
                 return None;
             }
             let mut registered = Vec::with_capacity(reopened.len());
+            let mut evicted_turns = Vec::new();
             for mut open in reopened {
                 let mut claimed_for_external_driver = false;
                 if open.reopen_failed.get().is_none()
@@ -532,12 +539,16 @@ impl Index {
                 }
                 let session = session_id(run_id, open.position);
                 let open = Arc::new(open);
+                if let Some(stale) = entries.ended_turns.remove(&session) {
+                    evicted_turns.push(stale);
+                }
                 entries.sessions.insert(session.clone(), Arc::clone(&open));
                 registered.push((session, open, claimed_for_external_driver));
             }
             entries.runs.insert(run_id.clone(), runs);
-            registered
+            (registered, evicted_turns)
         };
+        drop(evicted_turns);
         for (session, open, _) in &registered {
             self.notify_session_opened(session, open);
         }
@@ -571,14 +582,12 @@ impl Index {
             .collect()
     }
 
-    /// The ended Attended Session turn for `session`, retained while its Run is
-    /// live so a `session.control` follower racing with `session.close` still
-    /// receives the terminal `last: true` state instead of `closed`.
+    /// The ended Attended Session turn for `session`, retained in a bounded
+    /// cache across `session.close` and `run.stop`/`run.finish` so a
+    /// `session.control` follower racing with closure still receives the
+    /// terminal `last: true` state instead of `closed`.
     pub(super) fn ended_turn(&self, session: &SessionId) -> Option<super::turn::SessionTurn> {
-        self.entries()
-            .ended_turns
-            .get(session)
-            .map(|(_, turn)| turn.clone())
+        self.entries().ended_turns.get(session)
     }
 
     /// The Session `open`, named `session`, ends: records it closed in its
@@ -597,32 +606,28 @@ impl Index {
         if let Some(turn) = &open.turn {
             turn.on_session_ended();
         }
-        let (removed_session, removed_holders, replaced_turn) = {
+        let (removed_session, removed_holders, evicted_turns) = {
             let mut entries = self.entries();
             let run_id = open.run.identity.id();
             if record_closed && let Some(runs) = entries.runs.get_mut(run_id) {
                 runs.closed.insert(open.position);
             }
-            let replaced_turn = if let Some(turn) = &open.turn
-                && entries.runs.contains_key(run_id)
-            {
-                entries
-                    .ended_turns
-                    .insert(session.clone(), (run_id.clone(), turn.clone()))
+            let evicted_turns = if let Some(turn) = &open.turn {
+                entries.ended_turns.record(session.clone(), turn.clone())
             } else {
-                None
+                Vec::new()
             };
             if let Some(key) = borrowed_key {
                 entries.release_borrowed_browser(run_id, &key);
             }
             let (removed_session, removed_holders) = entries.remove_session_entries(session, open);
-            (removed_session, removed_holders, replaced_turn)
+            (removed_session, removed_holders, evicted_turns)
         };
         if removed_session.is_some() {
             self.watched.session_closed(session);
         }
         // Dropped strictly outside the lock.
-        drop(replaced_turn);
+        drop(evicted_turns);
         drop(removed_holders);
         drop(removed_session);
     }
@@ -639,7 +644,7 @@ impl Index {
             removed_holders,
             removed_crashed,
             removed_panicked,
-            removed_ended_turns,
+            evicted_turns,
         ) = {
             let mut entries = self.entries();
             let runs = entries.runs.remove(run);
@@ -662,7 +667,6 @@ impl Index {
             }
 
             let removed_panicked = drain_run_entries(&mut entries.panicked, run);
-            let removed_ended_turns = drain_run_entries(&mut entries.ended_turns, run);
 
             let session_keys: Vec<SessionId> = entries
                 .sessions
@@ -677,6 +681,12 @@ impl Index {
                     Some((session, open))
                 })
                 .collect::<Vec<_>>();
+            let mut evicted_turns = Vec::new();
+            for (session, open) in &ended {
+                if let Some(turn) = &open.turn {
+                    evicted_turns.extend(entries.ended_turns.record(session.clone(), turn.clone()));
+                }
+            }
 
             (
                 runs,
@@ -685,7 +695,7 @@ impl Index {
                 removed_holders,
                 removed_crashed,
                 removed_panicked,
-                removed_ended_turns,
+                evicted_turns,
             )
         };
         for (session, open) in &ended {
@@ -701,7 +711,7 @@ impl Index {
         drop(removed_holders);
         drop(removed_crashed);
         drop(removed_panicked);
-        drop(removed_ended_turns);
+        drop(evicted_turns);
         RunEnded {
             runs,
             had_uploads,

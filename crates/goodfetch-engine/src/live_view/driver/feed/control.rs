@@ -238,6 +238,7 @@ impl Feed {
         let prev_holder = self.control_lock.holder().cloned();
         let prev_requester = self.control_lock.requester().cloned();
         let prev_surface = self.holder_surface;
+        let prev_requester_surface = self.requester_surface;
         let was_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
         let was_waiting = self.waiting_after_release;
         let is_idle_release = matches!(event, ControlLockEvent::IdleRelease);
@@ -249,6 +250,14 @@ impl Feed {
             return (Some(permission_denied("current control holder")), None);
         }
 
+        let effect_ctx = EffectContext {
+            prev_holder: prev_holder.as_ref(),
+            prev_surface,
+            prev_requester: prev_requester.as_ref(),
+            prev_requester_surface,
+            event_surface: surface,
+            require_condition_or_page_check,
+        };
         let mut take_reply: Option<TakeOutcome> = None;
         let mut recorded_release_for_prev = false;
         for effect in outcome.effects {
@@ -257,11 +266,9 @@ impl Feed {
             }
             self.apply_effect(
                 effect,
-                prev_holder.as_ref(),
-                surface.or(prev_surface),
+                &effect_ctx,
                 &mut input,
                 &mut recorded_release_for_prev,
-                require_condition_or_page_check,
             )
             .await;
         }
@@ -270,19 +277,30 @@ impl Feed {
             && self.input_started
             && let Some(prev) = &prev_holder
         {
-            self.record_input_ended(&prev.principal, "session_ended", prev_surface)
+            self.record_input_ended(prev, "session_ended", prev_surface)
                 .await;
         }
 
         let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
         let requester_changed = prev_requester.as_ref() != self.control_lock.requester();
         if holder_changed {
-            if self.control_lock.holder().is_some() {
+            if let Some(new_holder) = self.control_lock.holder() {
                 self.holder_since = Some(self.kept.inner.clock.timestamp().into());
-                self.holder_surface = surface.or(prev_surface);
+                self.holder_surface = if prev_requester.as_ref() == Some(new_holder) {
+                    prev_requester_surface
+                } else {
+                    surface
+                };
             } else {
                 self.holder_since = None;
                 self.holder_surface = None;
+            }
+        }
+        if requester_changed {
+            if self.control_lock.requester().is_some() {
+                self.requester_surface = surface;
+            } else {
+                self.requester_surface = None;
             }
         }
         let release = if is_idle_release {
@@ -359,11 +377,9 @@ impl Feed {
     async fn apply_effect(
         &mut self,
         effect: ControlEffect,
-        prev_holder: Option<&Holder>,
-        surface: Option<Surface>,
+        ctx: &EffectContext<'_>,
         input: &mut Option<LiveViewInput>,
         recorded_release_for_prev: &mut bool,
-        require_condition_or_page_check: bool,
     ) {
         match effect {
             ControlEffect::TakeReply { to, outcome } => {
@@ -399,24 +415,15 @@ impl Feed {
                 );
             }
             ControlEffect::Released { to, reason } => {
-                self.send_to(to.connection, LiveViewEngineMessage::Released { reason });
-                let reason_str = release_reason_name(reason);
-                self.record_release(
-                    &to.principal,
-                    reason_str,
-                    prev_holder == Some(&to),
-                    surface,
-                    !matches!(reason, LiveViewReleaseReason::PauseResolved),
-                )
-                .await;
-                *recorded_release_for_prev = true;
+                self.apply_released_effect(&to, reason, ctx, recorded_release_for_prev)
+                    .await;
             }
             ControlEffect::Granted { .. } | ControlEffect::DropInput => {}
             ControlEffect::IdleWarning { to } => {
                 self.send_to(to.connection, LiveViewEngineMessage::IdleWarning);
             }
             ControlEffect::DispatchInput { by } => {
-                self.dispatch_holder_input(&by.principal, input.take(), surface)
+                self.dispatch_holder_input(&by, input.take(), ctx.event_surface)
                     .await;
             }
             ControlEffect::RestartIdleTimers => {
@@ -425,7 +432,7 @@ impl Feed {
                 self.idle_release_at = Some(saturating_deadline(now, self.timings.idle_release));
             }
             ControlEffect::RunPageCheckAndEndPause => {
-                self.handle_hand_back_effect(prev_holder, require_condition_or_page_check)
+                self.handle_hand_back_effect(ctx.prev_holder, ctx.require_condition_or_page_check)
                     .await;
             }
             ControlEffect::ResumeAutomation => {
@@ -433,25 +440,77 @@ impl Feed {
             }
             ControlEffect::ReturnToWaiting => {
                 self.waiting_after_release = true;
-                if !*recorded_release_for_prev && let Some(prev) = prev_holder {
-                    self.record_release(&prev.principal, "viewer_left", true, surface, true)
+                if !*recorded_release_for_prev && let Some(prev) = ctx.prev_holder {
+                    self.record_release(prev, "viewer_left", true, ctx.prev_surface, true)
                         .await;
                     *recorded_release_for_prev = true;
                 }
             }
-            ControlEffect::Audit(ControlAudit::Taken { holder, forced }) => {
+            ControlEffect::Audit(audit) => {
+                self.apply_audit_effect(audit, ctx, *recorded_release_for_prev)
+                    .await;
+            }
+        }
+    }
+
+    async fn apply_released_effect(
+        &mut self,
+        to: &Holder,
+        reason: LiveViewReleaseReason,
+        ctx: &EffectContext<'_>,
+        recorded_release_for_prev: &mut bool,
+    ) {
+        self.send_to(to.connection, LiveViewEngineMessage::Released { reason });
+        let reason_str = release_reason_name(reason);
+        let is_prev = ctx.prev_holder == Some(to);
+        let release_surface = if is_prev {
+            ctx.prev_surface
+        } else {
+            ctx.event_surface
+        };
+        self.record_release(
+            to,
+            reason_str,
+            is_prev,
+            release_surface,
+            !matches!(reason, LiveViewReleaseReason::PauseResolved),
+        )
+        .await;
+        *recorded_release_for_prev = true;
+    }
+
+    async fn apply_audit_effect(
+        &mut self,
+        audit: ControlAudit,
+        ctx: &EffectContext<'_>,
+        recorded_release_for_prev: bool,
+    ) {
+        match audit {
+            ControlAudit::Taken { holder, forced } => {
+                let new_surface = if ctx.prev_requester == Some(&holder) {
+                    ctx.prev_requester_surface
+                } else {
+                    ctx.event_surface
+                };
                 self.record_control_taken(
                     &holder,
                     forced,
-                    prev_holder,
-                    surface,
-                    *recorded_release_for_prev,
+                    ctx.prev_holder,
+                    ctx.prev_surface,
+                    new_surface,
+                    recorded_release_for_prev,
                 )
                 .await;
             }
-            ControlEffect::Audit(ControlAudit::HandedBack { holder }) => {
-                self.record_release(&holder.principal, "hand_back", true, surface, true)
-                    .await;
+            ControlAudit::HandedBack { holder } => {
+                self.record_release(
+                    &holder,
+                    "hand_back",
+                    true,
+                    ctx.event_surface.or(ctx.prev_surface),
+                    true,
+                )
+                .await;
             }
         }
     }
@@ -461,7 +520,8 @@ impl Feed {
         holder: &Holder,
         forced: bool,
         prev_holder: Option<&Holder>,
-        surface: Option<Surface>,
+        prev_surface: Option<Surface>,
+        new_surface: Option<Surface>,
         recorded_release_for_prev: bool,
     ) {
         if !recorded_release_for_prev
@@ -469,7 +529,7 @@ impl Feed {
             && prev != holder
         {
             let reason = if forced { "forced" } else { "granted" };
-            self.record_release(&prev.principal, reason, true, surface, true)
+            self.record_release(prev, reason, true, prev_surface, true)
                 .await;
         }
         self.waiting_after_release = false;
@@ -477,17 +537,26 @@ impl Feed {
         let details = json!({ "session_id": session_id, "forced": forced });
         self.record_audit(
             &LIVE_VIEW_CONTROL_TAKEN,
-            &holder.principal,
-            surface,
+            holder.actor.clone(),
+            new_surface,
             details.clone(),
         )
         .await;
         self.record_control_trace(
             &LIVE_VIEW_CONTROL_TAKEN,
             &holder.principal,
-            surface,
+            new_surface,
             details,
         )
         .await;
     }
+}
+
+struct EffectContext<'a> {
+    prev_holder: Option<&'a Holder>,
+    prev_surface: Option<Surface>,
+    prev_requester: Option<&'a Holder>,
+    prev_requester_surface: Option<Surface>,
+    event_surface: Option<Surface>,
+    require_condition_or_page_check: bool,
 }

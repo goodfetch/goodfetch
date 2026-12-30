@@ -338,3 +338,47 @@ fn session_ended_wakes_followed_reader_with_last_true() {
         );
     });
 }
+
+#[test]
+fn check_automation_allowed_refuses_when_held_without_entering_automation() {
+    runtime().block_on(async {
+        let turn = SessionTurn::new(
+            SessionId("s-preflight".to_owned()),
+            CountedWork::default(),
+            None,
+        );
+        turn.check_automation_allowed(false)
+            .expect("waiting allows automation");
+        assert_eq!(
+            turn.read(None, false).await.acting,
+            SessionActing::Waiting,
+            "preflight check must not transition Waiting -> Automation"
+        );
+
+        turn.on_lock_taken(ControlLockSnapshot {
+            holder: Some("alice".to_owned()),
+            since: None,
+            pending_request: None,
+            watchers: Vec::new(),
+        });
+        let err_human = turn
+            .check_automation_allowed(false)
+            .expect_err("held refuses preflight");
+        assert_eq!(err_human.code(), "session_control_held");
+        assert_eq!(
+            serde_json::to_value(err_human.details()).unwrap()["holder"],
+            "alice"
+        );
+
+        let err_model = turn
+            .check_automation_allowed(true)
+            .expect_err("held refuses model preflight");
+        assert_eq!(err_model.code(), "session_control_held");
+        assert!(
+            serde_json::to_value(err_model.details())
+                .unwrap()
+                .get("holder")
+                .is_none()
+        );
+    });
+}

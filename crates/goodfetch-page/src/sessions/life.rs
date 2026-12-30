@@ -310,6 +310,23 @@ impl PageLife {
         self.call_for(event, false, work)
     }
 
+    /// Pre-flight check for an Automation call (`Goto`): refuses with
+    /// `session_control_held` before navigation side effects run when a person
+    /// holds control of an Attended Session (zero work when `session.attended`
+    /// is off).
+    pub(crate) fn check_automation_turn(&self, acts_for_model: bool) -> Result<(), CallError> {
+        let Some(turn) = &self.shared.turn else {
+            return Ok(());
+        };
+        if matches!(
+            *self.shared.state.borrow(),
+            PageState::Closing | PageState::Closed | PageState::Crashed
+        ) {
+            return Ok(());
+        }
+        turn.check_automation_allowed(acts_for_model)
+    }
+
     /// Like [`Self::call`], carrying whether the caller acts for a model so an
     /// Attended Session's `session_control_held` refusal redacts person
     /// identity (ADR 0151).

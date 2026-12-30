@@ -2723,6 +2723,7 @@ impl Pages {
             )
             .await?;
         span.record("run_id", page.run.identity.id().as_str());
+        page.life.check_automation_turn(context.acts_for_model())?;
         let navigator = context.navigator(&page.run.identity);
         let Some(AdmittedDestination {
             reservation: request_reservation,
@@ -2971,6 +2972,7 @@ impl Pages {
             initial,
             Some(events),
             context.form(),
+            context.acts_for_model(),
         ))
         .await?;
         self.complete_settled_navigation(
@@ -3196,7 +3198,14 @@ impl Pages {
         let wait_until = first.wait_until;
         let timeout = first.timeout;
         let (navigated, consent_observed, consent_deadline) = match Box::pin(
-            self.unless_blocking_broke_it(page_id, page, first, &consent_deadline, events),
+            self.unless_blocking_broke_it(
+                page_id,
+                page,
+                first,
+                &consent_deadline,
+                events,
+                context.acts_for_model(),
+            ),
         )
         .await
         {
@@ -4227,6 +4236,7 @@ impl Pages {
                 Err(UnjudgedOutcome::Challenge { initial, requested }) => {
                     let events = context.map(CallContext::events);
                     let form = context.map_or(Form::Catalog, CallContext::form);
+                    let acts_for_model = context.is_some_and(CallContext::acts_for_model);
                     let (_, consent_observed) = Box::pin(self.run_challenge_ladder(
                         page_id,
                         page,
@@ -4235,6 +4245,7 @@ impl Pages {
                         *initial,
                         events,
                         form,
+                        acts_for_model,
                     ))
                     .await?;
                     if let Err(error) = self
@@ -5157,6 +5168,39 @@ async fn evaluate_locator_in_frames(
             )
             .await?)
         }
+    }
+}
+
+/// Whether `error` is a fatal lifecycle or turn-taking refusal that ladder
+/// retries (`challenge_ladder`, `recovery_ladder`) must propagate immediately
+/// rather than treating as a retryable step failure (ADR 0151).
+fn is_fatal_lifecycle_error(error: &CallError) -> bool {
+    let code = error.code();
+    code == goodfetch_protocol::connection::CALL_CANCELLED.name
+        || code == goodfetch_protocol::page::PAGE_CRASHED.name
+        || code == goodfetch_protocol::connection::CLOSED.name
+        || code == goodfetch_protocol::page::attended::SESSION_CONTROL_HELD.name
+}
+
+#[cfg(test)]
+mod fatal_lifecycle_tests {
+    use goodfetch_engine::CallError;
+    use goodfetch_protocol::page::attended::{
+        SESSION_ATTENDED, SESSION_CONTROL_HELD, SessionControlHeldDetails,
+    };
+
+    #[test]
+    fn session_control_held_is_fatal_lifecycle_error() {
+        let err = CallError::new(
+            &SESSION_CONTROL_HELD,
+            "held",
+            &SessionControlHeldDetails {
+                holder: None,
+                setting: SESSION_ATTENDED.name.to_owned(),
+                released: None,
+            },
+        );
+        assert!(super::is_fatal_lifecycle_error(&err));
     }
 }
 

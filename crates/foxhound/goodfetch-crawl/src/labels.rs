@@ -720,10 +720,36 @@ pub(crate) fn check_label_session_settings(
             .resolved()
             .beneath(&own)
             .map_err(|error| settings_error(&error, context))?;
+        check_not_attended(&label_view)?;
         names.push(name.to_owned());
         resolved.push(label_view);
     }
     Ok((names, resolved))
+}
+
+/// Refuses `session.attended: true` on crawl Runs, ephemeral handler/Hook
+/// Runs, and crawl Label settings (ADR 0151).
+pub(crate) fn check_not_attended(resolved: &Resolved) -> Result<(), CallError> {
+    let attended_setting = &goodfetch_protocol::page::attended::SESSION_ATTENDED;
+    if resolved.get::<bool>(attended_setting) {
+        let layer = resolved
+            .effective(attended_setting)
+            .map_or(SettingsLayer::Run, |effective| effective.layer);
+        return Err(CallError::new(
+            &goodfetch_protocol::settings::SETTING_NOT_APPLICABLE,
+            format!(
+                "`{}` cannot be enabled on a crawl's Session pool",
+                attended_setting.name
+            ),
+            &goodfetch_protocol::settings::SettingNotApplicableDetails {
+                key: attended_setting.name.to_owned(),
+                layer,
+                fix: "set `session.attended` to `false` for crawl Runs, or open a Collie Session"
+                    .to_owned(),
+            },
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

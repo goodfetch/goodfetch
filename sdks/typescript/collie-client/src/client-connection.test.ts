@@ -601,4 +601,129 @@ describe("Run raw handle abort signal forwarding", () => {
     expect(nextMsg["method"]).toBe("$/cancel");
     expect(paramsOf(nextMsg)["id"]).toBe(saveReq["id"]);
   });
+
+  test("session.control follower receives terminal last: true across run.close()", async () => {
+    const engine = playedEngine();
+    onTestFinished(() => {
+      engine.end();
+    });
+
+    const opening = ClientConnection.open({
+      transport: engine.transport,
+      needs: "collie",
+      errorClasses: collieErrorClasses,
+      operationNames: collieOperationNames,
+      reached: { kind: "daemon", home: null, url: null },
+    });
+    await answerGreeting(engine);
+    const connection = await opening;
+    onTestFinished(async () => {
+      await connection.close().catch(() => undefined);
+    });
+
+    const starting = connection.start();
+    const startReq = await engine.next();
+    engine.send({
+      id: startReq["id"],
+      result: {
+        run_id: "run-b3-ts",
+        lifecycle: "running",
+        needs: "collie",
+        started_as: "new",
+      },
+    });
+    const run = await starting;
+
+    const openingSession = run.newSession();
+    const sessionReq = await engine.next();
+    expect(sessionReq["method"]).toBe("run.new_session");
+    engine.send({ id: sessionReq["id"], result: { session_id: "s-b3-ts" } });
+    const session = await openingSession;
+
+    // Start `session.control()`: first read sends `after: undefined`.
+    const control = session.control();
+    const firstCtrl = await engine.next();
+    expect(firstCtrl["method"]).toBe("session.control");
+    expect(paramsOf(firstCtrl)).toEqual({ session_id: "s-b3-ts" });
+    engine.send({
+      id: firstCtrl["id"],
+      result: {
+        session_id: "s-b3-ts",
+        position: 1,
+        acting: "waiting",
+        stopping: 0,
+        pauses: 0,
+        watchers: [],
+        last: false,
+      },
+    });
+    const first = await control.next();
+    expect(first).toEqual({
+      done: false,
+      value: {
+        sessionId: "s-b3-ts",
+        position: 1,
+        acting: "waiting",
+        stopping: 0,
+        pauses: 0,
+        watchers: [],
+        last: false,
+      },
+    });
+
+    // Close the Run locally between polls (`run.close()` sends `run.abort` and marks Run closed).
+    const closingRun = run.close();
+    const stopReq = await engine.next();
+    expect(stopReq["method"]).toBe("run.abort");
+    engine.send({
+      id: stopReq["id"],
+      result: {
+        run_id: "run-b3-ts",
+        kind: "collie",
+        lifecycle: "stopped",
+        verdict: "verified",
+        completeness: "complete",
+        started_at: "2026-10-22T06:00:00Z",
+        ended_at: "2026-10-22T06:00:01Z",
+        usage: {
+          model: {
+            calls: 0,
+            tokens: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            price: null,
+          },
+          browser_time: 0,
+          proxy_bytes: 0,
+          requests: 0,
+        },
+      },
+    });
+    await closingRun;
+
+    // Next poll of the already-open follower must still reach the engine and yield `last: true`.
+    const secondPromise = control.next();
+    const secondCtrl = await engine.next();
+    expect(secondCtrl["method"]).toBe("session.control");
+    expect(paramsOf(secondCtrl)).toEqual({ session_id: "s-b3-ts", after: 1 });
+    engine.send({
+      id: secondCtrl["id"],
+      result: {
+        session_id: "s-b3-ts",
+        position: 2,
+        acting: "waiting",
+        stopping: 0,
+        pauses: 0,
+        watchers: [],
+        last: true,
+      },
+    });
+    const terminal = await secondPromise;
+    expect(terminal.done).toBe(false);
+    expect(terminal.value?.last).toBe(true);
+    expect(await control.next()).toEqual({ done: true, value: undefined });
+  });
 });

@@ -16,25 +16,24 @@
 //!    raises `challenge_unsolved` with `block_cause`, `url`, `status` and
 //!    `steps` when the ladder ends without passing.
 
-use std::sync::Arc;
+mod cancel_trace;
 
+use cancel_trace::CancelTrace;
 use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
-use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, DEADLINE_EXCEEDED, Form};
+use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, Form};
 use goodfetch_protocol::page::challenge::{ChallengeStep, ChallengeStepOutcome};
 use goodfetch_protocol::page::pause::{HUMAN_PAUSE_DECLINED, PagePauseParams};
 use goodfetch_protocol::page::waits::LoadState;
-use goodfetch_protocol::page::{
-    Navigated, PAGE_CRASHED, PageId, PageResponse, SessionId, WaitUntil,
-};
+use goodfetch_protocol::page::{Navigated, PageId, PageResponse, WaitUntil};
 use goodfetch_protocol::run::{EngineStep, PauseOrigin};
 
 use super::arrival;
 use super::blocked;
 use super::blocking_off::ChallengeRetryResult;
+use super::is_fatal_lifecycle_error;
 use super::{ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
-use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{Arrived, ArrivedDocument};
 use crate::challenge_ladder::{
     BoundedWindow, ChallengeLadder, ChallengeTimeouts, LadderEvent, LadderState, PresentSteps,
@@ -55,80 +54,6 @@ pub(super) struct ChallengeInitial {
     pub(super) block: Block,
     /// Whether Filter lists blocked any request during its navigation.
     pub(super) touched: bool,
-}
-
-/// Records a `cancelled` step in the Run trace if the ladder future is dropped
-/// by `$/cancel` before completing.
-struct CancelTrace {
-    run: Arc<BrowserRun>,
-    page_id: PageId,
-    session_id: SessionId,
-    url: String,
-    status: u16,
-    block_cause: String,
-    step: ChallengeStep,
-    finished: bool,
-}
-
-impl CancelTrace {
-    fn new(page: &OpenPage, page_id: &PageId, ladder: &ChallengeLadder) -> Self {
-        Self {
-            run: Arc::clone(&page.run),
-            page_id: page_id.clone(),
-            session_id: page.session.clone(),
-            url: ladder.url().to_owned(),
-            status: ladder.status(),
-            block_cause: ladder.block_cause().as_str().to_owned(),
-            step: ChallengeStep::FilterRetry,
-            finished: false,
-        }
-    }
-
-    fn set_step(&mut self, step: ChallengeStep, ladder: &ChallengeLadder) {
-        self.step = step;
-        ladder.url().clone_into(&mut self.url);
-        self.status = ladder.status();
-        ladder
-            .block_cause()
-            .as_str()
-            .clone_into(&mut self.block_cause);
-    }
-
-    fn finish(&mut self) {
-        self.finished = true;
-    }
-}
-
-impl Drop for CancelTrace {
-    fn drop(&mut self) {
-        if self.finished || !self.run.trace.logs_provenance() {
-            return;
-        }
-        let page_id = self.page_id.clone();
-        let session_id = self.session_id.clone();
-        let url = self.url.clone();
-        let status = self.status;
-        let block_cause = self.block_cause.clone();
-        let step = self.step;
-        let trace = self.run.trace.clone();
-        self.run.identity.spawn(async move {
-            trace::provenance_with(&trace, || {
-                serde_json::json!({
-                    "action": crate::challenge_ladder::TRACE_ACTION,
-                    "page_id": page_id,
-                    "session_id": session_id,
-                    "url": url,
-                    "status": status,
-                    "block_cause": block_cause,
-                    "state": LadderState::Cancelled.as_str(),
-                    "step": step.as_str(),
-                    "outcome": ChallengeStepOutcome::Cancelled.as_str(),
-                    "reason": "call_cancelled",
-                })
-            })
-            .await;
-        });
-    }
 }
 
 fn load_state_for(wait_until: WaitUntil) -> LoadState {
@@ -172,6 +97,7 @@ struct LadderNavTarget<'a> {
 struct HumanPauseContext<'a> {
     events: Option<&'a Events>,
     form: Form,
+    acts_for_model: bool,
 }
 
 impl Pages {
@@ -219,6 +145,7 @@ impl Pages {
         initial: ChallengeInitial,
         events: Option<&Events>,
         form: Form,
+        acts_for_model: bool,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let Some(_in_ladder) = page.owner.enter_challenge() else {
             page.owner.discard_cached_navigation();
@@ -248,6 +175,7 @@ impl Pages {
                     block: &initial.block,
                 },
                 events,
+                acts_for_model,
                 LadderStateRefs {
                     ladder: &mut ladder,
                     seen_loader: &mut seen_loader,
@@ -297,7 +225,11 @@ impl Pages {
                         destination,
                         wait_until,
                     },
-                    HumanPauseContext { events, form },
+                    HumanPauseContext {
+                        events,
+                        form,
+                        acts_for_model,
+                    },
                     &mut ladder,
                     &mut cancel_trace,
                 )
@@ -326,6 +258,7 @@ impl Pages {
         page: &OpenPage,
         target: FilterRetryTarget<'_>,
         events: Option<&Events>,
+        acts_for_model: bool,
         state: LadderStateRefs<'_>,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
         let FilterRetryTarget {
@@ -379,6 +312,7 @@ impl Pages {
                 initial_url,
                 block,
                 events,
+                acts_for_model,
             ) => result,
         };
         match retry_outcome {
@@ -456,6 +390,17 @@ impl Pages {
                 })
                 .await;
                 Ok(None)
+            }
+            Err(error) if is_fatal_lifecycle_error(&error) => {
+                return Err(Self::cancel_step(
+                    page_id,
+                    page,
+                    ChallengeStep::FilterRetry,
+                    error,
+                    ladder,
+                    cancel_trace,
+                )
+                .await);
             }
             Err(error) => {
                 let record = ladder.record_step(
@@ -586,6 +531,17 @@ impl Pages {
             .await
         {
             Ok(detected) => detected,
+            Err(error) if is_fatal_lifecycle_error(&error) => {
+                return Err(Self::cancel_step(
+                    page_id,
+                    page,
+                    ChallengeStep::FilterRetry,
+                    error,
+                    ladder,
+                    cancel_trace,
+                )
+                .await);
+            }
             Err(error) => {
                 return Err(Self::cancel_step(
                     page_id,
@@ -673,7 +629,11 @@ impl Pages {
         ladder: &mut ChallengeLadder,
         cancel_trace: &mut CancelTrace,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
-        let HumanPauseContext { events, form } = ctx;
+        let HumanPauseContext {
+            events,
+            form,
+            acts_for_model,
+        } = ctx;
         let params = PagePauseParams {
             page_id: page_id.clone(),
             reason: Some(format!(
@@ -694,8 +654,16 @@ impl Pages {
         .await;
         match paused {
             Ok(_) => {
-                self.rejudge_after_human_pause(page_id, page, nav, events, ladder, cancel_trace)
-                    .await
+                self.rejudge_after_human_pause(
+                    page_id,
+                    page,
+                    nav,
+                    events,
+                    acts_for_model,
+                    ladder,
+                    cancel_trace,
+                )
+                .await
             }
             Err(error) if error.code() == DEADLINE_EXCEEDED.name => {
                 let record = ladder.record_step(
@@ -759,6 +727,10 @@ impl Pages {
     /// Re-judges the page after a person ends the Challenge ladder's Human
     /// pause: only the Page check declares the Challenge passed (#1067).
     #[expect(
+        clippy::too_many_arguments,
+        reason = "handles unjudged post-pause document or fresh reload plus block detection, Page check, and ladder state transition"
+    )]
+    #[expect(
         clippy::too_many_lines,
         reason = "handles unjudged post-pause document or fresh reload plus block detection, Page check, and ladder state transition"
     )]
@@ -768,6 +740,7 @@ impl Pages {
         page: &OpenPage,
         nav: LadderNavTarget<'_>,
         events: Option<&Events>,
+        acts_for_model: bool,
         ladder: &mut ChallengeLadder,
         cancel_trace: &mut CancelTrace,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
@@ -788,8 +761,9 @@ impl Pages {
                 };
                 let arrived = page
                     .life
-                    .call(
+                    .call_for(
                         PageEvent::Goto,
+                        acts_for_model,
                         page_navigation::navigate(
                             &page.owner,
                             page.driver.clone(),
@@ -879,6 +853,17 @@ impl Pages {
             .await
         {
             Ok(detected) => detected,
+            Err(error) if is_fatal_lifecycle_error(&error) => {
+                return Err(Self::cancel_step(
+                    page_id,
+                    page,
+                    ChallengeStep::FilterRetry,
+                    error,
+                    ladder,
+                    cancel_trace,
+                )
+                .await);
+            }
             Err(error) => {
                 return Err(Self::cancel_step(
                     page_id,
@@ -946,9 +931,4 @@ impl Pages {
             }
         }
     }
-}
-
-fn is_fatal_lifecycle_error(error: &CallError) -> bool {
-    let code = error.code();
-    code == CALL_CANCELLED.name || code == PAGE_CRASHED.name || code == CLOSED.name
 }

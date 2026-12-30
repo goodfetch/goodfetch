@@ -271,11 +271,33 @@ impl EventScope {
     }
 }
 
+/// Payload delivered to non-model subscribers (`!for_model`).
+enum NonModelPayload {
+    /// Encoded payload delivered to non-model subscribers.
+    Encoded(EventData),
+    /// No non-model payload was encoded (no non-model subscriber existed at
+    /// publish time); racing non-model subscribers are skipped.
+    OmitForNonModels,
+}
+
+/// Payload delivered to subscribers acting for a model (`for_model`).
+enum ModelPayload {
+    /// Same payload as non-model subscribers (ordinary `publish`).
+    Same,
+    /// Model-redacted payload encoded for `for_model` subscribers.
+    Redacted(EventData),
+    /// No model payload was encoded (no model subscriber existed at publish
+    /// time); racing `for_model` subscribers must be skipped and never fall
+    /// back to unredacted data.
+    OmitForModels,
+}
+
 struct Publish {
     event: &'static Event,
     scope: Option<EventScope>,
-    data: EventData,
-    model_data: Option<EventData>,
+    coalesce_key: Option<Arc<str>>,
+    data: NonModelPayload,
+    model_data: ModelPayload,
     fold: Option<Fold>,
     accepted: oneshot::Sender<()>,
 }
@@ -469,16 +491,24 @@ impl Events {
         self.send(
             event,
             scope,
-            EventData::encode(data, &self.work),
             None,
+            NonModelPayload::Encoded(EventData::encode(data, &self.work)),
+            ModelPayload::Same,
             None,
         )
         .await;
     }
 
-    /// Like [`Self::publish`], delivering `model_data` to subscribers acting
-    /// for a model while encoding `model_data` only when a model subscriber is
-    /// present (ADR 0092, ADR 0151).
+    /// Like [`Self::publish`] for [`EventClass::Telemetry`] events, delivering
+    /// `model_data` to subscribers acting for a model while encoding each
+    /// variant only when that subscriber class is present (ADR 0092, ADR 0151).
+    ///
+    /// `scope` is matched against Run-filtered subscriptions (`run_id`), while
+    /// `coalesce_key` (falling back to `scope` when `None`) scopes telemetry
+    /// coalescing (e.g. per `SessionId` within a Run).
+    ///
+    /// Explicitly rejects [`EventClass::Lossless`] events so unredacted
+    /// payloads are never retained in the lossless window.
     ///
     /// # Cancel safety
     ///
@@ -487,30 +517,49 @@ impl Events {
         &self,
         event: &'static Event,
         scope: Option<&str>,
+        coalesce_key: Option<&str>,
         data: &impl Serialize,
         model_data: &impl Serialize,
     ) {
-        if event.class == EventClass::Telemetry
-            && let Some(scope) = scope
+        if event.class != EventClass::Telemetry {
+            tracing::error!(
+                event = event.name,
+                "publish_with_model_redaction only supports telemetry events; dropping lossless event"
+            );
+            return;
+        }
+        let non_model_subscribed = *self.non_model_subscribed.borrow();
+        let model_subscribed = *self.model_subscribed.borrow();
+        if let Some(scope) = scope
             && self.held_from_models.is_held(scope)
-            && !*self.non_model_subscribed.borrow()
+            && !non_model_subscribed
         {
             if *self.subscribed.borrow() {
                 self.held_from_models.record_withheld(scope);
             }
             return;
         }
-        let scope = scope.map(|scope| match event.class {
-            EventClass::Lossless => EventScope::Owned(Box::from(scope)),
-            EventClass::Telemetry => EventScope::Shared(Arc::from(scope)),
-        });
-        let encoded_model =
-            (*self.model_subscribed.borrow()).then(|| EventData::encode(model_data, &self.work));
+        if !non_model_subscribed && !model_subscribed {
+            return;
+        }
+        let scope = scope.map(|scope| EventScope::Shared(Arc::from(scope)));
+        let coalesce_key = coalesce_key.map(Arc::from);
+        let non_model_payload = if non_model_subscribed {
+            NonModelPayload::Encoded(EventData::encode(data, &self.work))
+        } else {
+            NonModelPayload::OmitForNonModels
+        };
+        let model_payload = if model_subscribed {
+            ModelPayload::Redacted(EventData::encode(model_data, &self.work))
+        } else {
+            ModelPayload::OmitForModels
+        };
         self.send(
             event,
             scope,
-            EventData::encode(data, &self.work),
-            encoded_model,
+            coalesce_key,
+            non_model_payload,
+            model_payload,
             None,
         )
         .await;
@@ -525,8 +574,15 @@ impl Events {
     pub(crate) async fn publish_axes(&self, axes: RunAxes) {
         let data = EventData::encode(&axes, &self.work);
         let scope = Some(EventScope::Owned(Box::from(axes.run_id.as_str())));
-        self.send(&RUN_AXES_CHANGED, scope, data, None, Some(Fold::Axes(axes)))
-            .await;
+        self.send(
+            &RUN_AXES_CHANGED,
+            scope,
+            None,
+            NonModelPayload::Encoded(data),
+            ModelPayload::Same,
+            Some(Fold::Axes(axes)),
+        )
+        .await;
     }
 
     /// Publishes a change of "Needs you" as `needs_you.changed`, which a
@@ -540,8 +596,9 @@ impl Events {
         self.send(
             &NEEDS_YOU_CHANGED,
             None,
-            data,
             None,
+            NonModelPayload::Encoded(data),
+            ModelPayload::Same,
             Some(Fold::NeedsYou(Box::new(change))),
         )
         .await;
@@ -551,14 +608,16 @@ impl Events {
         &self,
         event: &'static Event,
         scope: Option<EventScope>,
-        data: EventData,
-        model_data: Option<EventData>,
+        coalesce_key: Option<Arc<str>>,
+        data: NonModelPayload,
+        model_data: ModelPayload,
         fold: Option<Fold>,
     ) {
         let (accepted, acceptance) = oneshot::channel();
         let publish = Publish {
             event,
             scope,
+            coalesce_key,
             data,
             model_data,
             fold,
@@ -903,6 +962,7 @@ impl Stream {
         let Publish {
             event,
             scope,
+            coalesce_key,
             data,
             model_data,
             fold,
@@ -933,6 +993,15 @@ impl Stream {
         let position = next_position(&mut self.last);
         match event.class {
             EventClass::Lossless => {
+                let (NonModelPayload::Encoded(data), ModelPayload::Same) = (data, model_data)
+                else {
+                    tracing::error!(
+                        event = event.name,
+                        "lossless event cannot carry a split model-redaction payload"
+                    );
+                    let _ = accepted.send(());
+                    return;
+                };
                 self.accept_lossless(
                     position,
                     event,
@@ -943,18 +1012,14 @@ impl Stream {
                 );
             }
             EventClass::Telemetry => {
-                let envelope = Envelope {
-                    position,
-                    event: event.name,
-                    data,
-                    dropped: 0,
-                };
                 let shared_scope = effective_scope.map(EventScope::into_shared);
                 self.accept_telemetry(
+                    position,
                     event,
-                    &envelope,
-                    model_data.as_ref(),
+                    &data,
+                    &model_data,
                     shared_scope.as_ref(),
+                    coalesce_key.as_ref(),
                     opted_in,
                     withheld,
                 );
@@ -1026,17 +1091,24 @@ impl Stream {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches telemetry payloads per subscriber class with distinct match scope and coalesce key"
+    )]
     fn accept_telemetry(
         &mut self,
+        position: Position,
         event: &'static Event,
-        envelope: &Envelope,
-        model_data: Option<&EventData>,
+        non_model_data: &NonModelPayload,
+        model_data: &ModelPayload,
         effective_scope: Option<&Arc<str>>,
+        coalesce_key: Option<&Arc<str>>,
         opted_in: bool,
         withheld: bool,
     ) {
         let mut withheld_from_any_model = false;
         let scope_str = effective_scope.map(Arc::as_ref);
+        let key_scope = coalesce_key.or(effective_scope);
         for queue in self
             .subscriptions
             .values_mut()
@@ -1046,24 +1118,33 @@ impl Stream {
                 withheld_from_any_model = true;
                 continue;
             }
-            let key = (event.name, effective_scope.cloned());
+            let data = if queue.for_model {
+                match model_data {
+                    ModelPayload::Same => match non_model_data {
+                        NonModelPayload::Encoded(data) => data.clone(),
+                        NonModelPayload::OmitForNonModels => continue,
+                    },
+                    ModelPayload::Redacted(redacted) => redacted.clone(),
+                    ModelPayload::OmitForModels => continue,
+                }
+            } else {
+                match non_model_data {
+                    NonModelPayload::Encoded(data) => data.clone(),
+                    NonModelPayload::OmitForNonModels => continue,
+                }
+            };
+            let key = (event.name, key_scope.cloned());
             let dropped = queue
                 .telemetry
                 .get(&key)
                 .map_or(0, |unsent| unsent.dropped + 1);
-            let data = if queue.for_model
-                && let Some(redacted) = model_data
-            {
-                redacted.clone()
-            } else {
-                envelope.data.clone()
-            };
             queue.telemetry.insert(
                 key,
                 Envelope {
+                    position,
+                    event: event.name,
                     data,
                     dropped,
-                    ..envelope.clone()
                 },
             );
             serve(queue, &mut self.last, &self.snapshot, &self.work);

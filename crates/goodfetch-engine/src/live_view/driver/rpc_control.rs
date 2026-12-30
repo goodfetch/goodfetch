@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::live_view::LiveViewTier;
 use goodfetch_protocol::page::attended::TakeControlOutcome;
 use goodfetch_protocol::page::{PageId, SessionId};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::super::Admission;
 use super::super::control_lock::{ControlLockState, Holder};
 use super::feed::Feed;
 use super::{
@@ -17,6 +19,16 @@ use super::{
 use crate::call_error::CallError;
 
 impl LiveView {
+    async fn admission_now(&self) -> Admission {
+        match &self.0.settings {
+            Some(settings) => {
+                let machine = settings.snapshot().await;
+                Admission::of(machine.resolved().ok())
+            }
+            None => Admission::of(None),
+        }
+    }
+
     /// Takes the Control lock of `session` for an RPC Connection without
     /// requiring an open Live view channel (ADR 0151).
     ///
@@ -28,9 +40,11 @@ impl LiveView {
         session: &SessionId,
         connection_id: u64,
         person: String,
+        actor: Actor,
         surface: Surface,
     ) -> Result<TakeControlOutcome, CallError> {
-        let holder = Holder::rpc(connection_id, person);
+        let holder = Holder::rpc(connection_id, person, actor);
+        let admission = self.admission_now().await;
         for _ in 0..3 {
             let (reply_tx, reply_rx) = oneshot::channel();
             let command = FeedCommand::RpcTakeControl {
@@ -38,7 +52,7 @@ impl LiveView {
                 surface,
                 reply: reply_tx,
             };
-            if let Some(existing) = self.ensure_feed_for_rpc_take(session, command)? {
+            if let Some(existing) = self.ensure_feed_for_rpc_take(session, command, &admission)? {
                 let (retry_tx, retry_rx) = oneshot::channel();
                 if existing
                     .send(FeedCommand::RpcTakeControl {
@@ -76,6 +90,7 @@ impl LiveView {
         session: &SessionId,
         connection_id: u64,
         person: String,
+        actor: Actor,
         surface: Surface,
     ) -> Result<(), CallError> {
         let commands = {
@@ -91,7 +106,7 @@ impl LiveView {
         let (reply_tx, reply_rx) = oneshot::channel();
         if commands
             .send(FeedCommand::RpcHandBack {
-                holder: Holder::rpc(connection_id, person),
+                holder: Holder::rpc(connection_id, person, actor),
                 surface,
                 reply: reply_tx,
             })
@@ -139,6 +154,7 @@ impl LiveView {
         &self,
         session: &SessionId,
         initial_command: FeedCommand,
+        admission: &Admission,
     ) -> Result<Option<mpsc::Sender<FeedCommand>>, CallError> {
         let mut watches = self.0.watches();
         if let Some(existing) = watches.open.get(session) {
@@ -158,8 +174,13 @@ impl LiveView {
                 &serde_json::json!({ "session_id": session }),
             ));
         };
-        let mut sources: VecDeque<_> = found.sources.into_iter().collect();
+        let mut sources: VecDeque<_> = found
+            .sources
+            .into_iter()
+            .filter(|source| admission.tiers.take(source.tier()))
+            .collect();
         let source = sources.pop_front();
+        let has_source = source.is_some();
         let tier = source
             .as_ref()
             .map_or(LiveViewTier::Screencast, |s| s.tier());
@@ -180,6 +201,7 @@ impl LiveView {
         let (viewers, watching) = watch::channel(Viewers::new());
         let watch = Watch {
             feed: watches.next_number(),
+            has_source,
             viewers: Arc::new(viewers),
             showing: shown,
             pause_responder: found.pause_responder.clone(),
@@ -206,10 +228,11 @@ impl LiveView {
             pause_responder: found.pause_responder,
             input_dispatcher: found.input_dispatcher,
             control_observer,
-            timings: found.control_timings.unwrap_or_default(),
+            timings: found.control_timings.unwrap_or(admission.control_timings),
             control_lock: ControlLockState::Free,
             holder_since: None,
             holder_surface: None,
+            requester_surface: None,
             waiting_after_release: false,
             input_started: false,
             idle_warning_at: None,

@@ -292,6 +292,12 @@ const MODEL_SESSION_PROXY_ISOLATION: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const ATTENDED_CONTROL_LIFECYCLE: Operation = Operation {
+    name: "test.attended_control_lifecycle",
+    description: "Verifies Attended Session control waits across Closing, closes cleanly after BrowserCrash without deadlock, and retains ended turn across run_ended.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -978,6 +984,10 @@ fn engine() -> Engine {
                 ))
                 .with_handler(Handler::new(&HELD_PAGES_NEWEST, held_pages_newest))
                 .with_handler(Handler::new(&FOCUS_WINDOW_BORROWED, focus_window_borrowed))
+                .with_handler(Handler::new(
+                    &ATTENDED_CONTROL_LIFECYCLE,
+                    attended_control_lifecycle,
+                ))
                 .with_handler(Handler::new(
                     &FOCUS_WINDOW_VISIBILITY,
                     focus_window_visibility,
@@ -8495,4 +8505,201 @@ fn membership_table_panic_notifies_state_owner_and_blocks_later_reads() {
         "subsequent reads must panic instead of reading interrupted membership state"
     );
     rt.block_on(owner.stop());
+}
+
+async fn attended_control_lifecycle(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "session": { "attended": true },
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+
+    let open_attended = || {
+        let run_id = run_id.clone();
+        let sessions = sessions.clone();
+        let context = context.clone();
+        async move {
+            sessions
+                .new_session(
+                    NewSessionParams {
+                        run_id,
+                        source: None,
+                        settings: Map::new(),
+                    },
+                    &context,
+                )
+                .await
+        }
+    };
+
+    // 1) Closing race: `Sessions::control(after)` during `SessionState::Closing`
+    // waits for `turn.on_session_ended()` and receives `last: true`.
+    let sid1 = open_attended().await?.session_id;
+    let init1 = sessions
+        .control(
+            goodfetch_protocol::page::attended::SessionControlParams {
+                session_id: sid1.clone(),
+                after: None,
+            },
+            &context,
+        )
+        .await?;
+    let open1 = sessions.index.session(&sid1).unwrap();
+    let close_effect1 = open1.life.apply(super::SessionEvent::Close, None)?;
+    let (closing_ctrl, ended1) = tokio::join!(
+        sessions.control(
+            goodfetch_protocol::page::attended::SessionControlParams {
+                session_id: sid1.clone(),
+                after: Some(init1.position),
+            },
+            &context,
+        ),
+        async {
+            tokio::task::yield_now().await;
+            sessions
+                .end_session_with(
+                    &open1,
+                    &sid1,
+                    close_effect1,
+                    &super::life::Ending::Closed(
+                        goodfetch_protocol::connection::ClosedValue::Session,
+                    ),
+                )
+                .await
+        }
+    );
+    ended1?.expect("normal close returns Ok");
+    let closing_last = closing_ctrl?.last;
+
+    // 2) BrowserCrash + `session.close()` must NOT deadlock `open.owner.stop().await`,
+    // and `session.control(after)` must receive `last: true`.
+    let sid2 = open_attended().await?.session_id;
+    let init2 = sessions
+        .control(
+            goodfetch_protocol::page::attended::SessionControlParams {
+                session_id: sid2.clone(),
+                after: None,
+            },
+            &context,
+        )
+        .await?;
+    let open2 = sessions.index.session(&sid2).unwrap();
+    let _ = open2.life.apply(super::SessionEvent::BrowserCrash, None)?;
+    // Simulate `session.close()` on the crashed Session (`SessionEffect::Release`).
+    let close_effect = open2.life.apply(super::SessionEvent::Close, None)?;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sessions.end_session_with(
+            &open2,
+            &sid2,
+            close_effect,
+            &super::life::Ending::Closed(goodfetch_protocol::connection::ClosedValue::Session),
+        ),
+    )
+    .await
+    .expect("session.close() on crashed Attended Session must not deadlock")?
+    .expect("crashed close returns Ok");
+    let crashed_ctrl = sessions
+        .control(
+            goodfetch_protocol::page::attended::SessionControlParams {
+                session_id: sid2.clone(),
+                after: Some(init2.position),
+            },
+            &context,
+        )
+        .await?;
+
+    // 3) `publish_control_events` exits immediately on `owner.stop()` even if
+    // `on_session_ended()` was never called while `turn` stays alive in scope.
+    let isolated_owner =
+        goodfetch_engine::tasks::TaskOwner::root(goodfetch_engine::tasks::BlockingPolicy::Inline);
+    let isolated_turn = super::turn::SessionTurn::new(
+        goodfetch_protocol::page::SessionId("s-owner-stop".to_owned()),
+        goodfetch_counted_work::CountedWork::default(),
+        Some((
+            run_id.clone(),
+            context.events().clone(),
+            goodfetch_engine::tasks::TaskStarter::clone(&isolated_owner),
+            isolated_owner.token().clone(),
+        )),
+    );
+    tokio::time::timeout(Duration::from_secs(2), isolated_owner.stop())
+        .await
+        .expect("publish_control_events must exit on owner.stop() without deadlock");
+    drop(isolated_turn);
+
+    // 4) Between-poll `session.control(after)` AFTER Run finish (`leave_with`
+    // -> `run_ended`) cleanly receives `last: true` instead of `Err(closed)`.
+    let sid3 = open_attended().await?.session_id;
+    let init3 = sessions
+        .control(
+            goodfetch_protocol::page::attended::SessionControlParams {
+                session_id: sid3.clone(),
+                after: None,
+            },
+            &context,
+        )
+        .await?;
+    let_go(&run).await;
+    let after_run_stop = sessions
+        .control(
+            goodfetch_protocol::page::attended::SessionControlParams {
+                session_id: sid3.clone(),
+                after: Some(init3.position),
+            },
+            &context,
+        )
+        .await?;
+
+    fake.shutdown();
+
+    Ok(json!({
+        "closing_last": closing_last,
+        "crashed_last": crashed_ctrl.last,
+        "after_run_stop_last": after_run_stop.last,
+    }))
+}
+
+#[test]
+fn attended_control_waits_across_closing_survives_browser_crash_and_retains_turn_across_run_stop() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.attended_control_lifecycle",
+        json!({ "run_id": "attended-control-lifecycle" }),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({
+            "closing_last": true,
+            "crashed_last": true,
+            "after_run_stop_last": true,
+        }),
+        "{reply}"
+    );
 }

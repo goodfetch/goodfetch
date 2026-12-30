@@ -8,7 +8,7 @@ use std::task::{Context, Poll, ready};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{Host, State};
+use super::Host;
 use crate::answer::Answer;
 use crate::call::Reply;
 use crate::error::Error;
@@ -80,12 +80,10 @@ where
             let call = if following.after.is_none() {
                 following.host.call(following.method, params)
             } else {
-                let checked = if following.host.run.state() == State::Closed {
-                    Err(Error::closed())
-                } else {
-                    Ok(params)
-                };
-                following.host.run.open_call(following.method, checked)
+                // Once opened on a live handle, subsequent `after` polls continue
+                // to reach the engine even if the handle or Run closed locally so
+                // the follower receives the engine's terminal `last: true` state.
+                following.host.run.open_call(following.method, Ok(params))
             };
             Mutex::new(call.into_future())
         });

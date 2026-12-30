@@ -811,3 +811,154 @@ fn a_run_a_timed_out_connection_close_did_not_reach_is_closed_all_the_same() {
     let log = String::from_utf8(log).unwrap();
     assert!(!log.contains("without close()"), "{log}");
 }
+
+/// An already-open `session.control()` follower keeps polling `after` across
+/// local `run.close()` so it receives the engine's terminal `last: true` state
+/// cleanly instead of failing locally with `closed` (B3, ADR 0151).
+#[test]
+fn session_control_follower_receives_terminal_last_true_across_run_close() {
+    use goodfetch_collie_client::SessionControlState;
+
+    let (network, incoming) = scripted();
+    let runtime = goodfetch_test_support::runtime();
+    let states: Vec<SessionControlState> = runtime.block_on(async {
+        let peer = async {
+            let (mut lines, mut writer) = incoming.accept().await;
+            let hello = lines.next_line().await.unwrap().unwrap();
+            writer.write_all(&reply(&hello, &said())).await.unwrap();
+
+            let start = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(
+                    &start,
+                    &json!({
+                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7he",
+                        "lifecycle": "running",
+                        "needs": "collie",
+                        "started_as": "new"
+                    }),
+                ))
+                .await
+                .unwrap();
+
+            let new_session = lines.next_line().await.unwrap().unwrap();
+            writer
+                .write_all(&reply(&new_session, &json!({ "session_id": "s-b3-rs" })))
+                .await
+                .unwrap();
+
+            let first_ctrl = lines.next_line().await.unwrap().unwrap();
+            let first_req: Value = serde_json::from_str(&first_ctrl).unwrap();
+            assert_eq!(first_req["method"], "session.control");
+            assert_eq!(first_req["params"], json!({ "session_id": "s-b3-rs" }));
+            writer
+                .write_all(&reply(
+                    &first_ctrl,
+                    &json!({
+                        "session_id": "s-b3-rs",
+                        "position": 1,
+                        "acting": "waiting",
+                        "stopping": 0,
+                        "pauses": 0,
+                        "watchers": [],
+                        "last": false
+                    }),
+                ))
+                .await
+                .unwrap();
+
+            let abort = lines.next_line().await.unwrap().unwrap();
+            let abort_req: Value = serde_json::from_str(&abort).unwrap();
+            assert_eq!(abort_req["method"], "run.abort");
+            writer
+                .write_all(&reply(
+                    &abort,
+                    &json!({
+                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7he",
+                        "kind": "collie",
+                        "lifecycle": "stopped",
+                        "verdict": "verified",
+                        "completeness": "complete",
+                        "started_at": "2026-10-22T06:00:00Z",
+                        "ended_at": "2026-10-22T06:00:01Z",
+                        "usage": {
+                            "model": {
+                                "calls": 0,
+                                "tokens": 0,
+                                "input_tokens": 0,
+                                "cache_read_tokens": 0,
+                                "cache_write_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_tokens": 0,
+                                "price": null
+                            },
+                            "browser_time": 0,
+                            "proxy_bytes": 0,
+                            "requests": 0
+                        }
+                    }),
+                ))
+                .await
+                .unwrap();
+
+            let second_ctrl = lines.next_line().await.unwrap().unwrap();
+            let second_req: Value = serde_json::from_str(&second_ctrl).unwrap();
+            assert_eq!(second_req["method"], "session.control");
+            assert_eq!(
+                second_req["params"],
+                json!({ "session_id": "s-b3-rs", "after": 1 })
+            );
+            writer
+                .write_all(&reply(
+                    &second_ctrl,
+                    &json!({
+                        "session_id": "s-b3-rs",
+                        "position": 2,
+                        "acting": "waiting",
+                        "stopping": 0,
+                        "pauses": 0,
+                        "watchers": [],
+                        "last": true
+                    }),
+                ))
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        };
+
+        let client = async {
+            let (connection, _) = ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                hello(),
+            )
+            .await
+            .unwrap();
+            let run = connection.start().await.unwrap();
+            let session = run.new_session().await.unwrap();
+            let mut control = session.control();
+
+            let first = control.next().await.unwrap().unwrap().into_inner();
+            assert_eq!(first.position, 1);
+            assert!(!first.last);
+
+            // Close the Run locally between polls.
+            run.close().await.unwrap();
+
+            let second = control.next().await.unwrap().unwrap().into_inner();
+            assert_eq!(second.position, 2);
+            assert!(second.last);
+            assert!(control.next().await.is_none());
+
+            let _ = connection.close().await;
+            vec![first, second]
+        };
+
+        let (states, ()) = tokio::join!(client, peer);
+        states
+    });
+
+    assert_eq!(states.len(), 2);
+    assert!(states[1].last);
+}

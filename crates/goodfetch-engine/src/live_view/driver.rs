@@ -105,9 +105,13 @@ impl Watches {
         viewer: u64,
         screen: LiveViewScreen,
         limit: u64,
+        tiers: Tiers,
         person: String,
     ) -> Option<Result<Viewing, NotWatched>> {
         let watch = self.open.get(session)?;
+        if !watch.has_source || !tiers.take(watch.showing.borrow().tier) {
+            return Some(Err(NotWatched::NoTier));
+        }
         let (mailbox_tx, mailbox_rx) = mpsc::channel(VIEWER_MAILBOX_CAPACITY);
         let active = ActiveViewer {
             screen,
@@ -195,6 +199,7 @@ enum FeedCommand {
 /// what it shows.
 struct Watch {
     feed: u64,
+    has_source: bool,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
     pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
@@ -369,7 +374,7 @@ impl LiveView {
         let mut watches = self.0.watches();
         let viewer = watches.next_number();
         if let Some(admitted) =
-            watches.admit_existing(session, viewer, screen, limit, person.clone())
+            watches.admit_existing(session, viewer, screen, limit, tiers, person.clone())
         {
             return admitted;
         }
@@ -413,13 +418,13 @@ impl LiveView {
         let (viewers, watching) = watch::channel(Viewers::from([(viewer, active)]));
         let watch = Watch {
             feed: watches.next_number(),
+            has_source: true,
             viewers: Arc::new(viewers),
             showing: shown,
             pause_responder: found.pause_responder.clone(),
             commands: commands_tx,
         };
         let viewing = Viewing::new(viewer, person, &watch, mailbox_rx);
-        let mailboxes = BTreeMap::from([(viewer, (holder, mailbox_tx))]);
         let feed = Feed {
             kept: Kept {
                 inner: Arc::clone(&self.0),
@@ -445,13 +450,17 @@ impl LiveView {
             control_lock: ControlLockState::Free,
             holder_since: None,
             holder_surface: None,
+            requester_surface: None,
             waiting_after_release: false,
             input_started: false,
             idle_warning_at: None,
             idle_release_at: None,
             request_timeout_at: None,
             commands: commands_rx,
-            mailboxes,
+            // Leave `mailboxes` empty so `Feed::feed`'s initial
+            // `sync_joined_viewers()` registers the first viewer and pushes
+            // `MetadataChanged` (`watchers`) to `control_observer`.
+            mailboxes: BTreeMap::new(),
         };
         watches.insert(session.clone(), watch);
         drop(watches);

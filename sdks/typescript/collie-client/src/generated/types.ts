@@ -19369,7 +19369,7 @@ export interface SessionControlHeldDetails {
   released?: ControlReleasedReason | null;
   /**
    * The setting governing Automation calls while control is held
-   * (`session.attended.when_held`).
+   * (`session.attended`).
    */
   setting: string;
 }

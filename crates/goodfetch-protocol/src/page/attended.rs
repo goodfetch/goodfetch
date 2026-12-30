@@ -176,7 +176,7 @@ pub struct SessionControlHeldDetails {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub holder: Option<String>,
     /// The setting governing Automation calls while control is held
-    /// (`session.attended.when_held`).
+    /// (`session.attended`).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub setting: String,
     /// Why a waited call was released without running (`idle` or `lost`);
@@ -190,7 +190,7 @@ pub struct SessionControlHeldDetails {
 /// lock (ADR 0151).
 pub const SESSION_CONTROL_HELD: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "session_control_held",
-    description: "A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended.when_held`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.",
+    description: "A person holds the Attended Session's Control lock, so the Automation call did not run (ADR 0151). The details name `setting` (`session.attended`), the current `holder` when the caller does not act for a model, and `released` (`idle` or `lost`) when a waited call ended without an explicit hand-back. Wait for control to be handed back and retry.",
     group: ErrorGroup::Refused,
     retryable: true,
     exit_code: None,

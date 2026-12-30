@@ -135,6 +135,10 @@ impl Sessions {
         match open.life.apply(event, exit) {
             Ok(SessionEffect::Quit) => true,
             Ok(SessionEffect::Crash) => {
+                open.live_view_control.release();
+                if let Some(turn) = &open.turn {
+                    turn.on_session_ended();
+                }
                 count_browser_crash(open, browser).await;
                 false
             }

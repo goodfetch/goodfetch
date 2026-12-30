@@ -443,11 +443,27 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
         "model session_control_held must redact holder: {model_held_click}"
     );
 
+    let usage_before_held_goto = c1.call(515, "run.usage", &json!({ "run_id": run_id }));
+    let requests_before_held_goto = usage_before_held_goto["result"]["requests"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("expected run.usage requests: {usage_before_held_goto}"));
+    assert!(
+        requests_before_held_goto >= 2,
+        "prior page.goto calls should have charged requests: {usage_before_held_goto}"
+    );
     let held_goto = c1.call(52, "page.goto", &json!({ "page_id": p1, "url": keys_url }));
     assert_eq!(
         held_goto["error"]["data"]["code"],
         json!("session_control_held"),
         "{held_goto}"
+    );
+    let usage_after_held_goto = c1.call(525, "run.usage", &json!({ "run_id": run_id }));
+    assert_eq!(
+        usage_after_held_goto["result"]["requests"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("expected run.usage requests: {usage_after_held_goto}")),
+        requests_before_held_goto,
+        "refused page.goto while held must produce zero request reservations (B7)"
     );
 
     // 3) Reads, waits, route answers, and dialog answers run while control is held.
@@ -567,15 +583,16 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
     );
     drop(dialog_client);
 
-    // 4) Subscribe to `events.subscribe` with 0 initial credits, perform multiple
-    // control transitions, then grant credits and verify `session.control`
-    // coalesced unsent values for this Session (`dropped >= 1`).
+    // 4) Subscribe to `events.subscribe` filtered by `run_id` with 0 initial credits,
+    // perform multiple control transitions, then grant credits and verify
+    // `session.control` matches the `run_id` filter (B2) and coalesced unsent
+    // values for this Session (`dropped >= 1`).
     let mut ev_client = opened(&env, &endpoint);
     ev_client.send(&json!({
         "jsonrpc": "2.0",
         "id": "ev-sub",
         "method": "events.subscribe",
-        "params": {}
+        "params": { "run_id": run_id }
     }));
     // Barrier on `ev_client` so `events.subscribe` is registered before transitions fire.
     let _ = ev_client.call(901, "engine.info", &json!({}));
@@ -670,8 +687,26 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
         &json!({ "page_id": p2, "function": "() => { document.getElementById('field').focus(); return true; }" }),
     );
     assert_eq!(focused["result"]["value"], json!(true), "{focused}");
+    let before_lv_pos =
+        c2.call(975, "session.control", &json!({ "session_id": session }))["result"]["position"]
+            .as_u64()
+            .unwrap();
+    c2.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 976,
+        "method": "session.control",
+        "params": { "session_id": session, "after": before_lv_pos }
+    }));
     let mut lv = open_channel(address, &daemon_tok, &session);
     assert_eq!(await_kind(&mut lv, "opened")["session"], json!(session));
+    let with_first_watcher = wait_for_id(&mut c2, 976);
+    assert!(
+        !with_first_watcher["result"]["watchers"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "first Live view viewer must appear in SessionControlState.watchers and wake session.control(after) (B5): {with_first_watcher}"
+    );
     send_json(&mut lv, &json!({ "kind": "control", "act": "take" }));
     assert_eq!(
         await_kind(&mut lv, "control_result")["outcome"]["status"],
@@ -727,17 +762,38 @@ fn attended_turn_taking_contended_connections_reads_events_resume_audit_and_cana
         !handed_back_entries.is_empty(),
         "expected live_view_control_handed_back in Audit log: {audit_entries:?}"
     );
+    let mut saw_rpc_take = false;
+    let mut saw_kennel_take = false;
     for entry in taken_entries.iter().chain(handed_back_entries.iter()) {
-        assert_eq!(
-            entry["actor"]["kind"],
-            json!("person"),
-            "Audit entry must name person actor: {entry}"
-        );
-        assert!(
-            entry["surface"].is_string(),
-            "Audit entry must record surface: {entry}"
-        );
+        let surface = entry["surface"]
+            .as_str()
+            .unwrap_or_else(|| panic!("Audit entry must record surface: {entry}"));
+        if surface == "kennel" {
+            assert_eq!(
+                entry["actor"]["kind"],
+                json!("person"),
+                "Live view Audit entry must name person actor: {entry}"
+            );
+            if entry["kind"] == json!("live_view_control_taken") {
+                saw_kennel_take = true;
+            }
+        } else {
+            // Exposed Daemon TCP TokenHolder (`sdk_typescript`) must never spoof
+            // the host OS user as `Actor::Person` (B6, ADR 0149).
+            assert_eq!(
+                entry["actor"],
+                json!({ "kind": "client_surface", "surface": surface }),
+                "Exposed Daemon TokenHolder Audit entry must record client_surface actor (B6): {entry}"
+            );
+            if entry["kind"] == json!("live_view_control_taken") {
+                saw_rpc_take = true;
+            }
+        }
     }
+    assert!(
+        saw_rpc_take && saw_kennel_take,
+        "expected both Exposed Daemon RPC (`client_surface`) and Live view (`person`) control takes in Audit log: {taken_entries:?}"
+    );
     let audit_json = serde_json::to_string(&audit_entries).unwrap();
     assert!(
         !audit_json.contains(canary),
@@ -827,8 +883,26 @@ fn attended_with_trace_never_and_disconnect_retains_zero_capture_and_unattended_
             "function": format!("() => {{ document.getElementById('field').focus(); document.body.dataset.secret = {private_canary:?}; return true; }}")
         }),
     );
+    let before_lv_pos =
+        c2.call(975, "session.control", &json!({ "session_id": session }))["result"]["position"]
+            .as_u64()
+            .unwrap();
+    c2.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 976,
+        "method": "session.control",
+        "params": { "session_id": session, "after": before_lv_pos }
+    }));
     let mut lv = open_channel(address, &daemon_tok, &session);
     assert_eq!(await_kind(&mut lv, "opened")["session"], json!(session));
+    let with_first_watcher = wait_for_id(&mut c2, 976);
+    assert!(
+        !with_first_watcher["result"]["watchers"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "first Live view viewer must appear in SessionControlState.watchers and wake session.control(after) (B5): {with_first_watcher}"
+    );
     send_json(&mut lv, &json!({ "kind": "control", "act": "take" }));
     assert_eq!(
         await_kind(&mut lv, "control_result")["outcome"]["status"],
@@ -1098,7 +1172,25 @@ fn cli_session_control_and_attached_engine_attended_session() {
         let navigated = engine.ask(7, "page.goto", &json!({ "page_id": page, "url": keys_url }));
         assert!(navigated.get("result").is_some(), "{navigated}");
 
+        let before_finish_pos = engine.ask(
+            75,
+            "session.control",
+            &json!({ "session_id": session }),
+        )["result"]["position"]
+            .as_u64()
+            .unwrap();
         let _ = engine.ask(8, "run.finish", &json!({ "run_id": "attached-ctrl-1" }));
+        // Between-poll follower after `run.finish` must still receive terminal `last: true` (B3).
+        let terminal_ctrl = engine.ask(
+            9,
+            "session.control",
+            &json!({ "session_id": session, "after": before_finish_pos }),
+        );
+        assert_eq!(
+            terminal_ctrl["result"]["last"],
+            json!(true),
+            "between-poll session.control(after) after run.finish must return last: true (B3): {terminal_ctrl}"
+        );
         let _ = engine.finish();
     }
 }

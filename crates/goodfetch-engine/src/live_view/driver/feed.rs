@@ -65,6 +65,10 @@ pub(super) struct Feed {
     /// The surface from which the current holder took control (for Audit log
     /// and Run trace entries).
     pub(super) holder_surface: Option<Surface>,
+    /// The surface from which the pending requester asked for control while
+    /// `Contested`, so any subsequent transfer records the requester's own
+    /// surface rather than the prior holder's.
+    pub(super) requester_surface: Option<Surface>,
     /// `true` after an idle release or holder disconnect: control stays at
     /// `Waiting`, never returning to `Automation`, until taken again or
     /// handed back/resolved (ADR 0031, story:12-52).
@@ -86,17 +90,29 @@ impl Feed {
             let _ = self
                 .apply_lock_event(ControlLockEvent::SessionEnded, None, None)
                 .await;
-        } else if self.control_lock.holder().is_some()
-            && let Some(observer) = &self.control_observer
-        {
-            observer.control_released();
-            observer.lock_updated(ControlLockUpdate {
-                kind: ControlLockUpdateKind::Released(ControlLockRelease::Lost),
-                holder: None,
-                since: None,
-                pending_request: None,
-                watchers: Vec::new(),
-            });
+        } else if let Some(holder) = self.control_lock.holder().cloned() {
+            let reason = match ended {
+                Some(LiveViewEnd::CaptureLost) => "capture_lost",
+                Some(LiveViewEnd::DaemonStopping) => "daemon_stopping",
+                _ => "viewer_left",
+            };
+            let prev_surface = self.holder_surface;
+            self.record_release(&holder, reason, true, prev_surface, true)
+                .await;
+            self.control_lock = ControlLockState::Ended;
+            self.holder_since = None;
+            self.holder_surface = None;
+            self.requester_surface = None;
+            if let Some(observer) = &self.control_observer {
+                observer.control_released();
+                observer.lock_updated(ControlLockUpdate {
+                    kind: ControlLockUpdateKind::Released(ControlLockRelease::Lost),
+                    holder: None,
+                    since: None,
+                    pending_request: None,
+                    watchers: Vec::new(),
+                });
+            }
         }
         self.stop_capture().await;
         let Self { kept, showing, .. } = self;
@@ -355,7 +371,7 @@ impl Feed {
 
     async fn dispatch_holder_input(
         &mut self,
-        person: &str,
+        holder: &Holder,
         input: Option<LiveViewInput>,
         surface: Option<Surface>,
     ) {
@@ -364,7 +380,7 @@ impl Feed {
             let session_id = self.kept.session.0.clone();
             self.record_audit(
                 &LIVE_VIEW_INPUT_STARTED,
-                person,
+                holder.actor.clone(),
                 surface,
                 json!({ "session_id": session_id }),
             )
@@ -379,12 +395,17 @@ impl Feed {
         }
     }
 
-    async fn record_input_ended(&mut self, person: &str, reason: &str, surface: Option<Surface>) {
+    async fn record_input_ended(
+        &mut self,
+        holder: &Holder,
+        reason: &str,
+        surface: Option<Surface>,
+    ) {
         self.input_started = false;
         let session_id = self.kept.session.0.clone();
         self.record_audit(
             &LIVE_VIEW_INPUT_ENDED,
-            person,
+            holder.actor.clone(),
             surface,
             json!({ "session_id": session_id, "reason": reason }),
         )
@@ -393,27 +414,32 @@ impl Feed {
 
     async fn record_release(
         &mut self,
-        person: &str,
+        holder: &Holder,
         reason: &str,
         close_input: bool,
         surface: Option<Surface>,
         write_trace: bool,
     ) {
         if close_input && self.input_started {
-            self.record_input_ended(person, reason, surface).await;
+            self.record_input_ended(holder, reason, surface).await;
         }
         let session_id = self.kept.session.0.clone();
         let details = json!({ "session_id": session_id, "reason": reason });
         self.record_audit(
             &LIVE_VIEW_CONTROL_HANDED_BACK,
-            person,
+            holder.actor.clone(),
             surface,
             details.clone(),
         )
         .await;
         if write_trace {
-            self.record_control_trace(&LIVE_VIEW_CONTROL_HANDED_BACK, person, surface, details)
-                .await;
+            self.record_control_trace(
+                &LIVE_VIEW_CONTROL_HANDED_BACK,
+                &holder.principal,
+                surface,
+                details,
+            )
+            .await;
         }
     }
 
@@ -500,7 +526,7 @@ impl Feed {
     async fn record_audit(
         &mut self,
         kind: &'static SharedTypeValue,
-        person: &str,
+        actor: Actor,
         surface: Option<Surface>,
         details: Value,
     ) {
@@ -508,9 +534,7 @@ impl Feed {
             return;
         };
         let origin = Origin {
-            actor: Actor::Person {
-                name: person.to_owned(),
-            },
+            actor,
             surface,
             layer: None,
             run_id: self.run_id.clone(),

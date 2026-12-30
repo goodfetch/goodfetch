@@ -62,7 +62,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > crawl_start, run
 exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's tools/list projection, annotations, and wire bytes match snapshot and Collie parity > foxhound-mcp-profiles-tools-list 1`] = `
 {
   "agent": {
-    "count": 56,
+    "count": 57,
     "tools": [
       "identity_list",
       "locator_aria_snapshot",
@@ -118,13 +118,14 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "run_start",
       "run_stop",
       "session_close",
+      "session_control",
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 133340,
+    "wireBytes": 134326,
   },
   "browser": {
-    "count": 56,
+    "count": 57,
     "tools": [
       "identity_list",
       "locator_aria_snapshot",
@@ -180,10 +181,11 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "run_start",
       "run_stop",
       "session_close",
+      "session_control",
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 133340,
+    "wireBytes": 134326,
   },
   "code": {
     "count": 0,
@@ -191,7 +193,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 12,
   },
   "crawl": {
-    "count": 67,
+    "count": 68,
     "tools": [
       "crawl_map",
       "crawl_read",
@@ -258,10 +260,11 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "run_start",
       "run_stop",
       "session_close",
+      "session_control",
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 162195,
+    "wireBytes": 163181,
   },
   "data": {
     "count": 11,
@@ -281,7 +284,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 16816,
   },
   "full": {
-    "count": 141,
+    "count": 142,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -414,6 +417,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "schedule_list",
       "schedule_preview",
       "session_close",
+      "session_control",
       "session_new_page",
       "session_pages",
       "session_save_identity",
@@ -425,7 +429,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 249057,
+    "wireBytes": 250043,
   },
   "run": {
     "count": 23,

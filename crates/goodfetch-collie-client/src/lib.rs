@@ -96,6 +96,10 @@ pub use goodfetch_protocol::convert::{
     LayoutBlockKind,
 };
 pub use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
+pub use goodfetch_protocol::page::attended::{
+    ControlReleasedReason, SessionActing, SessionControlHeldDetails, SessionControlState,
+    SessionHandedBack, TakeControlOutcome,
+};
 pub use goodfetch_protocol::page::pause::{
     HumanPauseDeclinedDetails, HumanPauseResult, PauseResolvedBy, PauseUntil,
 };

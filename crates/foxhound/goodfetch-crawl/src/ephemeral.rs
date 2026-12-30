@@ -251,6 +251,7 @@ pub(crate) async fn prepare_ephemeral_setup(
         })
         .await
         .map_err(|error| settings_error(&error, context))?;
+    labels::check_not_attended(settings.resolved())?;
 
     let work = context.runs().counted_work();
     let feed_staging = crate::feed_staging::FeedStagingConfig::of(labels, settings.resolved())?;

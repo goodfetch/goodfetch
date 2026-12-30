@@ -550,3 +550,119 @@ fn two_connections_of_the_same_principal_are_distinct_holders() {
     let refused = transition(contested.state, ControlLockEvent::HandBack(second));
     assert_eq!(refused.refusal, Some(ControlRefusal::PermissionDenied));
 }
+
+#[test]
+fn rpc_contested_request_timeout_idle_release_and_viewer_left_never_hijack_or_silently_grant() {
+    use goodfetch_protocol::audit::Actor;
+
+    let rpc1 = Holder::rpc(
+        1,
+        "alice",
+        Actor::Person {
+            name: "alice".to_owned(),
+        },
+    );
+    let rpc2 = Holder::rpc(
+        2,
+        "bob",
+        Actor::Person {
+            name: "bob".to_owned(),
+        },
+    );
+
+    // 1) RequestTimeout with RPC holder keeps RPC holder and drops request (never silently hijacks C1).
+    let timeout_rpc_rpc = transition(
+        ControlLockState::Contested {
+            holder: rpc1.clone(),
+            requester: rpc2.clone(),
+        },
+        ControlLockEvent::RequestTimeout,
+    );
+    assert_eq!(
+        timeout_rpc_rpc,
+        Transition {
+            state: ControlLockState::Held(rpc1.clone()),
+            effects: vec![ControlEffect::RequestDropped { to: rpc2.clone() }],
+            refusal: None,
+        }
+    );
+
+    let timeout_rpc_lv = transition(
+        ControlLockState::Contested {
+            holder: rpc1.clone(),
+            requester: alice(),
+        },
+        ControlLockEvent::RequestTimeout,
+    );
+    assert_eq!(
+        timeout_rpc_lv,
+        Transition {
+            state: ControlLockState::Held(rpc1.clone()),
+            effects: vec![ControlEffect::RequestDropped { to: alice() }],
+            refusal: None,
+        }
+    );
+
+    // 2) IdleRelease while Contested with RPC holder or requester returns to Free/waiting.
+    let idle_rpc = transition(
+        ControlLockState::Contested {
+            holder: rpc1.clone(),
+            requester: rpc2.clone(),
+        },
+        ControlLockEvent::IdleRelease,
+    );
+    assert_eq!(
+        idle_rpc,
+        Transition {
+            state: ControlLockState::Free,
+            effects: vec![
+                ControlEffect::RequestDropped { to: rpc2.clone() },
+                ControlEffect::Released {
+                    to: rpc1.clone(),
+                    reason: LiveViewReleaseReason::Idle,
+                },
+                ControlEffect::ReturnToWaiting,
+            ],
+            refusal: None,
+        }
+    );
+
+    // 3) ViewerLeft(holder) while Contested with RPC holder or requester returns to Free/waiting.
+    let left_rpc = transition(
+        ControlLockState::Contested {
+            holder: rpc1.clone(),
+            requester: rpc2.clone(),
+        },
+        ControlLockEvent::ViewerLeft(rpc1.clone()),
+    );
+    assert_eq!(
+        left_rpc,
+        Transition {
+            state: ControlLockState::Free,
+            effects: vec![
+                ControlEffect::RequestDropped { to: rpc2.clone() },
+                ControlEffect::ReturnToWaiting,
+            ],
+            refusal: None,
+        }
+    );
+
+    let left_lv_with_rpc_req = transition(
+        ControlLockState::Contested {
+            holder: alice(),
+            requester: rpc2.clone(),
+        },
+        ControlLockEvent::ViewerLeft(alice()),
+    );
+    assert_eq!(
+        left_lv_with_rpc_req,
+        Transition {
+            state: ControlLockState::Free,
+            effects: vec![
+                ControlEffect::RequestDropped { to: rpc2 },
+                ControlEffect::ReturnToWaiting,
+            ],
+            refusal: None,
+        }
+    );
+}

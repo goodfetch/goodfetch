@@ -2579,26 +2579,7 @@ async fn opened_settings(
         .await
         .map_err(|error| settings_error(&error, context))?;
     goodfetch_engine::run::check_run_session_source(settings.resolved(), context)?;
-    let attended_setting = &goodfetch_protocol::page::attended::SESSION_ATTENDED;
-    if settings.resolved().get::<bool>(attended_setting) {
-        let layer = settings
-            .resolved()
-            .effective(attended_setting)
-            .map_or(SettingsLayer::Run, |effective| effective.layer);
-        return Err(CallError::new(
-            &goodfetch_protocol::settings::SETTING_NOT_APPLICABLE,
-            format!(
-                "`{}` cannot be enabled on a crawl's Session pool",
-                attended_setting.name
-            ),
-            &goodfetch_protocol::settings::SettingNotApplicableDetails {
-                key: attended_setting.name.to_owned(),
-                layer,
-                fix: "set `session.attended` to `false` for crawl Runs, or open a Collie Session"
-                    .to_owned(),
-            },
-        ));
-    }
+    labels::check_not_attended(settings.resolved())?;
     Ok(settings)
 }
 

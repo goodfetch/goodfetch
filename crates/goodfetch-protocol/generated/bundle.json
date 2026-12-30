@@ -43435,7 +43435,7 @@
         },
         "setting": {
           "arrived_in": "0.1",
-          "description": "The setting governing Automation calls while control is held\n(`session.attended.when_held`).",
+          "description": "The setting governing Automation calls while control is held\n(`session.attended`).",
           "type": "string"
         }
       },

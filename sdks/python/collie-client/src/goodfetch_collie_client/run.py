@@ -626,7 +626,8 @@ class _AsyncHost(Generic[_Id]):
         self._ensure_callable(operation)
 
         async def read(after: int | None) -> _Model:
-            self.run.ensure_open(operation)
+            if after is None:
+                self.run.ensure_open(operation)
             await self.run.order.settled()
             return result_of(
                 model, await self._connection.call(operation, params_of(after))

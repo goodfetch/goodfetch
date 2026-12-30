@@ -418,13 +418,45 @@ impl CallContext {
         self.connection.connection_id
     }
 
-    /// The principal name acting on this call's Connection (Named token name
-    /// when authenticated with one, otherwise the host OS user).
+    /// The Audit actor and display principal acting on this call's Connection
+    /// (ADR 0149):
+    /// - `Principal::OsUser` (local carriage): `Actor::Person` with the host OS user.
+    /// - `Principal::NamedToken(grant)`: `Actor::NamedToken` with the token name.
+    /// - `Principal::TokenHolder` (remote program token on Exposed Daemon or
+    ///   gateway relay, without a Checked person): `Actor::ClientSurface` —
+    ///   never falling back to the host OS user.
+    #[must_use]
+    pub fn control_actor(&self) -> (String, goodfetch_protocol::audit::Actor) {
+        match (self.principal(), self.exposed()) {
+            (Some(Principal::NamedToken(grant)), _) => (
+                grant.name.to_string(),
+                goodfetch_protocol::audit::Actor::NamedToken {
+                    name: grant.name.to_string(),
+                },
+            ),
+            (Some(Principal::TokenHolder), _) | (None, true) => {
+                let surface = self.surface();
+                (
+                    surface.as_str().to_owned(),
+                    goodfetch_protocol::audit::Actor::ClientSurface { surface },
+                )
+            }
+            (Some(Principal::OsUser), _) | (None, false) => {
+                let person = self.engine().person().to_owned();
+                (
+                    person.clone(),
+                    goodfetch_protocol::audit::Actor::Person { name: person },
+                )
+            }
+        }
+    }
+
+    /// The principal name acting on this call's Connection (host OS user on a
+    /// local carriage, Named token name for a Named token, or the Client's
+    /// surface name for a remote program token holder).
     #[must_use]
     pub fn holder_principal(&self) -> String {
-        self.principal_token_name()
-            .unwrap_or_else(|| self.engine().person())
-            .to_owned()
+        self.control_actor().0
     }
 
     /// Takes the Control lock of `session` for this RPC Connection (ADR 0151).
@@ -449,11 +481,13 @@ impl CallContext {
                 &serde_json::json!({ "session_id": session }),
             ));
         };
+        let (principal, actor) = self.control_actor();
         live_view
             .take_control(
                 session,
                 self.connection_id(),
-                self.holder_principal(),
+                principal,
+                actor,
                 self.surface(),
             )
             .await
@@ -483,11 +517,13 @@ impl CallContext {
                 },
             ));
         };
+        let (principal, actor) = self.control_actor();
         live_view
             .hand_back(
                 session,
                 self.connection_id(),
-                self.holder_principal(),
+                principal,
+                actor,
                 self.surface(),
             )
             .await

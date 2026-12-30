@@ -252,6 +252,9 @@ impl Feed {
 
         let holder_changed = prev_holder.as_ref() != self.control_lock.holder();
         let requester_changed = prev_requester.as_ref() != self.control_lock.requester();
+        if holder_changed || matches!(self.control_lock, ControlLockState::Ended) {
+            self.cancel_holder_input();
+        }
         if holder_changed {
             if let Some(new_holder) = self.control_lock.holder() {
                 self.holder_since = Some(self.kept.inner.clock.timestamp().into());

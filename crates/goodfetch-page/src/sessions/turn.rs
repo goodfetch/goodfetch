@@ -50,12 +50,24 @@ struct TurnSnapshot {
     position: u64,
     lock: ControlLockSnapshot,
     pauses: u64,
+    /// In-flight `PageEvent::Goto` navigations (ADR 0151 / P37: not recalled
+    /// on control take and never counted in `stopping` / `wait_stopping_drained`).
+    navigations: u64,
 }
 
 impl TurnSnapshot {
+    fn effective_acting(&self) -> SessionActing {
+        match self.state {
+            TurnState::Waiting if self.navigations > 0 => SessionActing::Automation,
+            TurnState::Waiting | TurnState::Ended => SessionActing::Waiting,
+            TurnState::Automation(_) => SessionActing::Automation,
+            TurnState::Held(_) => SessionActing::Person,
+        }
+    }
+
     fn to_protocol(&self, session_id: &SessionId, acts_for_model: bool) -> SessionControlState {
         let (acting, stopping, last) = match self.state {
-            TurnState::Waiting => (SessionActing::Waiting, 0, false),
+            TurnState::Waiting => (self.effective_acting(), 0, false),
             TurnState::Automation(_) => (SessionActing::Automation, 0, false),
             TurnState::Held(stopping) => (SessionActing::Person, stopping, false),
             TurnState::Ended => (SessionActing::Waiting, 0, true),
@@ -106,6 +118,21 @@ impl Drop for AutomationTurnGuard {
     }
 }
 
+/// RAII guard for one in-flight `PageEvent::Goto` navigation on an Attended
+/// Session. Keeps `acting` at `automation` while nobody holds control without
+/// holding `stopping > 0` or blocking `wait_stopping_drained()` when a person
+/// takes control (ADR 0151 / P37: in-flight navigation is not recalled).
+#[derive(Debug)]
+pub(crate) struct NavigationTurnGuard {
+    turn: SessionTurn,
+}
+
+impl Drop for NavigationTurnGuard {
+    fn drop(&mut self) {
+        self.turn.leave_navigation();
+    }
+}
+
 impl SessionTurn {
     /// Creates a new Attended Session turn starting in `Waiting` at position 1.
     ///
@@ -121,6 +148,7 @@ impl SessionTurn {
             position: 1,
             lock: ControlLockSnapshot::default(),
             pauses: 0,
+            navigations: 0,
         };
         let (tx, rx) = watch::channel(initial);
         if let Some((run_id, events, tasks, stopping)) = publisher {
@@ -174,7 +202,115 @@ impl SessionTurn {
         }
     }
 
-    /// Attempts to admit one Automation call (`Gesture` or `Goto`), returning
+    /// Pre-admit gate for an Automation call (`Gesture` or `Goto`): refuses
+    /// immediately with `session_control_held` or `closed` if control is held
+    /// or the Session has ended, and otherwise returns a [`GestureStop`]
+    /// subscribed at the current epoch without entering `Automation(n)` yet so
+    /// calls waiting in `PageLife::admit` (e.g. on `PageState::Paused`) abort
+    /// on control take without blocking `wait_stopping_drained()` (ADR 0151).
+    pub(crate) fn prepare_automation(
+        &self,
+        acts_for_model: bool,
+    ) -> Result<GestureStop, CallError> {
+        let snap = self.state.borrow();
+        match transition(
+            snap.state,
+            TurnEvent::AutomationCall {
+                when_held: TurnWhenHeld::Fail,
+            },
+        ) {
+            Ok(_) => {
+                let entered_epoch = self.stop.borrow().epoch;
+                Ok(GestureStop::watch(
+                    self.stop.subscribe(),
+                    entered_epoch,
+                    acts_for_model,
+                ))
+            }
+            Err(invalid) => {
+                let code = match invalid.refusal {
+                    goodfetch_engine::transition::Refusal::Program(code) => code,
+                    goodfetch_engine::transition::Refusal::Internal => "internal",
+                };
+                Err(self.refusal_error(snap.state, snap.lock.holder.clone(), code, acts_for_model))
+            }
+        }
+    }
+
+    /// Admits one in-flight `PageEvent::Goto` navigation after `PageLife::admit`
+    /// succeeds, tracking it for `acting: automation` without incrementing
+    /// `TurnState::Automation(n)` or `stopping` (ADR 0151 / P37).
+    pub(crate) fn enter_navigation(
+        &self,
+        acts_for_model: bool,
+    ) -> Result<NavigationTurnGuard, CallError> {
+        let mut outcome: Result<(), (TurnState, Option<String>, &'static str)> = Ok(());
+        self.state.send_if_modified(|snap| {
+            match transition(
+                snap.state,
+                TurnEvent::AutomationCall {
+                    when_held: TurnWhenHeld::Fail,
+                },
+            ) {
+                Ok(_) => {
+                    let before = snap.effective_acting();
+                    snap.navigations += 1;
+                    outcome = Ok(());
+                    if snap.effective_acting() == before {
+                        false
+                    } else {
+                        snap.position += 1;
+                        true
+                    }
+                }
+                Err(invalid) => {
+                    let code = match invalid.refusal {
+                        goodfetch_engine::transition::Refusal::Program(code) => code,
+                        goodfetch_engine::transition::Refusal::Internal => "internal",
+                    };
+                    outcome = Err((snap.state, snap.lock.holder.clone(), code));
+                    false
+                }
+            }
+        });
+        match outcome {
+            Ok(()) => Ok(NavigationTurnGuard { turn: self.clone() }),
+            Err((state, holder, code)) => {
+                Err(self.refusal_error(state, holder, code, acts_for_model))
+            }
+        }
+    }
+
+    fn leave_navigation(&self) {
+        self.state.send_if_modified(|snap| {
+            let before = snap.effective_acting();
+            snap.navigations = snap.navigations.saturating_sub(1);
+            if snap.effective_acting() == before {
+                false
+            } else {
+                snap.position += 1;
+                true
+            }
+        });
+    }
+
+    fn refusal_error(
+        &self,
+        state: TurnState,
+        holder: Option<String>,
+        code: &'static str,
+        acts_for_model: bool,
+    ) -> CallError {
+        if code == SESSION_CONTROL_HELD.name {
+            session_control_held_error(if acts_for_model { None } else { holder })
+        } else if code == goodfetch_protocol::connection::CLOSED.name {
+            session_closed(&self.session_id)
+        } else {
+            invalid_transition("session_turn", &format!("{state:?}"), "AutomationCall")
+        }
+    }
+
+    /// Attempts to admit one stoppable Automation call (`Gesture`), returning
     /// its RAII turn guard alongside a [`GestureStop`] handle linearised with
     /// [`Self::on_lock_taken`] (ADR 0151, #1960).
     ///
@@ -198,17 +334,17 @@ impl SessionTurn {
         self.state
             .send_if_modified(|snap| match transition(snap.state, event) {
                 Ok((next, effect)) => {
-                    let acting_changed = acting_kind(snap.state) != acting_kind(next);
+                    let before_acting = snap.effective_acting();
                     snap.state = next;
                     let entered_epoch = self.stop.borrow().epoch;
                     let stop =
                         GestureStop::watch(self.stop.subscribe(), entered_epoch, acts_for_model);
                     outcome = Ok((effect, stop));
-                    if acting_changed {
+                    if before_acting == snap.effective_acting() {
+                        false
+                    } else {
                         snap.position += 1;
                         true
-                    } else {
-                        false
                     }
                 }
                 Err(invalid) => {
@@ -227,21 +363,9 @@ impl SessionTurn {
                 "enter_automation",
                 &format!("unexpected effect {other:?}"),
             )),
-            Err((_, holder, code)) if code == SESSION_CONTROL_HELD.name => {
-                Err(session_control_held_error(if acts_for_model {
-                    None
-                } else {
-                    holder
-                }))
+            Err((state, holder, code)) => {
+                Err(self.refusal_error(state, holder, code, acts_for_model))
             }
-            Err((_, _, code)) if code == goodfetch_protocol::connection::CLOSED.name => {
-                Err(session_closed(&self.session_id))
-            }
-            Err((state, _, _)) => Err(invalid_transition(
-                "session_turn",
-                &format!("{state:?}"),
-                "AutomationCall",
-            )),
         }
     }
 
@@ -249,9 +373,11 @@ impl SessionTurn {
         self.state.send_if_modified(|snap| {
             match transition(snap.state, TurnEvent::CallEnded) {
                 Ok((next, _)) => {
-                    let changed = acting_kind(snap.state) != acting_kind(next)
-                        || stopping_count(snap.state) != stopping_count(next);
+                    let before_acting = snap.effective_acting();
+                    let before_stopping = stopping_count(snap.state);
                     snap.state = next;
+                    let changed = before_acting != snap.effective_acting()
+                        || before_stopping != stopping_count(next);
                     if changed {
                         snap.position += 1;
                         true
@@ -278,7 +404,13 @@ impl SessionTurn {
             };
             match transition(snap.state, event) {
                 Ok((next, effect)) => {
-                    if effect == TurnEffect::StopAutomation {
+                    // Increment stop epoch whenever a take enters `Held` (both
+                    // `Automation(n) -> Held(n)` and `Waiting -> Held(0)`) so
+                    // calls waiting pre-admit in `PageLife::admit` (e.g. behind
+                    // `PageState::Paused`) also abort immediately on take.
+                    if effect == TurnEffect::StopAutomation
+                        || (event == TurnEvent::LockTaken && matches!(next, TurnState::Held(_)))
+                    {
                         self.stop.send_modify(|stop| {
                             stop.epoch += 1;
                             stop.person.clone_from(&lock.holder);
@@ -413,15 +545,6 @@ impl SessionTurn {
             .wait_for(|snap| snap.position > after || snap.state == TurnState::Ended)
             .await;
         rx.borrow().to_protocol(&self.session_id, acts_for_model)
-    }
-}
-
-fn acting_kind(state: TurnState) -> u8 {
-    match state {
-        TurnState::Waiting => 0,
-        TurnState::Automation(_) => 1,
-        TurnState::Held(_) => 2,
-        TurnState::Ended => 3,
     }
 }
 

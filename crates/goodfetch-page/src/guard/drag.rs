@@ -32,15 +32,10 @@ const DRAG_STEPS: u32 = 5;
 /// Executes `locator.drag_to` from `request.locator` onto `target` inside the
 /// guard's already-granted `turn`, sharing `budget`.
 #[expect(
-    clippy::too_many_arguments,
-    reason = "two-phase drag state machine passes uncounted/counted drivers, request, target, turn, budget, clock, and dispatch tracker"
-)]
-#[expect(
     clippy::too_many_lines,
     reason = "two-phase drag state machine (source check/down, target check/move/up) with guaranteed pointer release"
 )]
 pub(super) async fn run(
-    uncounted: &PageDriver,
     page: &PageDriver,
     request: &Request<'_>,
     target: &Locator,
@@ -63,11 +58,11 @@ pub(super) async fn run(
     let mut isolated_probed_source = false;
     let (sx, sy, mut held) = loop {
         if let Some(err) = check_stop(&request.stop) {
-            return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+            return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
         }
         if should_yield {
             turn = yield_if_routed(
-                uncounted,
+                page,
                 request,
                 turn,
                 &mut routed,
@@ -86,7 +81,7 @@ pub(super) async fn run(
             return Err(deadline_error(request, last_source, budget.spent()));
         }
         if let Some(err) = check_stop(&request.stop) {
-            return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+            return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
         }
         let remaining = budget.remaining();
         if remaining.is_zero() {
@@ -160,13 +155,14 @@ pub(super) async fn run(
         };
         if let Some(err) = check_stop(&request.stop) {
             let disarm_armed = matches!(seen, Seen::Armed { forced: false, .. });
-            return Err(
-                stop_turn(uncounted, &mut turn, request.operation, disarm_armed, err).await,
-            );
+            return Err(stop_turn(page, &mut turn, request.operation, disarm_armed, err).await);
         }
         match seen {
             Seen::Armed { x, y, forced, .. } => {
                 request.sent.mark(request.operation).await?;
+                if let Some(err) = check_stop(&request.stop) {
+                    return Err(stop_turn(page, &mut turn, request.operation, !forced, err).await);
+                }
                 if forced {
                     tracker.mark_irrevocable();
                 } else {
@@ -182,6 +178,9 @@ pub(super) async fn run(
                         asked_of(request),
                         budget.spent() + request.window.spent,
                     ));
+                }
+                if let Some(err) = check_stop(&request.stop) {
+                    return Err(stop_turn(page, &mut turn, request.operation, !forced, err).await);
                 }
                 let mut held = HeldPointer::arm(cdp.clone(), Point { x, y });
                 let down = budget
@@ -208,7 +207,7 @@ pub(super) async fn run(
                         None => Ok((
                             DisarmOutcome::Missing,
                             turn.active_guard_target()
-                                .map(|target| PendingDisarm::new(page.clone(), target)),
+                                .map(|target| PendingDisarm::new(page, target)),
                         )),
                     }
                 };
@@ -434,7 +433,7 @@ pub(super) async fn run(
                 }
             }
             if error.code() == CALL_CANCELLED.name {
-                release_held_before_stop(uncounted, turn.devices(), request.operation).await;
+                release_held_before_stop(page, turn.devices(), request.operation).await;
                 return Err(error);
             }
             let target_asked = Asked {

@@ -14,7 +14,7 @@ use goodfetch_protocol::page::{Acted, TARGET_UNSUPPORTED, TargetUnsupportedDetai
 use super::{Pages, in_call};
 use crate::cdp::CdpPage;
 use crate::errors::{Call, stopped_by_person};
-use crate::guard::{Action, SentMark};
+use crate::guard::{Action, SentMark, check_stop};
 use crate::uploads;
 
 /// Unread `$/upload_chunk` notifications allowed per `run.upload_file` call:
@@ -205,8 +205,8 @@ async fn set_chooser_files_in_turn(
     staged_paths: &[String],
     stop: crate::gesture_order::GestureStop,
 ) -> Result<(), CallError> {
-    if let Some(stopped) = stop.stopped_person() {
-        return Err(stopped_by_person(stopped.0));
+    if let Some(err) = check_stop(&stop) {
+        return Err(err);
     }
     let mut turn = if stop.is_active() {
         tokio::select! {
@@ -221,9 +221,9 @@ async fn set_chooser_files_in_turn(
     let call = Call::Action {
         operation: FILE_CHOOSER_SET_FILES.name,
     };
-    if let Some(stopped) = stop.stopped_person() {
+    if let Some(err) = check_stop(&stop) {
         let _ = cdp.release_held_devices(turn.devices(), &call).await;
-        return Err(stopped_by_person(stopped.0));
+        return Err(err);
     }
     let Some(chooser) = page.owner.take_file_chooser(file_chooser_id) else {
         return Err(CallError::protocol(
@@ -237,6 +237,10 @@ async fn set_chooser_files_in_turn(
     }
     .mark(FILE_CHOOSER_SET_FILES.name)
     .await?;
+    if let Some(err) = check_stop(&stop) {
+        let _ = cdp.release_held_devices(turn.devices(), &call).await;
+        return Err(err);
+    }
     cdp.set_file_input_files_by_backend_node(
         chooser.session.as_ref(),
         backend_node_id,

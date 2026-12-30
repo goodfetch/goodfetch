@@ -812,6 +812,17 @@ impl Browser {
         }
     }
 
+    /// Returns this browser handle with per-action command counting cleared,
+    /// preserving its lease and `GestureOrder` binding (ADR 0140, ADR 0151).
+    fn without_counting(self) -> Self {
+        Self {
+            shared: self.shared,
+            request: self.request,
+            counting: None,
+            gesture_order: self.gesture_order,
+        }
+    }
+
     /// Returns this browser handle bound to one page's `GestureOrder` hold
     /// cell so every `Input.*` command verifies the order is held (#1960).
     fn with_gesture_order(
@@ -5266,6 +5277,16 @@ impl PageDriver {
     pub(crate) fn counting(&self, row: Row) -> Self {
         let mut page = self.clone();
         page.browser = page.browser.with_counting(row);
+        page
+    }
+
+    /// This page's driver with per-action command counting cleared while
+    /// preserving its lease and `GestureOrder` binding, so safe-point stop
+    /// cleanup and best-effort guard disarms charge zero extra `C3.commands`
+    /// (ADR 0140, ADR 0151).
+    pub(crate) fn uncounted(&self) -> Self {
+        let mut page = self.clone();
+        page.browser = page.browser.without_counting();
         page
     }
 

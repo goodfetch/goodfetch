@@ -18,7 +18,7 @@ use crate::cdp::keys::{self, Key};
 use crate::cdp::{CdpPage, Devices, MouseButtonAction, MouseClick, MouseMove, Press};
 use crate::errors::{Call, stopped_by_person};
 use crate::gesture_order::GestureStop;
-use crate::guard::SentMark;
+use crate::guard::{SentMark, check_stop, sleep_or_stop};
 use crate::page_owner::PageOwner;
 
 /// One call's input, its keys named and its counts checked.
@@ -66,29 +66,6 @@ pub(crate) struct SendInputArgs<'a> {
     pub(crate) input: Input,
     pub(crate) clock: &'a Clock,
     pub(crate) stop: GestureStop,
-}
-
-fn check_stop(stop: &GestureStop) -> Option<CallError> {
-    stop.stopped_person()
-        .map(|stopped| stopped_by_person(stopped.0))
-}
-
-async fn sleep_or_stop(clock: &Clock, duration: Duration, stop: &GestureStop) -> Option<CallError> {
-    if let Some(err) = check_stop(stop) {
-        return Some(err);
-    }
-    if duration.is_zero() {
-        return None;
-    }
-    if !stop.is_active() {
-        clock.sleep(duration).await;
-        return None;
-    }
-    tokio::select! {
-        biased;
-        person = stop.stopped() => Some(stopped_by_person(person)),
-        () = clock.sleep(duration) => None,
-    }
 }
 
 async fn stop_with_release(
@@ -151,6 +128,9 @@ pub(crate) async fn send(args: SendInputArgs<'_>) -> Result<(), CallError> {
         return Err(stop_with_release(&cdp, devices, &call, err).await);
     }
     sent.mark(operation).await?;
+    if let Some(err) = check_stop(&stop) {
+        return Err(stop_with_release(&cdp, devices, &call, err).await);
+    }
     match input {
         Input::Key(press, key) => {
             cdp.keys_going((press, &[key]), devices, &call).await?;

@@ -371,21 +371,21 @@ impl PageLife {
     where
         F: Future<Output = Result<T, CallError>>,
     {
-        let (_turn, stop) = if matches!(event, PageEvent::Gesture | PageEvent::Goto)
-            && let Some(turn) = &self.shared.turn
+        let turn = (matches!(event, PageEvent::Gesture | PageEvent::Goto)
             && !matches!(
                 *self.shared.state.borrow(),
                 PageState::Closing | PageState::Closed | PageState::Crashed
-            ) {
-            let (guard, stop) = turn.enter_automation(acts_for_model)?;
-            (Some(guard), stop)
-        } else {
-            (None, GestureStop::none())
+            ))
+        .then(|| self.shared.turn.as_ref())
+        .flatten();
+        let pre_stop = match turn {
+            Some(turn) => turn.prepare_automation(acts_for_model)?,
+            None => GestureStop::none(),
         };
         let _in_flight = InFlight::new(&self.shared.calls);
         let mut request = self.shared.request.subscribe();
-        let admitted = if event == PageEvent::Gesture && stop.is_active() {
-            Box::pin(self.admit_gesture(&stop)).await?
+        let admitted = if pre_stop.is_active() {
+            Box::pin(self.admit_automation(event, &pre_stop)).await?
         } else {
             self.admit(event).await?
         };
@@ -398,6 +398,24 @@ impl PageLife {
             Admitted::Other | Admitted::Paused => None,
         };
         let _paused = matches!(admitted, Admitted::Paused).then(|| Paused { life: self });
+        let (_gesture_turn, _nav_turn, stop) = if let Some(turn) = turn {
+            if let Some(stopped) = pre_stop.stopped_person() {
+                return Err(stopped_by_person(stopped.0));
+            }
+            match event {
+                PageEvent::Gesture => {
+                    let (guard, stop) = turn.enter_automation(acts_for_model)?;
+                    (Some(guard), None, stop)
+                }
+                PageEvent::Goto => {
+                    let guard = turn.enter_navigation(acts_for_model)?;
+                    (None, Some(guard), GestureStop::none())
+                }
+                _ => (None, None, GestureStop::none()),
+            }
+        } else {
+            (None, None, GestureStop::none())
+        };
         let mut ended = self.shared.ended.subscribe();
         let mut work = std::pin::pin!(work(stop));
         tokio::select! {
@@ -415,11 +433,15 @@ impl PageLife {
         }
     }
 
-    async fn admit_gesture(&self, stop: &GestureStop) -> Result<Admitted, CallError> {
+    async fn admit_automation(
+        &self,
+        event: PageEvent,
+        stop: &GestureStop,
+    ) -> Result<Admitted, CallError> {
         tokio::select! {
             biased;
             person = stop.stopped() => Err(stopped_by_person(person)),
-            admitted = self.admit(PageEvent::Gesture) => admitted,
+            admitted = self.admit(event) => admitted,
         }
     }
 

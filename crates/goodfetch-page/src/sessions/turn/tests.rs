@@ -4,6 +4,7 @@
 use std::num::NonZeroU64;
 use std::time::{Duration, UNIX_EPOCH};
 
+use futures_util::FutureExt as _;
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::transition::Refusal;
 use goodfetch_protocol::page::SessionId;
@@ -426,9 +427,7 @@ fn lock_taken_signals_running_gestures_tracks_stopping_and_blocks_drain_until_ze
         // wait_stopping_drained must stay pending while stopping > 0.
         let mut drained = std::pin::pin!(turn.wait_stopping_drained());
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut drained)
-                .await
-                .is_err(),
+            drained.as_mut().now_or_never().is_none(),
             "drain must wait while stopping == 2"
         );
 
@@ -437,14 +436,15 @@ fn lock_taken_signals_running_gestures_tracks_stopping_and_blocks_drain_until_ze
         assert_eq!(one_left.acting, SessionActing::Person);
         assert_eq!(one_left.stopping, 1);
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut drained)
-                .await
-                .is_err(),
+            drained.as_mut().now_or_never().is_none(),
             "drain must wait while stopping == 1"
         );
 
         drop(g2);
-        drained.await;
+        assert!(
+            drained.as_mut().now_or_never().is_some(),
+            "drain must complete immediately once stopping == 0"
+        );
         let zero = turn.read(None, false).await;
         assert_eq!(zero.acting, SessionActing::Person);
         assert_eq!(zero.stopping, 0);

@@ -959,3 +959,183 @@ fn navigation_interrupted_returns_without_waiting_out_ending_wait() {
         );
     });
 }
+
+/// B1(a): A `Goto` or `Gesture` waiting pre-admit on a `Paused` page aborts
+/// immediately with `call_cancelled { by: person }` when control is taken and
+/// never increments `stopping` or blocks `wait_stopping_drained()` (ADR 0151).
+#[rstest]
+#[case::goto(PageEvent::Goto)]
+#[case::gesture(PageEvent::Gesture)]
+fn attended_paused_call_aborts_on_take_without_blocking_holder_input(#[case] event: PageEvent) {
+    use futures_util::FutureExt as _;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::page::attended::SessionActing;
+
+    use crate::sessions::turn::{ControlLockSnapshot, SessionTurn};
+
+    let turn = SessionTurn::new(
+        SessionId("s-b1a-paused".to_owned()),
+        CountedWork::default(),
+        None,
+    );
+    let life = PageLife::new(
+        PageId("page-1".to_owned()),
+        None,
+        no_routes(),
+        Some(turn.clone()),
+    );
+
+    runtime().block_on(async {
+        let (pause_started_tx, pause_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (pause_end_tx, pause_end_rx) = tokio::sync::oneshot::channel::<()>();
+        let pause_fut = life.call(PageEvent::Pause, async {
+            let _ = pause_started_tx.send(());
+            let _ = pause_end_rx.await;
+            Ok(())
+        });
+        tokio::pin!(pause_fut);
+
+        let waiting_call = async {
+            match event {
+                PageEvent::Goto => {
+                    life.call_for(PageEvent::Goto, false, async { Ok(()) })
+                        .await
+                }
+                PageEvent::Gesture => life.call_gesture(false, |_stop| async { Ok(()) }).await,
+                _ => unreachable!(),
+            }
+        };
+        tokio::pin!(waiting_call);
+
+        // Drive pause into PageState::Paused first.
+        let mut pause_started = pause_started_rx;
+        tokio::select! {
+            _ = &mut pause_fut => panic!("pause ended early"),
+            _ = &mut pause_started => {}
+        }
+        assert_eq!(state_of(&life), PageState::Paused);
+
+        // Poll waiting_call so it enters `admit` and waits on PageState::Paused.
+        assert!(
+            waiting_call.as_mut().now_or_never().is_none(),
+            "{event:?} must wait while page is Paused"
+        );
+
+        // Person takes control during the Human pause.
+        turn.on_lock_taken(ControlLockSnapshot {
+            holder: Some("alice".to_owned()),
+            since: None,
+            pending_request: None,
+            watchers: vec!["alice".to_owned()],
+        });
+
+        let state = turn.read(None, false).await;
+        assert_eq!(state.acting, SessionActing::Person);
+        assert_eq!(
+            state.stopping, 0,
+            "pre-admit {event:?} waiting on Paused must never hold stopping > 0"
+        );
+        assert!(
+            turn.wait_stopping_drained().now_or_never().is_some(),
+            "holder input must not deadlock on pre-admit {event:?} waiting on Paused"
+        );
+
+        // The waiting call must abort immediately with call_cancelled { by: person }
+        // while the Human pause itself stays active (ADR 0092 / ADR 0151).
+        let err = tokio::select! {
+            _ = &mut pause_fut => panic!("pause must not end on take"),
+            res = &mut waiting_call => res.expect_err("waiting call must abort on take"),
+        };
+        assert_eq!(
+            raised(&err),
+            (
+                "call_cancelled",
+                json!({ "by": "person", "person": "alice" })
+            )
+        );
+        assert_eq!(state_of(&life), PageState::Paused);
+
+        let _ = pause_end_tx.send(());
+        pause_fut.await.expect("pause resolves cleanly");
+        assert_eq!(state_of(&life), PageState::Open);
+    });
+}
+
+/// B1(a): An already-admitted in-flight `PageEvent::Goto` is not recalled on
+/// control take (ADR 0151 / P37) and must not hold `stopping > 0` or block
+/// `wait_stopping_drained()`.
+#[test]
+fn attended_in_flight_goto_is_not_recalled_and_does_not_block_holder_input() {
+    use futures_util::FutureExt as _;
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_protocol::page::attended::SessionActing;
+
+    use crate::sessions::turn::{ControlLockSnapshot, SessionTurn, TurnRelease};
+
+    let turn = SessionTurn::new(
+        SessionId("s-b1a-goto".to_owned()),
+        CountedWork::default(),
+        None,
+    );
+    let life = PageLife::new(
+        PageId("page-1".to_owned()),
+        None,
+        no_routes(),
+        Some(turn.clone()),
+    );
+
+    runtime().block_on(async {
+        let (nav_started_tx, nav_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (nav_finish_tx, nav_finish_rx) = tokio::sync::oneshot::channel::<()>();
+        let nav_fut = life.call_for(PageEvent::Goto, false, async {
+            let _ = nav_started_tx.send(());
+            let _ = nav_finish_rx.await;
+            Ok(())
+        });
+        tokio::pin!(nav_fut);
+
+        let mut nav_started = nav_started_rx;
+        tokio::select! {
+            _ = &mut nav_fut => panic!("navigation ended early"),
+            _ = &mut nav_started => {}
+        }
+        assert_eq!(state_of(&life), PageState::Navigating);
+        assert_eq!(
+            turn.read(None, false).await.acting,
+            SessionActing::Automation
+        );
+
+        // Person takes control while navigation is in flight.
+        turn.on_lock_taken(ControlLockSnapshot {
+            holder: Some("alice".to_owned()),
+            since: None,
+            pending_request: None,
+            watchers: vec!["alice".to_owned()],
+        });
+
+        let held = turn.read(None, false).await;
+        assert_eq!(held.acting, SessionActing::Person);
+        assert_eq!(
+            held.stopping, 0,
+            "non-recalled in-flight Goto must not keep stopping > 0"
+        );
+        assert!(
+            turn.wait_stopping_drained().now_or_never().is_some(),
+            "holder input must flow immediately without waiting for in-flight Goto"
+        );
+        // In-flight Goto is NOT recalled by taking control (ADR 0151 / P37).
+        assert!(nav_fut.as_mut().now_or_never().is_none());
+
+        // Handing back while navigation is still pending shows automation again.
+        turn.on_lock_released(TurnRelease::Explicit, ControlLockSnapshot::default());
+        assert_eq!(
+            turn.read(None, false).await.acting,
+            SessionActing::Automation
+        );
+
+        let _ = nav_finish_tx.send(());
+        nav_fut.await.expect("in-flight Goto completes cleanly");
+        assert_eq!(state_of(&life), PageState::Open);
+        assert_eq!(turn.read(None, false).await.acting, SessionActing::Waiting);
+    });
+}

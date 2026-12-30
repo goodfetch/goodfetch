@@ -679,9 +679,9 @@ pub(super) struct PendingDisarm {
 }
 
 impl PendingDisarm {
-    pub(super) fn new(page: PageDriver, target: ActiveGuardTarget) -> Self {
+    pub(super) fn new(page: &PageDriver, target: ActiveGuardTarget) -> Self {
         Self {
-            page,
+            page: page.uncounted(),
             target: Some(target),
         }
     }
@@ -1037,7 +1037,7 @@ pub(crate) async fn act(
     let outcome: Result<Acted, CallError> = async {
         let (acted, settle) = tokio::select! {
             biased;
-            acted = Box::pin(attempt(page, &counted_page, request, clock, &dispatched)) => acted?,
+            acted = Box::pin(attempt(&counted_page, request, clock, &dispatched)) => acted?,
             () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
                 return if dispatched.load(Ordering::Acquire) {
                     Err(uncertain_at(
@@ -1163,14 +1163,18 @@ async fn record_action_trace(
 
 /// Returns `call_cancelled { by: person }` if an Attended Session control take
 /// has signalled `stop` (ADR 0151, #1960). Zero cost when unattended.
-pub(super) fn check_stop(stop: &GestureStop) -> Option<CallError> {
+pub(crate) fn check_stop(stop: &GestureStop) -> Option<CallError> {
     stop.stopped_person()
         .map(|stopped| stopped_by_person(stopped.0))
 }
 
 /// Sleeps for `duration` on `clock`, waking early with `Some(call_cancelled)`
 /// if `stop` fires (ADR 0151, #1960).
-pub(super) async fn sleep_or_stop(
+///
+/// # Cancel safety
+///
+/// Dropping the future stops waiting with no side effects.
+pub(crate) async fn sleep_or_stop(
     clock: &Clock,
     duration: Duration,
     stop: &GestureStop,
@@ -1196,15 +1200,16 @@ pub(super) async fn sleep_or_stop(
 /// page driver so control hands over cleanly with zero extra `C3.commands`
 /// (ADR 0151, #1960).
 pub(super) async fn release_held_before_stop(
-    uncounted: &PageDriver,
+    page: &PageDriver,
     devices: &mut Devices,
     operation: &'static str,
 ) {
     if devices.buttons == 0 && devices.keys.is_empty() {
         return;
     }
+    let uncounted = page.uncounted();
     let call = Call::Action { operation };
-    let _ = CdpPage::of(uncounted)
+    let _ = CdpPage::of(&uncounted)
         .release_held_devices(devices, &call)
         .await;
 }
@@ -1214,17 +1219,16 @@ pub(super) async fn release_held_before_stop(
 /// uncounted driver so holder input is never swallowed and zero extra
 /// `C3.commands` are counted (ADR 0151, #1960).
 pub(super) async fn stop_turn(
-    uncounted: &PageDriver,
+    page: &PageDriver,
     turn: &mut Turn,
     operation: &'static str,
     disarm_armed: bool,
     error: CallError,
 ) -> CallError {
-    release_held_before_stop(uncounted, turn.devices(), operation).await;
+    let uncounted = page.uncounted();
+    release_held_before_stop(&uncounted, turn.devices(), operation).await;
     if disarm_armed && let Some(target) = turn.active_guard_target() {
-        PendingDisarm::new(uncounted.clone(), target)
-            .disarm_now()
-            .await;
+        PendingDisarm::new(&uncounted, target).disarm_now().await;
     }
     error
 }
@@ -1237,7 +1241,6 @@ pub(super) async fn stop_turn(
     reason = "actionability check-and-act state loop across scroll, armed, focused, unsupported, and waiting states"
 )]
 async fn attempt(
-    uncounted: &PageDriver,
     page: &PageDriver,
     request: Request<'_>,
     clock: &Clock,
@@ -1272,12 +1275,11 @@ async fn attempt(
     let mut turn = turn?.counting(command_row);
     // ADR 0151: check the turn stop immediately after taking GestureOrder.
     if let Some(err) = check_stop(&request.stop) {
-        return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+        return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
     }
     let mut tracker = DispatchTracker::new(dispatched, request.force);
     if let Action::DragTo(ref target) = request.action {
         return drag::run(
-            uncounted,
             page,
             &request,
             target,
@@ -1313,11 +1315,11 @@ async fn attempt(
     let mut should_yield = false;
     loop {
         if let Some(err) = check_stop(&request.stop) {
-            return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+            return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
         }
         if should_yield {
             turn = yield_if_routed(
-                uncounted,
+                page,
                 &request,
                 turn,
                 &mut routed,
@@ -1339,7 +1341,7 @@ async fn attempt(
             return Err(tracker.deadline_error(&request, last, budget.spent()));
         }
         if let Some(err) = check_stop(&request.stop) {
-            return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+            return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
         }
         let remaining = budget.remaining();
         if remaining.is_zero() {
@@ -1474,9 +1476,7 @@ async fn attempt(
                 )
             {
                 if let Some(err) = check_stop(&request.stop) {
-                    return Err(
-                        stop_turn(uncounted, &mut turn, request.operation, false, err).await,
-                    );
+                    return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
                 }
                 let probe_slice = budget.remaining().min(check_slice(&routed));
                 if probe_slice.is_zero() {
@@ -1515,9 +1515,7 @@ async fn attempt(
         };
         if let Some(err) = check_stop(&request.stop) {
             let disarm_armed = matches!(seen, Seen::Armed { forced: false, .. });
-            return Err(
-                stop_turn(uncounted, &mut turn, request.operation, disarm_armed, err).await,
-            );
+            return Err(stop_turn(page, &mut turn, request.operation, disarm_armed, err).await);
         }
         match seen {
             Seen::Unsupported { accepts, found } => {
@@ -1537,6 +1535,9 @@ async fn attempt(
                 }
                 if let Err(error) = request.sent.mark(request.operation).await {
                     return Err(tracker.map_error(error, &request, budget.spent()));
+                }
+                if let Some(err) = check_stop(&request.stop) {
+                    return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
                 }
                 tracker.mark_irrevocable();
                 let Some(set) = budget
@@ -1582,6 +1583,9 @@ async fn attempt(
                     if let Err(error) = request.sent.mark(request.operation).await {
                         return Err(tracker.map_error(error, &request, budget.spent()));
                     }
+                    if let Some(err) = check_stop(&request.stop) {
+                        return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
+                    }
                     if mutates_in_check {
                         tracker.mark_irrevocable();
                     }
@@ -1604,7 +1608,7 @@ async fn attempt(
                     {
                         if error.code() == CALL_CANCELLED.name {
                             return Err(stop_turn(
-                                uncounted,
+                                page,
                                 &mut turn,
                                 request.operation,
                                 false,
@@ -1635,7 +1639,6 @@ async fn attempt(
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
                 let outcome = match budget
                     .track(perform_pointer(
-                        uncounted,
                         page,
                         &mut turn,
                         &request,
@@ -1688,7 +1691,6 @@ async fn attempt(
                 let step_end = clock.now() + remaining_after;
                 let outcome = match budget
                     .track(Box::pin(perform_focused(
-                        uncounted,
                         page,
                         &mut turn,
                         &request,
@@ -1796,7 +1798,7 @@ pub(super) fn check_slice(routed: &watch::Receiver<usize>) -> Duration {
 /// closes the oneshot receiver so `GestureOrder` immediately releases the
 /// turn back to the next waiter.
 pub(super) async fn yield_if_routed(
-    uncounted: &PageDriver,
+    page: &PageDriver,
     request: &Request<'_>,
     mut turn: Turn,
     routed: &mut watch::Receiver<usize>,
@@ -1805,7 +1807,7 @@ pub(super) async fn yield_if_routed(
     tracker: &DispatchTracker<'_>,
 ) -> Result<Turn, CallError> {
     if let Some(err) = check_stop(&request.stop) {
-        return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+        return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
     }
     if *routed.borrow_and_update() == 0 {
         return Ok(turn);
@@ -1874,7 +1876,7 @@ pub(super) async fn yield_if_routed(
         Ok(turn) => {
             let mut turn = turn.counting(request.action.commands(request.human_input.is_some()));
             if let Some(err) = check_stop(&request.stop) {
-                return Err(stop_turn(uncounted, &mut turn, request.operation, false, err).await);
+                return Err(stop_turn(page, &mut turn, request.operation, false, err).await);
             }
             Ok(turn)
         }
@@ -2037,10 +2039,42 @@ struct PointerTarget {
     forced: bool,
 }
 
+/// Text payload, per-key delay, and password flag for [`type_sequentially`].
+struct SequentialTyping<'a> {
+    text: &'a str,
+    delay: Duration,
+    password: bool,
+}
+
+/// Resolves `bound` for `frame_url`, aborting promptly with
+/// `call_cancelled { by: person }` if an Attended Session control take arrives
+/// before or while resolution is pending (ADR 0151, #1960).
+async fn resolve_secret_or_stop(
+    bound: &BoundSecret,
+    frame_url: &str,
+    stop: &GestureStop,
+) -> Result<ResolvedSecret, CallError> {
+    if let Some(err) = check_stop(stop) {
+        return Err(err);
+    }
+    let resolved = if stop.is_active() {
+        tokio::select! {
+            biased;
+            person = stop.stopped() => return Err(stopped_by_person(person)),
+            resolved = bound.resolve(frame_url) => resolved?,
+        }
+    } else {
+        bound.resolve(frame_url).await?
+    };
+    if let Some(err) = check_stop(stop) {
+        return Err(err);
+    }
+    Ok(resolved)
+}
+
 /// Runs a ready `Fill`, `FillSecret`, `Clear`, `Press`, `PressSequentially`,
 /// or `PressSequentiallySecret` action on a focused field.
 async fn perform_focused(
-    uncounted: &PageDriver,
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
@@ -2048,10 +2082,10 @@ async fn perform_focused(
     timing: ActionTiming<'_>,
     tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
-    let outcome = dispatch_focused(uncounted, page, turn, request, field, timing, tracker).await;
+    let outcome = dispatch_focused(page, turn, request, field, timing, tracker).await;
     if let Err(error) = outcome {
         if error.code() == CALL_CANCELLED.name {
-            return Err(stop_turn(uncounted, turn, request.operation, false, error).await);
+            return Err(stop_turn(page, turn, request.operation, false, error).await);
         }
         return Err(error);
     }
@@ -2059,7 +2093,6 @@ async fn perform_focused(
 }
 
 async fn dispatch_focused(
-    uncounted: &PageDriver,
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
@@ -2077,6 +2110,9 @@ async fn dispatch_focused(
         password,
     };
     let pending_pause = |pending| {
+        if let Some(err) = check_stop(&request.stop) {
+            return Err(err);
+        }
         Ok(FocusedOutcome::Done(Acted {
             password_filled: false,
             needs_human_pause: Some(pending),
@@ -2085,15 +2121,15 @@ async fn dispatch_focused(
     };
     match &request.action {
         Action::Fill(value) => {
-            perform_fill(uncounted, turn, request, value, flags, timing, tracker).await
+            perform_fill(page, turn, request, value, flags, timing, tracker).await
         }
-        Action::Clear => perform_fill(uncounted, turn, request, "", flags, timing, tracker).await,
+        Action::Clear => perform_fill(page, turn, request, "", flags, timing, tracker).await,
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
-            match bound.resolve(frame_url).await? {
+            match resolve_secret_or_stop(bound, frame_url, &request.stop).await? {
                 ResolvedSecret::Value(v) => {
                     perform_fill(
-                        uncounted,
+                        page,
                         turn,
                         request,
                         v.expose_secret(),
@@ -2116,35 +2152,37 @@ async fn dispatch_focused(
                 events,
                 delay: *delay,
             };
-            dispatch_press(uncounted, page, turn, request, press, timing.clock, tracker).await
+            dispatch_press(page, turn, request, press, timing.clock, tracker).await
         }
         Action::PressSequentially { text, delay } => {
             type_sequentially(
-                uncounted,
                 page,
                 turn,
                 request,
-                text,
-                *delay,
-                password,
-                (timing.clock, timing.end),
+                SequentialTyping {
+                    text,
+                    delay: *delay,
+                    password,
+                },
+                timing,
                 tracker,
             )
             .await
         }
         Action::PressSequentiallySecret { bound, delay } => {
             bound.admit(page, frame_url)?;
-            match bound.resolve(frame_url).await? {
+            match resolve_secret_or_stop(bound, frame_url, &request.stop).await? {
                 ResolvedSecret::Value(v) => {
                     type_sequentially(
-                        uncounted,
                         page,
                         turn,
                         request,
-                        v.expose_secret(),
-                        *delay,
-                        password,
-                        (timing.clock, timing.end),
+                        SequentialTyping {
+                            text: v.expose_secret(),
+                            delay: *delay,
+                            password,
+                        },
+                        timing,
                         tracker,
                     )
                     .await
@@ -2160,7 +2198,6 @@ async fn dispatch_focused(
 /// [`GestureWatch`] so any started cross-document navigation settles outside
 /// `timeout.action` (#4783).
 async fn dispatch_press(
-    uncounted: &PageDriver,
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
@@ -2174,9 +2211,12 @@ async fn dispatch_press(
         delay,
     } = press;
     if let Some(err) = check_stop(&request.stop) {
-        return Err(stop_turn(uncounted, turn, request.operation, false, err).await);
+        return Err(stop_turn(page, turn, request.operation, false, err).await);
     }
     request.sent.mark(request.operation).await?;
+    if let Some(err) = check_stop(&request.stop) {
+        return Err(stop_turn(page, turn, request.operation, false, err).await);
+    }
     tracker.mark_irrevocable();
     let mut watch = page.watch_gesture();
     let call = Call::Action {
@@ -2200,7 +2240,7 @@ async fn dispatch_press(
     }))
     .await?;
     if let Some(stop_err) = stopped {
-        return Err(stop_turn(uncounted, turn, request.operation, false, stop_err).await);
+        return Err(stop_turn(page, turn, request.operation, false, stop_err).await);
     }
     if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
         res?;
@@ -2208,35 +2248,37 @@ async fn dispatch_press(
     Ok(FocusedOutcome::Settle(Box::new(watch)))
 }
 
-/// Types `text` character by character as trusted keyboard input with optional
-/// per-key `delay`, or human-like split `keyDown`/`keyUp` dwell when
+/// Types `typing.text` character by character as trusted keyboard input with
+/// optional per-key `delay`, or human-like split `keyDown`/`keyUp` dwell when
 /// `stealth.human_input` is active and `delay` is zero.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sequential keyboard dispatch passes uncounted/counted page, turn, request, payload, timing, and dispatch tracker"
-)]
 async fn type_sequentially(
-    uncounted: &PageDriver,
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
-    text: &str,
-    delay: Duration,
-    password: bool,
-    timing: (&Clock, tokio::time::Instant),
+    typing: SequentialTyping<'_>,
+    timing: ActionTiming<'_>,
     tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
+    let SequentialTyping {
+        text,
+        delay,
+        password,
+    } = typing;
     if let Some(err) = check_stop(&request.stop) {
-        return Err(stop_turn(uncounted, turn, request.operation, false, err).await);
+        return Err(stop_turn(page, turn, request.operation, false, err).await);
     }
     request.sent.mark(request.operation).await?;
+    if let Some(err) = check_stop(&request.stop) {
+        return Err(stop_turn(page, turn, request.operation, false, err).await);
+    }
     tracker.mark_irrevocable();
     if delay.is_zero()
         && !request.force
         && let Some(input) = &request.human_input
     {
         if !text.is_empty() {
-            human::press_sequentially(turn, input, text, timing, &request.stop).await?;
+            human::press_sequentially(turn, input, text, (timing.clock, timing.end), &request.stop)
+                .await?;
         }
         return Ok(FocusedOutcome::Done(Acted {
             password_filled: password,
@@ -2244,7 +2286,7 @@ async fn type_sequentially(
             selected_values: Vec::new(),
         }));
     }
-    let clock = timing.0;
+    let clock = timing.clock;
     let cdp = CdpPage::of(page);
     let call = Call::Action {
         operation: request.operation,
@@ -2268,7 +2310,7 @@ async fn type_sequentially(
     } else if delay.is_zero() {
         for character in text.chars() {
             if let Some(err) = check_stop(&request.stop) {
-                return Err(stop_turn(uncounted, turn, request.operation, false, err).await);
+                return Err(stop_turn(page, turn, request.operation, false, err).await);
             }
             if let Some(key) = keys::typed(character) {
                 cdp.press_held(std::slice::from_ref(&key), turn.devices(), &call)
@@ -2280,7 +2322,7 @@ async fn type_sequentially(
     } else {
         for character in text.chars() {
             if let Some(err) = check_stop(&request.stop) {
-                return Err(stop_turn(uncounted, turn, request.operation, false, err).await);
+                return Err(stop_turn(page, turn, request.operation, false, err).await);
             }
             if let Some(key) = keys::typed(character) {
                 let single = std::slice::from_ref(&key);
@@ -2290,11 +2332,11 @@ async fn type_sequentially(
                 cdp.keys_going((Press::Up, single), turn.devices(), &call)
                     .await?;
                 if let Some(err) = stopped.or_else(|| check_stop(&request.stop)) {
-                    return Err(stop_turn(uncounted, turn, request.operation, false, err).await);
+                    return Err(stop_turn(page, turn, request.operation, false, err).await);
                 }
             } else {
                 if let Some(err) = sleep_or_stop(clock, delay, &request.stop).await {
-                    return Err(stop_turn(uncounted, turn, request.operation, false, err).await);
+                    return Err(stop_turn(page, turn, request.operation, false, err).await);
                 }
                 turn.insert_text(character.encode_utf8(&mut [0; 4])).await?;
             }
@@ -2311,7 +2353,7 @@ async fn type_sequentially(
 /// control's value proved the element disconnected before mutation, and
 /// `Uncertain` when its execution context vanished mid-`setValue` (#4783).
 async fn perform_fill(
-    uncounted: &PageDriver,
+    page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
     value: &str,
@@ -2324,9 +2366,12 @@ async fn perform_fill(
         password,
     } = flags;
     if let Some(err) = check_stop(&request.stop) {
-        return Err(stop_turn(uncounted, turn, request.operation, false, err).await);
+        return Err(stop_turn(page, turn, request.operation, false, err).await);
     }
     request.sent.mark(request.operation).await?;
+    if let Some(err) = check_stop(&request.stop) {
+        return Err(stop_turn(page, turn, request.operation, false, err).await);
+    }
     if set_value {
         tracker.mark_tentative();
         return match set_picked(turn, value).await? {
@@ -2402,7 +2447,6 @@ fn pointer_outcome(
     reason = "dispatches all guarded pointer action variants (Click, Check, Tap, Hover, PressAndHold) inside navigation watch"
 )]
 async fn perform_pointer(
-    uncounted: &PageDriver,
     page: &PageDriver,
     turn: &mut Turn,
     request: &Request<'_>,
@@ -2416,7 +2460,7 @@ async fn perform_pointer(
         forced,
     } = pointer;
     if let Some(err) = check_stop(&request.stop) {
-        return Err(stop_turn(uncounted, turn, request.operation, !forced, err).await);
+        return Err(stop_turn(page, turn, request.operation, !forced, err).await);
     }
     let call = Call::Action {
         operation: request.operation,
@@ -2431,6 +2475,9 @@ async fn perform_pointer(
     match &request.action {
         Action::Click(opts) => {
             request.sent.mark(request.operation).await?;
+            if let Some(err) = check_stop(&request.stop) {
+                return Err(stop_turn(page, turn, request.operation, !forced, err).await);
+            }
             mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let single_left = opts.button == MouseButton::Left && opts.click_count == 1;
@@ -2480,9 +2527,7 @@ async fn perform_pointer(
             };
             if let Err(error) = dispatched {
                 if error.code() == CALL_CANCELLED.name {
-                    return Err(
-                        stop_turn(uncounted, turn, request.operation, !forced, error).await,
-                    );
+                    return Err(stop_turn(page, turn, request.operation, !forced, error).await);
                 }
                 return Err(error);
             }
@@ -2491,6 +2536,9 @@ async fn perform_pointer(
         }
         Action::Check(_) => {
             request.sent.mark(request.operation).await?;
+            if let Some(err) = check_stop(&request.stop) {
+                return Err(stop_turn(page, turn, request.operation, !forced, err).await);
+            }
             mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let clicked = dispatch_click(
@@ -2506,9 +2554,7 @@ async fn perform_pointer(
             );
             if let Err(error) = Box::pin(watch.during(clicked)).await {
                 if error.code() == CALL_CANCELLED.name {
-                    return Err(
-                        stop_turn(uncounted, turn, request.operation, !forced, error).await,
-                    );
+                    return Err(stop_turn(page, turn, request.operation, !forced, error).await);
                 }
                 return Err(error);
             }
@@ -2529,9 +2575,12 @@ async fn perform_pointer(
                 None
             };
             if let Some(err) = check_stop(&request.stop) {
-                return Err(stop_turn(uncounted, turn, request.operation, !forced, err).await);
+                return Err(stop_turn(page, turn, request.operation, !forced, err).await);
             }
             request.sent.mark(request.operation).await?;
+            if let Some(err) = check_stop(&request.stop) {
+                return Err(stop_turn(page, turn, request.operation, !forced, err).await);
+            }
             mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let cdp = CdpPage::of(page);
@@ -2543,6 +2592,9 @@ async fn perform_pointer(
         }
         Action::Hover => {
             request.sent.mark(request.operation).await?;
+            if let Some(err) = check_stop(&request.stop) {
+                return Err(stop_turn(page, turn, request.operation, !forced, err).await);
+            }
             mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let cdp = CdpPage::of(page);
@@ -2560,6 +2612,9 @@ async fn perform_pointer(
         }
         Action::PressAndHold(hold) => {
             request.sent.mark(request.operation).await?;
+            if let Some(err) = check_stop(&request.stop) {
+                return Err(stop_turn(page, turn, request.operation, !forced, err).await);
+            }
             mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let action = human::press_and_hold(
@@ -2578,9 +2633,7 @@ async fn perform_pointer(
             );
             if let Err(error) = Box::pin(watch.during(action)).await {
                 if error.code() == CALL_CANCELLED.name {
-                    return Err(
-                        stop_turn(uncounted, turn, request.operation, !forced, error).await,
-                    );
+                    return Err(stop_turn(page, turn, request.operation, !forced, error).await);
                 }
                 return Err(error);
             }
@@ -2613,7 +2666,7 @@ async fn finish_pointer(
             None => Ok((
                 DisarmOutcome::Missing,
                 turn.active_guard_target()
-                    .map(|target| PendingDisarm::new(page.clone(), target)),
+                    .map(|target| PendingDisarm::new(page, target)),
             )),
         }
     }

@@ -461,6 +461,7 @@ impl LiveView {
             // `sync_joined_viewers()` registers the first viewer and pushes
             // `MetadataChanged` (`watchers`) to `control_observer`.
             mailboxes: BTreeMap::new(),
+            holder_input: None,
         };
         watches.insert(session.clone(), watch);
         drop(watches);

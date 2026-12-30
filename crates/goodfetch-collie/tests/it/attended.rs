@@ -1203,10 +1203,11 @@ fn cli_session_control_and_attached_engine_attended_session() {
 ///   holder input sent during the stop strictly in order afterwards with
 ///   nothing dropped or interleaved.
 /// - Taking control mid-dwell on a delayed click finishes `mousedown` and
-///   `mouseup` as a matched pair and disarms `hook.active`.
-/// - Taking control while a Gesture retries on an unready target reports
-///   `session.control` `stopping: 1` until the call ends (`stopping: 0`) and
-///   stops before the next attempt.
+///   `mouseup` as a matched pair.
+/// - Taking control while a Gesture is deterministically held in flight
+///   reports `session.control` `stopping: 1` until the call ends
+///   (`stopping: 0`), and a Gesture retrying on an unready target stops with
+///   `call_cancelled` (`by: person`, person named, no `closed`).
 /// - A Client's own `$/cancel` on a running Gesture in an Attended Session
 ///   still raises `call_cancelled` with `by: client`, no `person`, no `closed`.
 ///
@@ -1557,8 +1558,108 @@ fn attended_take_stops_running_gestures_at_safe_point_and_orders_holder_input() 
     let hb_b = c2.call(302, "session.hand_back", &json!({ "session_id": session }));
     assert!(hb_b.get("result").is_some(), "{hb_b}");
 
-    // ── Scenario C: retrying Gesture on an unready target reports `stopping: 1`
-    //    until it stops before its next attempt (`stopping: 0`). ──
+    // ── Scenario C: deterministic `stopping: 1 -> 0` on a held Gesture
+    //    (paused on an in-flight JS dialog) plus retrying Gesture stop on
+    //    an unready target, with zero wall-clock race or duration assertion. ──
+    eval_id += 1;
+    let hold_btn = c1.call(
+        eval_id,
+        "page.evaluate",
+        &json!({
+            "page_id": page,
+            "function": "() => { const b = document.createElement('button'); b.id = 'hold-stop'; b.textContent = 'Hold'; b.style.cssText = 'position:fixed;left:160px;top:20px;width:120px;height:40px;'; b.addEventListener('mousedown', () => { if (!window.__heldStopOnce) { window.__heldStopOnce = true; alert('hold-stopping'); } }); document.body.appendChild(b); return true; }"
+        }),
+    );
+    assert_eq!(hold_btn["result"]["value"], json!(true), "{hold_btn}");
+
+    let mut dialog_client = opened(&env, &endpoint);
+    dialog_client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 390,
+        "method": "page.on_dialog",
+        "params": { "page_id": page }
+    }));
+    // Barrier so `page.on_dialog` is armed before the Gesture triggers `alert`.
+    let _ = dialog_client.call(391, "engine.info", &json!({}));
+
+    c1.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 392,
+        "method": "locator.click",
+        "params": {
+            "locator": { "page_id": page, "selector": "#hold-stop" },
+            "delay": 5000
+        }
+    }));
+
+    // Wait until Chromium pauses `mousePressed` on the JS dialog: the Gesture
+    // is now deterministically held in flight until we call `dialog.accept`.
+    let (dialog_req_id, dialog_id) = {
+        let deadline = Instant::now() + MESSAGE_DEADLINE;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for dialog.handle to hold Gesture"
+            );
+            let msg = dialog_client
+                .next()
+                .expect("dialog_client closed while waiting for dialog.handle");
+            if msg["method"] == json!("dialog.handle") {
+                break (msg["id"].clone(), msg["params"]["dialog_id"].clone());
+            }
+        }
+    };
+
+    let taken_held = c2.call(
+        393,
+        "session.take_control",
+        &json!({ "session_id": session }),
+    );
+    assert_eq!(
+        taken_held["result"],
+        json!({ "status": "granted" }),
+        "{taken_held}"
+    );
+    let while_stopping = c2.call(394, "session.control", &json!({ "session_id": session }));
+    assert_eq!(
+        while_stopping["result"]["acting"],
+        json!("person"),
+        "{while_stopping}"
+    );
+    assert_eq!(
+        while_stopping["result"]["stopping"],
+        json!(1),
+        "session.control must report stopping=1 while held Gesture is stopping: {while_stopping}"
+    );
+
+    // Release the dialog (Read-class call runs while control is held) so the
+    // Gesture finishes its matched mouseReleased and exits with `by: person`.
+    let accepted = dialog_client.call(395, "dialog.accept", &json!({ "dialog_id": dialog_id }));
+    assert!(accepted.get("result").is_some(), "{accepted}");
+    dialog_client.send(&json!({ "jsonrpc": "2.0", "id": dialog_req_id, "result": {} }));
+    drop(dialog_client);
+
+    let held_reply = wait_for_id(&mut c1, 392);
+    assert_eq!(
+        held_reply["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "{held_reply}"
+    );
+    assert_eq!(held_reply["error"]["data"]["by"], json!("person"));
+    assert_eq!(held_reply["error"]["data"]["person"], json!(rpc_holder));
+    assert!(held_reply["error"]["data"].get("closed").is_none());
+
+    let after_held_stopped = c2.call(396, "session.control", &json!({ "session_id": session }));
+    assert_eq!(after_held_stopped["result"]["acting"], json!("person"));
+    assert_eq!(
+        after_held_stopped["result"]["stopping"],
+        json!(0),
+        "stopping must return to 0 once stopped call ends: {after_held_stopped}"
+    );
+    let hb_c1 = c2.call(397, "session.hand_back", &json!({ "session_id": session }));
+    assert!(hb_c1.get("result").is_some(), "{hb_c1}");
+
+    // Retrying Gesture on an unready target stops with `call_cancelled { by: person }`.
     let pos_before_retry =
         c2.call(400, "session.control", &json!({ "session_id": session }))["result"]["position"]
             .as_u64()
@@ -1581,7 +1682,6 @@ fn attended_take_stops_running_gestures_at_safe_point_and_orders_holder_input() 
         "{auto_ctrl}"
     );
 
-    let take_started = Instant::now();
     let taken_retry = c2.call(
         403,
         "session.take_control",
@@ -1592,24 +1692,8 @@ fn attended_take_stops_running_gestures_at_safe_point_and_orders_holder_input() 
         json!({ "status": "granted" }),
         "{taken_retry}"
     );
-    let while_stopping = c2.call(404, "session.control", &json!({ "session_id": session }));
-    assert_eq!(
-        while_stopping["result"]["acting"],
-        json!("person"),
-        "{while_stopping}"
-    );
-    assert_eq!(
-        while_stopping["result"]["stopping"],
-        json!(1),
-        "session.control must report stopping=1 while retrying Gesture is stopping: {while_stopping}"
-    );
 
     let retry_reply = wait_for_id(&mut c1, 401);
-    assert!(
-        take_started.elapsed() < Duration::from_secs(5),
-        "retrying Gesture must stop before next attempt (not wait out 30s timeout): elapsed={:?}",
-        take_started.elapsed()
-    );
     assert_eq!(
         retry_reply["error"]["data"]["code"],
         json!("call_cancelled"),

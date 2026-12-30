@@ -309,6 +309,12 @@ impl CdpPage {
     /// # Errors
     ///
     /// The code of `call` when the browser refuses a release event.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future between the button-release burst and the
+    /// key-release burst may leave buttons released and keys still held in the
+    /// browser; each individual burst sends all of its events or none of them.
     pub(crate) async fn release_held_devices(
         &self,
         devices: &mut Devices,

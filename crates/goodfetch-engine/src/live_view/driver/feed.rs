@@ -3,9 +3,11 @@
 mod control;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use futures_util::FutureExt as _;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::connection::Surface;
@@ -18,6 +20,7 @@ use goodfetch_protocol::run::RunId;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::super::control_lock::{ControlLockEvent, ControlLockState, Holder, HolderConnection};
 use super::super::{
@@ -31,6 +34,25 @@ use super::{
 use crate::audit::Origin;
 use crate::run_trace::RunTrace;
 use crate::waits::saturating_deadline;
+
+/// Bounded FIFO depth for pending Live view input events queued per Control
+/// lock hold while stopping calls drain (`stopping > 0`) or CDP dispatches in
+/// order, decoupled from [`Feed`]'s control-lock actor loop (ADR 0151, #1960).
+const HOLDER_INPUT_CAPACITY: usize = 256;
+
+/// Per-hold FIFO worker handle owned by [`Feed`]; dropping it cancels the
+/// worker immediately on lock release, transfer, or Session end so queued
+/// input never dispatches after a holder loses control.
+pub(super) struct HolderInputQueue {
+    tx: mpsc::Sender<(PageId, LiveViewInput)>,
+    cancel: CancellationToken,
+}
+
+impl Drop for HolderInputQueue {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 
 /// What feeds one watched Session, owning its capture loop and its control
 /// lock (ADR 0128).
@@ -81,11 +103,14 @@ pub(super) struct Feed {
     pub(super) request_timeout_at: Option<Instant>,
     pub(super) commands: mpsc::Receiver<FeedCommand>,
     pub(super) mailboxes: BTreeMap<u64, (Holder, mpsc::Sender<LiveViewEngineMessage>)>,
+    /// Active per-hold ordered FIFO input worker; `None` while idle or free.
+    pub(super) holder_input: Option<HolderInputQueue>,
 }
 
 impl Feed {
     pub(super) async fn run(mut self) {
         let ended = self.feed().await;
+        self.cancel_holder_input();
         if matches!(ended, Some(LiveViewEnd::SessionClosed)) {
             let _ = self
                 .apply_lock_event(ControlLockEvent::SessionEnded, None, None)
@@ -369,6 +394,10 @@ impl Feed {
         }
     }
 
+    pub(super) fn cancel_holder_input(&mut self) {
+        self.holder_input = None;
+    }
+
     async fn dispatch_holder_input(
         &mut self,
         holder: &Holder,
@@ -387,12 +416,57 @@ impl Feed {
             .await;
         }
         let shown_page = self.showing.borrow().shown.clone();
-        if let (Some(dispatcher), Some(payload), Some(page)) =
+        let (Some(dispatcher), Some(payload), Some(page)) =
             (&self.input_dispatcher, input, shown_page)
-            && let Err(error) = dispatcher.dispatch(&page, payload).await
-        {
-            tracing::debug!(%error, page_id = %page.0, "Live view input dispatch failed");
+        else {
+            return;
+        };
+        if let Some(queue) = &self.holder_input {
+            match queue.tx.try_send((page, payload)) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full((page, _))) => {
+                    tracing::debug!(
+                        page_id = %page.0,
+                        "Live view holder input queue full; dropping input event"
+                    );
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Closed((page, payload))) => {
+                    self.holder_input = None;
+                    self.enqueue_or_dispatch_holder_input(Arc::clone(dispatcher), page, payload);
+                    return;
+                }
+            }
         }
+        self.enqueue_or_dispatch_holder_input(Arc::clone(dispatcher), page, payload);
+    }
+
+    fn enqueue_or_dispatch_holder_input(
+        &mut self,
+        dispatcher: Arc<dyn LiveViewInputDispatcher>,
+        page: PageId,
+        payload: LiveViewInput,
+    ) {
+        let first_dispatcher = Arc::clone(&dispatcher);
+        let mut first = Box::pin(async move {
+            let res = first_dispatcher.dispatch(&page, payload).await;
+            (page, res)
+        });
+        if let Some((page, res)) = first.as_mut().now_or_never() {
+            if let Err(error) = res {
+                tracing::debug!(%error, page_id = %page.0, "Live view input dispatch failed");
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel(HOLDER_INPUT_CAPACITY);
+        let cancel = self.kept.inner.owner.child_token();
+        self.kept.inner.owner.spawn(run_holder_input_worker(
+            dispatcher,
+            first,
+            rx,
+            cancel.clone(),
+        ));
+        self.holder_input = Some(HolderInputQueue { tx, cancel });
     }
 
     async fn record_input_ended(
@@ -698,5 +772,44 @@ impl Feed {
         let frame = Arc::new(Frame::new(self.frames, page.clone(), frame));
         self.showing
             .send_modify(|showing| showing.frame = Some(frame));
+    }
+}
+
+type PendingInputDispatch =
+    Pin<Box<dyn Future<Output = (PageId, Result<(), crate::call_error::CallError>)> + Send>>;
+
+async fn run_holder_input_worker(
+    dispatcher: Arc<dyn LiveViewInputDispatcher>,
+    first: PendingInputDispatch,
+    mut rx: mpsc::Receiver<(PageId, LiveViewInput)>,
+    cancel: CancellationToken,
+) {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        (page, res) = first => {
+            if let Err(error) = res {
+                tracing::debug!(%error, page_id = %page.0, "Live view input dispatch failed");
+            }
+        }
+    }
+    loop {
+        let (page, payload) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            item = rx.recv() => match item {
+                Some(item) => item,
+                None => return,
+            },
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            res = dispatcher.dispatch(&page, payload) => {
+                if let Err(error) = res {
+                    tracing::debug!(%error, page_id = %page.0, "Live view input dispatch failed");
+                }
+            }
+        }
     }
 }

@@ -240,6 +240,7 @@ impl LiveView {
             request_timeout_at: None,
             commands: commands_rx,
             mailboxes: BTreeMap::new(),
+            holder_input: None,
         };
         watches.insert(session.clone(), watch);
         drop(watches);

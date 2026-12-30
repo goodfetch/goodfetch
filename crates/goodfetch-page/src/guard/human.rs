@@ -385,7 +385,12 @@ pub(super) async fn fill(
         return Err(err);
     }
     match turn.call_if_readable::<_, bool>(VERIFY_FILL, &value).await {
-        Ok(Some(false)) => turn.insert_text(value).await,
+        Ok(Some(false)) => {
+            if let Some(err) = check_stop(stop) {
+                return Err(err);
+            }
+            turn.insert_text(value).await
+        }
         Ok(_) | Err(Unanswered::WorldGone) => Ok(()),
         Err(Unanswered::Failed(error)) => Err(error),
     }

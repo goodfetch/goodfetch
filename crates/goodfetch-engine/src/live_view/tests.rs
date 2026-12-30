@@ -3045,3 +3045,320 @@ fn headless_rpc_feed_honors_live_view_tier_survives_no_source_and_audits_capture
         }
     });
 }
+
+struct GatedDispatcher {
+    gate: watch::Receiver<bool>,
+    dispatched: Arc<Mutex<Vec<String>>>,
+    done_tx: watch::Sender<usize>,
+}
+
+impl super::LiveViewInputDispatcher for GatedDispatcher {
+    fn dispatch<'a>(
+        &'a self,
+        _page: &'a PageId,
+        input: goodfetch_protocol::live_view::LiveViewInput,
+    ) -> Watching<'a, Result<(), crate::call_error::CallError>> {
+        let mut gate = self.gate.clone();
+        let dispatched = Arc::clone(&self.dispatched);
+        let done_tx = self.done_tx.clone();
+        Box::pin(async move {
+            let _ = gate.wait_for(|open| *open).await;
+            if let goodfetch_protocol::live_view::LiveViewInput::Key { key, .. } = input {
+                let len = {
+                    let mut guard = dispatched.lock().unwrap();
+                    guard.push(key);
+                    guard.len()
+                };
+                done_tx.send_replace(len);
+            }
+            Ok(())
+        })
+    }
+}
+
+struct GatedSessions {
+    tabs: watch::Sender<Vec<PageId>>,
+    dispatcher: Arc<dyn super::LiveViewInputDispatcher>,
+    observer: Arc<dyn super::LiveViewControlObserver>,
+    frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+}
+
+impl WatchedSessions for GatedSessions {
+    fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+        if *id != session() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.frame_senders.lock().unwrap().push(tx);
+        let (_pause_tx, pause) = watch::channel(None);
+        Some(WatchedSession {
+            tabs: self.tabs.subscribe(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause,
+            pause_responder: None,
+            input_dispatcher: Some(Arc::clone(&self.dispatcher)),
+            control_timings: Some(ControlTimings {
+                idle_warning: Duration::from_secs(60),
+                idle_release: Duration::from_secs(120),
+                request_timeout: Duration::from_secs(30),
+            }),
+            run_id: None,
+        })
+    }
+
+    fn control_observer(&self, id: &SessionId) -> Option<Arc<dyn super::LiveViewControlObserver>> {
+        (*id == session()).then(|| Arc::clone(&self.observer))
+    }
+}
+
+/// B1(b): Holder input blocked waiting for stopping calls to drain must not
+/// freeze `Feed` screencast frames or control commands (`take_control`), and
+/// must dispatch queued inputs in strict FIFO order once draining finishes.
+#[test]
+fn holder_input_blocked_on_draining_keeps_feed_responsive_and_preserves_fifo_order() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::connection::Surface;
+    use goodfetch_protocol::page::attended::TakeControlOutcome;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let (done_tx, mut done_rx) = watch::channel(0usize);
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let sessions = Arc::new(GatedSessions {
+            tabs: tabs_tx,
+            dispatcher: Arc::new(GatedDispatcher {
+                gate: gate_rx,
+                dispatched: Arc::clone(&dispatched),
+                done_tx,
+            }),
+            observer: Arc::new(RecordingObserver(Arc::clone(&events))),
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(
+            Arc::from([Arc::clone(&sessions) as Arc<dyn WatchedSessions>]),
+            &owner,
+            clock,
+            None,
+        );
+
+        let (sock, mut viewer) = socket();
+        let serve = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+            sock,
+            std::future::pending(),
+        );
+        let drive = async {
+            viewer.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut viewer, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut viewer, "tabs").await["kind"], "tabs");
+
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+
+            // Queue 3 inputs while the dispatcher gate is closed (stopping > 0).
+            for ch in ["x", "y", "z"] {
+                viewer.say(&json!({
+                    "kind": "input",
+                    "input": { "device": "key", "press": "down", "code": "", "key": ch }
+                }));
+            }
+
+            // While gate is still closed, Feed must remain responsive to both
+            // RPC take_control and screencast frames.
+            let queued = tokio::time::timeout(
+                Duration::from_secs(1),
+                live_view.take_control(
+                    &session(),
+                    99,
+                    "bob".to_owned(),
+                    Actor::Person {
+                        name: "bob".to_owned(),
+                    },
+                    Surface::Rust,
+                ),
+            )
+            .await
+            .expect("Feed must not freeze take_control while holder input awaits drain")
+            .expect("take_control succeeds");
+            assert_eq!(
+                queued,
+                TakeControlOutcome::Queued {
+                    holder: "alice".to_owned(),
+                }
+            );
+
+            sessions.frame_senders.lock().unwrap()[0]
+                .send(Ok(SourceFrame {
+                    width: 800.0,
+                    height: 600.0,
+                    data: "frame-while-draining".to_owned(),
+                }))
+                .unwrap();
+            let frame = tokio::time::timeout(
+                Duration::from_secs(1),
+                hear_kind(&mut viewer, "frame"),
+            )
+            .await
+            .expect("Feed and channel must keep delivering frames while holder input awaits drain");
+            assert_eq!(frame["data"], "frame-while-draining");
+            assert!(
+                dispatched.lock().unwrap().is_empty(),
+                "no input may dispatch before gate opens"
+            );
+
+            // Open the drain gate: queued inputs must dispatch in strict FIFO order.
+            gate_tx.send_replace(true);
+            tokio::time::timeout(Duration::from_secs(1), done_rx.wait_for(|&n| n == 3))
+                .await
+                .expect("all 3 queued inputs must dispatch once gate opens")
+                .unwrap();
+            assert_eq!(*dispatched.lock().unwrap(), vec!["x", "y", "z"]);
+
+            drop(viewer);
+        };
+        let (res, ()) = tokio::join!(serve, drive);
+        assert_eq!(res, Ok(()));
+        live_view.stop().await;
+    });
+}
+
+/// B1(b): `hand_back` and `ViewerLeft` arriving while holder input is waiting
+/// for stopping calls to drain must release the lock immediately and cancel
+/// all queued holder input so nothing dispatches after release.
+#[test]
+fn hand_back_and_viewer_left_during_draining_release_immediately_and_cancel_queued_input() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let (done_tx, _done_rx) = watch::channel(0usize);
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let sessions = Arc::new(GatedSessions {
+            tabs: tabs_tx,
+            dispatcher: Arc::new(GatedDispatcher {
+                gate: gate_rx,
+                dispatched: Arc::clone(&dispatched),
+                done_tx,
+            }),
+            observer: Arc::new(RecordingObserver(Arc::clone(&events))),
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(
+            Arc::from([sessions as Arc<dyn WatchedSessions>]),
+            &owner,
+            clock,
+            None,
+        );
+
+        // 1) `hand_back` while holder input is blocked on draining.
+        {
+            let (sock, mut viewer) = socket();
+            let serve = super::serve(
+                viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+                sock,
+                std::future::pending(),
+            );
+            let drive = async {
+                viewer.say(&open(TOKEN));
+                assert_eq!(hear_kind(&mut viewer, "opened").await["kind"], "opened");
+                viewer.say(&json!({"kind": "control", "act": "take"}));
+                assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+
+                viewer.say(&json!({
+                    "kind": "input",
+                    "input": { "device": "key", "press": "down", "code": "", "key": "a" }
+                }));
+                viewer.say(&json!({
+                    "kind": "input",
+                    "input": { "device": "key", "press": "down", "code": "", "key": "b" }
+                }));
+                viewer.say(&json!({"kind": "control", "act": "hand_back"}));
+
+                let after_hb =
+                    tokio::time::timeout(Duration::from_secs(1), hear_kind(&mut viewer, "control"))
+                        .await
+                        .expect("hand_back must complete immediately while input awaits drain");
+                assert_eq!(after_hb["holder"], "automation");
+                drop(viewer);
+            };
+            let (res, ()) = tokio::join!(serve, drive);
+            assert_eq!(res, Ok(()));
+        }
+
+        // Open gate briefly and close again: cancelled hold's input must not dispatch.
+        gate_tx.send_replace(true);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dispatched.lock().unwrap().is_empty(),
+            "queued input cancelled by hand_back must never dispatch: {:?}",
+            *dispatched.lock().unwrap()
+        );
+        gate_tx.send_replace(false);
+
+        // 2) `ViewerLeft` while holder input is blocked on draining.
+        {
+            let (sock, mut viewer) = socket();
+            let serve = super::serve(
+                viewer_channel(&live_view, clock, "bob", ViewerRole::Member),
+                sock,
+                std::future::pending(),
+            );
+            let drive = async {
+                viewer.say(&open(TOKEN));
+                assert_eq!(hear_kind(&mut viewer, "opened").await["kind"], "opened");
+                viewer.say(&json!({"kind": "control", "act": "take"}));
+                assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+
+                viewer.say(&json!({
+                    "kind": "input",
+                    "input": { "device": "key", "press": "down", "code": "", "key": "c" }
+                }));
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                drop(viewer);
+            };
+            let (res, ()) =
+                tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(serve, drive) })
+                    .await
+                    .expect("ViewerLeft must complete immediately while input awaits drain");
+            assert_eq!(res, Ok(()));
+        }
+
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["taken:alice", "released", "taken:bob", "released"],
+            "both hand_back and ViewerLeft must notify control_released immediately"
+        );
+        gate_tx.send_replace(true);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dispatched.lock().unwrap().is_empty(),
+            "queued input cancelled by ViewerLeft must never dispatch: {:?}",
+            *dispatched.lock().unwrap()
+        );
+        live_view.stop().await;
+    });
+}

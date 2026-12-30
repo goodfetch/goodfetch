@@ -1215,32 +1215,38 @@ impl goodfetch_engine::lease::LeaseCheck for ScriptedAttachLease {
                 + '_,
         >,
     > {
-        let signal = self.signal.clone();
-        let work_item_id = self.work_item_id.clone();
-        let commit_err = self.commit_err.clone();
-        let dropped_flag = self.dropped_flag.clone();
-        Box::pin(async move {
-            let commit = commit_err.map(|msg| {
-                Box::pin(async move {
-                    Err(goodfetch_engine::run_state::RunStateError::Sqlite {
-                        path: std::path::PathBuf::from("test-run.sqlite"),
-                        message: msg,
-                    })
-                }) as goodfetch_engine::lease::LendCommitFuture
-            });
-            let guard: Box<dyn Send + Sync> = match dropped_flag {
-                Some(flag) => Box::new(DropFlag(flag)),
-                None => Box::new(()),
-            };
-            Ok(Some(
-                goodfetch_engine::lease::AttachReservation::with_commit(
-                    work_item_id,
-                    signal,
-                    commit,
-                    guard,
-                ),
-            ))
-        })
+        let res = self.make_reservation();
+        Box::pin(async move { Ok(Some(res)) })
+    }
+
+    fn bind_attach_lease(
+        &self,
+    ) -> Result<Option<goodfetch_engine::lease::AttachReservation>, goodfetch_engine::CallError>
+    {
+        Ok(Some(self.make_reservation()))
+    }
+}
+
+impl ScriptedAttachLease {
+    fn make_reservation(&self) -> goodfetch_engine::lease::AttachReservation {
+        let commit = self.commit_err.clone().map(|msg| {
+            Box::pin(async move {
+                Err(goodfetch_engine::run_state::RunStateError::Sqlite {
+                    path: std::path::PathBuf::from("test-run.sqlite"),
+                    message: msg,
+                })
+            }) as goodfetch_engine::lease::LendCommitFuture
+        });
+        let guard: Box<dyn Send + Sync> = match self.dropped_flag.clone() {
+            Some(flag) => Box::new(DropFlag(flag)),
+            None => Box::new(()),
+        };
+        goodfetch_engine::lease::AttachReservation::with_commit(
+            self.work_item_id.clone(),
+            self.signal.clone(),
+            commit,
+            guard,
+        )
     }
 }
 
@@ -1390,14 +1396,24 @@ fn reserve_remote_lend_fails_fast_with_attach_ended_when_lease_already_ended() {
                 expired_pid.clone(),
                 (Arc::clone(&link), PageId("remote-expired".to_owned())),
             );
-            state.page_leases.insert(expired_pid.clone(), expired_lease);
+            state.page_leases.insert(
+                expired_pid.clone(),
+                super::remote_sessions::RemotePageLease {
+                    lease: expired_lease,
+                    pooled: false,
+                },
+            );
             state.pages.insert(
                 signal_ended_pid.clone(),
                 (Arc::clone(&link), PageId("remote-signal-ended".to_owned())),
             );
-            state
-                .page_leases
-                .insert(signal_ended_pid.clone(), signal_ended_lease);
+            state.page_leases.insert(
+                signal_ended_pid.clone(),
+                super::remote_sessions::RemotePageLease {
+                    lease: signal_ended_lease,
+                    pooled: false,
+                },
+            );
         }
 
         let err1 = remote
@@ -1572,7 +1588,13 @@ fn remote_page_lend_cancel_and_error_revoke_pending_grant() {
                 pid.clone(),
                 (Arc::clone(&link), PageId("remote-page-revoke".to_owned())),
             );
-            state.page_leases.insert(pid.clone(), lease);
+            state.page_leases.insert(
+                pid.clone(),
+                super::remote_sessions::RemotePageLease {
+                    lease,
+                    pooled: false,
+                },
+            );
         }
 
         let (forward_res, ()) = tokio::join!(
@@ -1669,7 +1691,13 @@ fn remote_page_lend_cancel_and_error_revoke_pending_grant() {
                 pid.clone(),
                 (Arc::clone(&link), PageId("remote-page-cancel".to_owned())),
             );
-            state.page_leases.insert(pid.clone(), lease);
+            state.page_leases.insert(
+                pid.clone(),
+                super::remote_sessions::RemotePageLease {
+                    lease,
+                    pooled: false,
+                },
+            );
         }
 
         let reserved = remote
@@ -1774,7 +1802,13 @@ fn finish_forwarded_removes_state_lends_entry_when_attach_commit_fails() {
                     PageId("remote-page-commit-fail".to_owned()),
                 ),
             );
-            state.page_leases.insert(pid.clone(), lease);
+            state.page_leases.insert(
+                pid.clone(),
+                super::remote_sessions::RemotePageLease {
+                    lease,
+                    pooled: true,
+                },
+            );
         }
 
         let (forward_res, closed_remote_eid) = tokio::join!(
@@ -4376,12 +4410,15 @@ fn deferred_forward_page_lend_never_writes_grant_or_lend_to_unready_offline_gen2
                 .insert(local_pid.clone(), (Arc::clone(&link), remote_pid.clone()));
             state.page_leases.insert(
                 local_pid.clone(),
-                Arc::new(YieldingAttachLease {
-                    signal: sig_rx,
-                    entered: Arc::clone(&entered),
-                    release: Arc::clone(&release),
-                    dropped: Arc::clone(&dropped),
-                }),
+                super::remote_sessions::RemotePageLease {
+                    lease: Arc::new(YieldingAttachLease {
+                        signal: sig_rx,
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                        dropped: Arc::clone(&dropped),
+                    }),
+                    pooled: true,
+                },
             );
         }
 
@@ -5248,5 +5285,195 @@ fn late_mirrored_pause_started_mid_finish_and_close_does_not_repause_progress() 
         peer_tasks.wait().await;
         assert!(link.mirrored_pauses.lock().is_empty());
         assert!(!run.progress.is_paused());
+    });
+}
+
+/// `RemoteSessions::reserve_remote_lend` mirrors local
+/// `Pages::reserve_handler_lend`: non-pooled remote handler pages
+/// (`PageOpening::Handler`, `bind_page_lease`, and popups opened from them)
+/// call `LeaseCheck::bind_attach_lease()` and never
+/// `reserve_session_for_attach()`, while pooled remote crawl pages
+/// (`PageOpening::Own` and their popups) call `reserve_session_for_attach()`
+/// and never `bind_attach_lease()` (ADR 0003; #775).
+#[test]
+fn reserve_remote_lend_binds_non_pooled_handler_pages_and_reserves_pooled_own_pages() {
+    use crate::page_value::PageOpening;
+    use crate::sync::{AtomicUsize, Ordering};
+    use goodfetch_engine::CallError;
+    use goodfetch_engine::lease::{AttachLeaseSignal, AttachReservation, LeaseCheck, LeaseEnded};
+    use goodfetch_protocol::page::PageAttempt;
+
+    #[derive(Debug)]
+    struct CountingAttachLease {
+        work_item_id: String,
+        signal: tokio::sync::watch::Receiver<AttachLeaseSignal>,
+        reserve_calls: Arc<AtomicUsize>,
+        bind_calls: Arc<AtomicUsize>,
+    }
+
+    impl LeaseCheck for CountingAttachLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Ok(())
+        }
+
+        fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+            CallError::new(
+                &goodfetch_protocol::page::lend::ATTACH_ENDED,
+                format!("{method} withheld: {ended:?}"),
+                &json!({}),
+            )
+        }
+
+        fn reserve_session_for_attach(
+            &self,
+            _session_id: &str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<AttachReservation>, CallError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.reserve_calls.fetch_add(1, Ordering::SeqCst);
+            let wid = self.work_item_id.clone();
+            let sig = self.signal.clone();
+            Box::pin(async move { Ok(Some(AttachReservation::with_commit(wid, sig, None, ()))) })
+        }
+
+        fn bind_attach_lease(&self) -> Result<Option<AttachReservation>, CallError> {
+            self.bind_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(AttachReservation::with_commit(
+                self.work_item_id.clone(),
+                self.signal.clone(),
+                None,
+                (),
+            )))
+        }
+    }
+
+    run_with_context(|run, context| async move {
+        let (_sig_tx, sig_rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let reserve_calls = Arc::new(AtomicUsize::new(0));
+        let bind_calls = Arc::new(AtomicUsize::new(0));
+        let lease: Arc<dyn LeaseCheck> = Arc::new(CountingAttachLease {
+            work_item_id: "wi-remote-pooled-split".to_owned(),
+            signal: sig_rx,
+            reserve_calls: Arc::clone(&reserve_calls),
+            bind_calls: Arc::clone(&bind_calls),
+        });
+        let lease_for_lookup = Arc::clone(&lease);
+        let remote = Arc::new(RemoteSessions::new(Arc::new(move |_, _, opening| {
+            matches!(opening, PageOpening::Handler(_) | PageOpening::Own(_))
+                .then(|| Arc::clone(&lease_for_lookup))
+        })));
+        let (outgoing_tx, _outgoing_rx) = mpsc::channel::<Outbound>(32);
+        let link = BrowserHostLink::construct(
+            1,
+            HostKind::Hosted,
+            &run,
+            serde_json::Map::new(),
+            context.events().clone(),
+            context.engine().clone(),
+            Arc::downgrade(&remote),
+            None,
+        );
+        let (generation, _) = link
+            .calls
+            .lock()
+            .attach_transport(outgoing_tx, link.shutdown.child_token());
+        let _ = link.mark_generation_ready(generation);
+
+        let attempt = PageAttempt {
+            crawl_request_id: "req-1".to_owned(),
+            lease_epoch: 1,
+        };
+        let handler_pid = PageId("bh-handler-page".to_owned());
+        let own_pid = PageId("bh-own-page".to_owned());
+        {
+            let mut state = remote.lock_state();
+            state.pages.insert(
+                handler_pid.clone(),
+                (Arc::clone(&link), PageId("remote-handler".to_owned())),
+            );
+            state.remote_pages.insert(
+                (link.link_id, "remote-handler".to_owned()),
+                handler_pid.clone(),
+            );
+            state.pages.insert(
+                own_pid.clone(),
+                (Arc::clone(&link), PageId("remote-own".to_owned())),
+            );
+            state
+                .remote_pages
+                .insert((link.link_id, "remote-own".to_owned()), own_pid.clone());
+        }
+
+        // 1. Handler-opened page (`PageOpening::Handler`) -> `bind_attach_lease` only.
+        remote.bind_lease_if_handler_page(&link, &handler_pid, PageOpening::Handler(&attempt));
+        let reserved_handler = remote
+            .reserve_remote_lend(&link, &handler_pid, &context)
+            .await
+            .expect("handler reserve_remote_lend ok")
+            .expect("handler yields reservation");
+        reserved_handler.pending_grant.revoke().await;
+        assert_eq!(bind_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reserve_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Popup opened from handler page inherits `pooled: false` -> `bind_attach_lease`.
+        let mut handler_popup_evt = json!({
+            "page_id": "remote-handler",
+            "popup": { "page_id": "remote-handler-popup" },
+        });
+        remote.translate_event_data(&link, &mut handler_popup_evt);
+        let handler_popup_pid = PageId(
+            handler_popup_evt["popup"]["page_id"]
+                .as_str()
+                .expect("translated handler popup id")
+                .to_owned(),
+        );
+        let reserved_handler_popup = remote
+            .reserve_remote_lend(&link, &handler_popup_pid, &context)
+            .await
+            .expect("handler popup reserve_remote_lend ok")
+            .expect("handler popup yields reservation");
+        reserved_handler_popup.pending_grant.revoke().await;
+        assert_eq!(bind_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reserve_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Pooled crawl page (`PageOpening::Own`) -> `reserve_session_for_attach` only.
+        remote.bind_lease_if_handler_page(&link, &own_pid, PageOpening::Own(&attempt));
+        let reserved_own = remote
+            .reserve_remote_lend(&link, &own_pid, &context)
+            .await
+            .expect("own reserve_remote_lend ok")
+            .expect("own yields reservation");
+        reserved_own.pending_grant.revoke().await;
+        assert_eq!(bind_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reserve_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Popup opened from pooled crawl page inherits `pooled: true` -> `reserve_session_for_attach`.
+        let mut own_popup_evt = json!({
+            "page_id": "remote-own",
+            "popup": { "page_id": "remote-own-popup" },
+        });
+        remote.translate_event_data(&link, &mut own_popup_evt);
+        let own_popup_pid = PageId(
+            own_popup_evt["popup"]["page_id"]
+                .as_str()
+                .expect("translated own popup id")
+                .to_owned(),
+        );
+        let reserved_own_popup = remote
+            .reserve_remote_lend(&link, &own_popup_pid, &context)
+            .await
+            .expect("own popup reserve_remote_lend ok")
+            .expect("own popup yields reservation");
+        reserved_own_popup.pending_grant.revoke().await;
+        assert_eq!(bind_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reserve_calls.load(Ordering::SeqCst), 2);
+
+        link.shutdown().await;
     });
 }

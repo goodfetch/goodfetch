@@ -14,8 +14,8 @@ use goodfetch_engine::net_error::NetError;
 use rstest::rstest;
 
 use super::{
-    coded, cut_after_sent_on, cut_by, cut_though_finished, declared_length, header_encoded_bytes,
-    headers_of_list, paused_headers, short_of_declared,
+    coded, cut_after_sent_on, cut_by, cut_though_finished, declared_length, from_the_network,
+    header_encoded_bytes, headers_of_list, paused_headers, short_of_declared,
 };
 
 fn entry(name: &str, value: &str) -> HeaderEntry {
@@ -207,4 +207,110 @@ fn header_encoded_bytes_prefers_encoded_data_length_and_falls_back_to_headers_te
 
     response.headers_text = None;
     assert_eq!(header_encoded_bytes(&response), 0);
+}
+
+#[test]
+fn from_the_network_requires_positive_transport_evidence_and_excludes_local_fulfill_and_hsts() {
+    let base_response = || network::Response {
+        url: "https://example.test/page".to_owned(),
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: serde_json::Map::new(),
+        headers_text: None,
+        mime_type: "text/html".to_owned(),
+        charset: "utf-8".to_owned(),
+        request_headers: None,
+        request_headers_text: None,
+        connection_reused: false,
+        connection_id: 0.0,
+        remote_ip_address: None,
+        remote_port: None,
+        from_disk_cache: None,
+        from_service_worker: None,
+        from_prefetch_cache: None,
+        from_early_hints: None,
+        service_worker_router_info: None,
+        encoded_data_length: 0.0,
+        timing: None,
+        service_worker_response_source: None,
+        response_time: None,
+        cache_storage_cache_name: None,
+        protocol: None,
+        alternate_protocol_usage: None,
+        security_state: SecurityState::Neutral,
+        security_details: None,
+    };
+
+    // Local `Fetch.fulfillRequest` / HSTS internal 307: no connectionId, no reused socket,
+    // no remote peer, even when synthetic encodedDataLength or ResourceTiming is present.
+    let mut local_fulfill = base_response();
+    local_fulfill.encoded_data_length = 128.0;
+    local_fulfill.timing = Some(network::ResourceTiming {
+        request_time: 1.0,
+        proxy_start: -1.0,
+        proxy_end: -1.0,
+        dns_start: -1.0,
+        dns_end: -1.0,
+        connect_start: -1.0,
+        connect_end: -1.0,
+        ssl_start: -1.0,
+        ssl_end: -1.0,
+        worker_start: -1.0,
+        worker_ready: -1.0,
+        worker_fetch_start: -1.0,
+        worker_respond_with_settled: -1.0,
+        worker_router_evaluation_start: None,
+        worker_cache_lookup_start: None,
+        send_start: 0.1,
+        send_end: 0.2,
+        push_start: 0.0,
+        push_end: 0.0,
+        receive_headers_start: 0.3,
+        receive_headers_end: 0.4,
+    });
+    assert!(!from_the_network(&local_fulfill));
+
+    let mut hsts_redirect = base_response();
+    hsts_redirect.url = "http://example.test/page".to_owned();
+    hsts_redirect.status = 307;
+    assert!(!from_the_network(&hsts_redirect));
+
+    // Positive transport evidence marks genuine HTTP(S) network responses.
+    let mut with_conn_id = base_response();
+    with_conn_id.connection_id = 1.0;
+    assert!(from_the_network(&with_conn_id));
+
+    let mut with_remote_ip = base_response();
+    with_remote_ip.remote_ip_address = Some("127.0.0.1".to_owned());
+    assert!(from_the_network(&with_remote_ip));
+
+    let mut with_remote_port = base_response();
+    with_remote_port.remote_port = Some(443);
+    assert!(from_the_network(&with_remote_port));
+
+    let mut with_reused = base_response();
+    with_reused.connection_reused = true;
+    assert!(from_the_network(&with_reused));
+
+    // Cache, service worker, empty remote IP, NaN connectionId, and non-HTTP(S) stay false.
+    let mut cached = with_conn_id.clone();
+    cached.from_disk_cache = Some(true);
+    assert!(!from_the_network(&cached));
+
+    let mut sw = with_conn_id.clone();
+    sw.from_service_worker = Some(true);
+    assert!(!from_the_network(&sw));
+
+    let mut prefetch = with_conn_id.clone();
+    prefetch.from_prefetch_cache = Some(true);
+    assert!(!from_the_network(&prefetch));
+
+    let mut data_url = with_conn_id.clone();
+    data_url.url = "data:text/html,hi".to_owned();
+    assert!(!from_the_network(&data_url));
+
+    let mut empty_ip = base_response();
+    empty_ip.remote_ip_address = Some(String::new());
+    empty_ip.connection_id = f64::NAN;
+    assert!(!from_the_network(&empty_ip));
 }

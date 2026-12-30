@@ -71,8 +71,8 @@ use crate::cdp::driver::cdp_response::{
     headers_of_list, redirects, short_of_declared,
 };
 use crate::cdp::{
-    AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
-    PausedId, PausedRequest, ResponseBody, durable_body_cap,
+    AuthAnswer, AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId,
+    NotTaken, PausedId, PausedRequest, ResponseBody, durable_body_cap,
 };
 use crate::errors::{Call, gate_refused, network_error};
 use crate::interception::hop_steps::{
@@ -643,7 +643,13 @@ impl PendingBody {
                 }
                 None
             }
-            HopEvent::AuthRequired(_) => None,
+            HopEvent::AuthRequired(challenge) => {
+                went(
+                    page.continue_with_auth(&challenge, AuthAnswer::Cancel)
+                        .await,
+                );
+                None
+            }
             event => BodyReader {
                 network: &mut self.network,
                 driver,
@@ -721,9 +727,6 @@ impl NetworkLoad {
         match page.continue_response_with(paused, headers).await {
             Ok(()) => *document_continued = true,
             Err(failure) => {
-                if failure.is_withheld() {
-                    went(page.fail_unleased(paused.id(), AbortReason::Aborted).await);
-                }
                 tracing::debug!(%failure, "the response went before it was sent on");
             }
         }
@@ -1367,24 +1370,18 @@ impl<'a> Load<'a> {
     }
 
     /// Sends an admitted hop on to CDP, surfacing lease withholding as an
-    /// error (after locally aborting the paused request via unleased
-    /// `Fetch.failRequest` so nothing stalls in Chromium and zero bytes leave)
-    /// or recording the hop as sent once accepted.
+    /// error (`CdpPage::continue_request` aborts locally via unleased
+    /// `Fetch.failRequest` when withheld so nothing stalls in Chromium and zero
+    /// bytes leave) or recording the hop as sent once accepted.
     async fn continue_admitted_hop(
         &mut self,
         command: ContinueRequest,
         url: String,
     ) -> Option<Result<FollowOutcome, CallError>> {
-        let paused_id = command.id.clone();
         if let Err(failure) = self.page.continue_request(command).await {
             self.permit = None;
             self.network.proxy_permit = None;
             if failure.is_withheld() {
-                went(
-                    self.page
-                        .fail_unleased(&paused_id, AbortReason::Aborted)
-                        .await,
-                );
                 let error = self.page.raised(&Call::Navigation { url }, &failure).await;
                 return Some(Err(error));
             }
@@ -1990,55 +1987,64 @@ impl<'a> Load<'a> {
         };
         let challenged =
             authentication::answer(self.driver, &challenge, || std::mem::replace(flag, true)).await;
-        went(
-            self.page
-                .continue_with_auth(&challenge, challenged.response)
-                .await,
-        );
-        // The load's hop leaves only now, with the credentials: its gate
-        // hears that send too (ADR 0086).
-        if challenged.credentials_given {
-            self.network.header_encoded = None;
-            self.sent_at = hop_steps::capture_sent_at(self.driver, self.driver.clock());
-            self.driver.sent(challenge.url()).await;
+        match self
+            .page
+            .continue_with_auth(&challenge, challenged.response)
+            .await
+        {
+            Ok(()) => {
+                // The load's hop leaves only now, with the credentials: its gate
+                // hears that send too (ADR 0086).
+                if challenged.credentials_given {
+                    self.network.header_encoded = None;
+                    self.sent_at = hop_steps::capture_sent_at(self.driver, self.driver.clock());
+                    self.driver.sent(challenge.url()).await;
+                }
+                challenged.refused
+            }
+            Err(failure) if failure.is_withheld() => {
+                self.permit = None;
+                self.network.proxy_permit = None;
+                Some(
+                    self.page
+                        .raised(
+                            &Call::Navigation {
+                                url: challenge.url().to_owned(),
+                            },
+                            &failure,
+                        )
+                        .await,
+                )
+            }
+            Err(failure) => {
+                went(Err(failure));
+                challenged.refused
+            }
         }
-        challenged.refused
     }
 
     /// Sends the request, or its failed response, paused at `id` on as it
-    /// came, aborting locally via unleased `Fetch.failRequest` if the attempt
-    /// lease already ended.
+    /// came (`CdpPage::continue_request` aborts locally via unleased
+    /// `Fetch.failRequest` if the attempt lease already ended).
     async fn continue_as_it_came(&self, id: &PausedId) {
-        if let Err(failure) = self
-            .page
-            .continue_request(ContinueRequest {
-                id: id.clone(),
-                url: None,
-                method: None,
-                post_data: None,
-                headers: None,
-                intercept_response: false,
-            })
-            .await
-        {
-            if failure.is_withheld() {
-                went(self.page.fail_unleased(id, AbortReason::Aborted).await);
-            } else {
-                went(Err(failure));
-            }
-        }
+        went(
+            self.page
+                .continue_request(ContinueRequest {
+                    id: id.clone(),
+                    url: None,
+                    method: None,
+                    post_data: None,
+                    headers: None,
+                    intercept_response: false,
+                })
+                .await,
+        );
     }
 
-    /// Fails the paused request `id` with `reason`, falling back to unleased
-    /// `Fetch.failRequest` when the work-item lease already ended (#761, #775).
+    /// Fails the paused request `id` with `reason` (`CdpPage::fail` falls back
+    /// to unleased `Fetch.failRequest` when the work-item lease already ended).
     async fn fail(&self, id: &PausedId, reason: AbortReason) {
-        if let Err(failure) = self.page.fail(id, reason).await {
-            if failure.is_withheld() {
-                went(self.page.fail_unleased(id, reason).await);
-            } else {
-                went(Err(failure));
-            }
-        }
+        went(self.page.fail(id, reason).await);
     }
 }
 
@@ -4928,6 +4934,381 @@ mod tests {
                     "withheld continue_request must leave sent_any_hop == false"
                 );
             }
+        });
+    }
+
+    /// Withheld `Fetch.authRequired` in `HopFollower::authenticate` settles via
+    /// unleased `Fetch.continueWithAuth(CancelAuth)`, skips `driver.sent()`,
+    /// and surfaces the lease error; `PendingBody::finish_event`
+    /// (`continue_request`, `fail`, `AuthRequired`) and `PendingBody::abort`
+    /// settle every paused request/auth challenge unleased on `EndedLease`
+    /// (#761, #775, ADR 0089).
+    #[test]
+    fn browser_fetch_withheld_auth_and_pending_body_settle_unleased() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use goodfetch_engine::CallError;
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+        use goodfetch_protocol::connection::{CancelledBy, ClosedValue};
+
+        use super::{NetworkLoad, PendingBody, send_tracking};
+        use crate::cdp::{AuthChallenge, CdpPage, HopEvent, PausedRequest};
+        use crate::page_value::{
+            Admission, DocumentJudgment, DocumentResponse, Navigation, NavigationGate, PageValue,
+            Permit, Sending,
+        };
+        use crate::sync::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct ToggleLease(Arc<AtomicBool>);
+
+        impl LeaseCheck for ToggleLease {
+            fn check(&self) -> Result<(), LeaseEnded> {
+                if self.0.load(Ordering::Acquire) {
+                    Err(LeaseEnded::Lost)
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+                crate::errors::cancelled(CancelledBy::Client, ClosedValue::Page)
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingGate(Arc<AtomicUsize>);
+
+        impl NavigationGate for CountingGate {
+            fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+                Box::pin(async { Ok(Permit::unlimited()) })
+            }
+
+            fn sending<'a>(&'a self, _url: &'a str) -> Sending<'a> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+
+            fn judge_document<'a>(
+                &'a self,
+                _response: &'a DocumentResponse<'a>,
+            ) -> DocumentJudgment<'a> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            fn reads_document_body(&self) -> bool {
+                false
+            }
+        }
+
+        runtime().block_on(async {
+            // Part 1: `HopFollower::authenticate` when lease ends after initial continue_request
+            // and before `Fetch.authRequired` arrives.
+            let ended = Arc::new(AtomicBool::new(false));
+            let sent_calls = Arc::new(AtomicUsize::new(0));
+            let ((connection, conn_driver), mut played) = replay::connected();
+            let driver = PageDriver::played(connection).with_value(
+                PageValue::new(
+                    CountingGate(Arc::clone(&sent_calls)),
+                    ToggleLease(Arc::clone(&ended)),
+                ),
+                Clock::system(),
+            );
+            let session = session_side();
+            let held = hold_page(&PageId("page-bf-auth-ended".to_owned()), &session);
+            let sender = held.engine_requests().expect("engine requests");
+            let request = Request {
+                url: "https://site.test/auth-withheld",
+                method: None,
+                headers: None,
+                post_data: None,
+                max_redirects: 5,
+                option: "fetch.redirect.max",
+                limits: Limits::default(),
+                read: BodyRead::Whole,
+                placeholders: None,
+                observer: None,
+            };
+            let reading = driver.reading(None);
+            let sent_any_hop = AtomicBool::new(false);
+            let mut document_continued = false;
+            let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let (res, auth_cmd, ()) = tokio::join!(
+                async {
+                    let out = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        send_tracking(
+                            &driver,
+                            &mut document_continued,
+                            &sender,
+                            &request,
+                            &sent_any_hop,
+                            Some(driver.default_navigation_deadline()),
+                        ),
+                    )
+                    .await
+                    .expect("withheld auth must not hang");
+                    let _ = done_tx.send(());
+                    drop(driver);
+                    out
+                },
+                async {
+                    let mut auth_reply_cmd = None;
+                    loop {
+                        let cmd = tokio::select! {
+                            biased;
+                            _ = &mut done_rx => break,
+                            cmd = played.command() => cmd,
+                        };
+                        match cmd["method"].as_str().unwrap_or_default() {
+                            "Page.navigate" => {
+                                played
+                                    .send(&[
+                                        replay::answer(
+                                            &cmd,
+                                            json!({
+                                                "frameId": replay::FRAME,
+                                                "loaderId": "l-auth",
+                                            }),
+                                        ),
+                                        request_paused_event("p-auth", "n-auth", request.url),
+                                    ])
+                                    .await;
+                            }
+                            "Fetch.continueRequest" => {
+                                // End lease BEFORE delivering `Fetch.authRequired`.
+                                ended.store(true, Ordering::Release);
+                                played
+                                    .send(&[
+                                        replay::answer(&cmd, json!({})),
+                                        replay::event(
+                                            "Fetch.authRequired",
+                                            json!({
+                                                "requestId": "p-auth",
+                                                "request": {
+                                                    "url": request.url,
+                                                    "method": "GET",
+                                                    "headers": {},
+                                                    "initialPriority": "VeryHigh",
+                                                    "referrerPolicy": "no-referrer",
+                                                },
+                                                "frameId": replay::FRAME,
+                                                "resourceType": "Document",
+                                                "authChallenge": {
+                                                    "source": "Server",
+                                                    "origin": "https://site.test",
+                                                    "scheme": "Basic",
+                                                    "realm": "Secret",
+                                                },
+                                            }),
+                                        ),
+                                    ])
+                                    .await;
+                            }
+                            "Fetch.continueWithAuth" => {
+                                auth_reply_cmd = Some(cmd.clone());
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                        }
+                    }
+                    played.hold().await;
+                    auth_reply_cmd
+                },
+                async {
+                    let _ = tokio::join!(
+                        async move {
+                            let _ = conn_driver.run().await;
+                        },
+                        reading
+                    );
+                },
+            );
+
+            let err = res
+                .err()
+                .expect("withheld Fetch.authRequired must surface lease error");
+            assert_eq!(
+                err.code(),
+                goodfetch_protocol::connection::CALL_CANCELLED.name
+            );
+            let auth_cmd = auth_cmd.expect("must send unleased Fetch.continueWithAuth");
+            assert_eq!(auth_cmd["params"]["requestId"], json!("p-auth"));
+            assert_eq!(
+                auth_cmd["params"]["authChallengeResponse"]["response"],
+                json!("CancelAuth")
+            );
+            // `driver.sent()` ran once for the initial hop before lease ended, NEVER again for auth.
+            assert_eq!(sent_calls.load(Ordering::SeqCst), 1);
+
+            // Part 2: `PendingBody::finish_event` (`continue_request`, `fail`, `AuthRequired`)
+            // and `PendingBody::abort` settle unleased under EndedLease.
+            let ((connection2, conn_driver2), mut played2) = replay::connected();
+            let driver2 = PageDriver::played(connection2).with_value(
+                PageValue::new(
+                    CountingGate(Arc::new(AtomicUsize::new(0))),
+                    ToggleLease(Arc::new(AtomicBool::new(true))),
+                ),
+                Clock::system(),
+            );
+            let page2 = CdpPage::of(&driver2);
+            let main_paused = PausedRequest::of(
+                serde_json::from_value(json!({
+                    "requestId": "head-paused",
+                    "networkId": "net-head",
+                    "frameId": replay::FRAME,
+                    "resourceType": "Document",
+                    "request": {
+                        "url": "https://site.test/head",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "no-referrer"
+                    },
+                    "responseStatusCode": 200,
+                    "responseStatusText": "OK",
+                    "responseHeaders": []
+                }))
+                .expect("valid paused request"),
+            );
+            let failed_resp_same_net = PausedRequest::of(
+                serde_json::from_value(json!({
+                    "requestId": "same-net-fail-resp",
+                    "networkId": "net-head",
+                    "frameId": replay::FRAME,
+                    "resourceType": "Document",
+                    "request": {
+                        "url": "https://site.test/head",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "no-referrer"
+                    },
+                    "responseErrorReason": "ConnectionReset"
+                }))
+                .expect("valid failed-response pause"),
+            );
+            let other_subresource = PausedRequest::of(
+                serde_json::from_value(json!({
+                    "requestId": "other-sub",
+                    "networkId": "net-other",
+                    "frameId": replay::FRAME,
+                    "resourceType": "Image",
+                    "request": {
+                        "url": "https://site.test/img.png",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "Low",
+                        "referrerPolicy": "no-referrer"
+                    }
+                }))
+                .expect("valid subresource pause"),
+            );
+            let late_auth = AuthChallenge::of(
+                serde_json::from_value(json!({
+                    "requestId": "late-auth-id",
+                    "request": {
+                        "url": "https://site.test/head",
+                        "method": "GET",
+                        "headers": {},
+                        "initialPriority": "VeryHigh",
+                        "referrerPolicy": "no-referrer"
+                    },
+                    "frameId": replay::FRAME,
+                    "resourceType": "Document",
+                    "authChallenge": {
+                        "source": "Server",
+                        "origin": "https://site.test",
+                        "scheme": "Basic",
+                        "realm": "Late"
+                    }
+                }))
+                .expect("valid auth challenge"),
+            );
+            let main_network_id = main_paused.network_id().cloned();
+            let mut pending_body = PendingBody {
+                events: page2.hop_events(),
+                paused: main_paused,
+                network: NetworkLoad {
+                    id: main_network_id,
+                    ..NetworkLoad::default()
+                },
+                request_url: "https://site.test/head".to_owned(),
+                method: Some("GET".to_owned()),
+                limits: Limits::default(),
+                caching: None,
+            };
+
+            let ((), seen_cmds, ()) = tokio::join!(
+                async {
+                    assert!(
+                        pending_body
+                            .finish_event(&driver2, &page2, HopEvent::Paused(failed_resp_same_net))
+                            .await
+                            .is_none()
+                    );
+                    assert!(
+                        pending_body
+                            .finish_event(&driver2, &page2, HopEvent::Paused(other_subresource))
+                            .await
+                            .is_none()
+                    );
+                    assert!(
+                        pending_body
+                            .finish_event(&driver2, &page2, HopEvent::AuthRequired(late_auth))
+                            .await
+                            .is_none()
+                    );
+                    pending_body.abort(&driver2).await;
+                    drop(driver2);
+                },
+                async {
+                    let mut cmds = Vec::new();
+                    for _ in 0..4 {
+                        let cmd = tokio::time::timeout(Duration::from_secs(2), played2.command())
+                            .await
+                            .expect("expected 4 unleased settlement commands");
+                        cmds.push((cmd["method"].clone(), cmd["params"].clone()));
+                        played2.send(&[replay::answer(&cmd, json!({}))]).await;
+                    }
+                    drop(played2);
+                    cmds
+                },
+                async {
+                    let _ = conn_driver2.run().await;
+                },
+            );
+
+            assert_eq!(
+                seen_cmds,
+                vec![
+                    (
+                        json!("Fetch.failRequest"),
+                        json!({ "requestId": "same-net-fail-resp", "errorReason": "Aborted" }),
+                    ),
+                    (
+                        json!("Fetch.failRequest"),
+                        json!({ "requestId": "other-sub", "errorReason": "BlockedByClient" }),
+                    ),
+                    (
+                        json!("Fetch.continueWithAuth"),
+                        json!({
+                            "requestId": "late-auth-id",
+                            "authChallengeResponse": { "response": "CancelAuth" },
+                        }),
+                    ),
+                    (
+                        json!("Fetch.failRequest"),
+                        json!({ "requestId": "head-paused", "errorReason": "Aborted" }),
+                    ),
+                ],
+                "every PendingBody branch must settle unleased on EndedLease with zero continueRequest"
+            );
         });
     }
 }

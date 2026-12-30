@@ -203,14 +203,24 @@ pub(crate) fn header_encoded_bytes(response: &network::Response) -> u64 {
 
 /// Whether `response`, as the browser handed it to the page, came from
 /// the network: an `http:` or `https:` response that neither a cache nor
-/// a service worker answered, so its load counts the bytes it took.
+/// a service worker answered and that carries positive transport evidence
+/// (socket/connection or peer endpoint, excluding local `Fetch.fulfillRequest`
+/// mocks and HSTS internal redirects whose flags are all absent/false).
 pub(crate) fn from_the_network(response: &network::Response) -> bool {
     let scheme = response.url.split_once(':').map(|(scheme, _)| scheme);
+    let has_network_transport = response.connection_reused
+        || (response.connection_id.is_finite() && response.connection_id > 0.0)
+        || response
+            .remote_ip_address
+            .as_deref()
+            .is_some_and(|ip| !ip.is_empty())
+        || response.remote_port.is_some_and(|port| port > 0);
     scheme.is_some_and(|scheme| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     }) && response.from_disk_cache != Some(true)
         && response.from_prefetch_cache != Some(true)
         && response.from_service_worker != Some(true)
+        && has_network_transport
 }
 
 /// Whether a response of `status` to a request of `method` has no body: a

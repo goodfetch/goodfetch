@@ -658,6 +658,10 @@ impl InFlightState {
         self.lock().paused.record_sent_at(id, network_id, now);
     }
 
+    pub(super) fn take_sent_at(&self, id: &PausedId) -> Option<tokio::time::Instant> {
+        self.lock().paused.take_sent_at(id)
+    }
+
     pub(super) fn take_on_response(&self, id: &PausedId) -> ResponseTaken {
         let (carried, storing, sent_at) = self.lock().paused.take_on_response(id);
         ResponseTaken {
@@ -771,11 +775,8 @@ impl InFlightState {
             .cloned()
     }
 
-    pub(super) fn note_paused_main_document(&self, network_id: &str, method: &str) {
-        self.lock()
-            .network
-            .gated_navs
-            .note_paused(network_id, method);
+    pub(super) fn note_paused_main_document(&self, network_id: &str, url: &str) {
+        self.lock().network.gated_navs.note_paused(network_id, url);
     }
 
     pub(super) fn note_sent_main_document(

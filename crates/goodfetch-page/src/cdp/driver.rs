@@ -1678,24 +1678,30 @@ impl Browser {
         }
     }
 
-    /// Handles a newly attached page target: hands a Session's popup (or lent
-    /// tab) to its Session before letting it run, closes it if not taken in,
-    /// leaves engine-attached targets untouched, and lets any other page target
-    /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
-    async fn handle_popup_attach(self, attached: target::AttachedToTargetEvent) {
-        let session = TargetSession(attached.session_id);
-        let mut waiting = attached.waiting_for_debugger;
-        let info = attached.target_info;
-        let (opener, handler, context, adopted) = match self
+    /// Resolves which Session handler (if any) owns `info`, handling terminal
+    /// dispositions (`OwnTarget`, `LetGo`, `CloseLentTab`, and already-cancelled
+    /// `LentTab`) before page preparation begins.
+    async fn resolve_popup_owner(
+        &self,
+        info: &target::TargetInfo,
+        session: &TargetSession,
+        waiting: bool,
+    ) -> Option<(
+        TargetId,
+        OnPopup,
+        browser::BrowserContextID,
+        Option<tokio::sync::oneshot::Sender<Option<TargetSession>>>,
+    )> {
+        let resolved = match self
             .state
             .popups
-            .resolve_attach(&info, &session, waiting)
+            .resolve_attach(info, session, waiting)
             .await
         {
-            AttachDisposition::OwnTarget => return,
+            AttachDisposition::OwnTarget => return None,
             AttachDisposition::LetGo => {
-                self.let_go_target(&session, waiting).await;
-                return;
+                self.let_go_target(session, waiting).await;
+                return None;
             }
             AttachDisposition::Popup {
                 opener,
@@ -1710,8 +1716,8 @@ impl Browser {
                     }
                 }
                 let Some(handler) = matched else {
-                    self.let_go_target(&session, waiting).await;
-                    return;
+                    self.let_go_target(session, waiting).await;
+                    return None;
                 };
                 (opener, handler, context, None)
             }
@@ -1721,6 +1727,36 @@ impl Browser {
                 context,
                 adopted,
             } => (opener, handler, context, Some(adopted)),
+            AttachDisposition::CloseLentTab => {
+                self.close_rejected_popup(info.target_id.clone(), None)
+                    .await;
+                return None;
+            }
+        };
+        if resolved
+            .3
+            .as_ref()
+            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+        {
+            self.close_rejected_popup(info.target_id.clone(), None)
+                .await;
+            return None;
+        }
+        Some(resolved)
+    }
+
+    /// Handles a newly attached page target: hands a Session's popup (or lent
+    /// tab) to its Session before letting it run, closes it if not taken in,
+    /// leaves engine-attached targets untouched, and lets any other page target
+    /// run and detaches from it (ADR 0056, ADR 0085, ADR 0089).
+    async fn handle_popup_attach(self, attached: target::AttachedToTargetEvent) {
+        let session = TargetSession(attached.session_id);
+        let mut waiting = attached.waiting_for_debugger;
+        let info = attached.target_info;
+        let Some((opener, handler, context, adopted)) =
+            self.resolve_popup_owner(&info, &session, waiting).await
+        else {
+            return;
         };
         let target = info.target_id.clone();
         let emulation = if self.launched {
@@ -1755,6 +1791,14 @@ impl Browser {
         };
         let taken = match prepared {
             Ok(()) => {
+                if adopted
+                    .as_ref()
+                    .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+                {
+                    self.close_rejected_popup(target, pre_adopt.as_mut().map(|g| (&session, g)))
+                        .await;
+                    return;
+                }
                 let attached_target =
                     AttachedTarget::new(self.id(), session.clone(), context, info.target_id);
                 if adopted.is_some() {
@@ -1836,6 +1880,13 @@ impl Browser {
         } else {
             None
         };
+        if adopted
+            .as_ref()
+            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+        {
+            self.close_rejected_popup(target, None).await;
+            return;
+        }
         self.resume_target(session, waiting).await;
         if let Some(adopted) = adopted {
             let _ = adopted.send(Some(session.clone()));
@@ -4256,6 +4307,76 @@ pub(crate) struct CreatedLentTarget {
 /// tab so `lending` never depends on `goodfetch_cdp` directly (`modules.toml`).
 pub(crate) struct AdoptedLentSession(TargetSession);
 
+/// Tracks an in-flight Phase-1 `Target.createTarget` on a Lent page outside
+/// `LoopFence::race` so cancellation or lease expiry never drops the queued
+/// JSON-RPC reply before learning its exact `targetId` (ADR 0056, ADR 0089;
+/// #775).
+pub(crate) struct PendingLentCreate {
+    create: Option<popups::LentCreateGuard<OnPopup>>,
+    reply: Option<RawCdpReply>,
+    target_id: Option<String>,
+    browser: Browser,
+}
+
+impl PendingLentCreate {
+    /// Disarms the drop-time `Target.closeTarget` failsafe once ownership of
+    /// the created tab has moved into `created_targets` or an explicit close
+    /// succeeded.
+    pub(crate) fn disarm(mut self) {
+        self.target_id = None;
+    }
+
+    /// Takes the settled `targetId` once Chrome has answered
+    /// `Target.createTarget` (`self.reply.is_none()`), or returns `None` while
+    /// the creation RPC is still awaiting its reply.
+    pub(crate) fn take_settled_target_id(&mut self) -> Option<String> {
+        if self.reply.is_none() {
+            self.target_id.take()
+        } else {
+            None
+        }
+    }
+
+    /// Resolves an abandoned Phase-1 `Target.createTarget` during teardown:
+    /// reads the already-queued reply (bounded by `deadlines.close` and
+    /// browser closing), marks the exact `targetId` as `CloseLentTab` via
+    /// [`popups::LentCreateGuard::abandon`] so parked attaches close it without
+    /// touching other owners' tabs (ADR 0056), and returns the `targetId` for
+    /// `created_targets` cleanup.
+    pub(crate) async fn resolve_abandoned(mut self) -> Option<String> {
+        if let Some(reply) = self.reply.take() {
+            let answer = tokio::select! {
+                biased;
+                () = self.browser.closing.cancelled() => None,
+                res = tokio::time::timeout(self.browser.deadlines.close.duration(), reply) => {
+                    res.ok().and_then(Result::ok)
+                }
+            };
+            let tid = answer
+                .as_ref()
+                .and_then(|val| val.get("targetId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(create) = self.create.take() {
+                create.abandon(tid.clone());
+            }
+            return tid;
+        }
+        drop(self.create.take());
+        self.target_id.take()
+    }
+}
+
+impl Drop for PendingLentCreate {
+    fn drop(&mut self) {
+        if let Some(tid) = self.target_id.take() {
+            let _ = self
+                .browser
+                .send_best_effort(None, &target::CloseTargetParams { target_id: tid });
+        }
+    }
+}
+
 /// Access and browser-context metadata of a [`PageDriver`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PageAccessInfo<'a> {
@@ -5382,10 +5503,13 @@ impl PageDriver {
     /// target) before returning `Ok(CreatedLentTarget)` — including for
     /// `"about:blank"` or `{}` creations — so an immediate
     /// `Target.attachToTarget` + `Runtime.evaluate("fetch(...)")` cannot
-    /// outrace interception (ADR 0089 D3). Records the created `targetId` into
-    /// `created_slot` immediately once Chrome answers `Target.createTarget` so
-    /// a cancellation or lease cut mid-adoption still closes the tab during
-    /// teardown. Any non-blank initial URL is navigated separately via
+    /// outrace interception (ADR 0089 D3). Stores the queued `Target.createTarget`
+    /// reply and [`popups::LentCreateGuard`] synchronously into `pending_slot`
+    /// right after [`Browser::start_raw`] queues the RPC so a cancellation or
+    /// lease cut before the reply or mid-adoption still learns the exact
+    /// `targetId`, closes parked attaches via `CloseLentTab`, and closes the
+    /// tab during teardown without touching other owners' tabs. Any non-blank
+    /// initial URL is navigated separately via
     /// [`Self::start_lent_target_navigate`] so slow Politeness permit waits
     /// never head-of-line block the Lent WebSocket loop (#775).
     pub(crate) async fn create_and_adopt_lent_target(
@@ -5393,12 +5517,25 @@ impl PageDriver {
         scope: &LentTargetsGuard,
         params: serde_json::Value,
         call: &Call,
-        created_slot: &mut Option<String>,
+        pending_slot: &mut Option<PendingLentCreate>,
     ) -> Result<CreatedLentTarget, CallError> {
         let create = scope.begin_create();
-        let result = self
+        let reply = self
             .browser
-            .send_raw(None, "Target.createTarget".to_owned(), params, call)
+            .start_raw(None, "Target.createTarget".to_owned(), params, call)
+            .await?;
+        *pending_slot = Some(PendingLentCreate {
+            create: Some(create),
+            reply: Some(reply),
+            target_id: None,
+            browser: self.browser.clone(),
+        });
+        let result = pending_slot
+            .as_mut()
+            .expect("invariant: pending_slot populated above")
+            .reply
+            .as_mut()
+            .expect("invariant: pending_slot reply populated above")
             .await;
         let created_target = result
             .as_ref()
@@ -5406,11 +5543,27 @@ impl PageDriver {
             .and_then(|answer| answer.get("targetId"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        if let Some(tid) = &created_target {
-            *created_slot = Some(tid.clone());
-        }
-        let adopted_rx = create.finish(created_target.clone());
-        let answer = result?;
+        let adopted_rx = {
+            let pending = pending_slot
+                .as_mut()
+                .expect("invariant: pending_slot populated above");
+            pending.reply = None;
+            pending.target_id.clone_from(&created_target);
+            pending
+                .create
+                .take()
+                .expect("invariant: pending_slot create guard populated above")
+                .finish(created_target.clone())
+        };
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(error) => {
+                if let Some(pending) = pending_slot.take() {
+                    pending.disarm();
+                }
+                return Err(error);
+            }
+        };
         let adopted_session = if self.is_local_cdp() {
             None
         } else {
@@ -5431,8 +5584,9 @@ impl PageDriver {
                         .send_unleased(None, &target::CloseTargetParams { target_id })
                         .await
                         .is_ok()
+                    && let Some(pending) = pending_slot.take()
                 {
-                    *created_slot = None;
+                    pending.disarm();
                 }
                 return Err(CallError::protocol(
                     goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
@@ -5768,21 +5922,24 @@ mod lent_tests {
                 operation: "page.lend",
             };
 
-            let (_, (res, created_slot), commands) = tokio::join!(
+            let (_, (res, remaining_target), commands) = tokio::join!(
                 driver.run(),
                 async {
-                    let mut created_slot = None;
+                    let mut pending_slot = None;
                     let res = page
                         .create_and_adopt_lent_target(
                             &scope,
                             json!({ "url": "about:blank" }),
                             &call,
-                            &mut created_slot,
+                            &mut pending_slot,
                         )
                         .await;
+                    let remaining_target = pending_slot
+                        .as_mut()
+                        .and_then(super::PendingLentCreate::take_settled_target_id);
                     drop(scope);
                     drop(page);
-                    (res, created_slot)
+                    (res, remaining_target)
                 },
                 async {
                     let create_cmd = played.command().await;
@@ -5842,8 +5999,8 @@ mod lent_tests {
                 "about:blank create_and_adopt_lent_target must fail closed when adoption is rejected"
             );
             assert_eq!(
-                created_slot, None,
-                "created_slot must clear once rejected target closed cleanly"
+                remaining_target, None,
+                "pending_slot must clear once rejected target closed cleanly"
             );
             assert_eq!(commands[1]["method"], json!("Target.closeTarget"));
             assert_eq!(commands[1]["params"]["targetId"], json!("T-BLANK"));
@@ -5881,18 +6038,27 @@ mod lent_tests {
             let (_, (queued_before_reply, res), commands) = tokio::join!(
                 driver.run(),
                 async {
-                    let mut created_slot = None;
+                    let mut pending_slot = None;
                     let created = page
                         .create_and_adopt_lent_target(
                             &scope,
                             json!({ "url": "about:blank" }),
                             &call,
-                            &mut created_slot,
+                            &mut pending_slot,
                         )
                         .await
                         .expect("phase 1 create+adopt succeeds");
                     assert_eq!(created.target_id.as_deref(), Some("T-NAV"));
-                    assert_eq!(created_slot.as_deref(), Some("T-NAV"));
+                    assert_eq!(
+                        pending_slot
+                            .as_mut()
+                            .and_then(super::PendingLentCreate::take_settled_target_id)
+                            .as_deref(),
+                        Some("T-NAV")
+                    );
+                    if let Some(pending) = pending_slot.take() {
+                        pending.disarm();
+                    }
                     let adopted_session = created.adopted_session.expect("adopted session");
                     let reply = page
                         .start_lent_target_navigate(
@@ -6335,6 +6501,337 @@ mod lent_tests {
             assert!(
                 methods.iter().any(|m| m == "Target.closeTarget"),
                 "rejected noopener popup must be closed via Target.closeTarget: {methods:?}"
+            );
+        });
+    }
+
+    fn lent_attached_event(target_id: &str, session_id: &str) -> target::AttachedToTargetEvent {
+        target::AttachedToTargetEvent {
+            session_id: session_id.to_owned(),
+            target_info: target::TargetInfo {
+                target_id: target_id.to_owned(),
+                r#type: "page".to_owned(),
+                title: String::new(),
+                url: "about:blank".to_owned(),
+                attached: true,
+                opener_id: None,
+                can_access_opener: false,
+                opener_frame_id: None,
+                parent_frame_id: None,
+                parent_id: None,
+                browser_context_id: Some("context".to_owned()),
+                subtype: None,
+                embedder_data: None,
+            },
+            waiting_for_debugger: true,
+        }
+    }
+
+    /// Cancelling `create_and_adopt_lent_target` mid-`Target.createTarget`
+    /// AFTER Chromium emitted `Target.attachedToTarget` (parking both the loan
+    /// tab and a concurrent other-owner tab inside `Popups::resolve_attach`)
+    /// leaves the queued reply + `LentCreateGuard` inside `PendingLentCreate`.
+    /// Running `pending.resolve_abandoned().await` reads the exact `targetId`,
+    /// delivers `CloseLentTab` -> `Target.closeTarget("T-PRE-CANCEL")` without
+    /// ever calling `let_go_target` or `take_in_lent` on it, while waking the
+    /// concurrent `"other-owner-tab"` with `LetGo` (ADR 0056, ADR 0089; #775).
+    #[test]
+    fn create_lent_target_pre_reply_cancel_resolves_abandoned_and_closes_exact_tab() {
+        struct CountingLentHandler {
+            called: Arc<AtomicBool>,
+        }
+        impl PopupHandler for CountingLentHandler {
+            fn holds(&self, _opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+                Box::pin(async { false })
+            }
+            fn take_in(
+                &self,
+                _target: AttachedTarget,
+                _opener: TargetId,
+            ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+                Box::pin(async { false })
+            }
+            fn take_in_lent(
+                &self,
+                _target: AttachedTarget,
+                _lent_page: TargetId,
+            ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+                self.called.store(true, Ordering::SeqCst);
+                Box::pin(async { true })
+            }
+        }
+
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&page.browser.shared));
+            let take_in_lent_called = Arc::new(AtomicBool::new(false));
+            let handler: OnPopup = Arc::new(CountingLentHandler {
+                called: Arc::clone(&take_in_lent_called),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), Arc::clone(&handler));
+            let scope = page.begin_lent_targets();
+            let call = Call::Action {
+                operation: "page.lend",
+            };
+
+            let cancel_create = Arc::new(Notify::new());
+            let cancel_for_player = Arc::clone(&cancel_create);
+            let create_cancelled = Arc::new(Notify::new());
+            let cancelled_for_player = Arc::clone(&create_cancelled);
+
+            let (_, (resolved_tid, (), ()), observed) = tokio::join!(
+                driver.run(),
+                async {
+                    let loan_attach = browser
+                        .clone()
+                        .handle_popup_attach(lent_attached_event("T-PRE-CANCEL", "S-LOAN"));
+                    let other_attach = browser
+                        .clone()
+                        .handle_popup_attach(lent_attached_event("T-OTHER", "S-OTHER"));
+
+                    let (resolved, (), ()) = tokio::join!(
+                        async {
+                            let mut pending_slot = None;
+                            {
+                                let create_fut = page.create_and_adopt_lent_target(
+                                    &scope,
+                                    json!({ "url": "about:blank" }),
+                                    &call,
+                                    &mut pending_slot,
+                                );
+                                tokio::select! {
+                                    biased;
+                                    () = cancel_create.notified() => {}
+                                    _ = create_fut => panic!("create_and_adopt_lent_target must stay pending until cancelled"),
+                                }
+                            }
+                            create_cancelled.notify_one();
+                            let pending = pending_slot
+                                .take()
+                                .expect("PendingLentCreate must survive Stage 1a cancellation");
+                            assert!(
+                                pending.reply.is_some(),
+                                "pre-reply cancel must retain queued RawCdpReply"
+                            );
+                            pending.resolve_abandoned().await
+                        },
+                        loan_attach,
+                        other_attach,
+                    );
+                    drop(scope);
+                    drop(browser);
+                    drop(page);
+                    (resolved, (), ())
+                },
+                async {
+                    let create_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("Target.createTarget queued");
+                    assert_eq!(create_cmd["method"], json!("Target.createTarget"));
+
+                    // Give both `handle_popup_attach` tasks a chance to park in `resolve_lent_attach`.
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    // Cancel Stage 1a BEFORE Chrome answers `Target.createTarget`.
+                    cancel_for_player.notify_one();
+                    cancelled_for_player.notified().await;
+
+                    // Now Chrome answers `Target.createTarget` with `"T-PRE-CANCEL"`.
+                    played
+                        .send(&[browser_answer(
+                            &create_cmd,
+                            &json!({ "targetId": "T-PRE-CANCEL" }),
+                        )])
+                        .await;
+
+                    let mut commands = Vec::new();
+                    let mut saw_close_loan = false;
+                    let mut saw_other_resume = false;
+                    let mut saw_other_detach = false;
+                    while !(saw_close_loan && saw_other_resume && saw_other_detach) {
+                        let cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                            .await
+                            .expect("expected CloseLentTab and LetGo commands");
+                        let method = cmd["method"].as_str().unwrap_or_default().to_owned();
+                        let sid = cmd["sessionId"].as_str().map(str::to_owned);
+                        commands.push((method.clone(), sid.clone(), cmd["params"].clone()));
+                        if method == "Target.closeTarget"
+                            && cmd["params"]["targetId"] == json!("T-PRE-CANCEL")
+                        {
+                            saw_close_loan = true;
+                            played
+                                .send(&[browser_answer(&cmd, &json!({ "success": true }))])
+                                .await;
+                        } else if method == "Runtime.runIfWaitingForDebugger"
+                            && sid.as_deref() == Some("S-OTHER")
+                        {
+                            saw_other_resume = true;
+                            played.send(&[session_answer(&cmd, &json!({}))]).await;
+                        } else if method == "Target.detachFromTarget"
+                            && cmd["params"]["sessionId"] == json!("S-OTHER")
+                        {
+                            saw_other_detach = true;
+                            played.send(&[browser_answer(&cmd, &json!({}))]).await;
+                        } else {
+                            let reply = if sid.is_some() {
+                                session_answer(&cmd, &json!({}))
+                            } else {
+                                browser_answer(&cmd, &json!({}))
+                            };
+                            played.send(&[reply]).await;
+                        }
+                    }
+                    drop(played);
+                    commands
+                }
+            );
+
+            assert_eq!(resolved_tid.as_deref(), Some("T-PRE-CANCEL"));
+            assert!(
+                !take_in_lent_called.load(Ordering::SeqCst),
+                "abandoned lent tab must never enter take_in_lent"
+            );
+            assert!(
+                !observed.iter().any(|(m, sid, p)| {
+                    (m == "Runtime.runIfWaitingForDebugger" && sid.as_deref() == Some("S-LOAN"))
+                        || (m == "Target.detachFromTarget" && p["sessionId"] == json!("S-LOAN"))
+                }),
+                "abandoned lent tab must never be resumed or let go: {observed:?}"
+            );
+        });
+    }
+
+    /// Cancelling `create_and_adopt_lent_target` mid-adoption (Stage 1b, after
+    /// `Target.createTarget` replied and `handle_popup_attach` started
+    /// `prepare_page`) closes `adopted_rx`; `handle_popup_attach` detects
+    /// `adopted.is_closed()`, skips `handler.take_in_lent` and `resume_target`,
+    /// and closes the target via `Target.closeTarget`, while `PendingLentCreate`
+    /// still exposes `take_settled_target_id()` for teardown safety (#775).
+    #[test]
+    fn create_lent_target_mid_adoption_cancel_aborts_handle_popup_attach_and_closes_tab() {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&page.browser.shared));
+            let take_in_lent_called = Arc::new(AtomicBool::new(false));
+            let handler: OnPopup = Arc::new(TestPopupHandler {
+                opener_page: page.clone(),
+                enable_real_fetch: false,
+                take_in_result: true,
+                hold_before_fetch: None,
+                entered_take_in: Arc::new(Notify::new()),
+                fetch_enabled: Arc::clone(&take_in_lent_called),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+            let scope = page.begin_lent_targets();
+            let call = Call::Action {
+                operation: "page.lend",
+            };
+
+            let cancel_adopt = Arc::new(Notify::new());
+            let cancel_for_player = Arc::clone(&cancel_adopt);
+            let adopt_cancelled = Arc::new(Notify::new());
+            let cancelled_for_player = Arc::clone(&adopt_cancelled);
+
+            let (_, (settled_tid, ()), observed) = tokio::join!(
+                driver.run(),
+                async {
+                    let loan_attach = browser
+                        .clone()
+                        .handle_popup_attach(lent_attached_event("T-MID-CANCEL", "S-MID"));
+
+                    let (settled, ()) = tokio::join!(
+                        async {
+                            let mut pending_slot = None;
+                            {
+                                let create_fut = page.create_and_adopt_lent_target(
+                                    &scope,
+                                    json!({ "url": "about:blank" }),
+                                    &call,
+                                    &mut pending_slot,
+                                );
+                                tokio::select! {
+                                    biased;
+                                    () = cancel_adopt.notified() => {}
+                                    _ = create_fut => panic!("create_and_adopt_lent_target must stay pending until cancelled"),
+                                }
+                            }
+                            adopt_cancelled.notify_one();
+                            let tid = pending_slot
+                                .as_mut()
+                                .and_then(super::PendingLentCreate::take_settled_target_id);
+                            drop(pending_slot);
+                            tid
+                        },
+                        loan_attach,
+                    );
+                    drop(scope);
+                    drop(browser);
+                    drop(page);
+                    (settled, ())
+                },
+                async {
+                    let create_cmd = played.command().await;
+                    assert_eq!(create_cmd["method"], json!("Target.createTarget"));
+                    played
+                        .send(&[browser_answer(
+                            &create_cmd,
+                            &json!({ "targetId": "T-MID-CANCEL" }),
+                        )])
+                        .await;
+
+                    // Wait for `handle_popup_attach` to enter `prepare_page`, cancel Stage 1b
+                    // while `prepare_page` is in flight, then finish answering `prepare_page` commands.
+                    let mut cancelled = false;
+                    let mut observed = Vec::new();
+                    loop {
+                        let cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                            .await
+                            .expect("expected prepare_page or closeTarget command");
+                        let method = cmd["method"].as_str().unwrap_or_default().to_owned();
+                        observed.push((method.clone(), cmd["params"].clone()));
+                        if !cancelled {
+                            cancelled = true;
+                            cancel_for_player.notify_one();
+                            cancelled_for_player.notified().await;
+                        }
+                        if method == "Target.closeTarget" {
+                            assert_eq!(cmd["params"]["targetId"], json!("T-MID-CANCEL"));
+                            played
+                                .send(&[browser_answer(&cmd, &json!({ "success": true }))])
+                                .await;
+                            break;
+                        }
+                        let reply = if cmd.get("sessionId").is_some() {
+                            session_answer(&cmd, &json!({}))
+                        } else {
+                            browser_answer(&cmd, &json!({}))
+                        };
+                        played.send(&[reply]).await;
+                    }
+                    drop(played);
+                    observed
+                }
+            );
+
+            assert_eq!(settled_tid.as_deref(), Some("T-MID-CANCEL"));
+            assert!(
+                !observed
+                    .iter()
+                    .any(|(m, _)| m == "Runtime.runIfWaitingForDebugger"),
+                "mid-adoption cancelled tab must never be resumed: {observed:?}"
+            );
+            assert!(
+                observed.iter().any(|(m, _)| m == "Target.closeTarget"),
+                "mid-adoption cancelled tab must be closed via Target.closeTarget: {observed:?}"
             );
         });
     }

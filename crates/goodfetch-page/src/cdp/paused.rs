@@ -569,35 +569,83 @@ impl CdpPage {
         self.taken(&network::EnableParams::default()).await
     }
 
-    /// Sends a paused request on as `request` says.
+    /// Sends a paused request on as `request` says. When withheld because the
+    /// work-item lease ended, fails the paused request locally via unleased
+    /// `Fetch.failRequest(Aborted)` so Chromium never stalls and zero network
+    /// bytes leave, while still returning `Err(NotTaken(Failure::Withheld))`.
     ///
     /// # Errors
     ///
     /// [`NotTaken`] when the request or the page went first.
     pub(crate) async fn continue_request(&self, request: ContinueRequest) -> Result<(), NotTaken> {
-        self.taken(&request.into_params()).await
+        let params = request.into_params();
+        match self.taken(&params).await {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.is_withheld() => {
+                let _ = self
+                    .fail_unleased_raw(&params.request_id, AbortReason::Aborted)
+                    .await;
+                Err(failure)
+            }
+            Err(failure) => Err(failure),
+        }
     }
 
-    /// Answers a paused request as `response` says.
+    /// Answers a paused request as `response` says. When withheld because the
+    /// work-item lease ended, fails the paused request locally via unleased
+    /// `Fetch.failRequest(Aborted)` while still returning the withheld error.
     ///
     /// # Errors
     ///
     /// [`NotTaken`] when the request or the page went first.
     pub(crate) async fn fulfill(&self, response: Fulfill) -> Result<(), NotTaken> {
-        self.taken(&response.into_params()).await
+        let params = response.into_params();
+        match self.taken(&params).await {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.is_withheld() => {
+                let _ = self
+                    .fail_unleased_raw(&params.request_id, AbortReason::Aborted)
+                    .await;
+                Err(failure)
+            }
+            Err(failure) => Err(failure),
+        }
     }
 
-    /// Fails the paused request `id` with the network error `reason`.
+    /// Fails the paused request `id` with the network error `reason`, falling
+    /// back to unleased `Fetch.failRequest` when the work-item lease already
+    /// ended so Chromium settles locally with zero network bytes (#761, #775).
     ///
     /// # Errors
     ///
     /// [`NotTaken`] when the request or the page went first.
     pub(crate) async fn fail(&self, id: &PausedId, reason: AbortReason) -> Result<(), NotTaken> {
-        self.taken(&fetch::FailRequestParams {
-            request_id: id.as_str().to_owned(),
-            error_reason: error_reason(reason),
-        })
-        .await
+        match self
+            .taken(&fetch::FailRequestParams {
+                request_id: id.as_str().to_owned(),
+                error_reason: error_reason(reason),
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.is_withheld() => self.fail_unleased(id, reason).await,
+            Err(failure) => Err(failure),
+        }
+    }
+
+    async fn fail_unleased_raw(
+        &self,
+        request_id: &str,
+        reason: AbortReason,
+    ) -> Result<(), NotTaken> {
+        self.page
+            .command_unleased(&fetch::FailRequestParams {
+                request_id: request_id.to_owned(),
+                error_reason: error_reason(reason),
+            })
+            .await
+            .map(drop)
+            .map_err(NotTaken)
     }
 
     /// Fails the paused request `id` locally with `reason` without checking
@@ -614,17 +662,33 @@ impl CdpPage {
         id: &PausedId,
         reason: AbortReason,
     ) -> Result<(), NotTaken> {
+        self.fail_unleased_raw(id.as_str(), reason).await
+    }
+
+    /// Answers `challenge` locally without checking the work-item attempt lease
+    /// (used for `AuthAnswer::Cancel` fallback after lease end so Chromium
+    /// never stalls on `Fetch.authRequired` while sending zero credentials or
+    /// retries, #761, #775).
+    ///
+    /// # Errors
+    ///
+    /// [`NotTaken`] when the request or the page went first.
+    pub(crate) async fn continue_with_auth_unleased(
+        &self,
+        challenge: &AuthChallenge,
+        answer: AuthAnswer,
+    ) -> Result<(), NotTaken> {
         self.page
-            .command_unleased(&fetch::FailRequestParams {
-                request_id: id.as_str().to_owned(),
-                error_reason: error_reason(reason),
-            })
+            .command_unleased(&challenge.continue_params(answer))
             .await
             .map(drop)
             .map_err(NotTaken)
     }
 
-    /// Answers `challenge` with `answer`.
+    /// Answers `challenge` with `answer`. When withheld because the work-item
+    /// lease ended, cancels the challenge locally via unleased
+    /// `Fetch.continueWithAuth(CancelAuth)` (never providing credentials or
+    /// `Default`, #761) while returning the withheld error.
     ///
     /// # Errors
     ///
@@ -634,36 +698,70 @@ impl CdpPage {
         challenge: &AuthChallenge,
         answer: AuthAnswer,
     ) -> Result<(), NotTaken> {
-        self.taken(&challenge.continue_params(answer)).await
+        match self.taken(&challenge.continue_params(answer)).await {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.is_withheld() => {
+                let _ = self
+                    .continue_with_auth_unleased(challenge, AuthAnswer::Cancel)
+                    .await;
+                Err(failure)
+            }
+            Err(failure) => Err(failure),
+        }
     }
 
     /// Stops any pending document load on the page's target (`Page.stopLoading`).
     /// Used after cancelling a proxy auth challenge so `chrome-headless-shell`,
     /// which otherwise leaves a cancelled proxy navigation pending, fails the
-    /// navigation at once (issue 3296).
+    /// navigation at once (issue 3296). Falls back to unleased `Page.stopLoading`
+    /// when the lease ended (strictly local, zero network bytes).
     pub(crate) async fn stop_loading(&self) -> Result<(), NotTaken> {
-        self.taken(&goodfetch_cdp::generated::page::StopLoadingParams {})
+        match self
+            .taken(&goodfetch_cdp::generated::page::StopLoadingParams {})
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.is_withheld() => self
+                .page
+                .command_unleased(&goodfetch_cdp::generated::page::StopLoadingParams {})
+                .await
+                .map(drop)
+                .map_err(NotTaken),
+            Err(failure) => Err(failure),
+        }
     }
 
-    /// Lets the response paused at `id` go on as it came.
+    /// Lets the response paused at `id` go on as it came. When withheld because
+    /// the work-item lease ended, aborts the paused response locally via
+    /// unleased `Fetch.failRequest(Aborted)` while returning the withheld error.
     ///
     /// # Errors
     ///
     /// [`NotTaken`] when the response or the page went first.
     pub(crate) async fn continue_response(&self, id: &PausedId) -> Result<(), NotTaken> {
-        self.taken(&fetch::ContinueResponseParams {
-            request_id: id.as_str().to_owned(),
-            response_code: None,
-            response_phrase: None,
-            response_headers: None,
-            binary_response_headers: None,
-        })
-        .await
+        match self
+            .taken(&fetch::ContinueResponseParams {
+                request_id: id.as_str().to_owned(),
+                response_code: None,
+                response_phrase: None,
+                response_headers: None,
+                binary_response_headers: None,
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.is_withheld() => {
+                let _ = self.fail_unleased(id, AbortReason::Aborted).await;
+                Err(failure)
+            }
+            Err(failure) => Err(failure),
+        }
     }
 
     /// Lets the response `paused` go on with its status and `headers` in
-    /// place of its own.
+    /// place of its own. When withheld because the work-item lease ended,
+    /// aborts the paused response locally via unleased
+    /// `Fetch.failRequest(Aborted)` while returning the withheld error.
     ///
     /// # Errors
     ///
@@ -673,14 +771,23 @@ impl CdpPage {
         paused: &PausedRequest,
         headers: Vec<Header>,
     ) -> Result<(), NotTaken> {
-        self.taken(&fetch::ContinueResponseParams {
-            request_id: paused.id.as_str().to_owned(),
-            response_code: paused.event.response_status_code,
-            response_phrase: None,
-            response_headers: Some(headers.into_iter().map(fetch::HeaderEntry::from).collect()),
-            binary_response_headers: None,
-        })
-        .await
+        match self
+            .taken(&fetch::ContinueResponseParams {
+                request_id: paused.id.as_str().to_owned(),
+                response_code: paused.event.response_status_code,
+                response_phrase: None,
+                response_headers: Some(headers.into_iter().map(fetch::HeaderEntry::from).collect()),
+                binary_response_headers: None,
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.is_withheld() => {
+                let _ = self.fail_unleased(&paused.id, AbortReason::Aborted).await;
+                Err(failure)
+            }
+            Err(failure) => Err(failure),
+        }
     }
 
     /// The names of the cookies the browser would send with a request to

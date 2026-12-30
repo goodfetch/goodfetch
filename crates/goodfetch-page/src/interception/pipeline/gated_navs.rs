@@ -2,13 +2,18 @@
 //! reached the network without passing `Fetch.requestPaused` interception on
 //! a gated page (ADRs 0047, 0089; issues #720, #775).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::cdp::RedirectHop;
 
 /// Maximum number of gated main-frame navigation trackers retained per page
 /// (STYLE.md: every buffer is bounded).
 const GATED_NAV_LIMIT: usize = 64;
+
+/// Maximum number of out-of-order `Fetch.requestPaused` URLs buffered per
+/// navigation before oldest entries are evicted (STYLE.md: every buffer is
+/// bounded).
+const PENDING_PAUSE_LIMIT: usize = 16;
 
 /// An HTTP(S) main-frame navigation hop on a gated page that reached the
 /// network without passing interception (ADRs 0047, 0089; issues #720, #775).
@@ -19,10 +24,16 @@ pub(super) struct UngatedHop {
 }
 
 #[derive(Clone, Debug)]
-struct TrackedNav {
-    sent_hops: u16,
-    paused_hops: u16,
+struct SentHop {
+    url: String,
     method: String,
+    paused: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TrackedNav {
+    current: Option<SentHop>,
+    pending_pauses: VecDeque<String>,
 }
 
 fn is_http_or_https(url: &str) -> bool {
@@ -31,8 +42,24 @@ fn is_http_or_https(url: &str) -> bool {
     })
 }
 
-/// Bounded per-`networkId` hop counter comparing `Network.requestWillBeSent`
-/// hops against `Fetch.requestPaused` request-stage hops.
+fn normalize_hop_url(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+fn consume_pending(pending: &mut VecDeque<String>, url: &str) -> bool {
+    let norm = normalize_hop_url(url);
+    if let Some(pos) = pending.iter().position(|candidate| candidate == norm) {
+        pending.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+/// Bounded per-`networkId` URL-attributed hop tracker comparing
+/// `Network.requestWillBeSent` hops against `Fetch.requestPaused` request-stage
+/// pauses, handling out-of-order events, non-network HSTS/cache hops,
+/// self-redirects, and URL rewrites without cross-hop misattribution.
 #[derive(Default)]
 pub(super) struct GatedNavs {
     entries: BTreeMap<String, TrackedNav>,
@@ -40,10 +67,24 @@ pub(super) struct GatedNavs {
 
 impl GatedNavs {
     /// Notes a Request-stage `Fetch.requestPaused` for main-frame document
-    /// `network_id`.
-    pub(super) fn note_paused(&mut self, network_id: &str, method: &str) {
+    /// `network_id` at `url`.
+    pub(super) fn note_paused(&mut self, network_id: &str, url: &str) {
+        let norm = normalize_hop_url(url);
+        if !is_http_or_https(norm) {
+            return;
+        }
         if let Some(entry) = self.entries.get_mut(network_id) {
-            entry.paused_hops = entry.paused_hops.saturating_add(1);
+            if let Some(current) = entry.current.as_mut()
+                && !current.paused
+                && current.url == norm
+            {
+                current.paused = true;
+                return;
+            }
+            if entry.pending_pauses.len() >= PENDING_PAUSE_LIMIT {
+                entry.pending_pauses.pop_front();
+            }
+            entry.pending_pauses.push_back(norm.to_owned());
             return;
         }
         if self.entries.len() >= GATED_NAV_LIMIT {
@@ -52,9 +93,8 @@ impl GatedNavs {
         self.entries.insert(
             network_id.to_owned(),
             TrackedNav {
-                sent_hops: 0,
-                paused_hops: 1,
-                method: method.to_owned(),
+                current: None,
+                pending_pauses: VecDeque::from([norm.to_owned()]),
             },
         );
     }
@@ -70,24 +110,35 @@ impl GatedNavs {
         redirect: Option<&RedirectHop>,
     ) -> Option<UngatedHop> {
         let mut ungated = None;
-        if let Some(hop) = redirect
-            && let Some(entry) = self.entries.get_mut(network_id)
-        {
-            if hop.from_network && is_http_or_https(&hop.url) && entry.paused_hops < entry.sent_hops
-            {
+        if let Some(hop) = redirect {
+            if let Some(entry) = self.entries.get_mut(network_id) {
+                let prior = entry.current.take();
+                if hop.from_network && is_http_or_https(&hop.url) {
+                    let was_paused = prior.as_ref().is_some_and(|sent| sent.paused)
+                        || consume_pending(&mut entry.pending_pauses, &hop.url);
+                    if !was_paused {
+                        ungated = Some(UngatedHop {
+                            url: hop.url.clone(),
+                            method: prior.map_or_else(|| "GET".to_owned(), |sent| sent.method),
+                        });
+                    }
+                }
+            } else if hop.from_network && is_http_or_https(&hop.url) {
                 ungated = Some(UngatedHop {
                     url: hop.url.clone(),
-                    method: entry.method.clone(),
+                    method: "GET".to_owned(),
                 });
             }
-            // Settle the prior hop (whether gated, ungated, or cache/internal)
-            // before counting the redirected hop.
-            entry.paused_hops = entry.paused_hops.max(entry.sent_hops);
         }
-        if is_http_or_https(url) {
+        let norm = normalize_hop_url(url);
+        if is_http_or_https(norm) {
             if let Some(entry) = self.entries.get_mut(network_id) {
-                entry.sent_hops = entry.sent_hops.saturating_add(1);
-                method.clone_into(&mut entry.method);
+                let paused = consume_pending(&mut entry.pending_pauses, norm);
+                entry.current = Some(SentHop {
+                    url: norm.to_owned(),
+                    method: method.to_owned(),
+                    paused,
+                });
             } else {
                 if self.entries.len() >= GATED_NAV_LIMIT {
                     self.entries.pop_first();
@@ -95,16 +146,19 @@ impl GatedNavs {
                 self.entries.insert(
                     network_id.to_owned(),
                     TrackedNav {
-                        sent_hops: 1,
-                        paused_hops: 0,
-                        method: method.to_owned(),
+                        current: Some(SentHop {
+                            url: norm.to_owned(),
+                            method: method.to_owned(),
+                            paused: false,
+                        }),
+                        pending_pauses: VecDeque::new(),
                     },
                 );
             }
         } else if self
             .entries
             .get(network_id)
-            .is_some_and(|entry| entry.paused_hops >= entry.sent_hops)
+            .is_some_and(|entry| entry.current.is_none() && entry.pending_pauses.is_empty())
         {
             self.entries.remove(network_id);
         }
@@ -126,11 +180,20 @@ impl GatedNavs {
             return None;
         }
         match removed {
-            Some(entry) if entry.paused_hops < entry.sent_hops => Some(UngatedHop {
-                url: url.to_owned(),
-                method: entry.method,
-            }),
-            Some(_) => None,
+            Some(mut entry) => {
+                let was_paused = entry.current.as_ref().is_some_and(|sent| sent.paused)
+                    || consume_pending(&mut entry.pending_pauses, url);
+                if was_paused {
+                    None
+                } else {
+                    Some(UngatedHop {
+                        url: url.to_owned(),
+                        method: entry
+                            .current
+                            .map_or_else(|| "GET".to_owned(), |sent| sent.method),
+                    })
+                }
+            }
             None => Some(UngatedHop {
                 url: url.to_owned(),
                 method: "GET".to_owned(),
@@ -158,17 +221,17 @@ mod tests {
 
         // 1. Normal gated navigation (`requestWillBeSent` -> `requestPaused` -> `responseReceived`).
         assert_eq!(
-            navs.note_sent("n-ok", "https://site.test/ok", "GET", None),
+            navs.note_sent("n-ok", "https://site.test/ok#frag", "GET", None),
             None
         );
-        navs.note_paused("n-ok", "GET");
+        navs.note_paused("n-ok", "https://site.test/ok");
         assert_eq!(
             navs.finish_response("n-ok", "https://site.test/ok", true),
             None
         );
 
         // 2. Reversed order (`requestPaused` before `requestWillBeSent`, as in `CertifiedFakeCdp`).
-        navs.note_paused("n-rev", "GET");
+        navs.note_paused("n-rev", "https://site.test/rev");
         assert_eq!(
             navs.note_sent("n-rev", "https://site.test/rev", "GET", None),
             None
@@ -226,7 +289,7 @@ mod tests {
             navs.note_sent("n-mix", "https://site.test/gated1", "GET", None),
             None
         );
-        navs.note_paused("n-mix", "GET");
+        navs.note_paused("n-mix", "https://site.test/gated1");
         assert_eq!(
             navs.note_sent(
                 "n-mix",
@@ -276,7 +339,7 @@ mod tests {
             ),
             None
         );
-        navs.note_paused("n-hsts", "GET");
+        navs.note_paused("n-hsts", "https://site.test/hsts");
         assert_eq!(
             navs.finish_response("n-hsts", "https://site.test/hsts", true),
             None
@@ -303,5 +366,155 @@ mod tests {
             );
         }
         assert_eq!(navs.entries.len(), GATED_NAV_LIMIT);
+    }
+
+    #[test]
+    fn reversed_redirect_pauses_attribute_each_hop_by_url_without_misattribution() {
+        let mut navs = GatedNavs::default();
+
+        // (a) Ungated Hop 1 -> 302 -> reversed gated Hop 2 reports ONLY Hop 1, not Hop 2.
+        assert_eq!(
+            navs.note_sent("n-ung1-rev2", "https://site.test/hop1", "POST", None),
+            None
+        );
+        navs.note_paused("n-ung1-rev2", "https://site.test/hop2");
+        assert_eq!(
+            navs.note_sent(
+                "n-ung1-rev2",
+                "https://site.test/hop2",
+                "GET",
+                Some(&RedirectHop {
+                    url: "https://site.test/hop1".to_owned(),
+                    status: 302,
+                    location: Some("https://site.test/hop2".to_owned()),
+                    from_network: true,
+                }),
+            ),
+            Some(UngatedHop {
+                url: "https://site.test/hop1".to_owned(),
+                method: "POST".to_owned(),
+            })
+        );
+        assert_eq!(
+            navs.finish_response("n-ung1-rev2", "https://site.test/hop2", true),
+            None
+        );
+
+        // (b) HSTS `from_network: false` Hop 1 -> reversed gated Hop 2 reports None.
+        assert_eq!(
+            navs.note_sent("n-hsts-rev", "http://site.test/hsts", "GET", None),
+            None
+        );
+        navs.note_paused("n-hsts-rev", "https://site.test/hsts");
+        assert_eq!(
+            navs.note_sent(
+                "n-hsts-rev",
+                "https://site.test/hsts",
+                "GET",
+                Some(&RedirectHop {
+                    url: "http://site.test/hsts".to_owned(),
+                    status: 307,
+                    location: Some("https://site.test/hsts".to_owned()),
+                    from_network: false,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            navs.finish_response("n-hsts-rev", "https://site.test/hsts", true),
+            None
+        );
+
+        // (c) Library LIFO URL rewrite `/a -> /b`: normal & reversed, final & redirected.
+        // Final normal order:
+        assert_eq!(
+            navs.note_sent("n-rw-norm", "https://site.test/a", "GET", None),
+            None
+        );
+        navs.note_paused("n-rw-norm", "https://site.test/b");
+        assert_eq!(
+            navs.finish_response("n-rw-norm", "https://site.test/b", true),
+            None
+        );
+        // Final reversed order:
+        navs.note_paused("n-rw-rev", "https://site.test/b");
+        assert_eq!(
+            navs.note_sent("n-rw-rev", "https://site.test/a", "GET", None),
+            None
+        );
+        assert_eq!(
+            navs.finish_response("n-rw-rev", "https://site.test/b", true),
+            None
+        );
+        // Redirected after library rewrite (`/a` rewritten to `/b`, which 302s to `/c`):
+        assert_eq!(
+            navs.note_sent("n-rw-redir", "https://site.test/a", "GET", None),
+            None
+        );
+        navs.note_paused("n-rw-redir", "https://site.test/b");
+        navs.note_paused("n-rw-redir", "https://site.test/c");
+        assert_eq!(
+            navs.note_sent(
+                "n-rw-redir",
+                "https://site.test/c",
+                "GET",
+                Some(&RedirectHop {
+                    url: "https://site.test/b".to_owned(),
+                    status: 302,
+                    location: Some("https://site.test/c".to_owned()),
+                    from_network: true,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            navs.finish_response("n-rw-redir", "https://site.test/c", true),
+            None
+        );
+
+        // (d) Self-redirect `/same -> /same` gated Hop 1 + reversed gated Hop 2 -> None.
+        assert_eq!(
+            navs.note_sent("n-self", "https://site.test/same", "GET", None),
+            None
+        );
+        navs.note_paused("n-self", "https://site.test/same");
+        navs.note_paused("n-self", "https://site.test/same");
+        assert_eq!(
+            navs.note_sent(
+                "n-self",
+                "https://site.test/same",
+                "GET",
+                Some(&RedirectHop {
+                    url: "https://site.test/same".to_owned(),
+                    status: 302,
+                    location: Some("https://site.test/same".to_owned()),
+                    from_network: true,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            navs.finish_response("n-self", "https://site.test/same", true),
+            None
+        );
+
+        // (e) Missing initial `note_sent` on a network redirect reports the prior hop.
+        assert_eq!(
+            navs.note_sent(
+                "n-orphan",
+                "https://site.test/hop2",
+                "GET",
+                Some(&RedirectHop {
+                    url: "https://site.test/hop1".to_owned(),
+                    status: 302,
+                    location: Some("https://site.test/hop2".to_owned()),
+                    from_network: true,
+                }),
+            ),
+            Some(UngatedHop {
+                url: "https://site.test/hop1".to_owned(),
+                method: "GET".to_owned(),
+            })
+        );
     }
 }

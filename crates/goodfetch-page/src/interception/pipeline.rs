@@ -344,7 +344,7 @@ impl PageContext {
                 && let Some(network_id) = paused.network_id()
             {
                 self.in_flight
-                    .note_paused_main_document(network_id.as_str(), paused.method());
+                    .note_paused_main_document(network_id.as_str(), paused.url());
             }
         }
         self.received(&paused);
@@ -623,15 +623,24 @@ impl PageContext {
             .cdp
             .continue_with_auth(&required, challenged.response)
             .await;
-        if cancel_navigation {
+        if cancel_navigation
+            || (navigation
+                && answered
+                    .as_ref()
+                    .is_err_and(crate::cdp::NotTaken::is_withheld))
+        {
             // Under `chrome-headless-shell`, `CancelAuth` alone leaves a
             // pending navigation hanging until its deadline (issue 3296);
             // `Page.stopLoading` aborts it at once so `page.goto` surfaces the
-            // refused error immediately.
+            // refused error immediately (and falls back to unleased when
+            // withheld after lease end).
             let _ = self.cdp.stop_loading().await;
         }
         match answered {
             Err(failure) => {
+                if credentials_given && navigation && self.driver.value().gate().is_some() {
+                    let _ = self.in_flight.take_sent_at(&id);
+                }
                 tracing::debug!(%failure, "the request that asked for credentials was gone");
             }
             // The navigation leaves only now, with the credentials: its
@@ -1469,10 +1478,6 @@ impl PageContext {
         self.state.blocked_by_lists();
         self.trace_service_worker(held, None);
         if let Err(failure) = self.cdp.fulfill(stand_in).await {
-            if failure.is_withheld() {
-                self.fail_unleased(held.paused.id(), AbortReason::Aborted)
-                    .await;
-            }
             tracing::debug!(
                 ?failure,
                 "a paused request went before its stand-in answered it"
@@ -2010,14 +2015,6 @@ impl PageContext {
             ));
             if let Some(carried) = carried {
                 carried.navigation.ended();
-            }
-            if failure.is_withheld() {
-                // Lease ended before `Fetch.continueRequest` could send: abort
-                // locally via unleased `Fetch.failRequest` so Chromium settles
-                // the paused request immediately with zero network bytes
-                // (#761, #775, ADR 0089).
-                self.fail_unleased(held.paused.id(), AbortReason::Aborted)
-                    .await;
             }
             tracing::debug!(?failure, "a paused request went before it was sent on");
             // A `fetch` whose request was never sent on gets no response.
@@ -3568,22 +3565,15 @@ impl PageContext {
             })
             .await;
         if let Err(failure) = fulfilled {
-            if failure.is_withheld() {
-                self.fail_unleased(id, AbortReason::Aborted).await;
-            }
             tracing::debug!(?failure, "a paused request went before it was fulfilled");
         }
     }
 
-    /// Fails the request `id` with `reason`, falling back to unleased
-    /// `Fetch.failRequest` when the work-item lease already ended (#761, #775).
+    /// Fails the request `id` with `reason` (`CdpPage::fail` falls back to
+    /// unleased `Fetch.failRequest` when the work-item lease already ended).
     async fn fail(&self, id: &PausedId, reason: AbortReason) {
         if let Err(failure) = self.cdp.fail(id, reason).await {
-            if failure.is_withheld() {
-                self.fail_unleased(id, reason).await;
-            } else {
-                tracing::debug!(?failure, "a paused request went before it was failed");
-            }
+            tracing::debug!(?failure, "a paused request went before it was failed");
         }
     }
 
@@ -3616,9 +3606,6 @@ impl PageContext {
             })
             .await;
         if let Err(failure) = fulfilled {
-            if failure.is_withheld() {
-                self.fail_unleased(id, AbortReason::Aborted).await;
-            }
             tracing::debug!(?failure, "a paused request went before it was fulfilled");
             return false;
         }
@@ -3638,13 +3625,10 @@ impl PageContext {
             .await
     }
 
-    /// Lets the response paused at `id` go on as it came, aborting locally via
-    /// unleased `Fetch.failRequest` if the attempt lease already ended.
+    /// Lets the response paused at `id` go on as it came (`CdpPage` aborts
+    /// locally via unleased `Fetch.failRequest` if the attempt lease ended).
     async fn continue_response(&self, id: &PausedId) {
         if let Err(failure) = self.cdp.continue_response(id).await {
-            if failure.is_withheld() {
-                self.fail_unleased(id, AbortReason::Aborted).await;
-            }
             tracing::debug!(?failure, "a paused response went before it was sent on");
         }
     }

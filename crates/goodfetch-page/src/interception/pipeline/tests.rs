@@ -6932,3 +6932,172 @@ fn pipeline_fails_paused_requests_unleased_when_lease_ended() {
         engine.await;
     });
 }
+
+/// When the work item's lease has ended (`Failure::Withheld`), `Fetch.authRequired`
+/// on a main-frame navigation sends unleased `Fetch.continueWithAuth(CancelAuth)`
+/// (never `ProvideCredentials` or `Default`) plus unleased `Page.stopLoading`
+/// (#3296) and never calls `NavigationGate::sending()` (`driver.sent()`); a
+/// subresource `Fetch.authRequired` also settles via unleased `CancelAuth`
+/// without `Page.stopLoading` (#761, #775, ADR 0089).
+#[test]
+fn pipeline_cancels_auth_required_unleased_and_stops_loading_when_lease_ended() {
+    #[derive(Debug)]
+    struct EndedLease;
+
+    impl LeaseCheck for EndedLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Err(LeaseEnded::Lost)
+        }
+
+        fn withheld(&self, _ended: LeaseEnded, method: &str) -> CallError {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("lease lost: {method}"),
+            )
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingSendGate(Arc<AtomicUsize>);
+
+    impl NavigationGate for CountingSendGate {
+        fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+            Box::pin(async { Ok(Permit::unlimited()) })
+        }
+
+        fn sending<'a>(&'a self, _url: &'a str) -> crate::page_value::Sending<'a> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {})
+        }
+
+        fn judge_document<'a>(
+            &'a self,
+            _response: &'a DocumentResponse<'a>,
+        ) -> DocumentJudgment<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reads_document_body(&self) -> bool {
+            false
+        }
+    }
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, connection) = played_page();
+        let sent_calls = Arc::new(AtomicUsize::new(0));
+        let driver = driver.with_value(
+            PageValue::new(CountingSendGate(Arc::clone(&sent_calls)), EndedLease),
+            live.run.identity.clock(),
+        );
+        let frame_id = driver.main_frame().as_str().to_owned();
+        let cell = watch::Sender::new(PageId("page-auth-ended".to_owned()));
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let context = Arc::new(page_context(
+            &live,
+            &driver,
+            &events,
+            cell.subscribe(),
+            None,
+        ));
+        let paused_events = CdpPage::of(&driver).paused_events(false);
+
+        tokio::select! {
+            biased;
+            () = async {
+                let ((), (), ()) = tokio::join!(
+                    async {
+                        // 1. Main-frame Document `Fetch.authRequired` under EndedLease:
+                        //    must send unleased `CancelAuth` + unleased `Page.stopLoading`.
+                        assert!(played.send(&[event(
+                            "Fetch.authRequired",
+                            json!({
+                                "requestId": "auth-doc",
+                                "request": {
+                                    "url": "https://site.test/protected-doc",
+                                    "method": "GET",
+                                    "headers": {},
+                                    "initialPriority": "VeryHigh",
+                                    "referrerPolicy": "no-referrer",
+                                },
+                                "frameId": frame_id,
+                                "resourceType": "Document",
+                                "authChallenge": {
+                                    "source": "Server",
+                                    "origin": "https://site.test",
+                                    "scheme": "Basic",
+                                    "realm": "Restricted",
+                                },
+                            }),
+                        )]).await);
+                        let cmd1 = played.command().await;
+                        assert_eq!(cmd1["method"], "Fetch.continueWithAuth");
+                        assert_eq!(cmd1["params"]["requestId"], "auth-doc");
+                        assert_eq!(
+                            cmd1["params"]["authChallengeResponse"]["response"],
+                            "CancelAuth",
+                            "withheld authRequired must ALWAYS cancel, never Default/ProvideCredentials: {cmd1}"
+                        );
+                        assert!(played.send(&[answer(&cmd1, json!({}))]).await);
+
+                        let cmd2 = played.command().await;
+                        assert_eq!(
+                            cmd2["method"], "Page.stopLoading",
+                            "withheld main-frame Document authRequired must also send unleased Page.stopLoading: {cmd2}"
+                        );
+                        assert!(played.send(&[answer(&cmd2, json!({}))]).await);
+
+                        // 2. Subresource `Fetch.authRequired` under EndedLease:
+                        //    must send unleased `CancelAuth` without `Page.stopLoading`.
+                        assert!(played.send(&[event(
+                            "Fetch.authRequired",
+                            json!({
+                                "requestId": "auth-sub",
+                                "request": {
+                                    "url": "https://site.test/protected-api",
+                                    "method": "GET",
+                                    "headers": {},
+                                    "initialPriority": "High",
+                                    "referrerPolicy": "no-referrer",
+                                },
+                                "frameId": frame_id,
+                                "resourceType": "Fetch",
+                                "authChallenge": {
+                                    "source": "Server",
+                                    "origin": "https://site.test",
+                                    "scheme": "Basic",
+                                    "realm": "API",
+                                },
+                            }),
+                        )]).await);
+                        let cmd3 = played.command().await;
+                        assert_eq!(cmd3["method"], "Fetch.continueWithAuth");
+                        assert_eq!(cmd3["params"]["requestId"], "auth-sub");
+                        assert_eq!(
+                            cmd3["params"]["authChallengeResponse"]["response"],
+                            "CancelAuth"
+                        );
+                        assert!(played.send(&[answer(&cmd3, json!({}))]).await);
+
+                        drop(played);
+                    },
+                    connection,
+                    Arc::clone(&context).dispatch(paused_events),
+                );
+            } => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+        }
+
+        assert_eq!(
+            sent_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "withheld Fetch.authRequired must never call driver.sent() / NavigationGate::sending()"
+        );
+        drop(context);
+        drop(events);
+        drop(driver);
+        drop(live);
+        engine.await;
+    });
+}

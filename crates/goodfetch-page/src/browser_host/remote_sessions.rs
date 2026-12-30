@@ -79,6 +79,16 @@ pub(super) type RemoteHandles = BTreeMap<(u64, String), String>;
 pub(super) type LocalLends = BTreeMap<String, (Arc<BrowserHostLink>, TransportGeneration, String)>;
 pub(super) type RemoteLends = BTreeMap<(u64, String, TransportGeneration), String>;
 
+/// Work-item lease bound to a remote Browser host page, tracking whether the
+/// remote Session is pooled (`PageOpening::Own`) or non-pooled
+/// (`PageOpening::Handler` / `run.new_page` / `run.new_session`) so
+/// `page.lend()` matches local `Pages::reserve_handler_lend` (ADR 0003; #775).
+#[derive(Clone)]
+pub(super) struct RemotePageLease {
+    pub(super) lease: Arc<dyn LeaseCheck>,
+    pub(super) pooled: bool,
+}
+
 #[derive(Default)]
 pub(super) struct RemoteState {
     /// Default Session per Run (for `run.new_page`).
@@ -131,7 +141,7 @@ pub(super) struct RemoteState {
     /// Learned blocking-off domains per Run synced across sibling Browser hosts.
     pub(super) blocking_off_domains: BTreeMap<RunId, BTreeSet<String>>,
     /// Work-item lease checks bound to remote handler pages (ADR 0003).
-    pub(super) page_leases: BTreeMap<PageId, Arc<dyn LeaseCheck>>,
+    pub(super) page_leases: BTreeMap<PageId, RemotePageLease>,
 }
 
 impl RemoteSessions {
@@ -147,15 +157,22 @@ impl RemoteSessions {
         self.state.lock()
     }
 
-    /// Binds a crawl work item's [`LeaseCheck`] to a remote Browser host page
-    /// so `page.lend()` reserves its Session and forwards lease time and cuts
-    /// over the Browser host link (ADR 0003).
+    /// Binds a crawl work item's [`LeaseCheck`] to a non-pooled remote Browser
+    /// host page so `page.lend()` binds its attach lease and forwards lease
+    /// time and cuts over the Browser host link (ADR 0003).
     pub(crate) fn bind_page_lease(&self, page_id: PageId, lease: Arc<dyn LeaseCheck>) {
-        self.lock_state().page_leases.insert(page_id, lease);
+        self.lock_state().page_leases.insert(
+            page_id,
+            RemotePageLease {
+                lease,
+                pooled: false,
+            },
+        );
     }
 
     /// Resolves any active crawl handler's [`LeaseCheck`] via `lease_lookup`
-    /// and binds it to `page_id` on `link` (ADR 0003).
+    /// and binds it to `page_id` on `link`, marking `pooled` iff `opening` is
+    /// `PageOpening::Own(_)` (ADR 0003; #775).
     pub(super) fn bind_lease_if_handler_page(
         &self,
         link: &BrowserHostLink,
@@ -167,8 +184,19 @@ impl RemoteSessions {
             .lock()
             .clone()
             .unwrap_or_else(|| SessionId(String::new()));
+        let pooled = matches!(opening, PageOpening::Own(_));
         if let Some(lease) = (self.lease_lookup)(&link.run_id, &session_id, opening) {
-            self.bind_page_lease(page_id.clone(), lease);
+            if pooled {
+                self.lock_state().page_leases.insert(
+                    page_id.clone(),
+                    RemotePageLease {
+                        lease,
+                        pooled: true,
+                    },
+                );
+            } else {
+                self.bind_page_lease(page_id.clone(), lease);
+            }
         }
     }
 
@@ -283,8 +311,10 @@ impl RemoteSessions {
             .and_then(Value::as_str)
         {
             let popup_pid = PageId(popup_id.to_owned());
-            if let Some(lease) = opener_lease {
-                self.bind_page_lease(popup_pid, lease);
+            if let Some(remote_lease) = opener_lease {
+                self.lock_state()
+                    .page_leases
+                    .insert(popup_pid, remote_lease);
             } else {
                 self.bind_lease_if_handler_page(link, &popup_pid, PageOpening::Program);
             }

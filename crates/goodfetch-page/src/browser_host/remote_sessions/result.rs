@@ -286,26 +286,30 @@ impl RemoteSessions {
         pid: &PageId,
         context: &CallContext,
     ) -> Result<Option<ReservedRemoteLend>, CallError> {
-        let (lease, remote_pid) = {
+        let (lease, pooled, remote_pid) = {
             let state = self.lock_state();
-            let Some(lease) = state.page_leases.get(pid).cloned() else {
+            let Some(bound) = state.page_leases.get(pid).cloned() else {
                 return Ok(None);
             };
             let remote_pid = state
                 .pages
                 .get(pid)
                 .map_or_else(|| pid.0.clone(), |(_, r)| r.0.clone());
-            (lease, remote_pid)
+            (bound.lease, bound.pooled, remote_pid)
         };
         if let Err(ended) = lease.check() {
             return Err(remote_attach_ended_error(&lease, ended, None));
         }
-        let sid = link
-            .session_id
-            .lock()
-            .as_ref()
-            .map_or_else(String::new, |s| s.0.clone());
-        let Some(res) = lease.reserve_session_for_attach(&sid).await? else {
+        let Some(res) = (if pooled {
+            let sid = link
+                .session_id
+                .lock()
+                .as_ref()
+                .map_or_else(String::new, |s| s.0.clone());
+            lease.reserve_session_for_attach(&sid).await?
+        } else {
+            lease.bind_attach_lease()?
+        }) else {
             return Ok(None);
         };
         if context.is_cancelled() {

@@ -45,7 +45,7 @@ use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::driver::{
-    AdoptedLentSession, LentTargetsGuard, PageDriver, RawCdpReply, RawCdpTarget,
+    AdoptedLentSession, LentTargetsGuard, PageDriver, PendingLentCreate, RawCdpReply, RawCdpTarget,
 };
 use crate::errors::Call;
 use crate::sessions::{LendTeardownGuard, OpenPage};
@@ -83,6 +83,21 @@ const CDP_REFUSED_CODE: i64 = -32000;
 /// `Page.stopLoading`, `Browser.close`, or commands on sibling tabs (ADR 0089).
 const MAX_IN_FLIGHT_COMMANDS: usize = 256;
 
+/// Maximum number of already-buffered session events a forwarder drains into
+/// `event_tx` upon cancellation before exiting during teardown (STYLE.md:
+/// bounded buffer).
+const MAX_FORWARDER_DRAIN: usize = 4096;
+
+/// Cleanup obligation cleared from [`SessionTracker`] only after Chrome
+/// confirms the disabling/resuming command with `Ok(_)` (ADR 0089; #775).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum OnReplyClear {
+    Runtime,
+    Fetch,
+    Debugger,
+    WaitingForDebugger,
+}
+
 /// Metadata tracked for one forwarded raw CDP command awaiting its reply in
 /// [`InFlightCommands`].
 struct PendingCommandMeta {
@@ -92,6 +107,11 @@ struct PendingCommandMeta {
     /// a non-lease `Page.navigate` error also prunes it from local visibility
     /// state after the driver closes the tab.
     created_target_id: Option<String>,
+    /// Optional teardown obligation cleared from [`SessionTracker`] once
+    /// Chrome answers `Ok(_)`, paired with its monotonic submission sequence
+    /// so a later pipelined `*.enable` is never cleared by an earlier
+    /// `*.disable` reply.
+    on_reply_clear: Option<(OnReplyClear, u64)>,
 }
 
 type InFlightFuture = Pin<Box<dyn Future<Output = (u64, Result<Value, CallError>)> + Send>>;
@@ -121,6 +141,7 @@ impl InFlightCommands {
         id: Value,
         session_id: Option<String>,
         created_target_id: Option<String>,
+        on_reply_clear: Option<(OnReplyClear, u64)>,
         reply: RawCdpReply,
     ) {
         let seq = self.next_seq;
@@ -131,6 +152,7 @@ impl InFlightCommands {
                 id,
                 session_id,
                 created_target_id,
+                on_reply_clear,
             },
         );
         self.futures.push(Box::pin(async move {
@@ -266,6 +288,10 @@ struct RawCommand<'a> {
 enum TargetCommandAction {
     /// Command already replied over WebSocket.
     Done,
+    /// A driver CDP call failed; `serve_connection` checks `fence.lease_ended_now()`
+    /// before replying with a plain CDP error so lease cuts always emit
+    /// `attach_ended` + WS close.
+    DriverError(CallError),
     /// `Target.createTarget({ url })` created, adopted, and tracked its tab
     /// in Phase 1; queue Phase 2 `Page.navigate` non-blockingly in `in_flight`.
     QueueCreateNavigate {
@@ -325,6 +351,11 @@ struct SessionTracker {
     waiting_for_debugger: BTreeSet<String>,
     /// Sessions where the library enabled `Debugger`.
     debugger_enabled: BTreeSet<String>,
+    /// Monotonic submission sequence for monotonic enable/disable tracking so
+    /// a reply to an earlier `*.disable` never clears a later pipelined
+    /// `*.enable` on the same session.
+    op_seq: u64,
+    latest_enable: BTreeMap<(String, OnReplyClear), u64>,
 }
 
 impl SessionTracker {
@@ -344,6 +375,11 @@ impl SessionTracker {
         self.sessions.insert(sid, target_id);
     }
 
+    fn next_seq(&mut self) -> u64 {
+        self.op_seq = self.op_seq.wrapping_add(1);
+        self.op_seq
+    }
+
     fn note_child_attached(
         &mut self,
         parent_sid: Option<&str>,
@@ -352,7 +388,12 @@ impl SessionTracker {
         waiting_for_debugger: bool,
     ) -> bool {
         if waiting_for_debugger {
+            let seq = self.next_seq();
             self.waiting_for_debugger.insert(child_sid.to_owned());
+            self.latest_enable.insert(
+                (child_sid.to_owned(), OnReplyClear::WaitingForDebugger),
+                seq,
+            );
         }
         self.child_sessions
             .insert(child_sid.to_owned(), parent_sid.map(str::to_owned));
@@ -365,39 +406,71 @@ impl SessionTracker {
         }
     }
 
-    fn note_pass_command(&mut self, sid: &str, method: &str) {
+    /// Records a `Pass` command once queued onto the browser wire: enabling
+    /// commands immediately record teardown obligations, while disabling /
+    /// resuming commands return an [`OnReplyClear`] token applied only when
+    /// Chrome confirms `Ok(_)`.
+    fn note_pass_queued(&mut self, sid: &str, method: &str) -> Option<(OnReplyClear, u64)> {
         match method {
             "Runtime.enable" => {
+                let seq = self.next_seq();
                 self.runtime_enabled.insert(sid.to_owned());
+                self.latest_enable
+                    .insert((sid.to_owned(), OnReplyClear::Runtime), seq);
+                None
             }
-            "Runtime.disable" => {
-                self.runtime_enabled.remove(sid);
-            }
+            "Runtime.disable" => Some((OnReplyClear::Runtime, self.next_seq())),
             "Runtime.runIfWaitingForDebugger" => {
-                self.waiting_for_debugger.remove(sid);
+                Some((OnReplyClear::WaitingForDebugger, self.next_seq()))
             }
             "Fetch.enable" => {
+                let seq = self.next_seq();
                 self.fetch_enabled.insert(sid.to_owned());
+                self.latest_enable
+                    .insert((sid.to_owned(), OnReplyClear::Fetch), seq);
+                None
             }
-            "Fetch.disable" => {
-                self.fetch_enabled.remove(sid);
-            }
+            "Fetch.disable" => Some((OnReplyClear::Fetch, self.next_seq())),
             "Debugger.enable" => {
+                let seq = self.next_seq();
                 self.debugger_enabled.insert(sid.to_owned());
+                self.latest_enable
+                    .insert((sid.to_owned(), OnReplyClear::Debugger), seq);
+                None
             }
-            "Debugger.disable" => {
-                self.debugger_enabled.remove(sid);
-            }
-            _ => {}
+            "Debugger.disable" => Some((OnReplyClear::Debugger, self.next_seq())),
+            _ => None,
         }
     }
 
-    fn note_session_auto_attach(&mut self, sid: &str, params: &Value) {
-        if params
-            .get("autoAttach")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+    /// Applies an [`OnReplyClear`] token after Chrome confirms the disabling
+    /// or resuming command with `Ok(_)`, unless a newer enable superseded it.
+    fn apply_reply_clear(&mut self, sid: &str, clear: OnReplyClear, seq: u64) {
+        if self
+            .latest_enable
+            .get(&(sid.to_owned(), clear))
+            .is_some_and(|&enabled_seq| enabled_seq >= seq)
         {
+            return;
+        }
+        match clear {
+            OnReplyClear::Runtime => {
+                self.runtime_enabled.remove(sid);
+            }
+            OnReplyClear::Fetch => {
+                self.fetch_enabled.remove(sid);
+            }
+            OnReplyClear::Debugger => {
+                self.debugger_enabled.remove(sid);
+            }
+            OnReplyClear::WaitingForDebugger => {
+                self.waiting_for_debugger.remove(sid);
+            }
+        }
+    }
+
+    fn set_session_auto_attach(&mut self, sid: &str, enabled: bool) {
+        if enabled {
             self.auto_attach_enabled.insert(sid.to_owned());
         } else {
             self.auto_attach_enabled.remove(sid);
@@ -429,6 +502,7 @@ impl SessionTracker {
         self.auto_attach_enabled.remove(sid);
         self.waiting_for_debugger.remove(sid);
         self.debugger_enabled.remove(sid);
+        self.latest_enable.retain(|(session, _), _| session != sid);
         self.sessions.remove(sid)
     }
 
@@ -1128,6 +1202,7 @@ where
     // interception and NavigationGate before running, without sweeping other
     // owners' tabs in a Borrowed browser's default context (ADR 0056, ADR 0089).
     let lent_targets_guard = driver.begin_lent_targets();
+    let mut pending_create: Option<PendingLentCreate> = None;
     let ctx_id = driver.access_info().browser_context_id.to_owned();
     let lent_target_id = driver.main_frame().clone();
 
@@ -1214,6 +1289,11 @@ where
             Some((meta, result)) = in_flight.next(), if !in_flight.is_empty() => {
                 let sent = match result {
                     Ok(answer) => {
+                        if let (Some(sid), Some((clear, seq))) =
+                            (meta.session_id.as_deref(), meta.on_reply_clear)
+                        {
+                            tracker.apply_reply_clear(sid, clear, seq);
+                        }
                         send_ws_result(&mut ws_tx, &meta.id, meta.session_id.as_deref(), answer)
                             .await
                     }
@@ -1281,7 +1361,7 @@ where
                 let Some(event) = next else {
                     break AttachCutReason::BrowserClose;
                 };
-                if handle_browser_event(
+                match handle_browser_event(
                     &event.method,
                     &event.raw_params(),
                     &ctx_id,
@@ -1299,9 +1379,21 @@ where
                     &mut ws_tx,
                 )
                 .await
-                .is_err()
                 {
-                    break AttachCutReason::ClientDisconnected;
+                    Err(()) => break AttachCutReason::ClientDisconnected,
+                    Ok(Some(_)) => {
+                        if let Some(reason) = fence.lease_ended_now() {
+                            let wid = fence.work_item_id().map(str::to_owned);
+                            break cut_ws_pending_on_lease_end(
+                                &mut ws_tx,
+                                &mut in_flight,
+                                reason,
+                                wid.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(None) => {}
                 }
             }
             incoming = ws_rx.next(), if in_flight.len() < MAX_IN_FLIGHT_COMMANDS => {
@@ -1394,6 +1486,7 @@ where
                                     &mut ws_tx,
                                     &mut fence,
                                     &mut in_flight,
+                                    &mut tracker,
                                     RawCommand {
                                         id,
                                         session_id,
@@ -1407,7 +1500,6 @@ where
                                 }
                             }
                             CommandDecision::HandleTargets => {
-                                let mut created_during_cmd: Option<String> = None;
                                 let outcome = {
                                     let mut state = TargetHandlerState {
                                         ctx_id: &ctx_id,
@@ -1437,13 +1529,17 @@ where
                                             method,
                                             params,
                                             &mut state,
-                                            &mut created_during_cmd,
+                                            &mut pending_create,
                                         ))
                                         .await
                                 };
-                                if let Some(tid) = created_during_cmd {
+                                if let Some(tid) = pending_create
+                                    .as_mut()
+                                    .and_then(PendingLentCreate::take_settled_target_id)
+                                {
                                     created_targets.insert(tid.clone());
                                     created_ancestors.insert(tid);
+                                    pending_create = None;
                                 }
                                 match outcome {
                                     Err(interrupt) => {
@@ -1458,7 +1554,42 @@ where
                                             .await;
                                     }
                                     Ok(Err(())) => break AttachCutReason::ClientDisconnected,
-                                    Ok(Ok(TargetCommandAction::Done)) => {}
+                                    Ok(Ok(TargetCommandAction::DriverError(error))) => {
+                                        if let Some(reason) = fence.lease_ended_now() {
+                                            break fence
+                                                .cut_on_lease_end(
+                                                    &mut ws_tx,
+                                                    &mut in_flight,
+                                                    &id,
+                                                    session_id,
+                                                    reason,
+                                                )
+                                                .await;
+                                        }
+                                        if send_ws_error(
+                                            &mut ws_tx,
+                                            &id,
+                                            session_id,
+                                            &error.to_string(),
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break AttachCutReason::ClientDisconnected;
+                                        }
+                                    }
+                                    Ok(Ok(TargetCommandAction::Done)) => {
+                                        if let Some(reason) = fence.lease_ended_now() {
+                                            let wid = fence.work_item_id().map(str::to_owned);
+                                            break cut_ws_pending_on_lease_end(
+                                                &mut ws_tx,
+                                                &mut in_flight,
+                                                reason,
+                                                wid.as_deref(),
+                                            )
+                                            .await;
+                                        }
+                                    }
                                     Ok(Ok(TargetCommandAction::QueueCreateNavigate {
                                         adopted_session,
                                         target_id,
@@ -1490,6 +1621,7 @@ where
                                                     id,
                                                     session_id.map(str::to_owned),
                                                     target_id,
+                                                    None,
                                                     reply,
                                                 );
                                             }
@@ -1562,6 +1694,17 @@ where
                                     ),
                                 };
                                 if let Err(reason) = history_check {
+                                    if let Some(lease_reason) = fence.lease_ended_now() {
+                                        break fence
+                                            .cut_on_lease_end(
+                                                &mut ws_tx,
+                                                &mut in_flight,
+                                                &id,
+                                                session_id,
+                                                lease_reason,
+                                            )
+                                            .await;
+                                    }
                                     record_refused(page, page_id, method, reason).await;
                                     if send_ws_error(
                                         &mut ws_tx,
@@ -1581,6 +1724,7 @@ where
                                     &mut ws_tx,
                                     &mut fence,
                                     &mut in_flight,
+                                    &mut tracker,
                                     RawCommand {
                                         id,
                                         session_id,
@@ -1594,14 +1738,12 @@ where
                                 }
                             }
                             CommandDecision::Pass => {
-                                if let Some(sid) = session_id {
-                                    tracker.note_pass_command(sid, method);
-                                }
                                 if let Err(cut) = queue_raw_while_leased(
                                     driver,
                                     &mut ws_tx,
                                     &mut fence,
                                     &mut in_flight,
+                                    &mut tracker,
                                     RawCommand {
                                         id,
                                         session_id,
@@ -1629,20 +1771,40 @@ where
     // Provenance finish (ADR 0089; #921).
     let teardown_guard = page.lend_teardown.begin();
 
+    // Resolve any abandoned Phase-1 `Target.createTarget` BEFORE cleanup and
+    // BEFORE dropping `lent_targets_guard` so parked attaches for that exact
+    // `targetId` close instead of running (`CloseLentTab`) and teardown closes
+    // it cleanly without touching other owners' tabs (ADR 0056, ADR 0089; #775).
+    if let Some(pending) = pending_create.take()
+        && let Some(tid) = pending.resolve_abandoned().await
+    {
+        created_targets.insert(tid.clone());
+        created_ancestors.insert(tid);
+    }
+
     // Disable session-level `Target.setAutoAttach` BEFORE cancelling session
     // forwarders so any child target pausing with `waitingForDebugger: true`
-    // before Chromium processes `autoAttach: false` is still delivered into
-    // `event_rx` and resumed below (ADR 0089; #775).
+    // before Chromium processes `autoAttach: false` is already in each
+    // forwarder's subscription; drop our `event_tx`, cancel forwarders so each
+    // drains its ready buffer into `event_tx`, and consume until `event_rx`
+    // closes (ADR 0089; #775).
     let cleanup_call = Call::Action {
         operation: "cdp_endpoint.close",
     };
     disable_auto_attach_sessions(page, &tracker, &cleanup_call).await;
+    drop(event_tx);
     connection_stop.cancel();
 
-    // Drain any already-queued target lifecycle events so descendants opened
-    // from loan tabs right before teardown are tracked and already-destroyed
-    // targets are not closed twice.
-    while let Ok(msg) = event_rx.try_recv() {
+    let drain_deadline = page.clock.now() + TARGET_CLOSE_WAIT_TIMEOUT;
+    loop {
+        let next = tokio::select! {
+            biased;
+            msg = event_rx.recv() => msg,
+            () = page.clock.sleep_until(drain_deadline) => break,
+        };
+        let Some(msg) = next else {
+            break;
+        };
         if tracker.contains(&msg.session_id) {
             let _ = track_session_event(
                 &msg,
@@ -2485,7 +2647,7 @@ async fn handle_target_command<S>(
     method: &str,
     params: Value,
     state: &mut TargetHandlerState<'_>,
-    created_slot: &mut Option<String>,
+    pending_create: &mut Option<PendingLentCreate>,
 ) -> Result<TargetCommandAction, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -2534,10 +2696,15 @@ where
                     } else {
                         Vec::new()
                     };
-                    notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
+                    if let Some(error) =
+                        notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx)
+                            .await?
+                    {
+                        return Ok(TargetCommandAction::DriverError(error));
+                    }
                     send_ws_result(ws_tx, id, session_id, answer).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
+                Err(error) => return Ok(TargetCommandAction::DriverError(error)),
             }
             Ok(TargetCommandAction::Done)
         }
@@ -2602,8 +2769,7 @@ where
                 .await?;
                 return Ok(TargetCommandAction::Done);
             }
-            forward_raw(driver, ws_tx, id, session_id, method, params).await?;
-            Ok(TargetCommandAction::Done)
+            forward_raw(driver, ws_tx, id, session_id, method, params).await
         }
         "Target.createTarget" => {
             let mut create_params = params;
@@ -2626,7 +2792,7 @@ where
                     state.lent_targets,
                     create_params,
                     &call,
-                    created_slot,
+                    pending_create,
                 )
                 .await
             {
@@ -2635,19 +2801,24 @@ where
                         state.visible_targets.insert(tid.to_owned());
                         state.created_targets.insert(tid.to_owned());
                         state.created_ancestors.insert(tid.to_owned());
-                        *created_slot = None;
-                        if *state.auto_attach_browser {
-                            attach_visible_target(
-                                driver,
-                                page,
-                                tid,
-                                state.tracker,
-                                state.event_tx,
-                                state.connection_stop,
-                                ws_tx,
-                            )
-                            .await?;
-                        }
+                    }
+                    if let Some(pending) = pending_create.take() {
+                        pending.disarm();
+                    }
+                    if let Some(tid) = created.target_id.as_deref()
+                        && *state.auto_attach_browser
+                        && let Some(error) = attach_visible_target(
+                            driver,
+                            page,
+                            tid,
+                            state.tracker,
+                            state.event_tx,
+                            state.connection_stop,
+                            ws_tx,
+                        )
+                        .await?
+                    {
+                        return Ok(TargetCommandAction::DriverError(error));
                     }
                     if let (Some(url), Some(adopted_session)) =
                         (requested_url, created.adopted_session)
@@ -2661,7 +2832,7 @@ where
                     }
                     send_ws_result(ws_tx, id, session_id, created.answer).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
+                Err(error) => return Ok(TargetCommandAction::DriverError(error)),
             }
             Ok(TargetCommandAction::Done)
         }
@@ -2705,7 +2876,7 @@ where
                     );
                     send_ws_result(ws_tx, id, session_id, json!({ "sessionId": sid })).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
+                Err(error) => return Ok(TargetCommandAction::DriverError(error)),
             }
             Ok(TargetCommandAction::Done)
         }
@@ -2755,23 +2926,24 @@ where
                 .await?;
                 return Ok(TargetCommandAction::Done);
             }
-            let detached_lent = state
-                .tracker
-                .remove_session(sid)
-                .is_some_and(|tid| tid == state.lent_target_id);
+            let detach_sid = sid.to_owned();
             let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
             match driver
                 .send_raw_cdp(target, method.to_owned(), params, &call)
                 .await
             {
                 Ok(result) => {
+                    let detached_lent = state
+                        .tracker
+                        .remove_session(&detach_sid)
+                        .is_some_and(|tid| tid == state.lent_target_id);
                     if detached_lent {
                         let _guard = page.lend_teardown.begin();
                         (state.on_target_detached)().await;
                     }
                     send_ws_result(ws_tx, id, session_id, result).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
+                Err(error) => return Ok(TargetCommandAction::DriverError(error)),
             }
             Ok(TargetCommandAction::Done)
         }
@@ -2826,7 +2998,7 @@ where
                     }
                     send_ws_result(ws_tx, id, session_id, result).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
+                Err(error) => return Ok(TargetCommandAction::DriverError(error)),
             }
             Ok(TargetCommandAction::Done)
         }
@@ -2837,57 +3009,87 @@ where
                 .unwrap_or(false);
             let turning_on = discover && !*state.discover_targets;
             *state.discover_targets = discover;
-            if !discover {
-                state.announced_targets.clear();
-            } else if let Ok(answer) = driver
-                .send_raw_cdp(
-                    RawCdpTarget::Browser,
-                    "Target.getTargets".to_owned(),
-                    json!({}),
-                    &call,
-                )
-                .await
-                && let Some(infos) = answer.get("targetInfos").and_then(Value::as_array)
-            {
-                if turning_on {
-                    state.announced_targets.clear();
-                }
-                let newly_visible = reconcile_target_descendants(
-                    infos,
-                    state.ctx_id,
-                    state.visible_targets,
-                    state.created_targets,
-                    state.created_ancestors,
-                );
-                for info in infos {
-                    if let Some(tid) = info.get("targetId").and_then(Value::as_str)
-                        && state.visible_targets.contains(tid)
-                        && state.announced_targets.insert(tid.to_owned())
-                    {
-                        let evt = json!({
-                            "method": "Target.targetCreated",
-                            "params": { "targetInfo": info },
-                        });
-                        send_ws_json(ws_tx, &evt).await?;
+            if discover {
+                match driver
+                    .send_raw_cdp(
+                        RawCdpTarget::Browser,
+                        "Target.getTargets".to_owned(),
+                        json!({}),
+                        &call,
+                    )
+                    .await
+                {
+                    Ok(answer) => {
+                        if let Some(infos) = answer.get("targetInfos").and_then(Value::as_array) {
+                            if turning_on {
+                                state.announced_targets.clear();
+                            }
+                            let newly_visible = reconcile_target_descendants(
+                                infos,
+                                state.ctx_id,
+                                state.visible_targets,
+                                state.created_targets,
+                                state.created_ancestors,
+                            );
+                            for info in infos {
+                                if let Some(tid) = info.get("targetId").and_then(Value::as_str)
+                                    && state.visible_targets.contains(tid)
+                                    && state.announced_targets.insert(tid.to_owned())
+                                {
+                                    let evt = json!({
+                                        "method": "Target.targetCreated",
+                                        "params": { "targetInfo": info },
+                                    });
+                                    send_ws_json(ws_tx, &evt).await?;
+                                }
+                            }
+                            if let Some(error) = notify_reconciled_targets(
+                                driver,
+                                page,
+                                &newly_visible,
+                                state,
+                                ws_tx,
+                            )
+                            .await?
+                            {
+                                return Ok(TargetCommandAction::DriverError(error));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if page.lease().is_some_and(|l| l.check().is_err()) {
+                            return Ok(TargetCommandAction::DriverError(error));
+                        }
+                        tracing::debug!(
+                            %error,
+                            "Target.getTargets failed while enabling Target.setDiscoverTargets"
+                        );
                     }
                 }
-                notify_reconciled_targets(driver, page, &newly_visible, state, ws_tx).await?;
+            } else {
+                state.announced_targets.clear();
             }
             send_ws_result(ws_tx, id, session_id, json!({})).await?;
             Ok(TargetCommandAction::Done)
         }
         "Target.setAutoAttach" => {
-            if let Some(sid) = session_id {
-                // On an already-verified visible target's session, record auto-attach
-                // so teardown disables it and releases any paused child targets.
-                state.tracker.note_session_auto_attach(sid, &params);
-                forward_raw(driver, ws_tx, id, session_id, method, params).await?;
-                return Ok(TargetCommandAction::Done);
-            }
             let enable = params
                 .get("autoAttach")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if let Some(sid) = session_id {
+                // Record auto-attach on dispatch when enabling so teardown
+                // still disables it on mid-flight cancel, and clear it only
+                // after Chrome confirms `autoAttach: false` with `Ok`.
+                if enable {
+                    state.tracker.set_session_auto_attach(sid, true);
+                }
+                let action = forward_raw(driver, ws_tx, id, session_id, method, params).await?;
+                if !enable && matches!(action, TargetCommandAction::Done) {
+                    state.tracker.set_session_auto_attach(sid, false);
+                }
+                return Ok(action);
+            }
             *state.auto_attach_browser = enable;
             if enable {
                 let already_attached: BTreeSet<String> =
@@ -2899,7 +3101,7 @@ where
                     .cloned()
                     .collect();
                 for tid in to_attach {
-                    attach_visible_target(
+                    if let Some(error) = attach_visible_target(
                         driver,
                         page,
                         &tid,
@@ -2908,7 +3110,10 @@ where
                         state.connection_stop,
                         ws_tx,
                     )
-                    .await?;
+                    .await?
+                    {
+                        return Ok(TargetCommandAction::DriverError(error));
+                    }
                 }
             }
             send_ws_result(ws_tx, id, session_id, json!({})).await?;
@@ -2978,7 +3183,7 @@ where
                     }
                     send_ws_result(ws_tx, id, session_id, result).await?;
                 }
-                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await?,
+                Err(error) => return Ok(TargetCommandAction::DriverError(error)),
             }
             Ok(TargetCommandAction::Done)
         }
@@ -3011,8 +3216,7 @@ where
                 .await?;
                 return Ok(TargetCommandAction::Done);
             }
-            forward_raw(driver, ws_tx, id, session_id, method, params).await?;
-            Ok(TargetCommandAction::Done)
+            forward_raw(driver, ws_tx, id, session_id, method, params).await
         }
         _ => {
             record_refused(page, page_id, method, "target command refused").await;
@@ -3029,6 +3233,8 @@ where
 }
 
 /// Attaches the library to a visible target and emits `Target.attachedToTarget`.
+/// Returns `Ok(Some(error))` when a driver command fails after the page's lease
+/// ended so callers surface `attach_ended` instead of silently replying `Ok({})`.
 async fn attach_visible_target<S>(
     driver: &PageDriver,
     page: &OpenPage,
@@ -3037,15 +3243,17 @@ async fn attach_visible_target<S>(
     event_tx: &mpsc::Sender<SessionEventMsg>,
     connection_stop: &CancellationToken,
     ws_tx: &mut S,
-) -> Result<(), ()>
+) -> Result<Option<CallError>, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     let call = Call::Action {
         operation: "page.lend",
     };
-    let Ok(sid) = driver.attach_lent_target(target_id, &call).await else {
-        return Ok(());
+    let sid = match driver.attach_lent_target(target_id, &call).await {
+        Ok(sid) => sid,
+        Err(error) if page.lease().is_some_and(|l| l.check().is_err()) => return Ok(Some(error)),
+        Err(_) => return Ok(None),
     };
     tracker.insert_top_level(sid.clone(), target_id.to_owned());
     spawn_session_forwarder(
@@ -3055,7 +3263,7 @@ where
         event_tx.clone(),
         connection_stop.clone(),
     );
-    let target_info = driver
+    let target_info = match driver
         .send_raw_cdp(
             RawCdpTarget::Browser,
             "Target.getTargetInfo".to_owned(),
@@ -3063,9 +3271,14 @@ where
             &call,
         )
         .await
-        .ok()
-        .and_then(|v| v.get("targetInfo").cloned())
-        .unwrap_or_else(|| json!({ "targetId": target_id, "type": "page", "attached": true }));
+    {
+        Ok(v) => v
+            .get("targetInfo")
+            .cloned()
+            .unwrap_or_else(|| json!({ "targetId": target_id, "type": "page", "attached": true })),
+        Err(error) if page.lease().is_some_and(|l| l.check().is_err()) => return Ok(Some(error)),
+        Err(_) => json!({ "targetId": target_id, "type": "page", "attached": true }),
+    };
 
     let evt = json!({
         "method": "Target.attachedToTarget",
@@ -3075,7 +3288,8 @@ where
             "waitingForDebugger": false,
         },
     });
-    send_ws_json(ws_tx, &evt).await
+    send_ws_json(ws_tx, &evt).await?;
+    Ok(None)
 }
 
 /// Announces and auto-attaches targets that newly entered `visible_targets` via
@@ -3087,7 +3301,7 @@ async fn notify_reconciled_targets<S>(
     newly_visible: &[Value],
     state: &mut TargetHandlerState<'_>,
     ws_tx: &mut S,
-) -> Result<(), ()>
+) -> Result<Option<CallError>, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -3102,8 +3316,9 @@ where
             });
             send_ws_json(ws_tx, &evt).await?;
         }
-        if *state.auto_attach_browser && !state.tracker.has_target(tid) {
-            attach_visible_target(
+        if *state.auto_attach_browser
+            && !state.tracker.has_target(tid)
+            && let Some(error) = attach_visible_target(
                 driver,
                 page,
                 tid,
@@ -3112,10 +3327,12 @@ where
                 state.connection_stop,
                 ws_tx,
             )
-            .await?;
+            .await?
+        {
+            return Ok(Some(error));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Filters browser-level `Target.*` events to the endpoint's visible target tree.
@@ -3139,17 +3356,17 @@ async fn handle_browser_event<S>(
     event_tx: &mpsc::Sender<SessionEventMsg>,
     connection_stop: &CancellationToken,
     ws_tx: &mut S,
-) -> Result<(), ()>
+) -> Result<Option<CallError>, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     match method {
         "Target.targetCreated" | "Target.attachedToTarget" => {
             let Some(info) = params.get("targetInfo") else {
-                return Ok(());
+                return Ok(None);
             };
             let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
-                return Ok(());
+                return Ok(None);
             };
             if track_discovered_target(
                 info,
@@ -3171,8 +3388,9 @@ where
                     });
                     send_ws_json(ws_tx, &evt).await?;
                 }
-                if auto_attach_browser && !tracker.has_target(tid) {
-                    attach_visible_target(
+                if auto_attach_browser
+                    && !tracker.has_target(tid)
+                    && let Some(error) = attach_visible_target(
                         driver,
                         page,
                         tid,
@@ -3181,7 +3399,9 @@ where
                         connection_stop,
                         ws_tx,
                     )
-                    .await?;
+                    .await?
+                {
+                    return Ok(Some(error));
                 }
             } else if visible_targets.contains(tid)
                 && discover_targets
@@ -3206,7 +3426,7 @@ where
         }
         "Target.targetDestroyed" => {
             let Some(tid) = params.get("targetId").and_then(Value::as_str) else {
-                return Ok(());
+                return Ok(None);
             };
             if visible_targets.remove(tid) {
                 created_targets.remove(tid);
@@ -3224,11 +3444,15 @@ where
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Spawns a task under the page's `TaskOwner` that forwards raw CDP events from
-/// `session_id` to `event_tx` until `stop` cancels or the session ends.
+/// `session_id` to `event_tx` until `stop` cancels or the session ends. On
+/// `stop.cancelled()`, drains up to [`MAX_FORWARDER_DRAIN`] already-buffered
+/// subscription events into `event_tx` before exiting so teardown never drops
+/// `Target.attachedToTarget(waitingForDebugger: true)` events buffered before
+/// `Target.setAutoAttach(false)` completed (ADR 0089; #775).
 fn spawn_session_forwarder(
     driver: &PageDriver,
     page: &OpenPage,
@@ -3242,7 +3466,29 @@ fn spawn_session_forwarder(
         loop {
             let event = tokio::select! {
                 biased;
-                () = stop.cancelled() => break,
+                () = stop.cancelled() => {
+                    let mut drained = 0_usize;
+                    while drained < MAX_FORWARDER_DRAIN {
+                        match subscription.next().now_or_never() {
+                            Some(Some(event)) => {
+                                if event_tx
+                                    .send(SessionEventMsg {
+                                        session_id: session_id.clone(),
+                                        method: event.method.clone(),
+                                        params: event.raw_params(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                drained += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    break;
+                }
                 next = subscription.next() => {
                     let Some(event) = next else {
                         break;
@@ -3301,6 +3547,7 @@ async fn queue_raw_while_leased<S, P>(
     ws_tx: &mut S,
     fence: &mut LoopFence<'_, P>,
     in_flight: &mut InFlightCommands,
+    tracker: &mut SessionTracker,
     cmd: RawCommand<'_>,
 ) -> Result<(), AttachCutReason>
 where
@@ -3319,7 +3566,16 @@ where
             .cut_with_current(ws_tx, in_flight, &cmd.id, cmd.session_id, interrupt)
             .await),
         Ok(Ok(reply)) => {
-            in_flight.push(cmd.id, cmd.session_id.map(str::to_owned), None, reply);
+            let on_reply_clear = cmd
+                .session_id
+                .and_then(|sid| tracker.note_pass_queued(sid, cmd.method));
+            in_flight.push(
+                cmd.id,
+                cmd.session_id.map(str::to_owned),
+                None,
+                on_reply_clear,
+                reply,
+            );
             Ok(())
         }
         Ok(Err(error)) => {
@@ -3342,7 +3598,7 @@ async fn forward_raw<S>(
     session_id: Option<&str>,
     method: &str,
     params: Value,
-) -> Result<(), ()>
+) -> Result<TargetCommandAction, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -3352,8 +3608,11 @@ where
         .send_raw_cdp(target, method.to_owned(), params, &call)
         .await
     {
-        Ok(result) => send_ws_result(ws_tx, id, session_id, result).await,
-        Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+        Ok(result) => {
+            send_ws_result(ws_tx, id, session_id, result).await?;
+            Ok(TargetCommandAction::Done)
+        }
+        Err(error) => Ok(TargetCommandAction::DriverError(error)),
     }
 }
 
@@ -3839,13 +4098,16 @@ mod cleanup_tests {
         tracker.insert_top_level("parent-sid".to_owned(), "lent-1".to_owned());
 
         // Enable Fetch, auto-attach, Debugger, and Runtime on parent.
-        tracker.note_pass_command("parent-sid", "Fetch.enable");
-        tracker.note_session_auto_attach(
-            "parent-sid",
-            &json!({ "autoAttach": true, "waitForDebuggerOnStart": true }),
+        assert_eq!(tracker.note_pass_queued("parent-sid", "Fetch.enable"), None);
+        tracker.set_session_auto_attach("parent-sid", true);
+        assert_eq!(
+            tracker.note_pass_queued("parent-sid", "Debugger.enable"),
+            None
         );
-        tracker.note_pass_command("parent-sid", "Debugger.enable");
-        tracker.note_pass_command("parent-sid", "Runtime.enable");
+        assert_eq!(
+            tracker.note_pass_queued("parent-sid", "Runtime.enable"),
+            None
+        );
         assert!(tracker.fetch_enabled.contains("parent-sid"));
         assert!(tracker.auto_attach_enabled.contains("parent-sid"));
         assert!(tracker.debugger_enabled.contains("parent-sid"));
@@ -3888,8 +4150,12 @@ mod cleanup_tests {
             Some(&live_ids)
         ));
 
-        // Explicit `Runtime.runIfWaitingForDebugger` clears `waiting_for_debugger`.
-        tracker.note_pass_command("worker-sid", "Runtime.runIfWaitingForDebugger");
+        // Queueing `Runtime.runIfWaitingForDebugger` keeps waiting_for_debugger until Ok reply.
+        let (clear_wait, wait_seq) = tracker
+            .note_pass_queued("worker-sid", "Runtime.runIfWaitingForDebugger")
+            .expect("clear token");
+        assert!(tracker.waiting_for_debugger.contains("worker-sid"));
+        tracker.apply_reply_clear("worker-sid", clear_wait, wait_seq);
         assert!(!tracker.waiting_for_debugger.contains("worker-sid"));
 
         // Re-pause another child and verify `Target.detachedFromTarget` clears everything.
@@ -3910,11 +4176,29 @@ mod cleanup_tests {
         assert!(!tracker.child_sessions.contains_key("worker-2"));
         assert!(!tracker.waiting_for_debugger.contains("worker-2"));
 
-        // Explicit disable commands clear their respective sets.
-        tracker.note_pass_command("parent-sid", "Fetch.disable");
-        tracker.note_session_auto_attach("parent-sid", &json!({ "autoAttach": false }));
-        tracker.note_pass_command("parent-sid", "Debugger.disable");
+        // Explicit disable commands clear only after `apply_reply_clear`, and a
+        // pipelined re-enable supersedes an earlier pending disable reply.
+        let (clear_fetch, fetch_seq) = tracker
+            .note_pass_queued("parent-sid", "Fetch.disable")
+            .expect("fetch clear");
+        assert!(tracker.fetch_enabled.contains("parent-sid"));
+        // Pipelined re-enable before disable reply arrives keeps fetch_enabled set.
+        assert_eq!(tracker.note_pass_queued("parent-sid", "Fetch.enable"), None);
+        tracker.apply_reply_clear("parent-sid", clear_fetch, fetch_seq);
+        assert!(tracker.fetch_enabled.contains("parent-sid"));
+        // Subsequent disable confirmed with Ok clears fetch_enabled.
+        let (clear_fetch2, fetch_seq2) = tracker
+            .note_pass_queued("parent-sid", "Fetch.disable")
+            .expect("fetch clear 2");
+        tracker.apply_reply_clear("parent-sid", clear_fetch2, fetch_seq2);
         assert!(!tracker.fetch_enabled.contains("parent-sid"));
+
+        tracker.set_session_auto_attach("parent-sid", false);
+        let (clear_dbg, dbg_seq) = tracker
+            .note_pass_queued("parent-sid", "Debugger.disable")
+            .expect("debugger clear");
+        assert!(tracker.debugger_enabled.contains("parent-sid"));
+        tracker.apply_reply_clear("parent-sid", clear_dbg, dbg_seq);
         assert!(!tracker.auto_attach_enabled.contains("parent-sid"));
         assert!(!tracker.debugger_enabled.contains("parent-sid"));
     }

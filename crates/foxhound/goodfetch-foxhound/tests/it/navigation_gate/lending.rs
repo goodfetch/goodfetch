@@ -1718,3 +1718,141 @@ fn lease_cut_during_create_target_url_permit_wait_closes_created_tab_without_lea
         "before={pages_before:?} during={pages_during_wait:?} after={pages_after_cut:?} close_targets={close_targets} cleanup_failures={cleanup_failures:?}"
     );
 }
+
+/// When a lent library intercepts a gated main-frame navigation via its own
+/// `Fetch.enable` + `Fetch.fulfillRequest` (LIFO before engine `Fetch`, zero
+/// network bytes sent), Chromium reports a local response with no network
+/// transport (`connectionId == 0`, no peer IP/port); `from_the_network` treats
+/// it as non-network so zero false-positive `page.ungated_request` entries are
+/// recorded in `trace/requests.jsonl` (ADRs 0047, 0089; #775).
+///
+/// Covers: `story:5-113`, `operation:page.lend`, `operation:run.new_page`
+#[test]
+fn lent_library_fetch_fulfill_on_gated_navigation_records_zero_ungated_requests() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let more = json!({
+        "fetch": { "tier": "http" },
+        "site_preferences": { "respect_robots_txt": false },
+        "crawl": { "handler": { "concurrency": 1 } },
+    });
+
+    let seed = proving_ground.url(HISTORY, "/");
+    let mocked_url = proving_ground.url(CATALOG_HOST, "/catalog/mocked-local");
+    let mut observed_title = String::new();
+
+    let report = crawl_with(
+        &mut engine,
+        "lend-local-fetch-fulfill",
+        &[json!({ "url": seed, "label": "page" })],
+        &settings(&proving_ground, &more),
+        &mut |inside, handle| {
+            let (page_id, _sid) = new_page_and_session(inside, handle);
+            let (_eid, ws_url, auth) = lend_page(inside, &page_id);
+            let mut ws = CdpWs::connect(&ws_url, &auth).expect("lent WS connects");
+            let mut next_id = 1_u64;
+            let (_tid, cdp_sid) = attach_lent_page(&mut ws, &mut next_id);
+
+            let (fe, _) = ws.call(
+                next_id,
+                Some(&cdp_sid),
+                "Fetch.enable",
+                &json!({
+                    "patterns": [{ "urlPattern": "*catalog/mocked-local*", "requestStage": "Request" }],
+                }),
+            );
+            next_id += 1;
+            assert!(fe.get("result").is_some(), "Fetch.enable failed: {fe}");
+
+            let nav_id = next_id;
+            next_id += 1;
+            ws.send_cmd(
+                nav_id,
+                Some(&cdp_sid),
+                "Page.navigate",
+                &json!({ "url": mocked_url }),
+            );
+
+            // Wait for the library's `Fetch.requestPaused`, fulfill locally with HTML,
+            // and wait for `Page.navigate` to finish committing.
+            let mut fulfilled = false;
+            let mut nav_done = false;
+            let mut fulfill_id = 0_u64;
+            let body_b64 = "PGh0bWw+PGhlYWQ+PHRpdGxlPk1vY2tlZExvY2FsPC90aXRsZT48L2hlYWQ+PGJvZHk+b2s8L2JvZHk+PC9odG1sPg==";
+            while !(fulfilled && nav_done) {
+                let (opcode, payload) =
+                    ws.read_frame().expect("ws stayed open during mock fulfill");
+                if opcode != 0x1 {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_slice(&payload).unwrap();
+                if parsed["method"] == "Fetch.requestPaused"
+                    && parsed["params"]["request"]["url"] == json!(mocked_url)
+                {
+                    let req_id = parsed["params"]["requestId"].as_str().unwrap().to_owned();
+                    fulfill_id = next_id;
+                    next_id += 1;
+                    ws.send_cmd(
+                        fulfill_id,
+                        Some(&cdp_sid),
+                        "Fetch.fulfillRequest",
+                        &json!({
+                            "requestId": req_id,
+                            "responseCode": 200,
+                            "responseHeaders": [{ "name": "content-type", "value": "text/html" }],
+                            "body": body_b64,
+                        }),
+                    );
+                } else if fulfill_id != 0 && parsed.get("id") == Some(&json!(fulfill_id)) {
+                    assert!(
+                        parsed.get("result").is_some(),
+                        "fulfillRequest failed: {parsed}"
+                    );
+                    fulfilled = true;
+                } else if parsed.get("id") == Some(&json!(nav_id)) {
+                    assert!(
+                        parsed["result"]["errorText"].is_null(),
+                        "mocked Page.navigate failed: {parsed}"
+                    );
+                    nav_done = true;
+                }
+            }
+
+            let eval_id = next_id;
+            next_id += 1;
+            let (eval, _) = ws.call(
+                eval_id,
+                Some(&cdp_sid),
+                "Runtime.evaluate",
+                &json!({ "expression": "document.title", "returnByValue": true }),
+            );
+            observed_title = eval["result"]["result"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+
+            let (closed, _) = ws.call(next_id, None, "Browser.close", &json!({}));
+            assert!(closed.get("result").is_some(), "{closed}");
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let ungated: Vec<Value> =
+        read_trace_lines(&env, "lend-local-fetch-fulfill", RUN_TRACE_REQUESTS)
+            .into_iter()
+            .filter(|entry| entry["event"] == "page.ungated_request")
+            .collect();
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            observed_title.as_str(),
+            requested(&proving_ground, CATALOG_HOST, "/catalog/mocked-local"),
+            ungated.len(),
+        ),
+        (&json!("finished"), "MockedLocal", 0, 0),
+        "local Fetch.fulfillRequest must not record false-positive page.ungated_request: {ungated:?}"
+    );
+}

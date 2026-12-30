@@ -183,6 +183,12 @@ const MT_OPEN_RELAYED_SESSION_RACE: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const MT_THREE_WAY_OPEN_RELAYED_SESSION_RACE: Operation = Operation {
+    name: "test.mt_three_way_open_relayed_session_race",
+    description: "Verifies a healthy 3rd concurrent joiner succeeds when two sequential openers cancel or fail on multi-threaded Tokio.",
+    ..STOPPED_OPEN
+};
+
 const CLOSE_STOPPED_RELAYED_ZERO_ZOMBIES: Operation = Operation {
     name: "test.close_stopped_relayed_zero_zombies",
     description: "Verifies close_if_borrowed_stopped leaves sibling-backed Sessions open and leaves zero zombie Sessions in entries.sessions across repeated cancel cycles.",
@@ -916,6 +922,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &MT_OPEN_RELAYED_SESSION_RACE,
                     mt_open_relayed_session_race,
+                ))
+                .with_handler(Handler::new(
+                    &MT_THREE_WAY_OPEN_RELAYED_SESSION_RACE,
+                    mt_three_way_open_relayed_session_race,
                 ))
                 .with_handler(Handler::new(
                     &CLOSE_STOPPED_RELAYED_ZERO_ZOMBIES,
@@ -3526,6 +3536,216 @@ fn multi_thread_open_relayed_session_drop_and_error_always_unblock_joiner() {
         reply["result"]["err_fails"],
         json!(0),
         "joiner must never spuriously fail on opener error: {reply}"
+    );
+    assert_eq!(
+        reply["result"]["leaked"],
+        json!(0),
+        "no relayed Session should leak: {reply}"
+    );
+}
+
+async fn spawn_stalled_relayed_browser(
+    browser_run: &Arc<BrowserRun>,
+) -> Result<
+    (
+        Arc<crate::cdp::driver::BorrowedBrowser>,
+        crate::cdp::borrowed::RelayedOutgoing,
+        crate::cdp::borrowed::RelayedIncoming,
+    ),
+    CallError,
+> {
+    let owner = browser_run.identity.owner().child();
+    let on = browser_run.identity.starting_on(&owner);
+    let (conn, out, incoming) =
+        crate::cdp::borrowed::connect_relayed((browser_run, &on), "client_browser").await?;
+    let browser = Arc::new(crate::cdp::driver::BorrowedBrowser::new(
+        Arc::clone(browser_run),
+        crate::cdp::driver::BorrowedSource::Relayed {
+            owner,
+            connection: conn,
+            label: "client_browser".to_owned(),
+        },
+    ));
+    Ok((browser, out, incoming))
+}
+
+async fn mt_three_way_open_relayed_session_race(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run"].as_str().unwrap()).unwrap();
+    let rounds = usize::try_from(params["rounds"].as_u64().unwrap_or(80)).unwrap_or(80);
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser_run = browser_run(&run, &context);
+    sessions.reach(&browser_run, &context).await?;
+
+    let mut joiner3_fails = 0usize;
+    let mut t2_won_s2 = 0usize;
+    let mut sample_err: Option<String> = None;
+
+    for round in 0..rounds {
+        let ctx_id = format!("CTX-MT-3WAY-{round}");
+        let (browser_1, out_1, in_1) = spawn_stalled_relayed_browser(&browser_run).await?;
+        let (browser_2, out_2, in_2) = spawn_stalled_relayed_browser(&browser_run).await?;
+        let browser_3 = spawn_fake_relayed_browser(&browser_run).await?;
+
+        // Opener 1 registers S1 (`Opening`) and stalls on `Browser.getVersion`.
+        let t1 = {
+            let sessions = sessions.clone();
+            let run_id = run_id.clone();
+            let browser_1 = Arc::clone(&browser_1);
+            let ctx_id = ctx_id.clone();
+            let context = context.clone();
+            tokio::spawn(async move {
+                sessions
+                    .open_relayed_session(&run_id, browser_1, ctx_id, true, &context)
+                    .await
+            })
+        };
+        let s1_id = loop {
+            if let Some((sid, _)) = sessions.index.borrowed_context_session(&run_id, &ctx_id) {
+                break sid;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        // Both stalled `t2` and healthy `t3` park on `S1.life.call().await`.
+        let t2 = {
+            let sessions = sessions.clone();
+            let run_id = run_id.clone();
+            let browser_2 = Arc::clone(&browser_2);
+            let ctx_id = ctx_id.clone();
+            let context = context.clone();
+            tokio::spawn(async move {
+                sessions
+                    .open_relayed_session(&run_id, browser_2, ctx_id, true, &context)
+                    .await
+            })
+        };
+        let t3 = {
+            let sessions = sessions.clone();
+            let run_id = run_id.clone();
+            let browser_3 = Arc::clone(&browser_3);
+            let ctx_id = ctx_id.clone();
+            let context = context.clone();
+            tokio::spawn(async move {
+                sessions
+                    .open_relayed_session(&run_id, browser_3, ctx_id, true, &context)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_micros(200)).await;
+
+        // Fail/abort opener 1 (`S1`).
+        if round % 2 == 0 {
+            t1.abort();
+            let _ = t1.await;
+            drop((out_1, in_1));
+        } else {
+            drop((out_1, in_1));
+            let res = t1.await.expect("t1 did not panic");
+            assert!(res.is_err(), "round {round}: closed relay must fail t1");
+        }
+
+        // Wait until either `t3` won and finished, or `t2` registered `S2` (`!= S1`).
+        let mut s2_opened_by_t2 = false;
+        for _ in 0..5_000 {
+            if t3.is_finished() {
+                break;
+            }
+            if let Some((sid, open)) = sessions.index.borrowed_context_session(&run_id, &ctx_id)
+                && sid != s1_id
+                && open.life.state() == super::SessionState::Opening
+            {
+                s2_opened_by_t2 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_micros(100)).await;
+        }
+        if s2_opened_by_t2 {
+            t2_won_s2 += 1;
+            // Give `t3` a brief beat to park on `S2.life.call().await`.
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+
+        // Now fail/abort opener 2 (`S2` if it won, or its join if `t3` won).
+        if (round / 2) % 2 == 0 {
+            t2.abort();
+            let _ = t2.await;
+            drop((out_2, in_2));
+        } else {
+            drop((out_2, in_2));
+            let _ = t2.await;
+        }
+
+        match tokio::time::timeout(Duration::from_secs(5), t3)
+            .await
+            .expect("round: healthy 3rd joiner must not hang")
+            .expect("t3 did not panic")
+        {
+            Ok(joined_id) => {
+                // Verify the returned Session is genuinely live (not sealed/closed).
+                let is_open = sessions
+                    .index
+                    .session(&joined_id)
+                    .is_some_and(|open| open.life.state() == super::SessionState::Open);
+                if !is_open {
+                    joiner3_fails += 1;
+                    if sample_err.is_none() {
+                        sample_err =
+                            Some(format!("round {round}: returned non-Open {joined_id:?}"));
+                    }
+                }
+                sessions.release_relayed_browser(&joined_id, &browser_2);
+                sessions.release_relayed_browser(&joined_id, &browser_3);
+                sessions.close_if_borrowed_stopped(&joined_id).await;
+            }
+            Err(error) => {
+                joiner3_fails += 1;
+                if sample_err.is_none() {
+                    sample_err = Some(format!(
+                        "round {round}: {}: {}",
+                        error.code(),
+                        error.message()
+                    ));
+                }
+            }
+        }
+
+        browser_1.stop().await;
+        browser_2.stop().await;
+        browser_3.stop().await;
+    }
+
+    let leaked = sessions.index.sessions_of(&run_id).len();
+    let_go(&run).await;
+    Ok(json!({
+        "joiner3_fails": joiner3_fails,
+        "t2_won_s2": t2_won_s2,
+        "leaked": leaked,
+        "sample_err": sample_err,
+    }))
+}
+
+/// Multi-threaded Tokio regression for #1329 R4 blocker 2: replacing the
+/// single-shot `retried: bool` with retry-while-removed across distinct
+/// `SessionId`s guarantees a healthy 3rd concurrent joiner never fails with
+/// spurious `call_cancelled` when two sequential openers cancel or fail.
+///
+/// Covers: `story:5-70`
+#[test]
+fn multi_thread_three_way_open_relayed_session_survives_two_sequential_opener_failures() {
+    let env = TestEnv::new();
+    let reply = call_multi_thread(
+        &env,
+        "test.mt_three_way_open_relayed_session_race",
+        json!({ "run": "mt-relayed-open-3way", "rounds": 80 }),
+    );
+    assert_eq!(
+        reply["result"]["joiner3_fails"],
+        json!(0),
+        "healthy 3rd concurrent joiner must survive two sequential opener failures: {reply}"
     );
     assert_eq!(
         reply["result"]["leaked"],

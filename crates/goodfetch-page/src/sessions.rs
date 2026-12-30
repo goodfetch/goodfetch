@@ -564,6 +564,14 @@ impl Session {
     }
 }
 
+/// Outcome of trying to join an existing relayed borrowed Session in
+/// [`Sessions::open_relayed_session`].
+enum JoinRelayedAttempt {
+    Joined(SessionId),
+    Retry(SessionId),
+    Failed(CallError),
+}
+
 /// Inputs for resolving open-time identity metadata shared across
 /// `new_session` and `open_held_with_settings`.
 #[derive(Clone, Copy)]
@@ -3170,36 +3178,33 @@ impl Sessions {
         }
         self.reach(&run, context).await?;
 
-        let mut retried = false;
+        let mut last_abandoned: Option<SessionId> = None;
         let (session, open) = loop {
+            if context.is_cancelled() {
+                return Err(cancelled(CancelledBy::Client, ClosedValue::Session));
+            }
             if let Some((session_id, open)) = self
                 .index
                 .borrowed_context_session(run.identity.id(), &browser_context_id)
                 && !open.seat.is_borrowed_stopped()
             {
-                match open.life.call().await {
-                    Ok(()) if !open.seat.is_borrowed_stopped() => {
-                        open.seat.add_relayed_browser(browser);
-                        return Ok(session_id);
+                match self
+                    .try_join_relayed_session(
+                        session_id,
+                        open,
+                        &browser,
+                        &run.identity,
+                        context,
+                        last_abandoned.as_ref(),
+                    )
+                    .await
+                {
+                    JoinRelayedAttempt::Joined(id) => return Ok(id),
+                    JoinRelayedAttempt::Retry(abandoned) => {
+                        last_abandoned = Some(abandoned);
+                        continue;
                     }
-                    Ok(()) => {
-                        if !retried {
-                            retried = true;
-                            continue;
-                        }
-                    }
-                    Err(error) => {
-                        let removed = self
-                            .index
-                            .session(&session_id)
-                            .as_ref()
-                            .is_none_or(|cur| !Arc::ptr_eq(cur, &open));
-                        if removed && !retried {
-                            retried = true;
-                            continue;
-                        }
-                        return Err(error);
-                    }
+                    JoinRelayedAttempt::Failed(error) => return Err(error),
                 }
             }
 
@@ -3297,31 +3302,23 @@ impl Sessions {
                     })
                 },
             )? {
-                RelayedOpen::Existing(id, open) => match open.life.call().await {
-                    Ok(()) if !open.seat.is_borrowed_stopped() => {
-                        open.seat.add_relayed_browser(browser);
-                        return Ok(id);
+                RelayedOpen::Existing(id, open) => {
+                    match self
+                        .try_join_relayed_session(
+                            id,
+                            open,
+                            &browser,
+                            &run.identity,
+                            context,
+                            last_abandoned.as_ref(),
+                        )
+                        .await
+                    {
+                        JoinRelayedAttempt::Joined(id) => return Ok(id),
+                        JoinRelayedAttempt::Retry(abandoned) => last_abandoned = Some(abandoned),
+                        JoinRelayedAttempt::Failed(error) => return Err(error),
                     }
-                    Ok(()) => {
-                        if !retried {
-                            retried = true;
-                            continue;
-                        }
-                        return Err(session_closed(&id));
-                    }
-                    Err(error) => {
-                        let removed = self
-                            .index
-                            .session(&id)
-                            .as_ref()
-                            .is_none_or(|cur| !Arc::ptr_eq(cur, &open));
-                        if removed && !retried {
-                            retried = true;
-                            continue;
-                        }
-                        return Err(error);
-                    }
-                },
+                }
                 RelayedOpen::Opened(session, open) => break (session, open),
             }
         };
@@ -3353,6 +3350,47 @@ impl Sessions {
         }
         opening_guard.disarm();
         Ok(session)
+    }
+
+    /// Attempts to join an existing relayed Session for the same browser
+    /// context, atomically attaching `browser` via `try_add_relayed_browser`
+    /// once `open.life` settles. Retries whenever the target Session was
+    /// abandoned/removed or stopped on a distinct `SessionId`, stopping if the
+    /// call or Run was cancelled or the same `SessionId` repeats.
+    async fn try_join_relayed_session(
+        &self,
+        session_id: SessionId,
+        open: Arc<Session>,
+        browser: &Arc<crate::cdp::driver::BorrowedBrowser>,
+        run: &RunIdentity,
+        context: &CallContext,
+        last_abandoned: Option<&SessionId>,
+    ) -> JoinRelayedAttempt {
+        let can_retry = || {
+            !context.is_cancelled()
+                && !run.owner().is_cancelled()
+                && last_abandoned != Some(&session_id)
+        };
+        match open.life.call().await {
+            Ok(()) if open.seat.try_add_relayed_browser(browser) => {
+                JoinRelayedAttempt::Joined(session_id)
+            }
+            Ok(()) if can_retry() => JoinRelayedAttempt::Retry(session_id),
+            Ok(()) => JoinRelayedAttempt::Failed(session_closed(&session_id)),
+            Err(error) => {
+                let gone = open.seat.is_borrowed_stopped()
+                    || self
+                        .index
+                        .session(&session_id)
+                        .as_ref()
+                        .is_none_or(|cur| !Arc::ptr_eq(cur, &open));
+                if gone && can_retry() {
+                    JoinRelayedAttempt::Retry(session_id)
+                } else {
+                    JoinRelayedAttempt::Failed(error)
+                }
+            }
+        }
     }
 
     /// Claims a relayed browser (identified by its browser-wide default context

@@ -107,6 +107,23 @@ struct SetupBorrow {
     browser_registration: RelayedBrowserRegistration,
 }
 
+/// Live Run, external-driver guard, and wired CDP relay ready for
+/// `Pages::setup_borrow`, or an early `BorrowEnded` if `$/cancel` or Run end
+/// arrived before setup began.
+enum PreparedBorrow {
+    Ready(Box<BorrowRelay>),
+    Ended(BorrowEnded),
+}
+
+struct BorrowRelay {
+    run: Arc<crate::browser_run::BrowserRun>,
+    run_ended: tokio_util::sync::CancellationToken,
+    relay_ended: tokio_util::sync::CancellationToken,
+    borrowed_browser: Arc<BorrowedBrowser>,
+    call_id: goodfetch_protocol::jsonrpc::RequestId,
+    _external_driver: goodfetch_engine::runs::ExternalDriverGuard,
+}
+
 /// Registers the `run.borrow` handler.
 pub(super) fn with_borrow_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
     let borrowing = pages.clone();
@@ -119,40 +136,91 @@ pub(super) fn with_borrow_handlers(contribution: Contribution, pages: &Pages) ->
             },
         )
         .streaming()
-        .taking_input(BORROW_FRAME, BORROW_INPUT_ROOM),
+        .taking_input(BORROW_FRAME, BORROW_INPUT_ROOM)
+        .settling_cancellation(),
     )
 }
 
 impl Pages {
-    /// Relays a Chromium-family browser over the SDK's JSON-RPC connection for
-    /// `params.run_id` under credits until `$/cancel`, browser retirement, or
-    /// Run end (ADRs 0056, 0078, 0089).
-    async fn borrow(
+    /// Validates `params`, checks approval, activates the external-driver
+    /// send window, and wires the credit-controlled CDP relay while observing
+    /// `context.cancelled()` and Run end at every pre-setup `.await`.
+    async fn prepare_borrow_relay(
         &self,
-        params: RunBorrowParams,
-        context: CallContext,
-    ) -> Result<BorrowEnded, CallError> {
+        params: &RunBorrowParams,
+        context: &CallContext,
+    ) -> Result<PreparedBorrow, CallError> {
         check_borrow_browser(params.browser.as_deref())?;
+        if context.is_cancelled() {
+            return Ok(PreparedBorrow::Ended(BorrowEnded {
+                reason: "cancelled".to_owned(),
+            }));
+        }
 
-        let run = self.sessions.live_run(&params.run_id, &context).await?;
+        let run = tokio::select! {
+            biased;
+            () = context.cancelled() => {
+                return Ok(PreparedBorrow::Ended(BorrowEnded {
+                    reason: "cancelled".to_owned(),
+                }));
+            }
+            res = self.sessions.live_run(&params.run_id, context) => res?,
+        };
         validate_borrow_run(&run)?;
-        self.approve_borrow(&run, &context).await?;
+        let run_ended = run.identity.owner().child_token();
+
+        tokio::select! {
+            biased;
+            () = context.cancelled() => {
+                return Ok(PreparedBorrow::Ended(BorrowEnded {
+                    reason: end_reason(&run_ended, true).to_owned(),
+                }));
+            }
+            () = run_ended.cancelled() => {
+                return Ok(PreparedBorrow::Ended(BorrowEnded {
+                    reason: "run_ended".to_owned(),
+                }));
+            }
+            res = self.approve_borrow(&run, context) => res?,
+        }
         // Effect window counts bodies as sent from the start of run.borrow and
         // for any Effect opened while borrowed (ADR 0106, D35).
-        let _external_driver = run
-            .send_window
-            .begin_external_driver(RUN_BORROW.name)
-            .await?;
+        let external_driver = tokio::select! {
+            biased;
+            () = context.cancelled() => {
+                return Ok(PreparedBorrow::Ended(BorrowEnded {
+                    reason: end_reason(&run_ended, true).to_owned(),
+                }));
+            }
+            () = run_ended.cancelled() => {
+                return Ok(PreparedBorrow::Ended(BorrowEnded {
+                    reason: "run_ended".to_owned(),
+                }));
+            }
+            res = run.send_window.begin_external_driver(RUN_BORROW.name) => res?,
+        };
         let browser_owner = run.identity.owner().child();
         let on = run.identity.starting_on(&browser_owner);
-        let (connection, outgoing, incoming) =
-            connect_relayed((&run, &on), "client_browser").await?;
+        let (connection, outgoing, incoming) = tokio::select! {
+            biased;
+            () = context.cancelled() => {
+                return Ok(PreparedBorrow::Ended(BorrowEnded {
+                    reason: end_reason(&run_ended, true).to_owned(),
+                }));
+            }
+            () = run_ended.cancelled() => {
+                return Ok(PreparedBorrow::Ended(BorrowEnded {
+                    reason: "run_ended".to_owned(),
+                }));
+            }
+            res = connect_relayed((&run, &on), "client_browser") => res?,
+        };
 
         let call_id = context.id();
         // Child of `browser_owner` so Run end immediately cancels both relay
         // pumps and closes the duplex pipe without waiting on `borrow()`.
         let relay_ended = browser_owner.child_token();
-        spawn_relay_pumps(&on, &context, &call_id, &relay_ended, outgoing, incoming);
+        spawn_relay_pumps(&on, context, &call_id, &relay_ended, outgoing, incoming);
 
         let borrowed_browser = Arc::new(BorrowedBrowser::new(
             Arc::clone(&run),
@@ -162,89 +230,130 @@ impl Pages {
                 label: "client_browser".to_owned(),
             },
         ));
+        Ok(PreparedBorrow::Ready(Box::new(BorrowRelay {
+            run,
+            run_ended,
+            relay_ended,
+            borrowed_browser,
+            call_id,
+            _external_driver: external_driver,
+        })))
+    }
 
-        let run_ended = run.identity.owner().child_token();
+    /// Relays a Chromium-family browser over the SDK's JSON-RPC connection for
+    /// `params.run_id` under credits until `$/cancel`, browser retirement, or
+    /// Run end (ADRs 0056, 0078, 0089).
+    async fn borrow(
+        &self,
+        params: RunBorrowParams,
+        context: CallContext,
+    ) -> Result<BorrowEnded, CallError> {
+        let relay = match self.prepare_borrow_relay(&params, &context).await? {
+            PreparedBorrow::Ready(relay) => *relay,
+            PreparedBorrow::Ended(ended) => return Ok(ended),
+        };
+
         let setup_result = tokio::select! {
-            res = self.setup_borrow(&params, &borrowed_browser, &context) => Some(res),
+            res = self.setup_borrow(&params, &relay.borrowed_browser, &context) => Some(res),
             () = context.cancelled() => None,
-            () = relay_ended.cancelled() => None,
-            () = run_ended.cancelled() => None,
+            () = relay.relay_ended.cancelled() => None,
+            () = relay.run_ended.cancelled() => None,
         };
 
         let Some(setup_result) = setup_result else {
-            let reason = end_reason(&run_ended, context.is_cancelled());
-            borrowed_browser.stop().await;
+            let reason = end_reason(&relay.run_ended, context.is_cancelled());
+            relay.borrowed_browser.stop().await;
             return Ok(BorrowEnded {
                 reason: reason.to_owned(),
             });
         };
 
-        let SetupBorrow {
-            session_id,
-            page_id,
-            browser_context_id,
-            browser_claim,
-            browser_registration,
-        } = match setup_result {
+        let setup = match setup_result {
             Ok(ready) => ready,
             Err(error) => {
-                borrowed_browser.stop().await;
+                relay.borrowed_browser.stop().await;
                 return Err(error);
             }
         };
 
-        record_borrow_attached(
-            &context,
-            &run,
-            &session_id,
-            page_id.as_ref(),
-            &browser_context_id,
-        )
-        .await;
-
-        if let Some(pid) = &page_id {
-            self.watch_borrowed_page(pid).await;
-        }
-
-        let ready_sent = context
-            .stream()
-            .notify(
-                BORROW_READY,
-                &BorrowReady {
-                    id: call_id,
-                    session_id: session_id.clone(),
-                    page_id: page_id.clone(),
-                    browser_context_id,
-                },
+        let ready_sent = if context.is_cancelled()
+            || relay.relay_ended.is_cancelled()
+            || relay.run_ended.is_cancelled()
+        {
+            false
+        } else {
+            record_borrow_attached(
+                &context,
+                &relay.run,
+                &setup.session_id,
+                setup.page_id.as_ref(),
+                &setup.browser_context_id,
             )
             .await;
 
-        let reason = if ready_sent {
-            tokio::select! {
-                () = context.cancelled() => end_reason(&run_ended, context.is_cancelled()),
-                () = relay_ended.cancelled() => if run_ended.is_cancelled() { "run_ended" } else { "browser_closed" },
-                () = run_ended.cancelled() => "run_ended",
+            if let Some(pid) = &setup.page_id {
+                self.watch_borrowed_page(pid).await;
             }
-        } else {
-            "browser_closed"
+
+            let ready = BorrowReady {
+                id: relay.call_id.clone(),
+                session_id: setup.session_id.clone(),
+                page_id: setup.page_id.clone(),
+                browser_context_id: setup.browser_context_id.clone(),
+            };
+            tokio::select! {
+                biased;
+                () = context.cancelled() => false,
+                () = relay.relay_ended.cancelled() => false,
+                () = relay.run_ended.cancelled() => false,
+                sent = context.stream().notify(BORROW_READY, &ready) => sent,
+            }
         };
 
-        if reason != "run_ended"
-            && let Some(pid) = &page_id
-        {
-            self.sessions.mark_borrowed_page_closed(pid).await;
-        }
-        browser_registration.release();
-        if reason == "browser_closed" {
-            self.sessions.quit_if_borrowed_stopped(&session_id).await;
-        } else if reason == "cancelled" {
-            self.sessions.close_if_borrowed_stopped(&session_id).await;
-        }
-        borrowed_browser.stop().await;
-        browser_claim.release();
+        let reason = if ready_sent {
+            tokio::select! {
+                () = context.cancelled() => end_reason(&relay.run_ended, context.is_cancelled()),
+                () = relay.relay_ended.cancelled() => if relay.run_ended.is_cancelled() { "run_ended" } else { "browser_closed" },
+                () = relay.run_ended.cancelled() => "run_ended",
+            }
+        } else {
+            end_reason(&relay.run_ended, context.is_cancelled())
+        };
+
+        self.teardown_borrow(reason, &relay, setup).await;
         Ok(BorrowEnded {
             reason: reason.to_owned(),
         })
+    }
+
+    async fn teardown_borrow(&self, reason: &str, relay: &BorrowRelay, setup: SetupBorrow) {
+        if reason != "run_ended"
+            && let Some(pid) = &setup.page_id
+        {
+            self.sessions.mark_borrowed_page_closed(pid).await;
+        }
+        setup.browser_registration.release();
+        let mut browser_stopped = false;
+        if reason == "browser_closed" {
+            self.sessions
+                .quit_if_borrowed_stopped(&setup.session_id)
+                .await;
+        } else if reason == "cancelled" {
+            browser_stopped = self
+                .sessions
+                .close_if_borrowed_stopped_bounded(
+                    &setup.session_id,
+                    &relay.borrowed_browser,
+                    &relay.relay_ended,
+                    relay.run.identity.clock(),
+                    borrowed_close_limit(&relay.run),
+                )
+                .await;
+        }
+        if !browser_stopped {
+            relay.borrowed_browser.stop().await;
+        }
+        setup.browser_claim.release();
     }
 
     async fn approve_borrow(
@@ -417,6 +526,22 @@ fn end_reason(run_ended: &tokio_util::sync::CancellationToken, cancelled: bool) 
     }
 }
 
+/// Bounded deadline for cooperative `$/cancel` teardown of a relayed borrowed
+/// Session (`Target.closeTarget` on Collie-opened tabs), honoring `timeout.close`
+/// capped at [`crate::cdp::driver::BORROWED_CLOSE_TARGET_LIMIT`].
+fn borrowed_close_limit(run: &crate::browser_run::BrowserRun) -> std::time::Duration {
+    let settings = run
+        .identity
+        .settings()
+        .map(goodfetch_engine::settings::RunSettings::resolved);
+    goodfetch_engine::deadline::Deadline::of_resolved(
+        settings,
+        &goodfetch_protocol::settings::TIMEOUT_CLOSE,
+    )
+    .duration()
+    .min(crate::cdp::driver::BORROWED_CLOSE_TARGET_LIMIT)
+}
+
 /// Spawns the engine -> client (`$/borrow_command`) and client -> engine
 /// (`$/borrow_frame`) relay pumps under credits on `on`.
 fn spawn_relay_pumps(
@@ -447,15 +572,14 @@ fn spawn_relay_pumps(
             if granted == 0 {
                 break;
             }
-            let sent = stream
-                .notify(
-                    BORROW_COMMAND,
-                    &BorrowCommandToClient {
-                        id: out_id.clone(),
-                        frame,
-                    },
-                )
-                .await;
+            let command = BorrowCommandToClient {
+                id: out_id.clone(),
+                frame,
+            };
+            let sent = tokio::select! {
+                () = out_ended.cancelled() => break,
+                sent = stream.notify(BORROW_COMMAND, &command) => sent,
+            };
             if !sent {
                 break;
             }
@@ -469,16 +593,15 @@ fn spawn_relay_pumps(
     on.spawn(async move {
         let input = in_context.input();
         let initial = u32::try_from(BORROW_INPUT_ROOM).unwrap_or(64);
-        if !input
-            .notify(
-                CREDIT,
-                &CreditParams {
-                    id: in_id.clone(),
-                    credits: initial,
-                },
-            )
-            .await
-        {
+        let initial_credit = CreditParams {
+            id: in_id.clone(),
+            credits: initial,
+        };
+        let initial_sent = tokio::select! {
+            () = in_ended.cancelled() => false,
+            sent = input.notify(CREDIT, &initial_credit) => sent,
+        };
+        if !initial_sent {
             in_ended.cancel();
             return;
         }
@@ -505,16 +628,15 @@ fn spawn_relay_pumps(
                     break;
                 }
             }
-            if !input
-                .notify(
-                    CREDIT,
-                    &CreditParams {
-                        id: in_id.clone(),
-                        credits: 1,
-                    },
-                )
-                .await
-            {
+            let refill_credit = CreditParams {
+                id: in_id.clone(),
+                credits: 1,
+            };
+            let credit_sent = tokio::select! {
+                () = in_ended.cancelled() => break,
+                sent = input.notify(CREDIT, &refill_credit) => sent,
+            };
+            if !credit_sent {
                 break;
             }
         }

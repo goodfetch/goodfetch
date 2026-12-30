@@ -233,7 +233,7 @@ impl Sessions {
             }
             if matches!(loss.at, LostAt::Borrowed { .. })
                 && matches!(loss.lost, Lost::BrowserQuit)
-                && !open.seat.is_borrowed_stopped()
+                && !open.seat.seal_if_borrowed_stopped()
             {
                 continue;
             }
@@ -254,7 +254,7 @@ impl Sessions {
         let Some(open) = self.index.session(session) else {
             return;
         };
-        if !open.seat.is_borrowed_stopped() {
+        if !open.seat.seal_if_borrowed_stopped() {
             return;
         }
         if self.session_lost(&open, 0, &Lost::BrowserQuit).await {
@@ -271,7 +271,7 @@ impl Sessions {
         let Some(open) = self.index.session(session) else {
             return;
         };
-        if !open.seat.is_borrowed_stopped() {
+        if !open.seat.seal_if_borrowed_stopped() {
             return;
         }
         let ended = match open.life.apply(SessionEvent::Close, None) {
@@ -293,6 +293,38 @@ impl Sessions {
             }
             Err(error) => {
                 tracing::error!(%error, "a borrowed Session's close after cancel was refused");
+            }
+        }
+    }
+
+    /// Cleanly closes a relayed borrowed Session when its last active relay
+    /// ended via `$/cancel` while `browser` is still connected so Collie-opened
+    /// tabs receive `Target.closeTarget`, bounded by `relay_ended` and
+    /// `close_limit` on `clock` so an unresponsive client never hangs
+    /// `CancelMode::Settle`. Returns `true` when `browser.stop().await` was
+    /// already called to break an unresponsive or closed relay.
+    pub(crate) async fn close_if_borrowed_stopped_bounded(
+        &self,
+        session: &SessionId,
+        browser: &crate::cdp::driver::BorrowedBrowser,
+        relay_ended: &tokio_util::sync::CancellationToken,
+        clock: goodfetch_engine::clock::Clock,
+        close_limit: std::time::Duration,
+    ) -> bool {
+        let mut closing = std::pin::pin!(self.close_if_borrowed_stopped(session));
+        let deadline = clock.sleep(close_limit);
+        tokio::select! {
+            () = &mut closing => false,
+            () = relay_ended.cancelled() => {
+                browser.stop().await;
+                closing.await;
+                true
+            }
+            () = deadline => {
+                relay_ended.cancel();
+                browser.stop().await;
+                closing.await;
+                true
             }
         }
     }

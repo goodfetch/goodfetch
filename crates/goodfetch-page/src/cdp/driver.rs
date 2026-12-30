@@ -246,6 +246,12 @@ pub(crate) struct ExcludedWait {
 /// browser.
 const UNBOUNDED: Duration = Duration::MAX;
 
+/// Upper bound on sending `Target.closeTarget` to Collie-opened tabs during a
+/// Borrowed browser Session's close (`run.borrow()` `$/cancel` or `cdp_url`),
+/// further capped by the Run's `timeout.close` so an unresponsive client or
+/// browser never hangs `CancelMode::Settle` teardown.
+pub(crate) const BORROWED_CLOSE_TARGET_LIMIT: Duration = Duration::from_secs(2);
+
 /// Whether the browser shows a page the engine opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Visibility {
@@ -2516,7 +2522,7 @@ pub(crate) struct BorrowedBrowser {
     /// `browser_borrowed` on the reached browser (ADR 0056).
     reached_instance_key: std::sync::OnceLock<String>,
     /// Guards at-most-once registration of a pool loss-follower task for this
-    /// Borrowed browser so sibling relays added via `Seat::add_relayed_browser`
+    /// Borrowed browser so sibling relays added via `Seat::try_add_relayed_browser`
     /// and later re-seated in `SeatShared::seated_in` never spawn duplicates.
     followed: std::sync::OnceLock<()>,
 }
@@ -3809,12 +3815,46 @@ impl<B: Connect> SessionDriver<B> {
         if self.browser.uses_default_context() {
             browser.state.emulations.forget(context);
             let opened = std::mem::take(&mut *self.opened.lock());
-            for target_id in opened {
-                if let Err(failure) = browser
-                    .try_send(None, &target::CloseTargetParams { target_id })
-                    .await
-                {
-                    tracing::debug!(%failure, "a page of the Session was gone already");
+            if self.browser.borrowed() {
+                let limit = browser
+                    .deadlines
+                    .close
+                    .duration()
+                    .min(BORROWED_CLOSE_TARGET_LIMIT);
+                let deadline = browser.clock.now() + limit;
+                for target_id in opened {
+                    let remaining = deadline.saturating_duration_since(browser.clock.now());
+                    if remaining.is_zero() {
+                        tracing::debug!(
+                            "borrowed browser close deadline elapsed; skipping remaining Target.closeTarget calls"
+                        );
+                        break;
+                    }
+                    match browser
+                        .try_send_within(None, &target::CloseTargetParams { target_id }, remaining)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(failure @ (Failure::TimedOut { .. } | Failure::Disconnected)) => {
+                            tracing::debug!(
+                                %failure,
+                                "borrowed browser stopped answering Target.closeTarget; ending close"
+                            );
+                            break;
+                        }
+                        Err(failure) => {
+                            tracing::debug!(%failure, "a page of the Session was gone already");
+                        }
+                    }
+                }
+            } else {
+                for target_id in opened {
+                    if let Err(failure) = browser
+                        .try_send(None, &target::CloseTargetParams { target_id })
+                        .await
+                    {
+                        tracing::debug!(%failure, "a page of the Session was gone already");
+                    }
                 }
             }
             return;

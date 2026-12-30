@@ -74,6 +74,7 @@ struct FakeBrowserState {
     cdp: CertifiedFakeCdp,
     attached: BTreeMap<String, String>,
     targets: Vec<String>,
+    created_targets: Vec<String>,
 }
 
 impl FakeCrawlerBrowser {
@@ -131,6 +132,7 @@ impl FakeCrawlerBrowser {
                 cdp,
                 attached: BTreeMap::new(),
                 targets,
+                created_targets: Vec::new(),
             })),
         }
     }
@@ -177,6 +179,11 @@ impl FakeCrawlerBrowser {
         {
             state.attached.insert(tid.to_owned(), sid.to_owned());
         }
+        if method == "Target.createTarget"
+            && let Some(tid) = reply["result"]["targetId"].as_str()
+        {
+            state.created_targets.push(tid.to_owned());
+        }
         reply.to_string()
     }
 
@@ -192,6 +199,23 @@ impl FakeCrawlerBrowser {
             .received()
             .iter()
             .map(|cmd| cmd.method.clone())
+            .collect()
+    }
+
+    async fn last_created_target(&self) -> Option<String> {
+        self.state.lock().await.created_targets.last().cloned()
+    }
+
+    async fn closed_targets(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .await
+            .cdp
+            .received()
+            .iter()
+            .filter(|cmd| cmd.method == "Target.closeTarget")
+            .filter_map(|cmd| cmd.params.get("targetId").and_then(Value::as_str))
+            .map(str::to_owned)
             .collect()
     }
 }
@@ -2075,15 +2099,33 @@ fn cancelling_last_borrowed_page_closes_session_immediately_with_closed() {
                     .await;
                 assert!(extra.get("result").is_some(), "round {round}: {extra}");
                 let extra_page_id = extra["result"]["page_id"].as_str().unwrap().to_owned();
+                let extra_target_id = browser
+                    .last_created_target()
+                    .await
+                    .expect("session.new_page creates a CDP target");
+                assert_ne!(
+                    extra_target_id, target_1,
+                    "round {round}: extra_page_id target must be distinct from borrowed target_1"
+                );
 
                 client.cancel(borrow_id).await;
                 let ended = tokio::time::timeout(Duration::from_secs(5), client.wait_reply(borrow_id))
                     .await
                     .expect("cancelled last borrow must reply promptly");
+                assert_eq!(
+                    ended["result"]["reason"],
+                    json!("cancelled"),
+                    "round {round}: $/cancel must settle cooperatively with BorrowEnded(cancelled), not aborted call_cancelled: {ended}"
+                );
+
+                let closed_targets = browser.closed_targets().await;
                 assert!(
-                    ended.get("result").is_some()
-                        || ended["error"]["data"]["code"] == json!("call_cancelled"),
-                    "round {round}: expected BorrowEnded or call_cancelled: {ended}"
+                    closed_targets.iter().any(|tid| tid == &extra_target_id),
+                    "round {round}: Target.closeTarget must be sent for extra_page_id ({extra_target_id}) during $/cancel teardown: {closed_targets:?}"
+                );
+                assert!(
+                    !closed_targets.iter().any(|tid| tid == &target_1),
+                    "round {round}: Target.closeTarget must NEVER be sent for borrowed target_1 ({target_1}): {closed_targets:?}"
                 );
 
                 // Both `session.cookies` and `session.new_page` must fail
@@ -2132,6 +2174,236 @@ fn cancelling_last_borrowed_page_closes_session_immediately_with_closed() {
         };
         let deps = Dependencies {
             clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+}
+
+/// Regression for #1329 R4 blocker 1 (bounded cooperative `$/cancel` teardown):
+/// under `CancelMode::Settle`, an unresponsive client that sends `$/cancel`
+/// while Collie-opened tabs (`session.new_page`) exist and then (a) stops
+/// answering `$/borrow_command`, (b) drops the relay with `end: true` before
+/// answering `Target.closeTarget`, or (c) withholds `$/credit` must never hang
+/// `run.borrow`: teardown finishes within the bounded `Clock` deadline (or at
+/// once on `relay_ended`), replies `BorrowEnded { reason: "cancelled" }`,
+/// closes the Session (`closed`), and releases the browser claim so another
+/// Run can borrow immediately.
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:session.new_page`, `operation:session.cookies`
+#[test]
+fn cancelling_borrowed_page_with_unresponsive_client_settles_within_deadline_and_closes_session() {
+    const SECOND_RUN: &str = "run_borrow_after_unresponsive_cancel";
+    let home = tempfile::tempdir().unwrap();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            for run_id in [RUN, SECOND_RUN] {
+                let started = client.call("run.start", json!({ "run_id": run_id })).await;
+                assert!(started.get("result").is_some(), "{started}");
+            }
+
+            let browser = FakeCrawlerBrowser::new(1, 0);
+            let target_1 = browser.target(0).await;
+
+            // Case A: client stops answering `$/borrow_command` after `$/cancel`
+            // (never replies to `Target.closeTarget` and never sends `end: true`).
+            let (borrow_a, ready_a) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_a = ready_a["session_id"].as_str().unwrap().to_owned();
+            let extra_a = client
+                .call("session.new_page", json!({ "session_id": session_a }))
+                .await;
+            assert!(extra_a.get("result").is_some(), "case A: {extra_a}");
+
+            // Remove the relay handler so incoming `Target.closeTarget` goes
+            // completely unanswered.
+            client.relays.remove(&borrow_a);
+            client.cancel(borrow_a).await;
+            let ended_a = client.wait_reply(borrow_a).await;
+            assert_eq!(
+                ended_a["result"]["reason"],
+                json!("cancelled"),
+                "case A: unresponsive client cancel must still settle with BorrowEnded(cancelled): {ended_a}"
+            );
+
+            let cookies_a = client
+                .call("session.cookies", json!({ "session_id": session_a }))
+                .await;
+            assert_eq!(
+                cookies_a["error"]["data"]["code"],
+                json!("closed"),
+                "case A: Session must be cleanly closed after deadline teardown: {cookies_a}"
+            );
+
+            // Case B: client sends `$/cancel` and immediately sends `end: true`
+            // without answering `Target.closeTarget` — `relay_ended` must
+            // unblock teardown immediately.
+            let (borrow_b, ready_b) = client
+                .start_borrow(
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            let session_b = ready_b["session_id"].as_str().unwrap().to_owned();
+            let extra_b = client
+                .call("session.new_page", json!({ "session_id": session_b }))
+                .await;
+            assert!(extra_b.get("result").is_some(), "case B: {extra_b}");
+
+            client.relays.remove(&borrow_b);
+            client.cancel(borrow_b).await;
+            client.send_borrow_end(borrow_b).await;
+            let ended_b = client.wait_reply(borrow_b).await;
+            assert_eq!(
+                ended_b["result"]["reason"],
+                json!("cancelled"),
+                "case B: $/cancel + end:true must settle with BorrowEnded(cancelled): {ended_b}"
+            );
+            let cookies_b = client
+                .call("session.cookies", json!({ "session_id": session_b }))
+                .await;
+            assert_eq!(
+                cookies_b["error"]["data"]["code"],
+                json!("closed"),
+                "case B: Session must be cleanly closed: {cookies_b}"
+            );
+
+            // Case C: client has 0 remaining `$/credit` when sending `$/cancel`
+            // while an extra tab is open (so `out_pump` cannot even send
+            // `$/borrow_command` for `Target.closeTarget`).
+            let borrow_c = client
+                .send_request(
+                    "run.borrow",
+                    json!({ "run_id": RUN, "target_id": target_1 }),
+                )
+                .await;
+            client.relays.insert(borrow_c, browser.clone().into());
+            client.auto_credit = false;
+            // Grant 1 credit per command during setup and `session.new_page`
+            // so exactly 0 credits remain when we send `$/cancel`.
+            client.grant_credits(borrow_c, 1).await;
+            let ready_c = loop {
+                let mut buf = String::new();
+                let n = client.reader.read_line(&mut buf).await.unwrap();
+                assert!(n > 0);
+                let msg: Value = serde_json::from_str(&buf).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                    && msg["params"]["id"].as_u64() == Some(borrow_c)
+                {
+                    let frame = msg["params"]["frame"].as_str().unwrap();
+                    let reply = browser.handle_command(frame).await;
+                    client.send_borrow_frame(borrow_c, &reply).await;
+                    client.grant_credits(borrow_c, 1).await;
+                    continue;
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("$/borrow_ready")
+                    && msg["params"]["id"].as_u64() == Some(borrow_c)
+                {
+                    break msg["params"].clone();
+                }
+            };
+            let session_c = ready_c["session_id"].as_str().unwrap().to_owned();
+            // Open an extra tab granting 1 credit per command while it opens,
+            // stopping credit grants once `session.new_page` finishes so the
+            // engine holds 0 credits when `$/cancel` triggers `Target.closeTarget`.
+            let new_page_req = client
+                .send_request("session.new_page", json!({ "session_id": session_c }))
+                .await;
+            let new_page_reply = loop {
+                let mut buf = String::new();
+                let n = client.reader.read_line(&mut buf).await.unwrap();
+                assert!(n > 0);
+                let msg: Value = serde_json::from_str(&buf).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                    && msg["params"]["id"].as_u64() == Some(borrow_c)
+                {
+                    let frame = msg["params"]["frame"].as_str().unwrap();
+                    let reply = browser.handle_command(frame).await;
+                    client.send_borrow_frame(borrow_c, &reply).await;
+                    client.grant_credits(borrow_c, 1).await;
+                    continue;
+                }
+                if msg.get("id").and_then(Value::as_u64) == Some(new_page_req) {
+                    break msg;
+                }
+            };
+            assert!(
+                new_page_reply.get("result").is_some(),
+                "case C: {new_page_reply}"
+            );
+            // Open a second extra tab with 0 auto-credit? Wait: 1 credit was
+            // just granted after the last command, so trigger one more command
+            // (session.cookies) without re-granting to leave 0 credits.
+            let drain_req = client
+                .send_request("session.cookies", json!({ "session_id": session_c }))
+                .await;
+            let drain_reply = loop {
+                let mut buf = String::new();
+                let n = client.reader.read_line(&mut buf).await.unwrap();
+                assert!(n > 0);
+                let msg: Value = serde_json::from_str(&buf).unwrap();
+                if msg.get("method").and_then(Value::as_str) == Some("$/borrow_command")
+                    && msg["params"]["id"].as_u64() == Some(borrow_c)
+                {
+                    let frame = msg["params"]["frame"].as_str().unwrap();
+                    let reply = browser.handle_command(frame).await;
+                    client.send_borrow_frame(borrow_c, &reply).await;
+                    // Deliberately do NOT grant another credit!
+                    continue;
+                }
+                if msg.get("id").and_then(Value::as_u64) == Some(drain_req) {
+                    break msg;
+                }
+            };
+            assert!(drain_reply.get("result").is_some(), "case C drain: {drain_reply}");
+
+            // Now 0 credits remain; remove relay and cancel.
+            client.relays.remove(&borrow_c);
+            client.cancel(borrow_c).await;
+            let ended_c = client.wait_reply(borrow_c).await;
+            assert_eq!(
+                ended_c["result"]["reason"],
+                json!("cancelled"),
+                "case C: 0-credit $/cancel must settle within deadline: {ended_c}"
+            );
+            let cookies_c = client
+                .call("session.cookies", json!({ "session_id": session_c }))
+                .await;
+            assert_eq!(
+                cookies_c["error"]["data"]["code"],
+                json!("closed"),
+                "case C: Session must be cleanly closed: {cookies_c}"
+            );
+
+            // Browser claim must have been released so SECOND_RUN can borrow immediately.
+            client.auto_credit = true;
+            let (other_borrow, other_ready) = client
+                .start_borrow(
+                    json!({ "run_id": SECOND_RUN, "target_id": target_1 }),
+                    browser.clone(),
+                )
+                .await;
+            assert!(other_ready["session_id"].is_string());
+            client.cancel(other_borrow).await;
+            let other_ended = client.wait_reply(other_borrow).await;
+            assert_eq!(other_ended["result"]["reason"], json!("cancelled"));
+
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            let _ = client
+                .call("run.finish", json!({ "run_id": SECOND_RUN }))
+                .await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
             ..dependencies(home.path())
         };
         let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);

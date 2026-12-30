@@ -1351,6 +1351,13 @@ pub(crate) struct Seat {
     shared: Arc<SeatShared>,
 }
 
+/// Active `run.borrow()` relayed browsers sharing a borrowed [`Seat`] and
+/// whether the seat has been sealed for close/quit after its last relay ended.
+struct RelayedBrowsers {
+    active: Vec<Arc<BorrowedBrowser>>,
+    sealed: bool,
+}
+
 struct SeatShared {
     pool: Pool,
     number: u64,
@@ -1369,8 +1376,9 @@ struct SeatShared {
     /// The Borrowed browser it is seated in for good, outside the pool.
     borrowed: Option<Arc<BorrowedBrowser>>,
     /// Active `run.borrow()` relayed browsers sharing this Session's context
-    /// so ending one borrow leaves sibling borrows alive (ADR 0056, D36).
-    relayed_browsers: SyncMutex<Vec<Arc<BorrowedBrowser>>>,
+    /// so ending one borrow leaves sibling borrows alive (ADR 0056, D36),
+    /// paired with a seal bit set atomically when the last relay closes.
+    relayed_browsers: SyncMutex<RelayedBrowsers>,
     /// The specific browser context ID when borrowing via `run.borrow()`,
     /// with whether it is the browser's default context.
     borrowed_context: Option<(String, bool)>,
@@ -1741,7 +1749,10 @@ impl Seat {
             egress,
             emulation,
             borrowed: borrowed_browser.clone(),
-            relayed_browsers: SyncMutex::new(borrowed_browser.into_iter().collect()),
+            relayed_browsers: SyncMutex::new(RelayedBrowsers {
+                active: borrowed_browser.into_iter().collect(),
+                sealed: false,
+            }),
             borrowed_context,
             origins,
             place,
@@ -1845,29 +1856,61 @@ impl Seat {
     }
 
     /// Whether all of this Seat's Borrowed browsers have stopped or lost their
-    /// connection.
+    /// connection, or the seat has already been sealed for close/quit.
     pub(crate) fn is_borrowed_stopped(&self) -> bool {
-        self.shared.borrowed.is_some()
-            && lock(&self.shared.relayed_browsers)
-                .iter()
-                .all(|browser| browser.is_lost())
+        self.shared.borrowed.is_some() && {
+            let relayed = lock(&self.shared.relayed_browsers);
+            relayed.sealed || relayed.active.iter().all(|browser| browser.is_lost())
+        }
     }
 
-    /// Registers an additional `run.borrow()` relayed browser sharing this
-    /// Session's context so ending an earlier borrow does not kill the Session.
-    pub(crate) fn add_relayed_browser(&self, browser: Arc<BorrowedBrowser>) {
-        self.shared.pool.register_borrowed(Arc::clone(&browser));
-        lock(&self.shared.relayed_browsers).push(Arc::clone(&browser));
+    /// Atomically checks whether all active relayed browsers have stopped and,
+    /// if so, seals the seat so no concurrent `open_relayed_session` can join
+    /// it via [`Self::try_add_relayed_browser`] while close/quit proceeds.
+    pub(crate) fn seal_if_borrowed_stopped(&self) -> bool {
+        if self.shared.borrowed.is_none() {
+            return false;
+        }
+        let mut relayed = lock(&self.shared.relayed_browsers);
+        if relayed.sealed || relayed.active.iter().all(|browser| browser.is_lost()) {
+            relayed.sealed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically registers an additional `run.borrow()` relayed browser
+    /// sharing this Session's context if the seat has not stopped or been
+    /// sealed for close. Returns `false` if all prior relays are lost or the
+    /// seat is sealed so the caller retries and opens a fresh Session.
+    pub(crate) fn try_add_relayed_browser(&self, browser: &Arc<BorrowedBrowser>) -> bool {
+        let added = {
+            let mut relayed = lock(&self.shared.relayed_browsers);
+            if relayed.sealed || relayed.active.iter().all(|existing| existing.is_lost()) {
+                false
+            } else {
+                relayed.active.push(Arc::clone(browser));
+                true
+            }
+        };
+        if !added {
+            return false;
+        }
+        self.shared.pool.register_borrowed(Arc::clone(browser));
         if browser.is_connected() {
             self.shared
                 .pool
-                .follow_borrowed(self.shared.number, browser);
+                .follow_borrowed(self.shared.number, Arc::clone(browser));
         }
+        true
     }
 
     /// Unregisters a `run.borrow()` relayed browser when that borrow call ends.
     pub(crate) fn release_relayed_browser(&self, browser: &Arc<BorrowedBrowser>) {
-        lock(&self.shared.relayed_browsers).retain(|b| !Arc::ptr_eq(b, browser));
+        lock(&self.shared.relayed_browsers)
+            .active
+            .retain(|b| !Arc::ptr_eq(b, browser));
     }
 
     /// Unregisters a `run.borrow()` relayed browser from `Drop` using
@@ -1875,7 +1918,7 @@ impl Seat {
     /// (ADR 0148).
     pub(crate) fn release_relayed_browser_on_drop(&self, browser: &Arc<BorrowedBrowser>) {
         if let Some(mut relayed) = self.shared.relayed_browsers.lock_on_drop() {
-            relayed.retain(|b| !Arc::ptr_eq(b, browser));
+            relayed.active.retain(|b| !Arc::ptr_eq(b, browser));
         }
     }
 
@@ -2330,6 +2373,7 @@ impl SeatShared {
             // If a relayed borrow ended while a sibling borrow is still active
             // in the same context, re-seat on a live sibling relayed browser.
             let live_sibling = lock(&self.relayed_browsers)
+                .active
                 .iter()
                 .find(|b| !b.is_lost())
                 .cloned();
@@ -2358,6 +2402,7 @@ impl SeatShared {
         }
         if let Some(borrowed) = &self.borrowed {
             let active = lock(&self.relayed_browsers)
+                .active
                 .iter()
                 .find(|b| !b.is_lost())
                 .cloned()

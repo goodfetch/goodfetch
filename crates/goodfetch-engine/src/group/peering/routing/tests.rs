@@ -2021,3 +2021,175 @@ fn live_view_and_event_streams_retry_once_on_run_moved() {
         lead_owner.stop().await;
     });
 }
+
+struct DelayedDispatcher {
+    member: String,
+    clock: crate::clock::Clock,
+    delay: Duration,
+}
+
+impl LocalDispatcher for DelayedDispatcher {
+    fn dispatch(&self, call: ForwardedCall) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+        let member = self.member.clone();
+        let clock = self.clock;
+        let delay = self.delay;
+        Box::pin(async move {
+            clock.sleep(delay).await;
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": call.id,
+                "result": {
+                    "served_by": member,
+                    "method": call.method,
+                }
+            });
+            let mut out = serde_json::to_vec(&payload).unwrap();
+            out.push(b'\n');
+            out
+        })
+    }
+}
+
+/// Forwarded unary calls bound only peer link opening (TLS handshake and
+/// request send) by `peer_opening_timeout`, allowing a live remote peer's
+/// execution to outlast `peer_opening_timeout` while still failing promptly
+/// with `group_member_unreachable` when a peer stalls during TLS handshake.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous test setup writes configuration.toml before entering the async runtime"
+)]
+fn forwarded_unary_call_bounds_only_opening_phase_not_remote_execution() {
+    use crate::home::Home;
+    use crate::settings::{Settings, SettingsFiles};
+
+    let settings_env = TestEnv::new();
+    let home = Home::new(settings_env.home().to_path_buf());
+    let id = identity();
+    let major_dir = home.per_major(&id.product_version);
+    std::fs::create_dir_all(&major_dir).unwrap();
+    std::fs::write(
+        major_dir.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings.timeout]\nhello = 50\n",
+    )
+    .unwrap();
+
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let settings = Settings::new(
+            SettingsFiles::of(&home, &id.product_version),
+            id.product,
+            owner.part("settings"),
+        );
+        let _ = settings.snapshot().await;
+        assert_eq!(
+            settings.waits_now().peer_opening_timeout,
+            Duration::from_millis(100)
+        );
+
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a = spawn_member(
+            &lead,
+            "member-a",
+            clock,
+            LoopbackPeerServices {
+                settings: Some(settings),
+                ..LoopbackPeerServices::default()
+            },
+        )
+        .await;
+
+        let slow_dispatcher = Arc::new(DelayedDispatcher {
+            member: "member-b".to_owned(),
+            clock,
+            delay: Duration::from_millis(250),
+        });
+        let member_b = spawn_member(
+            &lead,
+            "member-b",
+            clock,
+            LoopbackPeerServices {
+                local_dispatcher: Some(slow_dispatcher as Arc<dyn LocalDispatcher>),
+                ..LoopbackPeerServices::default()
+            },
+        )
+        .await;
+
+        let slow_run = RunId::parse("run-slow-forward").unwrap();
+        lead_index
+            .write(index_row(slow_run.as_str(), "member-b"))
+            .await
+            .unwrap();
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa09c902b7-01";
+        let slow_call = sample_progress_call(&slow_run, traceparent);
+
+        let slow_outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            member_a
+                .peering
+                .route_unary_call(slow_call, Some(slow_run), None),
+        )
+        .await
+        .expect("slow forwarded unary call should complete within 5s");
+        let RoutedCall::Forwarded(bytes) = slow_outcome.expect(
+            "forwarded unary call whose remote dispatcher exceeds peer_opening_timeout must succeed",
+        ) else {
+            panic!("expected forwarded response from member-b");
+        };
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["result"]["served_by"], "member-b");
+
+        // Stall accepted TCP connections without completing the TLS handshake.
+        let stalling = listen_peer("127.0.0.1:0").await.unwrap();
+        let stall_addr = stalling.local_address().unwrap().to_string();
+        let stall_owner = owner.part("stall");
+        let stall_token = stall_owner.token().clone();
+        stall_owner.spawn(async move {
+            tokio::select! {
+                () = stall_token.cancelled() => {}
+                accepted = stalling.accept() => {
+                    if let Ok(_stream) = accepted {
+                        stall_token.cancelled().await;
+                    }
+                }
+            }
+        });
+        let (_, stall_cert) = lead.member("member-stalled", now() + Duration::from_hours(12));
+        lead.admit_at("member-stalled", &stall_addr, stall_cert)
+            .await;
+
+        let stalled_run = RunId::parse("run-stalled-handshake").unwrap();
+        lead_index
+            .write(index_row(stalled_run.as_str(), "member-stalled"))
+            .await
+            .unwrap();
+        let stalled_call = sample_progress_call(&stalled_run, traceparent);
+
+        let stalled_outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            member_a
+                .peering
+                .route_unary_call(stalled_call, Some(stalled_run), None),
+        )
+        .await
+        .expect("stalling peer handshake must fail within peer_opening_timeout (100ms), not hang");
+        let err = stalled_outcome
+            .err()
+            .expect("stalling peer handshake must fail with group_member_unreachable");
+        assert_eq!(err.code(), GROUP_MEMBER_UNREACHABLE.name);
+        assert!(
+            err.message().contains(&stall_addr),
+            "expected error mentioning `{stall_addr}`, got `{}`",
+            err.message()
+        );
+
+        stall_owner.cancel();
+        drop(member_b);
+        drop(member_a);
+        owner.stop().await;
+        lead_owner.stop().await;
+    });
+}

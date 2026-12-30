@@ -308,6 +308,64 @@ pub(super) async fn ask_peer<T: DeserializeOwned>(
     ask_target(&dial, method, params).await
 }
 
+/// Forwards a unary request `method` with `params` to the Group member
+/// `peer_name` at `peer_address` on a peer link `kept` opens with its
+/// certificate at `clock`, bounding only the opening phase (TLS handshake
+/// and request write) by `opening_timeout` and then awaiting the reply
+/// under the remote operation's own timeout, peer EOF, or caller
+/// cancellation.
+///
+/// # Errors
+///
+/// `group_member_unreachable` when the Group member does not finish opening
+/// the link in time or closes the link before answering,
+/// `group_member_unknown` when it refuses the certificate as revoked, and
+/// its own refusal.
+pub(super) async fn forward_peer<T: DeserializeOwned>(
+    kept: &KeptIdentity,
+    peer_name: &str,
+    peer_address: &str,
+    clock: Clock,
+    opening_timeout: Duration,
+    method: &str,
+    params: &impl Serialize,
+) -> Result<T, CallError> {
+    let opened = async {
+        let mut stream = connect_tls(
+            DialTarget::GroupMember,
+            kept,
+            peer_name,
+            peer_address,
+            clock,
+        )
+        .await?;
+        send_request(
+            DialTarget::GroupMember,
+            &mut stream,
+            peer_address,
+            method,
+            params,
+        )
+        .await?;
+        Ok::<_, CallError>(stream)
+    };
+    let mut stream = tokio::select! {
+        opened = opened => opened?,
+        () = clock.sleep(opening_timeout) => {
+            return Err(unreachable(
+                DialTarget::GroupMember,
+                peer_address,
+                "it gave no answer in time",
+            ));
+        }
+    };
+    let answered = read_reply(DialTarget::GroupMember, &mut stream, peer_address, method).await?;
+    if let Err(error) = stream.shutdown().await {
+        tracing::debug!(%error, "a peer link did not close cleanly");
+    }
+    Ok(answered)
+}
+
 /// Sends the Lead Daemon of the Group member `kept` the one request
 /// `method` with `params`, on a peer link it opens with its certificate
 /// at `clock`, and reads its answer.
@@ -383,6 +441,17 @@ async fn ask_on<T: DeserializeOwned>(
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
+    send_request(target, stream, address, method, params).await?;
+    read_reply(target, stream, address, method).await
+}
+
+async fn send_request(
+    target: DialTarget,
+    stream: &mut (impl AsyncWrite + Unpin),
+    address: &str,
+    method: &str,
+    params: &impl Serialize,
+) -> Result<(), CallError> {
     let request =
         request_line(&RequestId::Number(1), method, params).map_err(|error| internal(&error))?;
     if !write(stream, &request).await {
@@ -392,6 +461,15 @@ async fn ask_on<T: DeserializeOwned>(
             "the link closed before the request was sent",
         ));
     }
+    Ok(())
+}
+
+async fn read_reply<T: DeserializeOwned>(
+    target: DialTarget,
+    stream: &mut (impl AsyncRead + Unpin),
+    address: &str,
+    method: &str,
+) -> Result<T, CallError> {
     let mut lines = Lines::new();
     let Some(Frame::Line(reply)) = lines.next(stream).await else {
         if lines.refused_as_revoked() {

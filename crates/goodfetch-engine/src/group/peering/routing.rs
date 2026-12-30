@@ -1559,7 +1559,7 @@ impl Peering {
             acting_for_model: call.acting_for_model,
         };
         let answered = self
-            .ask_peer::<PeerRpcForwardResult>(
+            .forward_peer::<PeerRpcForwardResult>(
                 &kept,
                 &route.member,
                 &route.peer_address,

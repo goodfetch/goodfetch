@@ -2043,6 +2043,29 @@ impl Peering {
         .await
     }
 
+    /// Forwards unary `method` with `params` to `peer_name` at `peer_address`,
+    /// bounding only the opening phase (TLS handshake and request write) by
+    /// this engine's configured `peer_opening_timeout` (ADR 0059).
+    pub(super) async fn forward_peer<T: serde::de::DeserializeOwned>(
+        &self,
+        kept: &KeptIdentity,
+        peer_name: &str,
+        peer_address: &str,
+        method: &str,
+        params: &impl serde::Serialize,
+    ) -> Result<T, CallError> {
+        wire::forward_peer(
+            kept,
+            peer_name,
+            peer_address,
+            self.clock,
+            self.waits().peer_opening_timeout,
+            method,
+            params,
+        )
+        .await
+    }
+
     /// Sends `method` with `params` to this member's Lead Daemon using this
     /// engine's configured `peer_opening_timeout` (ADR 0059).
     pub(super) async fn ask_lead<T: serde::de::DeserializeOwned>(

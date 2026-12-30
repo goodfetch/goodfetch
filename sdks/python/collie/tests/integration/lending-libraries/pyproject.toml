@@ -1,0 +1,47 @@
+[project]
+name = "goodfetch-lending-libraries-test-env"
+version = "0.0.0"
+description = "Isolated uv environment for testing lend_to_playwright and lend_to_browser_use against pinned Playwright and Browser Use releases (ADRs 0089, 0099; issue 1326); never built or published."
+requires-python = ">=3.11.5"
+dependencies = [
+  "browser-use==0.13.14",
+  "goodfetch-collie",
+  "mypy>=2.4.0",
+  "playwright==1.66.0",
+  "pyright>=1.1.414",
+]
+# Nothing is published before the first release (AGENTS.md, Release status).
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.uv]
+package = false
+# Browser Use 0.13.14 (the last 0.13.x release carrying `BrowserSession` with
+# header + `permissions=[]` support, ADR 0089) pins older transitive versions
+# (`anyio==4.12.1`, `pydantic==2.13.5`, `websockets==15.0.1` via
+# `browser-harness`, and `mcp`/`pillow`/`pypdf`/`soupsieve` with advisories).
+# Overriding them aligns the test env with `goodfetch-collie-client`'s range
+# and keeps zero OSV advisories.
+override-dependencies = [
+  "anyio>=4.15.1,<5",
+  "mcp>=2.3.0",
+  "pillow>=13.0.0",
+  "pydantic>=2.14.1,<3",
+  "pypdf>=6.17.0",
+  "soupsieve>=3.0.2",
+  "typing-extensions>=4.16.0",
+  "websockets>=17.4,<18",
+]
+
+[tool.uv.sources]
+goodfetch-collie = { path = "../../..", editable = true }
+goodfetch-collie-client = { path = "../../../../collie-client", editable = true }
+
+[tool.pyright]
+typeCheckingMode = "strict"
+reportUnnecessaryTypeIgnoreComment = "error"
+include = ["lending_real_types.py", "_runner.py"]
+
+[tool.mypy]
+strict = true
+enable_error_code = ["deprecated"]
+follow_imports = "silent"

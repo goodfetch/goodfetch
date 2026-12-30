@@ -39,6 +39,10 @@ from goodfetch_collie_client.generated.handles import (
     Locator,
     Page,
 )
+from goodfetch_collie_client.lending import (
+    lend_to_browser_use,
+    lend_to_playwright,
+)
 from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
 from goodfetch_collie_client.secrets import SecretPlaceholder, secret
@@ -457,6 +461,8 @@ __all__ = [
     "async_inspect_runs",
     "async_stop_runs",
     "inspect_runs",
+    "lend_to_browser_use",
+    "lend_to_playwright",
     "new_planned_run_id",
     "secret",
     "seed",

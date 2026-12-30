@@ -53,6 +53,10 @@ path = "sdks/python/collie/tests/integration/google-adk/uv.lock"
 
 [[lockfile]]
 ecosystem = "python"
+path = "sdks/python/collie/tests/integration/lending-libraries/uv.lock"
+
+[[lockfile]]
+ecosystem = "python"
 path = "sdks/python/collie/tests/integration/mcp-frameworks/uv.lock"
 
 # Benchmark competitor adapters

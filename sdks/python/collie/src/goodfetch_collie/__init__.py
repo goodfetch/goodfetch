@@ -325,6 +325,10 @@ from goodfetch_collie_client.key_value_store import (
     KeyValueStoreView,
     StoredBytes,
 )
+from goodfetch_collie_client.lending import (
+    lend_to_browser_use,
+    lend_to_playwright,
+)
 from goodfetch_collie_client.limits import Limits, Money, Prices
 from goodfetch_collie_client.locator import TextMatch
 from goodfetch_collie_client.markers import ExperimentalWarning
@@ -1019,6 +1023,8 @@ __all__ = [
     "async_inspect_runs",
     "async_stop_runs",
     "inspect_runs",
+    "lend_to_browser_use",
+    "lend_to_playwright",
     "new_planned_run_id",
     "secret",
     "sort_needs_you_items",

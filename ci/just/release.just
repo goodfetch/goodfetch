@@ -22,6 +22,7 @@ fetch:
     uv sync --frozen --all-extras
     uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/mcp-frameworks
     uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/google-adk
+    uv sync --frozen --quiet --directory sdks/python/collie/tests/integration/lending-libraries
     uv sync --frozen --quiet --directory integrations/foxhound/airbyte/runtime
     uv sync --frozen --quiet --directory adapters/foxhound/llamaindex
     ci/fetch-assets.sh

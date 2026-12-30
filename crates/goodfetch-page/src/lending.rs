@@ -2457,16 +2457,21 @@ where
                     ));
                 }
             } else if session_id.is_none() {
-                record_refused(
-                    page,
-                    page_id,
-                    method,
-                    "Target.getTargetInfo at browser level requires a visible targetId",
-                )
-                .await;
-                return Ok(CommandReply::refused(
-                    "Target.getTargetInfo at browser level requires a visible targetId",
-                ));
+                // Playwright's `connectOverCDP` sends browser-level
+                // `Target.getTargetInfo` with no `targetId` immediately after
+                // `Target.setAutoAttach` as a synchronization barrier. Answer
+                // with a scoped synthetic browser `targetInfo` so no real
+                // browser target ID or other Session leaks (ADR 0089).
+                return Ok(CommandReply::Result(json!({
+                    "targetInfo": {
+                        "targetId": "",
+                        "type": "browser",
+                        "title": "",
+                        "url": "",
+                        "attached": true,
+                        "canAccessOpener": false,
+                    }
+                })));
             }
             Ok(call_raw_cdp(driver, session_id, method, params).await)
         }
@@ -2562,6 +2567,7 @@ where
                         state.event_tx.clone(),
                         state.connection_stop.clone(),
                     );
+                    emit_attached_to_target(driver, tid, &sid, &call, ws_tx).await?;
                     Ok(CommandReply::Result(json!({ "sessionId": sid })))
                 }
                 Err(error) => Ok(CommandReply::Error(error.to_string())),
@@ -2876,12 +2882,28 @@ where
         event_tx.clone(),
         connection_stop.clone(),
     );
+    emit_attached_to_target(driver, target_id, &sid, &call, ws_tx).await
+}
+
+/// Emits `Target.attachedToTarget` for a newly attached visible target session
+/// (matching Chromium's CDP contract for both `Target.setAutoAttach` and
+/// explicit `Target.attachToTarget`, required by Playwright and Browser Use).
+async fn emit_attached_to_target<S>(
+    driver: &PageDriver,
+    target_id: &str,
+    session_id: &str,
+    call: &Call,
+    ws_tx: &mut S,
+) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
     let target_info = driver
         .send_raw_cdp(
             RawCdpTarget::Browser,
             "Target.getTargetInfo".to_owned(),
             json!({ "targetId": target_id }),
-            &call,
+            call,
         )
         .await
         .ok()
@@ -2891,7 +2913,7 @@ where
     let evt = json!({
         "method": "Target.attachedToTarget",
         "params": {
-            "sessionId": sid,
+            "sessionId": session_id,
             "targetInfo": target_info,
             "waitingForDebugger": false,
         },

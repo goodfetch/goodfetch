@@ -3865,3 +3865,96 @@ fn lending_stalled_tcp_reader_does_not_hang_teardown_or_lease_cut() {
     });
     fake.shutdown();
 }
+
+/// Covers: `story:11-140`
+/// Covers: `operation:page.lend`
+/// Covers: `operation:cdp_endpoint.close`
+#[test]
+fn lending_supports_browser_get_target_info_and_emits_attached_event_on_attach() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let lent = rpc.call("page.lend", json!({ "page_id": p1 })).await;
+            let eid = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let ws_url = lent["result"]["url"].as_str().unwrap();
+            let auth = lent["result"]["headers"]["Authorization"].as_str().unwrap();
+
+            let mut ws = ws_connect(ws_url, Some(auth), None).await.unwrap();
+
+            // 1. Playwright sends browser-level `Target.getTargetInfo` with no
+            // `targetId` right after `Target.setAutoAttach` as a sync barrier.
+            let (browser_info, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargetInfo", None, json!({})).await;
+            assert!(
+                browser_info.get("error").is_none(),
+                "browser-level Target.getTargetInfo without targetId must succeed: {browser_info}"
+            );
+            assert_eq!(browser_info["result"]["targetInfo"]["type"], "browser");
+            assert_eq!(browser_info["result"]["targetInfo"]["targetId"], "");
+
+            // 2. Explicit `Target.attachToTarget` (used by Browser Use
+            // `SessionManager`) must emit `Target.attachedToTarget` before its
+            // `{ "sessionId": ... }` reply.
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 2, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (attach_reply, attach_events) = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Target.attachToTarget",
+                None,
+                json!({ "targetId": lent_tid, "flatten": true }),
+            )
+            .await;
+            let sid = attach_reply["result"]["sessionId"]
+                .as_str()
+                .expect("attachToTarget returns sessionId");
+            assert!(
+                attach_events.iter().any(|evt| {
+                    evt.get("method") == Some(&json!("Target.attachedToTarget"))
+                        && evt["params"]["sessionId"] == json!(sid)
+                        && evt["params"]["targetInfo"]["targetId"] == json!(lent_tid)
+                }),
+                "Target.attachToTarget must emit Target.attachedToTarget before replying: {attach_events:?}"
+            );
+
+            drop(ws);
+            let close_resp = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": eid }))
+                .await;
+            assert!(close_resp.get("result").is_some(), "close: {close_resp}");
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}

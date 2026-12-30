@@ -177,7 +177,7 @@ reportUnnecessaryTypeIgnoreComment = "error"
 # As pytest's `pythonpath`: the folder of programs both an SDK's unit and
 # integration tests run.
 extraPaths = ["sdks/python/collie/tests/programs"]
-exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "goodfetch-bench/competitors", "goodfetch-bench/scaffolds", "adapters/foxhound/llamaindex/src", "adapters/foxhound/llamaindex/tests/_runner.py", "integrations/foxhound/airbyte/runtime"]
+exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "goodfetch-bench/competitors", "goodfetch-bench/scaffolds", "adapters/foxhound/llamaindex/src", "adapters/foxhound/llamaindex/tests/_runner.py", "integrations/foxhound/airbyte/runtime", "sdks/python/collie/tests/integration/lending-libraries"]
 
 # STYLE.md: pyright in strict mode gates CI, and mypy `--strict` (with
 # `deprecated`) checks the generated SDK/test-support code and the public API

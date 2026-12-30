@@ -666,7 +666,9 @@ impl PageContext {
         if self.main_document(paused) {
             if let Some((_, bounds)) = &self.source_domains
                 && bounds.requires_human_approval()
-                && bounds.check_url(url).is_err()
+                && bounds
+                    .check_url(url)
+                    .is_err_and(|domain| SourceDomains::is_normalizable_domain(&domain))
             {
                 return true;
             }
@@ -1498,7 +1500,9 @@ impl PageContext {
         let Err(unlisted_domain) = bounds.check_url(held.url()) else {
             return Ok(());
         };
-        if !bounds.requires_human_approval() {
+        if !SourceDomains::is_normalizable_domain(&unlisted_domain)
+            || !bounds.requires_human_approval()
+        {
             return Err(bounds.refused_error(&unlisted_domain, Some(held.url())));
         }
         let Some((approvals, browser_run, actor)) = &self.approvals else {

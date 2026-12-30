@@ -189,6 +189,182 @@ fn cookie_header_and_filter_domains_normalize_idn_and_reject_confusable_wildcard
     assert_eq!(by_star.origins.len(), 2);
 }
 
+/// B1-2: `state_import` parsers and `filter_domains` (including empty `domains`
+/// and explicit `"*"`) must drop wildcard and invalid/non-LDH cookie and origin
+/// hosts unconditionally so they never enter `Carried` or `SavedIdentityInfo`.
+#[test]
+fn state_import_drops_wildcard_and_invalid_hosts_unconditionally() {
+    use goodfetch_protocol::formats::SESSION_EXPORT;
+    use goodfetch_protocol::session_export::{
+        ExportedCookie, ExportedOrigin, SessionExport, SessionValue,
+    };
+
+    let raw_storage = serde_json::to_vec(&json!({
+        "cookies": [
+            { "name": "ok", "value": "1", "domain": "orig.test", "path": "/" },
+            { "name": "star", "value": "2", "domain": "*", "path": "/" },
+            { "name": "bad_ldh", "value": "3", "domain": "my_sub.evil.test", "path": "/" },
+            { "name": "fw_star", "value": "4", "domain": "＊", "path": "/" }
+        ],
+        "origins": [
+            { "origin": "https://orig.test", "localStorage": [{ "name": "k", "value": "v" }] },
+            { "origin": "https://*", "localStorage": [{ "name": "k", "value": "v" }] },
+            { "origin": "https://my_sub.evil.test", "localStorage": [{ "name": "k", "value": "v" }] },
+            { "origin": "https://evil.test..", "localStorage": [{ "name": "k", "value": "v" }] }
+        ]
+    }))
+    .unwrap();
+    let parsed = parse_storage_state(&raw_storage).unwrap();
+    assert_eq!(
+        parsed
+            .cookies
+            .iter()
+            .map(|c| c.domain.as_str())
+            .collect::<Vec<_>>(),
+        vec!["orig.test"]
+    );
+    assert_eq!(
+        parsed
+            .origins
+            .iter()
+            .map(|o| o.origin.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://orig.test"]
+    );
+
+    // Direct `filter_domains` with empty slice or `"*"` still drops dirty
+    // cookies and origins (e.g., from Chromium DB imports).
+    let dirty = super::ImportedState {
+        cookies: ["orig.test", "*", "my_sub.evil.test", "＊"]
+            .into_iter()
+            .map(|domain| super::ImportedCookie {
+                name: "sid".to_owned(),
+                value: "v".to_owned(),
+                domain: domain.to_owned(),
+                path: "/".to_owned(),
+                expires: None,
+                http_only: false,
+                secure: false,
+                same_site: None,
+            })
+            .collect(),
+        origins: [
+            "https://orig.test",
+            "https://*",
+            "https://my_sub.evil.test",
+            "https://evil.test..",
+        ]
+        .into_iter()
+        .map(|origin| super::ImportedOrigin {
+            origin: origin.to_owned(),
+            local_storage: vec![("k".to_owned(), "v".to_owned())],
+            indexed_db: None,
+            opfs: None,
+        })
+        .collect(),
+        virtual_authenticators: None,
+    };
+    let assert_dirty_filtered = |filter: &[String]| {
+        let kept = filter_domains(dirty.clone(), filter);
+        assert_eq!(
+            kept.cookies
+                .iter()
+                .map(|c| c.domain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["orig.test"],
+            "filter {filter:?} must drop wildcard/invalid cookies"
+        );
+        assert_eq!(
+            kept.origins
+                .iter()
+                .map(|o| o.origin.as_str())
+                .collect::<Vec<_>>(),
+            vec!["https://orig.test"],
+            "filter {filter:?} must drop wildcard/invalid origins"
+        );
+    };
+    assert_dirty_filtered(&[]);
+    assert_dirty_filtered(&["*".to_owned()]);
+
+    let cdp_raw = serde_json::to_vec(&json!([
+        { "name": "ok", "value": "1", "domain": "orig.test", "path": "/" },
+        { "name": "star", "value": "2", "domain": "*", "path": "/" },
+        { "name": "bad", "value": "3", "domain": "my_sub.evil.test", "path": "/" },
+        { "name": "fw", "value": "4", "domain": "＊", "path": "/" }
+    ]))
+    .unwrap();
+    let cdp_parsed = parse_cdp_cookies(&cdp_raw).unwrap();
+    assert_eq!(
+        cdp_parsed
+            .cookies
+            .iter()
+            .map(|c| c.domain.as_str())
+            .collect::<Vec<_>>(),
+        vec!["orig.test"]
+    );
+
+    let txt = b"orig.test\tFALSE\t/\tFALSE\t0\tok\t1\n\
+*\tFALSE\t/\tFALSE\t0\tstar\t2\n\
+my_sub.evil.test\tFALSE\t/\tFALSE\t0\tbad\t3\n\
+\xef\xbc\x8a\tFALSE\t/\tFALSE\t0\tfw\t4\n";
+    let txt_parsed = parse_cookies_txt(txt).unwrap();
+    assert_eq!(
+        txt_parsed
+            .cookies
+            .iter()
+            .map(|c| c.domain.as_str())
+            .collect::<Vec<_>>(),
+        vec!["orig.test"]
+    );
+
+    let export = SessionExport {
+        format_version: SESSION_EXPORT.version,
+        cookies: ["orig.test", "*", "my_sub.evil.test", "＊"]
+            .into_iter()
+            .map(|domain| ExportedCookie {
+                name: "sid".to_owned(),
+                value: SessionValue::new("v".to_owned()),
+                domain: domain.to_owned(),
+                path: "/".to_owned(),
+                expires: None,
+                http_only: false,
+                secure: false,
+                same_site: None,
+            })
+            .collect(),
+        origins: vec![
+            ExportedOrigin {
+                origin: "https://orig.test".to_owned(),
+                local_storage: Vec::new(),
+                session_storage: Vec::new(),
+            },
+            ExportedOrigin {
+                origin: "https://my_sub.evil.test".to_owned(),
+                local_storage: Vec::new(),
+                session_storage: Vec::new(),
+            },
+        ],
+        identity: None,
+    };
+    let from_export = super::from_session_export(export);
+    assert_eq!(
+        from_export
+            .cookies
+            .iter()
+            .map(|c| c.domain.as_str())
+            .collect::<Vec<_>>(),
+        vec!["orig.test"]
+    );
+    assert_eq!(
+        from_export
+            .origins
+            .iter()
+            .map(|o| o.origin.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://orig.test"]
+    );
+}
+
 #[test]
 fn cookie_header_missing_equals_redacts_raw_cookie_material() {
     let canary = "goodfetch-secret-cookie-token-never-echo";

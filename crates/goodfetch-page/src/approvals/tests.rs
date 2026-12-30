@@ -111,6 +111,67 @@ fn source_domains_star_allows_all_only_when_explicitly_written() {
     );
 }
 
+/// B1-1: `SourceDomains::check_url` must fail closed on non-LDH, double-dot,
+/// leading-dot, and wildcard URL hosts unless the source explicitly holds `"*"`.
+#[rstest::rstest]
+#[case::underscore("https://my_sub.evil.test/login", "my_sub.evil.test")]
+#[case::leading_hyphen("https://-evil.test/page", "-evil.test")]
+#[case::double_trailing_dot("https://evil.test../login", "evil.test..")]
+#[case::bang("https://evil.test!foo/login", "evil.test!foo")]
+#[case::double_internal_dot("https://a..evil.test/login", "a..evil.test")]
+#[case::semicolon("https://evil.test;foo=bar/page", "evil.test;foo=bar")]
+#[case::leading_dot("https://.evil.test/login", ".evil.test")]
+#[case::double_leading_dot("https://..evil.test/login", "..evil.test")]
+#[case::star("https://*/login", "*")]
+fn source_domains_check_url_fails_closed_on_non_ldh_and_double_dot_urls(
+    #[case] url: &str,
+    #[case] expected_host: &str,
+) {
+    let narrow = SourceDomains::for_navigation(
+        &SessionSource::RunningBrowser {
+            browser: BrowserName::Chrome,
+            domains: vec!["example.com".to_owned()],
+            path: None,
+        },
+        false,
+    )
+    .expect("bound source");
+    let confusable = SourceDomains::for_navigation(
+        &SessionSource::RunningBrowser {
+            browser: BrowserName::Chrome,
+            domains: vec!["＊".to_owned()],
+            path: None,
+        },
+        false,
+    )
+    .expect("confusable source");
+    let star = SourceDomains::for_navigation(
+        &SessionSource::RunningBrowser {
+            browser: BrowserName::Chrome,
+            domains: vec!["*".to_owned()],
+            path: None,
+        },
+        false,
+    )
+    .expect("star source");
+
+    assert_eq!(
+        narrow.check_url(url),
+        Err(expected_host.to_owned()),
+        "narrow SourceDomains must fail closed for {url}"
+    );
+    assert_eq!(
+        confusable.check_url(url),
+        Err(expected_host.to_owned()),
+        "confusable SourceDomains must fail closed for {url}"
+    );
+    assert_eq!(
+        star.check_url(url),
+        Ok(()),
+        "unrestricted `*` SourceDomains allows {url}"
+    );
+}
+
 #[test]
 fn source_approval_domains_never_emits_wildcard_for_cookie_header_or_raw_invalid_hosts() {
     let assert_empty_cookie_domain = |bad: &str| {

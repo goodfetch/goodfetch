@@ -2135,3 +2135,141 @@ fn daemon_stop_cancels_pending_approvals_with_person_connection_closed() {
     assert_person_connection_cancelled("raw adapter call", recv_reply_for(&mut adapter, 1));
     assert_person_connection_cancelled("generated call", recv_reply_for(&mut mcp, 2));
 }
+
+/// Regression test for #4939 (B1-2): an uploaded `state_file` with `domains`
+/// omitted containing `"*"`, non-LDH (`my_sub.evil.test`), and fullwidth
+/// `"＊"` cookies alongside `"orig.test"` must show only `["orig.test"]` in
+/// the approval prompt, persist only `["orig.test"]` in `SavedIdentityInfo`
+/// (never poisoning stored domains with `"*"`), and detect widening when a
+/// subsequent overwrite adds `"bank.com"`.
+///
+/// Covers: story:12-93, operation:identity.import, operation:identity.list, operation:human_pause.answer, operation:needs_you.list, error:human_pause_declined
+#[test]
+fn uploaded_state_file_without_domains_filters_wildcard_and_detects_widening() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache);
+
+    let mut person = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::Cli),
+    );
+    let mut shared = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Collie)
+            .token(&token)
+            .surface(Surface::SdkTypescript),
+    );
+    let mut pid: i64 = 6000;
+    let mut seen = BTreeSet::new();
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let dirty_upload = json!({
+        "cookies": [
+            { "name": "ok", "value": "v1", "domain": "orig.test", "path": "/" },
+            { "name": "star", "value": "v2", "domain": "*", "path": "/" },
+            { "name": "bad_ldh", "value": "v3", "domain": "my_sub.evil.test", "path": "/" },
+            { "name": "fw_star", "value": "v4", "domain": "＊", "path": "/" }
+        ],
+        "origins": [
+            { "origin": "https://orig.test", "localStorage": [{ "name": "k", "value": "v" }] },
+            { "origin": "https://*", "localStorage": [{ "name": "k", "value": "v" }] },
+            { "origin": "https://my_sub.evil.test", "localStorage": [{ "name": "k", "value": "v" }] }
+        ]
+    })
+    .to_string();
+
+    send_rpc(
+        &mut shared,
+        1,
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "dirty-upload-4939",
+            "source": { "kind": "state_file", "upload": dirty_upload }
+        }),
+    );
+    let pause1 = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let pause1_id = pause1["id"].as_str().unwrap().to_owned();
+    seen.insert(pause1_id.clone());
+    assert_eq!(
+        pause1["details"]["domains"],
+        json!(["orig.test"]),
+        "approval prompt must only show valid normalized domains: {pause1}"
+    );
+
+    pid += 1;
+    let approve_ack = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": pause1_id, "answer": "approve" }),
+    );
+    assert_eq!(
+        approve_ack["result"]["accepted"],
+        json!(true),
+        "{approve_ack}"
+    );
+    let imported = recv_reply_for(&mut shared, 1);
+    assert!(imported.get("result").is_some(), "{imported}");
+    assert_eq!(
+        imported["result"]["domains"],
+        json!(["orig.test"]),
+        "persisted SavedIdentityInfo.domains must match approval prompt and exclude `*`/invalid hosts: {imported}"
+    );
+
+    let listed = shared.call(2, "identity.list", &json!({}));
+    let stored = listed["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "dirty-upload-4939")
+        .expect("dirty-upload-4939 must be listed");
+    assert_eq!(stored["domains"], json!(["orig.test"]), "{stored}");
+
+    // Subsequent overwrite targeting `bank.com` must detect widening (not be
+    // disabled by a persisted `"*"` domain).
+    send_rpc(
+        &mut shared,
+        3,
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "dirty-upload-4939",
+            "source": { "kind": "cookie_header", "header": "sid=bank", "domain": "bank.com" }
+        }),
+    );
+    let pause2 = wait_for_pause(&mut person, &mut pid, &seen, "import_login");
+    let pause2_id = pause2["id"].as_str().unwrap().to_owned();
+    seen.insert(pause2_id.clone());
+    assert_eq!(
+        pause2["details"]["domains"],
+        json!(["bank.com"]),
+        "{pause2}"
+    );
+    assert_eq!(
+        pause2["details"]["widens_domains"],
+        json!(true),
+        "overwrite with bank.com must detect widening: {pause2}"
+    );
+    assert_eq!(
+        pause2["details"]["added_domains"],
+        json!(["bank.com"]),
+        "{pause2}"
+    );
+
+    pid += 1;
+    let decline_ack = person.call(
+        pid,
+        "human_pause.answer",
+        &json!({ "pause": pause2_id, "answer": "decline" }),
+    );
+    assert_eq!(
+        decline_ack["result"]["accepted"],
+        json!(true),
+        "{decline_ack}"
+    );
+    let declined = recv_reply_for(&mut shared, 3);
+    assert_eq!(error_code(&declined), "human_pause_declined", "{declined}");
+}

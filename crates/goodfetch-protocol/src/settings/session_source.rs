@@ -519,7 +519,8 @@ impl SessionSource {
 /// true, IPv6 addresses parsed strictly (never with a leading `.`), and
 /// otherwise at most one trailing ASCII `.` with non-empty `.`-separated labels
 /// that neither start nor end with `-` and contain only ASCII alphanumeric/`-`
-/// or Unicode alphanumeric characters.
+/// or Unicode alphabetic characters (excluding Unicode `No` symbols such as
+/// `⒈` / `⑴` that fail post-IDNA LDH validation).
 fn is_valid_host_token(domain: &str, allow_leading_dot: bool) -> bool {
     if domain.is_empty() {
         return false;
@@ -555,7 +556,7 @@ fn is_valid_host_token(domain: &str, allow_leading_dot: bool) -> bool {
                 if ch.is_ascii() {
                     ch.is_ascii_alphanumeric() || ch == '-'
                 } else {
-                    ch.is_alphanumeric()
+                    ch.is_alphabetic()
                 }
             })
     })
@@ -767,6 +768,11 @@ mod tests {
     #[case::running_browser_zwsp_fullwidth_star(SessionSource::RunningBrowser { browser: BrowserName::Chrome, domains: vec!["\u{200B}＊".to_owned()], path: None })]
     #[case::state_file_semicolon_injection(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["evil.test;foo=bar".to_owned()]) })]
     #[case::state_file_double_trailing_dot(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["sub.evil.test..".to_owned()]) })]
+    #[case::cookie_header_unicode_no_digit_full_stop(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "⒈evil.test".to_owned() })]
+    #[case::cookie_header_unicode_no_parenthesized_digit(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "⑴evil.test".to_owned() })]
+    #[case::cookie_header_unicode_no_superscript(SessionSource::CookieHeader { header: "k=v".to_owned(), domain: "²evil.test".to_owned() })]
+    #[case::state_file_unicode_no_digit_full_stop(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["⒈.evil.test".to_owned()]) })]
+    #[case::state_file_unicode_no_parenthesized_digit(SessionSource::StateFile { path: Some("state.json".to_owned()), upload: None, format: None, key: None, domains: Some(vec!["⑴.evil.test".to_owned()]) })]
     fn validate_shape_rejects_whitespace_and_invalid_host_strings(#[case] source: SessionSource) {
         assert!(
             source.validate_shape().is_err(),

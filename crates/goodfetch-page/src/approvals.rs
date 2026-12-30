@@ -108,11 +108,13 @@ impl SourceDomains {
 
     /// Checks whether a top-level navigation to `url` falls within the allowed
     /// registrable domains; non-HTTP(S) URLs (such as `about:blank`) are left
-    /// to normal egress rules.
+    /// to normal egress rules. Unnormalizable HTTP(S) hosts fail closed unless
+    /// these bounds explicitly hold `"*"`.
     ///
     /// # Errors
     ///
-    /// Returns the unlisted registrable domain when `url` is outside `allowed`.
+    /// Returns the unlisted registrable domain (or raw unnormalizable host)
+    /// when `url` is outside `allowed`.
     pub(crate) fn check_url(&self, url: &str) -> Result<(), String> {
         let Ok(parsed) = url::Url::parse(url) else {
             return Ok(());
@@ -122,8 +124,12 @@ impl SourceDomains {
         }
         let domain = match parsed.host() {
             Some(url::Host::Domain(host)) => {
-                let Some(normalized) = normalize_domain(host) else {
-                    return Ok(());
+                let Some(normalized) = normalize_host(host) else {
+                    return if self.allowed.lock().contains("*") {
+                        Ok(())
+                    } else {
+                        Err(host.to_owned())
+                    };
                 };
                 normalized
             }
@@ -139,16 +145,24 @@ impl SourceDomains {
         }
     }
 
-    /// Checks whether a cookie or storage domain (with or without a leading
-    /// `.`) falls within the allowed registrable domains (ADR 0092; #746).
+    /// Whether `domain` is a valid normalizable host or IP that can be added
+    /// to these bounds via [`Self::allow_domain`] (never `*` or non-LDH hosts).
+    pub(crate) fn is_normalizable_domain(domain: &str) -> bool {
+        normalize_host(domain).is_some()
+    }
+
+    /// Checks whether a cookie or storage domain (with or without a single
+    /// leading `.`) falls within the allowed registrable domains (ADR 0092;
+    /// #746).
     ///
     /// # Errors
     ///
     /// Returns the unlisted registrable domain when `domain` is outside `allowed`.
     pub(crate) fn check_domain(&self, domain: &str) -> Result<(), String> {
-        let trimmed = domain.trim_start_matches('.');
-        let Some(normalized) = normalize_domain(trimmed) else {
-            return Err(trimmed.to_owned());
+        let trimmed = domain.trim();
+        let candidate = trimmed.strip_prefix('.').unwrap_or(trimmed);
+        let Some(normalized) = normalize_host(candidate) else {
+            return Err(candidate.to_owned());
         };
         let allowed = self.allowed.lock();
         if allowed.contains("*") || allowed.contains(&normalized) {
@@ -228,11 +242,19 @@ impl SourceDomains {
     }
 }
 
-/// Normalizes a domain string to its lowercase registrable domain (ADR 0117).
-fn normalize_domain(domain: &str) -> Option<String> {
-    let trimmed = domain.trim().trim_start_matches('.');
-    let key = host_name::valid_key(trimmed)?;
+/// Normalizes a strict host name (no leading `.`) to its lowercase registrable
+/// domain (ADR 0117).
+fn normalize_host(host: &str) -> Option<String> {
+    let key = host_name::valid_key(host)?;
     Some(host_name::registrable(&key).unwrap_or(&key).to_owned())
+}
+
+/// Normalizes a domain string (allowing at most one leading `.`) to its
+/// lowercase registrable domain (ADR 0117).
+fn normalize_domain(domain: &str) -> Option<String> {
+    let trimmed = domain.trim();
+    let candidate = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    normalize_host(candidate)
 }
 
 /// Which positive `human_pause.answer` choice resolves a pending approval pause

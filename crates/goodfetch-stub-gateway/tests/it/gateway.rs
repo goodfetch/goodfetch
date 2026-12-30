@@ -2178,6 +2178,139 @@ fn shared_sdk_connection_over_gateway_websocket_drop_cancels_pending_approvals()
     let _ = conn0.call("run.finish", &json!({ "run_id": run_id }));
 }
 
+/// Regression test for #4939 (B3-2): when one shared WebSocket has both a
+/// paused adapter `identity.import` and a concurrent task blocked inside
+/// `read_state_file_domains` (reading a FIFO), dropping the client WebSocket
+/// must cancel tasks and clear the shared `links` table immediately so the
+/// engine link closes, `needs_you.list` clears promptly, and a post-drop
+/// `human_pause.answer("approve")` cannot overwrite the Saved identity.
+///
+/// Covers: `story:12-232`, `story:12-93`, `operation:identity.import`, `operation:identity.list`, `operation:human_pause.answer`, `operation:needs_you.list`
+#[cfg(unix)]
+#[test]
+fn shared_sdk_connection_over_gateway_websocket_drop_cancels_pending_approval_with_concurrent_blocked_state_file()
+ {
+    struct ReleaseFifo {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        writer: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ReleaseFifo {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            if let Some(writer) = self.writer.take() {
+                let _ = writer.join();
+            }
+        }
+    }
+
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit-b3-2-fifo.jsonl");
+    let policy = json!({ "verified_domains": ["orig.test", "site.test"] });
+    let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
+    let tool_meta = json!({ "raw": true, "form": "tool", "acting_for_model": true });
+
+    let mut conn0 = gateway.connection_as("collie", "sdk_typescript", None);
+    let baseline = conn0.call(
+        "identity.import",
+        &json!({
+            "name": "gw-fifo-acct",
+            "source": { "kind": "cookie_header", "header": "orig=v1", "domain": "orig.test" }
+        }),
+    );
+    assert!(baseline.get("result").is_some(), "{baseline}");
+    let baseline_updated_at = baseline["result"]["updated_at"].clone();
+
+    let mut person = LocalPersonClient::open(
+        &gateway
+            .folder
+            .join("gateway/engine-1/private-endpoint.json"),
+        gateway.folder.clone(),
+    );
+    let mut seen = std::collections::BTreeSet::new();
+
+    let fifo = env.folder().join("blocked-state-file.json");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo should spawn");
+    assert!(made.success(), "mkfifo failed: {made}");
+
+    let (read_begun, reader_waits) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let fifo_for_writer = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        // Opening a Unix FIFO for writing blocks until the gateway's
+        // `read_state_file_domains` opens it for reading.
+        let Ok(mut handle) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_for_writer)
+        else {
+            return;
+        };
+        let _ = read_begun.send(());
+        let _ = released.recv();
+        let _ = handle.write_all(b"{}");
+    });
+    let _fifo_guard = ReleaseFifo {
+        release: Some(release),
+        writer: Some(writer),
+    };
+
+    let mut ws = gateway.connection_as("collie", "sdk_typescript", None);
+
+    // 1. Pause an adapter `identity.import` on `ws` targeting `gw-fifo-acct`.
+    let _ = ws.send(
+        "identity.import",
+        &json!({
+            "_meta": tool_meta,
+            "name": "gw-fifo-acct",
+            "source": { "kind": "cookie_header", "header": "new=v2", "domain": "site.test" }
+        }),
+    );
+    let pause = person.wait_for_pause("import_login", &seen);
+    let pause_id = pause["id"].as_str().unwrap().to_owned();
+    seen.insert(pause_id.clone());
+
+    // 2. Start a concurrent call on the SAME `ws` that blocks inside
+    //    `read_state_file_domains` reading the FIFO while holding `OwnedPeer { links }`.
+    let _ = ws.send(
+        "identity.import",
+        &json!({
+            "name": "gw-fifo-blocker",
+            "source": { "kind": "state_file", "path": fifo.display().to_string() }
+        }),
+    );
+    reader_waits
+        .recv_timeout(Duration::from_secs(10))
+        .expect("gateway must enter read_state_file_domains on the FIFO");
+
+    // 3. Drop the client WebSocket while the FIFO reader is STILL blocked.
+    drop(ws);
+    person.wait_for_no_pauses();
+
+    // 4. Post-drop approval must fail and `gw-fifo-acct` must stay unchanged.
+    let late = person.call(
+        "human_pause.answer",
+        &json!({ "pause": pause_id, "answer": "approve" }),
+    );
+    assert!(
+        late.get("error").is_some(),
+        "post-drop approve while sibling task blocked in read_state_file_domains must fail: {late}"
+    );
+    let listed = conn0.call("identity.list", &json!({}));
+    let acct = listed["result"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "gw-fifo-acct")
+        .expect("gw-fifo-acct must remain intact");
+    assert_eq!(acct["domains"], json!(["orig.test"]));
+    assert_eq!(acct["updated_at"], baseline_updated_at);
+}
+
 /// Interrupted, the gateway kills each engine it started and exits only
 /// once it has reaped them, so no engine outlives it holding the test's
 /// stderr.

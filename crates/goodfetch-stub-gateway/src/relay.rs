@@ -290,6 +290,8 @@ impl Gateway {
             self.dispatch_message(text, &client, &links, &outgoing, &owner)
                 .await;
         }
+        owner.cancel();
+        links.lock().await.clear();
         drop(links);
         drop(outgoing);
         owner.stop().await;
@@ -347,7 +349,9 @@ impl Gateway {
                 );
             }
             (_, id) => {
-                let forwarded = self.forward(&request, &text, client, links, outgoing).await;
+                let forwarded = self
+                    .forward(&request, &text, client, links, outgoing, owner.token())
+                    .await;
                 if let (Err(error), Some(id)) = (forwarded, id) {
                     let _ = outgoing
                         .send(failure(
@@ -520,9 +524,10 @@ impl Gateway {
         client: &Client,
         links: &Links,
         outgoing: &mpsc::Sender<String>,
+        cancel: &CancellationToken,
     ) -> io::Result<()> {
         let engine = self.engine_for_params(&request["params"], client).await?;
-        let link = link_for(&engine, client, links, outgoing).await?;
+        let link = link_for(&engine, client, links, outgoing, cancel).await?;
         link.send(text).await
     }
 
@@ -571,7 +576,11 @@ impl Gateway {
         if method == SESSION_SAVE_IDENTITY.name {
             return self.handle_save_identity(params, id, peer, cancel).await;
         }
-        let state_file_domains = self.read_state_file_domains(method, params).await;
+        let Some(state_file_domains) =
+            race_cancel_value(cancel, self.read_state_file_domains(method, params)).await
+        else {
+            return Ok(());
+        };
         let (run_id_for_audit, outcome) = self
             .precheck_guarded_call(method, params, &state_file_domains)
             .await;
@@ -596,7 +605,7 @@ impl Gateway {
         };
         let Some(link) = race_cancel(
             cancel,
-            link_for(&engine, peer.client, peer.links, peer.outgoing),
+            link_for(&engine, peer.client, peer.links, peer.outgoing, cancel),
         )
         .await?
         else {
@@ -757,7 +766,7 @@ impl Gateway {
 
         let Some(link) = race_cancel(
             cancel,
-            link_for(&engine, peer.client, peer.links, peer.outgoing),
+            link_for(&engine, peer.client, peer.links, peer.outgoing, cancel),
         )
         .await?
         else {
@@ -1188,7 +1197,11 @@ impl Gateway {
         cancel: &CancellationToken,
     ) -> io::Result<Value> {
         let named = params["run_id"].as_str().map(ToOwned::to_owned);
-        let state_file_domains = self.read_state_file_domains(method, &params).await;
+        let Some(state_file_domains) =
+            race_cancel_value(cancel, self.read_state_file_domains(method, &params)).await
+        else {
+            return Err(connection_aborted());
+        };
         let tracked = match self
             .policy
             .lock()
@@ -1231,7 +1244,7 @@ impl Gateway {
         let answered = match engine {
             Ok(engine) => match race_cancel_err(
                 cancel,
-                link_for(&engine, peer.client, peer.links, peer.outgoing),
+                link_for(&engine, peer.client, peer.links, peer.outgoing, cancel),
             )
             .await
             {
@@ -1321,7 +1334,7 @@ impl Gateway {
         for engine in engines {
             let link = race_cancel_err(
                 cancel,
-                link_for(&engine, peer.client, peer.links, peer.outgoing),
+                link_for(&engine, peer.client, peer.links, peer.outgoing, cancel),
             )
             .await?;
             let answered =
@@ -1368,6 +1381,22 @@ struct RelayPeer<'a> {
     outgoing: &'a mpsc::Sender<String>,
 }
 
+fn connection_aborted() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "client WebSocket closed")
+}
+
+/// Awaits `fut`, returning `None` immediately when `cancel` triggers first.
+async fn race_cancel_value<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        value = fut => Some(value),
+    }
+}
+
 /// Awaits `fut`, returning `Ok(None)` immediately when `cancel` triggers first.
 async fn race_cancel<T>(
     cancel: &CancellationToken,
@@ -1388,7 +1417,7 @@ async fn race_cancel_err<T>(
 ) -> io::Result<T> {
     race_cancel(cancel, fut)
         .await?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "client WebSocket closed"))
+        .ok_or_else(connection_aborted)
 }
 
 /// Methods whose params are checked by Goodfetch Cloud's cookie-replay boundary
@@ -1438,9 +1467,13 @@ async fn link_for(
     client: &Client,
     links: &Links,
     outgoing: &mpsc::Sender<String>,
+    cancel: &CancellationToken,
 ) -> io::Result<Arc<Line>> {
     let cell = {
         let mut links = links.lock().await;
+        if cancel.is_cancelled() {
+            return Err(connection_aborted());
+        }
         Arc::clone(
             links
                 .entry(engine.number())
@@ -1455,6 +1488,9 @@ async fn link_for(
                 .map(Arc::new)
         })
         .await?;
+    if cancel.is_cancelled() {
+        return Err(connection_aborted());
+    }
     Ok(Arc::clone(line))
 }
 

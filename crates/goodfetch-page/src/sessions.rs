@@ -3577,6 +3577,7 @@ impl Sessions {
         let now = std::time::SystemTime::from(context.engine().clock().timestamp());
         let max_unused_age = context.runs().saved_identity_max_unused_age().await;
         let Ok(mut carried) = capture_session_carried(&open).await else {
+            ensure_session_not_stopping(&open)?;
             return Err(self
                 .fail_save_identity(
                     &open,

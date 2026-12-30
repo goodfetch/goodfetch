@@ -180,8 +180,26 @@ fn parse_same_site(raw: Option<&str>) -> Option<SameSite> {
     }
 }
 
+/// Validates a cookie domain (allowing at most one leading `.`) via
+/// `host_name::valid_key`, rejecting wildcards and non-LDH hosts.
+fn cookie_host_key(domain: &str) -> Option<String> {
+    let trimmed = domain.trim();
+    let candidate = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    host_name::valid_key(candidate)
+}
+
+/// Validates an HTTP(S) origin's host via `host_name::valid_key`, rejecting
+/// non-HTTP(S) schemes, wildcards, and non-LDH hosts.
+fn origin_host_key(origin: &str) -> Option<String> {
+    let parsed = url::Url::parse(origin).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str().and_then(host_name::valid_key)
+}
+
 fn into_imported_cookie(cookie: JsonCookie) -> Option<ImportedCookie> {
-    if cookie.name.is_empty() || cookie.domain.is_empty() {
+    if cookie.name.is_empty() || cookie_host_key(&cookie.domain).is_none() {
         return None;
     }
     let expires = cookie.expires.filter(|exp| exp.is_finite() && *exp > 0.0);
@@ -227,7 +245,7 @@ pub(crate) fn parse_storage_state(bytes: &[u8]) -> Result<ImportedState, ImportE
     let origins = parsed
         .origins
         .into_iter()
-        .filter(|o| o.origin.starts_with("http://") || o.origin.starts_with("https://"))
+        .filter(|o| origin_host_key(&o.origin).is_some())
         .map(|o| ImportedOrigin {
             origin: o.origin,
             local_storage: o
@@ -302,7 +320,7 @@ pub(crate) fn parse_cookies_txt(bytes: &[u8]) -> Result<ImportedState, ImportErr
         };
         let domain = domain.trim();
         let name = name.trim();
-        if domain.is_empty() || name.is_empty() {
+        if name.is_empty() || cookie_host_key(domain).is_none() {
             continue;
         }
         let expires = expiry
@@ -335,7 +353,7 @@ pub(crate) fn from_session_export(export: SessionExport) -> ImportedState {
     let cookies = export
         .cookies
         .into_iter()
-        .filter(|c| !c.name.is_empty() && !c.domain.is_empty())
+        .filter(|c| !c.name.is_empty() && cookie_host_key(&c.domain).is_some())
         .map(|c| ImportedCookie {
             name: c.name,
             value: c.value.expose().to_owned(),
@@ -358,6 +376,7 @@ pub(crate) fn from_session_export(export: SessionExport) -> ImportedState {
     let origins = export
         .origins
         .into_iter()
+        .filter(|o| origin_host_key(&o.origin).is_some())
         .map(|o| ImportedOrigin {
             origin: o.origin,
             local_storage: o
@@ -440,32 +459,31 @@ pub(crate) fn parse_cookie_header(
     })
 }
 
-/// Filters `state` to cookies and origins whose host is allowed by `domains`.
-/// An empty `domains` slice or an explicit `"*"` keeps everything.
+/// Filters `state` to cookies and origins whose host is a valid host key
+/// (`host_name::valid_key`) and allowed by `domains`. An empty `domains` slice
+/// or an explicit `"*"` keeps every cookie and origin with a valid host,
+/// dropping wildcard or invalid host entries unconditionally.
 pub(crate) fn filter_domains(state: ImportedState, domains: &[String]) -> ImportedState {
-    if domains.is_empty() || domains.iter().any(|d| d == "*") {
-        return state;
-    }
-    let allowed: BTreeSet<String> = domains
-        .iter()
-        .filter_map(|d| host_name::valid_key(d.trim().trim_start_matches('.')))
-        .collect();
+    let allow_all = domains.is_empty() || domains.iter().any(|d| d == "*");
+    let allowed: BTreeSet<String> = if allow_all {
+        BTreeSet::new()
+    } else {
+        domains.iter().filter_map(|d| cookie_host_key(d)).collect()
+    };
     let cookies = state
         .cookies
         .into_iter()
         .filter(|cookie| {
-            host_name::valid_key(cookie.domain.trim().trim_start_matches('.'))
-                .is_some_and(|k| host_name::covering(&k).any(|d| allowed.contains(d)))
+            cookie_host_key(&cookie.domain)
+                .is_some_and(|k| allow_all || host_name::covering(&k).any(|d| allowed.contains(d)))
         })
         .collect();
     let origins = state
         .origins
         .into_iter()
         .filter(|origin| {
-            url::Url::parse(&origin.origin)
-                .ok()
-                .and_then(|url| url.host_str().and_then(host_name::valid_key))
-                .is_some_and(|k| host_name::covering(&k).any(|d| allowed.contains(d)))
+            origin_host_key(&origin.origin)
+                .is_some_and(|k| allow_all || host_name::covering(&k).any(|d| allowed.contains(d)))
         })
         .collect();
     ImportedState {

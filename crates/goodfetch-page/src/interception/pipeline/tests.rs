@@ -2459,6 +2459,120 @@ fn runtime_approved_source_domain_triggers_source_persistence() {
     });
 }
 
+/// B1-1: `check_source_domains` refuses unnormalizable URL hosts (non-LDH,
+/// double-dot, or `*`) immediately with `Fetch.failRequest` without raising an
+/// approval pause, invoking `on_source_changed`, or widening `SourceDomains`.
+#[test]
+fn check_source_domains_refuses_unnormalizable_hosts_without_approval_or_widening() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-invalid-source-domain".to_owned());
+        let cell = watch::Sender::new(page_id.clone());
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+
+        let bounds = Arc::new(
+            crate::approvals::SourceDomains::for_navigation(
+                &goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+                    url: "ws://127.0.0.1:9222/devtools/browser".to_owned(),
+                    domains: Some(vec!["initial.example".to_owned()]),
+                    headers: None,
+                    exclusive: None,
+                },
+                true,
+            )
+            .expect("cdp_url with domains produces bounds"),
+        );
+        let approvals = crate::approvals::Approvals::default();
+        let persisted_snapshots = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let persisted_ref = Arc::clone(&persisted_snapshots);
+        let bounds_ref = Arc::clone(&bounds);
+        let on_source_changed: crate::interception::OnSourceChanged = Arc::new(move || {
+            let persisted_ref = Arc::clone(&persisted_ref);
+            let bounds_ref = Arc::clone(&bounds_ref);
+            Box::pin(async move {
+                lock(&persisted_ref).push(bounds_ref.allowed_list());
+            })
+        });
+
+        let ctx = page_context(&live, &driver, &events, cell.subscribe(), None)
+            .with_source_domains(
+                goodfetch_protocol::page::SessionId("session-1".to_owned()),
+                Some(Arc::clone(&bounds)),
+                Some((approvals.clone(), Arc::clone(&live.run), "model".to_owned())),
+                Some(on_source_changed),
+            );
+
+        let run_case = async {
+            let invalid_urls = [
+                (
+                    "req-invalid-nav-0",
+                    "net-invalid-nav-0",
+                    "https://my_sub.evil.test/login",
+                ),
+                ("req-invalid-nav-1", "net-invalid-nav-1", "https://*/login"),
+                (
+                    "req-invalid-nav-2",
+                    "net-invalid-nav-2",
+                    "https://evil.test../login",
+                ),
+            ];
+            for (req_id, net_id, url) in invalid_urls {
+                let paused = send_paused(
+                    &cdp,
+                    &mut played,
+                    paused_subresource_params(req_id, net_id, url, "Document"),
+                )
+                .await;
+                tokio::join!(
+                    ctx.intercept(paused),
+                    ack_command(&mut played, "Fetch.failRequest"),
+                );
+            }
+        };
+
+        let timed = Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                tokio::select! {
+                    biased;
+                    () = run_case => {}
+                    () = &mut engine => panic!("the engine ended before the test"),
+                    () = &mut connection => panic!("the page's connection ended before the test"),
+                }
+            },
+        ))
+        .await;
+        assert!(timed.is_ok(), "unnormalizable source-domain test timed out");
+
+        assert_eq!(
+            bounds.allowed_list(),
+            vec!["initial.example".to_owned()],
+            "unnormalizable hosts must never widen SourceDomains"
+        );
+        assert!(
+            lock(&persisted_snapshots).is_empty(),
+            "refused unnormalizable hosts must never invoke on_source_changed"
+        );
+        assert!(
+            approvals
+                .answer_for_page(
+                    &page_id,
+                    goodfetch_protocol::page::pause::PauseAnswer::Done,
+                    "reviewer".to_owned(),
+                    None,
+                )
+                .is_none(),
+            "refused unnormalizable hosts must never leave a pending approval pause"
+        );
+
+        drop((ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+}
+
 /// During Response recording replay, `verify_charset_body` must never issue a
 /// live charset verification GET (`C5.charset_refetches == 0`, #4915).
 #[test]

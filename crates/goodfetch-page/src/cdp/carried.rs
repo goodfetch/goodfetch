@@ -264,22 +264,23 @@ impl Carried {
         }
     }
 
-    /// Distinct non-secret domains held by cookies and storage origins.
+    /// Distinct non-secret domains held by cookies and storage origins,
+    /// validated through `host_name::valid_key` so wildcard or non-LDH entries
+    /// can never enter persisted identity metadata.
     pub(crate) fn domains(&self) -> BTreeSet<String> {
         let mut domains = BTreeSet::new();
         for cookie in &self.cookies {
-            if let Some(domain) = &cookie.domain {
-                let normalized = domain.trim_start_matches('.').to_ascii_lowercase();
-                if !normalized.is_empty() {
-                    domains.insert(normalized);
-                }
+            if let Some(normalized) = cookie.domain.as_deref().and_then(valid_cookie_host) {
+                domains.insert(normalized);
             }
         }
         for origin in self.origins() {
             if let Ok(parsed) = url::Url::parse(&origin)
+                && matches!(parsed.scheme(), "http" | "https")
                 && let Some(host) = parsed.host_str()
+                && let Some(normalized) = goodfetch_engine::host_name::valid_key(host)
             {
-                domains.insert(host.to_ascii_lowercase());
+                domains.insert(normalized);
             }
         }
         domains
@@ -293,13 +294,9 @@ impl Carried {
             let Some(exp) = cookie.expires.filter(|exp| exp.is_finite() && *exp > 0.0) else {
                 continue;
             };
-            let Some(domain) = &cookie.domain else {
+            let Some(normalized) = cookie.domain.as_deref().and_then(valid_cookie_host) else {
                 continue;
             };
-            let normalized = domain.trim_start_matches('.').to_ascii_lowercase();
-            if normalized.is_empty() {
-                continue;
-            }
             earliest
                 .entry(normalized)
                 .and_modify(|current| {
@@ -695,6 +692,12 @@ fn unwrap_captured_file(map: &serde_json::Map<String, Value>) -> Value {
     Value::Object(file)
 }
 
+fn valid_cookie_host(domain: &str) -> Option<String> {
+    let trimmed = domain.trim();
+    let candidate = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    goodfetch_engine::host_name::valid_key(candidate)
+}
+
 fn cookie_identity_key(cookie: &network::CookieParam) -> (String, String, String) {
     let domain = cookie
         .domain
@@ -925,5 +928,42 @@ mod tests {
         let exported: serde_json::Value =
             serde_json::from_str(&round_tripped.to_storage_state_json().unwrap()).unwrap();
         assert_eq!(exported["origins"][0]["indexedDB"], playwright_dbs);
+    }
+
+    /// B1-2: `Carried::domains()` and `Carried::domain_expiries()` must only
+    /// report valid post-IDNA host keys, never `"*"`, fullwidth `"＊"`, or
+    /// non-LDH hosts that would poison `widened_identity_domains`.
+    #[test]
+    fn carried_domains_drops_wildcard_and_invalid_hosts() {
+        let with_expiry = |name: &str, domain: &str, expires: f64| {
+            let mut item = cookie(name, "v", domain, "/");
+            item.expires = Some(expires);
+            item
+        };
+        let cookies = vec![
+            with_expiry("c0", "orig.test", 1_900_000_000.0),
+            with_expiry("c1", "*", 1_900_000_001.0),
+            with_expiry("c2", "my_sub.evil.test", 1_900_000_002.0),
+            with_expiry("c3", "＊", 1_900_000_003.0),
+        ];
+        let carried = Carried::from_captured(
+            cookies,
+            vec![
+                ("https://orig.test".to_owned(), vec![]),
+                ("https://*".to_owned(), vec![]),
+                ("https://my_sub.evil.test".to_owned(), vec![]),
+                ("https://evil.test..".to_owned(), vec![]),
+            ],
+            Vec::new(),
+        );
+        let domains: Vec<String> = carried.domains().into_iter().collect();
+        assert_eq!(domains, vec!["orig.test".to_owned()]);
+        let expiries = carried.domain_expiries();
+        assert_eq!(expiries.len(), 1);
+        assert_eq!(expiries[0].domain, "orig.test");
+        assert_eq!(
+            crate::approvals::widened_identity_domains(&domains, &["bank.com".to_owned()]),
+            vec!["bank.com".to_owned()]
+        );
     }
 }

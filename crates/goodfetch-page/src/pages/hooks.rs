@@ -306,7 +306,10 @@ impl HookPageCallBack {
                     .await
             })
             .await?;
-        let evaluated = page_functions::answered(returns, (Form::Rust, "page.evaluate"))?;
+        let mut evaluated = page_functions::answered(returns, (Form::Rust, "page.evaluate"))?;
+        if let Some(val) = evaluated.value.as_mut() {
+            super::mask_value_typed_secrets(val, &self.page);
+        }
         serde_json::to_value(evaluated).map_err(|error| {
             CallError::protocol(
                 ProtocolFailure::InternalError,

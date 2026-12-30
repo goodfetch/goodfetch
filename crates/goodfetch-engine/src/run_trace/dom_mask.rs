@@ -64,25 +64,7 @@ pub(super) fn mask_dom_snapshot(
         return masks.apply_json_line(bytes.to_vec(), Scope::KeptOutput);
     }
 
-    let mut wholly_secret_masked_indices: HashSet<usize> = HashSet::new();
-    let mut changed = false;
-    if masks.has_masks(Scope::KeptOutput)
-        && let Some(strings) = root.get_mut("strings").and_then(Value::as_array_mut)
-    {
-        for (idx, entry) in strings.iter_mut().enumerate() {
-            if let Some(text) = entry.as_str() {
-                let (masked, wholly) = masks.apply_with_whole_match(text, Scope::KeptOutput);
-                if let Cow::Owned(masked) = masked {
-                    *entry = Value::String(masked);
-                    if wholly {
-                        wholly_secret_masked_indices.insert(idx);
-                    }
-                    changed = true;
-                }
-            }
-        }
-    }
-    changed |= mask_cdp_snapshot_value(&mut root, mask_typed_input, &wholly_secret_masked_indices);
+    let changed = mask_cdp_snapshot_value(&mut root, masks, mask_typed_input);
 
     if changed {
         serde_json::to_vec(&root).unwrap_or_else(|_| bytes.to_vec())
@@ -102,18 +84,14 @@ fn string_at(strings: &[String], index: i64) -> Option<&str> {
     clippy::too_many_lines,
     reason = "single-pass structural classification and pointer rewriting over CDP DOMSnapshot tables"
 )]
-fn mask_cdp_snapshot_value(
-    root: &mut Value,
-    mask_typed_input: bool,
-    secret_masked_indices: &HashSet<usize>,
-) -> bool {
+fn mask_cdp_snapshot_value(root: &mut Value, masks: &Masks, mask_typed_input: bool) -> bool {
     let Some(obj) = root.as_object_mut() else {
         return false;
     };
     let Some(strings_val) = obj.get("strings").and_then(Value::as_array) else {
         return false;
     };
-    let mut strings: Vec<String> = strings_val
+    let original_strings: Vec<String> = strings_val
         .iter()
         .map(|v| v.as_str().unwrap_or_default().to_owned())
         .collect();
@@ -122,10 +100,33 @@ fn mask_cdp_snapshot_value(
         return false;
     };
 
+    let mut wholly_secret_masked_indices: HashSet<usize> = HashSet::new();
+    let mut changed = false;
+    let mut masked_strings: Vec<String> = if masks.has_masks(Scope::KeptOutput) {
+        original_strings
+            .iter()
+            .enumerate()
+            .map(|(idx, text)| {
+                let (masked, wholly) = masks.apply_with_whole_match(text, Scope::KeptOutput);
+                match masked {
+                    Cow::Owned(masked) => {
+                        if wholly {
+                            wholly_secret_masked_indices.insert(idx);
+                        }
+                        changed = true;
+                        masked
+                    }
+                    Cow::Borrowed(_) => text.clone(),
+                }
+            })
+            .collect()
+    } else {
+        original_strings.clone()
+    };
+
     let mut pw_str_idx: Option<i64> = None;
     let mut typed_str_idx: Option<i64> = None;
     let mut removed_indices: BTreeSet<usize> = BTreeSet::new();
-    let mut changed = false;
 
     let mut ensure_placeholder = |kind: NodeMask, strings: &mut Vec<String>| -> i64 {
         match kind {
@@ -147,7 +148,7 @@ fn mask_cdp_snapshot_value(
         let Some(doc_obj) = doc.as_object_mut() else {
             continue;
         };
-        let node_masks = classify_document_nodes(doc_obj, &strings, mask_typed_input);
+        let node_masks = classify_document_nodes(doc_obj, &original_strings, mask_typed_input);
         if node_masks.iter().all(|m| *m == NodeMask::None) {
             continue;
         }
@@ -176,10 +177,11 @@ fn mask_cdp_snapshot_value(
                                 changed |= replace_string_slot(
                                     slot,
                                     mask_kind,
-                                    &mut strings,
+                                    &original_strings,
+                                    &mut masked_strings,
                                     &mut ensure_placeholder,
                                     &mut removed_indices,
-                                    secret_masked_indices,
+                                    &wholly_secret_masked_indices,
                                 );
                             }
                         }
@@ -201,16 +203,17 @@ fn mask_cdp_snapshot_value(
                     while k + 1 < pairs.len() {
                         let is_value_attr = pairs[k]
                             .as_i64()
-                            .and_then(|idx| string_at(&strings, idx))
+                            .and_then(|idx| string_at(&original_strings, idx))
                             .is_some_and(|name| name.eq_ignore_ascii_case("value"));
                         if is_value_attr {
                             changed |= replace_string_slot(
                                 &mut pairs[k + 1],
                                 mask_kind,
-                                &mut strings,
+                                &original_strings,
+                                &mut masked_strings,
                                 &mut ensure_placeholder,
                                 &mut removed_indices,
-                                secret_masked_indices,
+                                &wholly_secret_masked_indices,
                             );
                         }
                         k += 2;
@@ -226,7 +229,7 @@ fn mask_cdp_snapshot_value(
                     arr.iter()
                         .map(|v| {
                             v.as_i64()
-                                .and_then(|idx| string_at(&strings, idx))
+                                .and_then(|idx| string_at(&original_strings, idx))
                                 .is_some_and(|name| name == "#text")
                         })
                         .collect()
@@ -242,10 +245,11 @@ fn mask_cdp_snapshot_value(
                         changed |= replace_string_slot(
                             slot,
                             mask_kind,
-                            &mut strings,
+                            &original_strings,
+                            &mut masked_strings,
                             &mut ensure_placeholder,
                             &mut removed_indices,
-                            secret_masked_indices,
+                            &wholly_secret_masked_indices,
                         );
                     }
                 }
@@ -272,10 +276,11 @@ fn mask_cdp_snapshot_value(
                         changed |= replace_string_slot(
                             slot,
                             mask_kind,
-                            &mut strings,
+                            &original_strings,
+                            &mut masked_strings,
                             &mut ensure_placeholder,
                             &mut removed_indices,
-                            secret_masked_indices,
+                            &wholly_secret_masked_indices,
                         );
                     }
                 }
@@ -297,7 +302,7 @@ fn mask_cdp_snapshot_value(
         }
         for idx in removed_indices {
             if !referenced.contains(&idx)
-                && let Some(slot) = strings.get_mut(idx)
+                && let Some(slot) = masked_strings.get_mut(idx)
             {
                 slot.clear();
             }
@@ -306,7 +311,7 @@ fn mask_cdp_snapshot_value(
 
     obj.insert(
         "strings".to_owned(),
-        Value::Array(strings.into_iter().map(Value::String).collect()),
+        Value::Array(masked_strings.into_iter().map(Value::String).collect()),
     );
     true
 }
@@ -314,7 +319,8 @@ fn mask_cdp_snapshot_value(
 fn replace_string_slot<F>(
     slot: &mut Value,
     kind: NodeMask,
-    strings: &mut Vec<String>,
+    original_strings: &[String],
+    masked_strings: &mut Vec<String>,
     ensure_placeholder: &mut F,
     removed_indices: &mut BTreeSet<usize>,
     secret_masked_indices: &HashSet<usize>,
@@ -335,13 +341,17 @@ where
     if secret_masked_indices.contains(&old_usize) {
         return false;
     }
-    let Some(current) = strings.get(old_usize).map(String::as_str) else {
+    let Some(current) = original_strings.get(old_usize).map(String::as_str) else {
         return false;
     };
-    if current.is_empty() || current == PASSWORD_PLACEHOLDER || current == TYPED_INPUT_PLACEHOLDER {
+    let masked_current = masked_strings.get(old_usize).map(String::as_str);
+    if current.is_empty()
+        || (current == PASSWORD_PLACEHOLDER && masked_current == Some(PASSWORD_PLACEHOLDER))
+        || (current == TYPED_INPUT_PLACEHOLDER && masked_current == Some(TYPED_INPUT_PLACEHOLDER))
+    {
         return false;
     }
-    let replacement = ensure_placeholder(kind, strings);
+    let replacement = ensure_placeholder(kind, masked_strings);
     removed_indices.insert(old_usize);
     *slot = json!(replacement);
     true
@@ -550,6 +560,7 @@ fn collect_referenced_string_indices(doc: &Value, out: &mut HashSet<usize>) {
         "publicId",
         "systemId",
         "frameId",
+        "designMode",
     ] {
         if let Some(v) = doc_obj.get(key) {
             record(v);
@@ -859,6 +870,125 @@ mod tests {
         assert!(
             text_off.contains("design-mode-secret-draft-555"),
             "designMode text stays visible when trace.mask_typed_input=false: {text_off}"
+        );
+    }
+
+    #[test]
+    fn literal_password_matching_dom_keywords_never_disables_structural_masking() {
+        const DOM_KEYWORDS: &[&str] = &[
+            "password",
+            "value",
+            "type",
+            "INPUT",
+            "#text",
+            "read-write",
+            "pass",
+            "word",
+            "typed",
+            "input",
+        ];
+        let masks = Masks::new();
+        let run = masks.for_run(Redaction::On);
+        for &keyword in DOM_KEYWORDS {
+            run.join(
+                "password",
+                &SecretString::from(keyword),
+                Reach::PasswordInput,
+            );
+        }
+
+        let snap = serde_json::to_vec(&json!({
+            "documents": [{
+                "documentURL": 0,
+                "title": 1,
+                "baseURL": 0,
+                "contentLanguage": 2,
+                "encodingName": 2,
+                "publicId": 2,
+                "systemId": 2,
+                "frameId": 2,
+                "nodes": {
+                    "parentIndex": [-1, 0, 0, 0, 3, 0, 5],
+                    "nodeName": [3, 4, 4, 5, 6, 7, 6],
+                    "nodeValue": [2, 2, 2, 2, 13, 2, 15],
+                    "attributes": [
+                        [],
+                        [8, 9, 10, 11],
+                        [8, 12, 10, 13],
+                        [],
+                        [],
+                        [],
+                        []
+                    ],
+                    "inputValue": { "index": [1, 2], "value": [11, 13] },
+                    "textValue": { "index": [3], "value": [13] }
+                },
+                "layout": {
+                    "nodeIndex": [1, 2, 4, 5, 6],
+                    "styles": [[], [], [], [14], [14]],
+                    "bounds": [
+                        [0, 0, 100, 20],
+                        [0, 30, 100, 20],
+                        [0, 60, 100, 20],
+                        [0, 90, 200, 20],
+                        [0, 90, 200, 20]
+                    ],
+                    "text": [11, 13, 13, 2, 15],
+                    "stackingContexts": { "index": [] }
+                },
+                "textBoxes": { "layoutIndex": [], "bounds": [], "start": [], "length": [] }
+            }],
+            "strings": [
+                "https://example.test/login",
+                "Sign in",
+                "",
+                "BODY",
+                "INPUT",
+                "TEXTAREA",
+                "#text",
+                "P",
+                "type",
+                "password",
+                "value",
+                "other-pw-777",
+                "text",
+                "note-canary-666",
+                "read-write",
+                "design-canary-444"
+            ]
+        }))
+        .unwrap();
+
+        let out_on = mask_dom_snapshot(&snap, &masks, Redaction::On, true);
+        let text_on = String::from_utf8(out_on).unwrap();
+        assert!(!text_on.contains("other-pw-777"), "{text_on}");
+        assert!(!text_on.contains("note-canary-666"), "{text_on}");
+        assert!(!text_on.contains("design-canary-444"), "{text_on}");
+        assert!(
+            !text_on.contains("%%password%"),
+            "appended placeholder must never be re-scanned by Masks: {text_on}"
+        );
+        assert!(text_on.contains("\"%password%\""), "{text_on}");
+        assert!(text_on.contains("\"%typed_input%\""), "{text_on}");
+        assert!(
+            text_on.contains("Sign in"),
+            "non-input title stays intact: {text_on}"
+        );
+
+        let out_off = mask_dom_snapshot(&snap, &masks, Redaction::On, false);
+        let text_off = String::from_utf8(out_off).unwrap();
+        assert!(
+            !text_off.contains("other-pw-777"),
+            "password input must stay masked when mask_typed_input=false: {text_off}"
+        );
+        assert!(
+            !text_off.contains("%%password%"),
+            "appended placeholder must never be re-scanned by Masks: {text_off}"
+        );
+        assert!(text_off.contains("\"%password%\""), "{text_off}");
+        assert!(
+            text_off.contains("note-canary-666"),
+            "ordinary typed input stays visible when mask_typed_input=false: {text_off}"
         );
     }
 }

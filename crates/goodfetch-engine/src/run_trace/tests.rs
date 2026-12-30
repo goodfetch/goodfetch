@@ -1936,3 +1936,231 @@ fn b5_persisted_scope_cross_checks_mask_typed_input_and_never_upgrades_redaction
     );
     assert_eq!(meta2.mask_typed_input, Some(false));
 }
+
+#[test]
+fn short_literal_password_never_mutates_structural_metadata_or_skips_dom_masking() {
+    use data_encoding::BASE64;
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    const SHORT_PASSWORDS: &[&str] = &["json", "app", "jpeg", "2026"];
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let masks = Masks::new();
+    let run_mask = masks.for_run(Redaction::On);
+    for &short_pw in SHORT_PASSWORDS {
+        run_mask.join(
+            "password",
+            &SecretString::from(short_pw),
+            Reach::PasswordInput,
+        );
+    }
+    run_mask.join(
+        "api_secret",
+        &SecretString::from("top-secret-999"),
+        Reach::Value,
+    );
+    let trace = RunTrace::new(
+        Arc::clone(&owner),
+        env.folder(),
+        run_mask,
+        CountedWork::default(),
+        true,
+    );
+
+    let dom_json = serde_json::to_vec(&json!({
+        "documents": [{
+            "documentURL": 0,
+            "title": 1,
+            "baseURL": 0,
+            "contentLanguage": 2,
+            "encodingName": 2,
+            "publicId": 2,
+            "systemId": 2,
+            "frameId": 2,
+            "nodes": {
+                "parentIndex": [-1, 0, 0],
+                "nodeName": [3, 4, 4],
+                "nodeValue": [2, 2, 2],
+                "attributes": [
+                    [],
+                    [5, 6, 7, 8],
+                    [5, 9, 7, 10]
+                ],
+                "inputValue": { "index": [1, 2], "value": [8, 10] }
+            },
+            "layout": {
+                "nodeIndex": [1, 2],
+                "styles": [[], []],
+                "bounds": [[0, 0, 100, 20], [0, 30, 100, 20]],
+                "text": [8, 10],
+                "stackingContexts": { "index": [] }
+            },
+            "textBoxes": { "layoutIndex": [], "bounds": [], "start": [], "length": [] }
+        }],
+        "strings": [
+            "https://example.test/login",
+            "Sign in",
+            "",
+            "BODY",
+            "INPUT",
+            "type",
+            "password",
+            "value",
+            "other-pw-888",
+            "text",
+            "top-secret-999"
+        ]
+    }))
+    .unwrap();
+
+    let mut record = super::TimelineRecord::new(TimelineKind::Action);
+    record.timestamp = "2026-12-30T12:00:00Z".to_owned();
+    record.page_id = Some("p1".to_owned());
+    record.name = Some("locator.fill".to_owned());
+    record.frame = Some(super::StoredArtifact::from_bytes(
+        "image/jpeg",
+        b"\xff\xd8\xff\xd9",
+    ));
+    record.dom_snapshot = Some(super::StoredArtifact::from_bytes(
+        "application/json",
+        &dom_json,
+    ));
+
+    goodfetch_test_support::runtime().block_on(async {
+        trace.timeline_append(record).await.unwrap();
+        let _ = trace.flush_segments_snapshot().await.unwrap();
+        owner.stop().await;
+    });
+
+    let seg_raw = std::fs::read_to_string(env.folder().join("trace/segment-000001.jsonl")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(seg_raw.trim()).unwrap();
+    assert_eq!(
+        line["timestamp"],
+        json!("2026-12-30T12:00:00Z"),
+        "short literal password must never corrupt record.timestamp: {line}"
+    );
+    assert_eq!(
+        line["frame"]["content_type"],
+        json!("image/jpeg"),
+        "short literal password must never corrupt frame.content_type: {line}"
+    );
+    assert_eq!(
+        line["dom_snapshot"]["content_type"],
+        json!("application/json"),
+        "short literal password must never corrupt dom_snapshot.content_type: {line}"
+    );
+    let dom_b64 = line["dom_snapshot"]["data_base64"].as_str().unwrap();
+    let decoded_dom = String::from_utf8(BASE64.decode(dom_b64.as_bytes()).unwrap()).unwrap();
+    assert!(
+        !decoded_dom.contains("top-secret-999"),
+        "Secret value leaked in DOM snapshot: {decoded_dom}"
+    );
+    assert!(
+        !decoded_dom.contains("other-pw-888"),
+        "password input value leaked in DOM snapshot: {decoded_dom}"
+    );
+    assert!(decoded_dom.contains("%api_secret%"), "{decoded_dom}");
+    assert!(decoded_dom.contains("%password%"), "{decoded_dom}");
+}
+
+#[test]
+fn reconcile_resume_meta_rejects_and_clears_tampered_scope_against_pre_resume_weakened() {
+    use goodfetch_protocol::run_trace::TraceKeep;
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute("CREATE TABLE run (weakened TEXT NOT NULL) STRICT", [])
+        .unwrap();
+    for stmt in super::TABLES.statements {
+        conn.execute(stmt, []).unwrap();
+    }
+    conn.execute("INSERT INTO run (weakened) VALUES ('[]')", [])
+        .unwrap();
+
+    // 1. Tampered `masking_scope = 'redaction_off'` without pre-resume
+    //    `security.redaction = false` in `run.weakened` must return `None`
+    //    AND clear `masking_scope` / `mask_typed_input` to NULL on disk.
+    super::index::write_run_start_meta(
+        &conn,
+        TraceKeep::Always,
+        super::TraceMaskingScope::RedactionOff,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        super::index::reconcile_resume_meta(
+            &conn,
+            TraceKeep::Always,
+            super::TraceMaskingScope::RedactionOff,
+            true,
+        )
+        .unwrap(),
+        None,
+        "tampered redaction_off without pre-resume run.weakened must fail closed"
+    );
+    let cleared = super::index::read_meta(&conn).unwrap().unwrap();
+    assert_eq!(cleared.masking_scope, None);
+    assert_eq!(cleared.mask_typed_input, None);
+
+    // 2. Tampered `mask_typed_input = 0` without pre-resume
+    //    `trace.mask_typed_input = false` in `run.weakened` must ALSO
+    //    return `None` and clear both columns to NULL.
+    super::index::write_run_start_meta(
+        &conn,
+        TraceKeep::Always,
+        super::TraceMaskingScope::Masked,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        super::index::reconcile_resume_meta(
+            &conn,
+            TraceKeep::Always,
+            super::TraceMaskingScope::Masked,
+            false,
+        )
+        .unwrap(),
+        None,
+        "tampered mask_typed_input=0 without pre-resume run.weakened must fail closed"
+    );
+    let cleared2 = super::index::read_meta(&conn).unwrap().unwrap();
+    assert_eq!(cleared2.masking_scope, None);
+    assert_eq!(cleared2.mask_typed_input, None);
+
+    // 3. Legacy `trace_meta` schema without scope columns returns `Ok(None)` cleanly.
+    let legacy = rusqlite::Connection::open_in_memory().unwrap();
+    legacy
+        .execute("CREATE TABLE run (weakened TEXT NOT NULL) STRICT", [])
+        .unwrap();
+    legacy
+        .execute(
+            "CREATE TABLE trace_meta (
+                 id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+                 trace_keep TEXT NOT NULL,
+                 no_trace_mark TEXT,
+                 no_trace_reason TEXT,
+                 no_trace_folder TEXT,
+                 no_trace_stopped_at TEXT
+             ) STRICT",
+            [],
+        )
+        .unwrap();
+    legacy
+        .execute("INSERT INTO run (weakened) VALUES ('[]')", [])
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO trace_meta (id, trace_keep) VALUES (1, 'always')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        super::index::reconcile_resume_meta(
+            &legacy,
+            TraceKeep::Always,
+            super::TraceMaskingScope::Masked,
+            true,
+        )
+        .unwrap(),
+        None
+    );
+}

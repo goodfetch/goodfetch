@@ -731,3 +731,122 @@ fn borrowed_browser_closes_connection_before_releasing_provider_permit(#[case] p
         engine.await;
     });
 }
+
+#[test]
+fn record_secret_node_normalizes_main_session_to_none() {
+    goodfetch_test_support::runtime().block_on(async {
+        let ((connection, driver), mut played) = replay::connected();
+        let page = PageDriver::played(connection);
+        let main_session = TargetSession(replay::SESSION.to_owned());
+        let oopif_session = TargetSession("OOPIF-SESSION-1".to_owned());
+
+        // 1. Storage & query normalization on PageDriver.
+        page.record_secret_node(Some(replay::SESSION.to_owned()), 101);
+        page.record_secret_node(None, 102);
+        page.record_secret_node(Some("OOPIF-SESSION-1".to_owned()), 201);
+
+        let main_nodes = page.secret_nodes_for_session(None);
+        assert!(
+            main_nodes.contains(&101) && main_nodes.contains(&102) && !main_nodes.contains(&201),
+            "main-session Secret nodes must canonicalize to session=None: {main_nodes:?}"
+        );
+        assert_eq!(
+            page.secret_nodes_for_session(Some(replay::SESSION)),
+            main_nodes,
+            "querying with explicit main session ID must return the same canonical None bucket"
+        );
+        let oopif_nodes = page.secret_nodes_for_session(Some("OOPIF-SESSION-1"));
+        assert!(
+            oopif_nodes.contains(&201) && !oopif_nodes.contains(&101),
+            "OOPIF Secret nodes must remain isolated under their OOPIF session ID: {oopif_nodes:?}"
+        );
+
+        // 2. Producer normalization in `CdpPage::take_guard_focused_backend_node_id`:
+        //    same-origin child frame passes `Some(&main_session)` -> returns `(None, id)`;
+        //    cross-origin OOPIF passes `Some(&oopif_session)` -> returns `(Some(oopif), id)`.
+        let ((), (main_res, oopif_res)) = tokio::join!(
+            async {
+                driver.run().await;
+            },
+            async {
+                let server = async {
+                    for (expected_session, backend_id) in
+                        [(replay::SESSION, 301_i64), ("OOPIF-SESSION-1", 401_i64)]
+                    {
+                        let eval = played.command().await;
+                        assert_eq!(eval["method"], json!("Runtime.evaluate"));
+                        assert_eq!(eval["sessionId"], json!(expected_session));
+                        played
+                            .send(&[json!({
+                                "id": eval["id"],
+                                "sessionId": expected_session,
+                                "result": {
+                                    "result": { "type": "object", "objectId": "obj-1" }
+                                }
+                            })])
+                            .await;
+
+                        let desc = played.command().await;
+                        assert_eq!(desc["method"], json!("DOM.describeNode"));
+                        assert_eq!(desc["sessionId"], json!(expected_session));
+                        played
+                            .send(&[json!({
+                                "id": desc["id"],
+                                "sessionId": expected_session,
+                                "result": {
+                                    "node": {
+                                        "nodeId": 1,
+                                        "backendNodeId": backend_id,
+                                        "nodeType": 1,
+                                        "nodeName": "INPUT",
+                                        "localName": "input",
+                                        "nodeValue": ""
+                                    }
+                                }
+                            })])
+                            .await;
+
+                        let rel = played.command().await;
+                        assert_eq!(rel["method"], json!("Runtime.releaseObject"));
+                        assert_eq!(rel["sessionId"], json!(expected_session));
+                        played
+                            .send(&[json!({
+                                "id": rel["id"],
+                                "sessionId": expected_session,
+                                "result": {}
+                            })])
+                            .await;
+                    }
+                    drop(played);
+                };
+                let client = async {
+                    let (main_res, oopif_res) = {
+                        let cdp = CdpPage::of(&page);
+                        let main_res = cdp
+                            .take_guard_focused_backend_node_id(Some(&main_session), 7)
+                            .await;
+                        let oopif_res = cdp
+                            .take_guard_focused_backend_node_id(Some(&oopif_session), 9)
+                            .await;
+                        (main_res, oopif_res)
+                    };
+                    drop(page);
+                    (main_res, oopif_res)
+                };
+                let ((), res) = tokio::join!(server, client);
+                res
+            }
+        );
+
+        assert_eq!(
+            main_res,
+            Some((None, 301)),
+            "same-origin child frame using main session must normalize to session=None"
+        );
+        assert_eq!(
+            oopif_res,
+            Some((Some("OOPIF-SESSION-1".to_owned()), 401)),
+            "OOPIF target session must keep its OOPIF session ID"
+        );
+    });
+}

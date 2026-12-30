@@ -4187,6 +4187,7 @@ impl PageDriver {
     /// a Secret placeholder is being typed so live `DOMSnapshot` queries track
     /// its rendered bounding box across scroll, resize, reflow, and SPA updates.
     pub(crate) fn record_secret_node(&self, session: Option<String>, backend_node_id: i64) {
+        let session = session.filter(|s| s.as_str() != self.session.0.as_str());
         let mut state = self.shared.mask_state.lock();
         if state
             .secret_nodes
@@ -4220,6 +4221,7 @@ impl PageDriver {
         &self,
         session: Option<&str>,
     ) -> std::collections::BTreeSet<i64> {
+        let session = session.filter(|s| *s != self.session.0.as_str());
         let state = self.shared.mask_state.lock();
         state
             .secret_nodes

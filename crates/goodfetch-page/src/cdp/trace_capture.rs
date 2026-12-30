@@ -794,12 +794,11 @@ impl CdpPage {
                 .await
             {
                 Ok(resp) => resp.model,
-                Err(failure) => {
-                    if failure.to_string().contains("Could not compute box model") {
-                        return Ok(None);
-                    }
-                    return Err("OOPIF DOM.getBoxModel failed");
-                }
+                Err(goodfetch_cdp::Failure::Refused {
+                    refusal: goodfetch_cdp::Refusal::NoBoxModel,
+                    ..
+                }) => return Ok(None),
+                Err(_) => return Err("OOPIF DOM.getBoxModel failed"),
             };
             if model.content.len() < 8 {
                 return Err("OOPIF content quad truncated");
@@ -911,7 +910,10 @@ impl CdpPage {
             .page
             .command_target(session, &runtime::ReleaseObjectParams { object_id })
             .await;
-        described.map(|d| (session.map(|s| s.0.clone()), d.node.backend_node_id))
+        let oopif_session = session
+            .filter(|s| !self.is_main_session(s))
+            .map(|s| s.0.clone());
+        described.map(|d| (oopif_session, d.node.backend_node_id))
     }
 }
 

@@ -210,7 +210,7 @@ pub(super) async fn run_timeline(
             (
                 segments,
                 live.trace.no_trace_mark(),
-                live.trace.proven_scope(),
+                Some(live.trace.proven_scope()),
                 false,
                 Some(live.identity.folder().to_owned()),
             )
@@ -253,7 +253,10 @@ pub(super) async fn run_timeline(
     };
     indexed.extend(live_segments);
     let no_trace = live_no_trace.or_else(|| meta.and_then(|m| m.no_trace));
-    let required_scope = live_scope.or(persisted_scope);
+    let required_scope = match live_scope {
+        Some(scope) => scope,
+        None => persisted_scope,
+    };
     let run_ended = live_ended && lifecycle_ended;
     let after = params.after;
     let limit = params.limit;
@@ -329,7 +332,7 @@ pub(super) async fn trace_step_artifact(
             let _ = live.trace.flush_segments_snapshot().await;
             (
                 Some(live.identity.folder().to_owned()),
-                live.trace.proven_scope(),
+                Some(live.trace.proven_scope()),
             )
         } else {
             (None, None)
@@ -365,7 +368,10 @@ pub(super) async fn trace_step_artifact(
             .await
             .map_err(failed)?,
     };
-    let required_scope = live_scope.or(persisted_scope);
+    let required_scope = match live_scope {
+        Some(scope) => scope,
+        None => persisted_scope,
+    };
     let read_folder = folder.clone();
     let handle_id = params.handle_id.clone();
     let expected_digest = params.digest.clone();

@@ -25,6 +25,7 @@ fn refusal(message: &str) -> Refusal {
     "No data found for resource with given identifier",
     Refusal::ResourceGone
 )]
+#[case::no_box_model("Could not compute box model.", Refusal::NoBoxModel)]
 #[case::unknown("Something the table has never seen", Refusal::Unrecognized)]
 fn each_message_of_the_browser_becomes_its_refusal(
     #[case] message: &str,

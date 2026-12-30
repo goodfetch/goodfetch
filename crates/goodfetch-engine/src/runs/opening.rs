@@ -1166,11 +1166,11 @@ impl Opening {
             .as_deref()
             .and_then(ProgressMessage::parse);
         let listed = recorded.weakened.clone();
+        let trace_masking =
+            reconcile_resumed_trace_masking(&state, &run_id, &folder, settings.as_ref()).await?;
         let (weakened, changed) = applied(&recorded, settings.as_ref(), &state)
             .await
             .map_err(|error| RunError::of_state(&run_id, &folder, error))?;
-        let trace_masking =
-            reconcile_resumed_trace_masking(&state, &run_id, &folder, settings.as_ref()).await?;
         let keys = unlocked.keys(&weakened);
         let extra_limit_scopes = self
             .read_extra_limit_scopes(&state, &run_id, &folder)

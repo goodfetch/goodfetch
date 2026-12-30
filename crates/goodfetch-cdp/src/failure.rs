@@ -54,6 +54,9 @@ pub enum Refusal {
     /// `Network.getResponseBody` (evicted from durable/network buffers or
     /// empty).
     ResourceGone,
+    /// The node has no painted layout box (for example, `display: none`),
+    /// so `DOM.getBoxModel` cannot compute its quads.
+    NoBoxModel,
     /// A message this table does not know yet: logged at `warn`, and the
     /// call that met it raises its own generic code (ADR 0127).
     Unrecognized,
@@ -111,7 +114,7 @@ pub enum Failure {
 
 /// The messages the browser refuses with, each with its meaning. Chromium's
 /// texts, as its protocol handlers word them.
-const REFUSALS: [(&str, Refusal); 12] = [
+const REFUSALS: [(&str, Refusal); 13] = [
     ("Target closed", Refusal::TargetGone),
     ("Session with given id not found", Refusal::TargetGone),
     ("No target with given id found", Refusal::TargetGone),
@@ -133,6 +136,7 @@ const REFUSALS: [(&str, Refusal); 12] = [
         "No data found for resource with given identifier",
         Refusal::ResourceGone,
     ),
+    ("Could not compute box model", Refusal::NoBoxModel),
 ];
 
 impl Failure {

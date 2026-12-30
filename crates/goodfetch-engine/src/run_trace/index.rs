@@ -117,14 +117,18 @@ pub fn write_run_start_meta(
     Ok(())
 }
 
-/// Reconciles `trace_meta` on Run resume (B5): never silently upgrades
-/// `redaction_off` to `masked` or `mask_typed_input = false` to `true`, and
-/// never fabricates a scope proof over a missing/unproven `trace_meta` row.
+/// Reconciles `trace_meta` on Run resume (B5 / I4): cross-checks prior
+/// `trace_meta` against pre-resume `run.weakened` via
+/// [`verified_persisted_scope`], never silently upgrades `redaction_off` to
+/// `masked` or `mask_typed_input = false` to `true`, and clears tampered or
+/// unproven `masking_scope` / `mask_typed_input` columns to `NULL` so later
+/// `applied()` writes or crashes can never resurrect invalid scope proof.
 /// Downgrades `masked` -> `redaction_off` (or `mask_typed_input`: `true` ->
 /// `false`) immediately when the resumed settings weaken masking.
 ///
 /// Returns the reconciled `(masking_scope, mask_typed_input)` if a valid prior
-/// scope proof existed, or `None` if capture-time scope proof is missing.
+/// scope proof existed, or `None` if capture-time scope proof is missing or
+/// failed verification.
 ///
 /// # Errors
 ///
@@ -141,9 +145,20 @@ pub fn reconcile_resume_meta(
     let Some(existing) = read_meta(connection)? else {
         return Ok(None);
     };
-    let (Some(prior_scope), Some(prior_mask_typed)) =
-        (existing.masking_scope, existing.mask_typed_input)
+    let verified_prior = verified_persisted_scope(connection, Some(&existing))?;
+    let (Some(prior_scope), Some(prior_mask_typed)) = (verified_prior, existing.mask_typed_input)
     else {
+        if has_trace_meta_scope_columns(connection)? {
+            connection
+                .prepare_cached(
+                    "UPDATE trace_meta
+                     SET trace_keep = ?1,
+                         masking_scope = NULL,
+                         mask_typed_input = NULL
+                     WHERE id = 1",
+                )?
+                .execute(params![keep.as_str()])?;
+        }
         return Ok(None);
     };
     let effective_scope = match (prior_scope, resumed_scope) {
@@ -286,6 +301,14 @@ pub fn read_segments(connection: &Connection) -> rusqlite::Result<Vec<SegmentMet
     rows.collect()
 }
 
+fn has_trace_meta_scope_columns(connection: &Connection) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached("PRAGMA table_info(trace_meta)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == "masking_scope"))
+}
+
 /// Reads `trace_meta` (`trace.keep`, optional `NoTraceMark`, and capture-time
 /// masking metadata) from the run file if present. Older or altered tables
 /// lacking `masking_scope` return `masking_scope: None` so readers fail closed
@@ -298,12 +321,7 @@ pub fn read_meta(connection: &Connection) -> rusqlite::Result<Option<TraceMeta>>
     if !has_table(connection, "trace_meta")? {
         return Ok(None);
     }
-    let has_scope_col: bool = connection
-        .prepare_cached("PRAGMA table_info(trace_meta)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .any(|name| name == "masking_scope");
-    if !has_scope_col {
+    if !has_trace_meta_scope_columns(connection)? {
         let mut statement = connection.prepare_cached(
             "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at
              FROM trace_meta

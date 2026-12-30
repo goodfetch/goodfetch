@@ -132,6 +132,35 @@ const MULTILINE_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+const IFRAME_SEC_HOST_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Same-Origin Iframe Secret Fixture</title></head>
+<body style="margin:0;padding:0;background:#ffffff;overflow:hidden;">
+  <div id="banner" style="position:fixed;left:0;top:0;width:600px;height:80px;background:rgb(230,25,25);"></div>
+  <iframe id="child-frame" src="/iframe-sec-child" style="position:fixed;left:40px;top:140px;width:360px;height:120px;border:none;padding:0;box-sizing:border-box;background:#ffffff;"></iframe>
+  <div id="tick" style="position:fixed;right:0;bottom:0;width:16px;height:16px;background:#00ff00;"></div>
+  <script>
+    let n = 0;
+    function tick() {
+      n = (n + 1) % 360;
+      document.getElementById("tick").style.background = `hsl(${n} 80% 50%)`;
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
+"#;
+
+const IFRAME_SEC_CHILD_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;background:#ffffff;overflow:hidden;">
+  <input id="iframe-sec" type="text" style="position:fixed;left:20px;top:20px;width:300px;height:60px;background:#ffffff;color:#000000;border:none;outline:none;font-size:24px;box-sizing:border-box;">
+</body>
+</html>
+"#;
+
 /// Local loopback HTTP fixture serving the deterministic masking page and a
 /// header-echo endpoint.
 struct MaskSite {
@@ -144,7 +173,7 @@ impl MaskSite {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                std::thread::spawn(move || serve_mask_site(stream));
+                std::thread::spawn(move || serve_mask_site(stream, port));
             }
         });
         Self { port }
@@ -155,7 +184,7 @@ impl MaskSite {
     }
 }
 
-fn serve_mask_site(mut stream: TcpStream) {
+fn serve_mask_site(mut stream: TcpStream, port: u16) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut head = Vec::new();
     let mut buf = [0u8; 4096];
@@ -171,12 +200,41 @@ fn serve_mask_site(mut stream: TcpStream) {
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
-    let (content_type, body) = if path.starts_with("/api/echo") {
+    let dynamic_body: String;
+    let (content_type, body): (&str, &str) = if path.starts_with("/api/echo") {
         ("application/json", r#"{"ok":true}"#)
     } else if path.starts_with("/scrollable") || path.starts_with("/spa-next") {
         ("text/html; charset=utf-8", SCROLLABLE_HTML)
     } else if path.starts_with("/iframe-pw") {
         ("text/html; charset=utf-8", IFRAME_PW_HTML)
+    } else if path.starts_with("/iframe-sec-host") {
+        ("text/html; charset=utf-8", IFRAME_SEC_HOST_HTML)
+    } else if path.starts_with("/iframe-sec-child") {
+        ("text/html; charset=utf-8", IFRAME_SEC_CHILD_HTML)
+    } else if path.starts_with("/hidden-oopif") {
+        dynamic_body = format!(
+            r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Hidden OOPIF Fixture</title></head>
+<body style="margin:0;padding:0;background:#ffffff;overflow:hidden;">
+  <div id="banner" style="position:fixed;left:0;top:0;width:600px;height:80px;background:rgb(230,25,25);"></div>
+  <input id="pw" type="password" value="visible-pw-999" style="position:fixed;left:40px;top:140px;width:320px;height:48px;background:#ffffff;color:#000000;border:none;outline:none;box-sizing:border-box;">
+  <iframe id="hidden-oopif" src="http://oopif.test:{port}/iframe-pw" onload="window.__oopifLoaded = true" style="display:none;"></iframe>
+  <div id="tick" style="position:fixed;right:0;bottom:0;width:16px;height:16px;background:#00ff00;"></div>
+  <script>
+    let n = 0;
+    function tick() {{
+      n = (n + 1) % 360;
+      document.getElementById("tick").style.background = `hsl(${{n}} 80% 50%)`;
+      requestAnimationFrame(tick);
+    }}
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
+"#
+        );
+        ("text/html; charset=utf-8", &dynamic_body)
     } else if path.starts_with("/multiline") {
         ("text/html; charset=utf-8", MULTILINE_HTML)
     } else {
@@ -189,17 +247,25 @@ fn serve_mask_site(mut stream: TcpStream) {
     let _ = stream.write_all(response.as_bytes());
 }
 
-fn site_settings(host: &str, extra: Map<String, Value>) -> Value {
+fn sites_settings(hosts: &[&str], extra: Map<String, Value>) -> Value {
     let mut settings = extra;
-    let hosts = [host.to_owned()];
-    allow_private(&mut settings, hosts.iter());
+    let host_strings: Vec<String> = hosts.iter().map(|h| (*h).to_owned()).collect();
+    allow_private(&mut settings, host_strings.iter());
+    let resolve: Map<String, Value> = host_strings
+        .into_iter()
+        .map(|h| (h, json!(["127.0.0.1"])))
+        .collect();
     settings
         .entry("network")
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .unwrap()
-        .insert("resolve".to_owned(), json!({ host: ["127.0.0.1"] }));
+        .insert("resolve".to_owned(), Value::Object(resolve));
     Value::Object(settings)
+}
+
+fn site_settings(host: &str, extra: Map<String, Value>) -> Value {
+    sites_settings(&[host], extra)
 }
 
 fn proving_ground_settings(proving_ground: &ProvingGround, extra: Map<String, Value>) -> Value {
@@ -1924,10 +1990,34 @@ fn failed_password_fill_short_literal_password_and_wait_for_function_mask_secret
         }),
     );
     assert_eq!(fetch_pw["result"]["value"], json!(200), "{fetch_pw}");
-    // Wait briefly so Chromium's `Network.loadingFinished` event reaches `PageEvents` before `run.finish`.
-    std::thread::sleep(Duration::from_millis(150));
 
-    let finished = client.call(10, "run.finish", &json!({ "run_id": "b4b7-run" }));
+    // Deterministically wait until `PageEvents` processes `Network.loadingFinished`
+    // and `RunTrace` flushes the `/api/echo` network step to the Timeline segment.
+    let mut next_id = 10_i64;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_echo = false;
+    while Instant::now() < deadline {
+        let tl = client.call(
+            next_id,
+            "run.timeline",
+            &json!({ "run_id": "b4b7-run", "limit": 500, "kinds": ["network"] }),
+        );
+        next_id += 1;
+        if tl["result"]["steps"].as_array().is_some_and(|steps| {
+            steps
+                .iter()
+                .any(|s| s["url"].as_str().is_some_and(|u| u.contains("/api/echo")))
+        }) {
+            saw_echo = true;
+            break;
+        }
+    }
+    assert!(
+        saw_echo,
+        "B7: /api/echo network step never reached run.timeline"
+    );
+
+    let finished = client.call(next_id, "run.finish", &json!({ "run_id": "b4b7-run" }));
     assert_eq!(
         finished["result"]["lifecycle"],
         json!("finished"),
@@ -1977,5 +2067,506 @@ fn failed_password_fill_short_literal_password_and_wait_for_function_mask_secret
         collie.close().await.unwrap();
     });
 
+    assert!(daemon.terminate());
+}
+
+/// Regression test for I3: filling a Secret placeholder into a plain
+/// `<input type="text">` inside a same-origin `<iframe>` under
+/// `trace.mask_typed_input = false` must canonicalize the main CDP session to
+/// `session = None` so BOTH Live view frames and Timeline trace frames blank
+/// the iframe Secret field while non-secret content stays visible.
+#[test]
+fn same_origin_iframe_secret_fill_is_blanked_in_live_view_and_trace_frames() {
+    const SECRET_ENV: &str = "GF_MASK_I3_IFRAME_SECRET";
+    const SECRET_VALUE: &str = "i3-same-origin-iframe-secret-9412";
+
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let cache = browser_cache(&env).unwrap();
+    let site = MaskSite::start();
+
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[
+            ("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap()),
+            (SECRET_ENV, SECRET_VALUE),
+        ],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("foreground Daemon listens on TCP");
+    };
+    let mut client = open_daemon(&env, &endpoint);
+
+    let mut extra = Map::new();
+    extra.insert(
+        "trace".to_owned(),
+        json!({ "keep": "always", "mask_typed_input": false }),
+    );
+    extra.insert(
+        "secrets".to_owned(),
+        json!({
+            "placeholders": {
+                "iframe_secret": { "reference": format!("env:{SECRET_ENV}"), "domains": ["mask.test"] }
+            }
+        }),
+    );
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "i3-iframe-sec", "settings": site_settings("mask.test", extra) }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let opened_resp = client.call(2, "run.new_page", &json!({ "run_id": "i3-iframe-sec" }));
+    let session_id = opened_resp["result"]["session_id"].clone();
+    let page = opened(&opened_resp);
+    let went = client.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": site.url("mask.test", "/iframe-sec-host") }),
+    );
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+    let (vw, vh) = viewport_size(&mut client, 4, &page.page_id.0);
+
+    let mut ws = open_live_view(&env, address, &session_id, 1280, 720);
+    let mut ws_messages = Vec::new();
+    let _ = next_live_view_frame(&mut ws, &mut ws_messages);
+
+    let fill_res = client.call(
+        5,
+        "locator.fill",
+        &json!({
+            "locator": {
+                "page_id": page.page_id,
+                "selector": "#iframe-sec",
+                "frames": [{ "kind": "owner", "locator": { "selector": "#child-frame" } }],
+            },
+            "value": "",
+            "secret": "iframe_secret",
+        }),
+    );
+    assert!(fill_res.get("result").is_some(), "{fill_res}");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut lv_blanked = false;
+    let mut last_pixels = [[0u8; 3]; 2];
+    while Instant::now() < deadline {
+        let frame_msg = next_live_view_frame(&mut ws, &mut ws_messages);
+        let jpeg = BASE64
+            .decode(frame_msg["data"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let banner_px = sample_css_pixel(&jpeg, 200.0, 40.0, vw, vh);
+        let iframe_sec_px = sample_css_pixel(&jpeg, 210.0, 190.0, vw, vh);
+        last_pixels = [banner_px, iframe_sec_px];
+        if is_visible_red(banner_px) && is_blanked_charcoal(iframe_sec_px) {
+            lv_blanked = true;
+            break;
+        }
+    }
+    assert!(
+        lv_blanked,
+        "I3: Live view must blank Secret-filled input inside same-origin iframe (last banner/iframe pixels: {last_pixels:?})"
+    );
+    let _ = ws.close(None);
+
+    let finished = client.call(6, "run.finish", &json!({ "run_id": "i3-iframe-sec" }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    drop(client);
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let collie =
+            Collie::connect(ConnectOptions::default().environment(daemon_sdk_env(&env, address)))
+                .await
+                .unwrap();
+        let view = collie
+            .open_run(&RunId::parse("i3-iframe-sec").unwrap())
+            .unwrap();
+        let tl = view.timeline().limit(500).await.unwrap().into_inner();
+        let fill_step = tl
+            .steps
+            .iter()
+            .find(|s| s.kind == TimelineKind::Action && s.name.as_deref() == Some("locator.fill"))
+            .expect("expected locator.fill step");
+        let fh = fill_step.frame.as_ref().expect("expected trace frame");
+        let dh = fill_step
+            .dom_snapshot
+            .as_ref()
+            .expect("expected DOM snapshot");
+
+        let trace = view.trace().await.unwrap().expect("trace");
+        let frame_bytes =
+            collect_stream(trace.step_artifact(fh.handle_id.clone(), fh.digest.clone())).await;
+        let dom_bytes =
+            collect_stream(trace.step_artifact(dh.handle_id.clone(), dh.digest.clone())).await;
+
+        assert!(is_visible_red(sample_css_pixel(
+            &frame_bytes,
+            200.0,
+            40.0,
+            vw,
+            vh
+        )));
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(&frame_bytes, 210.0, 190.0, vw, vh)),
+            "I3: trace frame must blank Secret-filled input inside same-origin iframe"
+        );
+        let dom_text = String::from_utf8_lossy(&dom_bytes);
+        assert!(
+            !dom_text.contains(SECRET_VALUE) && dom_text.contains("%iframe_secret%"),
+            "I3: DOM snapshot must mask iframe Secret value: {dom_text}"
+        );
+
+        view.close();
+        collie.close().await.unwrap();
+    });
+
+    assert!(daemon.terminate());
+}
+
+/// Regression test for I6: a hidden (`display: none`) cross-origin OOPIF
+/// holding a `<input type="password">` triggers Chromium's
+/// `"Could not compute box model."` refusal (`Refusal::NoBoxModel`), which
+/// must be treated as an unpainted frame (`Ok(None)`) rather than failing
+/// closed and dropping Live view or Timeline trace frames for the page.
+#[test]
+fn hidden_cross_origin_oopif_password_does_not_break_live_view_or_trace_frames() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let cache = browser_cache(&env).unwrap();
+    let site = MaskSite::start();
+
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("foreground Daemon listens on TCP");
+    };
+    let mut client = open_daemon(&env, &endpoint);
+
+    let mut extra = Map::new();
+    extra.insert("trace".to_owned(), json!({ "keep": "always" }));
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "i6-hidden-oopif",
+            "settings": sites_settings(&["mask.test", "oopif.test"], extra),
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let opened_resp = client.call(2, "run.new_page", &json!({ "run_id": "i6-hidden-oopif" }));
+    let session_id = opened_resp["result"]["session_id"].clone();
+    let page = opened(&opened_resp);
+    let went = client.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": site.url("mask.test", "/hidden-oopif") }),
+    );
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+
+    // Wait deterministically for the hidden cross-origin OOPIF to finish loading.
+    let loaded = client.call(
+        4,
+        "page.wait_for_function",
+        &json!({
+            "page_id": page.page_id,
+            "function": "() => window.__oopifLoaded === true",
+        }),
+    );
+    assert_eq!(loaded["result"]["value"], json!(true), "{loaded}");
+    let (vw, vh) = viewport_size(&mut client, 5, &page.page_id.0);
+
+    let mut ws = open_live_view(&env, address, &session_id, 1280, 720);
+    let mut ws_messages = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut lv_ok = false;
+    while Instant::now() < deadline {
+        let frame_msg = next_live_view_frame(&mut ws, &mut ws_messages);
+        let jpeg = BASE64
+            .decode(frame_msg["data"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let banner_px = sample_css_pixel(&jpeg, 200.0, 40.0, vw, vh);
+        let pw_px = sample_css_pixel(&jpeg, 200.0, 164.0, vw, vh);
+        if is_visible_red(banner_px) && is_blanked_charcoal(pw_px) {
+            lv_ok = true;
+            break;
+        }
+    }
+    assert!(
+        lv_ok,
+        "I6: Live view must continue blanking visible #pw when a hidden cross-origin OOPIF is present"
+    );
+    let _ = ws.close(None);
+
+    let clicked = client.call(
+        6,
+        "locator.click",
+        &json!({ "locator": { "page_id": page.page_id, "selector": "#banner" } }),
+    );
+    assert!(clicked.get("result").is_some(), "{clicked}");
+
+    let finished = client.call(7, "run.finish", &json!({ "run_id": "i6-hidden-oopif" }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    drop(client);
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let collie =
+            Collie::connect(ConnectOptions::default().environment(daemon_sdk_env(&env, address)))
+                .await
+                .unwrap();
+        let view = collie
+            .open_run(&RunId::parse("i6-hidden-oopif").unwrap())
+            .unwrap();
+        let tl = view.timeline().limit(500).await.unwrap().into_inner();
+        let click_step = tl
+            .steps
+            .iter()
+            .find(|s| s.kind == TimelineKind::Action && s.name.as_deref() == Some("locator.click"))
+            .expect("expected locator.click step");
+        let fh = click_step
+            .frame
+            .as_ref()
+            .expect("I6: trace frame must not be dropped when a hidden cross-origin OOPIF returns NoBoxModel");
+        let trace = view.trace().await.unwrap().expect("trace");
+        let frame_bytes =
+            collect_stream(trace.step_artifact(fh.handle_id.clone(), fh.digest.clone())).await;
+
+        assert!(is_visible_red(sample_css_pixel(
+            &frame_bytes,
+            200.0,
+            40.0,
+            vw,
+            vh
+        )));
+        assert!(
+            is_blanked_charcoal(sample_css_pixel(&frame_bytes, 200.0, 164.0, vw, vh)),
+            "I6: trace frame must blank visible #pw with hidden cross-origin OOPIF present"
+        );
+
+        view.close();
+        collie.close().await.unwrap();
+    });
+
+    assert!(daemon.terminate());
+}
+
+/// Regression test for I4: tampering `trace_meta.masking_scope = 'redaction_off'`
+/// on a paused Run whose pre-resume `run.weakened` never weakened
+/// `security.redaction`, then resuming with `security.redaction = false`, must
+/// verify against pre-resume `run.weakened`, clear `trace_meta` to `NULL`, and
+/// fail closed (`trace_masking_unproven`) across `run.timeline`,
+/// `trace.step_artifact`, and `run.trace` both WHILE the resumed Run is live
+/// and AFTER `run.finish`.
+#[test]
+fn tampered_trace_meta_fails_closed_across_resume_while_live_and_after_finish() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!("daemon.address = \"{ANY_PORT}\"\n"));
+    let cache = browser_cache(&env).unwrap();
+    let site = MaskSite::start();
+
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    let mut client = open_daemon(&env, &endpoint);
+
+    let mut extra = Map::new();
+    extra.insert("trace".to_owned(), json!({ "keep": "always" }));
+    let started = client.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "i4-tamper", "settings": site_settings("mask.test", extra) }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let page = opened(&client.call(2, "run.new_page", &json!({ "run_id": "i4-tamper" })));
+    let went = client.call(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": site.url("mask.test", "/form") }),
+    );
+    assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+    let clicked = client.call(
+        4,
+        "locator.click",
+        &json!({ "locator": { "page_id": page.page_id, "selector": "#banner" } }),
+    );
+    assert!(clicked.get("result").is_some(), "{clicked}");
+
+    // Read a legitimate Timeline step frame handle before tampering.
+    let pre_tl = client.call(
+        5,
+        "run.timeline",
+        &json!({ "run_id": "i4-tamper", "limit": 100 }),
+    );
+    let click_step = pre_tl["result"]["steps"]
+        .as_array()
+        .expect("steps array")
+        .iter()
+        .find(|s| s["kind"] == json!("action") && s["name"] == json!("locator.click"))
+        .expect("locator.click step before pause");
+    let frame_handle = click_step["frame"]["handle_id"]
+        .as_str()
+        .expect("frame handle_id")
+        .to_owned();
+    let frame_digest = click_step["frame"]["digest"]
+        .as_str()
+        .expect("frame digest")
+        .to_owned();
+
+    let paused = client.call(6, "run.pause", &json!({ "run_id": "i4-tamper" }));
+    assert_eq!(paused["result"]["lifecycle"], json!("stopped"), "{paused}");
+    assert_eq!(
+        paused["result"]["stop_reason"]["kind"],
+        json!("pause"),
+        "{paused}"
+    );
+
+    // Tamper `trace_meta.masking_scope` while pre-resume `run.weakened` is still `[]`.
+    let run_file = HomeLayout::of(env.home()).run_file("i4-tamper");
+    let run_db = Connection::open(&run_file).unwrap();
+    run_db
+        .execute(
+            "UPDATE trace_meta SET masking_scope = 'redaction_off' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    drop(run_db);
+
+    // Resume with `security.redaction = false`: reconciliation MUST validate
+    // against pre-resume `run.weakened` BEFORE `applied()` writes weakened state!
+    let resumed = client.call(
+        7,
+        "run.resume",
+        &json!({
+            "run_id": "i4-tamper",
+            "settings": {
+                "security": { "redaction": false },
+                "trace": { "keep": "always" },
+            },
+        }),
+    );
+    assert_eq!(
+        resumed["result"]["lifecycle"],
+        json!("running"),
+        "{resumed}"
+    );
+
+    // Verify `trace_meta` was cleared to NULL on disk during resume reconciliation.
+    let run_db = Connection::open(&run_file).unwrap();
+    let (scope_after, mask_typed_after): (Option<String>, Option<i64>) = run_db
+        .query_row(
+            "SELECT masking_scope, mask_typed_input FROM trace_meta WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    drop(run_db);
+    assert_eq!(
+        scope_after, None,
+        "I4: tampered trace_meta.masking_scope must be cleared to NULL on resume"
+    );
+    assert_eq!(
+        mask_typed_after, None,
+        "I4: tampered trace_meta.mask_typed_input must be cleared to NULL on resume"
+    );
+
+    // While the resumed Run is LIVE, all three trace readers MUST fail closed
+    // with `trace_masking_unproven` (never falling back to persisted scope).
+    let live_tl = client.call(
+        8,
+        "run.timeline",
+        &json!({ "run_id": "i4-tamper", "limit": 100 }),
+    );
+    assert_eq!(
+        live_tl["error"]["data"]["code"],
+        json!("trace_masking_unproven"),
+        "I4: live run.timeline must fail closed: {live_tl}"
+    );
+    let live_art = client.call(
+        9,
+        "trace.step_artifact",
+        &json!({
+            "run_id": "i4-tamper",
+            "handle_id": frame_handle,
+            "digest": frame_digest,
+        }),
+    );
+    assert_eq!(
+        live_art["error"]["data"]["code"],
+        json!("trace_masking_unproven"),
+        "I4: live trace.step_artifact must fail closed: {live_art}"
+    );
+    let live_trace = client.call(10, "run.trace", &json!({ "run_id": "i4-tamper" }));
+    assert_eq!(
+        live_trace["error"]["data"]["code"],
+        json!("trace_masking_unproven"),
+        "I4: live run.trace must fail closed: {live_trace}"
+    );
+
+    let finished = client.call(11, "run.finish", &json!({ "run_id": "i4-tamper" }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+
+    // After `run.finish`, all three readers MUST STILL fail closed.
+    let end_tl = client.call(
+        12,
+        "run.timeline",
+        &json!({ "run_id": "i4-tamper", "limit": 100 }),
+    );
+    assert_eq!(
+        end_tl["error"]["data"]["code"],
+        json!("trace_masking_unproven"),
+        "I4: finished run.timeline must fail closed: {end_tl}"
+    );
+    let end_art = client.call(
+        13,
+        "trace.step_artifact",
+        &json!({
+            "run_id": "i4-tamper",
+            "handle_id": frame_handle,
+            "digest": frame_digest,
+        }),
+    );
+    assert_eq!(
+        end_art["error"]["data"]["code"],
+        json!("trace_masking_unproven"),
+        "I4: finished trace.step_artifact must fail closed: {end_art}"
+    );
+    let end_trace = client.call(14, "run.trace", &json!({ "run_id": "i4-tamper" }));
+    assert_eq!(
+        end_trace["error"]["data"]["code"],
+        json!("trace_masking_unproven"),
+        "I4: finished run.trace must fail closed: {end_trace}"
+    );
+
+    drop(client);
     assert!(daemon.terminate());
 }

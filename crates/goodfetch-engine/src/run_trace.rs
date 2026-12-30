@@ -1791,11 +1791,12 @@ fn mask_opt_string(slot: &mut Option<String>, masks: &Masks) {
     }
 }
 
-/// Masks every text field and text/JSON inline artifact of `record` under
-/// `Scope::KeptOutput` (plus structural password/typed-input DOM snapshot
-/// masking) BEFORE Base64 encoding so resolved Secrets, password fields,
-/// typed input, and `variables` are masked cleanly without corrupting Base64
-/// payloads or SHA-256 digests.
+/// Masks every user/network text field and text/JSON inline artifact of
+/// `record` under `Scope::KeptOutput` (plus structural password/typed-input DOM
+/// snapshot masking) BEFORE Base64 encoding so resolved Secrets, password
+/// fields, typed input, and `variables` are masked cleanly without corrupting
+/// Base64 payloads, SHA-256 digests, or engine-generated structural metadata
+/// (`timestamp`, `frame.content_type`, `dom_snapshot.content_type`).
 fn mask_timeline_record(
     record: &mut TimelineRecord,
     masks: &Masks,
@@ -1803,7 +1804,6 @@ fn mask_timeline_record(
     mask_typed_input: bool,
 ) {
     if masks.has_masks(Scope::KeptOutput) {
-        mask_string(&mut record.timestamp, masks);
         mask_opt_string(&mut record.page_id, masks);
         mask_opt_string(&mut record.name, masks);
         mask_opt_string(&mut record.url, masks);
@@ -1824,27 +1824,20 @@ fn mask_timeline_record(
                 mask_string(value, masks);
             }
         }
-        if let Some(frame) = record.frame.as_mut() {
-            mask_string(&mut frame.content_type, masks);
-        }
     }
-    if let Some(dom) = record.dom_snapshot.as_mut() {
-        if masks.has_masks(Scope::KeptOutput) {
-            mask_string(&mut dom.content_type, masks);
-        }
-        if (dom.content_type == "application/json" || dom.content_type.starts_with("text/"))
-            && let Ok(decoded) = BASE64.decode(dom.data_base64.as_bytes())
-        {
-            let masked = if dom.content_type == "application/json" {
-                dom_mask::mask_dom_snapshot(&decoded, masks, redaction, mask_typed_input)
-            } else if masks.has_masks(Scope::KeptOutput) {
-                masks.apply_bytes(&decoded, Scope::KeptOutput).into_owned()
-            } else {
-                decoded.clone()
-            };
-            if masked != decoded {
-                *dom = StoredArtifact::from_bytes(dom.content_type.clone(), &masked);
-            }
+    if let Some(dom) = record.dom_snapshot.as_mut()
+        && (dom.content_type == "application/json" || dom.content_type.starts_with("text/"))
+        && let Ok(decoded) = BASE64.decode(dom.data_base64.as_bytes())
+    {
+        let masked = if dom.content_type == "application/json" {
+            dom_mask::mask_dom_snapshot(&decoded, masks, redaction, mask_typed_input)
+        } else if masks.has_masks(Scope::KeptOutput) {
+            masks.apply_bytes(&decoded, Scope::KeptOutput).into_owned()
+        } else {
+            decoded.clone()
+        };
+        if masked != decoded {
+            *dom = StoredArtifact::from_bytes(dom.content_type.clone(), &masked);
         }
     }
 }

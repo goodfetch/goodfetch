@@ -293,6 +293,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 49
+title = "As a person, I want Secret values and password fields blanked in frames, so that no secret shows on my screen (ADR 0031, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 50
 title = "As a person, I want any number of people to watch a Session while taking control locks it for one, so that two people never type into one page (ADR 0031)."
 milestone = "M3 Browser automation"
@@ -415,6 +423,14 @@ status = "active"
 [[story]]
 id = 69
 title = "As a user, I want a run that keeps no trace to carry the \"no trace\" mark, so that a missing trace is never a surprise."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 73
+title = "As a user, I want typed input masked by default, so that a replay never shows what I typed (ADR 0031)."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

@@ -715,3 +715,197 @@ fn apply_bytes_if_live_into_waits_for_writer_and_withholds_when_interrupted() {
             .is_none()
     );
 }
+
+/// An `act` or Agent task `variables` entry is masked as `%name%` in kept
+/// outputs even when `security.redaction` is off (ADR 0031, issue #1044).
+#[test]
+fn variables_stay_masked_even_when_redaction_is_off() {
+    let (masks, _mask) = joined_as(
+        "customer_pin",
+        "var-canary-987654",
+        Reach::Variable,
+        Redaction::Off,
+    );
+
+    assert_eq!(
+        in_every_scope(
+            &masks,
+            r#"{"call":"act","variables":{"customer_pin":"var-canary-987654"}}"#
+        ),
+        [
+            r#"{"call":"act","variables":{"customer_pin":"%customer_pin%"}}"#.to_owned(),
+            r#"{"call":"act","variables":{"customer_pin":"%customer_pin%"}}"#.to_owned(),
+            r#"{"call":"act","variables":{"customer_pin":"%customer_pin%"}}"#.to_owned(),
+        ]
+    );
+}
+
+/// Extended G03.1 corpus (issue #1044 / #4799): proves capture-time masking
+/// survives engine restart and Secret rotation across headers, stored
+/// snapshots, short rotated values, one-time codes, and frame blanking.
+#[test]
+fn capture_time_masking_survives_restart_and_secret_rotation_for_g03_1() {
+    let mut canaries = Canaries::new(1_044_031);
+    let old_secret = canaries.plant(SecretKind::HeaderValue).value().to_owned();
+    let old_http_pw = canaries
+        .plant(SecretKind::HttpAuthenticationPassword)
+        .value()
+        .to_owned();
+    let old_proxy_pw = canaries.plant(SecretKind::ProxyPassword).value().to_owned();
+    let old_otp = "839201";
+
+    // Run 1 captures masked headers, snapshot JSON, and a blanked JPEG frame.
+    let (captured_header, captured_snapshot, captured_frame) = {
+        let masks_before_restart = Masks::new();
+        let run1 = masks_before_restart.for_run(Redaction::On);
+        run1.join(
+            "api_token",
+            &SecretString::from(old_secret.as_str()),
+            Reach::Value,
+        );
+        run1.join(
+            "session.http_credentials",
+            &SecretString::from(old_http_pw.as_str()),
+            Reach::Value,
+        );
+        let http_basic = format!(
+            "Basic {}",
+            data_encoding::BASE64.encode(format!("alice:{old_http_pw}").as_bytes())
+        );
+        run1.join(
+            "session.http_credentials",
+            &SecretString::from(http_basic.as_str()),
+            Reach::Value,
+        );
+        let proxy_basic = format!(
+            "Basic {}",
+            data_encoding::BASE64.encode(format!("proxyu:{old_proxy_pw}").as_bytes())
+        );
+        run1.join(
+            "proxy.password",
+            &SecretString::from(old_proxy_pw.as_str()),
+            Reach::Value,
+        );
+        run1.join(
+            "proxy.password",
+            &SecretString::from(proxy_basic.as_str()),
+            Reach::Value,
+        );
+        run1.join("mfa_code", &SecretString::from(old_otp), Reach::OneTimeCode);
+
+        let header_line = masks_before_restart
+            .apply(
+                &format!(
+                    "Authorization: {http_basic}\nProxy-Authorization: {proxy_basic}\nX-Api: {old_secret}\nX-Otp: {old_otp}"
+                ),
+                Scope::KeptOutput,
+            )
+            .into_owned();
+        let snapshot_line = masks_before_restart.apply_json_line(
+            serde_json::to_vec(&json!({
+                "strings": ["ok", old_secret, old_http_pw, old_proxy_pw, old_otp]
+            }))
+            .unwrap(),
+            Scope::KeptOutput,
+        );
+        let mut rgb = vec![240u8; 32 * 32 * 3];
+        // Bright non-secret strip on top rows.
+        for px in rgb.as_chunks_mut::<3>().0.iter_mut().take(32 * 8) {
+            px[0] = 220;
+            px[1] = 20;
+            px[2] = 20;
+        }
+        let raw_jpeg = crate::frame_mask::encode_baseline_rgb_jpeg(32, 32, &rgb).unwrap();
+        let blanked_frame = crate::frame_mask::blank_jpeg_boxes(
+            &raw_jpeg,
+            &[crate::frame_mask::ViewportBox {
+                x: 8.0,
+                y: 16.0,
+                width: 16.0,
+                height: 8.0,
+                viewport_width: 32.0,
+                viewport_height: 32.0,
+            }],
+        )
+        .unwrap()
+        .into_owned();
+        (header_line, snapshot_line, blanked_frame)
+    };
+    // Simulate Daemon restart + Secret rotation to brand-new values in Run 2.
+    let rotated_secret = canaries.plant(SecretKind::HeaderValue).value().to_owned();
+    let masks_after_restart = Masks::new();
+    let run2 = masks_after_restart.for_run(Redaction::On);
+    run2.join(
+        "api_token",
+        &SecretString::from(rotated_secret.as_str()),
+        Reach::Value,
+    );
+    run2.join(
+        "mfa_code",
+        &SecretString::from("994411"),
+        Reach::OneTimeCode,
+    );
+
+    // Even with Run 1's Mask gone and the Secret rotated, captured artifacts remain
+    // completely clean of old AND rotated canaries, raw and in all encodings.
+    assert!(
+        captured_header.contains("Authorization: %session.http_credentials%"),
+        "{captured_header}"
+    );
+    assert!(
+        captured_header.contains("Proxy-Authorization: %proxy.password%"),
+        "{captured_header}"
+    );
+    assert!(
+        captured_header.contains("X-Api: %api_token%"),
+        "{captured_header}"
+    );
+    assert!(
+        captured_header.contains("X-Otp: %mfa_code%"),
+        "{captured_header}"
+    );
+    assert!(!captured_header.contains(old_otp));
+    let snapshot_text = String::from_utf8(captured_snapshot.clone()).unwrap();
+    assert!(!snapshot_text.contains(old_otp), "{snapshot_text}");
+    let outputs = [
+        Output::Bytes {
+            name: "captured_header",
+            bytes: captured_header.as_bytes(),
+        },
+        Output::Bytes {
+            name: "captured_snapshot",
+            bytes: &captured_snapshot,
+        },
+        Output::Bytes {
+            name: "captured_frame",
+            bytes: &captured_frame,
+        },
+    ];
+    assert_eq!(canaries.leaks(&outputs).unwrap(), Vec::new());
+
+    // Blanked frame still keeps visible top strip and blanks the field box after restart.
+    let decoded = crate::frame_mask::decode_jpeg_rgb(&captured_frame).unwrap();
+    let [r, g, b] = decoded.pixel(16, 20).unwrap();
+    assert!(
+        r < 50 && g < 50 && b < 50,
+        "field box leaked: ({r},{g},{b})"
+    );
+    let [tr, tg, tb] = decoded.pixel(16, 2).unwrap();
+    assert!(
+        tr > 190 && tg < 60 && tb < 60,
+        "visible strip damaged: ({tr},{tg},{tb})"
+    );
+
+    // New Run 2 masks rotated secret and new one-time code too.
+    assert_eq!(
+        masks_after_restart.apply(
+            &format!("Bearer {rotated_secret} / 994411"),
+            Scope::KeptOutput
+        ),
+        "Bearer %api_token% / %mfa_code%"
+    );
+    assert_eq!(
+        masks_after_restart.apply_typed("otp=994411", &["mfa_code"]),
+        "otp=%mfa_code%"
+    );
+}

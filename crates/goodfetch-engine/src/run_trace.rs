@@ -93,7 +93,7 @@ use tokio::sync::{OnceCell, mpsc, oneshot};
 
 use crate::clock::Clock;
 use crate::durable;
-use crate::mask::{Mask, Masks, Scope};
+use crate::mask::{Mask, Masks, Redaction, Scope};
 use crate::response_recording::SanitizedExchange;
 use crate::sync::{Arc as SyncArc, AtomicBool, AtomicU64, Ordering};
 use crate::tasks::{TaskOwner, TaskStarter};
@@ -175,19 +175,21 @@ impl TraceMirror {
     }
 }
 
+mod dom_mask;
 pub mod har;
 pub mod index;
 pub mod segments;
 pub mod timeline;
 mod warc;
 
-pub use index::TABLES;
+pub use index::{TABLES, TraceMeta};
 pub use segments::{
     NetworkTraceDetail, SEGMENT_MAX_BYTES, SegmentMeta, StoredArtifact, TimelineRecord,
-    parse_segment_id, segment_filename,
+    TraceMaskingScope, parse_segment_id, segment_filename,
 };
 pub use timeline::{
-    ArtifactSlot, ParsedHandle, TimelineRead, parse_handle, read_step_artifact, read_timeline,
+    ArtifactSlot, ParsedHandle, TimelineRead, TraceReadError, parse_handle, read_step_artifact,
+    read_timeline, verify_trace_files_masking,
 };
 pub use warc::{CommittedWarcFile, WarcOutputConfig, warc_filename};
 
@@ -332,6 +334,7 @@ pub(crate) struct RunTraceParts<'a> {
     pub(crate) logs_provenance: bool,
     pub(crate) trace_keep: TraceKeep,
     pub(crate) frame_interval: Duration,
+    pub(crate) mask_typed_input: bool,
     pub(crate) initial_seq: u64,
     pub(crate) mirror: Option<TraceMirror>,
     pub(crate) clock: Clock,
@@ -355,6 +358,8 @@ struct Trace {
     keep: TraceKeep,
     /// Periodic visual frame interval (`trace.frame_interval`, zero disables).
     frame_interval: Duration,
+    /// Whether typed input is masked in the Run trace (`trace.mask_typed_input`).
+    mask_typed_input: bool,
     /// Monotonic 1-based sequence number for Timeline segment records.
     next_seq: AtomicU64,
     /// The writer's mailbox, once the Run's first entry started it.
@@ -538,6 +543,7 @@ impl RunTrace {
             logs_provenance,
             trace_keep: TraceKeep::WhenNeeded,
             frame_interval: Duration::from_secs(1),
+            mask_typed_input: true,
             initial_seq: 1,
             mirror: None,
             clock: Clock::system(),
@@ -563,6 +569,7 @@ impl RunTrace {
             logs_provenance: parts.logs_provenance,
             keep: parts.trace_keep,
             frame_interval: parts.frame_interval,
+            mask_typed_input: parts.mask_typed_input,
             next_seq: AtomicU64::new(parts.initial_seq.max(1)),
             writer: OnceCell::new(),
             tried: AtomicBool::new(false),
@@ -585,6 +592,37 @@ impl RunTrace {
     #[must_use]
     pub fn frame_interval(&self) -> Duration {
         self.0.frame_interval
+    }
+
+    /// Whether `trace.mask_typed_input` is enabled for this Run (default `true`).
+    #[must_use]
+    pub fn mask_typed_input(&self) -> bool {
+        self.0.mask_typed_input
+    }
+
+    /// Whether `security.redaction` is on or off for this Run's kept outputs.
+    #[must_use]
+    pub fn redaction(&self) -> Redaction {
+        self.0.mask.redaction()
+    }
+
+    /// Capture-time masking scope stamped onto every Timeline record and
+    /// request-log line written by this Run.
+    #[must_use]
+    pub fn masking_scope(&self) -> TraceMaskingScope {
+        match self.0.mask.redaction() {
+            Redaction::On => TraceMaskingScope::Masked,
+            Redaction::Off => TraceMaskingScope::RedactionOff,
+        }
+    }
+
+    /// Joins a literal password-field input (`>= SHORT` characters) into this
+    /// Run's mask under `%password%` for kept trace/HAR outputs (ADR 0031,
+    /// issue #1044).
+    pub fn join_password_input(&self, value: &secrecy::SecretString) {
+        self.0
+            .mask
+            .join("password", value, crate::mask::Reach::PasswordInput);
     }
 
     /// Whether Timeline recording is active (`trace.keep != never` and
@@ -736,7 +774,13 @@ impl RunTrace {
     }
 
     fn encode_timeline_record(&self, mut record: TimelineRecord) -> io::Result<Vec<u8>> {
-        mask_timeline_record(&mut record, self.0.mask.masks());
+        mask_timeline_record(
+            &mut record,
+            self.0.mask.masks(),
+            self.0.mask.redaction(),
+            self.0.mask_typed_input,
+        );
+        record.masking_scope = Some(self.masking_scope());
         let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
         line.push(b'\n');
         Ok(line)
@@ -1634,15 +1678,18 @@ impl RequestLog {
         struct Line<'l, D> {
             data: &'l D,
             event: &'l str,
+            masking_scope: TraceMaskingScope,
             seq: u64,
             timestamp: Timestamp,
         }
         let trace = &self.trace.0;
         let seq = self.trace.next_timeline_seq();
         let timestamp = trace.clock.timestamp();
+        let masking_scope = self.trace.masking_scope();
         let mut line = serde_json::to_vec(&Line {
             data,
             event: name,
+            masking_scope,
             seq,
             timestamp,
         })?;
@@ -1686,46 +1733,55 @@ fn mask_opt_string(slot: &mut Option<String>, masks: &Masks) {
 }
 
 /// Masks every text field and text/JSON inline artifact of `record` under
-/// `Scope::KeptOutput` BEFORE Base64 encoding so resolved Secrets inside DOM
-/// snapshots are masked cleanly without corrupting Base64 payloads or SHA-256
-/// digests.
-fn mask_timeline_record(record: &mut TimelineRecord, masks: &Masks) {
-    if !masks.has_masks(Scope::KeptOutput) {
-        return;
-    }
-    mask_string(&mut record.timestamp, masks);
-    mask_opt_string(&mut record.page_id, masks);
-    mask_opt_string(&mut record.name, masks);
-    mask_opt_string(&mut record.url, masks);
-    mask_opt_string(&mut record.outcome, masks);
-    mask_opt_string(&mut record.method, masks);
-    mask_opt_string(&mut record.level, masks);
-    mask_opt_string(&mut record.message, masks);
-    if let Some(network) = record.network.as_mut() {
-        mask_opt_string(&mut network.resource_type, masks);
-        mask_opt_string(&mut network.mime_type, masks);
-        mask_opt_string(&mut network.tier, masks);
-        for (name, value) in &mut network.request_headers {
-            mask_string(name, masks);
-            mask_string(value, masks);
+/// `Scope::KeptOutput` (plus structural password/typed-input DOM snapshot
+/// masking) BEFORE Base64 encoding so resolved Secrets, password fields,
+/// typed input, and `variables` are masked cleanly without corrupting Base64
+/// payloads or SHA-256 digests.
+fn mask_timeline_record(
+    record: &mut TimelineRecord,
+    masks: &Masks,
+    redaction: Redaction,
+    mask_typed_input: bool,
+) {
+    if masks.has_masks(Scope::KeptOutput) {
+        mask_string(&mut record.timestamp, masks);
+        mask_opt_string(&mut record.page_id, masks);
+        mask_opt_string(&mut record.name, masks);
+        mask_opt_string(&mut record.url, masks);
+        mask_opt_string(&mut record.outcome, masks);
+        mask_opt_string(&mut record.method, masks);
+        mask_opt_string(&mut record.level, masks);
+        mask_opt_string(&mut record.message, masks);
+        if let Some(network) = record.network.as_mut() {
+            mask_opt_string(&mut network.resource_type, masks);
+            mask_opt_string(&mut network.mime_type, masks);
+            mask_opt_string(&mut network.tier, masks);
+            for (name, value) in &mut network.request_headers {
+                mask_string(name, masks);
+                mask_string(value, masks);
+            }
+            for (name, value) in &mut network.response_headers {
+                mask_string(name, masks);
+                mask_string(value, masks);
+            }
         }
-        for (name, value) in &mut network.response_headers {
-            mask_string(name, masks);
-            mask_string(value, masks);
+        if let Some(frame) = record.frame.as_mut() {
+            mask_string(&mut frame.content_type, masks);
         }
-    }
-    if let Some(frame) = record.frame.as_mut() {
-        mask_string(&mut frame.content_type, masks);
     }
     if let Some(dom) = record.dom_snapshot.as_mut() {
-        mask_string(&mut dom.content_type, masks);
+        if masks.has_masks(Scope::KeptOutput) {
+            mask_string(&mut dom.content_type, masks);
+        }
         if (dom.content_type == "application/json" || dom.content_type.starts_with("text/"))
             && let Ok(decoded) = BASE64.decode(dom.data_base64.as_bytes())
         {
             let masked = if dom.content_type == "application/json" {
-                masks.apply_json_line(decoded.clone(), Scope::KeptOutput)
-            } else {
+                dom_mask::mask_dom_snapshot(&decoded, masks, redaction, mask_typed_input)
+            } else if masks.has_masks(Scope::KeptOutput) {
                 masks.apply_bytes(&decoded, Scope::KeptOutput).into_owned()
+            } else {
+                decoded.clone()
             };
             if masked != decoded {
                 *dom = StoredArtifact::from_bytes(dom.content_type.clone(), &masked);

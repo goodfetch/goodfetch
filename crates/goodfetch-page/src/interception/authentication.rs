@@ -140,11 +140,18 @@ async fn answer_site_credentials(
     match credentials.secrets.resolve(&entry.password, &purpose).await {
         Ok(password) => {
             let pair = Zeroizing::new(format!("{}:{}", entry.username, password.expose_secret()));
-            let basic = SecretString::from(BASE64.encode(pair.as_bytes()));
+            let encoded = Zeroizing::new(BASE64.encode(pair.as_bytes()));
+            let basic = SecretString::from(encoded.as_str().to_owned());
+            let header_value = SecretString::from(format!("Basic {}", encoded.as_str()));
             credentials
                 .secrets
                 .mask()
                 .join(SESSION_HTTP_CREDENTIALS.name, &basic, Reach::Value);
+            credentials.secrets.mask().join(
+                SESSION_HTTP_CREDENTIALS.name,
+                &header_value,
+                Reach::Value,
+            );
             Challenged {
                 response: AuthAnswer::ProvideCredentials {
                     username: entry.username.clone(),

@@ -271,6 +271,12 @@ impl Relay {
         (USERNAME, &self.password)
     }
 
+    /// Whether `header_value` is this loopback proxy relay's own
+    /// `Proxy-Authorization` credential.
+    pub(crate) fn is_own_proxy_authorization(&self, header_value: &str) -> bool {
+        same_token(header_value.trim(), &self.upstream.client)
+    }
+
     /// Whether the proxy refused the Session's credentials on the latest
     /// connection for `url`.
     pub(crate) fn refused_credentials(&self, url: &str) -> bool {

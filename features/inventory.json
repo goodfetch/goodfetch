@@ -5055,6 +5055,17 @@
       ]
     },
     {
+      "id": "error:trace_masking_unproven",
+      "kind": "error",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:upgrade_source_unsupported",
       "kind": "error",
       "area": 3,
@@ -17348,6 +17359,17 @@
       ]
     },
     {
+      "id": "setting:trace.mask_typed_input",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:usage.ledger_read_interval",
       "kind": "setting",
       "area": 3,
@@ -25129,6 +25151,17 @@
       ]
     },
     {
+      "id": "story:12-49",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:12-5",
       "kind": "story",
       "area": 12,
@@ -25332,6 +25365,17 @@
       "area": 12,
       "milestone": "M1 Core",
       "status": "retired",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:12-73",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
       "products": [
         "collie",
         "foxhound"

@@ -50425,6 +50425,26 @@
       ],
       "type": "object"
     },
+    "TraceMaskingUnprovenDetails": {
+      "description": "Details carried by `trace_masking_unproven`.",
+      "properties": {
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why capture-time masking could not be proven for the required scope.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose trace output was refused."
+        }
+      },
+      "required": [
+        "run_id",
+        "reason"
+      ],
+      "type": "object"
+    },
     "TraceSaveAsParams": {
       "additionalProperties": false,
       "description": "What `trace.save_as` takes.",
@@ -63621,6 +63641,10 @@
                       "always",
                       "never"
                     ]
+                  },
+                  "mask_typed_input": {
+                    "description": "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.",
+                    "type": "boolean"
                   }
                 },
                 "type": "object"
@@ -71969,6 +71993,10 @@
                       "always",
                       "never"
                     ]
+                  },
+                  "mask_typed_input": {
+                    "description": "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.",
+                    "type": "boolean"
                   }
                 },
                 "type": "object"
@@ -81350,6 +81378,10 @@
                       "always",
                       "never"
                     ]
+                  },
+                  "mask_typed_input": {
+                    "description": "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.",
+                    "type": "boolean"
                   }
                 },
                 "type": "object"

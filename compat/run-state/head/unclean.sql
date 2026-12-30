@@ -563,9 +563,11 @@ CREATE TABLE trace_meta (
             no_trace_mark TEXT,
             no_trace_reason TEXT,
             no_trace_folder TEXT,
-            no_trace_stopped_at TEXT
+            no_trace_stopped_at TEXT,
+            masking_scope TEXT,
+            mask_typed_input INTEGER
         ) STRICT;
-INSERT INTO "trace_meta" VALUES(1,'when_needed','no_trace','storage_critical','runs/unclean/trace','2026-01-01T00:00:00Z');
+INSERT INTO "trace_meta" VALUES(1,'when_needed','no_trace','storage_critical','runs/unclean/trace','2026-01-01T00:00:00Z','masked',1);
 CREATE TABLE trace_segments (
             segment_id INTEGER NOT NULL PRIMARY KEY,
             filename TEXT NOT NULL,

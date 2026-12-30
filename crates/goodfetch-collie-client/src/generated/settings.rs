@@ -2758,6 +2758,17 @@ pub mod trace {
         ],
     );
 
+    /// Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.
+    ///
+    /// `trace.mask_typed_input`.
+    pub const MASK_TYPED_INPUT: crate::settings::Setting<bool> = crate::settings::Setting::new(
+        "trace.mask_typed_input",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
     /// A word a setting of this module takes, as the catalog spells it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Keep {

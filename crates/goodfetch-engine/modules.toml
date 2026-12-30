@@ -38,6 +38,7 @@ events = ["sync", "tasks"]
 executables = ["call_error"]
 governor = ["clock", "settings", "sync", "tasks"]
 forward = ["attached", "call_error", "clock", "daemon", "deadline", "engine_context", "home", "runs", "settings", "tasks", "trace", "transport"]
+frame_mask = []
 framing = ["wire"]
 group = ["accounts", "audit", "call_error", "checkpoint", "checkpoint_storage", "clock", "composition", "control_state", "durable", "endpoint", "engine_context", "events", "forward", "framing", "governor", "home", "kept_by_the_daemon", "known_certificates", "ledger", "live_view", "mask", "metrics", "notification", "ops", "product", "response_cache", "run_index", "run_key", "run_state", "runs", "saved_identities", "secrets", "settings", "sqlite_store", "stored_time", "sync", "tasks", "tls", "transport", "user_store", "waits", "wire"]
 happy_eyeballs = ["call_error", "clock", "dns", "settings"]
@@ -301,8 +302,17 @@ engine = []
 [submodules.trace]
 ids = []
 
+# Which of `frame_mask`'s own modules may import which.
+[submodules.frame_mask]
+codec = []
+
+# Which of `run_files_operations`'s own modules may import which.
+[submodules.run_files_operations]
+trace = []
+
 # Which of `run_trace`'s own modules may import which.
 [submodules.run_trace]
+dom_mask = []
 har = ["segments", "timeline"]
 index = ["segments"]
 segments = []

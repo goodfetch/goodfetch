@@ -894,7 +894,29 @@ impl Opening {
         row.started_at = self.disk.point_in_time();
         let (started_at, inputs) = (row.started_at, row.inputs.clone());
         let fixed_settings = row.fixed_settings.clone();
-        self.write_initial_rows(&state, syncing, row, &tags, initialize)
+        let trace_start_meta = {
+            let resolved = settings.as_ref().map(RunSettings::resolved);
+            let keep_raw = resolved.map_or("when_needed", |r| {
+                r.get::<&str>(&goodfetch_protocol::run_trace::TRACE_KEEP)
+            });
+            let keep = goodfetch_protocol::run_trace::TraceKeep::parse(keep_raw)
+                .unwrap_or(goodfetch_protocol::run_trace::TraceKeep::WhenNeeded);
+            let redaction_on: bool =
+                resolved.is_none_or(|r| r.get(&goodfetch_protocol::security::SECURITY_REDACTION));
+            let masking_scope = if redaction_on {
+                crate::run_trace::TraceMaskingScope::Masked
+            } else {
+                crate::run_trace::TraceMaskingScope::RedactionOff
+            };
+            let mask_typed_input: bool = resolved
+                .is_none_or(|r| r.get(&goodfetch_protocol::run_trace::TRACE_MASK_TYPED_INPUT));
+            InitialTraceMeta {
+                keep,
+                masking_scope,
+                mask_typed_input,
+            }
+        };
+        self.write_initial_rows(&state, syncing, row, &tags, trace_start_meta, initialize)
             .await?;
         let run = self
             .host
@@ -1218,12 +1240,19 @@ impl Opening {
         syncing: Syncing,
         row: RunRow,
         tags: &goodfetch_protocol::run::Tags,
+        trace_start_meta: InitialTraceMeta,
         initialize: Option<super::Initialize>,
     ) -> Result<(), StartError> {
         let written = tags.clone();
         state
             .write_with(syncing, move |connection| {
                 row.insert(connection)?;
+                crate::run_trace::index::write_run_start_meta(
+                    connection,
+                    trace_start_meta.keep,
+                    trace_start_meta.masking_scope,
+                    trace_start_meta.mask_typed_input,
+                )?;
                 for (position, tag) in written.iter().enumerate() {
                     connection
                         .prepare_cached("INSERT INTO tags (position, tag) VALUES (?1, ?2)")?
@@ -1402,6 +1431,14 @@ impl Opening {
         }
         Ok(())
     }
+}
+
+/// Initial `trace_meta` row fields written inside a Run's opening transaction.
+#[derive(Clone, Copy)]
+struct InitialTraceMeta {
+    keep: goodfetch_protocol::run_trace::TraceKeep,
+    masking_scope: crate::run_trace::TraceMaskingScope,
+    mask_typed_input: bool,
 }
 
 /// A third-party Plugin digest change explicitly accepted on resume.

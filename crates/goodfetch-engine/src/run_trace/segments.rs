@@ -152,6 +152,52 @@ pub struct NetworkTraceDetail {
     pub response_headers: Vec<(String, String)>,
 }
 
+/// Capture-time masking provenance stamped on every Timeline record, request
+/// log line, and `trace_meta` row so trace readers and exporters can prove the
+/// required masking scope was applied at capture time (ADRs 0031 and 0092,
+/// issue #1044).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceMaskingScope {
+    /// Captured with `security.redaction = true` (default).
+    Masked,
+    /// Explicitly captured with `security.redaction = false` (ADR 0016):
+    /// kept trace and HAR outputs lift masking, while Client outputs stay
+    /// masked.
+    RedactionOff,
+}
+
+impl TraceMaskingScope {
+    /// Wire/SQLite spelling of this scope.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Masked => "masked",
+            Self::RedactionOff => "redaction_off",
+        }
+    }
+
+    /// Parses a persisted masking scope string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "masked" => Some(Self::Masked),
+            "redaction_off" => Some(Self::RedactionOff),
+            _ => None,
+        }
+    }
+
+    /// Whether a record captured under `self` satisfies a reader requiring
+    /// `required`.
+    #[must_use]
+    pub const fn satisfies(self, required: Self) -> bool {
+        match required {
+            Self::Masked => matches!(self, Self::Masked),
+            Self::RedactionOff => true,
+        }
+    }
+}
+
 /// One JSONL record written into `trace/segment-NNNNNN.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineRecord {
@@ -161,6 +207,9 @@ pub struct TimelineRecord {
     pub kind: TimelineKind,
     /// RFC 3339 UTC timestamp.
     pub timestamp: String,
+    /// Capture-time masking scope proven when this record was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masking_scope: Option<TraceMaskingScope>,
     /// Optional page ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_id: Option<String>,
@@ -209,6 +258,7 @@ impl TimelineRecord {
             seq: 0,
             kind,
             timestamp: String::new(),
+            masking_scope: None,
             page_id: None,
             name: None,
             url: None,

@@ -552,6 +552,7 @@ fn write_failure_on_threads_actor_spawns_on_stopped_safely_and_never_retries_or_
         logs_provenance: true,
         trace_keep: goodfetch_protocol::run_trace::TraceKeep::WhenNeeded,
         frame_interval: std::time::Duration::from_secs(1),
+        mask_typed_input: true,
         initial_seq: 1,
         mirror: None,
         clock: crate::clock::Clock::system(),
@@ -1187,7 +1188,15 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
     for stmt in super::TABLES.statements {
         conn.execute(stmt, []).unwrap();
     }
-    super::index::write_run_end_index(&conn, &snapshot_metas, TraceKeep::WhenNeeded, None).unwrap();
+    super::index::write_run_end_index(
+        &conn,
+        &snapshot_metas,
+        TraceKeep::WhenNeeded,
+        None,
+        super::TraceMaskingScope::Masked,
+        true,
+    )
+    .unwrap();
     let indexed = super::index::read_segments(&conn).unwrap();
     assert_eq!(indexed.len(), 1);
     assert!(indexed[0].closed);
@@ -1197,6 +1206,7 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
         run_folder: env.folder(),
         indexed_segments: &indexed,
         no_trace: None,
+        required_scope: Some(super::TraceMaskingScope::Masked),
         run_ended: true,
         after: None,
         limit: Some(2),
@@ -1220,6 +1230,7 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
         run_folder: env.folder(),
         indexed_segments: &indexed,
         no_trace: None,
+        required_scope: Some(super::TraceMaskingScope::Masked),
         run_ended: true,
         after: page1.next_after,
         limit: Some(10),
@@ -1233,30 +1244,45 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
 
     // Content-bound step artifact resolution verifies SHA-256 and fails closed on mismatch.
     let frame_handle = page1.steps[0].frame.as_ref().unwrap();
-    let (ct, decoded, digest) =
-        super::read_step_artifact(env.folder(), &frame_handle.handle_id, &frame_handle.digest)
-            .unwrap()
-            .unwrap();
+    let (ct, decoded, digest) = super::read_step_artifact(
+        env.folder(),
+        &frame_handle.handle_id,
+        &frame_handle.digest,
+        Some(super::TraceMaskingScope::Masked),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(ct, "image/jpeg");
     assert_eq!(decoded, frame_bytes);
     assert_eq!(digest, frame.digest);
     assert!(
-        super::read_step_artifact(env.folder(), &frame_handle.handle_id, "0000bad")
-            .unwrap()
-            .is_none()
+        super::read_step_artifact(
+            env.folder(),
+            &frame_handle.handle_id,
+            "0000bad",
+            Some(super::TraceMaskingScope::Masked),
+        )
+        .unwrap()
+        .is_none()
     );
 
     let dom_handle = page1.steps[0].dom_snapshot.as_ref().unwrap();
-    let (dom_ct, dom_decoded, _) =
-        super::read_step_artifact(env.folder(), &dom_handle.handle_id, &dom_handle.digest)
-            .unwrap()
-            .unwrap();
+    let (dom_ct, dom_decoded, _) = super::read_step_artifact(
+        env.folder(),
+        &dom_handle.handle_id,
+        &dom_handle.digest,
+        Some(super::TraceMaskingScope::Masked),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(dom_ct, "application/json");
     assert_eq!(dom_decoded, dom_bytes);
 
     // HAR 1.2 synthesis includes both completed network and failed requests.jsonl entries,
     // parses queryString, populates RFC 3339 timestamps, and skips transport_resend notes.
-    let har_bytes = super::har::build_har(env.folder()).unwrap().unwrap();
+    let har_bytes = super::har::build_har(env.folder(), Some(super::TraceMaskingScope::Masked))
+        .unwrap()
+        .unwrap();
     let har: serde_json::Value = serde_json::from_slice(&har_bytes).unwrap();
     assert_eq!(har["log"]["version"], "1.2");
     let har_entries = har["log"]["entries"].as_array().unwrap();
@@ -1287,6 +1313,7 @@ fn trace_keep_never_writes_zero_files_and_marks_no_trace() {
         logs_provenance: true,
         trace_keep: TraceKeep::Never,
         frame_interval: std::time::Duration::from_secs(1),
+        mask_typed_input: true,
         initial_seq: 1,
         mirror: None,
         clock: crate::clock::Clock::system(),
@@ -1321,6 +1348,7 @@ fn trace_keep_never_writes_zero_files_and_marks_no_trace() {
         run_folder: env.folder(),
         indexed_segments: &[],
         no_trace: trace.no_trace_mark(),
+        required_scope: Some(super::TraceMaskingScope::Masked),
         run_ended: true,
         after: None,
         limit: None,
@@ -1380,6 +1408,7 @@ fn dom_snapshot_secret_masking_preserves_valid_base64_and_digest() {
         run_folder: env.folder(),
         indexed_segments: &[],
         no_trace: None,
+        required_scope: Some(super::TraceMaskingScope::Masked),
         run_ended: true,
         after: None,
         limit: None,
@@ -1387,9 +1416,14 @@ fn dom_snapshot_secret_masking_preserves_valid_base64_and_digest() {
     })
     .unwrap();
     let handle = timeline.steps[0].dom_snapshot.as_ref().unwrap();
-    let (ct, bytes, _) = super::read_step_artifact(env.folder(), &handle.handle_id, &handle.digest)
-        .unwrap()
-        .expect("masked DOM snapshot must decode and pass SHA-256 verification");
+    let (ct, bytes, _) = super::read_step_artifact(
+        env.folder(),
+        &handle.handle_id,
+        &handle.digest,
+        Some(super::TraceMaskingScope::Masked),
+    )
+    .unwrap()
+    .expect("masked DOM snapshot must decode and pass SHA-256 verification");
     assert_eq!(ct, "application/json");
     let decoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
@@ -1429,6 +1463,7 @@ fn live_timeline_pagination_stays_stable_with_interleaved_request_log() {
             run_folder: env.folder(),
             indexed_segments: &[],
             no_trace: None,
+            required_scope: Some(super::TraceMaskingScope::Masked),
             run_ended: false,
             after: None,
             limit: Some(10),
@@ -1457,6 +1492,7 @@ fn live_timeline_pagination_stays_stable_with_interleaved_request_log() {
             run_folder: env.folder(),
             indexed_segments: &[],
             no_trace: None,
+            required_scope: Some(super::TraceMaskingScope::Masked),
             run_ended: false,
             after: Some(first.steps[1].step_id),
             limit: Some(10),
@@ -1488,6 +1524,7 @@ fn append_mirrored_rewrites_seq_preventing_artifact_handle_collisions() {
     let mirrored_record = super::TimelineRecord {
         seq: 1,
         timestamp: "2026-12-28T00:00:00Z".to_owned(),
+        masking_scope: Some(super::TraceMaskingScope::Masked),
         name: Some("locator.click".to_owned()),
         frame: Some(super::StoredArtifact::from_bytes(
             "image/jpeg",
@@ -1518,6 +1555,7 @@ fn append_mirrored_rewrites_seq_preventing_artifact_handle_collisions() {
         run_folder: env.folder(),
         indexed_segments: &[],
         no_trace: None,
+        required_scope: Some(super::TraceMaskingScope::Masked),
         run_ended: true,
         after: None,
         limit: Some(10),
@@ -1532,12 +1570,146 @@ fn append_mirrored_rewrites_seq_preventing_artifact_handle_collisions() {
         "mirrored handle must not collide"
     );
 
-    let (_, got1, _) = super::read_step_artifact(env.folder(), &h1.handle_id, &h1.digest)
-        .unwrap()
-        .expect("local artifact must resolve");
-    let (_, got2, _) = super::read_step_artifact(env.folder(), &h2.handle_id, &h2.digest)
-        .unwrap()
-        .expect("mirrored artifact must resolve");
+    let (_, got1, _) = super::read_step_artifact(
+        env.folder(),
+        &h1.handle_id,
+        &h1.digest,
+        Some(super::TraceMaskingScope::Masked),
+    )
+    .unwrap()
+    .expect("local artifact must resolve");
+    let (_, got2, _) = super::read_step_artifact(
+        env.folder(),
+        &h2.handle_id,
+        &h2.digest,
+        Some(super::TraceMaskingScope::Masked),
+    )
+    .unwrap()
+    .expect("mirrored artifact must resolve");
     assert_eq!(got1, local_bytes);
     assert_eq!(got2, mirrored_bytes);
+}
+
+/// Fail-closed capture-time masking proof (AC1, ADR 0031, ADR 0092): refuses
+/// `read_timeline`, `read_step_artifact`, `build_har`, and
+/// `verify_trace_files_masking` when persisted scope proof is missing, when a
+/// segment record lacks `masking_scope`, or when a `redaction_off` record
+/// appears in a Run requiring masked output.
+#[test]
+fn refuses_trace_outputs_when_capture_time_masking_scope_cannot_be_proven() {
+    use goodfetch_protocol::run_trace::TimelineKind;
+
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let trace_unmasked = trace(&owner, &env, Redaction::Off, &CountedWork::default());
+
+    let frame = super::StoredArtifact::from_bytes("image/jpeg", b"\xff\xd8\xff\xd9");
+    goodfetch_test_support::runtime().block_on(async {
+        trace_unmasked
+            .timeline_append(super::TimelineRecord {
+                page_id: Some("p1".to_owned()),
+                name: Some("network".to_owned()),
+                url: Some("https://example.test/?p=pa%20ss%22w%2Frd%3E%3F9~".to_owned()),
+                status: Some(200),
+                method: Some("GET".to_owned()),
+                frame: Some(frame.clone()),
+                ..super::TimelineRecord::new(TimelineKind::Network)
+            })
+            .await
+            .unwrap();
+        let _ = trace_unmasked.flush_segments_snapshot().await.unwrap();
+        owner.stop().await;
+    });
+
+    // 1. Missing required scope (`None`) refuses timeline, artifact, HAR, and copy verification.
+    assert!(matches!(
+        super::read_timeline(super::TimelineRead {
+            run_folder: env.folder(),
+            indexed_segments: &[],
+            no_trace: None,
+            required_scope: None,
+            run_ended: true,
+            after: None,
+            limit: None,
+            kinds: None,
+        }),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+    assert!(matches!(
+        super::read_step_artifact(env.folder(), "seg-000001:1:frame", &frame.digest, None),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+    assert!(matches!(
+        super::har::build_har(env.folder(), None),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+    assert!(matches!(
+        super::verify_trace_files_masking(env.folder(), None, true),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+
+    // 2. A `redaction_off` capture cannot be served under `Masked` requirement!
+    assert!(matches!(
+        super::read_timeline(super::TimelineRead {
+            run_folder: env.folder(),
+            indexed_segments: &[],
+            no_trace: None,
+            required_scope: Some(super::TraceMaskingScope::Masked),
+            run_ended: true,
+            after: None,
+            limit: None,
+            kinds: None,
+        }),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+    assert!(matches!(
+        super::har::build_har(env.folder(), Some(super::TraceMaskingScope::Masked)),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
+
+    // 3. Under explicit `RedactionOff` requirement, the unmasked trace/HAR IS readable (AC5).
+    let ok_timeline = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &[],
+        no_trace: None,
+        required_scope: Some(super::TraceMaskingScope::RedactionOff),
+        run_ended: true,
+        after: None,
+        limit: None,
+        kinds: None,
+    })
+    .unwrap();
+    assert_eq!(ok_timeline.steps.len(), 1);
+    let har = super::har::build_har(env.folder(), Some(super::TraceMaskingScope::RedactionOff))
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(har)
+            .unwrap()
+            .contains("pa%20ss%22w%2Frd%3E%3F9~")
+    );
+
+    // 4. Tampering a segment line to strip `masking_scope` refuses even under `RedactionOff`.
+    let seg_path = env.folder().join("trace/segment-000001.jsonl");
+    let raw = std::fs::read_to_string(&seg_path).unwrap();
+    let mut val: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    val.as_object_mut().unwrap().remove("masking_scope");
+    std::fs::write(
+        &seg_path,
+        format!("{}\n", serde_json::to_string(&val).unwrap()),
+    )
+    .unwrap();
+    assert!(matches!(
+        super::read_timeline(super::TimelineRead {
+            run_folder: env.folder(),
+            indexed_segments: &[],
+            no_trace: None,
+            required_scope: Some(super::TraceMaskingScope::RedactionOff),
+            run_ended: true,
+            after: None,
+            limit: None,
+            kinds: None,
+        }),
+        Err(super::TraceReadError::MaskingUnproven(_))
+    ));
 }

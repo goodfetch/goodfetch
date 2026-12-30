@@ -1129,6 +1129,12 @@ export interface Settings {
      * `trace.keep`.
      */
     readonly keep?: "when_needed" | "always" | "never";
+    /**
+     * Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.
+     *
+     * `trace.mask_typed_input`.
+     */
+    readonly maskTypedInput?: boolean;
   };
   readonly wall?: {
     /**
@@ -2255,6 +2261,12 @@ export interface RunSettings {
      * `trace.keep`.
      */
     readonly keep?: "when_needed" | "always" | "never";
+    /**
+     * Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.
+     *
+     * `trace.mask_typed_input`.
+     */
+    readonly maskTypedInput?: boolean;
   };
   readonly wall?: {
     /**

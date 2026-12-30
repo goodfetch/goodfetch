@@ -1020,6 +1020,7 @@ pub(crate) async fn act(
     let owner = request.owner;
     let trace = request.trace;
     let started = trace.map(|_| clock.now());
+    let trace_preview = trace.map(|_| ActionTracePreview::of(&request.action));
     let counted_page = page.counting(request.action.commands(request.human_input.is_some()));
     // A check answers within its slice of the deadline, so the guard's own
     // loop reports what it saw last; past that, the page is not answering.
@@ -1085,6 +1086,7 @@ pub(crate) async fn act(
             clock,
             started,
             operation,
+            trace_preview,
             &outcome,
         ))
         .await;
@@ -1092,9 +1094,58 @@ pub(crate) async fn act(
     outcome
 }
 
+/// Action input summary captured before [`attempt`] consumes [`Request`] so
+/// Timeline action records respect `trace.mask_typed_input` and
+/// `security.redaction` without retaining secret values.
+enum ActionTracePreview {
+    None,
+    Typed(String),
+    SecretPlaceholder(String),
+}
+
+impl ActionTracePreview {
+    fn of(action: &Action) -> Self {
+        match action {
+            Action::Fill(value) | Action::PressSequentially { text: value, .. } => {
+                Self::Typed(value.clone())
+            }
+            Action::FillSecret(bound) | Action::PressSequentiallySecret { bound, .. } => {
+                Self::SecretPlaceholder(bound.placeholder().to_owned())
+            }
+            _ => Self::None,
+        }
+    }
+
+    fn message(
+        self,
+        outcome: &Result<Acted, CallError>,
+        stage: &crate::cdp::TraceCaptureStage,
+    ) -> Option<String> {
+        let redaction_on = stage.redaction() == goodfetch_engine::mask::Redaction::On;
+        match self {
+            Self::None => None,
+            Self::SecretPlaceholder(name) => Some(format!("%{name}%")),
+            Self::Typed(value) => {
+                let password_filled = outcome.as_ref().is_ok_and(|acted| acted.password_filled);
+                if redaction_on && password_filled {
+                    Some("%password%".to_owned())
+                } else if redaction_on && stage.mask_typed_input() {
+                    Some("%typed_input%".to_owned())
+                } else {
+                    Some(value)
+                }
+            }
+        }
+    }
+}
+
 /// Records the outcome of a guarded action into the Run trace Timeline,
 /// skipping blocking post-action CDP capture on expired/cancelled/crashed
 /// outcomes so the caller gets its error at the deadline (ADR 0080).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper recording action timing, preview, and outcome into Timeline"
+)]
 async fn record_action_trace(
     trace: TraceAction<'_>,
     counted_page: &PageDriver,
@@ -1102,6 +1153,7 @@ async fn record_action_trace(
     clock: &Clock,
     started: Option<Instant>,
     operation: &str,
+    preview: Option<ActionTracePreview>,
     outcome: &Result<Acted, CallError>,
 ) {
     let completed_at = clock.now();
@@ -1121,6 +1173,7 @@ async fn record_action_trace(
             )
         }
     };
+    let message = preview.and_then(|p| p.message(outcome, trace.stage));
     trace
         .stage
         .record_action(
@@ -1133,6 +1186,7 @@ async fn record_action_trace(
                 url: owner.current_url(),
                 duration_ms,
                 outcome: outcome_label,
+                message,
                 capture,
             },
         )
@@ -1539,7 +1593,22 @@ async fn attempt(
                 set_value,
                 password,
                 ref frame_url,
+                box_rect,
+                viewport_width,
+                viewport_height,
+                ref password_boxes,
             } => {
+                // Record sensitive boxes BEFORE dispatching the first keystroke
+                // so the very first screencast or trace frame blanks them.
+                record_focused_mask_boxes(
+                    page,
+                    &request.action,
+                    password,
+                    box_rect,
+                    viewport_width,
+                    viewport_height,
+                    password_boxes,
+                );
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
                     return Err(tracker.deadline_error(&request, last, budget.spent()));
@@ -1857,6 +1926,51 @@ struct PointerTarget {
     forced: bool,
 }
 
+/// Records sensitive bounding boxes observed during `check.js` onto `page`
+/// before any character is typed (ADRs 0031 and 0092, issue #1044).
+fn record_focused_mask_boxes(
+    page: &PageDriver,
+    action: &Action,
+    password: bool,
+    box_rect: Option<check::ElementBox>,
+    viewport_width: f64,
+    viewport_height: f64,
+    password_boxes: &[check::ElementBox],
+) {
+    let to_viewport = |rect: check::ElementBox| goodfetch_engine::frame_mask::ViewportBox {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        viewport_width,
+        viewport_height,
+    };
+    for &pw in password_boxes {
+        page.record_mask_box(
+            to_viewport(pw),
+            crate::cdp::driver::MaskedFieldKind::Password,
+        );
+    }
+    if let Some(rect) = box_rect {
+        let kind = if password {
+            Some(crate::cdp::driver::MaskedFieldKind::Password)
+        } else {
+            match action {
+                Action::FillSecret(_) | Action::PressSequentiallySecret { .. } => {
+                    Some(crate::cdp::driver::MaskedFieldKind::Secret)
+                }
+                Action::Fill(_) | Action::PressSequentially { .. } => {
+                    Some(crate::cdp::driver::MaskedFieldKind::TypedInput)
+                }
+                _ => None,
+            }
+        };
+        if let Some(kind) = kind {
+            page.record_mask_box(to_viewport(rect), kind);
+        }
+    }
+}
+
 /// Runs a ready `Fill`, `FillSecret`, `Clear`, `Press`, `PressSequentially`,
 /// or `PressSequentiallySecret` action on a focused field.
 async fn perform_focused(
@@ -1877,12 +1991,18 @@ async fn perform_focused(
         password,
     };
     match &request.action {
-        Action::Fill(value) => perform_fill(turn, request, value, flags, timing, tracker).await,
+        Action::Fill(value) => {
+            if password && let Some(trace) = request.trace {
+                trace.stage.record_password_input(value);
+            }
+            perform_fill(turn, request, value, flags, timing, tracker).await
+        }
         Action::Clear => perform_fill(turn, request, "", flags, timing, tracker).await,
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
             match bound.resolve(frame_url).await? {
                 ResolvedSecret::Value(value) => {
+                    page.record_typed_secret(bound.placeholder());
                     perform_fill(turn, request, value.expose_secret(), flags, timing, tracker).await
                 }
                 ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
@@ -1912,6 +2032,9 @@ async fn perform_focused(
             .await
         }
         Action::PressSequentially { text, delay } => {
+            if password && let Some(trace) = request.trace {
+                trace.stage.record_password_input(text);
+            }
             type_sequentially(
                 page,
                 turn,
@@ -1928,6 +2051,7 @@ async fn perform_focused(
             bound.admit(page, frame_url)?;
             match bound.resolve(frame_url).await? {
                 ResolvedSecret::Value(value) => {
+                    page.record_typed_secret(bound.placeholder());
                     type_sequentially(
                         page,
                         turn,

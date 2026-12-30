@@ -324,6 +324,7 @@ impl goodfetch_engine::TracePageCapturer for PageTraceCapturer {
             Some(
                 crate::cdp::TraceCaptureStage::capture_for_effect(
                     &page.driver,
+                    &page.run.trace,
                     &page.latest_frame,
                     not_before,
                     &page_id,
@@ -863,6 +864,7 @@ async fn record_navigation_timeline(
                 url,
                 duration_ms,
                 outcome: Some("ok".to_owned()),
+                message: None,
                 capture: crate::cdp::trace_capture::ActionCapture::WithCdp,
             },
         )
@@ -3639,7 +3641,11 @@ impl Pages {
                 crate::sessions::PersistContext::after_input(operation),
             )
             .await?;
-        page_functions::answered(returns, (form, operation))
+        let mut evaluated = page_functions::answered(returns, (form, operation))?;
+        if let Some(val) = evaluated.value.as_mut() {
+            mask_value_typed_secrets(val, &page);
+        }
+        Ok(evaluated)
     }
 
     /// Runs `prepared`, a page function's call as `page_functions` built
@@ -3685,7 +3691,11 @@ impl Pages {
                 crate::sessions::PersistContext::after_input(operation),
             )
             .await?;
-        page_functions::answered(returns, (form, operation))
+        let mut evaluated = page_functions::answered(returns, (form, operation))?;
+        if let Some(val) = evaluated.value.as_mut() {
+            mask_value_typed_secrets(val, &page);
+        }
+        Ok(evaluated)
     }
 
     /// Registers the init script `params` names on its page, `pending`
@@ -4581,11 +4591,71 @@ impl Pages {
         })?;
         let answered = fields::answered(&answer, &params.fields, PAGE_READ.name)?;
         let read = declared.read_at(answered.found, &answered.base_url, page.observed_at());
-        Ok(PageRead {
+        let mut page_read = PageRead {
             values: read.values,
             value_transforms: read.transforms,
             unread: read.unread,
-        })
+        };
+        mask_page_read_typed_secrets(&mut page_read, &page);
+        Ok(page_read)
+    }
+}
+
+/// Applies `Masks::apply_typed` over `value` when short Secrets or one-time
+/// codes were typed into `page`'s current document (ADR 0092, issue #1044).
+fn mask_value_typed_secrets(value: &mut Value, page: &OpenPage) {
+    let names = page.driver.typed_secret_names();
+    if names.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    apply_typed_to_value(value, page.run.keys.secrets().mask().masks(), &refs);
+}
+
+fn mask_page_read_typed_secrets(read: &mut PageRead, page: &OpenPage) {
+    let names = page.driver.typed_secret_names();
+    if names.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let masks = page.run.keys.secrets().mask().masks();
+    for val in read.values.values_mut() {
+        apply_typed_to_value(val, masks, &refs);
+    }
+    for step in &mut read.value_transforms {
+        if let std::borrow::Cow::Owned(masked) = masks.apply_typed(&step.text, &refs) {
+            step.text = masked;
+        }
+    }
+    for item in &mut read.unread {
+        if let Some(text) = item.text.as_mut()
+            && let std::borrow::Cow::Owned(masked) = masks.apply_typed(text, &refs)
+        {
+            *text = masked;
+        }
+    }
+}
+
+fn apply_typed_to_value(value: &mut Value, masks: &goodfetch_engine::mask::Masks, typed: &[&str]) {
+    match value {
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(masked) = masks.apply_typed(text, typed) {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                apply_typed_to_value(item, masks, typed);
+            }
+        }
+        Value::Object(members) => {
+            for (name, mut member) in std::mem::take(members) {
+                apply_typed_to_value(&mut member, masks, typed);
+                let masked_name = masks.apply_typed(&name, typed).into_owned();
+                members.insert(masked_name, member);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

@@ -1,9 +1,11 @@
-//! What the page crate gives the engine's Live view (ADRs 0031 and 0149):
-//! each open Session's tabs, as [`WatchedTabs`] follows them, and its
+//! What the page crate gives the engine's Live view (ADRs 0031, 0092 and
+//! 0149): each open Session's tabs, as [`WatchedTabs`] follows them, and its
 //! `screencast` tier, the browser's own screencast of the shown page
 //! ([`Screencast`]). Chromium sends each frame already encoded, as JPEG in
-//! base64, and it goes to viewers as it came: nothing here decodes,
-//! encodes or writes a frame. The tier reaches its page through one narrow
+//! base64: frames with no tracked password or Secret boxes pass through as
+//! they came with zero decoding; frames with tracked sensitive boxes blank
+//! only those JPEG blocks in place before forwarding (failing closed if a
+//! frame cannot be blanked). The tier reaches its page through one narrow
 //! seam, [`ScreencastPage`], which a page's driver fills.
 
 #[cfg(test)]
@@ -26,6 +28,7 @@ use goodfetch_cdp::generated::page::{
 use goodfetch_cdp::{Failure, Refusal, Subscription, SubscriptionEnd};
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
+use goodfetch_engine::frame_mask::{ViewportBox, blank_jpeg_boxes};
 use goodfetch_engine::live_view::{
     ControlTimings, Diagnosis, FrameSize, FrameSource, HandBackOutcome, LiveViewControlObserver,
     LiveViewInputDispatcher, LiveViewPauseResponder, SourceFrame, WatchFailure, WatchedPause,
@@ -72,6 +75,13 @@ pub(crate) trait ScreencastPage: Send + Sync {
     /// Why the browser did not take it.
     fn dispatch_input(&self, _input: LiveViewInput) -> Watching<'_, Result<(), Failure>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Sensitive field bounding boxes (`Password` and `Secret`) that must be
+    /// blanked in Live view frames before forwarding to any viewer (ADRs 0031
+    /// and 0092, issue #1044).
+    fn mask_boxes_for_live_view(&self) -> Vec<ViewportBox> {
+        Vec::new()
     }
 }
 
@@ -128,6 +138,10 @@ impl ScreencastPage for PageDriver {
                 InputCdpCommand::Touch(params) => self.command(&params).await.map(drop),
             }
         })
+    }
+
+    fn mask_boxes_for_live_view(&self) -> Vec<ViewportBox> {
+        PageDriver::mask_boxes_for_live_view(self)
     }
 }
 
@@ -720,10 +734,31 @@ impl FrameSource for Screencast {
             if capturing.latest.is_active() {
                 capturing.latest.record(Arc::from(frame.data.as_str()));
             }
+            let live_boxes = capturing.page.mask_boxes_for_live_view();
+            let data = if live_boxes.is_empty() {
+                frame.data
+            } else {
+                let raw = data_encoding::BASE64
+                    .decode(frame.data.as_bytes())
+                    .map_err(|error| {
+                        WatchFailure::CaptureRefused(Diagnosis::new(format!(
+                            "refused to stream Live view frame: invalid base64 payload ({error})"
+                        )))
+                    })?;
+                let blanked = blank_jpeg_boxes(&raw, &live_boxes).map_err(|error| {
+                    WatchFailure::CaptureRefused(Diagnosis::new(format!(
+                        "refused to stream Live view frame: cannot blank sensitive fields ({error})"
+                    )))
+                })?;
+                match blanked {
+                    std::borrow::Cow::Borrowed(_) => frame.data,
+                    std::borrow::Cow::Owned(bytes) => data_encoding::BASE64.encode(&bytes),
+                }
+            };
             Ok(SourceFrame {
                 width: frame.metadata.device_width,
                 height: frame.metadata.device_height,
-                data: frame.data,
+                data,
             })
         })
     }

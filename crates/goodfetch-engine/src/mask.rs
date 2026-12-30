@@ -76,6 +76,14 @@ pub enum Reach {
     /// whatever its length. Joined once the engine types TOTP codes (#658)
     /// and `code_source` codes (#734).
     OneTimeCode,
+    /// An `act` or Agent task `variables` entry (ADR 0031, issue #1044):
+    /// masked as `%name%` in call records and trace outputs whatever
+    /// `security.redaction` or `trace.mask_typed_input` says.
+    Variable,
+    /// Plain text typed into a `<input type="password">` without a Secret
+    /// reference: masked in kept trace/HAR outputs when `security.redaction`
+    /// is on (without altering ordinary Client reads in [`Scope::Returned`]).
+    PasswordInput,
 }
 
 /// Whether a Run's values are masked in [`Scope::KeptOutput`]: its
@@ -124,6 +132,7 @@ struct Entry {
     value: SecretString,
     short: bool,
     redaction: Redaction,
+    reach: Reach,
 }
 
 impl State {
@@ -155,11 +164,13 @@ impl State {
         value: &SecretString,
         short: bool,
         redaction: Redaction,
+        reach: Reach,
     ) -> bool {
         let held = self.entries.iter().any(|entry| {
             entry.run == run
                 && entry.name == name
                 && entry.short == short
+                && entry.reach == reach
                 && bool::from(
                     entry
                         .value
@@ -177,6 +188,7 @@ impl State {
             value: value.clone(),
             short,
             redaction,
+            reach,
         });
         self.rebuild();
         true
@@ -192,13 +204,16 @@ impl State {
 
     /// Builds each scope's automaton again from the entries.
     fn rebuild(&mut self) {
-        self.returned = Automaton::of(self.entries.iter().filter(|entry| !entry.short));
-        self.kept = Automaton::of(self.entries.iter());
-        self.kept_output = Automaton::of(
+        self.returned = Automaton::of(
             self.entries
                 .iter()
-                .filter(|entry| entry.redaction == Redaction::On),
+                .filter(|entry| !entry.short && entry.reach != Reach::PasswordInput),
         );
+        self.kept = Automaton::of(self.entries.iter());
+        self.kept_output =
+            Automaton::of(self.entries.iter().filter(|entry| {
+                entry.redaction == Redaction::On || entry.reach == Reach::Variable
+            }));
     }
 }
 
@@ -572,8 +587,9 @@ impl Masks {
         reach: Reach,
         redaction: Redaction,
     ) -> bool {
-        let short = reach == Reach::OneTimeCode || value.expose_secret().chars().count() < SHORT;
-        self.write().join(run, name, value, short, redaction)
+        let short = matches!(reach, Reach::OneTimeCode | Reach::PasswordInput)
+            || value.expose_secret().chars().count() < SHORT;
+        self.write().join(run, name, value, short, redaction, reach)
     }
 
     fn leave(&self, run: u64) {

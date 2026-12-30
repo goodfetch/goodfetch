@@ -116,8 +116,15 @@ impl Pages {
                 ),
             )
         })?;
-        let snapshot =
-            aria_snapshot::render(&tree, page.run.keys.secrets().mask().masks(), params.depth);
+        let masks = page.run.keys.secrets().mask().masks();
+        let mut snapshot = aria_snapshot::render(&tree, masks, params.depth);
+        let typed = page.driver.typed_secret_names();
+        if !typed.is_empty() {
+            let refs: Vec<&str> = typed.iter().map(String::as_str).collect();
+            if let std::borrow::Cow::Owned(masked) = masks.apply_typed(&snapshot, &refs) {
+                snapshot = masked;
+            }
+        }
         Ok(AriaSnapshot { snapshot })
     }
 
@@ -160,7 +167,14 @@ impl Pages {
         };
         let tree =
             poll_locator_tree(&page, &reading, read_event, &argument, remaining, error_ctx).await?;
-        let snapshot = aria_snapshot::render(&tree, masks, params.depth);
+        let mut snapshot = aria_snapshot::render(&tree, masks, params.depth);
+        let typed = page.driver.typed_secret_names();
+        if !typed.is_empty() {
+            let refs: Vec<&str> = typed.iter().map(String::as_str).collect();
+            if let std::borrow::Cow::Owned(masked) = masks.apply_typed(&snapshot, &refs) {
+                snapshot = masked;
+            }
+        }
         Ok(AriaSnapshot { snapshot })
     }
 }

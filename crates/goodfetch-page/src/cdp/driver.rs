@@ -3907,6 +3907,51 @@ impl<B: Connect> SessionDriver<B> {
     }
 }
 
+/// Why a field's bounding box is blanked in visual frames (ADRs 0031 and 0092).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MaskedFieldKind {
+    /// Ordinary typed input (`locator.fill` / `locator.press_sequentially`):
+    /// blanked in Run trace frames when `trace.mask_typed_input` is on and
+    /// `security.redaction` is on; never blanked in Live view.
+    TypedInput,
+    /// Field filled with a Secret placeholder: blanked in Live view ALWAYS and
+    /// in Run trace frames when `security.redaction` is on.
+    Secret,
+    /// `<input type="password">`: blanked in Live view ALWAYS and in Run trace
+    /// frames when `security.redaction` is on.
+    Password,
+}
+
+/// One sensitive field bounding box tracked on a page's current document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrackedMaskBox {
+    rect: goodfetch_engine::frame_mask::ViewportBox,
+    kind: MaskedFieldKind,
+}
+
+/// Per-document masking state held on [`PageShared`]: sensitive field boxes
+/// for Live view and trace frame blanking, plus placeholder names of Secrets
+/// typed into the current document (for `Masks::apply_typed` on short secrets
+/// and one-time codes). Cleared on main-frame cross-document navigation.
+#[derive(Default)]
+struct PageMaskState {
+    boxes: Vec<TrackedMaskBox>,
+    typed_secret_names: Vec<String>,
+}
+
+/// Maximum masked boxes tracked per document to bound memory on hostile pages.
+const MAX_MASK_BOXES: usize = 64;
+
+fn same_viewport_box(
+    a: goodfetch_engine::frame_mask::ViewportBox,
+    b: goodfetch_engine::frame_mask::ViewportBox,
+) -> bool {
+    (a.x - b.x).abs() < 1.5
+        && (a.y - b.y).abs() < 1.5
+        && (a.width - b.width).abs() < 1.5
+        && (a.height - b.height).abs() < 1.5
+}
+
 /// Shared per-page fields of [`PageDriver`], held behind one `Arc` so
 /// cloning a driver (e.g. for `counting(row)` or `CdpPage::of`) bumps one
 /// reference count instead of cloning every field (case C3-4).
@@ -3956,6 +4001,9 @@ pub(crate) struct PageShared {
     /// so [`PageDriver::begin_lent_targets`] routes `LentTab` directly to this
     /// page's Session even when multiple Sessions share a `RunningBrowser`.
     popup_handler: Arc<SyncMutex<Option<OnPopup>>>,
+    /// Sensitive field bounding boxes and typed Secret placeholder names for
+    /// this page's current document (ADRs 0031 and 0092, issue #1044).
+    mask_state: Arc<SyncMutex<PageMaskState>>,
 }
 
 /// One page's target, driven over its CDP session.
@@ -4010,8 +4058,142 @@ impl PageDriver {
                 reader: Arc::new(watch::Sender::new(None)),
                 session_key,
                 popup_handler: Arc::new(SyncMutex::new(None)),
+                mask_state: Arc::new(SyncMutex::new(PageMaskState::default())),
             }),
         }
+    }
+
+    /// Records a sensitive field's main-viewport CSS bounding box on this page's
+    /// current document for capture-time frame blanking.
+    pub(crate) fn record_mask_box(
+        &self,
+        rect: goodfetch_engine::frame_mask::ViewportBox,
+        kind: MaskedFieldKind,
+    ) {
+        if !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+            || !rect.viewport_width.is_finite()
+            || !rect.viewport_height.is_finite()
+            || rect.viewport_width <= 0.0
+            || rect.viewport_height <= 0.0
+        {
+            return;
+        }
+        let mut state = self.shared.mask_state.lock();
+        if let Some(existing) = state
+            .boxes
+            .iter_mut()
+            .find(|entry| same_viewport_box(entry.rect, rect))
+        {
+            existing.rect = rect;
+            if kind > existing.kind {
+                existing.kind = kind;
+            }
+            return;
+        }
+        if state.boxes.len() >= MAX_MASK_BOXES {
+            state.boxes.remove(0);
+        }
+        state.boxes.push(TrackedMaskBox { rect, kind });
+    }
+
+    /// Records that Secret placeholder `name` was typed into a field on this
+    /// page's current document so short secrets and one-time codes are masked
+    /// in subsequent reads (`Masks::apply_typed`).
+    pub(crate) fn record_typed_secret(&self, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let mut state = self.shared.mask_state.lock();
+        if !state.typed_secret_names.iter().any(|n| n == name) {
+            state.typed_secret_names.push(name.to_owned());
+        }
+    }
+
+    /// Placeholder names of Secrets typed into this page's current document.
+    pub(crate) fn typed_secret_names(&self) -> Vec<String> {
+        let state = self.shared.mask_state.lock();
+        if state.typed_secret_names.is_empty() {
+            Vec::new()
+        } else {
+            state.typed_secret_names.clone()
+        }
+    }
+
+    /// Bounding boxes that Live view MUST blank on every frame (`Password` and
+    /// `Secret` fields, regardless of `security.redaction` or
+    /// `trace.mask_typed_input`).
+    pub(crate) fn mask_boxes_for_live_view(
+        &self,
+    ) -> Vec<goodfetch_engine::frame_mask::ViewportBox> {
+        let state = self.shared.mask_state.lock();
+        if state.boxes.is_empty() {
+            return Vec::new();
+        }
+        state
+            .boxes
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.kind,
+                    MaskedFieldKind::Password | MaskedFieldKind::Secret
+                )
+            })
+            .map(|entry| entry.rect)
+            .collect()
+    }
+
+    /// Bounding boxes that Run trace frames must blank when `security.redaction`
+    /// is on (`Password` and `Secret` always, plus `TypedInput` when
+    /// `include_typed_input` is true).
+    pub(crate) fn mask_boxes_for_trace(
+        &self,
+        include_typed_input: bool,
+    ) -> Vec<goodfetch_engine::frame_mask::ViewportBox> {
+        let state = self.shared.mask_state.lock();
+        if state.boxes.is_empty() {
+            return Vec::new();
+        }
+        state
+            .boxes
+            .iter()
+            .filter(|entry| {
+                include_typed_input
+                    || matches!(
+                        entry.kind,
+                        MaskedFieldKind::Password | MaskedFieldKind::Secret
+                    )
+            })
+            .map(|entry| entry.rect)
+            .collect()
+    }
+
+    /// Clears per-document tracked field boxes and typed-secret names on a
+    /// main-frame cross-document navigation.
+    pub(crate) fn clear_mask_state(&self) {
+        let mut state = self.shared.mask_state.lock();
+        state.boxes.clear();
+        state.typed_secret_names.clear();
+    }
+
+    /// Whether `header_value` is one of the Session's internal loopback
+    /// relays' own `Proxy-Authorization` credentials (stripped from captured
+    /// request headers so internal relay tokens never appear in traces or HAR
+    /// files).
+    pub(crate) fn is_internal_relay_proxy_auth(&self, header_value: &str) -> bool {
+        self.shared
+            .egress
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.is_own_proxy_authorization(header_value))
+            || self
+                .shared
+                .egress
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.is_own_relay_proxy_authorization(header_value))
     }
 }
 

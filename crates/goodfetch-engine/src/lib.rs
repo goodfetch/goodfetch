@@ -45,6 +45,7 @@ pub mod entropy;
 pub mod events;
 pub mod executables;
 mod forward;
+pub mod frame_mask;
 pub mod framing;
 pub mod governor;
 pub mod group;

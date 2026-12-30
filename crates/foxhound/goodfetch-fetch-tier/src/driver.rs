@@ -1168,10 +1168,6 @@ async fn record_fetch_timeline(
         .collect();
     let record = match result {
         Ok(fetched) => TimelineRecord {
-            seq: 0,
-            kind: TimelineKind::Network,
-            timestamp: String::new(),
-            page_id: None,
             name: Some("fetch".to_owned()),
             url: Some(fetched.url.to_string()),
             duration_ms: Some(duration_ms),
@@ -1183,7 +1179,6 @@ async fn record_fetch_timeline(
             status: Some(fetched.status),
             method: Some(hop.method.as_str().to_owned()),
             level: Some(tier.clone()),
-            message: None,
             network: Some(NetworkTraceDetail {
                 resource_type: Some("document".to_owned()),
                 mime_type: fetched.headers.get("content-type").map(str::to_owned),
@@ -1196,22 +1191,15 @@ async fn record_fetch_timeline(
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
                     .collect(),
             }),
-            frame: None,
-            dom_snapshot: None,
+            ..TimelineRecord::new(TimelineKind::Network)
         },
         Err(failure) => TimelineRecord {
-            seq: 0,
-            kind: TimelineKind::Network,
-            timestamp: String::new(),
-            page_id: None,
             name: Some("fetch".to_owned()),
             url: Some(hop.url.to_string()),
             duration_ms: Some(duration_ms),
             outcome: Some(failure.error().code().to_owned()),
-            status: None,
             method: Some(hop.method.as_str().to_owned()),
             level: Some(tier.clone()),
-            message: None,
             network: Some(NetworkTraceDetail {
                 resource_type: Some("document".to_owned()),
                 mime_type: None,
@@ -1220,8 +1208,7 @@ async fn record_fetch_timeline(
                 request_headers,
                 response_headers: Vec::new(),
             }),
-            frame: None,
-            dom_snapshot: None,
+            ..TimelineRecord::new(TimelineKind::Network)
         },
     };
     trace.timeline_enqueue(record).await;

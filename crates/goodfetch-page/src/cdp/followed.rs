@@ -27,6 +27,12 @@ use super::{CdpPage, TargetSession};
 pub(crate) enum FollowedEvent {
     /// A request was sent, or its next hop after a redirect.
     RequestSent(RequestSent),
+    /// Additional wire headers sent by the browser's network stack (such as
+    /// `Authorization` or `Proxy-Authorization`).
+    RequestExtraInfo {
+        network_id: String,
+        headers: BTreeMap<String, String>,
+    },
     /// A request's response arrived.
     ResponseReceived(ResponseReceived),
     /// `length` decoded bytes of the body of the request's hop
@@ -86,6 +92,11 @@ impl FollowedEvent {
             Some(Self::LoadingFailed(LoadingFailed(failed)))
         } else if let Some(sent) = event.read::<network::RequestWillBeSentEvent>() {
             Some(Self::RequestSent(RequestSent(sent)))
+        } else if let Some(extra) = event.read::<network::RequestWillBeSentExtraInfoEvent>() {
+            Some(Self::RequestExtraInfo {
+                network_id: extra.request_id,
+                headers: headers(&extra.headers),
+            })
         } else if let Some(received) = event.read::<network::ResponseReceivedEvent>() {
             Some(Self::ResponseReceived(ResponseReceived(received)))
         } else if let Some(data) = event.read::<network::DataReceivedEvent>() {

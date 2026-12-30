@@ -455,6 +455,7 @@ const SPELLING: Spelling = {
   trace: ["trace", {
     frameInterval: "frame_interval",
     keep: "keep",
+    maskTypedInput: "mask_typed_input",
   }],
   usage: ["usage", {
     ledgerReadInterval: "ledger_read_interval",

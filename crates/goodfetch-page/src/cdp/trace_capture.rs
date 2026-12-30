@@ -14,6 +14,8 @@ use std::time::Duration;
 use goodfetch_cdp::generated::{console, dom_snapshot, page};
 use goodfetch_engine::CapturedTracePage;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::frame_mask::{ViewportBox, blank_jpeg_boxes};
+use goodfetch_engine::mask::Redaction;
 use goodfetch_engine::run_trace::{RunTrace, StoredArtifact, TimelineRecord};
 use goodfetch_protocol::connection::{CALL_CANCELLED, DEADLINE_EXCEEDED};
 use goodfetch_protocol::effect::EFFECT_UNCERTAIN;
@@ -22,7 +24,7 @@ use goodfetch_protocol::run_trace::TimelineKind;
 use tokio::time::Instant;
 
 use super::CdpPage;
-use super::driver::PageDriver;
+use super::driver::{MaskedFieldKind, PageDriver};
 use crate::sync::Mutex;
 
 /// JPEG quality for Timeline visual frames captured via
@@ -174,6 +176,8 @@ pub(crate) struct ActionTrace<'a> {
     pub(crate) duration_ms: u64,
     /// Outcome label (`"ok"` or error code).
     pub(crate) outcome: Option<String>,
+    /// Optional concise action summary (e.g. masked typed input or `%name%`).
+    pub(crate) message: Option<String>,
     /// Whether post-action CDP screenshot/DOM capture may run.
     pub(crate) capture: ActionCapture,
 }
@@ -214,10 +218,34 @@ impl TraceCaptureStage {
         self.trace.frame_interval()
     }
 
+    /// Whether `trace.mask_typed_input` is enabled for this Run.
+    #[must_use]
+    pub(crate) fn mask_typed_input(&self) -> bool {
+        self.trace.mask_typed_input()
+    }
+
+    /// Whether `security.redaction` is on or off for this Run's trace outputs.
+    #[must_use]
+    pub(crate) fn redaction(&self) -> Redaction {
+        self.trace.redaction()
+    }
+
+    /// Joins a literal password-field value (`>= SHORT` characters) into the
+    /// Run's trace/HAR mask under `%password%` so a form submission carrying
+    /// it is masked in kept trace and HAR outputs.
+    pub(crate) fn record_password_input(&self, value: &str) {
+        if value.chars().count() >= goodfetch_engine::mask::SHORT {
+            self.trace
+                .join_password_input(&secrecy::SecretString::from(value.to_owned()));
+        }
+    }
+
     /// Captures a post-action visual frame (only reusing a Live view
     /// screencast frame captured at or after `not_before`, never a stale
     /// pre-action frame) and a `DOMSnapshot.captureSnapshot` on `driver`,
-    /// returning empty artifacts immediately if tracing stopped meanwhile.
+    /// blanking sensitive boxes at capture time when `security.redaction` is
+    /// on, and returning empty artifacts immediately if tracing stopped
+    /// meanwhile.
     pub(crate) async fn capture_step(
         &self,
         driver: &PageDriver,
@@ -232,8 +260,11 @@ impl TraceCaptureStage {
             cdp.capture_trace_frame(Some(latest), ACTION_FRAME_REUSE_AGE, Some(not_before)),
             cdp.capture_dom_snapshot(),
         );
+        if let Some(bytes) = dom_bytes.as_deref() {
+            record_dom_snapshot_password_boxes(driver, bytes);
+        }
         let frame =
-            frame_b64.and_then(|b64| StoredArtifact::from_base64("image/jpeg", b64.to_string()));
+            frame_b64.and_then(|b64| blank_trace_frame_artifact(driver, &self.trace, b64.as_ref()));
         let dom_snapshot = dom_bytes
             .as_deref()
             .map(|bytes| StoredArtifact::from_bytes("application/json", bytes));
@@ -260,7 +291,7 @@ impl TraceCaptureStage {
             ActionCapture::SkipCdp => CapturedStep {
                 frame: latest
                     .recent(ACTION_FRAME_REUSE_AGE, Some(not_before))
-                    .and_then(|b64| StoredArtifact::from_base64("image/jpeg", b64.to_string())),
+                    .and_then(|b64| blank_trace_frame_artifact(driver, &self.trace, b64.as_ref())),
                 dom_snapshot: None,
             },
         };
@@ -272,6 +303,7 @@ impl TraceCaptureStage {
                 url: action.url,
                 duration_ms: Some(action.duration_ms),
                 outcome: action.outcome,
+                message: action.message,
                 frame: captured.frame,
                 dom_snapshot: captured.dom_snapshot,
                 ..TimelineRecord::new(TimelineKind::Action)
@@ -306,7 +338,8 @@ impl TraceCaptureStage {
         else {
             return;
         };
-        let Some(frame) = StoredArtifact::from_base64("image/jpeg", frame_b64.to_string()) else {
+        let Some(frame) = blank_trace_frame_artifact(driver, &self.trace, frame_b64.as_ref())
+        else {
             return;
         };
         self.trace
@@ -322,9 +355,11 @@ impl TraceCaptureStage {
 
     /// Captures frame + DOM snapshot for the engine's `TracePageCapturer`
     /// hook on declared Effects (`effect.open` / `effect.close`), rejecting
-    /// screencast frames older than `not_before`.
+    /// screencast frames older than `not_before` and blanking sensitive boxes
+    /// according to `trace`'s capture-time policy.
     pub(crate) async fn capture_for_effect(
         driver: &PageDriver,
+        trace: &RunTrace,
         latest: &LatestFrame,
         not_before: Instant,
         page_id: &PageId,
@@ -335,12 +370,129 @@ impl TraceCaptureStage {
             cdp.capture_trace_frame(Some(latest), ACTION_FRAME_REUSE_AGE, Some(not_before)),
             cdp.capture_dom_snapshot(),
         );
+        if let Some(bytes) = dom_snapshot_json.as_deref() {
+            record_dom_snapshot_password_boxes(driver, bytes);
+        }
+        let frame_jpeg_base64 = frame_jpeg_base64
+            .and_then(|b64| blank_trace_frame_artifact(driver, trace, b64.as_ref()))
+            .map(|art| art.data_base64);
         CapturedTracePage {
             page_id: Some(page_id.0.clone()),
             url,
-            frame_jpeg_base64: frame_jpeg_base64.map(|s| s.to_string()),
+            frame_jpeg_base64,
             dom_snapshot_json,
         }
+    }
+}
+
+/// Blanks sensitive boxes on a captured JPEG trace frame according to `trace`'s
+/// `security.redaction` and `trace.mask_typed_input` settings. Fails closed
+/// (`None`) if blanking is required and the JPEG cannot be blanked.
+fn blank_trace_frame_artifact(
+    driver: &PageDriver,
+    trace: &RunTrace,
+    frame_b64: &str,
+) -> Option<StoredArtifact> {
+    if trace.redaction() == Redaction::Off {
+        return StoredArtifact::from_base64("image/jpeg", frame_b64.to_owned());
+    }
+    let boxes = driver.mask_boxes_for_trace(trace.mask_typed_input());
+    if boxes.is_empty() {
+        return StoredArtifact::from_base64("image/jpeg", frame_b64.to_owned());
+    }
+    let raw = data_encoding::BASE64.decode(frame_b64.as_bytes()).ok()?;
+    match blank_jpeg_boxes(&raw, &boxes) {
+        Ok(std::borrow::Cow::Borrowed(_)) => {
+            StoredArtifact::from_base64("image/jpeg", frame_b64.to_owned())
+        }
+        Ok(std::borrow::Cow::Owned(blanked)) => {
+            Some(StoredArtifact::from_bytes("image/jpeg", &blanked))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "refused to store unblanked trace frame");
+            None
+        }
+    }
+}
+
+/// Extracts layout rectangles of `<input type="password">` nodes from the
+/// main document of a `DOMSnapshot.captureSnapshot` JSON payload and registers
+/// them on `driver` so even untouched password inputs are blanked in frames
+/// with zero extra CDP commands.
+fn record_dom_snapshot_password_boxes(driver: &PageDriver, dom_bytes: &[u8]) {
+    let Ok(snapshot) = serde_json::from_slice::<dom_snapshot::CaptureSnapshotReturns>(dom_bytes)
+    else {
+        return;
+    };
+    let Some(doc) = snapshot.documents.first() else {
+        return;
+    };
+    let Some(viewport_w) = doc.content_width.filter(|w| w.is_finite() && *w > 0.0) else {
+        return;
+    };
+    let Some(viewport_h) = doc.content_height.filter(|h| h.is_finite() && *h > 0.0) else {
+        return;
+    };
+    let scroll_x = doc.scroll_offset_x.unwrap_or(0.0);
+    let scroll_y = doc.scroll_offset_y.unwrap_or(0.0);
+    let Some(node_names) = doc.nodes.node_name.as_ref() else {
+        return;
+    };
+    let Some(attrs_list) = doc.nodes.attributes.as_ref() else {
+        return;
+    };
+    let str_at = |idx: i64| -> Option<&str> {
+        usize::try_from(idx)
+            .ok()
+            .and_then(|i| snapshot.strings.get(i))
+            .map(String::as_str)
+    };
+    let mut pw_nodes = std::collections::HashSet::new();
+    for (node_idx, &name_idx) in node_names.iter().enumerate() {
+        if !str_at(name_idx).is_some_and(|n| n.eq_ignore_ascii_case("input")) {
+            continue;
+        }
+        let Some(attrs) = attrs_list.get(node_idx) else {
+            continue;
+        };
+        let mut k = 0usize;
+        while k + 1 < attrs.len() {
+            if str_at(attrs[k]).is_some_and(|n| n.eq_ignore_ascii_case("type"))
+                && str_at(attrs[k + 1]).is_some_and(|v| v.eq_ignore_ascii_case("password"))
+            {
+                pw_nodes.insert(node_idx);
+                break;
+            }
+            k += 2;
+        }
+    }
+    if pw_nodes.is_empty() {
+        return;
+    }
+    for (layout_idx, &node_idx_i64) in doc.layout.node_index.iter().enumerate() {
+        let Ok(node_idx) = usize::try_from(node_idx_i64) else {
+            continue;
+        };
+        if !pw_nodes.contains(&node_idx) {
+            continue;
+        }
+        let Some(rect) = doc.layout.bounds.get(layout_idx) else {
+            continue;
+        };
+        if rect.len() < 4 || rect[2] <= 0.0 || rect[3] <= 0.0 {
+            continue;
+        }
+        driver.record_mask_box(
+            ViewportBox {
+                x: rect[0] - scroll_x,
+                y: rect[1] - scroll_y,
+                width: rect[2],
+                height: rect[3],
+                viewport_width: viewport_w,
+                viewport_height: viewport_h,
+            },
+            MaskedFieldKind::Password,
+        );
     }
 }
 

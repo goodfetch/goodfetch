@@ -599,12 +599,15 @@ impl SessionProxy {
                     layer,
                     run_id: Some(run.identity.id()),
                 };
-                Some(
-                    run.secrets
-                        .resolve(&reference, &purpose)
-                        .await
-                        .map_err(|error| secret_error(&error))?,
-                )
+                let resolved = run
+                    .secrets
+                    .resolve(&reference, &purpose)
+                    .await
+                    .map_err(|error| secret_error(&error))?;
+                if let Some(user) = username.as_deref() {
+                    join_proxy_basic_mask(run.secrets.mask(), PROXY_PASSWORD.name, user, &resolved);
+                }
+                Some(resolved)
             }
         };
         let relay = match (&username, server.scheme.is_socks()) {
@@ -645,6 +648,33 @@ impl SessionProxy {
         }))
     }
 
+    async fn resolve_provider_password(
+        settings: &Resolved,
+        run: &RunPowers,
+        chosen: &Chosen,
+        password: Option<&SecretReference>,
+    ) -> Result<Option<SecretString>, CallError> {
+        let (Some(user), Some(reference)) = (chosen.username.as_deref(), password) else {
+            return Ok(None);
+        };
+        let purpose = Purpose {
+            placeholder: PROXY_PROVIDERS.name,
+            domain: Some(&chosen.server.host),
+            domains: &[],
+            layer: settings
+                .effective(&PROXY_PROVIDERS)
+                .map(|effective| effective.layer),
+            run_id: Some(run.identity.id()),
+        };
+        let resolved = run
+            .secrets
+            .resolve(reference, &purpose)
+            .await
+            .map_err(|error| secret_error(&error))?;
+        join_proxy_basic_mask(run.secrets.mask(), PROXY_PROVIDERS.name, user, &resolved);
+        Ok(Some(resolved))
+    }
+
     /// The proxy the Proxy provider `name` gives the Session `opening`
     /// names, as `settings` ask: its password resolved now, and the relay
     /// that charges its bytes opened now.
@@ -671,26 +701,13 @@ impl SessionProxy {
         let currencies: Vec<&str> = opening.currencies.iter().map(String::as_str).collect();
         let price = priced(driver.name(), &currencies, configuration.price.as_ref())
             .map_err(|refusal| refused(settings, &refusal))?;
-        let password = match (&chosen.username, &configuration.password) {
-            (Some(_), Some(reference)) => {
-                let purpose = Purpose {
-                    placeholder: PROXY_PROVIDERS.name,
-                    domain: Some(&chosen.server.host),
-                    domains: &[],
-                    layer: settings
-                        .effective(&PROXY_PROVIDERS)
-                        .map(|effective| effective.layer),
-                    run_id: Some(run.identity.id()),
-                };
-                Some(
-                    run.secrets
-                        .resolve(reference, &purpose)
-                        .await
-                        .map_err(|error| secret_error(&error))?,
-                )
-            }
-            _ => None,
-        };
+        let password = Self::resolve_provider_password(
+            settings,
+            run,
+            &chosen,
+            configuration.password.as_ref(),
+        )
+        .await?;
         let judged = EndpointPolicy::of(settings);
         let addresses = proxy_addresses(&chosen.server, judged, true, || {
             lookup(&chosen.server, settings)
@@ -821,6 +838,9 @@ impl SessionProxy {
             run.secrets
                 .mask()
                 .join(PROXY_PASSWORD.name, secret, Reach::Value);
+            if let Some(user) = acquired.username.as_deref() {
+                join_proxy_basic_mask(run.secrets.mask(), PROXY_PASSWORD.name, user, secret);
+            }
         }
         let server = parse_sdk_proxy_server(name, &acquired.server, &handler_failed)?;
         let judged = EndpointPolicy::of(settings);
@@ -1116,6 +1136,14 @@ impl SessionProxy {
         self.bypass_rules.matches(url)
     }
 
+    /// Whether `header_value` is this Session's internal loopback proxy
+    /// relay's own `Proxy-Authorization` credential.
+    pub(crate) fn is_own_relay_proxy_authorization(&self, header_value: &str) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|relay| relay.is_own_proxy_authorization(header_value))
+    }
+
     /// Whether a request to `url` is forwarded directly by an HTTP or HTTPS
     /// proxy (an `http:` URL not sent around it by `proxy.bypass` and not
     /// sent through a SOCKS proxy): the only case where the proxy itself
@@ -1309,6 +1337,23 @@ fn relay_unavailable(server: &ProxyServer, error: &std::io::Error) -> CallError 
             error: error.to_string(),
         },
     )
+}
+
+/// Joins the Base64 token and `Basic <token>` header value for a proxy's
+/// `Proxy-Authorization` header into `mask` under `setting_key` so headers the
+/// engine builds from `proxy.password` read as `%proxy.password%` (issue #1044).
+fn join_proxy_basic_mask(
+    mask: &goodfetch_engine::mask::Mask,
+    setting_key: &str,
+    username: &str,
+    password: &SecretString,
+) {
+    let pair = secrecy::zeroize::Zeroizing::new(format!("{username}:{}", password.expose_secret()));
+    let encoded = secrecy::zeroize::Zeroizing::new(BASE64.encode(pair.as_bytes()));
+    let token = SecretString::from(encoded.as_str().to_owned());
+    let header_value = SecretString::from(format!("Basic {}", encoded.as_str()));
+    mask.join(setting_key, &token, Reach::Value);
+    mask.join(setting_key, &header_value, Reach::Value);
 }
 
 fn unavailable(server: &ProxyServer, url: Option<&str>, error: &str) -> CallError {

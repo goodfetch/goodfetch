@@ -4,6 +4,7 @@
 //! and `run.timeline` pages deterministically by position.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -15,8 +16,57 @@ use goodfetch_protocol::run_trace::{
 };
 use serde_json::Value;
 
-use super::segments::{SegmentMeta, TimelineRecord, parse_segment_id, segment_filename};
+use super::segments::{
+    SegmentMeta, TimelineRecord, TraceMaskingScope, parse_segment_id, segment_filename,
+};
 use super::{TRANSPORT_RESEND, TraceStopped};
+
+/// Failure reading or verifying a Run trace output.
+#[derive(Debug)]
+pub enum TraceReadError {
+    /// Underlying filesystem I/O failure.
+    Io(io::Error),
+    /// Capture-time masking could not be proven for the required scope:
+    /// readers and exporters refuse to release any bytes (ADR 0031, ADR 0092).
+    MaskingUnproven(String),
+}
+
+impl fmt::Display for TraceReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::MaskingUnproven(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+impl std::error::Error for TraceReadError {}
+
+impl From<io::Error> for TraceReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+fn check_record_scope(
+    record_scope: Option<TraceMaskingScope>,
+    required: TraceMaskingScope,
+    source: &str,
+) -> Result<(), TraceReadError> {
+    let Some(actual) = record_scope else {
+        return Err(TraceReadError::MaskingUnproven(format!(
+            "{source} lacks capture-time masking scope proof"
+        )));
+    };
+    if !actual.satisfies(required) {
+        return Err(TraceReadError::MaskingUnproven(format!(
+            "{source} was captured with `{}` but `{}` output is required",
+            actual.as_str(),
+            required.as_str()
+        )));
+    }
+    Ok(())
+}
 
 /// Fallback timestamp used only for legacy `trace/requests.jsonl` lines
 /// written without a `timestamp` field.
@@ -125,7 +175,14 @@ impl RequestLogReader {
         Self { lines }
     }
 
-    pub(super) fn next_entry(&mut self) -> io::Result<Option<ParsedRequestLogEntry>> {
+    pub(super) fn has_file(&self) -> bool {
+        self.lines.is_some()
+    }
+
+    pub(super) fn next_entry(
+        &mut self,
+        required: TraceMaskingScope,
+    ) -> Result<Option<ParsedRequestLogEntry>, TraceReadError> {
         let Some(lines) = self.lines.as_mut() else {
             return Ok(None);
         };
@@ -134,9 +191,20 @@ impl RequestLogReader {
             if line.trim().is_empty() {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
+            let value: Value = serde_json::from_str(&line).map_err(|_| {
+                TraceReadError::MaskingUnproven(
+                    "malformed JSON line in trace/requests.jsonl cannot prove capture-time masking"
+                        .to_owned(),
+                )
+            })?;
+            let event = value.get("event").and_then(Value::as_str);
+            if event != Some("run_trace.stopped") {
+                let scope = value
+                    .get("masking_scope")
+                    .and_then(Value::as_str)
+                    .and_then(TraceMaskingScope::parse);
+                check_record_scope(scope, required, "trace/requests.jsonl entry")?;
+            }
             if let Some(entry) = parse_request_log_value(&value) {
                 return Ok(Some(entry));
             }
@@ -165,7 +233,10 @@ impl SegmentReader {
         clippy::disallowed_methods,
         reason = "runs on the engine TaskOwner blocking policy"
     )]
-    fn next_record(&mut self) -> io::Result<Option<(u64, TimelineRecord)>> {
+    fn next_record(
+        &mut self,
+        required: TraceMaskingScope,
+    ) -> Result<Option<(u64, TimelineRecord)>, TraceReadError> {
         loop {
             if let Some((segment_id, lines)) = self.current.as_mut() {
                 for line in lines {
@@ -173,9 +244,16 @@ impl SegmentReader {
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let Ok(record) = serde_json::from_str::<TimelineRecord>(&line) else {
-                        continue;
-                    };
+                    let record: TimelineRecord = serde_json::from_str(&line).map_err(|_| {
+                        TraceReadError::MaskingUnproven(format!(
+                            "malformed JSON line in segment {segment_id} cannot prove capture-time masking"
+                        ))
+                    })?;
+                    check_record_scope(
+                        record.masking_scope,
+                        required,
+                        &format!("timeline segment {segment_id} seq {}", record.seq),
+                    )?;
                     return Ok(Some((*segment_id, record)));
                 }
                 self.current = None;
@@ -247,6 +325,9 @@ pub struct TimelineRead<'a> {
     pub indexed_segments: &'a [SegmentMeta],
     /// Optional `no_trace` mark from `trace_meta` or live `RunTrace`.
     pub no_trace: Option<NoTraceMark>,
+    /// Required capture-time masking scope proven for this Run (`None` fails
+    /// closed whenever any trace file exists on disk).
+    pub required_scope: Option<TraceMaskingScope>,
     /// Whether the Run has ended (or has no live writer).
     pub run_ended: bool,
     /// Return steps strictly after this position.
@@ -257,12 +338,15 @@ pub struct TimelineRead<'a> {
     pub kinds: Option<&'a [TimelineKind]>,
 }
 
-/// Reads one paged slice of the Run's Timeline from segments + `requests.jsonl`.
+/// Reads one paged slice of the Run's Timeline from segments + `requests.jsonl`,
+/// refusing output when capture-time masking cannot be proven for the required
+/// scope.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if reading trace files fails unexpectedly.
-pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
+/// Returns [`TraceReadError::MaskingUnproven`] if capture-time masking cannot
+/// be proven, or [`TraceReadError::Io`] on filesystem I/O failure.
+pub fn read_timeline(args: TimelineRead<'_>) -> Result<RunTimelineResult, TraceReadError> {
     let no_trace = args.no_trace.or_else(|| read_stopped_mark(args.run_folder));
     if let Some(mark) = &no_trace
         && mark.reason == "never"
@@ -284,11 +368,25 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
     let after = args.after.unwrap_or(0);
 
     let segment_files = collect_segment_files(args.run_folder, args.indexed_segments)?;
-    let mut seg_reader = SegmentReader::new(segment_files);
     let mut req_reader = RequestLogReader::open(args.run_folder);
+    let has_files = !segment_files.is_empty() || req_reader.has_file();
+    if !has_files {
+        return Ok(RunTimelineResult {
+            no_trace,
+            steps: Vec::new(),
+            next_after: None,
+            ended: args.run_ended,
+        });
+    }
+    let required_scope = args.required_scope.ok_or_else(|| {
+        TraceReadError::MaskingUnproven(
+            "run trace lacks persisted capture-time masking scope proof".to_owned(),
+        )
+    })?;
+    let mut seg_reader = SegmentReader::new(segment_files);
 
-    let mut next_seg = seg_reader.next_record()?;
-    let mut next_req = req_reader.next_entry()?;
+    let mut next_seg = seg_reader.next_record(required_scope)?;
+    let mut next_req = req_reader.next_entry(required_scope)?;
     // Track highest assigned `step_id` so legacy unstamped `requests.jsonl`
     // lines (or synthetic `seq == 0` fixtures) still get strictly increasing
     // positions without ever shifting stamped entries.
@@ -307,7 +405,7 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
         };
         let step = if take_seg {
             let (segment_id, record) = next_seg.take().expect("invariant: checked Some above");
-            next_seg = seg_reader.next_record()?;
+            next_seg = seg_reader.next_record(required_scope)?;
             let step_id = if record.seq > last_step_id {
                 record.seq
             } else {
@@ -317,7 +415,7 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
             record.to_step(segment_id, step_id)
         } else {
             let entry = next_req.take().expect("invariant: checked Some above");
-            next_req = req_reader.next_entry()?;
+            next_req = req_reader.next_entry(required_scope)?;
             let step_id = match entry.seq {
                 Some(seq) if seq > last_step_id => seq,
                 _ => last_step_id.saturating_add(1),
@@ -356,12 +454,15 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
 }
 
 /// Resolves and verifies one content-bound step artifact from its segment file.
-/// Returns `Ok(Some((content_type, bytes, digest)))` when found and verified,
-/// or `Ok(None)` when absent or digest-mismatched (fail closed).
+/// Returns `Ok(Some((content_type, bytes, digest)))` when found, scope-proven,
+/// and SHA-256 verified, `Ok(None)` when absent or digest-mismatched, or
+/// `Err(TraceReadError::MaskingUnproven)` when capture-time masking cannot be
+/// proven (fail closed).
 ///
 /// # Errors
 ///
-/// Returns an I/O error if reading the segment file fails.
+/// Returns [`TraceReadError::MaskingUnproven`] if capture-time masking cannot
+/// be proven, or [`TraceReadError::Io`] on filesystem I/O failure.
 #[expect(
     clippy::disallowed_methods,
     reason = "runs on the engine TaskOwner blocking policy"
@@ -370,7 +471,8 @@ pub fn read_step_artifact(
     run_folder: &Path,
     handle_id: &str,
     expected_digest: &str,
-) -> io::Result<Option<(String, Vec<u8>, String)>> {
+    required_scope: Option<TraceMaskingScope>,
+) -> Result<Option<(String, Vec<u8>, String)>, TraceReadError> {
     let Some(parsed) = parse_handle(handle_id) else {
         return Ok(None);
     };
@@ -378,17 +480,31 @@ pub fn read_step_artifact(
     let file = match File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => return Err(TraceReadError::Io(error)),
     };
+    let required_scope = required_scope.ok_or_else(|| {
+        TraceReadError::MaskingUnproven(
+            "step artifact cannot be delivered: run lacks capture-time masking scope proof"
+                .to_owned(),
+        )
+    })?;
     let reader = BufReader::new(file);
     for line in reader.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<TimelineRecord>(&line) else {
-            continue;
-        };
+        let record: TimelineRecord = serde_json::from_str(&line).map_err(|_| {
+            TraceReadError::MaskingUnproven(format!(
+                "malformed JSON line in segment {} cannot prove capture-time masking",
+                parsed.segment_id
+            ))
+        })?;
+        check_record_scope(
+            record.masking_scope,
+            required_scope,
+            &format!("timeline segment {} seq {}", parsed.segment_id, record.seq),
+        )?;
         if record.seq != parsed.seq {
             continue;
         }
@@ -409,6 +525,36 @@ pub fn read_step_artifact(
         )));
     }
     Ok(None)
+}
+
+/// Verifies capture-time masking proof for every Timeline segment and
+/// `trace/requests.jsonl` entry under `run_folder` before packaging or
+/// exporting a trace copy.
+///
+/// # Errors
+///
+/// Returns [`TraceReadError::MaskingUnproven`] if `required_scope` is missing
+/// while trace files exist, or if any record lacks a valid capture-time
+/// masking proof satisfying `required_scope`.
+pub fn verify_trace_files_masking(
+    run_folder: &Path,
+    required_scope: Option<TraceMaskingScope>,
+    has_any_trace_files: bool,
+) -> Result<(), TraceReadError> {
+    let segment_files = collect_segment_files(run_folder, &[])?;
+    let mut req_reader = RequestLogReader::open(run_folder);
+    if !has_any_trace_files && segment_files.is_empty() && !req_reader.has_file() {
+        return Ok(());
+    }
+    let required = required_scope.ok_or_else(|| {
+        TraceReadError::MaskingUnproven(
+            "trace export refused: run lacks persisted capture-time masking scope proof".to_owned(),
+        )
+    })?;
+    let mut seg_reader = SegmentReader::new(segment_files);
+    while seg_reader.next_record(required)?.is_some() {}
+    while req_reader.next_entry(required)?.is_some() {}
+    Ok(())
 }
 
 #[expect(

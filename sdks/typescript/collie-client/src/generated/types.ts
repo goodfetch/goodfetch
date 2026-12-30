@@ -20412,6 +20412,18 @@ export interface TouchscreenTapParams {
   y: number;
 }
 /**
+ * Details carried by `trace_masking_unproven`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TraceMaskingUnprovenDetails".
+ */
+export interface TraceMaskingUnprovenDetails {
+  /**
+   * Why capture-time masking could not be proven for the required scope.
+   */
+  reason: string;
+}
+/**
  * What `trace.save_as` takes.
  *
  * @experimental

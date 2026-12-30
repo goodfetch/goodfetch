@@ -8,9 +8,22 @@
 use goodfetch_protocol::run_trace::{NoTraceMark, TraceKeep};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use super::segments::SegmentMeta;
+use super::segments::{SegmentMeta, TraceMaskingScope};
 use crate::run_state::RunStateTables;
 use crate::sqlite_store::has_table;
+
+/// Persisted `trace_meta` row in a Run's SQLite state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceMeta {
+    /// Retention policy (`trace.keep`).
+    pub keep: TraceKeep,
+    /// Optional `no_trace` stop mark.
+    pub no_trace: Option<NoTraceMark>,
+    /// Capture-time masking scope proven by the Run when recording its trace.
+    pub masking_scope: Option<TraceMaskingScope>,
+    /// Whether `trace.mask_typed_input` was enabled at capture time.
+    pub mask_typed_input: Option<bool>,
+}
 
 /// Run-state tables owned by `run_trace`, registered in `info.rs`.
 pub const TABLES: RunStateTables = RunStateTables {
@@ -31,7 +44,9 @@ pub const TABLES: RunStateTables = RunStateTables {
             no_trace_mark TEXT,
             no_trace_reason TEXT,
             no_trace_folder TEXT,
-            no_trace_stopped_at TEXT
+            no_trace_stopped_at TEXT,
+            masking_scope TEXT,
+            mask_typed_input INTEGER
         ) STRICT",
     ],
 };
@@ -69,6 +84,39 @@ pub fn upsert_segment(connection: &Connection, meta: &SegmentMeta) -> rusqlite::
     Ok(())
 }
 
+/// Records initial `trace_meta` capture-time masking metadata inside the Run's
+/// existing start transaction so even live or interrupted Runs carry persisted
+/// capture-time scope proof without adding any SQLite transaction (`F2.syncs.run`).
+///
+/// # Errors
+///
+/// Returns a SQLite error if the statement fails.
+pub fn write_run_start_meta(
+    connection: &Connection,
+    keep: TraceKeep,
+    masking_scope: TraceMaskingScope,
+    mask_typed_input: bool,
+) -> rusqlite::Result<()> {
+    if !has_table(connection, "trace_meta")? {
+        return Ok(());
+    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO trace_meta (
+             id, trace_keep, masking_scope, mask_typed_input
+         ) VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+             trace_keep = excluded.trace_keep,
+             masking_scope = excluded.masking_scope,
+             mask_typed_input = excluded.mask_typed_input",
+    )?;
+    statement.execute(params![
+        keep.as_str(),
+        masking_scope.as_str(),
+        i64::from(mask_typed_input),
+    ])?;
+    Ok(())
+}
+
 /// Writes final segment rows and `trace_meta` inside the Run's existing end
 /// transaction so `F2.syncs.run` stays unchanged.
 ///
@@ -80,6 +128,8 @@ pub fn write_run_end_index(
     segments: &[SegmentMeta],
     keep: TraceKeep,
     no_trace: Option<&NoTraceMark>,
+    masking_scope: TraceMaskingScope,
+    mask_typed_input: bool,
 ) -> rusqlite::Result<()> {
     if has_table(connection, "trace_segments")? {
         for segment in segments {
@@ -93,14 +143,17 @@ pub fn write_run_end_index(
     }
     let mut statement = connection.prepare_cached(
         "INSERT INTO trace_meta (
-             id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at,
+             masking_scope, mask_typed_input
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
              trace_keep = excluded.trace_keep,
              no_trace_mark = excluded.no_trace_mark,
              no_trace_reason = excluded.no_trace_reason,
              no_trace_folder = excluded.no_trace_folder,
-             no_trace_stopped_at = excluded.no_trace_stopped_at",
+             no_trace_stopped_at = excluded.no_trace_stopped_at,
+             masking_scope = excluded.masking_scope,
+             mask_typed_input = excluded.mask_typed_input",
     )?;
     statement.execute(params![
         keep.as_str(),
@@ -108,6 +161,8 @@ pub fn write_run_end_index(
         no_trace.map(|mark| mark.reason.as_str()),
         no_trace.and_then(|mark| mark.folder.as_deref()),
         no_trace.and_then(|mark| mark.stopped_at.as_deref()),
+        masking_scope.as_str(),
+        i64::from(mask_typed_input),
     ])?;
     Ok(())
 }
@@ -158,20 +213,55 @@ pub fn read_segments(connection: &Connection) -> rusqlite::Result<Vec<SegmentMet
     rows.collect()
 }
 
-/// Reads `trace_meta` (`trace.keep` and optional `NoTraceMark`) from the run
-/// file if present.
+/// Reads `trace_meta` (`trace.keep`, optional `NoTraceMark`, and capture-time
+/// masking metadata) from the run file if present. Older or altered tables
+/// lacking `masking_scope` return `masking_scope: None` so readers fail closed
+/// when trace files exist.
 ///
 /// # Errors
 ///
 /// Returns a SQLite error if querying fails.
-pub fn read_meta(
-    connection: &Connection,
-) -> rusqlite::Result<Option<(TraceKeep, Option<NoTraceMark>)>> {
+pub fn read_meta(connection: &Connection) -> rusqlite::Result<Option<TraceMeta>> {
     if !has_table(connection, "trace_meta")? {
         return Ok(None);
     }
+    let has_scope_col: bool = connection
+        .prepare_cached("PRAGMA table_info(trace_meta)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == "masking_scope");
+    if !has_scope_col {
+        let mut statement = connection.prepare_cached(
+            "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at
+             FROM trace_meta
+             WHERE id = 1",
+        )?;
+        return statement
+            .query_row([], |row| {
+                let keep_raw: String = row.get(0)?;
+                let keep = TraceKeep::parse(&keep_raw).unwrap_or(TraceKeep::WhenNeeded);
+                let mark: Option<String> = row.get(1)?;
+                let reason: Option<String> = row.get(2)?;
+                let folder: Option<String> = row.get(3)?;
+                let stopped_at: Option<String> = row.get(4)?;
+                let no_trace = mark.map(|mark| NoTraceMark {
+                    mark,
+                    reason: reason.unwrap_or_default(),
+                    folder,
+                    stopped_at,
+                });
+                Ok(TraceMeta {
+                    keep,
+                    no_trace,
+                    masking_scope: None,
+                    mask_typed_input: None,
+                })
+            })
+            .optional();
+    }
     let mut statement = connection.prepare_cached(
-        "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at
+        "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder, no_trace_stopped_at,
+                masking_scope, mask_typed_input
          FROM trace_meta
          WHERE id = 1",
     )?;
@@ -183,13 +273,86 @@ pub fn read_meta(
             let reason: Option<String> = row.get(2)?;
             let folder: Option<String> = row.get(3)?;
             let stopped_at: Option<String> = row.get(4)?;
+            let scope_raw: Option<String> = row.get(5)?;
+            let mask_typed_raw: Option<i64> = row.get(6)?;
             let no_trace = mark.map(|mark| NoTraceMark {
                 mark,
                 reason: reason.unwrap_or_default(),
                 folder,
                 stopped_at,
             });
-            Ok((keep, no_trace))
+            Ok(TraceMeta {
+                keep,
+                no_trace,
+                masking_scope: scope_raw.as_deref().and_then(TraceMaskingScope::parse),
+                mask_typed_input: mask_typed_raw.map(|v| v != 0),
+            })
         })
         .optional()
+}
+
+/// Returns whether the Run's committed `run.weakened` column explicitly lists
+/// `security.redaction = false` (cross-checked against `trace_meta.masking_scope`
+/// so tampered `redaction_off` metadata is refused).
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying fails.
+pub fn run_weakened_redaction(connection: &Connection) -> rusqlite::Result<bool> {
+    if !has_table(connection, "run")? {
+        return Ok(false);
+    }
+    let raw: Option<String> = connection
+        .prepare_cached("SELECT weakened FROM run")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let Ok(items) =
+        serde_json::from_str::<Vec<goodfetch_protocol::settings::WeakenedSetting>>(&raw)
+    else {
+        return Ok(false);
+    };
+    Ok(items.iter().any(|item| {
+        item.key == goodfetch_protocol::security::SECURITY_REDACTION.name
+            && item.value == serde_json::Value::Bool(false)
+    }))
+}
+
+/// Resolves the proven [`TraceMaskingScope`] for an ended or reopened Run from
+/// `trace_meta` cross-checked against `run.weakened`. Returns `None` if the
+/// scope is absent or inconsistent (`redaction_off` without `security.redaction`
+/// weakened), which causes readers and exporters to fail closed.
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying fails.
+pub fn verified_persisted_scope(
+    connection: &Connection,
+    meta: Option<&TraceMeta>,
+) -> rusqlite::Result<Option<TraceMaskingScope>> {
+    let Some(scope) = meta.and_then(|m| m.masking_scope) else {
+        return Ok(None);
+    };
+    match scope {
+        TraceMaskingScope::Masked => Ok(Some(TraceMaskingScope::Masked)),
+        TraceMaskingScope::RedactionOff => {
+            if run_weakened_redaction(connection)? {
+                Ok(Some(TraceMaskingScope::RedactionOff))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Reads `trace_meta` and resolves its verified persisted [`TraceMaskingScope`].
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying fails.
+pub fn read_verified_scope(connection: &Connection) -> rusqlite::Result<Option<TraceMaskingScope>> {
+    let meta = read_meta(connection)?;
+    verified_persisted_scope(connection, meta.as_ref())
 }

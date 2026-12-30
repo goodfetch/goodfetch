@@ -421,13 +421,29 @@ async function check(
       target.focus();
       const frame_url = location.href;
       const password = target.localName === "input" && target.type === "password";
+      const toBox = (r) =>
+        r && r.width > 0 && r.height > 0
+          ? { x: r.left, y: r.top, width: r.width, height: r.height }
+          : null;
+      const box = toBox(firstBox(target));
+      const password_boxes = [...document.querySelectorAll('input[type="password"]')]
+        .map((el) => toBox(firstBox(el)))
+        .filter((b) => b !== null);
       if (
         (action === "fill" || action === "clear") &&
         target.localName === "input" &&
         PICKED.includes(target.type)
       ) {
         world[Symbol.for("goodfetch.guard.fill")] = target;
-        return { state: "focused", set_value: true, frame_url };
+        return {
+          state: "focused",
+          set_value: true,
+          frame_url,
+          box,
+          viewport_width: innerWidth,
+          viewport_height: innerHeight,
+          password_boxes,
+        };
       }
       if (action === "fill" || action === "clear") {
         if (target.isContentEditable) {
@@ -435,9 +451,25 @@ async function check(
         } else {
           target.select();
         }
-        return { state: "focused", password, frame_url };
+        return {
+          state: "focused",
+          password,
+          frame_url,
+          box,
+          viewport_width: innerWidth,
+          viewport_height: innerHeight,
+          password_boxes,
+        };
       }
-      return { state: "focused", password, frame_url };
+      return {
+        state: "focused",
+        password,
+        frame_url,
+        box,
+        viewport_width: innerWidth,
+        viewport_height: innerHeight,
+        password_boxes,
+      };
     }
 
     // Pointer actions: `pointer`, `tap`, `hover`, `check`, `uncheck`,

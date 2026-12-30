@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::catalog::{
-    Authority, Entries, Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Setting,
-    Stability, ValueKind, schema_of,
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
+    ProtocolVersion, Reach, Setting, Stability, ValueKind, schema_of,
 };
 use crate::open_value::UnknownValue;
 use crate::run::{RunId, RunParams};
@@ -93,6 +93,51 @@ pub const TRACE_FRAME_INTERVAL: Setting = Setting {
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
+
+fn mask_typed_input_default() -> serde_json::Value {
+    serde_json::Value::Bool(true)
+}
+
+fn is_false(value: &serde_json::Value) -> bool {
+    value == &serde_json::Value::Bool(false)
+}
+
+/// `trace.mask_typed_input` (ADR 0031).
+pub const TRACE_MASK_TYPED_INPUT: Setting = Setting {
+    name: "trace.mask_typed_input",
+    description: "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.",
+    kind: ValueKind::Boolean,
+    default: mask_typed_input_default,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: Some(is_false),
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Raised when the engine cannot prove capture-time masking for the required
+/// scope before releasing a Run trace output (ADR 0031, ADR 0092).
+pub const TRACE_MASKING_UNPROVEN: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "trace_masking_unproven",
+    description: "The engine cannot prove that the requested Run trace output was masked at capture time for the required masking scope (ADR 0031, ADR 0092). The output is refused and no trace bytes are released.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Details carried by `trace_masking_unproven`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceMaskingUnprovenDetails {
+    /// The Run whose trace output was refused.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// Why capture-time masking could not be proven for the required scope.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: String,
+}
 
 /// Kind of step recorded on a Run's Timeline.
 #[derive(
@@ -514,10 +559,10 @@ pub const ENTRIES: Entries = Entries {
     ],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[TRACE_MASKING_UNPROVEN],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[TRACE_KEEP, TRACE_FRAME_INTERVAL],
+    settings: &[TRACE_KEEP, TRACE_FRAME_INTERVAL, TRACE_MASK_TYPED_INPUT],
     hook_stages: &[],
     shared_type_values: &[],
 };

@@ -588,9 +588,11 @@ CREATE TABLE trace_meta (
             no_trace_mark TEXT,
             no_trace_reason TEXT,
             no_trace_folder TEXT,
-            no_trace_stopped_at TEXT
+            no_trace_stopped_at TEXT,
+            masking_scope TEXT,
+            mask_typed_input INTEGER
         ) STRICT;
-INSERT INTO "trace_meta" VALUES(1,'when_needed',NULL,NULL,NULL,NULL);
+INSERT INTO "trace_meta" VALUES(1,'when_needed',NULL,NULL,NULL,NULL,'masked',1);
 CREATE TABLE trace_segments (
             segment_id INTEGER NOT NULL PRIMARY KEY,
             filename TEXT NOT NULL,
@@ -600,7 +602,7 @@ CREATE TABLE trace_segments (
             bytes INTEGER NOT NULL,
             closed INTEGER NOT NULL
         ) STRICT;
-INSERT INTO "trace_segments" VALUES(1,'trace/segment-000001.jsonl',1,2,2,250,1);
+INSERT INTO "trace_segments" VALUES(1,'trace/segment-000001.jsonl',1,2,2,300,1);
 CREATE TABLE trap_link_suspected (
             work_item TEXT NOT NULL PRIMARY KEY,
             revealable INTEGER NOT NULL

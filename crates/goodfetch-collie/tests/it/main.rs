@@ -113,6 +113,7 @@ mod live_view_grants;
 mod live_view_input;
 mod locator;
 mod log;
+mod masking;
 mod mcp;
 mod mcp_matrix;
 mod mcp_stdio;

@@ -1148,6 +1148,11 @@ impl ErrorCode {
     /// The navigation followed as many redirects as it may and was redirected again, as a redirect loop is: the browser's count is 20 requests in a navigation's chain, its first included, so Chromium follows 19 redirects. The details name the first URL, the hops followed and the count. A retry meets the same chain.
     pub const TOO_MANY_REDIRECTS: Self = ErrorCode::from_static("too_many_redirects");
 
+    /// `trace_masking_unproven`, in the `refused` group, not retryable.
+    ///
+    /// The engine cannot prove that the requested Run trace output was masked at capture time for the required masking scope (ADR 0031, ADR 0092). The output is refused and no trace bytes are released.
+    pub const TRACE_MASKING_UNPROVEN: Self = ErrorCode::from_static("trace_masking_unproven");
+
     /// `upgrade_source_unsupported`, in the `refused` group, not retryable.
     ///
     /// `upgrade-files` does not upgrade from this major: one this release's upgrade paths do not list, whose message names the release to upgrade through first, or a newer major than the executable's, whose message says to upgrade. No file is changed.
@@ -1389,6 +1394,7 @@ impl ErrorCode {
         Self::TOKEN_NOT_AUTHORIZED,
         Self::TOO_MANY_CALLS,
         Self::TOO_MANY_REDIRECTS,
+        Self::TRACE_MASKING_UNPROVEN,
         Self::UPGRADE_SOURCE_UNSUPPORTED,
         Self::VALUE_INVALID,
         Self::WEBHOOK_INVALID,

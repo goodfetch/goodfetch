@@ -92,7 +92,9 @@ use goodfetch_protocol::run::{
     RunInstance, RunKind, RunListParams, RunOwner, RunProgress, RunReport, RunStarted, RunStorage,
     RunUsage, RunWarning, RunWriter, StartInput, StartedAs, StopReason, Tags,
 };
-use goodfetch_protocol::run_trace::{TRACE_FRAME_INTERVAL, TRACE_KEEP, TraceKeep};
+use goodfetch_protocol::run_trace::{
+    TRACE_FRAME_INTERVAL, TRACE_KEEP, TRACE_MASK_TYPED_INPUT, TraceKeep,
+};
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, TIMEOUT_SECRET};
 use goodfetch_protocol::security::{
@@ -3926,23 +3928,37 @@ impl Runs {
     pub async fn keep_trace_copy(
         &self,
         run_id: RunId,
-    ) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, KeepError> {
-        let stopped = || KeepError::Storage {
-            reason: "other",
-            os_code: None,
-            message: "the engine's Runs have stopped".to_owned(),
+    ) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, TraceCopyError> {
+        let stopped = || {
+            TraceCopyError::Keep(KeepError::Storage {
+                reason: "other",
+                os_code: None,
+                message: "the engine's Runs have stopped".to_owned(),
+            })
         };
-        if let Ok(live) = self.live(run_id.clone()).await {
+        let required_scope = if let Ok(live) = self.live(run_id.clone()).await {
             if live.trace.keep() == goodfetch_protocol::run_trace::TraceKeep::Never {
                 return Ok(None);
             }
             let _ = live.trace.flush_segments_snapshot().await;
-        } else if let Ok(mut reader) = self.reader(run_id.clone()).await
-            && let Ok(Some((goodfetch_protocol::run_trace::TraceKeep::Never, _))) =
-                reader.read(run_trace::index::read_meta).await
-        {
-            return Ok(None);
-        }
+            Some(live.trace.masking_scope())
+        } else if let Ok(mut reader) = self.reader(run_id.clone()).await {
+            let (meta, verified_scope) = reader
+                .read(|connection| {
+                    let meta = run_trace::index::read_meta(connection)?;
+                    let verified =
+                        run_trace::index::verified_persisted_scope(connection, meta.as_ref())?;
+                    Ok((meta, verified))
+                })
+                .await
+                .unwrap_or((None, None));
+            if meta.as_ref().is_some_and(|m| m.keep == TraceKeep::Never) {
+                return Ok(None);
+            }
+            verified_scope
+        } else {
+            None
+        };
         let folder = self.folder(run_id.clone()).await.map_err(|_| stopped())?;
         let (answer, answered) = oneshot::channel();
         self.commands
@@ -3952,7 +3968,7 @@ impl Runs {
         let governor = answered.await.map_err(|_| stopped())?;
         let owner = Arc::clone(&self.limits.owner);
         owner
-            .blocking(move || build_trace_copy(&folder, &run_id, &governor))
+            .blocking(move || build_trace_copy(&folder, &run_id, &governor, required_scope))
             .await
     }
 
@@ -7202,6 +7218,7 @@ impl Registry {
             .map_or("when_needed", |resolved| resolved.get::<&str>(&TRACE_KEEP));
         let trace_keep = TraceKeep::parse(trace_keep_raw).unwrap_or(TraceKeep::WhenNeeded);
         let frame_interval: Duration = get_or_default(args.resolved, &TRACE_FRAME_INTERVAL);
+        let mask_typed_input: bool = get_or_default(args.resolved, &TRACE_MASK_TYPED_INPUT);
         let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
         let warn_owner = Arc::clone(args.run_owner);
         let warn_sink = args.warnings.clone();
@@ -7241,6 +7258,7 @@ impl Registry {
             logs_provenance,
             trace_keep,
             frame_interval,
+            mask_typed_input,
             initial_seq: args.initial_seq,
             mirror: self.setup.trace_mirror.clone(),
             clock: self.setup.engine.clock(),
@@ -9808,6 +9826,8 @@ impl Closing {
             no_trace: no_trace
                 .as_ref()
                 .map(run_trace::TraceStopped::to_no_trace_mark),
+            masking_scope: trace.masking_scope(),
+            mask_typed_input: trace.mask_typed_input(),
         };
         let facts = self.build_end_facts(no_trace).await;
         let state = self.run.state.clone();
@@ -10049,6 +10069,8 @@ struct TraceEndIndex {
     segments: Vec<run_trace::SegmentMeta>,
     keep: goodfetch_protocol::run_trace::TraceKeep,
     no_trace: Option<goodfetch_protocol::run_trace::NoTraceMark>,
+    masking_scope: run_trace::TraceMaskingScope,
+    mask_typed_input: bool,
 }
 
 struct RunEndNotificationInputs<'a> {
@@ -10100,6 +10122,8 @@ async fn write_end_and_notify(
             &trace_end.segments,
             trace_end.keep,
             trace_end.no_trace.as_ref(),
+            trace_end.masking_scope,
+            trace_end.mask_typed_input,
         )?;
         if let Some(pending) = pending_redone {
             crate::run_warnings::add_redone(connection, pending)?;
@@ -10385,8 +10409,19 @@ fn collect_trace_files(
     Ok(())
 }
 
+/// Failure packaging a Run's trace copy (`run.trace`).
+#[derive(Debug)]
+pub enum TraceCopyError {
+    /// Filesystem or state failure keeping the trace copy.
+    Keep(KeepError),
+    /// Capture-time masking could not be proven for the required scope.
+    MaskingUnproven(String),
+}
+
 /// Packages `<folder>/trace/` into a deterministic ZIP stored atomically under
 /// `<folder>/trace-copies/<sha256>`, or returns `Ok(None)` when no trace files exist.
+/// Refuses to produce a trace copy when capture-time masking cannot be proven
+/// for `required_scope` (ADR 0031, ADR 0092).
 #[expect(
     clippy::disallowed_methods,
     reason = "runs on the Runs TaskOwner blocking policy"
@@ -10395,15 +10430,27 @@ fn build_trace_copy(
     folder: &Path,
     run_id: &RunId,
     governor: &Governor,
-) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, KeepError> {
+    required_scope: Option<run_trace::TraceMaskingScope>,
+) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, TraceCopyError> {
     use std::io::{Cursor, Write as _};
 
     let trace_dir = folder.join("trace");
     let mut files = Vec::new();
-    collect_trace_files(&trace_dir, &trace_dir, &mut files)
-        .map_err(|error| KeepError::io(&error, "read the Run trace folder"))?;
-    let synthesized_har = run_trace::har::build_har(folder)
-        .map_err(|error| KeepError::io(&error, "synthesize trace.har from the Run trace"))?;
+    collect_trace_files(&trace_dir, &trace_dir, &mut files).map_err(|error| {
+        TraceCopyError::Keep(KeepError::io(&error, "read the Run trace folder"))
+    })?;
+    let map_read_err = |error: run_trace::TraceReadError, context: &str| match error {
+        run_trace::TraceReadError::MaskingUnproven(reason) => {
+            TraceCopyError::MaskingUnproven(reason)
+        }
+        run_trace::TraceReadError::Io(io_err) => {
+            TraceCopyError::Keep(KeepError::io(&io_err, context))
+        }
+    };
+    run_trace::verify_trace_files_masking(folder, required_scope, !files.is_empty())
+        .map_err(|error| map_read_err(error, "verify capture-time masking on the Run trace"))?;
+    let synthesized_har = run_trace::har::build_har(folder, required_scope)
+        .map_err(|error| map_read_err(error, "synthesize trace.har from the Run trace"))?;
     if files.is_empty() && synthesized_har.is_none() {
         return Ok(None);
     }
@@ -10411,14 +10458,14 @@ fn build_trace_copy(
         .storage_at(folder)
         .is_some_and(|filesystem| filesystem.is_critical())
     {
-        return Err(KeepError::Storage {
+        return Err(TraceCopyError::Keep(KeepError::Storage {
             reason: "storage_full",
             os_code: None,
             message: format!(
                 "the filesystem of `{}` is at the critical storage level",
                 folder.display()
             ),
-        });
+        }));
     }
     files.sort_by(|(left, _), (right, _)| left.cmp(right));
     let has_har = files.iter().any(|(name, _)| name == "trace.har");
@@ -10429,43 +10476,53 @@ fn build_trace_copy(
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default());
         for (name, path) in files {
-            let bytes = std::fs::read(&path)
-                .map_err(|error| KeepError::io(&error, "read a Run trace file"))?;
-            archive
-                .start_file(name, options)
-                .map_err(|error| KeepError::Storage {
+            let bytes = std::fs::read(&path).map_err(|error| {
+                TraceCopyError::Keep(KeepError::io(&error, "read a Run trace file"))
+            })?;
+            archive.start_file(name, options).map_err(|error| {
+                TraceCopyError::Keep(KeepError::Storage {
                     reason: "other",
                     os_code: None,
                     message: format!("could not write the Run trace archive: {error}"),
-                })?;
-            archive
-                .write_all(&bytes)
-                .map_err(|error| KeepError::io(&error, "write the Run trace archive"))?;
+                })
+            })?;
+            archive.write_all(&bytes).map_err(|error| {
+                TraceCopyError::Keep(KeepError::io(&error, "write the Run trace archive"))
+            })?;
         }
         if !has_har && let Some(har_bytes) = synthesized_har {
-            archive
-                .start_file("trace.har", options)
-                .map_err(|error| KeepError::Storage {
+            archive.start_file("trace.har", options).map_err(|error| {
+                TraceCopyError::Keep(KeepError::Storage {
                     reason: "other",
                     os_code: None,
                     message: format!(
                         "could not write trace.har into the Run trace archive: {error}"
                     ),
-                })?;
+                })
+            })?;
             archive.write_all(&har_bytes).map_err(|error| {
-                KeepError::io(&error, "write trace.har into the Run trace archive")
+                TraceCopyError::Keep(KeepError::io(
+                    &error,
+                    "write trace.har into the Run trace archive",
+                ))
             })?;
         }
-        archive.finish().map_err(|error| KeepError::Storage {
-            reason: "other",
-            os_code: None,
-            message: format!("could not finish the Run trace archive: {error}"),
+        archive.finish().map_err(|error| {
+            TraceCopyError::Keep(KeepError::Storage {
+                reason: "other",
+                os_code: None,
+                message: format!("could not finish the Run trace archive: {error}"),
+            })
         })?;
     }
     let bytes = buffer.into_inner();
     let mut cursor = Cursor::new(bytes);
-    let (digest, size) = run_files::store_trace(folder, &mut cursor)
-        .map_err(|error| KeepError::io(&error, "write the Run trace copy in the Run's folder"))?;
+    let (digest, size) = run_files::store_trace(folder, &mut cursor).map_err(|error| {
+        TraceCopyError::Keep(KeepError::io(
+            &error,
+            "write the Run trace copy in the Run's folder",
+        ))
+    })?;
     let location = run_files::trace_copy_file(folder, &digest)
         .expect("invariant: store_trace returns a lowercase hex SHA-256")
         .display()

@@ -2415,6 +2415,42 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
     shared.changed.notify_waiters();
 }
 
+/// Merges wire headers reported by `Network.requestWillBeSentExtraInfo` into
+/// the tracked request, stripping the Session's internal loopback relay
+/// `Proxy-Authorization` credential so internal relay tokens never leak into
+/// traces or HAR files.
+fn merge_request_extra_info(
+    shared: &Shared,
+    state: &mut State,
+    network_id: &str,
+    headers: BTreeMap<String, String>,
+) {
+    let Some(tracked) = state.requests.get_mut(network_id) else {
+        return;
+    };
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("proxy-authorization")
+            && shared.driver.is_internal_relay_proxy_auth(&value)
+        {
+            continue;
+        }
+        let existing = tracked
+            .request
+            .headers
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&name))
+            .cloned();
+        match existing {
+            Some(key) => {
+                tracked.request.headers.insert(key, value);
+            }
+            None => {
+                tracked.request.headers.insert(name, value);
+            }
+        }
+    }
+}
+
 /// Takes in an event other than a request's failure, under the page's
 /// state's lock, returning any matching response queued for the page's
 /// observer and any Timeline network record so both run after the lock drops.
@@ -2427,6 +2463,12 @@ fn take_in_locked(
     match event {
         FollowedEvent::RequestSent(sent) => {
             return (sent_request(shared, state, sent, session), None);
+        }
+        FollowedEvent::RequestExtraInfo {
+            network_id,
+            headers,
+        } => {
+            merge_request_extra_info(shared, state, &network_id, headers);
         }
         FollowedEvent::ResponseReceived(received) => {
             let Some(tracked) = state.requests.get_mut(received.network_id()) else {
@@ -2489,6 +2531,7 @@ fn take_in_locked(
                 if let FollowedEvent::FrameNavigated(navigated) = &event
                     && navigated.main
                 {
+                    shared.driver.clear_mask_state();
                     let loader = navigated.loader.clone();
                     let requests = &state.requests;
                     state.staged.retain(|id| {

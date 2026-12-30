@@ -389,6 +389,36 @@ pub(in crate::guard) async fn check_action<A: Serialize + Sync>(
                 *height = mh;
             }
         }
+        Seen::Focused {
+            ref mut box_rect,
+            ref mut viewport_width,
+            ref mut viewport_height,
+            ref mut password_boxes,
+            ..
+        } => {
+            if let Some(Some((ox, oy))) = budget
+                .run_before_deadline(cdp.child_frame_offset(&target.owner_chain))
+                .await
+            {
+                if let Some(rect) = box_rect.as_mut() {
+                    rect.x += ox;
+                    rect.y += oy;
+                }
+                for pw in password_boxes.iter_mut() {
+                    pw.x += ox;
+                    pw.y += oy;
+                }
+                if let Some(Some((mw, mh))) =
+                    budget.run_before_deadline(cdp.main_viewport_size()).await
+                {
+                    *viewport_width = mw;
+                    *viewport_height = mh;
+                } else {
+                    *viewport_width += ox;
+                    *viewport_height += oy;
+                }
+            }
+        }
         _ => {}
     }
 

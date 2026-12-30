@@ -115,6 +115,16 @@ pub(crate) enum Target<'a> {
     Handle(u64),
 }
 
+/// CSS-pixel bounding box returned by `check.js` in the same round trip so
+/// frame masking blanks sensitive fields with zero extra CDP commands.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ElementBox {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
 /// Semantic identity of a verified target control (role, action name, tag, and
 /// control type) carried across protected observations so a post-verification
 /// substitution (such as Save mutating to Delete) is never activated (ADR 0019).
@@ -422,6 +432,18 @@ pub(crate) enum Seen {
         /// its bound domains against the target frame's origin (ADR 0092).
         #[serde(default)]
         frame_url: String,
+        /// The focused target's CSS bounding box in its frame's viewport.
+        #[serde(default, rename = "box")]
+        box_rect: Option<ElementBox>,
+        /// The frame's viewport width in CSS pixels.
+        #[serde(default)]
+        viewport_width: f64,
+        /// The frame's viewport height in CSS pixels.
+        #[serde(default)]
+        viewport_height: f64,
+        /// Visible `<input type="password">` boxes in the same document.
+        #[serde(default)]
+        password_boxes: Vec<ElementBox>,
     },
     /// A scroll's target, the last match, is visible and was scrolled to
     /// the top of the view.

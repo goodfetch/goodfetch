@@ -43028,6 +43028,26 @@
       ],
       "type": "object"
     },
+    "TraceMaskingUnprovenDetails": {
+      "description": "Details carried by `trace_masking_unproven`.",
+      "properties": {
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why capture-time masking could not be proven for the required scope.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose trace output was refused."
+        }
+      },
+      "required": [
+        "run_id",
+        "reason"
+      ],
+      "type": "object"
+    },
     "TraceSaveAsParams": {
       "additionalProperties": false,
       "description": "What `trace.save_as` takes.",
@@ -48501,6 +48521,19 @@
         "group": "page",
         "json_rpc_class": -32003,
         "name": "too_many_redirects",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The engine cannot prove that the requested Run trace output was masked at capture time for the required masking scope (ADR 0031, ADR 0092). The output is refused and no trace bytes are released.",
+        "details": {
+          "$ref": "#/$defs/TraceMaskingUnprovenDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "trace_masking_unproven",
         "product": "collie",
         "retryable": false
       },
@@ -69762,6 +69795,34 @@
         "weakening": {
           "values": [
             "never"
+          ]
+        },
+        "weakens": true
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": true,
+        "deprecated": null,
+        "description": "Whether typed input is masked in the Run trace, DOM snapshots, and trace frames (ADR 0031). On by default; switching it off records a weakened safeguard on the Run report.",
+        "fixed_for_run": false,
+        "name": "trace.mask_typed_input",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "type": "boolean"
+        },
+        "weakening": {
+          "values": [
+            false
           ]
         },
         "weakens": true

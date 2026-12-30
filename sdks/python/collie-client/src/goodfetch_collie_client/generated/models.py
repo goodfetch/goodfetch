@@ -11311,6 +11311,16 @@ class TouchscreenTapParams(BaseModel):
     """The point's distance from the viewport's top edge."""
 
 
+class TraceMaskingUnprovenDetails(BaseModel):
+    """Details carried by `trace_masking_unproven`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: str
+    """Why capture-time masking could not be proven for the required scope."""
+
+
 class TraceSaveAsParams(BaseModel):
     """
     What `trace.save_as` takes.

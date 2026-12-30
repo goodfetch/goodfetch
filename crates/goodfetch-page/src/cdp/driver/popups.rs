@@ -4,7 +4,7 @@
 //! request leaves, left alone when the engine attached it itself, or let run
 //! and detached when no Session owns it (ADR 0056, ADR 0089).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use goodfetch_cdp::SessionId as TargetSession;
@@ -24,11 +24,20 @@ pub(super) const PAGE: &str = "page";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct SessionKey(pub(super) u64);
 
+/// Maximum number of unconsumed engine-internal `Target.createTarget` IDs
+/// retained in `Own::created_targets` so failed/missed attaches stay bounded.
+const MAX_OWN_CREATED: usize = 256;
+
 /// How a newly attached page target should be handled by the browser driver.
 pub(super) enum AttachDisposition<H> {
     /// Attached by the engine itself (not waiting for debugger): keep the
     /// session untouched.
     OwnTarget,
+    /// Created by an engine-internal `Target.createTarget` call (hidden
+    /// browser-fetch / `robots.txt` / relay-priming / storage / identity
+    /// target): let it run and detach with zero `note_page_attach()` bump
+    /// (ADR 0033; #4400).
+    OwnCreated,
     /// Not owned by any followed Session as a popup or lent tab: let it run
     /// and detach, carrying any Session handlers following the target's
     /// browser context so they can record the non-`OwnTarget` page attach
@@ -56,6 +65,10 @@ pub(super) enum AttachDisposition<H> {
 pub(super) struct Popups<H> {
     contexts: Mutex<BTreeMap<browser::BrowserContextID, BTreeMap<SessionKey, H>>>,
     own: Mutex<Own>,
+    /// Monotonic generation bumped whenever an engine-internal
+    /// `Target.createTarget` finishes or cancels, waking parked attach
+    /// classifiers with no missed wakeups (ADR 0033; #4400).
+    own_changed: watch::Sender<u64>,
     /// Per-target correlation state for library-initiated `Target.createTarget`
     /// calls on active Lent pages (ADR 0056, ADR 0089).
     lent: Arc<LentState<H>>,
@@ -63,9 +76,11 @@ pub(super) struct Popups<H> {
 
 impl<H> Default for Popups<H> {
     fn default() -> Self {
+        let (own_changed, _) = watch::channel(0);
         Self {
             contexts: Mutex::new(BTreeMap::new()),
             own: Mutex::new(Own::default()),
+            own_changed,
             lent: Arc::new(LentState::new()),
         }
     }
@@ -247,6 +262,12 @@ struct Own {
     /// By target, how many attaches are on their way.
     attaching: BTreeMap<target::TargetID, usize>,
     sessions: BTreeSet<String>,
+    /// How many engine-internal `Target.createTarget` calls are in flight
+    /// whose returned `targetId` is not yet recorded in `created_targets`.
+    in_flight_creates: usize,
+    /// Bounded queue of confirmed engine-internal `targetId`s awaiting
+    /// browser auto-attach classification (cap [`MAX_OWN_CREATED`]).
+    created_targets: VecDeque<target::TargetID>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -285,6 +306,18 @@ impl<H> Popups<H> {
     /// Begins tracking an engine-initiated attach to `target_id`.
     pub(super) fn begin_attaching(&self, target_id: &target::TargetID) -> OwnAttachingGuard<'_> {
         OwnAttachingGuard::begin(&self.own, target_id)
+    }
+
+    /// Begins tracking an engine-internal `Target.createTarget` call so its
+    /// browser auto-attach resolves as [`AttachDisposition::OwnCreated`]
+    /// without bumping `pages_opened` (ADR 0033; #4400).
+    pub(super) fn begin_own_create(&self) -> OwnCreateGuard<'_> {
+        lock(&self.own).in_flight_creates += 1;
+        OwnCreateGuard {
+            own: &self.own,
+            changed: &self.own_changed,
+            active: true,
+        }
     }
 
     /// Whether the engine attached `session` to `target` itself, or is
@@ -365,6 +398,9 @@ impl<H: Clone> Popups<H> {
         if !waiting && self.owns(&info.target_id, session) {
             return AttachDisposition::OwnTarget;
         }
+        if waiting && info.opener_id.is_none() && self.claim_own_created(&info.target_id).await {
+            return AttachDisposition::OwnCreated;
+        }
         let Some(context) = info.browser_context_id.as_ref() else {
             return AttachDisposition::LetGo {
                 handlers: Vec::new(),
@@ -382,6 +418,34 @@ impl<H: Clone> Popups<H> {
             };
         }
         self.resolve_lent_attach(&info.target_id, context).await
+    }
+
+    /// Waits while any engine-internal `Target.createTarget` is in flight and
+    /// claims `target_id` if it matches one of `Own::created_targets`.
+    async fn claim_own_created(&self, target_id: &target::TargetID) -> bool {
+        let mut rx = self.own_changed.subscribe();
+        loop {
+            let _ = *rx.borrow_and_update();
+            let outcome = {
+                let mut own = lock(&self.own);
+                if let Some(pos) = own.created_targets.iter().position(|id| id == target_id) {
+                    own.created_targets.remove(pos);
+                    Some(true)
+                } else if own.in_flight_creates == 0 {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            match outcome {
+                Some(claimed) => return claimed,
+                None => {
+                    if rx.changed().await.is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     async fn resolve_lent_attach(
@@ -429,6 +493,51 @@ impl<H: Clone> Popups<H> {
                 }
             }
         }
+    }
+}
+
+/// Guards one in-flight engine-internal `Target.createTarget` RPC so browser
+/// auto-attaches arriving before the JSON-RPC reply wait until the exact
+/// `targetId` is recorded, and cancellation/failure still decrements and wakes
+/// parked classifiers (ADR 0033; #4400).
+pub(super) struct OwnCreateGuard<'a> {
+    own: &'a Mutex<Own>,
+    changed: &'a watch::Sender<u64>,
+    active: bool,
+}
+
+impl OwnCreateGuard<'_> {
+    pub(super) fn finish(mut self, target_id: Option<target::TargetID>) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        {
+            let mut own = lock(self.own);
+            if let Some(target_id) = target_id {
+                if own.created_targets.len() >= MAX_OWN_CREATED {
+                    own.created_targets.pop_front();
+                }
+                own.created_targets.push_back(target_id);
+            }
+            own.in_flight_creates = own.in_flight_creates.saturating_sub(1);
+        }
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+}
+
+impl Drop for OwnCreateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(mut own) = self.own.lock_on_drop() {
+            own.in_flight_creates = own.in_flight_creates.saturating_sub(1);
+        }
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 }
 
@@ -818,6 +927,63 @@ mod tests {
                 .resolve_attach(&own_target, &TargetSession("sess-own".into()), false)
                 .await;
             assert!(matches!(own_disp, AttachDisposition::OwnTarget));
+        });
+    }
+
+    #[test]
+    fn own_created_target_resolves_own_created_before_and_after_reply_while_middle_click_lets_go() {
+        runtime().block_on(async {
+            let popups = followed_popups("followed-ctx");
+
+            // 1. Attach arrives BEFORE `Target.createTarget` reply: both engine
+            //    target and concurrent middle-click wait until `finish()`.
+            let create = popups.begin_own_create();
+            let engine_info = page_target("eng-tab-1", "followed-ctx");
+            let middle_info = page_target("mid-tab-1", "followed-ctx");
+            let s_eng_1 = TargetSession("s-eng-1".into());
+            let s_mid_1 = TargetSession("s-mid-1".into());
+            let eng_fut = popups.resolve_attach(&engine_info, &s_eng_1, true);
+            let mid_fut = popups.resolve_attach(&middle_info, &s_mid_1, true);
+            tokio::pin!(eng_fut);
+            tokio::pin!(mid_fut);
+            assert!(eng_fut.as_mut().now_or_never().is_none());
+            assert!(mid_fut.as_mut().now_or_never().is_none());
+
+            create.finish(Some("eng-tab-1".to_owned()));
+            assert!(matches!(eng_fut.await, AttachDisposition::OwnCreated));
+            assert!(matches!(
+                mid_fut.await,
+                AttachDisposition::LetGo { handlers } if handlers == vec!["handler"]
+            ));
+
+            // 2. Reply arrives BEFORE attach: matched once as `OwnCreated`, second attach is `LetGo`.
+            let create2 = popups.begin_own_create();
+            create2.finish(Some("eng-tab-2".to_owned()));
+            let engine2 = page_target("eng-tab-2", "followed-ctx");
+            assert!(matches!(
+                popups
+                    .resolve_attach(&engine2, &TargetSession("s-eng-2".into()), true)
+                    .await,
+                AttachDisposition::OwnCreated
+            ));
+            assert!(matches!(
+                popups
+                    .resolve_attach(&engine2, &TargetSession("s-eng-2b".into()), true)
+                    .await,
+                AttachDisposition::LetGo { .. }
+            ));
+
+            // 3. Dropped or failed create wakes parked middle-click with `LetGo`.
+            let create_drop = popups.begin_own_create();
+            let s_mid_2 = TargetSession("s-mid-2".into());
+            let parked = popups.resolve_attach(&middle_info, &s_mid_2, true);
+            tokio::pin!(parked);
+            assert!(parked.as_mut().now_or_never().is_none());
+            drop(create_drop);
+            assert!(matches!(
+                parked.await,
+                AttachDisposition::LetGo { handlers } if handlers == vec!["handler"]
+            ));
         });
     }
 }

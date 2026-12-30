@@ -33,6 +33,7 @@ function challengeIdentity(argument) {
         wasVisible: isVisible(node),
       })),
       cssAnims: new Map(),
+      scriptAnims: new Map(),
       liveAnimatedProps: new WeakMap(),
     };
     globalThis[key] = snapshotState;
@@ -106,11 +107,25 @@ function challengeIdentity(argument) {
       effect && "composite" in effect && effect.composite ? String(effect.composite) : "";
     let fill = "";
     let iterations = 1;
+    let duration = "";
+    let delay = "";
+    let endDelay = "";
+    let iterationStart = "";
+    let direction = "";
+    let easing = "";
     if (effect && typeof effect.getTiming === "function") {
       const timing = effect.getTiming();
-      fill = timing && timing.fill ? String(timing.fill) : "";
-      if (timing && typeof timing.iterations === "number") {
-        iterations = timing.iterations;
+      if (timing) {
+        fill = timing.fill ? String(timing.fill) : "";
+        if (typeof timing.iterations === "number") {
+          iterations = timing.iterations;
+        }
+        duration = timing.duration !== undefined ? String(timing.duration) : "";
+        delay = timing.delay !== undefined ? String(timing.delay) : "";
+        endDelay = timing.endDelay !== undefined ? String(timing.endDelay) : "";
+        iterationStart = timing.iterationStart !== undefined ? String(timing.iterationStart) : "";
+        direction = timing.direction ? String(timing.direction) : "";
+        easing = timing.easing ? String(timing.easing) : "";
       }
     }
     let keyframes = "";
@@ -131,23 +146,59 @@ function challengeIdentity(argument) {
     } else if ("transitionProperty" in anim && anim.transitionProperty) {
       name = String(anim.transitionProperty);
     }
-    const statePart = includePlayState ? anim.playState || "" : "";
+    const playbackRate = typeof anim.playbackRate === "number" ? String(anim.playbackRate) : "";
+    const statePart = includePlayState
+      ? anim.playState || ""
+      : anim.playState === "paused"
+        ? "1"
+        : "0";
+    const timingPart = `${duration},${delay},${endDelay},${String(iterations)},${iterationStart},${direction},${easing}`;
     return {
-      fp: `${tag}#${id}${pseudo}|${name}|${statePart}|${composite}|${fill}|${keyframes}`,
-      persists: fill === "forwards" || fill === "both" || iterations === Infinity,
+      target,
+      fp: `${tag}#${id}${pseudo}|${name}|${statePart}|${playbackRate}|${composite}|${fill}|${timingPart}|${keyframes}`,
+      persists:
+        fill === "forwards" ||
+        fill === "both" ||
+        iterations === Infinity ||
+        anim.playbackRate === 0 ||
+        anim.playState === "paused",
     };
   };
   const collectAnimations = (owner, prefix) => {
     if (!owner || typeof owner.getAnimations !== "function") return;
     const allAnims = owner.getAnimations();
-    const scriptAnims = allAnims.filter(isScriptAnimation);
-    animationParts.push(`${prefix}n=${scriptAnims.length}`);
-    for (let i = 0; i < scriptAnims.length; i += 1) {
-      animationParts.push(`${prefix}a${i}=${readAnimation(scriptAnims[i], true).fp}`);
+    const scriptEntries = allAnims
+      .filter(isScriptAnimation)
+      .map((anim) => ({ anim, ...readAnimation(anim, true) }));
+    animationParts.push(`${prefix}n=${scriptEntries.length}`);
+    for (let i = 0; i < scriptEntries.length; i += 1) {
+      animationParts.push(`${prefix}a${i}=${scriptEntries[i].fp}`);
     }
-    // Fingerprint `CSSAnimation` and `CSSTransition` target/name/composite/fill/
-    // keyframes (excluding volatile `playState`) so `effect.setKeyframes` and
-    // `updateTiming` tampering are caught while benign non-persisting CSS
+    if (snapshotState) {
+      snapshotState.scriptAnims.set(
+        prefix,
+        scriptEntries.map((entry) => ({
+          anim: entry.anim,
+          target: entry.target,
+          fp: entry.fp,
+        })),
+      );
+    } else if (hasMatchingSnapshot && saved.scriptAnims) {
+      const baseline = saved.scriptAnims.get(prefix) || [];
+      for (let i = 0; i < scriptEntries.length; i += 1) {
+        const live = scriptEntries[i];
+        const matched = baseline.some(
+          (base) => base.anim === live.anim && base.target === live.target && base.fp === live.fp,
+        );
+        if (!matched) {
+          animationParts.push(`${prefix}amut${i}=${live.fp}`);
+        }
+      }
+    }
+    // Fingerprint `CSSAnimation` and `CSSTransition` target node identity,
+    // name, paused state, playbackRate, composite, fill, timing fields, and
+    // keyframes so `setKeyframes`, `updateTiming`, `pause()`, `playbackRate`,
+    // and `effect.target` tampering are caught while benign non-persisting CSS
     // `@keyframes` animations may finish naturally during Step 4.
     const cssEntries = allAnims
       .filter((anim) => isCssAnimation(anim) || isCssTransition(anim))
@@ -163,13 +214,19 @@ function challengeIdentity(argument) {
     if (snapshotState) {
       snapshotState.cssAnims.set(
         prefix,
-        cssEntries.map((entry) => ({ anim: entry.anim, fp: entry.fp })),
+        cssEntries.map((entry) => ({
+          anim: entry.anim,
+          target: entry.target,
+          fp: entry.fp,
+        })),
       );
     } else if (hasMatchingSnapshot && saved.cssAnims) {
       const baseline = saved.cssAnims.get(prefix) || [];
       for (let i = 0; i < cssEntries.length; i += 1) {
         const live = cssEntries[i];
-        const matched = baseline.some((base) => base.anim === live.anim && base.fp === live.fp);
+        const matched = baseline.some(
+          (base) => base.anim === live.anim && base.target === live.target && base.fp === live.fp,
+        );
         if (!matched) {
           animationParts.push(`${prefix}cmut${i}=${live.fp}`);
         }
@@ -209,17 +266,18 @@ function challengeIdentity(argument) {
       out.add(lower);
     }
   };
-  const mediaMatches = (media) => {
+  const mediaMatches = (media, view) => {
     const text = media?.mediaText ? String(media.mediaText).trim() : "";
     if (!text) return true;
-    if (typeof globalThis.matchMedia !== "function") return true;
+    const targetView = view || globalThis;
+    if (typeof targetView.matchMedia !== "function") return true;
     try {
-      return globalThis.matchMedia(text).matches;
+      return targetView.matchMedia(text).matches;
     } catch {
       return true;
     }
   };
-  const collectKeyframesFromRuleList = (rules, map, seenSheets) => {
+  const collectKeyframesFromRuleList = (rules, map, seenSheets, view) => {
     for (let i = 0; i < rules.length; i += 1) {
       const rule = rules[i];
       if (rule.type === 7 && rule.name && rule.cssRules) {
@@ -236,21 +294,23 @@ function challengeIdentity(argument) {
           }
         }
       } else if (rule.styleSheet) {
-        if (!mediaMatches(rule.media)) continue;
-        collectKeyframesFromSheet(rule.styleSheet, map, seenSheets);
+        if (!mediaMatches(rule.media, view)) continue;
+        collectKeyframesFromSheet(rule.styleSheet, map, seenSheets, view);
       } else if (rule.cssRules) {
-        if (!mediaMatches(rule.media)) continue;
-        collectKeyframesFromRuleList(rule.cssRules, map, seenSheets);
+        if (!mediaMatches(rule.media, view)) continue;
+        collectKeyframesFromRuleList(rule.cssRules, map, seenSheets, view);
       }
     }
   };
-  const collectKeyframesFromSheet = (sheet, map, seenSheets) => {
-    if (!sheet || sheet.disabled || !mediaMatches(sheet.media) || seenSheets.has(sheet)) return;
+  const collectKeyframesFromSheet = (sheet, map, seenSheets, view) => {
+    if (!sheet || sheet.disabled || !mediaMatches(sheet.media, view) || seenSheets.has(sheet)) {
+      return;
+    }
     seenSheets.add(sheet);
     try {
       const rules = sheet.cssRules;
       if (!rules) return;
-      collectKeyframesFromRuleList(rules, map, seenSheets);
+      collectKeyframesFromRuleList(rules, map, seenSheets, view);
     } catch {
       // Opaque cross-origin stylesheet: live animations are still inspected via getAnimations().
     }
@@ -258,15 +318,16 @@ function challengeIdentity(argument) {
   const buildKeyframesMap = (owner) => {
     const map = new Map();
     if (!owner) return map;
+    const view = owner.defaultView || owner.ownerDocument?.defaultView || globalThis;
     const seen = new Set();
     if (owner.adoptedStyleSheets) {
       for (let i = 0; i < owner.adoptedStyleSheets.length; i += 1) {
-        collectKeyframesFromSheet(owner.adoptedStyleSheets[i], map, seen);
+        collectKeyframesFromSheet(owner.adoptedStyleSheets[i], map, seen, view);
       }
     }
     if (owner.styleSheets) {
       for (let i = 0; i < owner.styleSheets.length; i += 1) {
-        collectKeyframesFromSheet(owner.styleSheets[i], map, seen);
+        collectKeyframesFromSheet(owner.styleSheets[i], map, seen, view);
       }
     }
     return map;
@@ -275,13 +336,13 @@ function challengeIdentity(argument) {
     const exempt = new Set();
     const animNames = splitCssList(style.animationName);
     const animDurs = splitCssList(style.animationDuration).map(parseTimeMs);
-    const animDelays = splitCssList(style.animationDelay).map(parseTimeMs);
+    const animStates = splitCssList(style.animationPlayState).map((s) => s.toLowerCase());
     for (let i = 0; i < animNames.length; i += 1) {
       const name = animNames[i];
       if (name.toLowerCase() === "none") continue;
       const dur = animDurs.length > 0 ? animDurs[i % animDurs.length] : 0;
-      const delay = animDelays.length > 0 ? animDelays[i % animDelays.length] : 0;
-      if (dur <= 0 && delay <= 0) continue;
+      const playState = animStates.length > 0 ? animStates[i % animStates.length] : "running";
+      if (dur <= 0 || playState === "paused") continue;
       const kfProps = keyframesMap.get(name);
       if (kfProps) {
         for (const prop of kfProps) {
@@ -289,22 +350,19 @@ function challengeIdentity(argument) {
         }
       }
     }
-    const transProps = splitCssList(style.transitionProperty);
-    const transDurs = splitCssList(style.transitionDuration).map(parseTimeMs);
-    const transDelays = splitCssList(style.transitionDelay).map(parseTimeMs);
-    for (let i = 0; i < transProps.length; i += 1) {
-      const prop = transProps[i];
-      if (prop.toLowerCase() === "none") continue;
-      const dur = transDurs.length > 0 ? transDurs[i % transDurs.length] : 0;
-      const delay = transDelays.length > 0 ? transDelays[i % transDelays.length] : 0;
-      if (dur <= 0 && delay <= 0) continue;
-      addExpandedTransitionProp(prop, exempt);
-    }
     const liveProps = new Set();
     if (typeof el.getAnimations === "function") {
       const elAnims = el.getAnimations({ subtree: false });
       for (let i = 0; i < elAnims.length; i += 1) {
         const anim = elAnims[i];
+        if (anim.playState === "paused") continue;
+        const liveTiming =
+          anim.effect && typeof anim.effect.getTiming === "function"
+            ? anim.effect.getTiming()
+            : null;
+        const liveDur =
+          liveTiming && typeof liveTiming.duration === "number" ? liveTiming.duration : 0;
+        if (liveDur <= 0) continue;
         if (isCssAnimation(anim) && anim.effect && !anim.effect.pseudoElement) {
           if (typeof anim.effect.getKeyframes === "function") {
             for (const kf of anim.effect.getKeyframes()) {
@@ -342,9 +400,13 @@ function challengeIdentity(argument) {
     return exempt;
   };
 
+  const MAX_VISUAL_ELEMENTS = 128;
   const VISUAL_PROPS = [
     ["pos", "position", "position"],
     ["tr", "transform", "transform"],
+    ["tl", "translate", "translate"],
+    ["sc", "scale", "scale"],
+    ["rt", "rotate", "rotate"],
     ["cp", "clip-path", "clipPath"],
     ["fl", "filter", "filter"],
     ["bg", "background-image", "backgroundImage"],
@@ -376,6 +438,23 @@ function challengeIdentity(argument) {
     }
     return parts.join("|");
   };
+  const collectSubtreeVisuals = (container, prefix, keyframesMap) => {
+    const queue = [...container.children];
+    visualParts.push(`${prefix}children=${queue.length}`);
+    let head = 0;
+    let visited = 0;
+    while (head < queue.length && visited < MAX_VISUAL_ELEMENTS) {
+      const el = queue[head];
+      head += 1;
+      visualParts.push(`${prefix}e${visited}=${readVisualProps(el, keyframesMap)}`);
+      visited += 1;
+      if (el.children && el.children.length > 0 && queue.length < MAX_VISUAL_ELEMENTS) {
+        for (let i = 0; i < el.children.length && queue.length < MAX_VISUAL_ELEMENTS; i += 1) {
+          queue.push(el.children[i]);
+        }
+      }
+    }
+  };
   const collectDocVisuals = (doc, prefix) => {
     if (!doc) return;
     const keyframesMap = buildKeyframesMap(doc);
@@ -384,21 +463,13 @@ function challengeIdentity(argument) {
     }
     if (doc.body) {
       visualParts.push(`${prefix}body=${readVisualProps(doc.body, keyframesMap)}`);
-      const kids = [...doc.body.children];
-      visualParts.push(`${prefix}children=${kids.length}`);
-      for (let i = 0; i < kids.length; i += 1) {
-        visualParts.push(`${prefix}c${i}=${readVisualProps(kids[i], keyframesMap)}`);
-      }
+      collectSubtreeVisuals(doc.body, prefix, keyframesMap);
     }
   };
   const collectShadowVisuals = (shadowRoot, prefix) => {
     if (!shadowRoot) return;
     const keyframesMap = buildKeyframesMap(shadowRoot);
-    const kids = [...shadowRoot.children];
-    visualParts.push(`${prefix}children=${kids.length}`);
-    for (let i = 0; i < kids.length; i += 1) {
-      visualParts.push(`${prefix}c${i}=${readVisualProps(kids[i], keyframesMap)}`);
-    }
+    collectSubtreeVisuals(shadowRoot, prefix, keyframesMap);
   };
 
   let passwordInputs = 0;

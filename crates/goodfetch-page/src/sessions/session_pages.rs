@@ -302,6 +302,7 @@ impl Sessions {
             driver,
             run,
             tasks,
+            init_scripts_counter,
         } = page_ctx;
         let TakingInEvents {
             stream,
@@ -327,7 +328,12 @@ impl Sessions {
         );
         let latest_frame = events.latest_frame();
         let cdp = CdpPage::of(driver);
-        let init_scripts = InitScripts::new(cdp.clone(), tasks.clone(), served.subscribe());
+        let init_scripts = InitScripts::new_with_counter(
+            cdp.clone(),
+            tasks.clone(),
+            served.subscribe(),
+            Arc::clone(init_scripts_counter),
+        );
         let in_frames = vec![events.frames(), init_scripts.frames()];
         let dialogs = self.dialogs.start(served.subscribe(), cdp, tasks);
         let taken_in = TakenIn {
@@ -392,12 +398,14 @@ impl Sessions {
         let tasks = open.owner.child();
         let unkept = tasks.token().clone().drop_guard();
         let starting = run.identity.starting_on(&tasks);
+        let init_scripts_counter = open.pages.init_scripts_counter();
         let (mut taken_in, refusals, in_frames) = self.taking_in(
             TakingInPage {
                 page: &page,
                 driver: &driver,
                 run: &run,
                 tasks: &starting,
+                init_scripts_counter: &init_scripts_counter,
             },
             in_browser,
             TakingInEvents {
@@ -511,6 +519,8 @@ impl Sessions {
             open_popups: super::new_popup_counter(),
             session_pages_opened: open.pages.pages_opened_counter(),
             session_js_evaluations: open.pages.js_evaluations_counter(),
+            session_init_scripts: open.pages.init_scripts_counter(),
+            session_external_drivers: open.pages.external_drivers_counter(),
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
             lend_teardown: open.lend_teardown.clone(),
@@ -597,15 +607,28 @@ impl Sessions {
         })
     }
 
-    fn oopif_child_tracker(driver: &PageDriver) -> page_children::OnChild {
+    fn oopif_child_tracker(driver: &PageDriver, tasks: &RunIdentity) -> page_children::OnChild {
         let oopif_worlds = driver.worlds().clone();
+        let tasks = tasks.clone();
         Arc::new(move |child| {
-            if child.kind == page_children::ChildKind::Frame {
+            if child.kind == page_children::ChildKind::Frame && !child.gone.is_cancelled() {
+                let session = child.session.0.clone();
+                let gone = child.gone.clone();
                 oopif_worlds.register_oopif(
-                    child.session.0.clone(),
+                    session.clone(),
                     child.parent.0.clone(),
                     child.target.clone(),
+                    gone.clone(),
                 );
+                if gone.is_cancelled() {
+                    oopif_worlds.session_detached(&session);
+                } else {
+                    let worlds = oopif_worlds.clone();
+                    tasks.spawn(async move {
+                        gone.cancelled().await;
+                        worlds.session_detached(&session);
+                    });
+                }
             }
             Box::pin(async { true })
         })
@@ -755,7 +778,7 @@ impl Sessions {
             held.children,
             identity,
             consent,
-            Self::oopif_child_tracker(driver),
+            Self::oopif_child_tracker(driver, starting),
         ];
         handlers.extend(in_frames);
         page_children::follow(&CdpPage::of(driver), (tasks, run.identity.span()), handlers).await?;
@@ -1078,6 +1101,7 @@ struct TakingInPage<'a> {
     driver: &'a PageDriver,
     run: &'a Arc<BrowserRun>,
     tasks: &'a RunIdentity,
+    init_scripts_counter: &'a Arc<crate::sync::AtomicU64>,
 }
 
 /// Event stream and optional observer passed to [`Sessions::taking_in`].

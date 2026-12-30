@@ -867,6 +867,7 @@ impl Pages {
                 RejudgeStep {
                     step: ChallengeStep::HumanPause,
                     budget: None,
+                    force_origin_reload: false,
                 },
                 None,
                 ladder,

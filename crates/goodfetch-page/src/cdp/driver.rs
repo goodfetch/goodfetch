@@ -1670,6 +1670,10 @@ impl Browser {
             .await
         {
             AttachDisposition::OwnTarget => None,
+            AttachDisposition::OwnCreated => {
+                self.let_go_target(session, waiting).await;
+                None
+            }
             AttachDisposition::LetGo { handlers } => {
                 for handler in &handlers {
                     handler.note_page_attach();
@@ -1710,6 +1714,26 @@ impl Browser {
                 Some((opener, handler, context, Some(adopted)))
             }
         }
+    }
+
+    /// Sends `Target.createTarget` for an engine-internal helper target
+    /// (hidden browser-fetch / `robots.txt` / relay-priming / storage /
+    /// identity page), correlating its `targetId` so its browser auto-attach
+    /// resolves as `OwnCreated` without bumping `pages_opened` (ADR 0033; #4400).
+    pub(super) async fn create_engine_target(
+        &self,
+        params: &target::CreateTargetParams,
+        call: &Call,
+    ) -> Result<target::CreateTargetReturns, CallError> {
+        let guard = self.state.popups.begin_own_create();
+        let result = self.send(None, params, call).await;
+        guard.finish(
+            result
+                .as_ref()
+                .ok()
+                .map(|created| created.target_id.clone()),
+        );
+        result
     }
 
     /// Handles a newly attached page target: hands a Session's popup (or lent
@@ -3829,7 +3853,7 @@ impl<B: Connect> SessionDriver<B> {
     pub(crate) async fn new_page(&self, visibility: Visibility) -> Result<PageDriver, CallError> {
         let browser = self.browser.connect().await?;
         let work = browser.work.clone();
-        counted_as_opening(&work, self.new_page_in(browser, visibility)).await
+        counted_as_opening(&work, self.new_page_in(browser, visibility, false)).await
     }
 
     /// Opens an engine-internal hidden page (such as a browser-fetch HTTP hop
@@ -3837,7 +3861,7 @@ impl<B: Connect> SessionDriver<B> {
     /// `C7.opening_commands` / `C7.page_tasks` (#2100, #3266).
     pub(crate) async fn new_engine_page(&self) -> Result<PageDriver, CallError> {
         let browser = self.browser.connect().await?;
-        self.new_page_in(browser, Visibility::Hidden).await
+        self.new_page_in(browser, Visibility::Hidden, true).await
     }
 
     /// Opens a page in the Session, of `visibility`, in its browser
@@ -3846,40 +3870,42 @@ impl<B: Connect> SessionDriver<B> {
         &self,
         browser: Browser,
         visibility: Visibility,
+        engine_internal: bool,
     ) -> Result<PageDriver, CallError> {
         let opening = browser.opening();
         let context = self.context_in(&browser).await?;
-        let created = browser
-            .send(
-                None,
-                &target::CreateTargetParams {
-                    url: "about:blank".to_owned(),
-                    // A browser's default context takes no ID; an explicit
-                    // non-default borrowed context passes its ID so new pages
-                    // open in that Session's context.
-                    browser_context_id: (!self.browser.uses_default_context()
-                        || self.explicit_non_default_context)
-                        .then(|| context.clone()),
-                    left: None,
-                    top: None,
-                    // Never pass `width`/`height` here: Chromium refuses them
-                    // (-32602) on the second tab in an existing browser
-                    // context unless `new_window` is true. Viewport sizing
-                    // (including default headless `1280×720`) is applied via
-                    // `Emulation.setDeviceMetricsOverride` in `prepare_page`.
-                    width: None,
-                    height: None,
-                    window_state: None,
-                    enable_begin_frame_control: None,
-                    new_window: None,
-                    background: None,
-                    for_tab: None,
-                    hidden: (visibility == Visibility::Hidden).then_some(true),
-                    focus: None,
-                },
-                &opening,
-            )
-            .await?;
+        let create_params = target::CreateTargetParams {
+            url: "about:blank".to_owned(),
+            // A browser's default context takes no ID; an explicit
+            // non-default borrowed context passes its ID so new pages
+            // open in that Session's context.
+            browser_context_id: (!self.browser.uses_default_context()
+                || self.explicit_non_default_context)
+                .then(|| context.clone()),
+            left: None,
+            top: None,
+            // Never pass `width`/`height` here: Chromium refuses them
+            // (-32602) on the second tab in an existing browser
+            // context unless `new_window` is true. Viewport sizing
+            // (including default headless `1280×720`) is applied via
+            // `Emulation.setDeviceMetricsOverride` in `prepare_page`.
+            width: None,
+            height: None,
+            window_state: None,
+            enable_begin_frame_control: None,
+            new_window: None,
+            background: None,
+            for_tab: None,
+            hidden: (visibility == Visibility::Hidden).then_some(true),
+            focus: None,
+        };
+        let created = if engine_internal {
+            browser
+                .create_engine_target(&create_params, &opening)
+                .await?
+        } else {
+            browser.send(None, &create_params, &opening).await?
+        };
         // A page's main frame has its target's ID.
         let frame = created.target_id.clone();
         // A target the page never became is closed — whether preparation
@@ -3976,10 +4002,6 @@ pub(crate) struct PageShared {
     /// Lent page via `page.lend`): while non-zero, Secrets and HTTP
     /// credentials are refused with `secret_input_refused` (ADR 0092).
     other_code: Arc<watch::Sender<usize>>,
-    /// Monotonic count of external code attachments (CDP sessions or Lent
-    /// pages) ever opened on this page, used to detect external drivers
-    /// attached during Step 4 (ADR 0033).
-    other_code_generation: Arc<crate::sync::AtomicU64>,
     /// What it carries for Foxhound for the request it serves now: its
     /// navigation gate and lease check, the latter asked before each
     /// command its `browser` sends.
@@ -4047,7 +4069,6 @@ impl PageDriver {
                 cross_document_started: Arc::new(watch::Sender::new(0)),
                 navigating: Arc::new(watch::Sender::new(WaitingNavigations::default())),
                 other_code: Arc::new(watch::Sender::new(0)),
-                other_code_generation: Arc::new(crate::sync::AtomicU64::new(0)),
                 value: RequestValue::new(PageValue::empty()),
                 waits: None,
                 reader: Arc::new(watch::Sender::new(None)),
@@ -4297,17 +4318,10 @@ impl PageDriver {
     /// Marks this page as readable by other code until the returned guard is
     /// dropped (for an open CDP session or a Lent page).
     pub(crate) fn attach_other_code(&self) -> OtherCodeGuard {
-        self.other_code_generation.fetch_add(1, Ordering::Relaxed);
         self.other_code.send_modify(|n| *n += 1);
         OtherCodeGuard {
             counter: Arc::clone(&self.other_code),
         }
-    }
-
-    /// Monotonic count of external code attachments (CDP sessions or Lent
-    /// pages) ever opened on this page.
-    pub(crate) fn other_code_generation(&self) -> u64 {
-        self.other_code_generation.load(Ordering::Relaxed)
     }
 
     /// Resolves `target` into an optional CDP target session ID.
@@ -4439,8 +4453,7 @@ impl PageDriver {
                     let opening = browser.opening();
                     browser.work.count(Row::RelayAuthPages);
                     let created = browser
-                        .send(
-                            None,
+                        .create_engine_target(
                             &target::CreateTargetParams {
                                 url: "about:blank".to_owned(),
                                 browser_context_id: (!browser.default_context)
@@ -6202,42 +6215,69 @@ mod lent_tests {
         });
     }
 
+    struct CountingPopupHandler {
+        attaches: Arc<crate::sync::AtomicU64>,
+    }
+
+    impl PopupHandler for CountingPopupHandler {
+        fn note_page_attach(&self) {
+            self.attaches.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn holds(&self, _opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            Box::pin(async { false })
+        }
+
+        fn take_in(
+            &self,
+            _target: AttachedTarget,
+            _opener: TargetId,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            Box::pin(async { false })
+        }
+
+        fn take_in_lent(
+            &self,
+            _target: AttachedTarget,
+            _lent_page: TargetId,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            Box::pin(async { false })
+        }
+    }
+
+    fn openerless_attached_event(
+        session_id: &str,
+        target_id: &str,
+        url: &str,
+        waiting_for_debugger: bool,
+    ) -> target::AttachedToTargetEvent {
+        target::AttachedToTargetEvent {
+            session_id: session_id.to_owned(),
+            target_info: target::TargetInfo {
+                target_id: target_id.to_owned(),
+                r#type: "page".to_owned(),
+                title: String::new(),
+                url: url.to_owned(),
+                attached: true,
+                opener_id: None,
+                can_access_opener: false,
+                opener_frame_id: None,
+                parent_frame_id: None,
+                parent_id: None,
+                browser_context_id: Some("context".to_owned()),
+                subtype: None,
+                embedder_data: None,
+            },
+            waiting_for_debugger,
+        }
+    }
+
     /// A non-`OwnTarget` page attach with `opener_id: None` (e.g. middle-click)
     /// in a followed `BrowserContextID` notifies the Session's `PopupHandler`
     /// via `note_page_attach()` before letting the target go, while an
     /// `OwnTarget` attach does not (ADR 0033; #4400).
     #[test]
     fn openerless_page_attach_in_followed_context_notifies_handler_before_let_go() {
-        struct CountingPopupHandler {
-            attaches: Arc<crate::sync::AtomicU64>,
-        }
-
-        impl PopupHandler for CountingPopupHandler {
-            fn note_page_attach(&self) {
-                self.attaches.fetch_add(1, Ordering::AcqRel);
-            }
-
-            fn holds(&self, _opener: TargetId) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-                Box::pin(async { false })
-            }
-
-            fn take_in(
-                &self,
-                _target: AttachedTarget,
-                _opener: TargetId,
-            ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-                Box::pin(async { false })
-            }
-
-            fn take_in_lent(
-                &self,
-                _target: AttachedTarget,
-                _lent_page: TargetId,
-            ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
-                Box::pin(async { false })
-            }
-        }
-
         runtime().block_on(async {
             let ((connection, driver), mut played) = replay::connected();
             let opener_page = PageDriver::played(connection);
@@ -6254,44 +6294,14 @@ mod lent_tests {
             let own_target_id = "OWN-TAB".to_owned();
             let own_guard = browser.state.popups.begin_attaching(&own_target_id);
             own_guard.finish(Some("S-OWN"));
-            let own_attached = target::AttachedToTargetEvent {
-                session_id: "S-OWN".to_owned(),
-                target_info: target::TargetInfo {
-                    target_id: own_target_id,
-                    r#type: "page".to_owned(),
-                    title: String::new(),
-                    url: "about:blank".to_owned(),
-                    attached: true,
-                    opener_id: None,
-                    can_access_opener: false,
-                    opener_frame_id: None,
-                    parent_frame_id: None,
-                    parent_id: None,
-                    browser_context_id: Some("context".to_owned()),
-                    subtype: None,
-                    embedder_data: None,
-                },
-                waiting_for_debugger: false,
-            };
-            let middle_click_attached = target::AttachedToTargetEvent {
-                session_id: "S-MID".to_owned(),
-                target_info: target::TargetInfo {
-                    target_id: "MID-TAB".to_owned(),
-                    r#type: "page".to_owned(),
-                    title: String::new(),
-                    url: "http://127.0.0.1:18080/middle".to_owned(),
-                    attached: true,
-                    opener_id: None,
-                    can_access_opener: false,
-                    opener_frame_id: None,
-                    parent_frame_id: None,
-                    parent_id: None,
-                    browser_context_id: Some("context".to_owned()),
-                    subtype: None,
-                    embedder_data: None,
-                },
-                waiting_for_debugger: true,
-            };
+            let own_attached =
+                openerless_attached_event("S-OWN", &own_target_id, "about:blank", false);
+            let middle_click_attached = openerless_attached_event(
+                "S-MID",
+                "MID-TAB",
+                "http://127.0.0.1:18080/middle",
+                true,
+            );
 
             let (_, (), saw_at_let_go) = tokio::join!(
                 driver.run(),
@@ -6334,6 +6344,127 @@ mod lent_tests {
                 "opener_id: None attach must notify PopupHandler BEFORE unpausing target"
             );
             assert_eq!(attaches.load(Ordering::Acquire), 1);
+        });
+    }
+
+    /// Engine-internal `Browser::create_engine_target` (used by `new_engine_page`
+    /// for `robots.txt`/`page.request`, `prime_relay_auth`, `carry.rs`, and
+    /// `identity.rs`) correlates its `targetId` as `OwnCreated` and lets the
+    /// target go with `0` `note_page_attach()` bumps, while a real openerless
+    /// middle-click in the same followed context still bumps `1` (ADR 0033; #4400).
+    #[test]
+    fn create_engine_target_resolves_own_created_with_zero_page_attach_bumps_while_middle_click_bumps_one()
+     {
+        runtime().block_on(async {
+            let ((connection, driver), mut played) = replay::connected();
+            let opener_page = PageDriver::played(connection);
+            let browser = Browser::from_shared(Arc::clone(&opener_page.browser.shared));
+            let attaches = Arc::new(crate::sync::AtomicU64::new(0));
+            let handler: OnPopup = Arc::new(CountingPopupHandler {
+                attaches: Arc::clone(&attaches),
+            });
+            browser
+                .state
+                .popups
+                .follow(&"context".to_owned(), SessionKey(1), handler);
+
+            let engine_attached =
+                openerless_attached_event("S-ENG", "ENG-TAB", "about:blank", true);
+            let middle_click_attached = openerless_attached_event(
+                "S-MID",
+                "MID-TAB",
+                "http://127.0.0.1:18080/middle",
+                true,
+            );
+
+            let create_params = target::CreateTargetParams {
+                url: "about:blank".to_owned(),
+                browser_context_id: Some("context".to_owned()),
+                left: None,
+                top: None,
+                width: None,
+                height: None,
+                window_state: None,
+                enable_begin_frame_control: None,
+                new_window: None,
+                background: Some(true),
+                for_tab: None,
+                hidden: Some(true),
+                focus: None,
+            };
+
+            let (_, (), ()) = tokio::join!(
+                driver.run(),
+                async {
+                    let opening = browser.opening();
+                    let create_fut = browser.create_engine_target(&create_params, &opening);
+                    let attach_fut = browser.clone().handle_popup_attach(engine_attached);
+                    let (created, ()) = tokio::join!(create_fut, attach_fut);
+                    assert_eq!(created.expect("create_engine_target succeeds").target_id, "ENG-TAB");
+                    assert_eq!(
+                        attaches.load(Ordering::Acquire),
+                        0,
+                        "engine-internal create_engine_target must resolve OwnCreated with 0 note_page_attach() bumps"
+                    );
+
+                    browser
+                        .clone()
+                        .handle_popup_attach(middle_click_attached)
+                        .await;
+                    assert_eq!(
+                        attaches.load(Ordering::Acquire),
+                        1,
+                        "openerless middle-click must still bump note_page_attach() once"
+                    );
+                    drop(browser);
+                    drop(opener_page);
+                },
+                async {
+                    // 1. Answer `Target.createTarget` for `create_engine_target`.
+                    let create_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("expected Target.createTarget");
+                    assert_eq!(create_cmd["method"], json!("Target.createTarget"));
+                    played
+                        .send(&[browser_answer(&create_cmd, &json!({ "targetId": "ENG-TAB" }))])
+                        .await;
+
+                    // 2. Engine target resolves OwnCreated -> let_go_target (run + detach) with 0 bumps.
+                    let run_eng = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("expected Runtime.runIfWaitingForDebugger for ENG-TAB");
+                    assert_eq!(run_eng["method"], json!("Runtime.runIfWaitingForDebugger"));
+                    assert_eq!(run_eng["sessionId"], json!("S-ENG"));
+                    assert_eq!(attaches.load(Ordering::Acquire), 0);
+                    played.send(&[session_answer(&run_eng, &json!({}))]).await;
+
+                    let detach_eng = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("expected Target.detachFromTarget for ENG-TAB");
+                    assert_eq!(detach_eng["method"], json!("Target.detachFromTarget"));
+                    played
+                        .send(&[browser_answer(&detach_eng, &json!({}))])
+                        .await;
+
+                    // 3. Real middle-click resolves LetGo -> bumps 1 before run + detach.
+                    let run_mid = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("expected Runtime.runIfWaitingForDebugger for MID-TAB");
+                    assert_eq!(run_mid["method"], json!("Runtime.runIfWaitingForDebugger"));
+                    assert_eq!(run_mid["sessionId"], json!("S-MID"));
+                    assert_eq!(attaches.load(Ordering::Acquire), 1);
+                    played.send(&[session_answer(&run_mid, &json!({}))]).await;
+
+                    let detach_mid = tokio::time::timeout(Duration::from_secs(2), played.command())
+                        .await
+                        .expect("expected Target.detachFromTarget for MID-TAB");
+                    assert_eq!(detach_mid["method"], json!("Target.detachFromTarget"));
+                    played
+                        .send(&[browser_answer(&detach_mid, &json!({}))])
+                        .await;
+                    drop(played);
+                }
+            );
         });
     }
 }

@@ -1176,6 +1176,7 @@ mod tests {
                 "S-OOPIF-NESTED".to_owned(),
                 "S-OOPIF-PARENT".to_owned(),
                 "T-OOPIF-NESTED".to_owned(),
+                tokio_util::sync::CancellationToken::new(),
             );
             let cdp = CdpPage::of(&driver);
             let outcome = {
@@ -1258,6 +1259,133 @@ mod tests {
                     .contains("out-of-process child frame detached"),
                 "expected oopif_detached_error, got: {err}"
             );
+        });
+    }
+
+    /// After a parent OOPIF detaches (cascading nested child/grandchild OOPIFs)
+    /// or a mid-attach OOPIF's `gone` token cancels, `challenge_page_snapshot`
+    /// sends zero commands to those detached sessions and succeeds cleanly
+    /// (ADR 0033; #4400).
+    #[test]
+    fn challenge_page_snapshot_succeeds_after_nested_and_mid_attach_oopif_detach() {
+        use goodfetch_test_support::runtime;
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::cdp::CdpPage;
+        use crate::cdp::driver::replay;
+        use crate::errors::Call;
+        use crate::live_run::played_page;
+
+        runtime().block_on(async {
+            let (driver, mut played, mut connection) = played_page();
+            let parent_tok = CancellationToken::new();
+            let child_tok = parent_tok.child_token();
+            let grandchild_tok = child_tok.child_token();
+            let mid_attach_tok = CancellationToken::new();
+            let pre_cancelled_tok = CancellationToken::new();
+            pre_cancelled_tok.cancel();
+
+            driver.worlds().register_oopif(
+                "S-PARENT".to_owned(),
+                replay::SESSION.to_owned(),
+                "T-PARENT".to_owned(),
+                parent_tok,
+            );
+            driver.worlds().register_oopif(
+                "S-CHILD".to_owned(),
+                "S-PARENT".to_owned(),
+                "T-CHILD".to_owned(),
+                child_tok,
+            );
+            driver.worlds().register_oopif(
+                "S-GRANDCHILD".to_owned(),
+                "S-CHILD".to_owned(),
+                "T-GRANDCHILD".to_owned(),
+                grandchild_tok,
+            );
+            driver.worlds().register_oopif(
+                "S-MID-CANCEL".to_owned(),
+                replay::SESSION.to_owned(),
+                "T-MID-CANCEL".to_owned(),
+                mid_attach_tok.clone(),
+            );
+            driver.worlds().register_oopif(
+                "S-PRE-CANCEL".to_owned(),
+                replay::SESSION.to_owned(),
+                "T-PRE-CANCEL".to_owned(),
+                pre_cancelled_tok,
+            );
+
+            // Detach parent (cascading child + grandchild) and cancel mid-attach token.
+            driver.worlds().session_detached("S-PARENT");
+            mid_attach_tok.cancel();
+
+            let cdp = CdpPage::of(&driver);
+            let outcome = {
+                let snapshot_fut = cdp.challenge_page_snapshot(&Call::Document);
+                tokio::pin!(snapshot_fut);
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut snapshot_fut => break res,
+                        () = &mut connection => panic!("played CDP connection ended early"),
+                        cmd = played.command() => match (cmd["method"].as_str(), cmd["sessionId"].as_str()) {
+                            (Some("Page.getFrameTree"), Some(sid)) if sid == replay::SESSION => {
+                                let _ = played
+                                    .send(&[replay::answer(
+                                        &cmd,
+                                        json!({
+                                            "frameTree": {
+                                                "frame": {
+                                                    "id": replay::FRAME,
+                                                    "loaderId": "L-MAIN",
+                                                    "url": "http://127.0.0.1:18080/challenge",
+                                                    "domainAndRegistry": "127.0.0.1",
+                                                    "securityOrigin": "http://127.0.0.1:18080",
+                                                    "mimeType": "text/html",
+                                                    "secureContextType": "Secure",
+                                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                                    "gatedAPIFeatures": [],
+                                                },
+                                                "childFrames": [],
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            (Some("DOM.getDocument"), Some(sid)) if sid == replay::SESSION => {
+                                let _ = played
+                                    .send(&[replay::answer(
+                                        &cmd,
+                                        json!({
+                                            "root": {
+                                                "nodeId": 1,
+                                                "backendNodeId": 1,
+                                                "nodeType": 9,
+                                                "nodeName": "#document",
+                                                "localName": "",
+                                                "nodeValue": "",
+                                                "children": [],
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            other => panic!("unexpected CDP command to stale OOPIF session: {other:?} {cmd}"),
+                        },
+                    }
+                }
+            };
+
+            drop((cdp, driver, played));
+            connection.await;
+
+            let snap = outcome.expect("challenge_page_snapshot must succeed after nested/mid-attach OOPIF detach");
+            assert_eq!(snap.url, "http://127.0.0.1:18080/challenge");
+            assert_eq!(snap.child_frames.len(), 0);
+            assert_eq!(snap.guard_frames, Vec::new());
         });
     }
 }

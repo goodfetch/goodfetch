@@ -775,7 +775,7 @@ impl PageContext {
         let mut watchers = Vec::new();
         let mut settled = false;
         for route in routes {
-            if !route.matches(held.url()) {
+            if route.is_retired() || !route.matches(held.url()) {
                 continue;
             }
             match self.ask(&route, &mut held, &mut watchers).await {
@@ -807,16 +807,25 @@ impl PageContext {
         held: &mut Held,
         watchers: &mut Vec<(Arc<Route>, String, Sent<RouteHandled>)>,
     ) -> Routed {
+        if route.is_retired() {
+            return Routed::Fallback(Overrides::default());
+        }
+        let route_retired = route.retired_token();
         let (route_id, mut slot) = self.answers.open(
             self.state.closed.clone(),
             self.run.identity().owner().child_token(),
         );
         let hidden_secrets = held.navigation.then(|| self.state.own_secrets()).flatten();
         let request = held.view(self.run.secrets.mask().masks(), hidden_secrets.as_deref());
-        let Ok(mut sent) = route
-            .send_handle(route_id.clone(), self.sender.page_id(), request)
-            .await
-        else {
+        let sent = tokio::select! {
+            biased;
+            () = route_retired.cancelled() => {
+                drop(slot);
+                return Routed::Fallback(Overrides::default());
+            }
+            sent = route.send_handle(route_id.clone(), self.sender.page_id(), request) => sent,
+        };
+        let Ok(mut sent) = sent else {
             // Its Connection ended: no handler answers it any more.
             self.remove(route);
             return Routed::Fallback(Overrides::default());
@@ -825,7 +834,16 @@ impl PageContext {
         loop {
             tokio::select! {
                 biased;
+                () = route_retired.cancelled() => {
+                    drop(slot);
+                    return self.settle_retired(held, stage).await;
+                }
                 Some((answer, reply)) = slot.next() => {
+                    if route_retired.is_cancelled() {
+                        let _ = reply.send(Err(already_handled(&route_id)));
+                        drop(slot);
+                        return self.settle_retired(held, stage).await;
+                    }
                     let (replied, routed) = self.act(held, &route_id, &mut stage, answer).await;
                     let _ = reply.send(replied);
                     if let Some(routed) = routed {
@@ -838,6 +856,20 @@ impl PageContext {
                     drop(slot);
                     return self.ended(route, held, &stage, ended).await;
                 }
+            }
+        }
+    }
+
+    /// Settles `held` when its active route is retired mid-handling (e.g.
+    /// Step 4 `ChallengeSolverGuard::drop`): unanswered requests fall back to
+    /// remaining routes/origin, while fetched responses deliver the real
+    /// fetched response without waiting for a late `route.fulfill`.
+    async fn settle_retired(&self, held: &Held, stage: Stage) -> Routed {
+        match stage {
+            Stage::Unanswered => Routed::Fallback(Overrides::default()),
+            Stage::Fetched { taken, carried } => {
+                self.send_on_fetched(held, &taken, carried.as_deref()).await;
+                Routed::Ended
             }
         }
     }

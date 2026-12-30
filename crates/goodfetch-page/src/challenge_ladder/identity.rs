@@ -47,11 +47,11 @@ pub(crate) struct ChallengeGuardDom {
     /// (recursing into `CSSImportRule.styleSheet`), open shadow root sheets,
     /// and accessible same-origin child document stylesheets.
     pub(crate) stylesheet_signature: String,
-    /// Signature of script-created Web Animations (`getAnimations()` filtered
-    /// to `Animation`, excluding benign CSS `@keyframes` / transitions — count,
-    /// target tag/id/pseudo, keyframes, composite, fill, and `playState`)
-    /// across the document, open shadow roots, and accessible same-origin child
-    /// documents.
+    /// Signature of script-created Web Animations (`Animation`),
+    /// `CSSAnimation`, and `CSSTransition` instances (target node identity,
+    /// name, composite, fill, timing parameters, `playbackRate`,
+    /// `playState`/paused state, and keyframes) across the document, open
+    /// shadow roots, and accessible same-origin child documents.
     pub(crate) animation_signature: String,
     /// Signature of computed visual-presentation properties (`position`,
     /// `transform`, `clipPath`, `filter`, `backgroundImage`, `backgroundColor`,

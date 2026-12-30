@@ -18,12 +18,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::errors::cancelled_by_client;
 use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, Ordering};
 
-use super::{
-    BrowserHostLink, CANCEL_SETTLE_TIMEOUT, RemoteSessions, cancelled_by_client, unreachable_error,
-};
+use super::{BrowserHostLink, CANCEL_SETTLE_TIMEOUT, RemoteSessions, unreachable_error};
 
 pub(super) type ReplySender = oneshot::Sender<Result<Received, ErrorObject>>;
 pub(super) type ReplyReceiver = oneshot::Receiver<Result<Received, ErrorObject>>;

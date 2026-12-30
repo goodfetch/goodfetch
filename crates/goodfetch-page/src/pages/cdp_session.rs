@@ -92,6 +92,7 @@ impl CdpSessions {
         external_driver: ExternalDriverGuard,
     ) -> (CdpSessionId, Arc<OpenCdpSession>) {
         let other_code = page.driver.attach_other_code();
+        page.record_external_driver();
         let pool_hold = page.hold(PageHold::Held);
         let (closed, _) = watch::channel(false);
         let mut state = self.inner.lock();

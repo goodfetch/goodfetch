@@ -67,9 +67,17 @@ pub(crate) async fn follow(
         return Ok(());
     }
     let (page, events) = cdp.main_child_events();
+    let main_session = page.clone();
     let told = told_by(page, events);
     tasks.spawn(
-        following(cdp.clone(), told, handlers.into(), tasks.child_token()).instrument(span.clone()),
+        following(
+            cdp.clone(),
+            main_session,
+            told,
+            handlers.into(),
+            tasks.child_token(),
+        )
+        .instrument(span.clone()),
     );
     cdp.attach_children_opening().await
 }
@@ -89,7 +97,13 @@ fn told_by(parent: TargetSession, events: ChildEvents) -> Told {
 /// their children, until `token` is cancelled, or every one of them went
 /// and every child is let run: each child attached is prepared beside the
 /// others, and marked gone once the browser detaches it.
-async fn following(cdp: CdpPage, page: Told, handlers: Arc<[OnChild]>, token: CancellationToken) {
+async fn following(
+    cdp: CdpPage,
+    main_session: TargetSession,
+    page: Told,
+    handlers: Arc<[OnChild]>,
+    token: CancellationToken,
+) {
     let mut told = SelectAll::new();
     told.push(page);
     // A frame's own children, which its preparation starts following.
@@ -122,10 +136,14 @@ async fn following(cdp: CdpPage, page: Told, handlers: Arc<[OnChild]>, token: Ca
                 Some((_, ChildEvent::Detached(session))) => {
                     if let Some(gone) = attached.remove(&session) {
                         gone.cancel();
+                        attached.retain(|_, child_gone| !child_gone.is_cancelled());
                     }
                 }
                 Some((parent, ChildEvent::Attached(child))) => {
-                    let gone = token.child_token();
+                    if parent != main_session && !attached.contains_key(&parent) {
+                        continue;
+                    }
+                    let gone = attached.get(&parent).unwrap_or(&token).child_token();
                     attached.insert(child.session.clone(), gone.clone());
                     attaching.push(attach(
                         &cdp,
@@ -183,5 +201,185 @@ async fn attach(
     }
     if waiting && let Err(failure) = cdp.let_run(&child.session).await {
         tracing::debug!(%failure, "a page's child went before it was let run");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_test_support::runtime;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{Child, OnChild, follow};
+    use crate::cdp::CdpPage;
+    use crate::cdp::driver::replay::{self, answer};
+    use crate::live_run::played_page;
+    use crate::sync::Mutex;
+
+    fn attached_iframe(parent_session: &str, child_session: &str, target_id: &str) -> Value {
+        json!({
+            "sessionId": parent_session,
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": child_session,
+                "targetInfo": {
+                    "targetId": target_id,
+                    "type": "iframe",
+                    "title": "",
+                    "url": "https://child.test/",
+                    "attached": true,
+                    "canAccessOpener": false,
+                },
+                "waitingForDebugger": true,
+            },
+        })
+    }
+
+    fn detached_target(parent_session: &str, child_session: &str) -> Value {
+        json!({
+            "sessionId": parent_session,
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": child_session },
+        })
+    }
+
+    /// Detaching a parent OOPIF cancels a mid-attach nested child's derived
+    /// `child.gone` token immediately and causes any subsequent attach event
+    /// whose parent OOPIF is already gone to be skipped (ADR 0033; #4400).
+    #[test]
+    fn parent_oopif_detach_cascades_gone_token_and_skips_orphaned_grandchild_attach() {
+        runtime().block_on(async {
+            let (driver, mut played, mut connection) = played_page();
+            let cdp = CdpPage::of(&driver);
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let span = tracing::Span::none();
+
+            let seen_sessions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let child_entered = Arc::new(Notify::new());
+            let child_release = Arc::new(Notify::new());
+            let child_gone_slot: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+
+            let handler: OnChild = {
+                let seen = Arc::clone(&seen_sessions);
+                let entered = Arc::clone(&child_entered);
+                let release = Arc::clone(&child_release);
+                let gone_slot = Arc::clone(&child_gone_slot);
+                Arc::new(move |child: &Child| {
+                    let session = child.session.0.clone();
+                    let gone = child.gone.clone();
+                    seen.lock().push(session.clone());
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    let gone_slot = Arc::clone(&gone_slot);
+                    Box::pin(async move {
+                        if session == "S-CHILD" {
+                            *gone_slot.lock() = Some(gone);
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        true
+                    })
+                })
+            };
+
+            let body = async {
+                // 1. Start `follow` -> answer main `Target.setAutoAttach`.
+                let (follow_res, ()) =
+                    tokio::join!(follow(&cdp, (&owner, &span), vec![handler]), async {
+                        let cmd = played.command().await;
+                        assert_eq!(cmd["method"], "Target.setAutoAttach");
+                        assert!(played.send(&[answer(&cmd, json!({}))]).await);
+                    });
+                follow_res.expect("follow starts");
+
+                // 2. Attach `S-PARENT` under main session.
+                assert!(
+                    played
+                        .send(&[attached_iframe(replay::SESSION, "S-PARENT", "T-PARENT")])
+                        .await
+                );
+                let attach_parent = played.command().await;
+                assert_eq!(attach_parent["method"], "Target.setAutoAttach");
+                assert_eq!(attach_parent["sessionId"], "S-PARENT");
+                assert!(played.send(&[answer(&attach_parent, json!({}))]).await);
+                let run_parent = played.command().await;
+                assert_eq!(run_parent["method"], "Runtime.runIfWaitingForDebugger");
+                assert_eq!(run_parent["sessionId"], "S-PARENT");
+                assert!(played.send(&[answer(&run_parent, json!({}))]).await);
+
+                // 3. Attach `S-CHILD` under `S-PARENT`; hold it mid-attach in the handler.
+                assert!(
+                    played
+                        .send(&[attached_iframe("S-PARENT", "S-CHILD", "T-CHILD")])
+                        .await
+                );
+                let attach_child = played.command().await;
+                assert_eq!(attach_child["method"], "Target.setAutoAttach");
+                assert_eq!(attach_child["sessionId"], "S-CHILD");
+                assert!(played.send(&[answer(&attach_child, json!({}))]).await);
+                tokio::time::timeout(Duration::from_secs(2), child_entered.notified())
+                    .await
+                    .expect("S-CHILD handler must start");
+
+                let child_gone = child_gone_slot.lock().clone().expect("child gone captured");
+                assert!(!child_gone.is_cancelled());
+
+                // 4. Detach `S-PARENT` while `S-CHILD` is still mid-attach:
+                //    `S-CHILD`'s derived `gone` token must cancel immediately!
+                assert!(
+                    played
+                        .send(&[detached_target(replay::SESSION, "S-PARENT")])
+                        .await
+                );
+                tokio::time::timeout(Duration::from_secs(2), child_gone.cancelled())
+                    .await
+                    .expect("parent OOPIF detach must cancel mid-attach child's gone token");
+
+                // 5. An orphaned grandchild attach arriving for already-detached `S-PARENT`
+                //    (or `S-CHILD`) must be skipped without invoking handlers.
+                assert!(
+                    played
+                        .send(&[attached_iframe("S-PARENT", "S-ORPHAN", "T-ORPHAN")])
+                        .await
+                );
+                assert!(
+                    played
+                        .send(&[attached_iframe("S-CHILD", "S-ORPHAN-2", "T-ORPHAN-2")])
+                        .await
+                );
+                child_release.notify_one();
+                // Drain `let_run` for `S-CHILD` if emitted, and yield so loop processes events.
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                if let Ok(cmd) =
+                    tokio::time::timeout(Duration::from_millis(50), played.command()).await
+                {
+                    assert_eq!(cmd["sessionId"], "S-CHILD");
+                    assert!(played.send(&[answer(&cmd, json!({}))]).await);
+                }
+                owner.stop().await;
+            };
+
+            tokio::select! {
+                biased;
+                () = body => {}
+                () = &mut connection => panic!("played connection ended early"),
+            }
+            drop((cdp, driver, played));
+            connection.await;
+
+            let seen = seen_sessions.lock().clone();
+            assert_eq!(
+                seen,
+                vec!["S-PARENT".to_owned(), "S-CHILD".to_owned()],
+                "orphaned attaches under detached parent/child OOPIFs must be skipped"
+            );
+        });
     }
 }

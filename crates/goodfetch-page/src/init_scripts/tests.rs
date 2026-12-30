@@ -46,7 +46,12 @@ fn a_replaced_request_removes_its_script_once_from_the_page_and_each_iframe() {
         let (driver, mut played, mut connection) = played_page();
         let cell = watch::Sender::new(first.clone());
         let cdp = CdpPage::of(&driver);
-        let scripts = InitScripts::new(cdp.clone(), live.run.identity.clone(), cell.subscribe());
+        let scripts = InitScripts::new_with_counter(
+            cdp.clone(),
+            live.run.identity.clone(),
+            cell.subscribe(),
+            std::sync::Arc::new(crate::sync::AtomicU64::new(0)),
+        );
         let replaced = async {
             // An out-of-process iframe attached before the script, which
             // takes it once the page did.

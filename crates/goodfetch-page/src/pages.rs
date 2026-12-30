@@ -297,10 +297,10 @@ pub(super) fn check_lease(page: &OpenPage, method: &str) -> Result<(), CallError
     Ok(())
 }
 
-/// Returns the open page `page_id` once any active Challenge ladder started by
-/// another Connection has finished, while allowing the authorized Step 4
-/// Challenge solver Connection through immediately so solver-side mutators
-/// remain tracked by `PageMutatorEpochs` (ADR 0033; #4400).
+/// Returns the open page `page_id` once any active Challenge ladder in its
+/// Session started by another Connection has finished, while allowing the
+/// authorized Step 4 Challenge solver Connection through immediately so
+/// solver-side mutators remain tracked by `PageMutatorEpochs` (ADR 0033; #4400).
 pub(super) async fn page_after_challenge_idle(
     sessions: &Sessions,
     page_id: &PageId,
@@ -309,43 +309,17 @@ pub(super) async fn page_after_challenge_idle(
 ) -> Result<OpenPage, CallError> {
     loop {
         let page = sessions.page(page_id).await?;
-        if !page.owner.is_challenge_active()
-            || page.owner.is_authorized_challenge_solver(context.client())
-        {
+        let Some(blocking) = sessions.active_challenge_blocker(&page.session, context.client())
+        else {
             return Ok(page);
-        }
+        };
         check_lease(&page, operation)?;
         tokio::select! {
             biased;
             () = context.cancelled() => {
-                return Err(crate::browser_host::cancelled_by_client());
+                return Err(crate::errors::cancelled_by_client());
             }
             ended = page.life.wait_ended() => return Err(ended),
-            () = page.owner.wait_until_challenge_idle() => {}
-        }
-    }
-}
-
-/// Returns the Session interception handle for `session_id` once every page of
-/// the Session running a Challenge ladder for another Connection has finished,
-/// while letting the authorized Step 4 Challenge solver through immediately so
-/// solver-side `session.route` mutations remain tracked by `PageMutatorEpochs`
-/// (ADR 0033; #4400).
-pub(crate) async fn session_interception_after_challenge_idle(
-    sessions: &Sessions,
-    session_id: &SessionId,
-    context: &CallContext,
-) -> Result<Arc<crate::interception::SessionInterception>, CallError> {
-    loop {
-        let interception = sessions.interception_of(session_id)?;
-        let Some(blocking) = sessions.active_challenge_blocker(session_id, context.client()) else {
-            return Ok(interception);
-        };
-        tokio::select! {
-            biased;
-            () = context.cancelled() => {
-                return Err(crate::browser_host::cancelled_by_client());
-            }
             () = blocking.owner.wait_until_challenge_idle() => {}
         }
     }
@@ -634,11 +608,10 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
             move |params: AddInitScriptParams, context: CallContext| {
                 let pending = registering
                     .sessions
-                    .page_owner(&params.page_id)
-                    .filter(|owner| {
-                        !owner.is_challenge_active()
-                            || owner.is_authorized_challenge_solver(context.client())
-                    })
+                    .page_active_challenge_blocker(&params.page_id, context.client())
+                    .is_none()
+                    .then(|| registering.sessions.page_owner(&params.page_id))
+                    .flatten()
                     .map(|owner| owner.begin_init_script());
                 let pages = registering.clone();
                 async move { pages.add_init_script(params, pending, &context).await }
@@ -1053,29 +1026,48 @@ fn with_route_handlers(
     contribution: Contribution,
     (interception, sessions): (&Interception, &Sessions),
 ) -> Contribution {
-    let (route_sessions, sessions) = (sessions.clone(), sessions.clone());
-    let contribution = contribution
-        .with_handler(Handler::new(
-            &PAGE_ROUTE,
-            move |params: PageRouteParams, context: CallContext| {
-                let owner = route_sessions.page_owner(&params.page_id);
-                let deferred_for_challenge = owner.as_ref().is_some_and(|owner| {
-                    owner.is_challenge_active()
-                        && !owner.is_authorized_challenge_solver(context.client())
-                });
-                let armed = if deferred_for_challenge {
-                    None
+    let contribution = with_page_route_handler(contribution, sessions.clone());
+    let contribution = with_session_route_handler(contribution, sessions.clone());
+    with_route_answer_handlers(contribution, interception)
+}
+
+fn with_page_route_handler(contribution: Contribution, route_sessions: Sessions) -> Contribution {
+    contribution.with_handler(Handler::new(
+        &PAGE_ROUTE,
+        move |params: PageRouteParams, context: CallContext| {
+            let owner = route_sessions.page_owner(&params.page_id);
+            let immediate = if route_sessions
+                .page_active_challenge_blocker(&params.page_id, context.client())
+                .is_some()
+            {
+                None
+            } else if let Some(owner_ref) = owner.as_ref() {
+                match owner_ref.arm_route_pending(&params.url, context.client(), &context.id()) {
+                    Ok(pending) => {
+                        if route_sessions
+                            .page_active_challenge_blocker(&params.page_id, context.client())
+                            .is_some()
+                        {
+                            pending.abort();
+                            None
+                        } else if let Ok(armed) = pending.activate() {
+                            owner_ref.want_fetch();
+                            Some(Ok(armed))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(error) => Some(Err(error)),
+                }
+            } else {
+                Some(Err(sessions::page_closed(&params.page_id)))
+            };
+            let sessions = route_sessions.clone();
+            async move {
+                let (owner, armed) = if let Some(armed) = immediate {
+                    (owner, armed?)
                 } else {
-                    Some(owner.as_ref().map_or_else(
-                        || Err(sessions::page_closed(&params.page_id)),
-                        |owner| owner.arm_route(&params.url, context.client(), &context.id()),
-                    ))
-                };
-                let sessions = route_sessions.clone();
-                async move {
-                    let (owner, armed) = if let Some(armed) = armed {
-                        (owner, armed?)
-                    } else {
+                    loop {
                         let page = page_after_challenge_idle(
                             &sessions,
                             &params.page_id,
@@ -1083,68 +1075,103 @@ fn with_route_handlers(
                             &context,
                         )
                         .await?;
-                        let armed =
-                            page.owner
-                                .arm_route(&params.url, context.client(), &context.id())?;
-                        (Some(page.owner.clone()), armed)
-                    };
-                    if let Some(owner) = owner {
-                        owner.ensure_fetch().await?;
+                        let pending = page.owner.arm_route_pending(
+                            &params.url,
+                            context.client(),
+                            &context.id(),
+                        )?;
+                        if sessions
+                            .active_challenge_blocker(&page.session, context.client())
+                            .is_some()
+                        {
+                            pending.abort();
+                            continue;
+                        }
+                        if let Ok(armed) = pending.activate() {
+                            page.owner.want_fetch();
+                            break (Some(page.owner.clone()), armed);
+                        }
                     }
-                    armed.ended().await
-                }
-            },
-        ))
-        .with_handler(Handler::new(
-            &SESSION_ROUTE,
-            move |params: SessionRouteParams, context: CallContext| {
-                let deferred_for_challenge = sessions
-                    .active_challenge_blocker(&params.session_id, context.client())
-                    .is_some();
-                let immediate = if deferred_for_challenge {
-                    None
-                } else {
-                    let session = sessions.interception_of(&params.session_id);
-                    let armed = session.as_ref().map_or_else(
-                        |error| Err(error.clone()),
-                        |session| {
-                            Interception::arm(
-                                Scope::Session(session),
-                                &params.url,
-                                context.client(),
-                                &context.id(),
-                            )
-                        },
-                    );
-                    Some((session, armed))
                 };
-                let sessions = sessions.clone();
-                async move {
-                    let (session, armed) = if let Some((session, armed)) = immediate {
-                        (session.ok(), armed?)
-                    } else {
-                        let session = session_interception_after_challenge_idle(
-                            &sessions,
-                            &params.session_id,
-                            &context,
-                        )
-                        .await?;
-                        let armed = Interception::arm(
+                if let Some(owner) = owner {
+                    owner.ensure_fetch().await?;
+                }
+                armed.ended().await
+            }
+        },
+    ))
+}
+
+fn with_session_route_handler(contribution: Contribution, sessions: Sessions) -> Contribution {
+    contribution.with_handler(Handler::new(
+        &SESSION_ROUTE,
+        move |params: SessionRouteParams, context: CallContext| {
+            let immediate = if sessions
+                .active_challenge_blocker(&params.session_id, context.client())
+                .is_some()
+            {
+                None
+            } else {
+                match sessions.interception_of(&params.session_id) {
+                    Ok(session) => match Interception::arm_pending(
+                        Scope::Session(&session),
+                        &params.url,
+                        context.client(),
+                        &context.id(),
+                    ) {
+                        Ok(pending) => {
+                            if sessions
+                                .active_challenge_blocker(&params.session_id, context.client())
+                                .is_some()
+                            {
+                                pending.abort();
+                                None
+                            } else if let Ok(armed) = pending.activate() {
+                                session.want_fetch_all();
+                                Some(Ok((session, armed)))
+                            } else {
+                                None
+                            }
+                        }
+                        Err(error) => Some(Err(error)),
+                    },
+                    Err(error) => Some(Err(error)),
+                }
+            };
+            let sessions = sessions.clone();
+            async move {
+                let (session, armed) = if let Some(armed) = immediate {
+                    armed?
+                } else {
+                    loop {
+                        sessions
+                            .wait_until_challenge_idle(&params.session_id, &context)
+                            .await?;
+                        let session = sessions.interception_of(&params.session_id)?;
+                        let pending = Interception::arm_pending(
                             Scope::Session(&session),
                             &params.url,
                             context.client(),
                             &context.id(),
                         )?;
-                        (Some(session), armed)
-                    };
-                    if let Some(session) = session {
-                        session.ensure_fetch_all().await?;
+                        if sessions
+                            .active_challenge_blocker(&params.session_id, context.client())
+                            .is_some()
+                        {
+                            pending.abort();
+                            continue;
+                        }
+                        if let Ok(armed) = pending.activate() {
+                            session.want_fetch_all();
+                            break (session, armed);
+                        }
                     }
-                    armed.ended().await
-                }
-            },
-        ));
-    with_route_answer_handlers(contribution, interception)
+                };
+                session.ensure_fetch_all().await?;
+                armed.ended().await
+            }
+        },
+    ))
 }
 
 fn with_route_answer_handlers(
@@ -3558,7 +3585,10 @@ impl Pages {
         pending: crate::placeholders::PendingCodePause,
         context: &CallContext,
     ) -> Result<(), CallError> {
-        if page.owner.is_authorized_challenge_solver(context.client()) {
+        if self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&page.session, context.client())
+        {
             return Err(crate::code_sources::code_source_unavailable(
                 &pending.placeholder,
                 &pending.source_name,
@@ -3966,21 +3996,36 @@ impl Pages {
         let mut page = self.sessions.page(page_id).await?;
         let mut active_solver =
             context.is_some_and(|ctx| page.owner.is_authorized_challenge_solver(ctx.client()));
-        while page.owner.is_challenge_active() && !active_solver {
+        loop {
+            let blocking = match context {
+                Some(ctx) => self
+                    .sessions
+                    .active_challenge_blocker(&page.session, ctx.client()),
+                None => page.owner.is_challenge_active().then(|| page.clone()),
+            };
+            let Some(blocking) = blocking else {
+                break;
+            };
             on_before_blocking_gate();
-            if let Some(context) = context {
+            if let Some(ctx) = context {
                 page.life
                     .call(PageEvent::Read, async {
-                        check_lease(&page, context.operation().name)
+                        check_lease(&page, ctx.operation().name)
                     })
                     .await?;
+                tokio::select! {
+                    biased;
+                    () = ctx.cancelled() => return Err(crate::errors::cancelled_by_client()),
+                    () = blocking.owner.wait_until_challenge_idle() => {}
+                    () = page.life.terminal() => {}
+                }
             } else {
                 page.life.call(PageEvent::Read, async { Ok(()) }).await?;
-            }
-            tokio::select! {
-                biased;
-                () = page.owner.wait_until_challenge_idle() => {}
-                () = page.life.terminal() => {}
+                tokio::select! {
+                    biased;
+                    () = blocking.owner.wait_until_challenge_idle() => {}
+                    () = page.life.terminal() => {}
+                }
             }
             page = self.sessions.page(page_id).await?;
             active_solver =
@@ -4495,7 +4540,10 @@ impl Pages {
         context: &CallContext,
     ) -> Result<(), CallError> {
         let page = self.sessions.page(page_id).await?;
-        if page.owner.is_authorized_challenge_solver(context.client()) {
+        if self
+            .sessions
+            .is_authorized_challenge_solver_in_session(&page.session, context.client())
+        {
             return Ok(());
         }
         self.judge_unjudged(&page, page_id, Some(operation), Some(context))

@@ -494,8 +494,7 @@ pub(super) async fn read(
 ) -> Result<Identity, CallError> {
     let opening = browser.launching();
     let created = browser
-        .send(
-            None,
+        .create_engine_target(
             &target::CreateTargetParams {
                 url: "about:blank".to_owned(),
                 browser_context_id: None,

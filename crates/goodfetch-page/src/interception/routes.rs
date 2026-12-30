@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::sync::{AtomicU64, Mutex, Ordering};
+use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{Client, ClientRequestError, Sent};
@@ -17,6 +17,7 @@ use goodfetch_protocol::page::route::{
     ROUTE_HANDLE, RouteEnded, RouteHandleParams, RouteHandled, RouteId, RouteRequest,
 };
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use super::lock;
 use crate::url_pattern::UrlPattern;
@@ -28,6 +29,12 @@ pub(super) struct Route {
     client: Client,
     /// The id of the call whose subscription it is.
     call: RequestId,
+    /// Whether this route has completed its post-insert Dekker recheck and
+    /// may match requests (`false` while pending activation).
+    ready: AtomicBool,
+    /// Cancelled unconditionally when this route is retired so any in-flight
+    /// `route.handle` slot unwinds immediately without awaiting a handler reply.
+    retired: CancellationToken,
     /// Where its handler's failure goes, once: its subscription's end.
     failed: Mutex<Failed>,
     ended: Mutex<Option<oneshot::Receiver<CallError>>>,
@@ -51,9 +58,26 @@ impl Route {
             pattern,
             client,
             call,
+            ready: AtomicBool::new(false),
+            retired: CancellationToken::new(),
             failed: Mutex::new(Failed::Live(failed)),
             ended: Mutex::new(Some(ended)),
         }
+    }
+
+    /// Whether this route has been activated after its post-insert recheck.
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Whether this route has been retired.
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.is_cancelled()
+    }
+
+    /// Cancellation token cancelled unconditionally by [`Self::retire`].
+    pub(super) fn retired_token(&self) -> CancellationToken {
+        self.retired.clone()
     }
 
     /// Whether it answers a request to `url`.
@@ -80,11 +104,11 @@ impl Route {
     }
 
     /// Takes the oneshot receiver notified when this route's handler fails;
-    /// called once when the route is armed into a [`RouteTable`].
+    /// called once when the route is activated into a [`RouteTable`].
     fn take_ended(&self) -> oneshot::Receiver<CallError> {
         lock(&self.ended)
             .take()
-            .expect("invariant: a route is armed once")
+            .expect("invariant: a route is activated once")
     }
 
     /// Ends its subscription with `error`, its handler's failure, unless
@@ -108,7 +132,8 @@ impl Route {
     /// Ends its subscription without a failure, as its page's request part
     /// is replaced or a Step 4 Challenge solver scope drops. Safe to call
     /// from `Drop`.
-    fn retire(&self) {
+    pub(super) fn retire(&self) {
+        self.retired.cancel();
         if let Some(mut failed) = self.failed.lock_on_drop() {
             let retired = std::mem::replace(&mut *failed, Failed::Retired);
             drop(failed);
@@ -121,61 +146,73 @@ impl Route {
 pub(super) struct RouteTable {
     routes: Mutex<Vec<Arc<Route>>>,
     closed: watch::Sender<bool>,
-    armed_count: AtomicU64,
+    armed_count: Arc<AtomicU64>,
 }
 
 impl Default for RouteTable {
     fn default() -> Self {
-        Self {
-            routes: Mutex::new(Vec::new()),
-            closed: watch::Sender::new(false),
-            armed_count: AtomicU64::new(0),
-        }
+        Self::counting(Arc::new(AtomicU64::new(0)))
     }
 }
 
 impl RouteTable {
-    /// Whether the table holds no live routes.
+    /// An empty route table whose activations increment `armed_count`.
+    pub(super) fn counting(armed_count: Arc<AtomicU64>) -> Self {
+        Self {
+            routes: Mutex::new(Vec::new()),
+            closed: watch::Sender::new(false),
+            armed_count,
+        }
+    }
+
+    /// Whether the table holds no live activated routes.
     pub(super) fn is_empty(&self) -> bool {
-        lock(&self.routes).is_empty()
+        !lock(&self.routes)
+            .iter()
+            .any(|route| route.is_ready() && !route.is_retired())
     }
 
-    /// Monotonic count of routes ever armed in this table.
-    pub(super) fn armed_count(&self) -> u64 {
-        self.armed_count.load(Ordering::Relaxed)
-    }
-
-    /// An empty route table whose lock notifies `owner` on panic (ADR 0148).
-    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+    /// An empty route table whose lock notifies `owner` on panic (ADR 0148)
+    /// and whose activations increment `armed_count`.
+    pub(super) fn owned_counting(
+        owner: goodfetch_engine::sync::StateOwner,
+        armed_count: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             routes: Mutex::owned(Vec::new(), owner),
             closed: watch::Sender::new(false),
-            armed_count: AtomicU64::new(0),
+            armed_count,
         }
     }
 
-    /// Adds `route` as the latest.
-    pub(super) fn arm(self: &Arc<Self>, route: Route) -> Armed {
-        self.armed_count.fetch_add(1, Ordering::Relaxed);
+    /// Inserts `route` in pending (`ready = false`) state with zero epoch bump
+    /// so callers can run an atomic Dekker post-insert challenge-gate recheck
+    /// before calling [`PendingArmed::activate`] or [`PendingArmed::abort`].
+    pub(super) fn arm_pending(self: &Arc<Self>, route: Route) -> PendingArmed {
         let route = Arc::new(route);
         lock(&self.routes).push(Arc::clone(&route));
-        let ended = route.take_ended();
-        Armed {
+        PendingArmed {
             table: Arc::clone(self),
             route,
-            ended,
-            closed: self.closed.subscribe(),
+            pending: true,
         }
     }
 
-    /// Its routes, the latest first.
+    /// Its activated, non-retired routes, the latest first.
     pub(super) fn latest_first(&self) -> Vec<Arc<Route>> {
-        lock(&self.routes).iter().rev().cloned().collect()
+        lock(&self.routes)
+            .iter()
+            .rev()
+            .filter(|route| route.is_ready() && !route.is_retired())
+            .cloned()
+            .collect()
     }
 
-    /// Whether any of its routes answers a request to `url`.
+    /// Whether any of its activated, non-retired routes answers a request to `url`.
     pub(super) fn matches_any(&self, url: &str) -> bool {
-        lock(&self.routes).iter().any(|route| route.matches(url))
+        lock(&self.routes)
+            .iter()
+            .any(|route| route.is_ready() && !route.is_retired() && route.matches(url))
     }
 
     /// Takes `route` out, so no later request reaches it.
@@ -200,18 +237,18 @@ impl RouteTable {
         }
     }
 
-    /// Whether this table currently holds any live route owned by `client`'s
-    /// Connection (ADR 0033; #4400).
+    /// Whether this table currently holds any non-retired route owned by
+    /// `client`'s Connection (ADR 0033; #4400).
     pub(super) fn has_client_routes(&self, client: &Client) -> bool {
         lock(&self.routes)
             .iter()
-            .any(|route| route.client.same_connection(client))
+            .any(|route| !route.is_retired() && route.client.same_connection(client))
     }
 
-    /// Removes and retires every live route in this table owned by `client`'s
-    /// Connection so Step 4 solver routes cannot outlive `solver_scope`
-    /// (ADR 0033; #4400). Safe to call from `Drop`; returns how many routes
-    /// were revoked.
+    /// Removes and retires every route (whether pending or activated) in this
+    /// table owned by `client`'s Connection so Step 4 solver routes cannot
+    /// outlive `solver_scope` (ADR 0033; #4400). Safe to call from `Drop`;
+    /// returns how many routes were revoked.
     pub(super) fn revoke_client_routes(&self, client: &Client) -> usize {
         let mut revoked = Vec::new();
         if let Some(mut routes) = self.routes.lock_on_drop() {
@@ -235,6 +272,63 @@ impl RouteTable {
     /// Whether it closed.
     pub(super) fn is_closed(&self) -> bool {
         *self.closed.borrow()
+    }
+}
+
+/// A route inserted into its [`RouteTable`] with `ready = false` awaiting the
+/// caller's post-insert Dekker recheck before activation (ADR 0033; #4400).
+pub(crate) struct PendingArmed {
+    table: Arc<RouteTable>,
+    route: Arc<Route>,
+    pending: bool,
+}
+
+impl PendingArmed {
+    /// Activates this pending route if it has not been retired or removed
+    /// (e.g. by a racing `ChallengeSolverGuard::drop`), setting `ready = true`
+    /// and bumping the Session-wide `routes_armed` counter. Returns `Err(())`
+    /// with zero epoch bump if the route was retired before activation.
+    pub(crate) fn activate(mut self) -> Result<Armed, ()> {
+        self.pending = false;
+        let mut routes = lock(&self.table.routes);
+        let present = routes.iter().any(|armed| Arc::ptr_eq(armed, &self.route));
+        if !present || self.route.is_retired() {
+            routes.retain(|armed| !Arc::ptr_eq(armed, &self.route));
+            drop(routes);
+            self.route.retire();
+            return Err(());
+        }
+        self.route.ready.store(true, Ordering::Release);
+        self.table.armed_count.fetch_add(1, Ordering::AcqRel);
+        drop(routes);
+        let ended = self.route.take_ended();
+        Ok(Armed {
+            table: Arc::clone(&self.table),
+            route: Arc::clone(&self.route),
+            ended,
+            closed: self.table.closed.subscribe(),
+        })
+    }
+
+    /// Aborts this pending route without bumping the Session-wide
+    /// `routes_armed` counter, removing and retiring it.
+    pub(crate) fn abort(mut self) {
+        self.pending = false;
+        self.table.remove(&self.route);
+        self.route.retire();
+    }
+}
+
+impl Drop for PendingArmed {
+    fn drop(&mut self) {
+        if !self.pending {
+            return;
+        }
+        self.pending = false;
+        if let Some(mut routes) = self.table.routes.lock_on_drop() {
+            routes.retain(|armed| !Arc::ptr_eq(armed, &self.route));
+        }
+        self.route.retire();
     }
 }
 

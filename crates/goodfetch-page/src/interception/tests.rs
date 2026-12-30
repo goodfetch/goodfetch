@@ -37,8 +37,12 @@ use crate::page_value::Permit;
 /// page's own slot, or its Session's for a worker.
 pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> PageState {
     PageState {
-        routes: Arc::default(),
+        routes: Arc::new(super::routes::RouteTable::counting(Arc::clone(
+            &session.routes_armed,
+        ))),
         session: Arc::clone(&session.routes),
+        session_routes_armed: Arc::clone(&session.routes_armed),
+        session_pages: Arc::clone(&session.pending),
         own_settings: session.own_settings.clone(),
         failure: failure.unwrap_or_else(|| Arc::clone(&session.failure)),
         session_failure: Arc::clone(&session.failure),
@@ -239,12 +243,13 @@ fn a_replaced_request_ends_its_routes_and_leaves_no_failure_nor_navigation() {
         let env = TestEnv::new();
         let (live, engine) = LiveRun::start(&env).await;
         let arm = |call| {
-            Interception::arm(
+            Interception::arm_pending(
                 Scope::Page(&held),
                 &matcher,
                 &live.client,
                 &RequestId::Number(call),
             )
+            .map(|pending| pending.activate().expect("route activates"))
         };
         let earlier = arm(1).expect("the page holds routes");
         let route = Arc::clone(&held.state.routes.latest_first()[0]);
@@ -592,27 +597,33 @@ fn revoke_routes_for_client_retires_only_matching_connection_routes_across_page_
         let (solver, engine1) = LiveRun::start(&env1).await;
         let (other, engine2) = LiveRun::start(&env2).await;
 
-        let solver_page_route = Interception::arm(
+        let solver_page_route = Interception::arm_pending(
             Scope::Page(&held),
             &matcher,
             &solver.client,
             &RequestId::Number(1),
         )
-        .expect("page route arms");
-        let solver_session_route = Interception::arm(
+        .expect("page route inserts")
+        .activate()
+        .expect("page route activates");
+        let solver_session_route = Interception::arm_pending(
             Scope::Session(&session),
             &matcher,
             &solver.client,
             &RequestId::Number(2),
         )
-        .expect("solver session route arms");
-        let other_session_route = Interception::arm(
+        .expect("solver session route inserts")
+        .activate()
+        .expect("solver session route activates");
+        let other_session_route = Interception::arm_pending(
             Scope::Session(&session),
             &matcher,
             &other.client,
             &RequestId::Number(3),
         )
-        .expect("unrelated session route arms");
+        .expect("unrelated session route inserts")
+        .activate()
+        .expect("unrelated session route activates");
 
         assert!(held.has_routes_for_client(&solver.client));
         assert!(held.has_routes_for_client(&other.client));
@@ -641,6 +652,110 @@ fn revoke_routes_for_client_retires_only_matching_connection_routes_across_page_
             other_ended.as_mut().now_or_never().is_none(),
             "unrelated Connection route must stay live until closed"
         );
+
+        drop(other_ended);
+        drop((solver, other));
+        tokio::join!(engine1, engine2);
+    });
+}
+
+/// Session-wide route generation, audit, revocation across sibling pages, and
+/// Dekker `arm_pending` / `abort` / `activate` semantics (ADR 0033; #4400).
+#[test]
+fn session_wide_route_generation_audit_revocation_and_pending_arm_semantics() {
+    let session = session_side();
+    let p1_id = PageId("page-1".to_owned());
+    let p2_id = PageId("page-2".to_owned());
+    let p1 = hold_page(&p1_id, &session);
+    let p2 = hold_page(&p2_id, &session);
+    let matcher = UrlMatcher::Glob {
+        pattern: "**/*".to_owned(),
+    };
+
+    runtime().block_on(async {
+        let env1 = TestEnv::new();
+        let env2 = TestEnv::new();
+        let (solver, engine1) = LiveRun::start(&env1).await;
+        let (other, engine2) = LiveRun::start(&env2).await;
+
+        assert_eq!(p1.route_generation(), 0);
+        assert_eq!(p2.route_generation(), 0);
+
+        // `arm_pending` + `abort` leaves the Session-wide route epoch untouched.
+        let aborted = Interception::arm_pending(
+            Scope::Page(&p2),
+            &matcher,
+            &other.client,
+            &RequestId::Number(10),
+        )
+        .expect("pending route inserts");
+        assert_eq!(
+            p1.route_generation(),
+            0,
+            "pending route must not bump Session route epoch before activate"
+        );
+        aborted.abort();
+        assert_eq!(p1.route_generation(), 0);
+        assert!(!p1.has_routes_for_client(&other.client));
+
+        // Activating a route on sibling `p2` bumps `p1.route_generation()` and
+        // is visible to `p1.has_routes_for_client` + `p1.revoke_routes_for_client`.
+        let solver_p2 = Interception::arm_pending(
+            Scope::Page(&p2),
+            &matcher,
+            &solver.client,
+            &RequestId::Number(11),
+        )
+        .expect("pending sibling route inserts")
+        .activate()
+        .expect("sibling route activates");
+        assert_eq!(p1.route_generation(), 1);
+        assert_eq!(p2.route_generation(), 1);
+        assert!(p1.has_routes_for_client(&solver.client));
+
+        let other_p2 = Interception::arm_pending(
+            Scope::Page(&p2),
+            &matcher,
+            &other.client,
+            &RequestId::Number(12),
+        )
+        .expect("unrelated sibling route inserts")
+        .activate()
+        .expect("unrelated sibling route activates");
+        assert_eq!(p1.route_generation(), 2);
+
+        // Pending route revoked before `activate()` must fail activation with zero epoch bump.
+        let solver_pending_session = Interception::arm_pending(
+            Scope::Session(&session),
+            &matcher,
+            &solver.client,
+            &RequestId::Number(13),
+        )
+        .expect("pending session route inserts");
+        assert_eq!(p1.route_generation(), 2);
+
+        let revoked = p1.revoke_routes_for_client(&solver.client);
+        assert_eq!(
+            revoked, 2,
+            "must revoke both sibling p2 active route and pending session route"
+        );
+        assert!(
+            solver_pending_session.activate().is_err(),
+            "revoked pending route must refuse activation"
+        );
+        assert_eq!(
+            p1.route_generation(),
+            2,
+            "failed activation after revoke must not bump Session route epoch"
+        );
+        assert!(!p1.has_routes_for_client(&solver.client));
+        assert!(p1.has_routes_for_client(&other.client));
+        assert!(matches!(
+            solver_p2.ended().now_or_never(),
+            Some(Ok(RouteEnded {}))
+        ));
+        let mut other_ended = Box::pin(other_p2.ended());
+        assert!(other_ended.as_mut().now_or_never().is_none());
 
         drop(other_ended);
         drop((solver, other));

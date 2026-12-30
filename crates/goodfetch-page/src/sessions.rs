@@ -1329,6 +1329,12 @@ pub(crate) struct OpenPageInner {
     /// Lock-free monotonic count of caller-supplied JavaScript evaluations
     /// started on any page of this page's Session (ADR 0033; #4400).
     session_js_evaluations: Arc<crate::sync::AtomicU64>,
+    /// Lock-free monotonic count of `page.add_init_script` registrations
+    /// started on any page of this page's Session (ADR 0033; #4400).
+    session_init_scripts: Arc<crate::sync::AtomicU64>,
+    /// Lock-free monotonic count of external CDP drivers attached on any page
+    /// of this page's Session (ADR 0033; #4400).
+    session_external_drivers: Arc<crate::sync::AtomicU64>,
     /// When this page is a popup, decrements its opener's `open_popups` on drop.
     _popup_of: Option<Arc<PopupOfOpener>>,
     /// The `Page.addScriptToEvaluateOnNewDocument` identifier for
@@ -1616,6 +1622,27 @@ impl OpenPage {
     /// evaluations started on any page of this Session (ADR 0033; #4400).
     pub(crate) fn js_evaluation_generation(&self) -> u64 {
         self.session_js_evaluations
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the lock-free monotonic count of `page.add_init_script`
+    /// registrations started on any page of this Session (ADR 0033; #4400).
+    pub(crate) fn init_script_generation(&self) -> u64 {
+        self.session_init_scripts
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records that an external CDP driver (`page.new_cdp_session` or
+    /// `page.lend`) attached on any page of this Session (ADR 0033; #4400).
+    pub(crate) fn record_external_driver(&self) {
+        self.session_external_drivers
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Returns the lock-free monotonic count of external CDP drivers attached
+    /// on any page of this Session (ADR 0033; #4400).
+    pub(crate) fn external_driver_generation(&self) -> u64 {
+        self.session_external_drivers
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -4430,6 +4457,7 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let session = self.pool_session(run_id, pooled, opening, context).await?;
+        self.wait_until_challenge_idle(&session, context).await?;
         Box::pin(self.open_page(
             &session,
             &Map::new(),
@@ -4561,6 +4589,33 @@ impl Sessions {
                     && !page.owner.is_authorized_challenge_solver(client)
             })
             .map(|(_, page)| page)
+    }
+
+    /// Returns an open page of `page_id`'s Session currently running a
+    /// Challenge ladder for which `client` is not the authorized Step 4
+    /// solver, if any (ADR 0033; #4400).
+    pub(crate) fn page_active_challenge_blocker(
+        &self,
+        page_id: &PageId,
+        client: &goodfetch_engine::client::Client,
+    ) -> Option<OpenPage> {
+        let session = self.index.page(page_id)?.session.clone();
+        self.active_challenge_blocker(&session, client)
+    }
+
+    /// Whether `client` is currently authorized as the Step 4 Challenge solver
+    /// on any open page of `session` (ADR 0033; #4400).
+    pub(crate) fn is_authorized_challenge_solver_in_session(
+        &self,
+        session: &SessionId,
+        client: &goodfetch_engine::client::Client,
+    ) -> bool {
+        let Some(open) = self.index.session(session) else {
+            return false;
+        };
+        open.pages
+            .find(|page| page.owner.is_authorized_challenge_solver(client))
+            .is_some()
     }
 
     /// Returns the default Session ID of `run_id`, if already initialized.

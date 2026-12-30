@@ -40,7 +40,6 @@ use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{Answered, CallContext, CallError, Guard};
 use goodfetch_protocol::catalog::{Operation, SettingScope};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::browser_host::{BROWSER_HOST, BrowserHostSetting};
@@ -335,18 +334,6 @@ fn insert_nested(root: &mut Map<String, Value>, key: &str, value: Value) {
             .as_object_mut()
             .expect("invariant: ensured object above");
     }
-}
-
-pub(super) fn cancelled_by_client() -> CallError {
-    CallError::new(
-        &CALL_CANCELLED,
-        "The call was cancelled by its Client.",
-        &CallCancelledDetails {
-            by: CancelledBy::Client,
-            closed: None,
-            person: None,
-        },
-    )
 }
 
 pub(super) fn unreachable_error(message: impl Into<String>) -> CallError {

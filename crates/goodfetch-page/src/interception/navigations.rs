@@ -77,6 +77,15 @@ impl Pending {
         lock(&self.pages).iter().filter_map(Weak::upgrade).collect()
     }
 
+    /// As [`Self::pages`], safe to call from `Drop` without panicking on a
+    /// poisoned lock.
+    pub(super) fn pages_on_drop(&self) -> Vec<Arc<PageState>> {
+        self.pages
+            .lock_on_drop()
+            .map(|pages| pages.iter().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default()
+    }
+
     /// Records a browser handle used to wrap this Session's attached service
     /// and shared workers, pruning entries for browsers that have already been
     /// dropped.

@@ -826,6 +826,14 @@ pub(super) struct HeldPages {
     /// started on any page of this Session, shared with open pages for Step 4
     /// handover checks (ADR 0033; #4400).
     js_evaluations: Arc<crate::sync::AtomicU64>,
+    /// Lock-free monotonic count of `page.add_init_script` registrations
+    /// started on any page of this Session, shared with open pages for Step 4
+    /// handover checks (ADR 0033; #4400).
+    init_scripts: Arc<crate::sync::AtomicU64>,
+    /// Lock-free monotonic count of external CDP drivers (`page.new_cdp_session`
+    /// and `page.lend`) attached on any page of this Session, shared with open
+    /// pages for Step 4 handover checks (ADR 0033; #4400).
+    external_drivers: Arc<crate::sync::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -844,6 +852,8 @@ impl HeldPages {
             login: Arc::default(),
             pages_opened: Arc::new(crate::sync::AtomicU64::new(0)),
             js_evaluations: Arc::new(crate::sync::AtomicU64::new(0)),
+            init_scripts: Arc::new(crate::sync::AtomicU64::new(0)),
+            external_drivers: Arc::new(crate::sync::AtomicU64::new(0)),
         }
     }
 
@@ -857,6 +867,18 @@ impl HeldPages {
     /// evaluations started on any page of this Session (ADR 0033; #4400).
     pub(super) fn js_evaluations_counter(&self) -> Arc<crate::sync::AtomicU64> {
         Arc::clone(&self.js_evaluations)
+    }
+
+    /// Shared lock-free monotonic counter of `page.add_init_script`
+    /// registrations started on any page of this Session (ADR 0033; #4400).
+    pub(super) fn init_scripts_counter(&self) -> Arc<crate::sync::AtomicU64> {
+        Arc::clone(&self.init_scripts)
+    }
+
+    /// Shared lock-free monotonic counter of external CDP drivers attached on
+    /// any page of this Session (ADR 0033; #4400).
+    pub(super) fn external_drivers_counter(&self) -> Arc<crate::sync::AtomicU64> {
+        Arc::clone(&self.external_drivers)
     }
 
     /// Records that a page or popup opened in this Session (ADR 0033; #4400).

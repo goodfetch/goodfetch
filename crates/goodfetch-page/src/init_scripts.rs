@@ -51,9 +51,10 @@ struct Shared {
     /// The page's out-of-process frames attached, each until its target
     /// goes.
     frames: Mutex<Frames>,
-    /// Monotonic count of init-script registrations started on this page,
-    /// used to detect persistent mutators armed during Step 4 (ADR 0033).
-    registrations: AtomicU64,
+    /// Monotonic Session-wide count of init-script registrations started on
+    /// any page of this Session, used to detect persistent mutators armed
+    /// during Step 4 (ADR 0033; #4400).
+    registrations: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -78,8 +79,14 @@ struct Live {
 impl InitScripts {
     /// The init scripts of the page `cdp` reaches, serving the request
     /// whose Page ID `page_id` holds, none yet, added and removed by tasks
-    /// of `run`.
-    pub(crate) fn new(cdp: CdpPage, run: RunIdentity, page_id: watch::Receiver<PageId>) -> Self {
+    /// of `run`, recording every started registration on the shared
+    /// Session-wide `registrations` counter (ADR 0033; #4400).
+    pub(crate) fn new_with_counter(
+        cdp: CdpPage,
+        run: RunIdentity,
+        page_id: watch::Receiver<PageId>,
+        registrations: Arc<AtomicU64>,
+    ) -> Self {
         let state_owner = run.owner().state_owner();
         Self {
             shared: Arc::new(Shared {
@@ -88,7 +95,7 @@ impl InitScripts {
                 pending: watch::Sender::new(0),
                 page_id,
                 frames: Mutex::owned(Frames::default(), state_owner),
-                registrations: AtomicU64::new(0),
+                registrations,
             }),
         }
     }
@@ -137,11 +144,6 @@ impl InitScripts {
         })
     }
 
-    /// Monotonic count of init-script registrations ever started on this page.
-    pub(crate) fn registration_generation(&self) -> u64 {
-        self.shared.registrations.load(Ordering::Relaxed)
-    }
-
     /// Registers the script `source` for the request `page_id`, `pending`
     /// until it is: on a task of the Run's, so a call dropped meanwhile
     /// never leaves the script registered, as its registration, answered
@@ -162,7 +164,7 @@ impl InitScripts {
         pending: Pending,
         page_id: &PageId,
     ) -> impl Future<Output = Result<Registered, CallError>> + Send + use<> {
-        self.shared.registrations.fetch_add(1, Ordering::Relaxed);
+        self.shared.registrations.fetch_add(1, Ordering::AcqRel);
         let (answer, answered) = oneshot::channel::<Result<Registered, CallError>>();
         let (scripts, page_id) = (self.clone(), page_id.clone());
         let stopping = self.shared.run.owner().child_token();

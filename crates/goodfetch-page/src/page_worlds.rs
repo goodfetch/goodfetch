@@ -22,6 +22,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::sync::Mutex;
 
@@ -53,6 +54,12 @@ pub(crate) struct OopifEntry {
     pub(crate) target: String,
 }
 
+#[derive(Debug)]
+struct RegisteredOopif {
+    entry: OopifEntry,
+    gone: CancellationToken,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Monotonic counter supplying distinct generation tokens per frame entry.
@@ -60,7 +67,7 @@ struct State {
     /// Kept worlds keyed by `session_id -> frame_id`.
     sessions: BTreeMap<String, BTreeMap<String, FrameWorld>>,
     /// Active out-of-process iframe targets keyed by their `session_id`.
-    oopifs: BTreeMap<String, OopifEntry>,
+    oopifs: BTreeMap<String, RegisteredOopif>,
 }
 
 #[derive(Debug)]
@@ -425,29 +432,72 @@ impl State {
         }
     }
 
-    fn register_oopif(&mut self, session: String, parent: String, target: String) {
+    fn register_oopif(
+        &mut self,
+        session: String,
+        parent: String,
+        target: String,
+        gone: CancellationToken,
+    ) {
+        if gone.is_cancelled() {
+            return;
+        }
         self.oopifs.insert(
             session.clone(),
-            OopifEntry {
-                session,
-                parent,
-                target,
+            RegisteredOopif {
+                entry: OopifEntry {
+                    session,
+                    parent,
+                    target,
+                },
+                gone,
             },
         );
     }
 
-    fn oopifs(&self) -> Vec<OopifEntry> {
-        self.oopifs.values().cloned().collect()
+    fn oopifs(&mut self) -> (Vec<OopifEntry>, Vec<GuardWaitTx>) {
+        let cancelled: Vec<String> = self
+            .oopifs
+            .iter()
+            .filter(|(_, oopif)| oopif.gone.is_cancelled())
+            .map(|(session, _)| session.clone())
+            .collect();
+        let mut waiters = Vec::new();
+        for session in cancelled {
+            waiters.extend(self.detach_session(&session));
+        }
+        let entries = self
+            .oopifs
+            .values()
+            .map(|oopif| oopif.entry.clone())
+            .collect();
+        (entries, waiters)
     }
 
     fn detach_session(&mut self, session: &str) -> Vec<GuardWaitTx> {
-        self.oopifs.remove(session);
-        self.sessions
-            .remove(session)
-            .into_iter()
-            .flat_map(BTreeMap::into_values)
-            .filter_map(|mut entry| entry.guard.in_flight.take().map(|(tx, _)| tx))
-            .collect()
+        let mut worklist = vec![session.to_owned()];
+        let mut waiters = Vec::new();
+        while let Some(current) = worklist.pop() {
+            self.oopifs.remove(&current);
+            if let Some(frames) = self.sessions.remove(&current) {
+                for mut entry in frames.into_values() {
+                    if let Some((tx, _)) = entry.guard.in_flight.take() {
+                        waiters.push(tx);
+                    }
+                }
+            }
+            let children: Vec<String> = self
+                .oopifs
+                .iter()
+                .filter(|(_, oopif)| oopif.entry.parent == current)
+                .map(|(child_session, _)| child_session.clone())
+                .collect();
+            for child_session in children {
+                self.oopifs.remove(&child_session);
+                worklist.push(child_session);
+            }
+        }
+        waiters
     }
 
     fn drop_frame(&mut self, session: &str, frame: &str) -> Option<GuardWaitTx> {
@@ -764,14 +814,28 @@ impl PageWorlds {
         self.drop_frame(session, frame);
     }
 
-    /// Records an attached out-of-process iframe target on this page.
-    pub(crate) fn register_oopif(&self, session: String, parent: String, target: String) {
-        self.state.lock().register_oopif(session, parent, target);
+    /// Records an attached out-of-process iframe target on this page unless
+    /// `gone` is already cancelled.
+    pub(crate) fn register_oopif(
+        &self,
+        session: String,
+        parent: String,
+        target: String,
+        gone: CancellationToken,
+    ) {
+        self.state
+            .lock()
+            .register_oopif(session, parent, target, gone);
     }
 
-    /// Snapshot of currently attached out-of-process iframe targets on this page.
+    /// Snapshot of currently live out-of-process iframe targets on this page,
+    /// pruning and cascading any entry whose `gone` token has been cancelled.
     pub(crate) fn oopifs(&self) -> Vec<OopifEntry> {
-        self.state.lock().oopifs()
+        let (entries, waiters) = self.state.lock().oopifs();
+        for tx in waiters {
+            let _ = tx.send(GuardWaitState::Retry);
+        }
+        entries
     }
 
     /// Drops all worlds kept on `session` after `Target.detachedFromTarget`.
@@ -1311,11 +1375,13 @@ mod tests {
             "oopif-1".to_owned(),
             "page-1".to_owned(),
             "target-1".to_owned(),
+            tokio_util::sync::CancellationToken::new(),
         );
         worlds.register_oopif(
             "oopif-2".to_owned(),
             "page-1".to_owned(),
             "target-2".to_owned(),
+            tokio_util::sync::CancellationToken::new(),
         );
         assert_eq!(
             worlds.oopifs(),
@@ -1377,5 +1443,163 @@ mod tests {
                 target: "target-2".to_owned(),
             }]
         );
+    }
+
+    /// Detaching a parent OOPIF cascades removal of nested child and
+    /// grandchild OOPIFs plus their cached worlds and in-flight guard waiters,
+    /// `register_oopif` ignores already-cancelled tokens, and `oopifs()`
+    /// prunes + cascades entries whose `gone` token cancelled (ADR 0033; #4400).
+    #[test]
+    fn parent_oopif_detach_cascades_descendants_and_prunes_cancelled_tokens() {
+        use tokio_util::sync::CancellationToken;
+
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let worlds = PageWorlds::for_page("page-1");
+            let parent_tok = CancellationToken::new();
+            let child_tok = parent_tok.child_token();
+            let grandchild_tok = child_tok.child_token();
+            let sibling_tok = CancellationToken::new();
+
+            worlds.register_oopif(
+                "oopif-parent".to_owned(),
+                "page-1".to_owned(),
+                "t-parent".to_owned(),
+                parent_tok.clone(),
+            );
+            worlds.register_oopif(
+                "oopif-child".to_owned(),
+                "oopif-parent".to_owned(),
+                "t-child".to_owned(),
+                child_tok,
+            );
+            worlds.register_oopif(
+                "oopif-grandchild".to_owned(),
+                "oopif-child".to_owned(),
+                "t-grandchild".to_owned(),
+                grandchild_tok,
+            );
+            worlds.register_oopif(
+                "oopif-sibling".to_owned(),
+                "page-1".to_owned(),
+                "t-sibling".to_owned(),
+                sibling_tok,
+            );
+
+            // Already-cancelled `gone` token is rejected at registration time.
+            let already_cancelled = CancellationToken::new();
+            already_cancelled.cancel();
+            worlds.register_oopif(
+                "oopif-dead".to_owned(),
+                "page-1".to_owned(),
+                "t-dead".to_owned(),
+                already_cancelled,
+            );
+            assert!(
+                worlds.oopifs().iter().all(|e| e.session != "oopif-dead"),
+                "cancelled token must not register in PageWorlds::oopifs"
+            );
+
+            // Populate cached worlds on child & grandchild, plus an in-flight waiter on grandchild.
+            let (_, _, child_gen) = worlds.guard_bundle("oopif-child", "f-child");
+            assert!(!worlds.keep_guard_bundle_for_context(
+                "oopif-child",
+                "f-child",
+                11,
+                Arc::from("child-b"),
+                child_gen,
+            ));
+            let (started_tx, started_rx) = tokio::sync::watch::channel(false);
+            let (release_tx, release_rx) = oneshot::channel::<i64>();
+            let mut release_rx = Some(release_rx);
+            let creator = {
+                let worlds = worlds.clone();
+                async move {
+                    let _ = worlds
+                        .get_or_create_guard("oopif-grandchild", "f-grand", || {
+                            let rx = release_rx.take().expect("once");
+                            let _ = started_tx.send(true);
+                            async move { rx.await.map_err(|_| ()) }
+                        })
+                        .await;
+                }
+            };
+            let waiter = {
+                let worlds = worlds.clone();
+                let mut started_rx = started_rx.clone();
+                async move {
+                    let _ = started_rx.wait_for(|started| *started).await;
+                    worlds
+                        .get_or_create_guard("oopif-grandchild", "f-grand", || async {
+                            Ok::<i64, ()>(42)
+                        })
+                        .await
+                }
+            };
+            let driver = {
+                let worlds = worlds.clone();
+                let mut started_rx = started_rx;
+                async move {
+                    let _ = started_rx.wait_for(|started| *started).await;
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                    // Detaching `oopif-parent` must cascade removal of child & grandchild OOPIFs,
+                    // drop their cached worlds, wake the grandchild's waiter, and leave sibling intact.
+                    worlds.session_detached("oopif-parent");
+                    let _ = release_tx.send(99);
+                }
+            };
+            let ((), waiter_res, ()) = tokio::join!(creator, waiter, driver);
+            assert_eq!(
+                worlds.oopifs(),
+                vec![OopifEntry {
+                    session: "oopif-sibling".to_owned(),
+                    parent: "page-1".to_owned(),
+                    target: "t-sibling".to_owned(),
+                }]
+            );
+            assert_eq!(worlds.guard_bundle("oopif-child", "f-child").0, None);
+            assert_eq!(
+                waiter_res,
+                Ok((42, false)),
+                "cascaded detach must wake grandchild GuardWaiter"
+            );
+
+            // `oopifs()` must also lazily prune + cascade any entry whose `gone` token
+            // was cancelled without an explicit `session_detached` call.
+            let lazy_parent_tok = CancellationToken::new();
+            let lazy_child_tok = CancellationToken::new();
+            worlds.register_oopif(
+                "oopif-lazy-parent".to_owned(),
+                "page-1".to_owned(),
+                "t-lazy-parent".to_owned(),
+                lazy_parent_tok.clone(),
+            );
+            worlds.register_oopif(
+                "oopif-lazy-child".to_owned(),
+                "oopif-lazy-parent".to_owned(),
+                "t-lazy-child".to_owned(),
+                lazy_child_tok,
+            );
+            let (_, _, lazy_gen) = worlds.guard_bundle("oopif-lazy-child", "f-lazy");
+            assert!(!worlds.keep_guard_bundle_for_context(
+                "oopif-lazy-child",
+                "f-lazy",
+                22,
+                Arc::from("lazy-b"),
+                lazy_gen,
+            ));
+
+            lazy_parent_tok.cancel();
+            assert_eq!(
+                worlds.oopifs(),
+                vec![OopifEntry {
+                    session: "oopif-sibling".to_owned(),
+                    parent: "page-1".to_owned(),
+                    target: "t-sibling".to_owned(),
+                }]
+            );
+            assert_eq!(worlds.guard_bundle("oopif-lazy-child", "f-lazy").0, None);
+        });
     }
 }

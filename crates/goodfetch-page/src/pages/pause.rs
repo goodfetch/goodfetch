@@ -527,15 +527,21 @@ impl Pages {
     ) -> Result<HumanPauseResult, CallError> {
         loop {
             let page = self.sessions.page(&params.page_id).await?;
-            if !page.owner.is_challenge_active() {
-                break;
-            }
-            if page.owner.is_authorized_challenge_solver(context.client()) {
+            if self
+                .sessions
+                .is_authorized_challenge_solver_in_session(&page.session, context.client())
+            {
                 return Err(CallError::protocol(
                     ProtocolFailure::InvalidRequest,
                     "cannot call `page.pause` while acting as the Step 4 Challenge solver; return `needs_human: true` so the engine verifies page identity before opening a Human pause",
                 ));
             }
+            let Some(blocking) = self
+                .sessions
+                .active_challenge_blocker(&page.session, context.client())
+            else {
+                break;
+            };
             page.life
                 .call(PageEvent::Read, async {
                     super::check_lease(&page, PAGE_PAUSE.name)
@@ -543,7 +549,10 @@ impl Pages {
                 .await?;
             tokio::select! {
                 biased;
-                () = page.owner.wait_until_challenge_idle() => {}
+                () = context.cancelled() => {
+                    return Err(crate::errors::cancelled_by_client());
+                }
+                () = blocking.owner.wait_until_challenge_idle() => {}
                 () = page.life.terminal() => {}
             }
         }

@@ -433,7 +433,7 @@ impl Pages {
         )?;
         tokio::select! {
             biased;
-            () = context.cancelled() => Err(crate::browser_host::cancelled_by_client()),
+            () = context.cancelled() => Err(crate::errors::cancelled_by_client()),
             ended = page.life.wait_ended() => Err(ended),
             opened = self.open_lend(params, &page, context) => opened,
         }
@@ -498,6 +498,7 @@ impl Pages {
         // caller disappears during the write or the audit, before publication.
         let unpublished = lend_shutdown.clone().drop_guard();
         let restore_cancel = CancellationToken::new();
+        page.record_external_driver();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
             endpoint,

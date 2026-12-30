@@ -34,6 +34,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::errors::cancelled_by_client;
 use crate::sessions::lifecycle::SessionState;
 use crate::sync::{AtomicU64, Mutex as StdMutex, Ordering};
 
@@ -44,10 +45,7 @@ use super::offline::{
 };
 use super::personal::{AcceptedPersonalHost, PersonalWaiterGuard};
 use super::reader::{LinkReader, spawn_writer};
-use super::{
-    CALLER, EVENT_CREDITS, OUTGOING_CAPACITY, RemoteSessions, cancelled_by_client,
-    unreachable_error,
-};
+use super::{CALLER, EVENT_CREDITS, OUTGOING_CAPACITY, RemoteSessions, unreachable_error};
 
 /// One active JSON-RPC link from the engine to a Browser host process.
 pub(crate) struct BrowserHostLink {

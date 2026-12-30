@@ -33,8 +33,8 @@ use crate::dialogs::Armed as ArmedDialog;
 use crate::hiding::Hidden;
 use crate::init_scripts::{Pending as PendingInitScript, Registered as RegisteredInitScript};
 use crate::interception::{
-    AppliedScriptlets, Armed as ArmedRoute, Cosmetic, DiscoveryArmed, DiscoveryCapture,
-    EngineRequests, FilesAllowed, Interception, Lists, ListsOff, OwnFetchSent, Scope,
+    AppliedScriptlets, Cosmetic, DiscoveryArmed, DiscoveryCapture, EngineRequests, FilesAllowed,
+    Interception, Lists, ListsOff, OwnFetchSent, PendingArmed as PendingArmedRoute, Scope,
     WallRefetchGuard,
 };
 use crate::page_events::{
@@ -77,19 +77,26 @@ impl PageOwner {
         self.parts.request.events.listen(event, for_model)
     }
 
-    /// Arms a page-scoped `page.route` handler synchronously on call arrival.
-    pub(crate) fn arm_route(
+    /// Inserts a pending (`ready = false`) page-scoped `page.route` handler
+    /// synchronously for Dekker post-insert challenge-gate rechecking before
+    /// activation (ADR 0033; #4400).
+    pub(crate) fn arm_route_pending(
         &self,
         matcher: &UrlMatcher,
         client: &Client,
         call: &RequestId,
-    ) -> Result<ArmedRoute, CallError> {
-        Interception::arm(
+    ) -> Result<PendingArmedRoute, CallError> {
+        Interception::arm_pending(
             Scope::Page(&self.parts.request.interception),
             matcher,
             client,
             call,
         )
+    }
+
+    /// Marks this Page as wanting CDP `Fetch` synchronously when a route activates.
+    pub(crate) fn want_fetch(&self) {
+        self.parts.request.interception.want_fetch();
     }
 
     /// Arms a `page.on_dialog` handler synchronously on call arrival.
@@ -119,12 +126,6 @@ impl PageOwner {
             .request
             .init_scripts
             .register(source, pending, page_id)
-    }
-
-    /// Returns the monotonic count of `page.add_init_script` registrations
-    /// started on this Page.
-    pub(crate) fn init_script_generation(&self) -> u64 {
-        self.parts.request.init_scripts.registration_generation()
     }
 
     /// Returns a wait until no init script is in flight, or `None` when settled.

@@ -43,7 +43,12 @@ pub(crate) fn parts_with_walls(
         page_id: Arc::clone(page_id),
         events,
         dialogs: dialogs.start(page_id.subscribe(), CdpPage::of(driver), run),
-        init_scripts: InitScripts::new(CdpPage::of(driver), run.clone(), page_id.subscribe()),
+        init_scripts: InitScripts::new_with_counter(
+            CdpPage::of(driver),
+            run.clone(),
+            page_id.subscribe(),
+            Arc::new(crate::sync::AtomicU64::new(0)),
+        ),
         interception,
         tasks: run.clone(),
     }
@@ -728,14 +733,16 @@ fn domain_operations_arm_synchronously_and_expose_routed_watch() {
             // Synchronous call-arrival arming (no `.await` before registration).
             let _listening = owner.listen_event(PageEventName::Request, false);
             let _route = owner
-                .arm_route(
+                .arm_route_pending(
                     &UrlMatcher::Glob {
                         pattern: "https://example.test/*".to_owned(),
                     },
                     &live.client,
                     &RequestId::Number(1),
                 )
-                .expect("route arms synchronously");
+                .expect("route inserts synchronously")
+                .activate()
+                .expect("route activates synchronously");
             let _dialog = owner
                 .arm_dialog(&live.client, &RequestId::Number(2))
                 .expect("dialog handler arms synchronously");
@@ -913,22 +920,28 @@ fn dropping_challenge_solver_guard_revokes_solver_page_and_session_routes_only()
             let revoked = solver_guard.revoked_routes_counter();
 
             let solver_page_route = owner
-                .arm_route(&matcher, &solver.client, &RequestId::Number(1))
-                .expect("solver page route arms");
-            let solver_session_route = Interception::arm(
+                .arm_route_pending(&matcher, &solver.client, &RequestId::Number(1))
+                .expect("solver page route inserts")
+                .activate()
+                .expect("solver page route activates");
+            let solver_session_route = Interception::arm_pending(
                 Scope::Session(&session_interception),
                 &matcher,
                 &solver.client,
                 &RequestId::Number(2),
             )
-            .expect("solver session route arms");
-            let other_session_route = Interception::arm(
+            .expect("solver session route inserts")
+            .activate()
+            .expect("solver session route activates");
+            let other_session_route = Interception::arm_pending(
                 Scope::Session(&session_interception),
                 &matcher,
                 &other.client,
                 &RequestId::Number(3),
             )
-            .expect("unrelated session route arms");
+            .expect("unrelated session route inserts")
+            .activate()
+            .expect("unrelated session route activates");
 
             assert!(owner.has_routes_for_client(&solver.client));
             assert!(owner.has_routes_for_client(&other.client));
@@ -950,6 +963,115 @@ fn dropping_challenge_solver_guard_revokes_solver_page_and_session_routes_only()
             let mut other_ended = Box::pin(other_session_route.ended());
             assert!(other_ended.as_mut().now_or_never().is_none());
             drop(other_ended);
+
+            session.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = body => {}
+            () = &mut engine1 => panic!("engine1 ended before test"),
+            () = &mut engine2 => panic!("engine2 ended before test"),
+            () = &mut connection => panic!("connection ended before test"),
+        }
+        drop(solver);
+        drop(other);
+        drop((driver, played));
+        tokio::join!(engine1, engine2, connection);
+    });
+}
+
+/// Dekker `arm_route_pending` racing `ChallengeSolverGuard::drop`:
+/// - `A1 < D2`: a solver pending route inserted before `solver_scope` drops is
+///   removed and retired by `Drop` (`revoked_routes == 1`) and `activate()`
+///   fails with zero epoch bump;
+/// - `D1 < D2 < A1 < A2`: a post-drop pending route sees `!is_authorized_solver`
+///   during active challenge, aborts cleanly with zero epoch bump, and never
+///   activates;
+/// - an unrelated client's aborted pending route leaves `route_generation()`
+///   unchanged (zero spurious epoch bump) (ADR 0033; #4400).
+#[test]
+fn arm_route_pending_racing_challenge_solver_guard_drop_never_activates_post_drop_route() {
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use goodfetch_protocol::page::route::UrlMatcher;
+
+    let page_id = PageId("page-dekker-route-race".to_owned());
+
+    runtime().block_on(async {
+        let env1 = TestEnv::new();
+        let env2 = TestEnv::new();
+        let (solver, mut engine1): (LiveRun, Served) = LiveRun::start(&env1).await;
+        let (other, mut engine2): (LiveRun, Served) = LiveRun::start(&env2).await;
+        let (driver, played, mut connection) = played_page();
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let session_interception = session_side();
+        let start = parts(
+            (&cell, &driver, &solver),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &solver),
+                hold_serving(&cell.subscribe(), &session_interception),
+            ),
+        );
+
+        let body = async {
+            let session = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session, session.child()),
+                &tracing::Span::none(),
+                (start, GestureOrder::new().0),
+                page_closed(&page_id),
+                &Metrics::default(),
+            );
+            let matcher = UrlMatcher::Glob {
+                pattern: "**/*".to_owned(),
+            };
+            let _ladder_guard = owner.enter_challenge().expect("challenge enters");
+            let solver_guard = owner.authorize_challenge_solver(solver.client.clone());
+            let revoked = solver_guard.revoked_routes_counter();
+            let epoch0 = owner.route_generation();
+
+            // Case A (A1 < D2): solver inserts pending route before guard drop.
+            let pending_pre = owner
+                .arm_route_pending(&matcher, &solver.client, &RequestId::Number(1))
+                .expect("pre-drop pending route inserts");
+            assert_eq!(owner.route_generation(), epoch0);
+
+            drop(solver_guard);
+
+            assert!(!owner.is_authorized_challenge_solver(&solver.client));
+            assert!(owner.is_challenge_active());
+            assert_eq!(revoked.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert!(
+                pending_pre.activate().is_err(),
+                "pre-drop pending route revoked by guard drop must fail activate()"
+            );
+            assert_eq!(owner.route_generation(), epoch0);
+            assert!(!owner.has_routes_for_client(&solver.client));
+
+            // Case B (D1 < D2 < A1 < A2): post-drop route sees blocker on recheck and aborts.
+            let pending_post = owner
+                .arm_route_pending(&matcher, &solver.client, &RequestId::Number(2))
+                .expect("post-drop pending route inserts");
+            assert!(
+                owner.is_challenge_active()
+                    && !owner.is_authorized_challenge_solver(&solver.client),
+                "post-insert Dekker recheck must observe cleared solver authorization"
+            );
+            pending_post.abort();
+            assert_eq!(owner.route_generation(), epoch0);
+            assert!(!owner.has_routes_for_client(&solver.client));
+
+            // Unrelated client aborting on recheck leaves epoch untouched.
+            let pending_other = owner
+                .arm_route_pending(&matcher, &other.client, &RequestId::Number(3))
+                .expect("unrelated pending route inserts");
+            assert!(
+                owner.is_challenge_active() && !owner.is_authorized_challenge_solver(&other.client)
+            );
+            pending_other.abort();
+            assert_eq!(owner.route_generation(), epoch0);
+            assert!(!owner.has_routes_for_client(&other.client));
 
             session.stop().await;
         };

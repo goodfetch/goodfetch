@@ -277,8 +277,12 @@ fn page_context_with_options(
         work: goodfetch_counted_work::CountedWork::default(),
     };
     let state = Arc::new(PageState {
-        routes: Arc::default(),
+        routes: Arc::new(crate::interception::routes::RouteTable::counting(
+            Arc::clone(&session.routes_armed),
+        )),
         session: Arc::clone(&session.routes),
+        session_routes_armed: Arc::clone(&session.routes_armed),
+        session_pages: Arc::clone(&session.pending),
         own_settings: session.own_settings.clone(),
         failure: LeftFailure::default(),
         session_failure: Arc::clone(&session.failure),
@@ -1340,6 +1344,8 @@ fn clean_non_fetch_state(
     Arc::new(PageState {
         routes: Arc::default(),
         session: Arc::clone(&context.state.session),
+        session_routes_armed: Arc::clone(&context.state.session_routes_armed),
+        session_pages: Arc::clone(&context.state.session_pages),
         own_settings: context.state.own_settings.clone(),
         failure: LeftFailure::default(),
         session_failure: Arc::clone(&context.state.session_failure),
@@ -1792,11 +1798,13 @@ fn arm_favicon_route(
         .expect("invariant: valid glob pattern");
     ctx.state
         .routes
-        .arm(crate::interception::routes::Route::new(
+        .arm_pending(crate::interception::routes::Route::new(
             pattern,
             client,
             goodfetch_protocol::jsonrpc::RequestId::Number(1),
         ))
+        .activate()
+        .expect("invariant: route activates")
 }
 
 async fn assert_non_default_favicons_continue(
@@ -4104,6 +4112,8 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
         let page_state = Arc::new(PageState {
             routes: Arc::default(),
             session: Arc::clone(&base_ctx.state.session),
+            session_routes_armed: Arc::clone(&base_ctx.state.session_routes_armed),
+            session_pages: Arc::clone(&base_ctx.state.session_pages),
             own_settings: base_ctx.state.own_settings.clone(),
             failure: LeftFailure::default(),
             session_failure: Arc::clone(&base_ctx.state.session_failure),
@@ -4377,6 +4387,8 @@ fn build_sw_carried_fixture(
     let page_state = Arc::new(PageState {
         routes: Arc::default(),
         session: Arc::clone(&base_ctx.state.session),
+        session_routes_armed: Arc::clone(&base_ctx.state.session_routes_armed),
+        session_pages: Arc::clone(&base_ctx.state.session_pages),
         own_settings: base_ctx.state.own_settings.clone(),
         failure: LeftFailure::default(),
         session_failure: Arc::clone(&base_ctx.state.session_failure),
@@ -6482,6 +6494,175 @@ fn serve_paths_write_observation_before_fulfill_and_abort_or_fail_resets_live() 
             peek_observation(&replay_state, "n-rec-2"),
             NavigationObservation::Unknown
         );
+
+        (h, ())
+    });
+}
+
+/// Retiring a route cancels its in-flight `route.handle` slot immediately:
+/// - in `Stage::Unanswered`, the pipeline falls back and continues the real
+///   request while a late `route.fulfill` gets `route_already_handled`;
+/// - in `Stage::Fetched`, the pipeline delivers the real fetched response
+///   while a late `route.fulfill` gets `route_already_handled` (ADR 0033; #4400).
+#[test]
+fn route_retire_cancels_inflight_route_handle_for_unanswered_and_fetched() {
+    use goodfetch_protocol::page::route::ROUTE_ALREADY_HANDLED;
+
+    with_harness(Map::new(), false, false, |mut h| async move {
+        let pattern =
+            crate::url_pattern::UrlPattern::glob("**/*").expect("invariant: valid glob pattern");
+
+        // 1. Stage::Unanswered: retiring mid-wait falls back to origin immediately.
+        let armed_unanswered = h
+            .context
+            .state
+            .routes
+            .arm_pending(crate::interception::routes::Route::new(
+                pattern.clone(),
+                h.live.client.clone(),
+                goodfetch_protocol::jsonrpc::RequestId::Number(101),
+            ))
+            .activate()
+            .expect("unanswered route activates");
+        let paused_unanswered = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_subresource_params(
+                "req-retire-unanswered",
+                "net-retire-unanswered",
+                "https://site.test/unanswered",
+                "Other",
+            ),
+        )
+        .await;
+        let route_id_unanswered = {
+            let mut route_id_slot = None;
+            let ((), ()) = tokio::join!(h.context.intercept(paused_unanswered), async {
+                let asked = h
+                    .live
+                    .asked
+                    .recv()
+                    .await
+                    .expect("armed route receives route.handle");
+                assert_eq!(asked["method"], "route.handle");
+                let rid = RouteId(
+                    asked["params"]["route_id"]
+                        .as_str()
+                        .expect("route_id present")
+                        .to_owned(),
+                );
+                // Retire route while handler has NOT replied yet.
+                assert_eq!(
+                    h.context.state.routes.revoke_client_routes(&h.live.client),
+                    1
+                );
+                ack_command(&mut h.played, "Fetch.continueRequest").await;
+                route_id_slot = Some(rid);
+            });
+            route_id_slot.expect("route_id captured")
+        };
+        let late_unanswered = match h
+            .context
+            .answers
+            .deliver(&route_id_unanswered, empty_ok_fulfill())
+        {
+            Ok(fut) => fut.await,
+            Err(err) => Err(err),
+        };
+        assert_eq!(
+            late_unanswered.unwrap_err().code(),
+            ROUTE_ALREADY_HANDLED.name,
+            "late route.fulfill after unanswered retire must fail with route_already_handled"
+        );
+        drop(armed_unanswered);
+
+        // 2. Stage::Fetched: retiring after `route.fetch` delivers the real fetched response.
+        let armed_fetched = h
+            .context
+            .state
+            .routes
+            .arm_pending(crate::interception::routes::Route::new(
+                pattern,
+                h.live.client.clone(),
+                goodfetch_protocol::jsonrpc::RequestId::Number(102),
+            ))
+            .activate()
+            .expect("fetched route activates");
+        let paused_fetched = send_paused(
+            &h.cdp,
+            &mut h.played,
+            paused_subresource_params(
+                "req-retire-fetched",
+                "net-retire-fetched",
+                "https://site.test/fetched",
+                "Other",
+            ),
+        )
+        .await;
+        let route_id_fetched = {
+            let mut route_id_slot = None;
+            let ((), ()) = tokio::join!(h.context.intercept(paused_fetched), async {
+                let asked = h
+                    .live
+                    .asked
+                    .recv()
+                    .await
+                    .expect("armed route receives route.handle");
+                assert_eq!(asked["method"], "route.handle");
+                let rid = RouteId(
+                    asked["params"]["route_id"]
+                        .as_str()
+                        .expect("route_id present")
+                        .to_owned(),
+                );
+                let fetch_deliver = h
+                    .context
+                    .answers
+                    .deliver(&rid, Answer::Fetch(Overrides::default()))
+                    .expect("slot accepts route.fetch");
+                let (fetched_reply, ()) = tokio::join!(
+                    fetch_deliver,
+                    drive_route_fetch_cdp(
+                        &h.cdp,
+                        &mut h.played,
+                        &h.context,
+                        "req-retire-fetched",
+                        "net-retire-fetched",
+                        "https://site.test/fetched",
+                    ),
+                );
+                assert!(
+                    fetched_reply.is_ok(),
+                    "route.fetch must receive real response: {fetched_reply:?}"
+                );
+                // Now retire route BEFORE handler sends spoofed route.fulfill.
+                assert_eq!(
+                    h.context.state.routes.revoke_client_routes(&h.live.client),
+                    1
+                );
+                // Pipeline settles Stage::Fetched by delivering the real fetched response.
+                let fulfill = h.played.command().await;
+                assert_eq!(fulfill["method"], "Fetch.fulfillRequest");
+                assert_eq!(fulfill["params"]["responseCode"], json!(200));
+                assert!(h.played.send(&[answer(&fulfill, json!({}))]).await);
+                route_id_slot = Some(rid);
+            });
+            route_id_slot.expect("route_id captured")
+        };
+        let late_fetched = match h
+            .context
+            .answers
+            .deliver(&route_id_fetched, empty_ok_fulfill())
+        {
+            Ok(fut) => fut.await,
+            Err(err) => Err(err),
+        };
+        assert_eq!(
+            late_fetched.unwrap_err().code(),
+            ROUTE_ALREADY_HANDLED.name,
+            "late route.fulfill after fetched retire must fail with route_already_handled"
+        );
+        drop(armed_fetched);
 
         (h, ())
     });

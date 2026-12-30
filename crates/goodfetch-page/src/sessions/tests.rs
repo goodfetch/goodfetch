@@ -7975,7 +7975,8 @@ async fn challenge_idle_and_session_js_eval(
     let page2 = sessions.page_raw(&p2.page_id).expect("page2 open");
     let page3 = sessions.page_raw(&p3.page_id).expect("page3 open");
 
-    // Blocker 2: Session-wide `js_evaluations` shared across sibling pages of one Session.
+    // Blocker 2: All 5 Session-wide mutator epochs shared across sibling pages of one Session
+    // (and isolated from Session 2).
     assert_eq!(page1.js_evaluation_generation(), 0);
     assert_eq!(page2.js_evaluation_generation(), 0);
     assert_eq!(page3.js_evaluation_generation(), 0);
@@ -7984,15 +7985,82 @@ async fn challenge_idle_and_session_js_eval(
     let p2_after_p2 = page2.js_evaluation_generation();
     let p3_after_p2 = page3.js_evaluation_generation();
 
-    // Blocker 3(b): `wait_until_challenge_idle` parks non-solver callers until
-    // the Challenge ladder finishes while letting the authorized solver pass.
+    // Session-wide `init_scripts` epoch: starting registration on P2 bumps P1, not P3.
+    let p1_init_before = page1.init_script_generation();
+    let p3_init_before = page3.init_script_generation();
+    let pending_init = page2.owner.begin_init_script();
+    let reg_fut =
+        page2
+            .owner
+            .register_init_script("() => {}".to_owned(), pending_init, &p2.page_id);
+    assert_eq!(page1.init_script_generation(), p1_init_before + 1);
+    assert_eq!(page2.init_script_generation(), p1_init_before + 1);
+    assert_eq!(page3.init_script_generation(), p3_init_before);
+    drop(reg_fut);
+
+    // Session-wide `routes` epoch: activating route on P2 bumps P1, not P3.
+    let p1_routes_before = page1.owner.route_generation();
+    let p3_routes_before = page3.owner.route_generation();
+    let p2_route = page2
+        .owner
+        .arm_route_pending(
+            &goodfetch_protocol::page::route::UrlMatcher::Glob {
+                pattern: "**/*".to_owned(),
+            },
+            context.client(),
+            &goodfetch_protocol::jsonrpc::RequestId::Number(77),
+        )
+        .expect("p2 pending route inserts")
+        .activate()
+        .expect("p2 route activates");
+    assert_eq!(page1.owner.route_generation(), p1_routes_before + 1);
+    assert_eq!(page2.owner.route_generation(), p1_routes_before + 1);
+    assert_eq!(page3.owner.route_generation(), p3_routes_before);
+    assert!(page1.owner.has_routes_for_client(context.client()));
+    drop(p2_route);
+
+    // Session-wide `external_drivers` epoch: recording on P2 bumps P1, not P3.
+    let p1_ext_before = page1.external_driver_generation();
+    let p3_ext_before = page3.external_driver_generation();
+    page2.record_external_driver();
+    assert_eq!(page1.external_driver_generation(), p1_ext_before + 1);
+    assert_eq!(page2.external_driver_generation(), p1_ext_before + 1);
+    assert_eq!(page3.external_driver_generation(), p3_ext_before);
+
+    // Session-wide `session_pages` epoch already reflects both P1 and P2 in Session 1.
+    assert!(page1.session_pages_generation() >= 2);
+    assert_eq!(
+        page1.session_pages_generation(),
+        page2.session_pages_generation()
+    );
+    assert_eq!(page3.session_pages_generation(), 1);
+
+    // Blocker 3(b): `wait_until_challenge_idle`, `page_active_challenge_blocker`,
+    // `is_authorized_challenge_solver_in_session`, and `new_pool_page` gating.
     let ladder_guard = page1.owner.enter_challenge().expect("challenge enters");
+    assert!(
+        sessions
+            .page_active_challenge_blocker(&p2.page_id, context.client())
+            .is_some(),
+        "sibling page P2 must observe P1's active challenge blocker"
+    );
+    assert!(
+        !sessions.is_authorized_challenge_solver_in_session(&default_session, context.client())
+    );
     let parked_wait = sessions.wait_until_challenge_idle(&default_session, &context);
     tokio::pin!(parked_wait);
     let unrelated_parked = parked_wait.as_mut().now_or_never().is_none();
     let solver_guard = page1
         .owner
         .authorize_challenge_solver(context.client().clone());
+    assert!(
+        sessions
+            .page_active_challenge_blocker(&p2.page_id, context.client())
+            .is_none(),
+        "authorized solver must not be blocked on sibling P2"
+    );
+    assert!(sessions.is_authorized_challenge_solver_in_session(&default_session, context.client()));
+    assert!(!sessions.is_authorized_challenge_solver_in_session(&s2.session_id, context.client()));
     let solver_passed = sessions
         .wait_until_challenge_idle(&default_session, &context)
         .now_or_never()
@@ -8001,9 +8069,48 @@ async fn challenge_idle_and_session_js_eval(
     drop(ladder_guard);
     parked_wait.await?;
 
+    // Blocker 3: `new_pool_page` parks behind an active challenge on that pool Session.
+    let pooled = crate::page_value::PooledSession {
+        id: goodfetch_protocol::page::SessionId("pool-challenge-gate".to_owned()),
+        source: Some(None),
+        source_origin: None,
+        address_ordinal: None,
+        proxy_kind: None,
+        place: HeldPlace::default(),
+        local_cdp: None,
+    };
+    let pool_p1 = sessions
+        .new_pool_page(
+            &run_id,
+            &pooled,
+            false,
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+    let pool_page1 = sessions.page_raw(&pool_p1.page_id).expect("pool_p1 open");
+    let pool_ladder = pool_page1
+        .owner
+        .enter_challenge()
+        .expect("pool challenge enters");
+    let mut pool_p2_fut = Box::pin(sessions.new_pool_page(
+        &run_id,
+        &pooled,
+        false,
+        super::PageOpening::own(None),
+        &context,
+    ));
+    let pool_parked = pool_p2_fut.as_mut().now_or_never().is_none();
+    assert!(
+        pool_parked,
+        "new_pool_page must park while pool Session has an active Challenge ladder"
+    );
+    drop(pool_ladder);
+    let _pool_p2 = pool_p2_fut.await?;
+
     // Blocker 1: on a `current_thread` runtime, if `blocking.life` has already
-    // ended BEFORE `InChallengeGuard` drops, `session_interception_after_challenge_idle`
-    // must yield cleanly on `wait_until_challenge_idle()` instead of busy-spinning.
+    // ended BEFORE `InChallengeGuard` drops, `wait_until_challenge_idle` +
+    // `interception_of` must yield cleanly instead of busy-spinning.
     let ladder_guard2 = page1.owner.enter_challenge().expect("challenge re-enters");
     let _ = page1.life.end(&Ending::Closed(
         goodfetch_protocol::connection::ClosedValue::Page,
@@ -8013,16 +8120,14 @@ async fn challenge_idle_and_session_js_eval(
         tokio::task::yield_now().await;
         drop(ladder_guard2);
     });
-    let interception_res = tokio::time::timeout(
-        Duration::from_secs(2),
-        crate::pages::session_interception_after_challenge_idle(
-            &sessions,
-            &default_session,
-            &context,
-        ),
-    )
+    let interception_res = tokio::time::timeout(Duration::from_secs(2), async {
+        sessions
+            .wait_until_challenge_idle(&default_session, &context)
+            .await?;
+        sessions.interception_of(&default_session)
+    })
     .await
-    .expect("session_interception_after_challenge_idle must not livelock on current_thread");
+    .expect("wait_until_challenge_idle must not livelock on current_thread");
     releaser.await.expect("releaser finishes");
     let interception_ok = interception_res.is_ok();
 

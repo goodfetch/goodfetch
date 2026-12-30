@@ -137,7 +137,7 @@ use self::hosts::HostCaches;
 pub(crate) use self::lookups::{HeldBrowser, Lookups};
 use self::navigations::{NavigatingPage, Pending, PendingNavigation};
 use self::pipeline::{PageContext, Sender};
-pub(crate) use self::routes::Armed;
+pub(crate) use self::routes::PendingArmed;
 use self::routes::{Route, RouteTable};
 use crate::approvals::{Approvals, SourceDomains};
 use crate::blocks::{BlockClassifier, NoBlocks};
@@ -549,6 +549,9 @@ pub(crate) enum Lists {
 pub(crate) struct SessionInterception {
     id: SessionId,
     routes: Arc<RouteTable>,
+    /// Session-wide monotonic count of activated page and Session routes
+    /// (shared by `routes` and every `PageState.routes`, ADR 0033; #4400).
+    routes_armed: Arc<AtomicU64>,
     pending: Arc<Pending>,
     /// Set once its Run was warned that `browser.block_resources` shows.
     warned: AtomicBool,
@@ -610,9 +613,11 @@ impl SessionInterception {
         identified: bool,
         own_settings: Values,
     ) -> Self {
+        let routes_armed = Arc::new(AtomicU64::new(0));
         Self {
             id,
-            routes: Arc::default(),
+            routes: Arc::new(RouteTable::counting(Arc::clone(&routes_armed))),
+            routes_armed,
             pending: Arc::default(),
             warned: AtomicBool::new(false),
             warned_scriptlets: AtomicBool::new(false),
@@ -710,6 +715,14 @@ impl SessionInterception {
         self.routes.close();
     }
 
+    /// Marks every currently open clean page of this Session as wanting CDP
+    /// `Fetch` synchronously when a Session-level route activates (#1895).
+    pub(crate) fn want_fetch_all(&self) {
+        for page in self.pending.pages() {
+            page.want_fetch();
+        }
+    }
+
     /// Enables CDP `Fetch` on every currently open clean page of this Session
     /// after a Session-level route is armed (#1895).
     pub(crate) async fn ensure_fetch_all(&self) -> Result<(), CallError> {
@@ -730,6 +743,12 @@ pub(super) type LeftFailure = Arc<Mutex<Option<CallError>>>;
 pub(super) struct PageState {
     routes: Arc<RouteTable>,
     session: Arc<RouteTable>,
+    /// Shared Session-wide counter of activated page and Session routes
+    /// (ADR 0033; #4400).
+    session_routes_armed: Arc<AtomicU64>,
+    /// Shared registry of open pages in this Session for Session-wide route
+    /// auditing and revocation (ADR 0033; #4400).
+    session_pages: Arc<Pending>,
     /// The Session's own settings, used at step 7 only when a route override
     /// carries `secret_headers` (ADR 0092, ticket #733).
     own_settings: Values,
@@ -940,8 +959,13 @@ fn worker_page_state(
 ) -> Arc<PageState> {
     let owner = run.identity().owner().state_owner();
     Arc::new(PageState {
-        routes: Arc::new(RouteTable::owned(owner.clone())),
+        routes: Arc::new(RouteTable::owned_counting(
+            owner.clone(),
+            Arc::clone(&session.routes_armed),
+        )),
         session: Arc::clone(&session.routes),
+        session_routes_armed: Arc::clone(&session.routes_armed),
+        session_pages: Arc::clone(&session.pending),
         own_settings: session.own_settings.clone(),
         navigation: PendingNavigation::default(),
         navigating: None,
@@ -2121,8 +2145,13 @@ impl Interception {
         let owner = run.identity().owner().state_owner();
         let deferred_driver = (!needs_fetch).then(|| navigating.driver.clone());
         let state = Arc::new(PageState {
-            routes: Arc::new(RouteTable::owned(owner.clone())),
+            routes: Arc::new(RouteTable::owned_counting(
+                owner.clone(),
+                Arc::clone(&session.routes_armed),
+            )),
             session: Arc::clone(&session.routes),
+            session_routes_armed: Arc::clone(&session.routes_armed),
+            session_pages: Arc::clone(&session.pending),
             own_settings: session.own_settings.clone(),
             navigation: PendingNavigation::default(),
             navigating: Some(navigating),
@@ -2419,39 +2448,33 @@ impl Interception {
         }
     }
 
-    /// Arms a route of `scope` for the requests whose URL `matcher`
-    /// matches, whose handler `client` answers under the call `call`'s id.
-    /// It is armed when this returns, so a later call's requests reach it;
-    /// the [`Armed`] value removes it when dropped.
+    /// Inserts a pending (`ready = false`) route into `scope` without bumping
+    /// the Session-wide route epoch or enabling `Fetch`, so callers can perform
+    /// an atomic Dekker challenge-gate recheck before [`PendingArmed::activate`]
+    /// or [`PendingArmed::abort`] (ADR 0033; #4400).
     ///
     /// # Errors
     ///
     /// `pattern_unsupported` for a pattern the matcher cannot read, and
     /// `closed` for a page or Session the interception does not hold.
-    pub(crate) fn arm(
+    pub(crate) fn arm_pending(
         scope: Scope<'_>,
         matcher: &UrlMatcher,
         client: &Client,
         call: &RequestId,
-    ) -> Result<Armed, CallError> {
+    ) -> Result<PendingArmed, CallError> {
         let pattern = match matcher {
             UrlMatcher::Glob { pattern } => UrlPattern::glob(pattern)?,
             UrlMatcher::Regex { pattern } => UrlPattern::regex(pattern)?,
         };
         let table = match scope {
-            Scope::Page(page) => page.held().map(|state| {
-                state.want_fetch();
-                Arc::clone(&state.routes)
-            }),
-            Scope::Session(session) => (!session.routes.is_closed()).then(|| {
-                for page in session.pending.pages() {
-                    page.want_fetch();
-                }
-                Arc::clone(&session.routes)
-            }),
+            Scope::Page(page) => page.held().map(|state| Arc::clone(&state.routes)),
+            Scope::Session(session) => {
+                (!session.routes.is_closed()).then(|| Arc::clone(&session.routes))
+            }
         }
         .ok_or_else(|| closed(scope))?;
-        Ok(table.arm(Route::new(pattern, client.clone(), call.clone())))
+        Ok(table.arm_pending(Route::new(pattern, client.clone(), call.clone())))
     }
 
     /// Delivers `answer` to the request `route_id` names, now, and answers
@@ -2527,28 +2550,51 @@ impl PageInterception {
         self.state.routed.subscribe()
     }
 
-    /// Monotonic count of page and Session routes ever armed on this page,
-    /// used to detect route interception armed during Step 4 (ADR 0033).
+    /// Monotonic Session-wide count of activated page and Session routes,
+    /// used to detect route interception armed on any page of the Session
+    /// during Step 4 (ADR 0033; #4400).
     pub(crate) fn route_generation(&self) -> u64 {
-        self.state
-            .routes
-            .armed_count()
-            .wrapping_add(self.state.session.armed_count())
+        self.state.session_routes_armed.load(Ordering::Acquire)
     }
 
-    /// Whether either this page or its Session currently has any live route
-    /// owned by `client`'s Connection (ADR 0033; #4400).
+    /// Whether this page, its Session, or any sibling page in its Session
+    /// currently holds any non-retired route owned by `client`'s Connection
+    /// (ADR 0033; #4400).
     pub(crate) fn has_routes_for_client(&self, client: &Client) -> bool {
-        self.state.routes.has_client_routes(client) || self.state.session.has_client_routes(client)
+        if self.state.routes.has_client_routes(client)
+            || self.state.session.has_client_routes(client)
+        {
+            return true;
+        }
+        self.state
+            .session_pages
+            .pages()
+            .into_iter()
+            .filter(|page| !Arc::ptr_eq(page, &self.state))
+            .any(|page| page.routes.has_client_routes(client))
     }
 
-    /// Removes and retires every live route on this page and its Session owned
-    /// by `client`'s Connection so Step 4 solver routes cannot outlive
-    /// `solver_scope` (ADR 0033; #4400). Safe to call from `Drop`.
+    /// Removes and retires every route (pending or activated) on this page,
+    /// its Session, and every sibling page in its Session owned by `client`'s
+    /// Connection so Step 4 solver routes cannot outlive `solver_scope`
+    /// (ADR 0033; #4400). Safe to call from `Drop`.
     pub(crate) fn revoke_routes_for_client(&self, client: &Client) -> usize {
-        let page_revoked = self.state.routes.revoke_client_routes(client);
-        let session_revoked = self.state.session.revoke_client_routes(client);
-        page_revoked + session_revoked
+        let mut revoked = self.state.routes.revoke_client_routes(client)
+            + self.state.session.revoke_client_routes(client);
+        for page in self.state.session_pages.pages_on_drop() {
+            if !Arc::ptr_eq(&page, &self.state) {
+                revoked += page.routes.revoke_client_routes(client);
+            }
+        }
+        revoked
+    }
+
+    /// Marks this page as wanting CDP `Fetch` synchronously when a page-level
+    /// route activates (#1895).
+    pub(crate) fn want_fetch(&self) {
+        if let Some(state) = self.held() {
+            state.want_fetch();
+        }
     }
 
     /// Enables CDP `Fetch` on this page if it was deferred for a clean relayed

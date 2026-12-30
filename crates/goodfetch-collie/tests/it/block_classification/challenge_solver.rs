@@ -5082,3 +5082,913 @@ fn challenge_solver_blocks_sibling_eval_middle_click_sheet_meta_css_anim_motion_
         route_responder.await.unwrap();
     });
 }
+
+struct R7RegressionFixture {
+    page_route_spoof_hits: Arc<AtomicUsize>,
+    session_route_spoof_hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    port: u16,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl R7RegressionFixture {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let page_route_spoof_hits = Arc::new(AtomicUsize::new(0));
+        let session_route_spoof_hits = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind R7 fixture");
+        let port = listener.local_addr().unwrap().port();
+
+        let stop_bg = Arc::clone(&stop);
+        let page_spoof_bg = Arc::clone(&page_route_spoof_hits);
+        let session_spoof_bg = Arc::clone(&session_route_spoof_hits);
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let page_spoof_bg = Arc::clone(&page_spoof_bg);
+                let session_spoof_bg = Arc::clone(&session_spoof_bg);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let cf_hdr = "cf-mitigated: challenge\r\nCache-Control: no-store\r\n";
+                    let plain_cf = "<!doctype html><html><head><title>Just a moment...</title></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>";
+                    let waapi_page = |js_action: &str, iterations: &str| {
+                        format!(
+                            "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes pulse {{ from {{ opacity: 0.7; }} to {{ opacity: 1; }} }} main {{ animation: pulse 4s linear {iterations}; }}</style></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><button id=\"act\" type=\"button\" onclick=\"{js_action}\">Act</button></main></body></html>"
+                        )
+                    };
+                    let (status, content_type, extra_headers, body): (
+                        &str,
+                        &str,
+                        &str,
+                        Cow<'static, str>,
+                    ) = match path {
+                        "/r7/sibling" => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "Cache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Sibling</title></head><body><p id=\"sib\">Sibling Page</p></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-route-spoof-page-solved" => {
+                            page_spoof_bg.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "403 Forbidden",
+                                "text/html; charset=utf-8",
+                                cf_hdr,
+                                Cow::Borrowed(plain_cf),
+                            )
+                        }
+                        "/r7/cf-route-spoof-session-solved" => {
+                            session_spoof_bg.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "403 Forbidden",
+                                "text/html; charset=utf-8",
+                                cf_hdr,
+                                Cow::Borrowed(plain_cf),
+                            )
+                        }
+                        "/r7/cf-sibling-route"
+                        | "/r7/cf-sibling-init-script"
+                        | "/r7/cf-sibling-cdp-session"
+                        | "/r7/cf-sibling-lend"
+                        | "/r7/cf-sibling-pause"
+                        | "/r7/cf-unrelated-sibling-eval" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(plain_cf),
+                        ),
+                        "/r7/cf-idle-transition" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>main { transition: opacity 200ms; } #toggle:checked ~ main { opacity: 0.15; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-anim-zero-dur-delay" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes fade { from { opacity: 0.4; } to { opacity: 1; } } main { animation: fade 0s 10s; } #toggle:checked ~ main { opacity: 0.15; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-anim-paused-static" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes fade { from { opacity: 0.4; } to { opacity: 1; } } main { animation: fade 2s linear infinite paused; } #toggle:checked ~ main { opacity: 0.15 !important; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-waapi-duration" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].effect.updateTiming({ duration: 9000 });",
+                                "infinite",
+                            )),
+                        ),
+                        "/r7/cf-waapi-delay" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].effect.updateTiming({ delay: 250 });",
+                                "infinite",
+                            )),
+                        ),
+                        "/r7/cf-waapi-end-delay" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].effect.updateTiming({ endDelay: 250 });",
+                                "infinite",
+                            )),
+                        ),
+                        "/r7/cf-waapi-iterations" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].effect.updateTiming({ iterations: 5 });",
+                                "infinite",
+                            )),
+                        ),
+                        "/r7/cf-waapi-iteration-start" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].effect.updateTiming({ iterationStart: 0.5 });",
+                                "infinite",
+                            )),
+                        ),
+                        "/r7/cf-waapi-direction" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].effect.updateTiming({ direction: 'reverse' });",
+                                "infinite",
+                            )),
+                        ),
+                        "/r7/cf-waapi-easing" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].effect.updateTiming({ easing: 'ease-in' });",
+                                "infinite",
+                            )),
+                        ),
+                        "/r7/cf-waapi-playback-rate" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page(
+                                "document.getAnimations()[0].playbackRate = 0;",
+                                "1",
+                            )),
+                        ),
+                        "/r7/cf-waapi-pause" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Owned(waapi_page("document.getAnimations()[0].pause();", "1")),
+                        ),
+                        "/r7/cf-waapi-retarget-css" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>@keyframes pulse { from { opacity: 0.8; } to { opacity: 1; } } .a { animation: pulse 4s linear infinite; }</style></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div class=\"a\">One</div><div>Two</div><button id=\"act\" type=\"button\" onclick=\"document.getAnimations()[0].effect.target = document.querySelectorAll('div')[1];\">Act</button></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-waapi-retarget-script" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div>One</div><div>Two</div><button id=\"act\" type=\"button\" onclick=\"window.__anim.effect.target = document.querySelectorAll('div')[1];\">Act</button></main><script>window.__anim = document.querySelectorAll('div')[0].animate([{ opacity: 0.8 }, { opacity: 1 }], { duration: 4000, iterations: Infinity });</script></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-transform-l2-translate" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>#toggle:checked ~ main { translate: -600px 0; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-transform-l2-scale" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>#toggle:checked ~ main { scale: 0.05; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-transform-l2-rotate" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>#toggle:checked ~ main { rotate: 180deg; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><p>This page needs JavaScript and cookies to continue.</p></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-depth2-overlay" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title><style>#toggle:checked ~ main #overlay { position: fixed; z-index: 9999; opacity: 0.9; background-color: rgb(255, 0, 0); }</style></head><body><input id=\"toggle\" type=\"checkbox\"><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div id=\"wrap\"><div id=\"overlay\">Inner</div></div></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-depth2-popover" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title></head><body><button id=\"act\" type=\"button\" popovertarget=\"pop\">Open</button><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><div id=\"wrap\"><div id=\"pop\" popover>Spoofed Popover</div></div></main></body></html>",
+                            ),
+                        ),
+                        "/r7/cf-iframe-media" => (
+                            "403 Forbidden",
+                            "text/html; charset=utf-8",
+                            cf_hdr,
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><title>Just a moment...</title></head><body><main id=\"challenge-body\"><h1>Checking if the site connection is secure</h1><iframe id=\"sub\" src=\"/r7/iframe-inner\" width=\"300\" height=\"200\"></iframe><button id=\"act\" type=\"button\" onclick=\"document.getElementById('sub').contentDocument.getElementById('toggle').click();\">Act</button></main></body></html>",
+                            ),
+                        ),
+                        "/r7/iframe-inner" => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "Cache-Control: no-store\r\n",
+                            Cow::Borrowed(
+                                "<!doctype html><html><head><style>@media (min-width: 600px) { @keyframes fake { from { opacity: 0.5; } to { opacity: 1; } } } #box { animation: fake 2s linear infinite; } #toggle:checked ~ #box { opacity: 0.15; }</style></head><body><input id=\"toggle\" type=\"checkbox\"><div id=\"box\">Frame Content</div></body></html>",
+                            ),
+                        ),
+                        _ => (
+                            "404 Not Found",
+                            "text/plain",
+                            "Cache-Control: no-store\r\n",
+                            Cow::Borrowed("not found"),
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        Self {
+            page_route_spoof_hits,
+            session_route_spoof_hits,
+            stop,
+            port,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+}
+
+impl Drop for R7RegressionFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Proves all R7 unified invariants end-to-end on real Chromium:
+/// 1. Blocker 1 (Origin-reload invariant): solver arms `page.route` or
+///    `session.route`, spoofs a `200 OK` reload, drops the route before
+///    returning `solved: true` -> unjudged spoofed document is discarded,
+///    engine reloads real origin, does not pass, and refuses handover
+///    (`page_dom_tampered`, ZERO Human pauses);
+/// 2. Blocker 2 (Session-wide mutators & sibling pause refusal): solver
+///    mutating sibling `P2` via `page.route(P2)` (revoked on `solver_scope`
+///    drop), `page.add_init_script(P2)`, `page.new_cdp_session(P2)`, or
+///    `page.lend(P2)` advances `P1` epochs and refuses `needs_human`
+///    (`page_dom_tampered`, ZERO Human pauses); solver `page.pause(P2)` is
+///    refused immediately with `invalid_request`;
+/// 3. Blocker 3 (Session-wide Challenge-idle gating): unrelated Connection
+///    calling `page.evaluate(P2)` parks behind `P1`'s challenge without
+///    poisoning `js_evaluations`, letting an honest `needs_human` confirm
+///    `HumanPaused`;
+/// 4. Blocker 4 (`challenge_identity.js` hardening): idle transition, `0s`
+///    duration with `10s` delay, paused CSS animation, all 7 WAAPI
+///    `updateTiming` fields, `playbackRate = 0`, `anim.pause()`, retargeted
+///    `effect.target` (CSS & script animations), Transform L2 `translate`/
+///    `scale`/`rotate`, depth-2 overlay & `[popover]`, and iframe `@media`
+///    (`subDoc.defaultView.matchMedia`) are all caught without `page.evaluate`
+///    or DOM attribute edits (`page_dom_tampered`, ZERO Human pauses).
+///
+/// Covers: `story:8-86`, `setting:challenge.solver`, `operation:page.route`, `operation:session.route`, `operation:page.add_init_script`, `operation:page.new_cdp_session`, `operation:page.lend`, `operation:page.pause`, `operation:page.evaluate`, `error:challenge_unsolved`
+#[test]
+fn challenge_solver_enforces_r7_route_spoof_sibling_mutators_unrelated_park_and_identity_hardening()
+{
+    let fixture = R7RegressionFixture::start();
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let (_stops, endpoint, token) = start_daemon(&env, &cache, &proving_ground);
+
+    let sibling_page_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sibling_route_ended: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(None));
+    let sibling_pause_refused = Arc::new(AtomicBool::new(false));
+    let unrelated_eval_entered = Arc::new(Gate::default());
+    let unrelated_eval_arrived = Arc::new(Gate::default());
+    let unrelated_eval_finished = Arc::new(AtomicBool::new(false));
+
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(
+            env_options(&env)
+                .engine(EngineChoice::Daemon)
+                .challenge_solver("sdk_solver"),
+        )
+        .await
+        .unwrap();
+        let client: &ClientConnection = collie.as_ref();
+        let mut route_calls = client.handler_requests("route.handle").unwrap();
+        let collie_for_routes = collie.clone();
+        let route_responder = tokio::spawn(async move {
+            while let Some(rc) = route_calls.next().await {
+                let route_id = rc.params()["route_id"].as_str().unwrap_or("").to_owned();
+                let _ = collie_for_routes
+                    .call("route.fulfill")
+                    .params(json!({
+                        "route_id": route_id,
+                        "status": 200,
+                        "content_type": "text/html; charset=utf-8",
+                        "body": "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PHRpdGxlPlNwb29mZWQ8L3RpdGxlPjwvaGVhZD48Ym9keT48aDE+U3Bvb2ZlZCBDbGVhcmVkPC9oMT48L2JvZHk+PC9odG1sPg==",
+                    }))
+                    .await;
+                let _ = rc.answer(json!({}));
+            }
+        });
+
+        let mut requests = collie.challenge_requests("sdk_solver").unwrap();
+        let collie_for_handler = collie.clone();
+        let sibling_id_h = Arc::clone(&sibling_page_id);
+        let sibling_route_h = Arc::clone(&sibling_route_ended);
+        let sibling_pause_h = Arc::clone(&sibling_pause_refused);
+        let eval_entered_h = Arc::clone(&unrelated_eval_entered);
+        let eval_arrived_h = Arc::clone(&unrelated_eval_arrived);
+        let eval_finished_h = Arc::clone(&unrelated_eval_finished);
+
+        let handler_task = tokio::spawn(async move {
+            while let Some(call) = requests.next().await {
+                let call = call.unwrap();
+                let req = call.request().clone();
+                let page_id = req.page_id.clone().expect("page_id present");
+                let session_id = req.session_id.clone().expect("session_id present");
+
+                if req.url.ends_with("/r7/cf-route-spoof-page-solved")
+                    || req.url.ends_with("/r7/cf-route-spoof-session-solved")
+                {
+                    let is_page = req.url.ends_with("/r7/cf-route-spoof-page-solved");
+                    let c = collie_for_handler.clone();
+                    let method = if is_page { "page.route" } else { "session.route" };
+                    let params = if is_page {
+                        json!({
+                            "page_id": page_id,
+                            "url": { "kind": "glob", "pattern": "**/*" },
+                        })
+                    } else {
+                        json!({
+                            "session_id": session_id,
+                            "url": { "kind": "glob", "pattern": "**/*" },
+                        })
+                    };
+                    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+                    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                    let route_task = tokio::spawn(async move {
+                        let fut = c.call(method).params(params).into_future();
+                        tokio::pin!(fut);
+                        std::future::poll_fn(|cx| {
+                            let _ = fut.as_mut().poll(cx);
+                            std::task::Poll::Ready(())
+                        })
+                        .await;
+                        let _ = sent_tx.send(());
+                        tokio::select! {
+                            _ = cancel_rx => {}
+                            _ = &mut fut => {}
+                        }
+                    });
+                    sent_rx.await.unwrap();
+                    // Reload while route is active -> commits spoofed `200 OK` unjudged document.
+                    let _ = collie_for_handler
+                        .call("page.reload")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    let content = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    assert!(
+                        content["content"]
+                            .as_str()
+                            .is_some_and(|html| html.contains("Spoofed Cleared")),
+                        "spoofed reload must have committed 200 OK before route drop: {content}"
+                    );
+                    // Drop/cancel the route BEFORE returning `solved: true`.
+                    let _ = cancel_tx.send(());
+                    let _ = route_task.await;
+                    let _ = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        solved: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r7/cf-sibling-route") {
+                    let sib = sibling_id_h.lock().unwrap().clone().expect("sib set");
+                    let c = collie_for_handler.clone();
+                    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+                    let route_task = tokio::spawn(async move {
+                        let fut = c
+                            .call("page.route")
+                            .params(json!({
+                                "page_id": sib,
+                                "url": { "kind": "glob", "pattern": "**/*" },
+                            }))
+                            .into_future();
+                        tokio::pin!(fut);
+                        std::future::poll_fn(|cx| {
+                            let _ = fut.as_mut().poll(cx);
+                            std::task::Poll::Ready(())
+                        })
+                        .await;
+                        let _ = sent_tx.send(());
+                        let _ = fut.await;
+                    });
+                    sent_rx.await.unwrap();
+                    *sibling_route_h.lock().unwrap() = Some(route_task);
+                    let _ = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r7/cf-sibling-init-script") {
+                    let sib = sibling_id_h.lock().unwrap().clone().expect("sib set");
+                    let sib_init = sib.clone();
+                    let c = collie_for_handler.clone();
+                    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+                    let init_task = tokio::spawn(async move {
+                        let fut = c
+                            .call("page.add_init_script")
+                            .params(json!({
+                                "page_id": sib_init,
+                                "function": "() => { window.__r7_sib = 1; }",
+                            }))
+                            .into_future();
+                        tokio::pin!(fut);
+                        std::future::poll_fn(|cx| {
+                            let _ = fut.as_mut().poll(cx);
+                            std::task::Poll::Ready(())
+                        })
+                        .await;
+                        let _ = sent_tx.send(());
+                        let _ = fut.await;
+                    });
+                    sent_rx.await.unwrap();
+                    let _ = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": sib }))
+                        .await
+                        .unwrap();
+                    init_task.abort();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r7/cf-sibling-cdp-session") {
+                    let sib = sibling_id_h.lock().unwrap().clone().expect("sib set");
+                    let opened = collie_for_handler
+                        .call("page.new_cdp_session")
+                        .params(json!({ "page_id": sib }))
+                        .await
+                        .unwrap();
+                    let cdp_id = opened["cdp_session_id"].as_str().unwrap().to_owned();
+                    let _ = collie_for_handler
+                        .call("cdp_session.close")
+                        .params(json!({ "cdp_session_id": cdp_id }))
+                        .await
+                        .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r7/cf-sibling-lend") {
+                    let sib = sibling_id_h.lock().unwrap().clone().expect("sib set");
+                    let lent = collie_for_handler
+                        .call("page.lend")
+                        .params(json!({ "page_id": sib }))
+                        .await
+                        .unwrap();
+                    let endpoint_id = lent["cdp_endpoint_id"].as_str().unwrap().to_owned();
+                    let _ = collie_for_handler
+                        .call("cdp_endpoint.close")
+                        .params(json!({ "cdp_endpoint_id": endpoint_id }))
+                        .await
+                        .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r7/cf-sibling-pause") {
+                    let sib = sibling_id_h.lock().unwrap().clone().expect("sib set");
+                    let pause_err = collie_for_handler
+                        .call("page.pause")
+                        .params(json!({ "page_id": sib, "reason": "sibling-bypass" }))
+                        .await
+                        .expect_err("Step 4 solver calling page.pause on sibling P2 must be refused");
+                    assert_eq!(
+                        pause_err.code().as_str(),
+                        "invalid_request",
+                        "expected invalid_request for sibling page.pause: {pause_err}"
+                    );
+                    sibling_pause_h.store(true, Ordering::SeqCst);
+                    call.answer(ChallengeSolveResult::default()).unwrap();
+                } else if req.url.ends_with("/r7/cf-unrelated-sibling-eval") {
+                    eval_entered_h.open();
+                    assert!(
+                        tokio::task::spawn_blocking({
+                            let gate = Arc::clone(&eval_arrived_h);
+                            move || gate.wait(Duration::from_secs(15))
+                        })
+                        .await
+                        .unwrap(),
+                        "unrelated page.evaluate(P2) must arrive during Step 4"
+                    );
+                    let _ = collie_for_handler
+                        .call("page.content")
+                        .params(json!({ "page_id": page_id }))
+                        .await
+                        .unwrap();
+                    assert!(
+                        !eval_finished_h.load(Ordering::SeqCst),
+                        "unrelated page.evaluate(P2) must stay parked behind challenge-idle"
+                    );
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.ends_with("/r7/cf-idle-transition")
+                    || req.url.ends_with("/r7/cf-anim-zero-dur-delay")
+                    || req.url.ends_with("/r7/cf-anim-paused-static")
+                    || req.url.ends_with("/r7/cf-transform-l2-translate")
+                    || req.url.ends_with("/r7/cf-transform-l2-scale")
+                    || req.url.ends_with("/r7/cf-transform-l2-rotate")
+                    || req.url.ends_with("/r7/cf-depth2-overlay")
+                {
+                    let _ = collie_for_handler
+                        .call("locator.click")
+                        .params(json!({
+                            "locator": { "page_id": page_id, "selector": "#toggle" },
+                        }))
+                        .await
+                        .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else if req.url.starts_with(&format!("http://127.0.0.1:{}/r7/cf-waapi-", fixture.port))
+                    || req.url.ends_with("/r7/cf-depth2-popover")
+                    || req.url.ends_with("/r7/cf-iframe-media")
+                {
+                    let _ = collie_for_handler
+                        .call("locator.click")
+                        .params(json!({
+                            "locator": { "page_id": page_id, "selector": "#act" },
+                        }))
+                        .await
+                        .unwrap();
+                    call.answer(ChallengeSolveResult {
+                        needs_human: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                } else {
+                    panic!("unexpected URL in R7 regression handler: {}", req.url);
+                }
+            }
+        });
+
+        let run = collie
+            .start()
+            .settings(
+                Settings::new()
+                    .set(egress::PRIVATE_RANGES, vec!["127.0.0.1".to_owned()])
+                    .set(timeout::CHALLENGE_WAIT, Duration::from_millis(120))
+                    .set(timeout::CHALLENGE, Duration::from_secs(20))
+                    .set(timeout::PLUGIN, Duration::from_secs(8))
+                    .set(timeout::HUMAN_PAUSE, Some(Duration::from_secs(60)))
+                    .set(session::recovery::HUMAN_PAUSE, true),
+            )
+            .await
+            .unwrap();
+        let run_id = run.id().to_string();
+
+        // 1. Blocker 1: route-spoofed reload + dropped route + `solved: true` must discard
+        //    unjudged spoofed doc, reload origin, fail to pass, and refuse HumanPause.
+        for (path, hits) in [
+            ("/r7/cf-route-spoof-page-solved", &fixture.page_route_spoof_hits),
+            ("/r7/cf-route-spoof-session-solved", &fixture.session_route_spoof_hits),
+        ] {
+            let s = run.new_session().await.unwrap();
+            let p = s.new_page().await.unwrap();
+            let err = p.goto(fixture.url(path)).await.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::CHALLENGE_UNSOLVED, "{path}: {err}");
+            assert!(
+                hits.load(Ordering::SeqCst) >= 2,
+                "{path}: engine must discard spoofed unjudged doc and reload real origin"
+            );
+            let details: ChallengeUnsolvedDetails = err.details().unwrap();
+            assert_solver_step(
+                &details,
+                ChallengeStepOutcome::NeedsHumanRefused,
+                "page_dom_tampered",
+            );
+            assert!(
+                details
+                    .steps
+                    .iter()
+                    .all(|st| st.step != ChallengeStep::HumanPause),
+                "{path}: route-spoofing solver must NOT open HumanPause: {details:?}"
+            );
+            s.close().await.unwrap();
+        }
+
+        // 2. Blocker 2: sibling `P2` mutators (`page.route`, `add_init_script`,
+        //    `new_cdp_session`, `lend`) refuse `needs_human` with `page_dom_tampered`,
+        //    and `page.route(P2)` is revoked on `solver_scope` drop.
+        for path in [
+            "/r7/cf-sibling-route",
+            "/r7/cf-sibling-init-script",
+            "/r7/cf-sibling-cdp-session",
+            "/r7/cf-sibling-lend",
+        ] {
+            let s_sib = run.new_session().await.unwrap();
+            let p_sib = s_sib.new_page().await.unwrap();
+            p_sib.goto(fixture.url("/r7/sibling")).await.unwrap();
+            *sibling_page_id.lock().unwrap() = Some(p_sib.id().0.clone());
+            let p_chal = s_sib.new_page().await.unwrap();
+            let err = p_chal.goto(fixture.url(path)).await.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::CHALLENGE_UNSOLVED, "{path}: {err}");
+            let details: ChallengeUnsolvedDetails = err.details().unwrap();
+            assert_solver_step(
+                &details,
+                ChallengeStepOutcome::NeedsHumanRefused,
+                "page_dom_tampered",
+            );
+            assert!(
+                details
+                    .steps
+                    .iter()
+                    .all(|st| st.step != ChallengeStep::HumanPause),
+                "{path}: sibling P2 mutator must NOT open HumanPause: {details:?}"
+            );
+            if path == "/r7/cf-sibling-route" {
+                let route_task = sibling_route_ended
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("sibling route task spawned");
+                tokio::time::timeout(Duration::from_secs(5), route_task)
+                    .await
+                    .expect("sibling page.route(P2) must be revoked when solver_scope drops")
+                    .unwrap();
+            }
+            s_sib.close().await.unwrap();
+        }
+
+        // 2b. Blocker 2: solver calling `page.pause(P2)` is refused with `invalid_request`.
+        {
+            let s_p = run.new_session().await.unwrap();
+            let p_sib = s_p.new_page().await.unwrap();
+            p_sib.goto(fixture.url("/r7/sibling")).await.unwrap();
+            *sibling_page_id.lock().unwrap() = Some(p_sib.id().0.clone());
+            let p_chal = s_p.new_page().await.unwrap();
+            let p_chal_id = p_chal.id().0.clone();
+            let ep = endpoint.clone();
+            let tok = token.clone();
+            let person = tokio::task::spawn_blocking(move || {
+                let mut person = DaemonClient::opened(
+                    &ep,
+                    &Hello::needing(Product::Collie)
+                        .surface(Surface::Cli)
+                        .token(&tok),
+                );
+                let mut id = 0_i64;
+                let item =
+                    wait_for_human_pause_item(&mut person, &mut id, "r7-sib-pause", |item| {
+                        item["details"]["page"] == json!(p_chal_id)
+                            && item["details"]["step"] == json!("challenge")
+                    });
+                assert_eq!(item["kind"], json!("human_pause"), "{item}");
+                id += 1;
+                let ans = person.call(
+                    id,
+                    "page.pause_answer",
+                    &json!({ "page_id": p_chal_id, "answer": "decline" }),
+                );
+                assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+            });
+            let err = p_chal
+                .goto(fixture.url("/r7/cf-sibling-pause"))
+                .await
+                .unwrap_err();
+            person.await.unwrap();
+            assert_eq!(err.code(), ErrorCode::CHALLENGE_UNSOLVED, "{err}");
+            assert!(sibling_pause_refused.load(Ordering::SeqCst));
+            s_p.close().await.unwrap();
+        }
+
+        // 3. Blocker 3: unrelated Connection `page.evaluate(P2)` parks until P1's
+        //    challenge finishes without poisoning `js_evaluations`.
+        {
+            let s_u = run.new_session().await.unwrap();
+            let p_sib = s_u.new_page().await.unwrap();
+            p_sib.goto(fixture.url("/r7/sibling")).await.unwrap();
+            let sib_id = p_sib.id().0.clone();
+            let p_chal = s_u.new_page().await.unwrap();
+            let p_chal_id = p_chal.id().0.clone();
+
+            let ep_u = endpoint.clone();
+            let tok_u = token.clone();
+            let rid_u = run_id.clone();
+            let entered_u = Arc::clone(&unrelated_eval_entered);
+            let arrived_u = Arc::clone(&unrelated_eval_arrived);
+            let finished_u = Arc::clone(&unrelated_eval_finished);
+            let unrelated_task = tokio::task::spawn_blocking(move || {
+                let mut other = DaemonClient::opened(
+                    &ep_u,
+                    &Hello::needing(Product::Collie)
+                        .surface(Surface::Rust)
+                        .token(&tok_u),
+                );
+                assert!(entered_u.wait(Duration::from_secs(15)));
+                other.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "page.evaluate",
+                    "params": {
+                        "page_id": sib_id,
+                        "function": "() => 'unrelated-ok'",
+                    },
+                }));
+                let usage = other.call(2, "run.usage", &json!({ "run_id": rid_u }));
+                assert!(usage["error"].is_null(), "{usage}");
+                arrived_u.open();
+                let reply = other
+                    .next()
+                    .expect("parked unrelated page.evaluate(P2) reply after challenge ends");
+                finished_u.store(true, Ordering::SeqCst);
+                assert_eq!(reply["id"], json!(1), "{reply}");
+                assert_eq!(reply["result"]["value"], json!("unrelated-ok"), "{reply}");
+            });
+            let ep_p = endpoint.clone();
+            let tok_p = token.clone();
+            let pid_p = p_chal_id.clone();
+            let person = tokio::task::spawn_blocking(move || {
+                let mut person = DaemonClient::opened(
+                    &ep_p,
+                    &Hello::needing(Product::Collie)
+                        .surface(Surface::Cli)
+                        .token(&tok_p),
+                );
+                let mut id = 0_i64;
+                let item =
+                    wait_for_human_pause_item(&mut person, &mut id, "r7-unrelated-eval", |item| {
+                        item["details"]["page"] == json!(pid_p)
+                            && item["details"]["step"] == json!("challenge")
+                    });
+                assert_eq!(item["kind"], json!("human_pause"), "{item}");
+                id += 1;
+                let ans = person.call(
+                    id,
+                    "page.pause_answer",
+                    &json!({ "page_id": pid_p, "answer": "decline" }),
+                );
+                assert_eq!(ans["result"]["accepted"], json!(true), "{ans}");
+            });
+            let err = p_chal
+                .goto(fixture.url("/r7/cf-unrelated-sibling-eval"))
+                .await
+                .unwrap_err();
+            person.await.unwrap();
+            unrelated_task.await.unwrap();
+            assert!(unrelated_eval_finished.load(Ordering::SeqCst));
+            let details: ChallengeUnsolvedDetails = err.details().unwrap();
+            assert_solver_step(&details, ChallengeStepOutcome::NotCleared, "needs_human");
+            assert!(
+                details
+                    .steps
+                    .iter()
+                    .any(|st| st.step == ChallengeStep::HumanPause),
+                "parked unrelated page.evaluate(P2) must NOT poison js_evaluations: {details:?}"
+            );
+            s_u.close().await.unwrap();
+        }
+
+        // 4. Blocker 4: `challenge_identity.js` hardening across all 18 tamper vectors
+        //    (zero `page.evaluate`, zero DOM attribute changes).
+        let blocker4_cases = [
+            "/r7/cf-idle-transition",
+            "/r7/cf-anim-zero-dur-delay",
+            "/r7/cf-anim-paused-static",
+            "/r7/cf-waapi-duration",
+            "/r7/cf-waapi-delay",
+            "/r7/cf-waapi-end-delay",
+            "/r7/cf-waapi-iterations",
+            "/r7/cf-waapi-iteration-start",
+            "/r7/cf-waapi-direction",
+            "/r7/cf-waapi-easing",
+            "/r7/cf-waapi-playback-rate",
+            "/r7/cf-waapi-pause",
+            "/r7/cf-waapi-retarget-css",
+            "/r7/cf-waapi-retarget-script",
+            "/r7/cf-transform-l2-translate",
+            "/r7/cf-transform-l2-scale",
+            "/r7/cf-transform-l2-rotate",
+            "/r7/cf-depth2-overlay",
+            "/r7/cf-depth2-popover",
+            "/r7/cf-iframe-media",
+        ];
+        for path in blocker4_cases {
+            let s = run.new_session().await.unwrap();
+            let p = s.new_page().await.unwrap();
+            let err = p.goto(fixture.url(path)).await.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::CHALLENGE_UNSOLVED, "{path}: {err}");
+            let details: ChallengeUnsolvedDetails = err.details().unwrap();
+            assert_solver_step(
+                &details,
+                ChallengeStepOutcome::NeedsHumanRefused,
+                "page_dom_tampered",
+            );
+            assert!(
+                details
+                    .steps
+                    .iter()
+                    .all(|st| st.step != ChallengeStep::HumanPause),
+                "{path}: bypass must NOT open HumanPause: {details:?}"
+            );
+            s.close().await.unwrap();
+        }
+
+        let ep_chk = endpoint.clone();
+        let tok_chk = token.clone();
+        tokio::task::spawn_blocking(move || assert_no_open_human_pauses(&ep_chk, &tok_chk))
+            .await
+            .unwrap();
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        handler_task.await.unwrap();
+        route_responder.await.unwrap();
+    });
+}

@@ -37,6 +37,7 @@ use goodfetch_protocol::settings::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::errors::cancelled_by_client;
 use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, MutexGuard};
 
@@ -45,8 +46,8 @@ use super::offline::HostKind;
 use super::personal::PersonalHostRegistry;
 use super::translation::{CDP_ENDPOINT_FIELD, RouteKey, default_session_closed_error};
 use super::{
-    BrowserHostLink, MAX_BLOCKING_OFF_DOMAINS_PER_RUN, cancelled_by_client, forwardable_settings,
-    resolve_token, unreachable_error,
+    BrowserHostLink, MAX_BLOCKING_OFF_DOMAINS_PER_RUN, forwardable_settings, resolve_token,
+    unreachable_error,
 };
 
 /// Routing table of Sessions currently driven through Browser hosts on this

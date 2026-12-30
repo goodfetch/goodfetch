@@ -148,6 +148,10 @@ pub(super) fn is_fatal_lifecycle_error(error: &CallError) -> bool {
 pub(super) struct RejudgeStep {
     pub(super) step: ChallengeStep,
     pub(super) budget: Option<Duration>,
+    /// When `true`, discards any unjudged document committed during Step 4 and
+    /// reloads the fixed pre-Step-4 URL directly from the origin after solver
+    /// routes are revoked so a solver cannot spoof a `200 OK` unjudged commit.
+    pub(super) force_origin_reload: bool,
 }
 
 /// Mutable current challenged document metadata updated when re-judgement sees
@@ -337,12 +341,20 @@ impl Pages {
         if result.solved {
             let pre_solver_response = doc.response.clone();
             let budget = Some(ladder.remaining_budget());
+            let force_origin_reload = solver_routes.had_active_route
+                || identity.is_none_or(|id| {
+                    read_mutator_epochs(ctx.page).routes != id.mutator_epochs.routes
+                })
+                || solver_routes
+                    .client
+                    .is_some_and(|client| ctx.page.owner.has_routes_for_client(client));
             return match self
                 .rejudge_step_document(
                     ctx,
                     RejudgeStep {
                         step: ChallengeStep::ChallengeSolver,
                         budget,
+                        force_origin_reload,
                     },
                     Some(doc),
                     ladder,
@@ -644,8 +656,14 @@ impl Pages {
             events,
         } = ctx;
         let fixed_url = ladder.url().to_owned();
+        let unjudged = if step.force_origin_reload {
+            let _ = page.owner.take_unjudged_document();
+            None
+        } else {
+            page.owner.take_unjudged_document()
+        };
         let (mut response, loader, received, read_encoding, from_unjudged) =
-            if let Some((response, received, _requested)) = page.owner.take_unjudged_document() {
+            if let Some((response, received, _requested)) = unjudged {
                 let loader = Some(PageEvents::loader_of(&response.request_id).to_owned());
                 (response, loader, received, true, true)
             } else {

@@ -831,8 +831,7 @@ impl<B: Connect> SessionDriver<B> {
             return Ok(());
         }
         let created = browser
-            .send(
-                None,
+            .create_engine_target(
                 &target::CreateTargetParams {
                     url: "about:blank".to_owned(),
                     browser_context_id: Some(context.clone()),
@@ -1111,8 +1110,7 @@ async fn on_origin(
 ) -> Result<Option<Vec<Value>>, CallError> {
     let call = browser.opening();
     let created = browser
-        .send(
-            None,
+        .create_engine_target(
             &target::CreateTargetParams {
                 url: "about:blank".to_owned(),
                 browser_context_id: Some(context.clone()),
@@ -1234,8 +1232,7 @@ async fn restore_virtual_authenticators(
         return Ok(());
     }
     let created = browser
-        .send(
-            None,
+        .create_engine_target(
             &target::CreateTargetParams {
                 url: "about:blank".to_owned(),
                 browser_context_id: Some(context.clone()),

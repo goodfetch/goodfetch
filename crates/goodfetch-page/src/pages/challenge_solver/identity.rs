@@ -56,9 +56,9 @@ struct ChallengeIdentityArg {
 
 pub(super) fn read_mutator_epochs(page: &OpenPage) -> PageMutatorEpochs {
     PageMutatorEpochs {
-        init_scripts: page.owner.init_script_generation(),
+        init_scripts: page.init_script_generation(),
         routes: page.owner.route_generation(),
-        external_drivers: page.driver.other_code_generation(),
+        external_drivers: page.external_driver_generation(),
         js_evaluations: page.js_evaluation_generation(),
         session_pages: page.session_pages_generation(),
     }

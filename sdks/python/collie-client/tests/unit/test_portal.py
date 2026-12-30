@@ -15,6 +15,7 @@ import collections
 import gc
 import inspect
 import threading
+import uuid
 import warnings
 import weakref
 from contextvars import ContextVar
@@ -412,14 +413,13 @@ def test_close_sync_swallows_loop_stopped_and_propagates_other_errors() -> None:
 
 def test_portal_helpers_attribute_warn_entry_to_caller_site() -> None:
     """`portal` helpers attribute ADR 0030 warnings to the user's call site."""
-    exp_set = frozenset(
-        {
-            "portal.test.call_sync",
-            "portal.test.open_sequence",
-            "portal.test.close_sync",
-        }
-    )
-    dep_map = {"portal.test.deprecated": "Use the replacement."}
+    nonce = uuid.uuid4().hex
+    call_entry = f"portal.test.call_sync.{nonce}"
+    dep_entry = f"portal.test.deprecated.{nonce}"
+    open_entry = f"portal.test.open_sequence.{nonce}"
+    close_entry = f"portal.test.close_sync.{nonce}"
+    exp_set = frozenset({call_entry, open_entry, close_entry})
+    dep_map = {dep_entry: "Use the replacement."}
 
     loop = PrivateLoop()
     try:
@@ -431,9 +431,9 @@ def test_portal_helpers_attribute_warn_entry_to_caller_site() -> None:
 
                 return call_sync(
                     loop,
-                    "portal.test.call_sync",
+                    call_entry,
                     work,
-                    warn=("portal.test.call_sync", exp_set, dep_map),
+                    warn=(call_entry, exp_set, dep_map),
                 )
 
             def do_deprecated_call(self) -> int:
@@ -442,17 +442,17 @@ def test_portal_helpers_attribute_warn_entry_to_caller_site() -> None:
 
                 return call_sync(
                     loop,
-                    "portal.test.deprecated",
+                    dep_entry,
                     work,
-                    warn=("portal.test.deprecated", exp_set, dep_map),
+                    warn=(dep_entry, exp_set, dep_map),
                 )
 
             def do_open(self) -> list[str]:
                 seq = open_sequence(
                     loop,
-                    "portal.test.open_sequence",
+                    open_entry,
                     lambda: AsyncSequence(_FakeReads(["item"])),
-                    warn=("portal.test.open_sequence", exp_set, dep_map),
+                    warn=(open_entry, exp_set, dep_map),
                 )
                 return list(seq)
 
@@ -460,7 +460,7 @@ def test_portal_helpers_attribute_warn_entry_to_caller_site() -> None:
                 close_sync(
                     loop,
                     lambda: None,
-                    warn=("portal.test.close_sync", exp_set, dep_map),
+                    warn=(close_entry, exp_set, dep_map),
                 )
 
         surface = _SyncSurface()

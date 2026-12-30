@@ -5583,7 +5583,7 @@ impl PageDriver {
                         .browser
                         .send_unleased(None, &target::CloseTargetParams { target_id })
                         .await
-                        .is_ok()
+                        .is_ok_and(|closed| closed.success)
                     && let Some(pending) = pending_slot.take()
                 {
                     pending.disarm();
@@ -5908,11 +5908,15 @@ mod lent_tests {
         }
     }
 
-    /// `create_and_adopt_lent_target` with `about:blank` must wait for
-    /// `adopted_rx` before returning `Ok`, and on adoption rejection (`None`)
-    /// must close `created_target`, clear `created_slot`, and return `Err`.
-    #[test]
-    fn create_lent_target_about_blank_awaits_adoption_and_closes_on_rejection() {
+    fn run_rejected_about_blank_create_target(
+        target_id: &str,
+        session_id: &str,
+        close_success: bool,
+    ) -> (
+        Result<super::CreatedLentTarget, super::CallError>,
+        Option<String>,
+        Vec<serde_json::Value>,
+    ) {
         runtime().block_on(async {
             let ((connection, driver), mut played) = replay::connected();
             let page = PageDriver::played(connection);
@@ -5947,13 +5951,13 @@ mod lent_tests {
                     played
                         .send(&[browser_answer(
                             &create_cmd,
-                            &json!({ "targetId": "T-BLANK" }),
+                            &json!({ "targetId": target_id }),
                         )])
                         .await;
 
                     // Simulate handle_popup_attach rejecting adoption after Target.createTarget returned.
                     let info = target::TargetInfo {
-                        target_id: "T-BLANK".to_owned(),
+                        target_id: target_id.to_owned(),
                         r#type: "page".to_owned(),
                         title: String::new(),
                         url: "about:blank".to_owned(),
@@ -5972,7 +5976,7 @@ mod lent_tests {
                         Duration::from_secs(2),
                         browser.state.popups.resolve_attach(
                             &info,
-                            &TargetSession("S-BLANK".to_owned()),
+                            &TargetSession(session_id.to_owned()),
                             true,
                         ),
                     )
@@ -5982,29 +5986,64 @@ mod lent_tests {
                         let _ = adopted.send(None);
                     }
 
-                    // Because adoption failed, create_and_adopt_lent_target must close T-BLANK before returning Err.
+                    // Because adoption failed, create_and_adopt_lent_target must close target_id before returning Err.
                     let close_cmd = tokio::time::timeout(Duration::from_secs(2), played.command())
                         .await
                         .expect("create_and_adopt_lent_target must close rejected blank target");
                     played
-                        .send(&[browser_answer(&close_cmd, &json!({ "success": true }))])
+                        .send(&[browser_answer(
+                            &close_cmd,
+                            &json!({ "success": close_success }),
+                        )])
                         .await;
                     drop(played);
                     vec![create_cmd, close_cmd]
                 }
             );
+            (res, remaining_target, commands)
+        })
+    }
 
-            assert!(
-                res.is_err(),
-                "about:blank create_and_adopt_lent_target must fail closed when adoption is rejected"
-            );
-            assert_eq!(
-                remaining_target, None,
-                "pending_slot must clear once rejected target closed cleanly"
-            );
-            assert_eq!(commands[1]["method"], json!("Target.closeTarget"));
-            assert_eq!(commands[1]["params"]["targetId"], json!("T-BLANK"));
-        });
+    /// `create_and_adopt_lent_target` with `about:blank` must wait for
+    /// `adopted_rx` before returning `Ok`, and on adoption rejection (`None`)
+    /// must close `created_target`, clear `created_slot`, and return `Err`.
+    #[test]
+    fn create_lent_target_about_blank_awaits_adoption_and_closes_on_rejection() {
+        let (res, remaining_target, commands) =
+            run_rejected_about_blank_create_target("T-BLANK", "S-BLANK", true);
+
+        assert!(
+            res.is_err(),
+            "about:blank create_and_adopt_lent_target must fail closed when adoption is rejected"
+        );
+        assert_eq!(
+            remaining_target, None,
+            "pending_slot must clear once rejected target closed cleanly"
+        );
+        assert_eq!(commands[1]["method"], json!("Target.closeTarget"));
+        assert_eq!(commands[1]["params"]["targetId"], json!("T-BLANK"));
+    }
+
+    /// When adoption rejection rollback sends `Target.closeTarget` and the
+    /// browser answers `{ "success": false }`, `create_and_adopt_lent_target`
+    /// must keep `pending_slot` armed with the created target ID so teardown or
+    /// drop cleanup retries closing it instead of disarming it early (#775).
+    #[test]
+    fn create_lent_target_keeps_pending_slot_armed_when_rollback_close_returns_false() {
+        let (res, remaining_target, commands) =
+            run_rejected_about_blank_create_target("T-CLOSE-FALSE", "S-CLOSE-FALSE", false);
+
+        assert!(
+            res.is_err(),
+            "create_and_adopt_lent_target must fail closed when adoption is rejected"
+        );
+        assert_eq!(
+            remaining_target.as_deref(),
+            Some("T-CLOSE-FALSE"),
+            "pending_slot must remain armed when Target.closeTarget returns success: false"
+        );
+        assert_eq!(commands[1]["method"], json!("Target.closeTarget"));
+        assert_eq!(commands[1]["params"]["targetId"], json!("T-CLOSE-FALSE"));
     }
 
     /// Phase 1 (`create_and_adopt_lent_target`) + Phase 2

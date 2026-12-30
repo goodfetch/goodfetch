@@ -775,8 +775,9 @@ impl InFlightState {
             .cloned()
     }
 
-    pub(super) fn note_paused_main_document(&self, network_id: &str, url: &str) {
-        self.lock().network.gated_navs.note_paused(network_id, url);
+    pub(super) fn note_paused_main_document(&self, network_id: &str, url: &str, redirected: bool) {
+        let navs = &mut self.lock().network.gated_navs;
+        navs.note_paused(network_id, url, redirected);
     }
 
     pub(super) fn note_sent_main_document(
@@ -786,10 +787,8 @@ impl InFlightState {
         method: &str,
         redirect: Option<&RedirectHop>,
     ) -> Option<UngatedHop> {
-        self.lock()
-            .network
-            .gated_navs
-            .note_sent(network_id, url, method, redirect)
+        let navs = &mut self.lock().network.gated_navs;
+        navs.note_sent(network_id, url, method, redirect)
     }
 
     pub(super) fn finish_main_document_response(

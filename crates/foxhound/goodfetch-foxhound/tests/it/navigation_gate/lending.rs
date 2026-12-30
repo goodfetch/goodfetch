@@ -504,6 +504,7 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
     let url_2 = proving_ground.url(CATALOG_HOST, "/catalog/2");
     let url_3 = proving_ground.url(CATALOG_HOST, "/catalog/3");
 
+    let mut going = None;
     let mut nav2_reply = Value::Null;
     let mut nav3_reply = Value::Null;
     let mut eval_during_wait = Value::Null;
@@ -521,6 +522,7 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
             let (_tid, sid) = attach_lent_page(&mut ws, &mut next_id);
 
             // Navigation 1 starts the 3 s Politeness window on CATALOG_HOST.
+            going = Some(jiff::Timestamp::now());
             let nav1 = cdp_navigate(&mut ws, &mut next_id, &sid, &url_1);
             assert!(nav1["result"]["errorText"].is_null(), "nav1 failed: {nav1}");
 
@@ -580,6 +582,7 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
     assert!(engine.finished());
 
     let arrived = arrivals(&proving_ground, CATALOG_HOST, &["/catalog/1", "/catalog/2"]);
+    let admitted = admitted(&env, CATALOG_HOST);
     assert_eq!(
         (
             &report["result"]["lifecycle"],
@@ -588,7 +591,12 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
             eval_during_wait["result"]["result"]["value"].clone(),
             nav3_reply["result"]["errorText"].as_str(),
             arrived.len(),
-            before_their_turn(&arrived, permit_delay_ms * 1_000),
+            admitted.len(),
+            admitted_too_soon(
+                &admitted,
+                going.unwrap(),
+                Duration::from_millis(permit_delay_ms),
+            ),
             requested(&proving_ground, CATALOG_HOST, "/catalog/3"),
         ),
         (
@@ -598,10 +606,11 @@ fn a_permit_wait_on_a_lent_page_survives_timeout_action_and_meets_a_shorter_libr
             json!(2),
             Some("net::ERR_ABORTED"),
             2,
-            Vec::<String>::new(),
+            2,
+            0,
             0,
         ),
-        "nav2={nav2_reply} nav3={nav3_reply} eval={eval_during_wait}"
+        "nav2={nav2_reply} nav3={nav3_reply} eval={eval_during_wait} admitted={admitted:?}"
     );
 }
 
@@ -1470,6 +1479,7 @@ fn create_target_with_url_does_not_hol_block_followup_commands_during_permit_wai
     let url_1 = proving_ground.url(CATALOG_HOST, "/catalog/1");
     let url_2 = proving_ground.url(CATALOG_HOST, "/catalog/2");
 
+    let mut going = None;
     let mut eval_reply = Value::Null;
     let mut create_reply = Value::Null;
     let mut eval_replied_before_create = false;
@@ -1487,6 +1497,7 @@ fn create_target_with_url_does_not_hol_block_followup_commands_during_permit_wai
             let (_tid, sid) = attach_lent_page(&mut ws, &mut next_id);
 
             // Navigation 1 starts the 3 s Politeness window on CATALOG_HOST.
+            going = Some(jiff::Timestamp::now());
             let nav1 = cdp_navigate(&mut ws, &mut next_id, &sid, &url_1);
             assert!(nav1["result"]["errorText"].is_null(), "nav1 failed: {nav1}");
 
@@ -1540,6 +1551,7 @@ fn create_target_with_url_does_not_hol_block_followup_commands_during_permit_wai
     assert!(engine.finished());
 
     let arrived = arrivals(&proving_ground, CATALOG_HOST, &["/catalog/1", "/catalog/2"]);
+    let admitted = admitted(&env, CATALOG_HOST);
     assert_eq!(
         (
             &report["result"]["lifecycle"],
@@ -1547,17 +1559,15 @@ fn create_target_with_url_does_not_hol_block_followup_commands_during_permit_wai
             eval_replied_before_create,
             create_reply["result"]["targetId"].is_string(),
             arrived.len(),
-            before_their_turn(&arrived, permit_delay_ms * 1_000),
+            admitted.len(),
+            admitted_too_soon(
+                &admitted,
+                going.unwrap(),
+                Duration::from_millis(permit_delay_ms),
+            ),
         ),
-        (
-            &json!("finished"),
-            json!(2),
-            true,
-            true,
-            2,
-            Vec::<String>::new(),
-        ),
-        "eval={eval_reply} create={create_reply}"
+        (&json!("finished"), json!(2), true, true, 2, 2, 0,),
+        "eval={eval_reply} create={create_reply} admitted={admitted:?}"
     );
 }
 
@@ -1754,6 +1764,10 @@ fn lent_library_fetch_fulfill_on_gated_navigation_records_zero_ungated_requests(
             let mut next_id = 1_u64;
             let (_tid, cdp_sid) = attach_lent_page(&mut ws, &mut next_id);
 
+            let (pe, _) = ws.call(next_id, Some(&cdp_sid), "Page.enable", &json!({}));
+            next_id += 1;
+            assert!(pe.get("result").is_some(), "Page.enable failed: {pe}");
+
             let (fe, _) = ws.call(
                 next_id,
                 Some(&cdp_sid),
@@ -1775,12 +1789,13 @@ fn lent_library_fetch_fulfill_on_gated_navigation_records_zero_ungated_requests(
             );
 
             // Wait for the library's `Fetch.requestPaused`, fulfill locally with HTML,
-            // and wait for `Page.navigate` to finish committing.
+            // and wait for `Page.navigate` + `Page.loadEventFired` before reading `document.title`.
             let mut fulfilled = false;
             let mut nav_done = false;
+            let mut loaded = false;
             let mut fulfill_id = 0_u64;
             let body_b64 = "PGh0bWw+PGhlYWQ+PHRpdGxlPk1vY2tlZExvY2FsPC90aXRsZT48L2hlYWQ+PGJvZHk+b2s8L2JvZHk+PC9odG1sPg==";
-            while !(fulfilled && nav_done) {
+            while !(fulfilled && nav_done && loaded) {
                 let (opcode, payload) =
                     ws.read_frame().expect("ws stayed open during mock fulfill");
                 if opcode != 0x1 {
@@ -1816,6 +1831,10 @@ fn lent_library_fetch_fulfill_on_gated_navigation_records_zero_ungated_requests(
                         "mocked Page.navigate failed: {parsed}"
                     );
                     nav_done = true;
+                } else if parsed.get("sessionId").and_then(Value::as_str) == Some(cdp_sid.as_str())
+                    && parsed["method"] == "Page.loadEventFired"
+                {
+                    loaded = true;
                 }
             }
 
@@ -1854,5 +1873,135 @@ fn lent_library_fetch_fulfill_on_gated_navigation_records_zero_ungated_requests(
         ),
         (&json!("finished"), "MockedLocal", 0, 0),
         "local Fetch.fulfillRequest must not record false-positive page.ungated_request: {ungated:?}"
+    );
+}
+
+/// When a lent library intercepts a gated main-frame navigation via its own
+/// `Fetch.enable` and rewrites the URL with `Fetch.continueRequest({ url })`
+/// (LIFO before engine `Fetch`), the rewritten URL passes the engine's
+/// navigation gate and reaches the site while real Chrome still reports the
+/// original URL on `Network.responseReceived`; `GatedNavs` attributes the
+/// initial hop without recording a false-positive `page.ungated_request`
+/// (`interception_missed`) (ADRs 0047, 0089; #775).
+///
+/// Covers: `story:5-113`, `operation:page.lend`, `operation:run.new_page`
+#[test]
+fn lent_library_fetch_continue_url_rewrite_on_gated_navigation_records_zero_ungated_requests() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let more = json!({
+        "fetch": { "tier": "http" },
+        "site_preferences": { "respect_robots_txt": false },
+        "crawl": { "handler": { "concurrency": 1 } },
+    });
+
+    let seed = proving_ground.url(HISTORY, "/");
+    let original_url = proving_ground.url(CATALOG_HOST, "/catalog/1");
+    let rewritten_url = proving_ground.url(CATALOG_HOST, "/catalog/2");
+
+    let report = crawl_with(
+        &mut engine,
+        "lend-lifo-url-rewrite",
+        &[json!({ "url": seed, "label": "page" })],
+        &settings(&proving_ground, &more),
+        &mut |inside, handle| {
+            let (page_id, _sid) = new_page_and_session(inside, handle);
+            let (_eid, ws_url, auth) = lend_page(inside, &page_id);
+            let mut ws = CdpWs::connect(&ws_url, &auth).expect("lent WS connects");
+            let mut next_id = 1_u64;
+            let (_tid, cdp_sid) = attach_lent_page(&mut ws, &mut next_id);
+
+            let (pe, _) = ws.call(next_id, Some(&cdp_sid), "Page.enable", &json!({}));
+            next_id += 1;
+            assert!(pe.get("result").is_some(), "Page.enable failed: {pe}");
+
+            let (fe, _) = ws.call(
+                next_id,
+                Some(&cdp_sid),
+                "Fetch.enable",
+                &json!({
+                    "patterns": [{ "urlPattern": "*catalog/1*", "requestStage": "Request" }],
+                }),
+            );
+            next_id += 1;
+            assert!(fe.get("result").is_some(), "Fetch.enable failed: {fe}");
+
+            let nav_id = next_id;
+            next_id += 1;
+            ws.send_cmd(
+                nav_id,
+                Some(&cdp_sid),
+                "Page.navigate",
+                &json!({ "url": original_url }),
+            );
+
+            let mut continued = false;
+            let mut nav_done = false;
+            let mut loaded = false;
+            let mut continue_id = 0_u64;
+            while !(continued && nav_done && loaded) {
+                let (opcode, payload) = ws
+                    .read_frame()
+                    .expect("ws stayed open during LIFO URL rewrite");
+                if opcode != 0x1 {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_slice(&payload).unwrap();
+                if parsed["method"] == "Fetch.requestPaused"
+                    && parsed["params"]["request"]["url"] == json!(original_url)
+                {
+                    let req_id = parsed["params"]["requestId"].as_str().unwrap().to_owned();
+                    continue_id = next_id;
+                    next_id += 1;
+                    ws.send_cmd(
+                        continue_id,
+                        Some(&cdp_sid),
+                        "Fetch.continueRequest",
+                        &json!({
+                            "requestId": req_id,
+                            "url": rewritten_url,
+                        }),
+                    );
+                } else if continue_id != 0 && parsed.get("id") == Some(&json!(continue_id)) {
+                    assert!(
+                        parsed.get("result").is_some(),
+                        "Fetch.continueRequest rewrite failed: {parsed}"
+                    );
+                    continued = true;
+                } else if parsed.get("id") == Some(&json!(nav_id)) {
+                    assert!(
+                        parsed["result"]["errorText"].is_null(),
+                        "rewritten Page.navigate failed: {parsed}"
+                    );
+                    nav_done = true;
+                } else if parsed.get("sessionId").and_then(Value::as_str) == Some(cdp_sid.as_str())
+                    && parsed["method"] == "Page.loadEventFired"
+                {
+                    loaded = true;
+                }
+            }
+
+            let (closed, _) = ws.call(next_id, None, "Browser.close", &json!({}));
+            assert!(closed.get("result").is_some(), "{closed}");
+            json!({ "result": {} })
+        },
+    );
+    assert!(engine.finished());
+
+    let ungated: Vec<Value> = read_trace_lines(&env, "lend-lifo-url-rewrite", RUN_TRACE_REQUESTS)
+        .into_iter()
+        .filter(|entry| entry["event"] == "page.ungated_request")
+        .collect();
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            requested(&proving_ground, CATALOG_HOST, "/catalog/1"),
+            requested(&proving_ground, CATALOG_HOST, "/catalog/2"),
+            ungated.len(),
+        ),
+        (&json!("finished"), 0, 1, 0),
+        "LIFO Fetch.continueRequest({{ url }}) rewrite must hit rewritten URL once, original URL zero times, and record zero false-positive page.ungated_request: {ungated:?}"
     );
 }

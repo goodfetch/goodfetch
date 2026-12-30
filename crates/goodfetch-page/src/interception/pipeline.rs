@@ -343,8 +343,11 @@ impl PageContext {
                 && self.driver.value().gate().is_some()
                 && let Some(network_id) = paused.network_id()
             {
-                self.in_flight
-                    .note_paused_main_document(network_id.as_str(), paused.url());
+                self.in_flight.note_paused_main_document(
+                    network_id.as_str(),
+                    paused.url(),
+                    paused.redirected(),
+                );
             }
         }
         self.received(&paused);

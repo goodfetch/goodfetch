@@ -13,13 +13,38 @@ use super::hoist::{
     hoist_common_required,
 };
 use super::nullable::{
-    NON_INTERACTING_ONE_OF_SIBLINGS, collapse_nullable_any_of, collapse_nullable_ref_any_of,
-    collapse_nullable_tagged_object_one_of, collapse_single_element_enum,
-    def_has_forbidden_single_use_keyword, flatten_nested_any_of, fold_null_const_in_multi_any_of,
-    is_annotation_only_key, widen_mixed_nullable_object_defs,
+    collapse_nullable_any_of, collapse_nullable_ref_any_of, collapse_nullable_tagged_object_one_of,
+    collapse_single_element_enum, flatten_nested_any_of, fold_null_const_in_multi_any_of,
+    widen_mixed_nullable_object_defs,
 };
-use super::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS};
+use super::walk::{
+    NON_INTERACTING_ONE_OF_SIBLINGS, SUBSCHEMA_ARRAY_KEYWORDS, SUBSCHEMA_MAP_KEYWORDS,
+    SUBSCHEMA_VALUE_KEYWORDS, collect_refs, decode_defs_ref, def_has_forbidden_single_use_keyword,
+    def_reaches_self, is_annotation_only_key, resource_allows_def_rewrites,
+    visit_child_subschemas_mut, walk_resource_subschemas, walk_resource_subschemas_mut,
+    walk_subschemas_mut,
+};
 use crate::catalog::Operation;
+
+/// Parameter omitted from `run_start` and `recipe_start` input schemas on MCP
+/// and Framework adapter surfaces because accepting a plugin change is a
+/// granting operation (ADR 0011, ADR 0033, spec #608).
+pub const OMITTED_GRANTING_PARAMS: &[(&str, &str)] = &[
+    ("run.start", "accept_plugin_change"),
+    ("recipe.start", "accept_plugin_change"),
+];
+
+/// Handler-bearing parameters omitted from `crawl_start`'s MCP input schema
+/// because no SDK handler or Hook in code crosses MCP (ADR 0104, spec #611,
+/// issue 1516).
+pub const OMITTED_HANDLER_PARAMS: &[(&str, &str)] = &[
+    ("crawl.start", "hooks"),
+    ("crawl.start", "labels"),
+    ("crawl.start", "datasets"),
+    ("batch.start", "hooks"),
+    ("batch.start", "labels"),
+    ("batch.start", "datasets"),
+];
 
 /// Goodfetch-internal `#[schemars(extend(...))]` keywords used by SDK and doc
 /// codegen, never part of MCP JSON Schema.
@@ -31,29 +56,6 @@ const INTERNAL_EXTENSION_KEYS: &[&str] =
 const RUST_NUMERIC_FORMATS: &[&str] = &[
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "double",
 ];
-
-/// Draft 2020-12 keywords whose values are maps of subschemas (excluding
-/// `"$defs"`, which walkers handle explicitly according to container scope).
-pub(super) const SUBSCHEMA_MAP_KEYWORDS: &[&str] =
-    &["properties", "patternProperties", "dependentSchemas"];
-
-/// Draft 2020-12 keywords whose values are single subschemas.
-pub(super) const SUBSCHEMA_VALUE_KEYWORDS: &[&str] = &[
-    "items",
-    "additionalProperties",
-    "not",
-    "propertyNames",
-    "contains",
-    "if",
-    "then",
-    "else",
-    "unevaluatedProperties",
-    "unevaluatedItems",
-    "contentSchema",
-];
-
-/// Draft 2020-12 keywords whose values are arrays of subschemas.
-pub(super) const SUBSCHEMA_ARRAY_KEYWORDS: &[&str] = &["oneOf", "anyOf", "allOf", "prefixItems"];
 
 /// Standalone Draft 2020-12 keywords permitted in a leaf `$defs` entry eligible
 /// for byte-shrinking inlining. Explicitly excludes subschema applicators,
@@ -166,215 +168,6 @@ fn base_input_schema_from_generated(
     }
 
     object
-}
-
-/// Decodes a local Draft 2020-12 `$defs` reference (`#/$defs/<token>`) per
-/// RFC 3986 percent-decoding and RFC 6901 §6 JSON Pointer fragment syntax.
-///
-/// Rejects non-local references, invalid percent escapes or UTF-8, empty or
-/// multi-segment pointers, and malformed `~` escapes. Unescapes `~1` -> `/`
-/// and `~0` -> `~` in a single pass so `~01` decodes to `~1`.
-pub(super) fn decode_defs_ref(reference: &str) -> Option<String> {
-    let fragment = reference.strip_prefix('#')?;
-    let pointer = percent_decode_utf8(fragment)?;
-    let token = pointer.strip_prefix("/$defs/")?;
-    if token.is_empty() || token.contains('/') {
-        return None;
-    }
-    let mut decoded = String::with_capacity(token.len());
-    let mut chars = token.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '~' {
-            match chars.next()? {
-                '0' => decoded.push('~'),
-                '1' => decoded.push('/'),
-                _ => return None,
-            }
-        } else {
-            decoded.push(ch);
-        }
-    }
-    Some(decoded)
-}
-
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = hex_nibble(*bytes.get(i + 2)?)?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Visits direct child subschema objects in Draft 2020-12 schema positions,
-/// never descending into literal JSON value keywords (`const`, `enum`,
-/// `default`, `examples`, `required`, `dependentRequired`).
-fn visit_child_subschemas(
-    map: &Map<String, Value>,
-    include_defs: bool,
-    f: &mut impl FnMut(&Map<String, Value>),
-) {
-    for &key in SUBSCHEMA_MAP_KEYWORDS {
-        if let Some(Value::Object(entries)) = map.get(key) {
-            for sub in entries.values() {
-                if let Some(sub_map) = sub.as_object() {
-                    f(sub_map);
-                }
-            }
-        }
-    }
-    if include_defs && let Some(Value::Object(defs)) = map.get("$defs") {
-        for sub in defs.values() {
-            if let Some(sub_map) = sub.as_object() {
-                f(sub_map);
-            }
-        }
-    }
-    for &key in SUBSCHEMA_VALUE_KEYWORDS {
-        if let Some(Value::Object(sub_map)) = map.get(key) {
-            f(sub_map);
-        }
-    }
-    for &key in SUBSCHEMA_ARRAY_KEYWORDS {
-        if let Some(Value::Array(items)) = map.get(key) {
-            for sub in items {
-                if let Some(sub_map) = sub.as_object() {
-                    f(sub_map);
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn visit_child_subschemas_mut(
-    map: &mut Map<String, Value>,
-    include_defs: bool,
-    f: &mut impl FnMut(&mut Map<String, Value>),
-) {
-    for &key in SUBSCHEMA_MAP_KEYWORDS {
-        if let Some(Value::Object(entries)) = map.get_mut(key) {
-            for sub in entries.values_mut() {
-                if let Some(sub_map) = sub.as_object_mut() {
-                    f(sub_map);
-                }
-            }
-        }
-    }
-    if include_defs && let Some(Value::Object(defs)) = map.get_mut("$defs") {
-        for sub in defs.values_mut() {
-            if let Some(sub_map) = sub.as_object_mut() {
-                f(sub_map);
-            }
-        }
-    }
-    for &key in SUBSCHEMA_VALUE_KEYWORDS {
-        if let Some(Value::Object(sub_map)) = map.get_mut(key) {
-            f(sub_map);
-        }
-    }
-    for &key in SUBSCHEMA_ARRAY_KEYWORDS {
-        if let Some(Value::Array(items)) = map.get_mut(key) {
-            for sub in items {
-                if let Some(sub_map) = sub.as_object_mut() {
-                    f(sub_map);
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn walk_subschemas(
-    map: &Map<String, Value>,
-    include_defs: bool,
-    f: &mut impl FnMut(&Map<String, Value>),
-) {
-    f(map);
-    visit_child_subschemas(map, include_defs, &mut |child| {
-        walk_subschemas(child, include_defs, f);
-    });
-}
-
-pub(super) fn walk_subschemas_mut(
-    map: &mut Map<String, Value>,
-    include_defs: bool,
-    f: &mut impl FnMut(&mut Map<String, Value>),
-) {
-    f(map);
-    visit_child_subschemas_mut(map, include_defs, &mut |child| {
-        walk_subschemas_mut(child, include_defs, f);
-    });
-}
-
-/// Walks subschemas within the current Draft 2020-12 schema resource, stopping
-/// before any non-root child subschema that declares `"$id"` (an embedded
-/// schema resource whose fragment `$ref`s resolve against its own base URI).
-pub(super) fn walk_resource_subschemas(
-    map: &Map<String, Value>,
-    include_defs: bool,
-    f: &mut impl FnMut(&Map<String, Value>),
-) {
-    f(map);
-    visit_child_subschemas(map, include_defs, &mut |child| {
-        if !child.contains_key("$id") {
-            walk_resource_subschemas(child, include_defs, f);
-        }
-    });
-}
-
-pub(super) fn walk_resource_subschemas_mut(
-    map: &mut Map<String, Value>,
-    include_defs: bool,
-    f: &mut impl FnMut(&mut Map<String, Value>),
-) {
-    f(map);
-    visit_child_subschemas_mut(map, include_defs, &mut |child| {
-        if !child.contains_key("$id") {
-            walk_resource_subschemas_mut(child, include_defs, f);
-        }
-    });
-}
-
-/// Returns `true` when the root schema has no `$id`, every `$ref` in the root
-/// schema resource is a simple single-segment `#/$defs/<key>` pointer, and no
-/// anchor or dynamic scope keywords appear, allowing lossless `$defs` rewrites
-/// without breaking deep JSON Pointers, anchors, or URI references.
-pub(super) fn resource_allows_def_rewrites(schema: &Map<String, Value>) -> bool {
-    if schema.contains_key("$id") {
-        return false;
-    }
-    let mut allowed = true;
-    walk_resource_subschemas(schema, true, &mut |sub| {
-        if sub.contains_key("$anchor")
-            || sub.contains_key("$dynamicAnchor")
-            || sub.contains_key("$dynamicRef")
-        {
-            allowed = false;
-        }
-        if let Some(raw_ref) = sub.get("$ref").and_then(Value::as_str)
-            && decode_defs_ref(raw_ref).is_none()
-        {
-            allowed = false;
-        }
-    });
-    allowed
 }
 
 /// Walks every subschema strictly below the root and its direct root
@@ -775,18 +568,6 @@ fn prune_unreachable_defs(schema: &mut Map<String, Value>) {
     }
 }
 
-pub(super) fn collect_refs(map: &Map<String, Value>, out: &mut Vec<String>) {
-    walk_resource_subschemas(map, false, &mut |sub| {
-        if let Some(def_name) = sub
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(decode_defs_ref)
-        {
-            out.push(def_name);
-        }
-    });
-}
-
 struct RefUsage {
     count: usize,
     all_sites_conflict_free: bool,
@@ -862,30 +643,6 @@ fn leaf_inline_shrinks_bytes(name: &str, def_value: &Value, count: usize) -> boo
         .saturating_add(count.saturating_mul(ref_bytes));
     let cost_inline = count.saturating_mul(def_bytes);
     cost_inline <= cost_keep
-}
-
-pub(super) fn def_reaches_self(start: &str, defs: &Map<String, Value>) -> bool {
-    let Some(Value::Object(start_map)) = defs.get(start) else {
-        return false;
-    };
-    if start_map.contains_key("$id") {
-        return false;
-    }
-    let mut worklist = Vec::new();
-    collect_refs(start_map, &mut worklist);
-    let mut visited = BTreeSet::new();
-    while let Some(name) = worklist.pop() {
-        if name == start {
-            return true;
-        }
-        if visited.insert(name.clone())
-            && let Some(Value::Object(def_map)) = defs.get(&name)
-            && !def_map.contains_key("$id")
-        {
-            collect_refs(def_map, &mut worklist);
-        }
-    }
-    false
 }
 
 fn ref_site_has_only_annotation_siblings(
@@ -986,10 +743,11 @@ mod tests {
 
     use serde_json::{Map, Value, json};
 
+    use super::super::walk::{visit_child_subschemas, walk_subschemas};
     use super::{
         INTERNAL_EXTENSION_KEYS, RUST_NUMERIC_FORMATS, base_input_schema_from_generated,
         break_ref_cycles, collect_refs, compact_schema, decode_defs_ref,
-        generate_raw_params_schema, input_schema_for, visit_child_subschemas, walk_subschemas,
+        generate_raw_params_schema, input_schema_for,
     };
 
     fn base_input_schema(operation: &Operation) -> Map<String, Value> {
@@ -2625,6 +2383,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-case Draft 2020-12 JSON Schema compaction invariant test"
+    )]
     fn b1_and_b3_stop_at_call_site_id_resource_boundaries() {
         // B3: an embedded `$id` subschema referencing `#/$defs/Item` resolves
         // against its own `$defs`, never the root document's `$defs`.
@@ -2761,6 +2523,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-case Draft 2020-12 JSON Schema compaction invariant test"
+    )]
     fn hoists_common_object_type_and_flattens_pure_nested_any_of_losslessly() {
         let mut union_schema: Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
@@ -2873,6 +2639,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-case Draft 2020-12 JSON Schema compaction invariant test"
+    )]
     fn hoist_common_object_type_preserves_anchored_and_scoped_branches() {
         // Branch carrying `$anchor` referenced directly via `$ref: "#branch_a"`
         // must keep `"type": "object"` so `"direct": "not-an-object"` stays invalid.
@@ -3000,6 +2770,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-case Draft 2020-12 JSON Schema compaction invariant test"
+    )]
     fn collapses_nullable_tagged_object_one_of_and_hoists_required_losslessly() {
         let mut schema: Map<String, Value> = serde_json::from_value(json!({
             "type": "object",

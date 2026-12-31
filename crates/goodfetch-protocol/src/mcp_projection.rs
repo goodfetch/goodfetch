@@ -14,7 +14,8 @@ mod dedup;
 mod hoist;
 mod nullable;
 mod schema;
-pub use schema::input_schema_for;
+mod walk;
+pub use schema::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS, input_schema_for};
 
 use crate::catalog::{Operation, OperationClass, OperationKind, Product, Reach, SDK_ONLY};
 use crate::entries::{MODULES, operations_of};
@@ -24,26 +25,6 @@ pub const MAX_TOOL_NAME_CHARS: usize = 39;
 
 /// Maximum length of an MCP tool description (ADR 0065, spec #608).
 pub const MAX_DESCRIPTION_CHARS: usize = 2048;
-
-/// Parameter omitted from `run_start` and `recipe_start` input schemas on MCP
-/// and Framework adapter surfaces because accepting a plugin change is a
-/// granting operation (ADR 0011, ADR 0033, spec #608).
-pub const OMITTED_GRANTING_PARAMS: &[(&str, &str)] = &[
-    ("run.start", "accept_plugin_change"),
-    ("recipe.start", "accept_plugin_change"),
-];
-
-/// Handler-bearing parameters omitted from `crawl_start`'s MCP input schema
-/// because no SDK handler or Hook in code crosses MCP (ADR 0104, spec #611,
-/// issue 1516).
-pub const OMITTED_HANDLER_PARAMS: &[(&str, &str)] = &[
-    ("crawl.start", "hooks"),
-    ("crawl.start", "labels"),
-    ("crawl.start", "datasets"),
-    ("batch.start", "hooks"),
-    ("batch.start", "labels"),
-    ("batch.start", "datasets"),
-];
 
 /// Operations kept off every MCP profile and Framework adapter regardless of
 /// Product (ADRs 0011, 0029, 0041, 0042, 0089, 0092, 0099, 0101, 0106;

@@ -902,34 +902,15 @@ mod tests {
     use super::*;
     use crate::engine::admission::{CallMeta, EngineLinkBounds, validate_bounds};
     use crate::engine::sequence::SequenceSpec;
+    use crate::test_harness::{FakeEngine, paused_runtime};
 
-    type EngLines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
-    type EngWrite = tokio::io::WriteHalf<tokio::io::DuplexStream>;
-
-    async fn read_msg(lines: &mut EngLines) -> Message {
-        let line = lines
-            .next_line()
-            .await
-            .expect("read ok")
-            .expect("stream open");
-        serde_json::from_str(&line).expect("valid JSON-RPC")
-    }
-
-    async fn send_msg(writer: &mut EngWrite, value: &Value) {
-        let mut bytes = serde_json::to_vec(value).expect("serializes");
-        bytes.push(b'\n');
-        writer.write_all(&bytes).await.expect("write ok");
-        writer.flush().await.expect("flush ok");
-    }
-
-    async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, EngLines, EngWrite) {
+    async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, FakeEngine) {
         start_actor_with_cap(tasks, 4, Vec::new()).await
     }
 
     async fn submit_records_cap_one(
         admission: &Arc<Admission>,
-        eng_lines: &mut EngLines,
-        eng_w: &mut EngWrite,
+        engine: &mut FakeEngine,
     ) -> (i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>) {
         let (id, rx) = admission
             .submit(
@@ -944,55 +925,44 @@ mod tests {
                 Some(SequenceSpec::Records { max_records: 1 }),
             )
             .expect("submit");
-        let Message::Request(req) = read_msg(eng_lines).await else {
+        let Message::Request(req) = engine.read_message_blocking().await else {
             panic!("expected run.records request");
         };
         assert_eq!(req.id, RequestId::Number(id));
-        let _ = read_msg(eng_lines).await; // initial $/credit
-        send_msg(
-            eng_w,
-            &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id, "record": { "number": 1 } } }),
-        )
-        .await;
-        let _ = read_msg(eng_lines).await; // replenish $/credit
+        let _ = engine.read_message_blocking().await; // initial $/credit
+        engine
+            .send_record(&RequestId::Number(id), json!({ "number": 1 }))
+            .await;
+        let _ = engine.read_message_blocking().await; // replenish $/credit
         (id, rx)
     }
 
     #[test]
     fn await_terminal_cancel_distinguishes_caller_cancel_before_and_after_local_truncation() {
-        let rt = goodfetch_runtime::current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .expect("paused runtime builds");
+        let rt = paused_runtime();
         rt.block_on(async {
             let tasks = TaskTracker::new();
-            let (admission, mut eng_lines, mut eng_w) = start_actor(&tasks).await;
+            let (admission, mut engine) = start_actor(&tasks).await;
 
             // Case 1: Caller cancels (AwaitTerminal) BEFORE local cap; a subsequent buffered
             // record crosses the cap without emitting a second $/cancel, and call_cancelled propagates.
-            let (id1, rx1) = submit_records_cap_one(&admission, &mut eng_lines, &mut eng_w).await;
+            let (id1, rx1) = submit_records_cap_one(&admission, &mut engine).await;
             admission.cancel(id1, CancelReply::AwaitTerminal);
-            let Message::Notification(cancel1) = read_msg(&mut eng_lines).await else {
+            let Message::Notification(cancel1) = engine.read_message_blocking().await else {
                 panic!("expected $/cancel for id1");
             };
             assert_eq!(cancel1.method, "$/cancel");
             assert_eq!(cancel1.params.unwrap()["id"], id1);
 
-            send_msg(
-                &mut eng_w,
-                &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id1, "record": { "number": 2 } } }),
-            )
-            .await;
-            send_msg(
-                &mut eng_w,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id1,
-                    "error": cancelled_call(CancelledBy::Client, "caller won")
-                }),
-            )
-            .await;
+            engine
+                .send_record(&RequestId::Number(id1), json!({ "number": 2 }))
+                .await;
+            engine
+                .reply_error_object(
+                    &RequestId::Number(id1),
+                    &cancelled_call(CancelledBy::Client, "caller won"),
+                )
+                .await;
             let err1 = rx1
                 .await
                 .unwrap()
@@ -1002,13 +972,11 @@ mod tests {
 
             // Case 2: Local truncation fires FIRST, then concurrent AwaitTerminal caller cancel
             // arrives -> no duplicate $/cancel, and call_cancelled settles with truncated records.
-            let (id2, rx2) = submit_records_cap_one(&admission, &mut eng_lines, &mut eng_w).await;
-            send_msg(
-                &mut eng_w,
-                &json!({ "jsonrpc": "2.0", "method": "$/record", "params": { "id": id2, "record": { "number": 2 } } }),
-            )
-            .await;
-            let Message::Notification(cancel2) = read_msg(&mut eng_lines).await else {
+            let (id2, rx2) = submit_records_cap_one(&admission, &mut engine).await;
+            engine
+                .send_record(&RequestId::Number(id2), json!({ "number": 2 }))
+                .await;
+            let Message::Notification(cancel2) = engine.read_message_blocking().await else {
                 panic!("expected local $/cancel for id2");
             };
             assert_eq!(cancel2.method, "$/cancel");
@@ -1018,15 +986,12 @@ mod tests {
             for _ in 0..16 {
                 tokio::task::yield_now().await;
             }
-            send_msg(
-                &mut eng_w,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id2,
-                    "error": cancelled_call(CancelledBy::Client, "local truncation abort")
-                }),
-            )
-            .await;
+            engine
+                .reply_error_object(
+                    &RequestId::Number(id2),
+                    &cancelled_call(CancelledBy::Client, "local truncation abort"),
+                )
+                .await;
 
             let outcome2 = rx2
                 .await
@@ -1048,11 +1013,9 @@ mod tests {
         tasks: &TaskTracker,
         cap: u64,
         timeouts: Vec<Value>,
-    ) -> (Arc<Admission>, EngLines, EngWrite) {
-        let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
+    ) -> (Arc<Admission>, FakeEngine) {
+        let (mcp_io, mut engine) = FakeEngine::duplex_pair();
         let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
-        let (eng_r, mut eng_w) = tokio::io::split(engine_io);
-        let mut eng_lines = BufReader::new(eng_r).lines();
 
         let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
         let (writes, writer_rx) = write_queue();
@@ -1084,27 +1047,16 @@ mod tests {
         );
         tasks.spawn(actor.run(mcp_r, mcp_w, writes, writer_rx, hello_tx));
 
-        let Message::Request(hello) = read_msg(&mut eng_lines).await else {
-            panic!("expected hello");
-        };
-        send_msg(
-            &mut eng_w,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": hello.id,
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "foxhound",
-                    "product_version": "0.1.0",
-                    "engine_instance": "01actortest00000000000",
-                    "max_calls_in_flight": cap,
-                    "timeouts": timeouts,
-                }
-            }),
-        )
-        .await;
+        engine
+            .accept_hello_blocking(
+                Product::Foxhound,
+                "01actortest00000000000",
+                Some(cap),
+                &timeouts,
+            )
+            .await;
         let _ = hello_rx.await.unwrap().expect("hello ok");
-        (admission, eng_lines, eng_w)
+        (admission, engine)
     }
 
     #[test]
@@ -1113,14 +1065,10 @@ mod tests {
         reason = "test verifies Admission::submit from a non-Tokio OS thread"
     )]
     fn inbox_wait_counts_toward_expiry_and_wire_timeout_subtraction() {
-        let rt = goodfetch_runtime::current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .expect("paused runtime builds");
+        let rt = paused_runtime();
         rt.block_on(async {
             let tasks = TaskTracker::new();
-            let (admission, mut eng_lines, mut eng_w) = start_actor_with_cap(
+            let (admission, mut engine) = start_actor_with_cap(
                 &tasks,
                 4,
                 vec![json!({
@@ -1175,7 +1123,7 @@ mod tests {
             assert_eq!(err_def.error.data.code, "deadline_exceeded");
             assert_eq!(err_def.error.data.details["waited_for"], "calls_in_flight");
 
-            let Message::Request(req_exp) = read_msg(&mut eng_lines).await else {
+            let Message::Request(req_exp) = engine.read_message_blocking().await else {
                 panic!("expected explicit page.goto request");
             };
             assert_eq!(req_exp.id, RequestId::Number(id_exp));
@@ -1184,11 +1132,7 @@ mod tests {
                 150,
                 "explicit wire timeout must subtract 350ms inbox wait"
             );
-            send_msg(
-                &mut eng_w,
-                &json!({"jsonrpc": "2.0", "id": id_exp, "result": {}}),
-            )
-            .await;
+            engine.reply_ok(&RequestId::Number(id_exp), json!({})).await;
             assert!(rx_exp.await.unwrap().is_ok());
 
             // 1 ms floor on 499.6 ms inbox wait + non-Tokio OS thread timed submit.
@@ -1213,16 +1157,14 @@ mod tests {
             .join()
             .expect("non-Tokio thread must not panic");
             tokio::time::advance(std::time::Duration::from_micros(499_600)).await;
-            let Message::Request(req_floor) = read_msg(&mut eng_lines).await else {
+            let Message::Request(req_floor) = engine.read_message_blocking().await else {
                 panic!("expected floored page.goto");
             };
             assert_eq!(req_floor.id, RequestId::Number(id_floor));
             assert_eq!(req_floor.params.as_ref().unwrap()["timeout"], 1);
-            send_msg(
-                &mut eng_w,
-                &json!({"jsonrpc": "2.0", "id": id_floor, "result": {}}),
-            )
-            .await;
+            engine
+                .reply_ok(&RequestId::Number(id_floor), json!({}))
+                .await;
             assert!(rx_floor.await.unwrap().is_ok());
 
             admission.close();
@@ -1232,19 +1174,18 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies free-slot and saturated commit-time FIFO ordering, queued cancel, and expiry"
+    )]
     fn out_of_order_commit_submission_dispatches_in_commit_time_fifo_on_saturated_path() {
-        let rt = goodfetch_runtime::current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .expect("paused runtime builds");
+        let rt = paused_runtime();
         rt.block_on(async {
             let tasks = TaskTracker::new();
 
             // 1) Free-slot path (`cap = 4`): higher ID committed first dispatches first.
             {
-                let (admission, mut eng_lines, mut eng_w) =
-                    start_actor_with_cap(&tasks, 4, Vec::new()).await;
+                let (admission, mut engine) = start_actor_with_cap(&tasks, 4, Vec::new()).await;
                 let (id_low, permit_low) = admission.reserve_slot().expect("reserve low");
                 let (id_high, permit_high) = admission.reserve_slot().expect("reserve high");
                 assert!(id_low < id_high);
@@ -1289,32 +1230,25 @@ mod tests {
                     )
                     .expect("commit low second");
 
-                let Message::Request(r1) = read_msg(&mut eng_lines).await else {
+                let Message::Request(r1) = engine.read_message_blocking().await else {
                     panic!("expected free-slot first");
                 };
-                let Message::Request(r2) = read_msg(&mut eng_lines).await else {
+                let Message::Request(r2) = engine.read_message_blocking().await else {
                     panic!("expected free-slot second");
                 };
                 assert_eq!(r1.id, RequestId::Number(id_high));
                 assert_eq!(r2.id, RequestId::Number(id_low));
-                send_msg(
-                    &mut eng_w,
-                    &json!({"jsonrpc": "2.0", "id": id_high, "result": {}}),
-                )
-                .await;
-                send_msg(
-                    &mut eng_w,
-                    &json!({"jsonrpc": "2.0", "id": id_low, "result": {}}),
-                )
-                .await;
+                engine
+                    .reply_ok(&RequestId::Number(id_high), json!({}))
+                    .await;
+                engine.reply_ok(&RequestId::Number(id_low), json!({})).await;
                 assert!(rx_high.await.unwrap().is_ok());
                 assert!(rx_low.await.unwrap().is_ok());
                 admission.close();
             }
 
             // 2) Saturated path (`cap = 1`): FIFO dispatch, queued cancellation, and queued expiry.
-            let (admission, mut eng_lines, mut eng_w) =
-                start_actor_with_cap(&tasks, 1, Vec::new()).await;
+            let (admission, mut engine) = start_actor_with_cap(&tasks, 1, Vec::new()).await;
 
             // Occupy the single max_calls_in_flight=1 slot.
             let (blocker_id, blocker_rx) = admission
@@ -1327,7 +1261,7 @@ mod tests {
                     None,
                 )
                 .expect("blocker submit");
-            let Message::Request(blocker_req) = read_msg(&mut eng_lines).await else {
+            let Message::Request(blocker_req) = engine.read_message_blocking().await else {
                 panic!("expected blocker");
             };
             assert_eq!(blocker_req.id, RequestId::Number(blocker_id));
@@ -1438,14 +1372,12 @@ mod tests {
             );
 
             // Release blocker: remaining calls must dispatch in commit-time FIFO (id_high then id_low).
-            send_msg(
-                &mut eng_w,
-                &json!({"jsonrpc": "2.0", "id": blocker_id, "result": {}}),
-            )
-            .await;
+            engine
+                .reply_ok(&RequestId::Number(blocker_id), json!({}))
+                .await;
             assert!(blocker_rx.await.unwrap().is_ok());
 
-            let Message::Request(first_queued) = read_msg(&mut eng_lines).await else {
+            let Message::Request(first_queued) = engine.read_message_blocking().await else {
                 panic!("expected first queued request");
             };
             assert_eq!(
@@ -1453,22 +1385,16 @@ mod tests {
                 RequestId::Number(id_high),
                 "higher request ID committed earlier must dispatch before lower request ID"
             );
-            send_msg(
-                &mut eng_w,
-                &json!({"jsonrpc": "2.0", "id": id_high, "result": {}}),
-            )
-            .await;
+            engine
+                .reply_ok(&RequestId::Number(id_high), json!({}))
+                .await;
             assert!(rx_high.await.unwrap().is_ok());
 
-            let Message::Request(second_queued) = read_msg(&mut eng_lines).await else {
+            let Message::Request(second_queued) = engine.read_message_blocking().await else {
                 panic!("expected second queued request");
             };
             assert_eq!(second_queued.id, RequestId::Number(id_low));
-            send_msg(
-                &mut eng_w,
-                &json!({"jsonrpc": "2.0", "id": id_low, "result": {}}),
-            )
-            .await;
+            engine.reply_ok(&RequestId::Number(id_low), json!({})).await;
             assert!(rx_low.await.unwrap().is_ok());
 
             admission.close();

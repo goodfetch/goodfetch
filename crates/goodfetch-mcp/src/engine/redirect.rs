@@ -583,7 +583,6 @@ pub(super) async fn open_redirect_link(
             call_timeout,
             &runtime,
             tracker_guard.tracker(),
-            None,
         ) => match res {
             Ok(greeted) => Ok((greeted, tracker_guard.take())),
             Err(err) => {

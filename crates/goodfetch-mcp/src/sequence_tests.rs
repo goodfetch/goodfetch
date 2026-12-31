@@ -4,35 +4,25 @@
 //! ticket #5120).
 
 use std::future::Future;
-use std::pin::Pin;
-use std::task::Poll;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
 use goodfetch_protocol::error_code::ErrorCode;
-use goodfetch_protocol::jsonrpc::{
-    ErrorData, ErrorObject, Message, ProtocolFailure, Request, RequestId, TraceContext,
-};
+use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, ProtocolFailure, TraceContext};
 use serde_json::{Map, Value, json};
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf, WriteHalf,
-};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::engine::{CallMeta, EngineLink, EngineLinkConfig};
+use crate::engine::{CallMeta, EngineLink, EngineLinkBounds, EngineLinkConfig};
+use crate::test_harness::{FakeEngine, await_handle, connect_fake_engine, paused_runtime};
 
 fn run_paused<F, Fut>(body: F)
 where
     F: FnOnce(TaskTracker) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let runtime = goodfetch_runtime::current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .expect("paused runtime builds");
+    let runtime = paused_runtime();
     runtime.block_on(async move {
         let tasks = TaskTracker::new();
         body(tasks.clone()).await;
@@ -41,163 +31,10 @@ where
     });
 }
 
-async fn await_handle<T>(handle: &mut JoinHandle<T>, label: &str) -> T {
-    for _ in 0..800 {
-        if handle.is_finished() {
-            return handle.await.expect("spawned task should not panic");
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("timed out waiting (800 yields) for {label}");
-}
-
-struct FakeEngine {
-    lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
-    write: WriteHalf<DuplexStream>,
-}
-
-impl FakeEngine {
-    fn new(stream: DuplexStream) -> Self {
-        let (read, write) = tokio::io::split(stream);
-        Self {
-            lines: BufReader::new(read).lines(),
-            write,
-        }
-    }
-
-    async fn try_next_line_once(&mut self) -> Option<std::io::Result<Option<String>>> {
-        let mut fut = Box::pin(self.lines.next_line());
-        std::future::poll_fn(|cx| match Pin::new(&mut fut).poll(cx) {
-            Poll::Ready(val) => Poll::Ready(Some(val)),
-            Poll::Pending => Poll::Ready(None),
-        })
-        .await
-    }
-
-    async fn read_message(&mut self) -> Message {
-        for _ in 0..800 {
-            if let Some(outcome) = self.try_next_line_once().await {
-                let line = outcome
-                    .expect("engine read error")
-                    .expect("engine stream closed unexpectedly");
-                return serde_json::from_str(&line).expect("valid JSON-RPC message");
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("expected a JSON-RPC message from MCP link, but none arrived within 800 yields");
-    }
-
-    async fn try_read_message(&mut self) -> Option<Message> {
-        for _ in 0..40 {
-            if let Some(outcome) = self.try_next_line_once().await {
-                return outcome.expect("engine read error").map(|line| {
-                    serde_json::from_str::<Message>(&line).expect("valid JSON-RPC message")
-                });
-            }
-            tokio::task::yield_now().await;
-        }
-        None
-    }
-
-    async fn read_request(&mut self) -> Request {
-        match self.read_message().await {
-            Message::Request(req) => req,
-            other => panic!("expected JSON-RPC request, got {other:?}"),
-        }
-    }
-
-    async fn expect_credit(&mut self, id: &RequestId, expected_credits: u64) {
-        let Message::Notification(notif) = self.read_message().await else {
-            panic!("expected $/credit notification");
-        };
-        assert_eq!(notif.method, "$/credit");
-        let params = notif.params.expect("$/credit params");
-        assert_eq!(params["id"], json!(id));
-        assert_eq!(params["credits"], expected_credits);
-    }
-
-    async fn expect_cancel(&mut self, id: &RequestId) {
-        let Message::Notification(notif) = self.read_message().await else {
-            panic!("expected $/cancel notification");
-        };
-        assert_eq!(notif.method, "$/cancel");
-        let params = notif.params.expect("$/cancel params");
-        assert_eq!(params["id"], json!(id));
-    }
-
-    async fn assert_no_message(&mut self, context: &str) {
-        if let Some(msg) = self.try_read_message().await {
-            panic!("expected no engine message ({context}), got {msg:?}");
-        }
-    }
-
-    async fn write_json(&mut self, value: &Value) {
-        let mut bytes = serde_json::to_vec(value).expect("JSON serializes");
-        bytes.push(b'\n');
-        self.write.write_all(&bytes).await.expect("write ok");
-        self.write.flush().await.expect("flush ok");
-    }
-
-    async fn reply_hello(&mut self, id: &RequestId, max_calls_in_flight: Option<u64>) {
-        let mut result = Map::new();
-        result.insert("protocol_version".to_owned(), json!("0.1"));
-        result.insert("product".to_owned(), json!("foxhound"));
-        result.insert("product_version".to_owned(), json!("0.1.0"));
-        result.insert("engine_instance".to_owned(), json!("01seqtestengine00000"));
-        if let Some(cap) = max_calls_in_flight {
-            result.insert("max_calls_in_flight".to_owned(), json!(cap));
-        }
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": Value::Object(result),
-        }))
-        .await;
-    }
-
-    async fn send_record(&mut self, id: &RequestId, record: Value) {
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "method": "$/record",
-            "params": { "id": id, "record": record },
-        }))
-        .await;
-    }
-
-    async fn send_chunk(&mut self, id: &RequestId, offset: u64, data: &str) {
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "method": "$/chunk",
-            "params": { "id": id, "offset": offset, "data": data },
-        }))
-        .await;
-    }
-
-    async fn reply_ok(&mut self, id: &RequestId, result: Value) {
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        }))
-        .await;
-    }
-
-    async fn reply_error(&mut self, id: &RequestId, error: &ErrorObject) {
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": error,
-        }))
-        .await;
-    }
-}
-
 async fn connect_link(
     tasks: &TaskTracker,
     max_calls_in_flight: Option<u64>,
 ) -> (EngineLink, FakeEngine) {
-    let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
-    let mut engine = FakeEngine::new(engine_io);
     let config = EngineLinkConfig {
         product: Product::Foxhound,
         product_version: ProductVersion::parse("0.1.0").unwrap(),
@@ -206,12 +43,15 @@ async fn connect_link(
         redirect_dialer: None,
         connect_timeout: None,
     };
-    let conn = tasks.spawn(EngineLink::connect(mcp_io, config));
-    let hello = engine.read_request().await;
-    assert_eq!(hello.method, "hello");
-    engine.reply_hello(&hello.id, max_calls_in_flight).await;
-    let (link, _) = conn.await.expect("connect task ok").expect("connect ok");
-    (link, engine)
+    connect_fake_engine(
+        tasks,
+        config,
+        EngineLinkBounds::default(),
+        "01seqtestengine00000",
+        max_calls_in_flight,
+        &[],
+    )
+    .await
 }
 
 fn obj(value: Value) -> Map<String, Value> {
@@ -327,7 +167,7 @@ fn call_records_over_cap_returns_truncated_records_when_engine_aborts_with_call_
 
         // Engine obeys real CancelMode::Abort and answers call_cancelled.
         engine
-            .reply_error(
+            .reply_error_object(
                 &req.id,
                 &cancelled_call(CancelledBy::Client, "aborted by $/cancel"),
             )
@@ -478,7 +318,7 @@ fn call_records_caller_cancel_before_cap_and_concurrent_cancel_after_local_cance
         assert_eq!(err_a.data.code, "call_cancelled");
         engine.expect_cancel(&req_a.id).await;
         engine
-            .reply_error(
+            .reply_error_object(
                 &req_a.id,
                 &cancelled_call(CancelledBy::Client, "caller cancelled"),
             )
@@ -510,7 +350,7 @@ fn call_records_caller_cancel_before_cap_and_concurrent_cancel_after_local_cance
             .await;
 
         engine
-            .reply_error(&req_b.id, &cancelled_call(CancelledBy::Client, "aborted"))
+            .reply_error_object(&req_b.id, &cancelled_call(CancelledBy::Client, "aborted"))
             .await;
         let waiting_req = engine.read_request().await;
         assert_eq!(waiting_req.method, "run.report");
@@ -536,7 +376,7 @@ fn call_records_propagates_non_cancel_engine_errors_and_connection_loss_untouche
         let req1 = engine.read_request().await;
         engine.expect_credit(&req1.id, 32).await;
         engine
-            .reply_error(
+            .reply_error_object(
                 &req1.id,
                 &custom_error("dataset_unknown", "unknown dataset"),
             )
@@ -559,7 +399,7 @@ fn call_records_propagates_non_cancel_engine_errors_and_connection_loss_untouche
             .await;
         engine.expect_cancel(&req2.id).await;
         engine
-            .reply_error(&req2.id, &custom_error("dataset_gap", "retention gap"))
+            .reply_error_object(&req2.id, &custom_error("dataset_gap", "retention gap"))
             .await;
         let err2 = await_handle(&mut call2, "dataset_gap")
             .await
@@ -661,7 +501,7 @@ fn stream_export_over_cap_cancels_immediately_and_returns_invalid_params_on_abor
             .assert_no_message("no duplicate $/cancel or credit after export over-cap")
             .await;
         engine
-            .reply_error(
+            .reply_error_object(
                 &req_a.id,
                 &cancelled_call(CancelledBy::Client, "export aborted"),
             )
@@ -718,7 +558,7 @@ fn stream_export_invalid_base64_cancels_immediately_and_surfaces_decode_error() 
             .assert_no_message("no credit after invalid base64")
             .await;
         engine
-            .reply_error(
+            .reply_error_object(
                 &req_a.id,
                 &cancelled_call(CancelledBy::Client, "aborted on bad base64"),
             )
@@ -759,7 +599,7 @@ fn stream_export_invalid_base64_cancels_immediately_and_surfaces_decode_error() 
         let req_c = engine.read_request().await;
         engine.expect_credit(&req_c.id, 32).await;
         engine
-            .reply_error(
+            .reply_error_object(
                 &req_c.id,
                 &custom_error("export_not_found", "no such export"),
             )
@@ -794,7 +634,7 @@ fn stream_export_caller_cancel_before_and_after_local_cap_avoids_duplicate_cance
         assert_eq!(err_a.data.code, "call_cancelled");
         engine.expect_cancel(&req_a.id).await;
         engine
-            .reply_error(
+            .reply_error_object(
                 &req_a.id,
                 &cancelled_call(CancelledBy::Client, "caller cancelled export"),
             )
@@ -824,7 +664,7 @@ fn stream_export_caller_cancel_before_and_after_local_cap_avoids_duplicate_cance
             .await;
 
         engine
-            .reply_error(
+            .reply_error_object(
                 &req_b.id,
                 &cancelled_call(CancelledBy::Client, "export aborted"),
             )

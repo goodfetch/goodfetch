@@ -47,6 +47,10 @@ pub enum World {
     Isolated,
 }
 
+// Flat `Operation::params` structs stay explicit (no macro / `#[serde(flatten)]`):
+// `xtask codegen` parses param field ASTs directly and `#[serde(deny_unknown_fields)]`
+// is incompatible with `#[serde(flatten)]`.
+
 /// What `page.evaluate` takes: the page, the function's source, its
 /// argument and its world.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

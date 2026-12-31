@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{Map, Value};
 
-use super::schema::{collect_refs, decode_defs_ref, visit_child_subschemas_mut};
+use super::walk::{collect_refs, decode_defs_ref, visit_child_subschemas_mut};
 
 /// Breaks any recursive `$ref` cycle inside an MCP tool's `inputSchema` so
 /// strict LLM tool-schema validators and adapters that eagerly inline `$defs`

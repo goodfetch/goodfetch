@@ -122,6 +122,10 @@ pub struct WaitForLoadStateParams {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Reached {}
 
+// Flat `Operation::params` structs stay explicit (no macro / `#[serde(flatten)]`):
+// `xtask codegen` parses param field ASTs directly and `#[serde(deny_unknown_fields)]`
+// is incompatible with `#[serde(flatten)]`.
+
 /// What `page.wait_for_function` takes: the page, the function's source,
 /// its argument, its world, and how often it is checked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

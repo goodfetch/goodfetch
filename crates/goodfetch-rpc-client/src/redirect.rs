@@ -313,21 +313,13 @@ impl RedirectOrchestrator {
         call_timeout: Option<Duration>,
         runtime: &Handle,
         tracker: &TaskTracker,
-        on_log: Option<fn(Option<Value>)>,
     ) -> Result<GreetedRedirect, ErrorObject> {
         let Some(advertise_url) = run_moved_advertise_url(&original) else {
             return Err(original);
         };
         let advertise_url = advertise_url.to_owned();
         match self
-            .open_greeted(
-                &advertise_url,
-                hello,
-                call_timeout,
-                runtime,
-                tracker,
-                on_log,
-            )
+            .open_greeted(&advertise_url, hello, call_timeout, runtime, tracker, None)
             .await
         {
             Ok(greeted) => Ok(greeted),
@@ -571,7 +563,6 @@ mod tests {
                     Some(Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 100)),
                     &tokio::runtime::Handle::current(),
                     &tracker,
-                    None,
                 )
                 .await
                 .expect("redirect hello succeeds");
@@ -718,7 +709,6 @@ mod tests {
                     None,
                     &tokio::runtime::Handle::current(),
                     &tracker,
-                    None,
                 )
                 .await
                 .unwrap_err();
@@ -734,7 +724,6 @@ mod tests {
                     None,
                     &tokio::runtime::Handle::current(),
                     &tracker,
-                    None,
                 )
                 .await
                 .unwrap_err();

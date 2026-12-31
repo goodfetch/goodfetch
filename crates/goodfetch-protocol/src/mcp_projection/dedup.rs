@@ -13,11 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
-use super::nullable::def_has_forbidden_single_use_keyword;
-use super::schema::{
+use super::walk::{
     SUBSCHEMA_ARRAY_KEYWORDS, SUBSCHEMA_MAP_KEYWORDS, SUBSCHEMA_VALUE_KEYWORDS, decode_defs_ref,
-    def_reaches_self, resource_allows_def_rewrites, walk_resource_subschemas,
-    walk_resource_subschemas_mut, walk_subschemas,
+    def_has_forbidden_single_use_keyword, def_reaches_self, resource_allows_def_rewrites,
+    walk_resource_subschemas, walk_resource_subschemas_mut, walk_subschemas,
 };
 
 /// Upper bound on greedy deduplication passes per tool schema.

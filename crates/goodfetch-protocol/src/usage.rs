@@ -23,7 +23,7 @@ use crate::catalog::{
     ProtocolVersion, Reach, Setting, SharedType, SharedTypeValue, Stability, ValueKind, schema_of,
     wire_millis,
 };
-use crate::run::{LimitScope, LimitSetter, Period};
+use crate::run::{LimitScope, LimitSetter, Period, limit_descriptor_struct};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -97,38 +97,27 @@ pub const PLUGIN_STREAM_BYTES: &str = "plugin_stream_bytes";
 /// charges it).
 pub const PLUGIN_STREAM_TIME: &str = "plugin_stream_time";
 
-/// One Limit of the Usage ledger: a generic row, which a newer engine may
-/// write with a scope kind, a Usage kind, a currency or a period this one
-/// does not know (ADR 0041).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Limit {
-    /// What it is on.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub scope: LimitScope,
-    /// The Usage kind it caps, a value of a type both Products share.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub usage_kind: String,
-    /// The currency it caps the Usage kind's price in, an ISO 4217 code;
-    /// none for a Limit on the Usage itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub currency: Option<String>,
-    /// The period it counts over; none for a Limit that never starts again,
-    /// such as a Client connection's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub period: Option<Period>,
-    /// How much it allows per period: a count of the Usage kind, or
-    /// millionths of the currency.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub amount: u64,
-    /// Whether an engine that cannot evaluate it must refuse the runs it
-    /// cannot place outside it, with `limit_not_understood`.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub must_understand: bool,
-    /// Who set it.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub set_by: LimitSetter,
+limit_descriptor_struct! {
+    /// One Limit of the Usage ledger: a generic row, which a newer engine may
+    /// write with a scope kind, a Usage kind, a currency or a period this one
+    /// does not know (ADR 0041).
+    pub struct Limit {
+        scope_doc = "What it is on.",
+        usage_kind_doc = "The Usage kind it caps, a value of a type both Products share.",
+        currency_doc = "The currency it caps the Usage kind's price in, an ISO 4217 code;\nnone for a Limit on the Usage itself.",
+        period_doc = "The period it counts over; none for a Limit that never starts again,\nsuch as a Client connection's.",
+        /// How much it allows per period: a count of the Usage kind, or
+        /// millionths of the currency.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub amount: u64,
+        /// Whether an engine that cannot evaluate it must refuse the runs it
+        /// cannot place outside it, with `limit_not_understood`.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub must_understand: bool,
+        /// Who set it.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub set_by: LimitSetter,
+    }
 }
 
 /// What the engine that read a Limit makes of it.
@@ -198,6 +187,10 @@ pub struct UsageListResult {
     #[schemars(extend("arrived_in" = "0.1"))]
     pub limits: Vec<LimitUsage>,
 }
+
+// Flat `Operation::params` structs (`UsageSetParams`, `UsageRaiseParams`) stay
+// explicit (no macro / `#[serde(flatten)]`): `xtask codegen` parses param field
+// ASTs directly and `#[serde(deny_unknown_fields)]` is incompatible with flatten.
 
 /// What `usage.set` takes: a Limit of the caller's own, which holds beside
 /// the others, so the tightest one holds.

@@ -610,11 +610,8 @@ mod tests {
 
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::ProductVersion;
-    use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, Message, Request, TraceContext};
-    use serde_json::{Map, Value, json};
-    use tokio::io::{
-        AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf, WriteHalf,
-    };
+    use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, TraceContext};
+    use serde_json::{Map, json};
     use tokio::sync::{Notify, mpsc};
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
@@ -622,6 +619,7 @@ mod tests {
     use super::*;
     use crate::engine::{EngineConnector, EngineLinkConfig};
     use crate::sync::{AtomicUsize, Ordering};
+    use crate::test_harness::{FakeEngine, poll_once};
 
     impl EngineLinkHandle {
         async fn acquire(&self) -> Result<AcquiredLink, EngineLinkError> {
@@ -636,70 +634,11 @@ mod tests {
             .expect("current-thread runtime builds")
     }
 
-    struct HandleFakeEngine {
-        lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
-        write: WriteHalf<DuplexStream>,
-    }
-
-    impl HandleFakeEngine {
-        fn new(stream: DuplexStream) -> Self {
-            let (read, write) = tokio::io::split(stream);
-            Self {
-                lines: BufReader::new(read).lines(),
-                write,
-            }
-        }
-
-        async fn read_request(&mut self) -> Request {
-            loop {
-                let line = self
-                    .lines
-                    .next_line()
-                    .await
-                    .expect("read line")
-                    .expect("stream still open");
-                if let Message::Request(req) = serde_json::from_str(&line).expect("json-rpc") {
-                    return req;
-                }
-            }
-        }
-
-        async fn write_json(&mut self, value: &Value) {
-            let mut bytes = serde_json::to_vec(value).expect("serialize");
-            bytes.push(b'\n');
-            self.write.write_all(&bytes).await.expect("write");
-            self.write.flush().await.expect("flush");
-        }
-
-        async fn reply_hello(&mut self, max_calls_in_flight: Option<u64>) {
-            let req = self.read_request().await;
-            assert_eq!(req.method, "hello");
-            let mut res = Map::new();
-            res.insert("protocol_version".to_owned(), json!("0.1"));
-            res.insert("product".to_owned(), json!("collie"));
-            res.insert("product_version".to_owned(), json!("0.1.0"));
-            res.insert(
-                "engine_instance".to_owned(),
-                json!("01handletestengine000000"),
-            );
-            if let Some(cap) = max_calls_in_flight {
-                res.insert("max_calls_in_flight".to_owned(), json!(cap));
-            }
-            self.write_json(&json!({
-                "jsonrpc": "2.0",
-                "id": req.id,
-                "result": Value::Object(res),
-            }))
-            .await;
-        }
-    }
-
     async fn open_live_pair(
         tasks: &TaskTracker,
         max_calls_in_flight: Option<u64>,
-    ) -> (EngineLink, HandleFakeEngine) {
-        let (mcp_io, eng_io) = tokio::io::duplex(64 * 1024);
-        let mut engine = HandleFakeEngine::new(eng_io);
+    ) -> (EngineLink, FakeEngine) {
+        let (mcp_io, mut engine) = FakeEngine::duplex_pair();
         let config = EngineLinkConfig {
             product: Product::Collie,
             product_version: ProductVersion::parse("0.1.0").unwrap(),
@@ -709,7 +648,14 @@ mod tests {
             connect_timeout: None,
         };
         let connect_task = tasks.spawn(EngineLink::connect(mcp_io, config));
-        engine.reply_hello(max_calls_in_flight).await;
+        engine
+            .accept_hello_blocking(
+                Product::Collie,
+                "01handletestengine000000",
+                max_calls_in_flight,
+                &[],
+            )
+            .await;
         let (link, _) = connect_task
             .await
             .expect("connect task ok")
@@ -731,7 +677,7 @@ mod tests {
 
     struct QueueConnector {
         steps: Mutex<VecDeque<ConnectStep>>,
-        engines: Mutex<Vec<HandleFakeEngine>>,
+        engines: Mutex<Vec<FakeEngine>>,
         attempts: AtomicUsize,
         tasks: TaskTracker,
     }
@@ -750,7 +696,7 @@ mod tests {
             self.attempts.load(Ordering::SeqCst)
         }
 
-        fn take_engine(&self) -> HandleFakeEngine {
+        fn take_engine(&self) -> FakeEngine {
             self.engines.lock().remove(0)
         }
     }
@@ -997,6 +943,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises pre-send reconnect, flapping fail-closed, and post-evict reconnect limits"
+    )]
     fn presend_closed_triggers_at_most_one_transparent_reconnect_and_flapping_fails_closed() {
         test_rt().block_on(async {
             let tasks = TaskTracker::new();
@@ -1080,9 +1030,9 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             };
-            let mut req = eng2.read_request().await;
+            let mut req = eng2.read_request_blocking().await;
             if req.method == "events.subscribe" {
-                req = eng2.read_request().await;
+                req = eng2.read_request_blocking().await;
             }
             assert_eq!(req.method, "run.report");
             eng2.write_json(&json!({
@@ -1158,6 +1108,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies in-flight and queued failure without replay followed by clean reconnect"
+    )]
     fn queued_and_in_flight_calls_fail_without_replay_while_next_call_reconnects() {
         test_rt().block_on(async {
             let tasks = TaskTracker::new();
@@ -1204,7 +1158,7 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             };
-            let start_req = eng1.read_request().await;
+            let start_req = eng1.read_request_blocking().await;
             assert_eq!(start_req.method, "run.start");
 
             // Queue a second call behind the cap-1 in-flight call.
@@ -1262,7 +1216,7 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             };
-            let req2 = eng2.read_request().await;
+            let req2 = eng2.read_request_blocking().await;
             assert_eq!(req2.method, "run.report");
             eng2.write_json(&json!({
                 "jsonrpc": "2.0",
@@ -1487,11 +1441,11 @@ mod tests {
             });
             loss_entered.notified().await;
 
-            let h_b = Arc::clone(&handle);
-            let caller_b = tasks.spawn(async move { h_b.acquire().await });
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
+            let mut caller_b = Box::pin(handle.acquire());
+            assert!(
+                poll_once(caller_b.as_mut()).await.is_none(),
+                "concurrent acquire must wait on Caller A's in_flight slot while LinkLossGate is running"
+            );
             assert_eq!(
                 connector.attempts(),
                 1,
@@ -1502,10 +1456,7 @@ mod tests {
             release_loss_tx.send(()).expect("release loss callback");
 
             let acq_a = caller_a.await.unwrap().expect("caller A reconnects to gen 2");
-            let acq_b = caller_b
-                .await
-                .unwrap()
-                .expect("caller B coalesces onto gen 2");
+            let acq_b = caller_b.await.expect("caller B coalesces onto gen 2");
             assert_eq!(acq_a.generation, 2);
             assert_eq!(acq_b.generation, 2);
             assert_eq!(connector.attempts(), 2);

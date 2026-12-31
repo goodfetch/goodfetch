@@ -24,26 +24,24 @@ use rmcp::service::{
     NotificationContext, PeerRequestOptions, RequestContext, RoleClient, ServiceExt,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::task::TaskTracker;
 
 use crate::engine::{EngineLink, EngineLinkConfig, build_clean_link};
 use crate::profiles::{ProfileName, ResolvedProfile};
 use crate::server::{McpServer, ServerOptions};
+use crate::test_harness::{
+    DUPLEX_BUF_BYTES, hello_ok_value, multi_thread_runtime as test_runtime,
+    read_json_message as read_message, read_tool_request_from_lines as read_tool_request,
+    write_json_line as write_line,
+};
 use crate::transports;
-
-fn test_runtime() -> tokio::runtime::Runtime {
-    goodfetch_runtime::multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-}
 
 #[derive(Clone, Default)]
 struct RecordingClient {
     progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
+    progress_notify: Arc<tokio::sync::Notify>,
     sampling_requests: Arc<Mutex<usize>>,
     elicitation_requests: Arc<Mutex<usize>>,
 }
@@ -55,6 +53,7 @@ impl ClientHandler for RecordingClient {
         _context: NotificationContext<RoleClient>,
     ) {
         self.progress.lock().unwrap().push(params);
+        self.progress_notify.notify_waiters();
     }
 
     fn create_message(
@@ -82,44 +81,7 @@ impl ClientHandler for RecordingClient {
 }
 
 fn hello_ok(id: &RequestId) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "protocol_version": "0.1",
-            "product": "collie",
-            "product_version": "0.1.0",
-            "engine_instance": "01testengineinstance000000"
-        }
-    })
-}
-
-async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
-    let mut bytes = serde_json::to_vec(value).unwrap();
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await.unwrap();
-    writer.flush().await.unwrap();
-}
-
-async fn read_message<R: tokio::io::AsyncRead + Unpin>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-) -> Message {
-    let line = lines.next_line().await.unwrap().expect("expected message");
-    serde_json::from_str(&line).expect("valid JSON-RPC message")
-}
-
-/// Reads messages from the MCP server until a non-subscription request arrives.
-async fn read_tool_request<R: tokio::io::AsyncRead + Unpin>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-) -> goodfetch_protocol::jsonrpc::Request {
-    loop {
-        match read_message(lines).await {
-            Message::Request(req) if req.method == "events.subscribe" => {}
-            Message::Notification(notif) if notif.method == "$/credit" => {}
-            Message::Request(req) => return req,
-            other => panic!("unexpected engine message: {other:?}"),
-        }
-    }
+    hello_ok_value(id, Product::Collie, "01testengineinstance000000", None, &[])
 }
 
 /// Spawns an in-memory MCP server connected to a custom engine task and
@@ -742,8 +704,12 @@ fn progress_token_receives_progress_warnings_and_human_pause_link_without_creden
         let expected_token = handle.progress_token.clone();
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            while recorder.progress.lock().unwrap().len() < 3 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            loop {
+                let notified = recorder.progress_notify.notified();
+                if recorder.progress.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                notified.await;
             }
         })
         .await
@@ -2282,16 +2248,24 @@ struct ScriptedSessionConnector {
     next_session: Arc<std::sync::atomic::AtomicUsize>,
     per_session_limit: usize,
     hold_method: Option<&'static str>,
+    held_tx: Option<mpsc::Sender<usize>>,
     cancelled_sessions: Arc<Mutex<Vec<usize>>>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     release_held: Arc<tokio::sync::Notify>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test actor receives explicit synchronization handles for deterministic coordination"
+)]
 async fn run_scripted_session_actor(
     engine_stream: tokio::io::DuplexStream,
     session_num: usize,
     limit: usize,
     hold_method: Option<&'static str>,
+    held_tx: Option<mpsc::Sender<usize>>,
     cancelled_sessions: Arc<Mutex<Vec<usize>>>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     release_held: Arc<tokio::sync::Notify>,
 ) {
     let (read_half, mut write_half) = tokio::io::split(engine_stream);
@@ -2314,8 +2288,12 @@ async fn run_scripted_session_actor(
             Message::Request(req) if req.method == "events.subscribe" => {}
             Message::Notification(notif) if notif.method == "$/cancel" => {
                 cancelled_sessions.lock().unwrap().push(session_num);
+                cancel_notify.notify_waiters();
             }
             Message::Request(req) if hold_method == Some(req.method.as_str()) => {
+                if let Some(tx) = &held_tx {
+                    let _ = tx.try_send(session_num);
+                }
                 let cancel_fut = async {
                     while let Ok(Some(next_line)) = lines.next_line().await {
                         if let Ok(Message::Notification(notif)) =
@@ -2323,6 +2301,7 @@ async fn run_scripted_session_actor(
                             && notif.method == "$/cancel"
                         {
                             cancelled_sessions.lock().unwrap().push(session_num);
+                            cancel_notify.notify_waiters();
                             return true;
                         }
                     }
@@ -2398,14 +2377,16 @@ impl crate::engine::EngineConnector for ScriptedSessionConnector {
         let session_num = self
             .next_session
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (client_stream, engine_stream) = tokio::io::duplex(64 * 1024);
+        let (client_stream, engine_stream) = tokio::io::duplex(DUPLEX_BUF_BYTES);
 
         self.tasks.spawn(run_scripted_session_actor(
             engine_stream,
             session_num,
             self.per_session_limit,
             self.hold_method,
+            self.held_tx.clone(),
             Arc::clone(&self.cancelled_sessions),
+            Arc::clone(&self.cancel_notify),
             Arc::clone(&self.release_held),
         ));
 
@@ -2453,7 +2434,9 @@ fn streamable_http_refuses_missing_wrong_query_token_and_foreign_host_or_origin(
             next_session: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             per_session_limit: 10,
             hold_method: None,
+            held_tx: None,
             cancelled_sessions: Arc::new(Mutex::new(Vec::new())),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
             release_held: Arc::new(tokio::sync::Notify::new()),
         });
         let options = ServerOptions {
@@ -2621,13 +2604,17 @@ fn streamable_http_two_concurrent_sessions_keep_independent_limits_and_cancellat
         let token = transports::new_launch_token().expect("OS random token");
         let cancellation = CancellationToken::new();
         let cancelled_sessions = Arc::new(Mutex::new(Vec::new()));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let (held_tx, mut held_rx) = mpsc::channel(4);
         let release_held = Arc::new(tokio::sync::Notify::new());
         let connector = crate::engine::SharedEngineConnector::new(ScriptedSessionConnector {
             tasks: tasks.clone(),
             next_session: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             per_session_limit: 1,
             hold_method: Some("run.finish"),
+            held_tx: Some(held_tx),
             cancelled_sessions: Arc::clone(&cancelled_sessions),
+            cancel_notify: Arc::clone(&cancel_notify),
             release_held: Arc::clone(&release_held),
         });
         let options = ServerOptions {
@@ -2739,23 +2726,30 @@ fn streamable_http_two_concurrent_sessions_keep_independent_limits_and_cancellat
             .await
             .expect("send request B");
 
-        // Wait briefly so both calls reach their respective engine connections, then cancel A only.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait until both held calls reach their respective engine connections, then cancel A only.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut arrived = std::collections::BTreeSet::new();
+            while arrived.len() < 2 {
+                let session = held_rx.recv().await.expect("held session channel open");
+                arrived.insert(session);
+            }
+        })
+        .await
+        .expect("both held calls reached their engine connections");
         handle_a.cancel(None).await.expect("cancel request A");
 
-        // Poll until $/cancel reaches session A's engine actor.
-        let mut saw_cancel = false;
-        for _ in 0..40 {
-            if !cancelled_sessions.lock().unwrap().is_empty() {
-                saw_cancel = true;
-                break;
+        // Wait until $/cancel reaches session A's engine actor.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = cancel_notify.notified();
+                if !cancelled_sessions.lock().unwrap().is_empty() {
+                    break;
+                }
+                notified.await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            saw_cancel,
-            "session A's engine Connection must receive $/cancel"
-        );
+        })
+        .await
+        .expect("session A's engine Connection must receive $/cancel");
         assert_eq!(
             cancelled_sessions.lock().unwrap().as_slice(),
             &[1],
@@ -3767,7 +3761,9 @@ fn streamable_http_upstream_tls_honors_trusted_proxy_headers_and_refuses_untrust
             next_session: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             per_session_limit: 5,
             hold_method: None,
+            held_tx: None,
             cancelled_sessions: Arc::new(Mutex::new(Vec::new())),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
             release_held: Arc::new(tokio::sync::Notify::new()),
         });
         let options = ServerOptions {
@@ -4883,6 +4879,10 @@ fn session_persistence_failed_projects_in_mcp_without_retry_flag() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end passages selection, resolve, and passage_invalid verification"
+)]
 fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passage_invalid() {
     use goodfetch_protocol::page::passages::PASSAGE_INVALID;
 
@@ -5074,6 +5074,10 @@ fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passag
 /// `text_pattern_invalid`, `snapshot_stale`, and `suggestion_example_invalid`
 /// errors with structured details and `fix` leading the text block (Spec #4756).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end table grids and selector forwarding and error projection verification"
+)]
 fn table_grids_and_selector_mcp_tools_forward_params_and_project_typed_errors() {
     use goodfetch_protocol::page::selectors::{
         SNAPSHOT_STALE, SUGGESTION_EXAMPLE_INVALID, TEXT_PATTERN_INVALID,

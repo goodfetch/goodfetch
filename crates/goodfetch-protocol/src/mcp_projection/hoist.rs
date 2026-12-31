@@ -11,10 +11,10 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-use super::nullable::{
+use super::walk::{
     NON_INTERACTING_ONE_OF_SIBLINGS, SINGLE_USE_DEF_FORBIDDEN_KEYWORDS, is_annotation_only_key,
+    object_branches_have_disjoint_required_discriminator_with_parent, walk_subschemas,
 };
-use super::schema::walk_subschemas;
 
 /// Branch keywords whose evaluated property set is strictly determined by
 /// `properties` alone (no pattern/dynamic/subschema evaluation), making
@@ -76,84 +76,6 @@ pub(super) fn hoist_common_object_type(map: &mut Map<String, Value>) {
         map.entry("type".to_owned())
             .or_insert_with(|| Value::String("object".to_owned()));
     }
-}
-
-fn extract_string_discriminator_values(
-    branch: &Map<String, Value>,
-    key: &str,
-) -> Option<BTreeSet<String>> {
-    let prop = branch
-        .get("properties")
-        .and_then(Value::as_object)?
-        .get(key)?
-        .as_object()?;
-    if let Some(constant) = prop.get("const").and_then(Value::as_str) {
-        let mut set = BTreeSet::new();
-        set.insert(constant.to_owned());
-        return Some(set);
-    }
-    let variants = prop.get("enum").and_then(Value::as_array)?;
-    if variants.is_empty() {
-        return None;
-    }
-    let mut set = BTreeSet::new();
-    for item in variants {
-        let value = item.as_str()?;
-        set.insert(value.to_owned());
-    }
-    Some(set)
-}
-
-pub(super) fn object_branches_have_disjoint_required_discriminator(
-    branches: &[&Map<String, Value>],
-) -> bool {
-    object_branches_have_disjoint_required_discriminator_with_parent(&BTreeSet::new(), branches)
-}
-
-fn object_branches_have_disjoint_required_discriminator_with_parent(
-    parent_required: &BTreeSet<&str>,
-    branches: &[&Map<String, Value>],
-) -> bool {
-    let mut common_required: Option<BTreeSet<&str>> = None;
-    for branch in branches {
-        let mut keys = parent_required.clone();
-        if let Some(req) = branch.get("required").and_then(Value::as_array) {
-            for item in req {
-                let Some(name) = item.as_str() else {
-                    return false;
-                };
-                keys.insert(name);
-            }
-        }
-        if keys.is_empty() {
-            return false;
-        }
-        common_required = Some(match common_required {
-            None => keys,
-            Some(prev) => prev.intersection(&keys).copied().collect(),
-        });
-    }
-    let Some(candidates) = common_required else {
-        return false;
-    };
-    for disc_key in candidates {
-        let mut seen = BTreeSet::new();
-        let mut disjoint = true;
-        for branch in branches {
-            let Some(values) = extract_string_discriminator_values(branch, disc_key) else {
-                disjoint = false;
-                break;
-            };
-            if values.iter().any(|val| !seen.insert(val.clone())) {
-                disjoint = false;
-                break;
-            }
-        }
-        if disjoint {
-            return true;
-        }
-    }
-    false
 }
 
 /// Returns `true` when every pair of distinct branches `(i, j)` satisfies

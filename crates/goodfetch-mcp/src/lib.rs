@@ -27,4 +27,6 @@ mod redirect_tests;
 #[cfg(test)]
 mod sequence_tests;
 #[cfg(test)]
+mod test_harness;
+#[cfg(test)]
 mod tests;

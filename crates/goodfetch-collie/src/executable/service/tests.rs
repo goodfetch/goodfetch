@@ -3,7 +3,8 @@
 //! unregistering it.
 #![expect(
     clippy::disallowed_methods,
-    reason = "unit tests drive synchronous filesystem, clock, and thread setup"
+    clippy::disallowed_types,
+    reason = "unit tests drive synchronous filesystem, clock, atomic, and thread setup"
 )]
 
 use std::collections::BTreeMap;

@@ -853,3 +853,36 @@ fn active_authority_wires_redirect_timeout_from_settings() {
         "expected LeadUnreachable timeout, got {result:?}"
     );
 }
+
+#[test]
+fn owned_ledger_group_hooks_notify_state_owner_when_a_lock_is_interrupted() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use crate::sync::{AtomicBool, StateOwner};
+
+    let env = TestEnv::new();
+    let notified = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&notified);
+    let ledger = Ledger::owned(
+        env.home().join("usage-ledger.sqlite"),
+        None,
+        StateOwner::new(move || {
+            flag.store(true, Ordering::Release);
+        }),
+    );
+
+    let ledger_for_panic = ledger.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = ledger_for_panic.group.own_redirect_member.write();
+        panic!("simulated panic while mutating GroupHooks");
+    }));
+    assert!(
+        outcome.is_err(),
+        "panic inside GroupHooks write must unwind"
+    );
+    assert!(
+        notified.load(Ordering::Acquire),
+        "StateOwner must be notified when a panic interrupts a GroupHooks lock (ADR 0148)"
+    );
+}

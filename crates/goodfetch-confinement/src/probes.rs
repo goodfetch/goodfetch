@@ -631,66 +631,99 @@ pub fn check(table: &ProbeTable, rules: &[Rule], denied: &[&Denied]) -> Vec<Mism
     mismatches
 }
 
-/// A single OS-specific operation rule checked by [`check_os_table`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct OsOpRule<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) verdict: Verdict,
+/// One declarative OS-specific confinement rule checked by
+/// [`check_os_probe_table`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OsRule<Op> {
+    pub name: &'static str,
+    pub operation: Op,
+    pub verdict: Verdict,
 }
 
-/// A single OS-specific operation probe case checked by [`check_os_table`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct OsOpCase<'a> {
-    pub(crate) rule: &'a str,
-    pub(crate) is_signal_op: bool,
-    pub(crate) unconfined: Outcome,
-    pub(crate) confined: Outcome,
+/// One OS-specific operation probe case with its unconfined positive control
+/// and exact confined outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsOperationCase<Op> {
+    pub rule: String,
+    pub operation: Op,
+    pub unconfined: Outcome,
+    pub confined: Outcome,
 }
 
-/// A single OS-specific path probe case checked by [`check_os_table`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct OsPathCase<'a> {
-    pub(crate) rule: &'a str,
-    pub(crate) path: &'a Placed,
-    pub(crate) unconfined: Outcome,
-    pub(crate) confined: Outcome,
+/// One OS network level's probe cases (ADR 0067): OS-specific operations, the
+/// signal rule, every deny-list entry, and every policy file rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsProbeTable<Op, Path> {
+    pub operation: Vec<OsOperationCase<Op>>,
+    pub path: Vec<Path>,
+}
+
+impl<Op, Path> OsProbeTable<Op, Path>
+where
+    Op: serde::de::DeserializeOwned,
+    Path: serde::de::DeserializeOwned,
+{
+    /// Parses a committed OS probe table from TOML.
+    ///
+    /// # Errors
+    ///
+    /// Returns a TOML parse error if the table is malformed.
+    pub fn read(text: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(text)
+    }
+}
+
+/// Adapter implemented by OS-specific filesystem probe cases whose TOML schema
+/// uses an OS-specific field name (`seatbelt` on macOS, `appcontainer` on
+/// Windows).
+pub(crate) trait OsPathProbe {
+    fn rule(&self) -> &str;
+    fn path(&self) -> &Placed;
+    fn unconfined(&self) -> Outcome;
+    fn confined(&self) -> Outcome;
 }
 
 /// Checks an OS probe table (macOS Seatbelt or Windows `AppContainer`) against
 /// its declarative operation rules, `denied` entries, `FILE_RULES`, and
 /// `SIGNAL_RULE` using `refusal_errno` (`EPERM` on macOS, `EACCES` on Windows).
 #[must_use]
-pub(crate) fn check_os_table(
-    op_cases: &[OsOpCase<'_>],
-    path_cases: &[OsPathCase<'_>],
-    op_rules: &[OsOpRule<'_>],
+pub(crate) fn check_os_probe_table<Op, PathCaseT>(
+    table: &OsProbeTable<Op, PathCaseT>,
+    op_rules: &[OsRule<Op>],
     denied: &[&Denied],
+    signal_op: &Op,
     refusal_errno: Errno,
-) -> Vec<Mismatch> {
+) -> Vec<Mismatch>
+where
+    Op: PartialEq,
+    PathCaseT: OsPathProbe,
+{
     let mut mismatches = Vec::new();
     let layout = Layout::under(Path::new("/probe"));
     let refused = Outcome::Errno(refusal_errno);
-    for case in op_cases {
+    for case in &table.operation {
         if case.rule == SIGNAL_RULE {
-            if !case.is_signal_op {
-                mismatches.push(Mismatch::ProbeWithoutRule(case.rule.to_owned()));
+            if case.operation != *signal_op {
+                mismatches.push(Mismatch::ProbeWithoutRule(case.rule.clone()));
             }
             if case.confined != refused {
                 mismatches.push(Mismatch::WrongOutcome {
-                    rule: case.rule.to_owned(),
+                    rule: case.rule.clone(),
                     expected: refused,
                     found: case.confined,
                 });
             }
             if case.unconfined == refused {
                 mismatches.push(Mismatch::NoPositiveControl {
-                    rule: case.rule.to_owned(),
+                    rule: case.rule.clone(),
                 });
             }
             continue;
         }
         let Some(rule) = op_rules.iter().find(|r| r.name == case.rule) else {
-            mismatches.push(Mismatch::ProbeWithoutRule(case.rule.to_owned()));
+            mismatches.push(Mismatch::ProbeWithoutRule(case.rule.clone()));
             continue;
         };
         let expected = match rule.verdict {
@@ -700,47 +733,49 @@ pub(crate) fn check_os_table(
         };
         if case.confined != expected {
             mismatches.push(Mismatch::WrongOutcome {
-                rule: case.rule.to_owned(),
+                rule: case.rule.clone(),
                 expected,
                 found: case.confined,
             });
         }
         if rule.verdict != Verdict::Allow && case.unconfined == expected {
             mismatches.push(Mismatch::NoPositiveControl {
-                rule: case.rule.to_owned(),
+                rule: case.rule.clone(),
             });
         }
     }
-    for case in path_cases {
-        if let Some(entry) = denied.iter().find(|entry| entry.rule == case.rule) {
-            if let Err(path) = layout.check_covered(entry, case.path) {
+    for case in &table.path {
+        let rule_name = case.rule();
+        if let Some(entry) = denied.iter().find(|entry| entry.rule == rule_name) {
+            if let Err(path) = layout.check_covered(entry, case.path()) {
                 mismatches.push(Mismatch::OutsideEntry {
-                    rule: case.rule.to_owned(),
+                    rule: rule_name.to_owned(),
                     path,
                 });
             }
-            if case.unconfined != Outcome::Ok {
+            if case.unconfined() != Outcome::Ok {
                 mismatches.push(Mismatch::WrongOutcome {
-                    rule: case.rule.to_owned(),
+                    rule: rule_name.to_owned(),
                     expected: Outcome::Ok,
-                    found: case.unconfined,
+                    found: case.unconfined(),
                 });
             }
-            if case.confined != refused {
+            if case.confined() != refused {
                 mismatches.push(Mismatch::WrongOutcome {
-                    rule: case.rule.to_owned(),
+                    rule: rule_name.to_owned(),
                     expected: refused,
-                    found: case.confined,
+                    found: case.confined(),
                 });
             }
-        } else if !FILE_RULES.contains(&case.rule) {
-            mismatches.push(Mismatch::ProbeWithoutRule(case.rule.to_owned()));
+        } else if !FILE_RULES.contains(&rule_name) {
+            mismatches.push(Mismatch::ProbeWithoutRule(rule_name.to_owned()));
         }
     }
-    let probed: BTreeSet<&str> = op_cases
+    let probed: BTreeSet<&str> = table
+        .operation
         .iter()
-        .map(|case| case.rule)
-        .chain(path_cases.iter().map(|case| case.rule))
+        .map(|case| case.rule.as_str())
+        .chain(table.path.iter().map(OsPathProbe::rule))
         .collect();
     let named = op_rules
         .iter()

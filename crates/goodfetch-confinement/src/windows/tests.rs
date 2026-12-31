@@ -112,7 +112,7 @@ fn windows_proxy_tcp_and_direct_require_filter_broker_grant() {
         };
         assert!(check_network_level(level, Some(&grant)).is_ok());
         assert!(rules(level).is_some());
-        assert!(!committed_probes(level).is_empty());
+        assert_ne!(committed_probes(level), "");
     }
 }
 

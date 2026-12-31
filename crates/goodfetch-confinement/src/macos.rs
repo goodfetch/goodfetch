@@ -42,7 +42,8 @@ use serde::{Deserialize, Serialize};
 use crate::deny_list::Denied;
 use crate::policy::Policy;
 use crate::probes::{
-    Access, Errno, Mismatch, OsOpCase, OsOpRule, OsPathCase, Outcome, Placed, check_os_table,
+    Access, Errno, Mismatch, OsOperationCase, OsPathProbe, OsProbeTable, OsRule, Outcome, Placed,
+    check_os_probe_table,
 };
 use crate::seccomp::Verdict;
 
@@ -88,12 +89,7 @@ pub enum SeatbeltOperation {
 }
 
 /// One declarative Seatbelt rule for a network level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SeatbeltRule {
-    pub name: &'static str,
-    pub operation: SeatbeltOperation,
-    pub verdict: Verdict,
-}
+pub type SeatbeltRule = OsRule<SeatbeltOperation>;
 
 const fn rule(name: &'static str, operation: SeatbeltOperation, verdict: Verdict) -> SeatbeltRule {
     SeatbeltRule {
@@ -535,34 +531,11 @@ pub fn committed_probes(level: NetworkLevel) -> &'static str {
 
 /// One macOS network level's probe cases (ADR 0067): Seatbelt operations, the
 /// signal rule, every macOS deny-list entry, and every policy file rule.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MacOsProbeTable {
-    pub operation: Vec<OperationCase>,
-    pub path: Vec<MacOsPathCase>,
-}
-
-impl MacOsProbeTable {
-    /// Parses a committed macOS probe table from TOML.
-    ///
-    /// # Errors
-    ///
-    /// Returns a TOML parse error if the table is malformed.
-    pub fn read(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
-    }
-}
+pub type MacOsProbeTable = OsProbeTable<SeatbeltOperation, MacOsPathCase>;
 
 /// One Seatbelt operation probe case with its unconfined positive control and
 /// exact confined outcome under Seatbelt.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperationCase {
-    pub rule: String,
-    pub operation: SeatbeltOperation,
-    pub unconfined: Outcome,
-    pub confined: Outcome,
-}
+pub type OperationCase = OsOperationCase<SeatbeltOperation>;
 
 /// One macOS filesystem probe case (deny-list entry or file rule) with its
 /// unconfined positive control and exact confined outcome under Seatbelt.
@@ -576,6 +549,24 @@ pub struct MacOsPathCase {
     pub seatbelt: Outcome,
 }
 
+impl OsPathProbe for MacOsPathCase {
+    fn rule(&self) -> &str {
+        &self.rule
+    }
+
+    fn path(&self) -> &Placed {
+        &self.path
+    }
+
+    fn unconfined(&self) -> Outcome {
+        self.unconfined
+    }
+
+    fn confined(&self) -> Outcome {
+        self.seatbelt
+    }
+}
+
 /// Checks `table` against `rules`, `denied` (`deny_list::on(Host::MacOs)`),
 /// `FILE_RULES`, and `SIGNAL_RULE` (ADR 0067): returns empty when every rule
 /// has a probe, no probe lacks a rule, and every refusal keeps a positive
@@ -586,34 +577,13 @@ pub fn check_probes(
     level_rules: &[SeatbeltRule],
     denied: &[&Denied],
 ) -> Vec<Mismatch> {
-    let op_cases: Vec<OsOpCase<'_>> = table
-        .operation
-        .iter()
-        .map(|case| OsOpCase {
-            rule: &case.rule,
-            is_signal_op: case.operation == SeatbeltOperation::SignalOutside,
-            unconfined: case.unconfined,
-            confined: case.confined,
-        })
-        .collect();
-    let path_cases: Vec<OsPathCase<'_>> = table
-        .path
-        .iter()
-        .map(|case| OsPathCase {
-            rule: &case.rule,
-            path: &case.path,
-            unconfined: case.unconfined,
-            confined: case.seatbelt,
-        })
-        .collect();
-    let op_rules: Vec<OsOpRule<'_>> = level_rules
-        .iter()
-        .map(|rule| OsOpRule {
-            name: rule.name,
-            verdict: rule.verdict,
-        })
-        .collect();
-    check_os_table(&op_cases, &path_cases, &op_rules, denied, Errno::Eperm)
+    check_os_probe_table(
+        table,
+        level_rules,
+        denied,
+        &SeatbeltOperation::SignalOutside,
+        Errno::Eperm,
+    )
 }
 
 #[cfg(test)]

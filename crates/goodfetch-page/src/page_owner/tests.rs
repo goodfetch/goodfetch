@@ -251,17 +251,26 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
     }
 
     async fn wait_for_loader(page: &PageOwner, expected: &str) {
-        for _ in 0..200 {
+        loop {
+            let generation = page.parts.request.events.document_generation();
             if page.parts.request.events.document_loader().as_deref() == Some(expected) {
                 return;
             }
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                page.parts
+                    .request
+                    .events
+                    .wait_for_document_change_since(generation),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for document_loader={expected}, got {:?}",
+                    page.parts.request.events.document_loader()
+                )
+            });
         }
-        panic!(
-            "timed out waiting for document_loader={expected}, got {:?}",
-            page.parts.request.events.document_loader()
-        );
     }
 
     let t1 = UNIX_EPOCH + Duration::from_mins(29_500_000);

@@ -304,12 +304,6 @@ impl<H> Popups<H> {
         }
     }
 
-    /// How many in-flight own attaches are tracked across all targets.
-    #[cfg(test)]
-    pub(super) fn attaching_count(&self) -> usize {
-        lock(&self.own).attaching.values().sum()
-    }
-
     /// Opens a per-loan correlation scope for library-initiated
     /// `Target.createTarget` calls in `context` on behalf of `opener`, routing
     /// created targets directly to the lending page's own `handler`.

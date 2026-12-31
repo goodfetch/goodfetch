@@ -25,7 +25,10 @@ use tracing::Instrument as _;
 
 use super::life::Ending;
 use super::lifecycle::PageEffect;
-use super::spare_store::{SparePage, close_spare_parts};
+use super::spare_store::{
+    KeptReleaseWatch, SparePage, close_spare_parts, navigate_blank_if_configured, next_kept_order,
+    take_ready_kept,
+};
 use super::{EvictingGuard, OpenPage, Session, is_memory_pressure};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::counted_as_releasing;
@@ -100,19 +103,6 @@ pub(super) fn record_spare_close(
     });
 }
 
-/// Monotonic release-order sequence for Spare pages across the engine so
-/// reuse takes the newest Spare page (LIFO) and eviction closes the oldest
-/// Spare page across the Run (FIFO).
-#[expect(
-    clippy::disallowed_types,
-    reason = "single monotonic counter for Spare page release order, never paired with any lock (ADR 0060)"
-)]
-static NEXT_SPARE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_spare_order() -> u64 {
-    NEXT_SPARE_ORDER.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Installed as the [`NavigationGate`] on a `live` Spare page (ADR 0143):
 /// refuses every main-frame navigation the idle document starts on its own
 /// and wakes the Spare watcher so the page closes with `self_navigation`.
@@ -160,22 +150,6 @@ impl NavigationGate for SpareNavigationGate {
     }
 }
 
-/// Closes a popped [`SparePage`] if `try_take_spare_page` is cancelled while
-/// awaiting its release task or deferred `Fetch` enablement, preventing target
-/// and `PageOwner` leaks.
-struct PendingSpareTake<'a> {
-    open: &'a Arc<Session>,
-    spare: Option<SparePage>,
-}
-
-impl Drop for PendingSpareTake<'_> {
-    fn drop(&mut self) {
-        if let Some(spare) = self.spare.take() {
-            close_spare_page(self.open, spare, None, None);
-        }
-    }
-}
-
 /// Parks a released browser page in `open.spares` and spawns its detached
 /// release cleanup and idle/self-navigation watcher (ADR 0143; #2182).
 pub(super) fn park_spare_page(
@@ -209,7 +183,7 @@ pub(super) fn park_spare_page(
     // `Sessions::release_pool_page` already ran `page.owner.clear_for_release()`
     // before draining and pruning navigation Provenance so Consent walls are
     // fenced once in the right order (ADR 0143, ADR 0146).
-    let order = next_spare_order();
+    let order = next_kept_order();
     let cancel = CancellationToken::new();
     let (ready_tx, ready_rx) = watch::channel(None);
     let spare = SparePage {
@@ -273,62 +247,42 @@ pub(super) fn release_demand_reason(open: &Session) -> Option<SpareCloseReason> 
 /// # Cancel safety
 ///
 /// Fully cancel-safe: dropping the future at any `.await` closes the popped
-/// [`SparePage`] via [`PendingSpareTake`].
+/// [`SparePage`] via `PendingKeptTake`.
 pub(super) async fn take_ready_spare(
     open: &Arc<Session>,
     page_ids_given: &crate::sync::AtomicU64,
     needs_fetch: bool,
 ) -> Option<(SparePage, PageId)> {
-    while let Some(spare) = open.spares.take_newest() {
-        spare.cancel.cancel();
-        spare.page.admission().set_spare(false);
-        let mut pending = PendingSpareTake {
-            open,
-            spare: Some(spare),
-        };
-        let ready = {
-            let mut rx = pending
-                .spare
-                .as_ref()
-                .expect("invariant: spare held across wait")
-                .ready
-                .clone();
-            rx.wait_for(Option::is_some).await.ok().and_then(|v| *v)
-        };
-        let spare_ref = pending
-            .spare
-            .as_ref()
-            .expect("invariant: spare still held after wait");
-        if ready != Some(true)
-            || spare_ref.page.driver.is_lost()
-            || spare_ref.page.in_browser.is_recycled()
-            || !open.life.serves()
-        {
-            let reason = spare_ref
-                .page
-                .in_browser
-                .is_recycled()
-                .then_some(SpareCloseReason::BrowserRecycled);
-            let spare = pending.spare.take().expect("invariant: spare held");
-            close_spare_page(open, spare, reason, None);
-            continue;
-        }
-        if needs_fetch && spare_ref.page.owner.ensure_fetch().await.is_err() {
-            let spare = pending.spare.take().expect("invariant: spare held");
-            close_spare_page(open, spare, None, None);
+    loop {
+        let pending = take_ready_kept(
+            open.spares.as_stack(),
+            || open.life.serves(),
+            |spare| spare.page.admission().set_spare(false),
+            |spare| close_spare_page(open, spare, None, None),
+            |spare| {
+                let reason = spare
+                    .page
+                    .in_browser
+                    .is_recycled()
+                    .then_some(SpareCloseReason::BrowserRecycled);
+                close_spare_page(open, spare, reason, None);
+            },
+        )
+        .await?;
+        if needs_fetch && pending.as_ref().page.owner.ensure_fetch().await.is_err() {
+            close_spare_page(open, pending.take(), None, None);
             continue;
         }
         // Past the last `.await`: mint the next Page ID lock-free and disarm
         // the cancel-safety drop guard.
         let next = super::session_pages::mint_page_id(page_ids_given);
-        let spare = pending.spare.take().expect("invariant: spare held");
+        let spare = pending.take();
         if spare.page.life.reuse_from_spare().is_err() {
             close_spare_page(open, spare, None, None);
             continue;
         }
         return Some((spare, next));
     }
-    None
 }
 
 /// Closes a Spare page that was already removed from its Session's
@@ -421,38 +375,20 @@ fn spawn_spare_release_task(
             if !release_owner.disable_runtime_for_release().await {
                 return false;
             }
-            if options.spare_page == SparePageMode::Blank
-                && release_driver.navigate_blank().await.is_err()
-            {
-                return false;
-            }
-            true
+            navigate_blank_if_configured(&release_driver, options.spare_page).await
         })
         .await;
         let doc_changed = options.spare_page == SparePageMode::Live
             && release_owner.document_generation() > doc_baseline;
         let self_navigated = self_nav_tripped.load(Ordering::Acquire) || doc_changed;
         let recycled = release_in_browser.is_recycled();
-        if !cleaned || self_navigated || recycled || release_driver.is_lost() {
-            let _ = ready_tx.send_replace(Some(false));
-            if let Some(spare) = open_session.spares.take_by_order(order) {
-                let reason = if self_navigated {
-                    Some(SpareCloseReason::SelfNavigation)
-                } else if recycled {
-                    Some(SpareCloseReason::BrowserRecycled)
-                } else {
-                    None
-                };
-                close_spare_page(&open_session, spare, reason, None);
-            }
-            return;
-        }
-        let _ = ready_tx.send_replace(Some(true));
-        let idle = async {
-            match options.idle_timeout {
-                Some(timeout) => release_clock.sleep(timeout).await,
-                None => std::future::pending().await,
-            }
+        let healthy = cleaned && !self_navigated && !recycled && !release_driver.is_lost();
+        let unhealthy_reason = if self_navigated {
+            Some(SpareCloseReason::SelfNavigation)
+        } else if recycled {
+            Some(SpareCloseReason::BrowserRecycled)
+        } else {
+            None
         };
         let live_self_nav = async {
             if options.spare_page != SparePageMode::Live {
@@ -462,15 +398,23 @@ fn spawn_spare_release_task(
                 () = self_nav.notified() => {}
                 () = release_owner.wait_for_document_change_since(doc_baseline) => {}
             }
+            SpareCloseReason::SelfNavigation
         };
-        let reason = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            () = live_self_nav => SpareCloseReason::SelfNavigation,
-            () = idle => SpareCloseReason::IdleTimeout,
-        };
-        if let Some(spare) = open_session.spares.take_by_order(order) {
-            close_spare_page(&open_session, spare, Some(reason), None);
+        KeptReleaseWatch {
+            stack: open_session.spares.as_stack(),
+            order,
+            cancel: &cancel,
+            ready_tx,
+            idle_timeout: options.idle_timeout,
+            clock: release_clock,
         }
+        .finish_and_watch(
+            healthy,
+            unhealthy_reason,
+            live_self_nav,
+            SpareCloseReason::IdleTimeout,
+            |spare, reason| close_spare_page(&open_session, spare, reason, None),
+        )
+        .await;
     });
 }

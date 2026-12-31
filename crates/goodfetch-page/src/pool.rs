@@ -838,14 +838,6 @@ impl Pool {
         self.settle(&mut browsers, number);
     }
 
-    #[cfg(test)]
-    fn browser(&self, number: u64) -> Option<Arc<LocalBrowser>> {
-        lock(&self.shared.browsers)
-            .list
-            .get(&number)
-            .map(|pooled| Arc::clone(&pooled.browser))
-    }
-
     /// How many browsers of the Run are currently draining (retiring or closing).
     fn draining(browsers: &Browsers) -> u64 {
         u64::try_from(
@@ -2062,14 +2054,6 @@ impl Seat {
     }
 }
 
-#[cfg(test)]
-impl Seat {
-    /// The pool's browser `number`, while the pool holds it.
-    pub(crate) fn browser(&self, number: u64) -> Option<Arc<LocalBrowser>> {
-        self.shared.pool.browser(number)
-    }
-}
-
 /// Cleans up a launched browser placement if seating or leaving fails or is
 /// cancelled (e.g. on page-open timeout or caller drop): removes the seat
 /// from the browser's `seated` set and disposes its browser context if one
@@ -2551,4 +2535,21 @@ fn client_certificates_of(run: &BrowserRun) -> ClientCertificates {
         tracing::warn!(%failure, "`tls.client_certificates` cannot be read, so no client certificate is presented");
         ClientCertificates::default()
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use super::{Seat, lock};
+    use crate::cdp::driver::LocalBrowser;
+
+    /// Returns the pool's browser `number` while held, for panic-containment
+    /// tests that spawn a panicking task onto the browser's `TaskOwner`.
+    pub(crate) fn browser_of(seat: &Seat, number: u64) -> Option<Arc<LocalBrowser>> {
+        lock(&seat.shared.pool.shared.browsers)
+            .list
+            .get(&number)
+            .map(|pooled| Arc::clone(&pooled.browser))
+    }
 }

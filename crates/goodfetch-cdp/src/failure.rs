@@ -54,6 +54,9 @@ pub enum Refusal {
     /// `Network.getResponseBody` (evicted from durable/network buffers or
     /// empty).
     ResourceGone,
+    /// The browser does not support the command (JSON-RPC `-32601`, or
+    /// Chromium's `-32000` `'<method>' wasn't found` refusal).
+    MethodUnsupported,
     /// A message this table does not know yet: logged at `warn`, and the
     /// call that met it raises its own generic code (ADR 0127).
     Unrecognized,
@@ -135,6 +138,13 @@ const REFUSALS: [(&str, Refusal); 12] = [
     ),
 ];
 
+/// JSON-RPC server error code Chromium uses alongside `-32601` for
+/// unsupported CDP methods (e.g. `'Browser.setGlobalPrivacyControl' wasn't found`).
+const JSON_RPC_SERVER_ERROR: i64 = -32000;
+
+/// JSON-RPC 2.0 "Method not found" error code.
+const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
+
 impl Failure {
     /// The failure an error object of the browser's answer to `method` is,
     /// from its `code` and `message` fields directly without allocating a
@@ -146,10 +156,16 @@ impl Failure {
     ) -> Self {
         let method = method.into();
         let message = message.into();
-        let refusal = REFUSALS
-            .iter()
-            .find(|(text, _)| message.starts_with(text))
-            .map_or(Refusal::Unrecognized, |(_, refusal)| *refusal);
+        let refusal = if code == JSON_RPC_METHOD_NOT_FOUND
+            || (code == JSON_RPC_SERVER_ERROR && message.ends_with("wasn't found"))
+        {
+            Refusal::MethodUnsupported
+        } else {
+            REFUSALS
+                .iter()
+                .find(|(text, _)| message.starts_with(text))
+                .map_or(Refusal::Unrecognized, |(_, refusal)| *refusal)
+        };
         let party_text = PartyText::new(message);
         if refusal == Refusal::Unrecognized {
             tracing::warn!(

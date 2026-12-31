@@ -55,12 +55,6 @@ impl HiddenPages {
     pub(super) fn take(&self, context: &browser::BrowserContextID) -> BTreeSet<target::TargetID> {
         self.lock().remove(context).unwrap_or_default()
     }
-
-    /// How many hidden pages are still tracked across all browser contexts.
-    #[cfg(test)]
-    pub(super) fn count(&self) -> usize {
-        self.lock().values().map(BTreeSet::len).sum()
-    }
 }
 
 fn remove(contexts: &mut ByContext, context: &browser::BrowserContextID, page: &target::TargetID) {

@@ -26,11 +26,37 @@ fn refusal(message: &str) -> Refusal {
     Refusal::ResourceGone
 )]
 #[case::unknown("Something the table has never seen", Refusal::Unrecognized)]
+#[case::method_wasnt_found(
+    "'Browser.setGlobalPrivacyControl' wasn't found",
+    Refusal::MethodUnsupported
+)]
 fn each_message_of_the_browser_becomes_its_refusal(
     #[case] message: &str,
     #[case] expected: Refusal,
 ) {
     assert_eq!(refusal(message), expected);
+}
+
+#[rstest]
+#[case::method_not_found_code(
+    -32601,
+    "Method not found",
+    Refusal::MethodUnsupported
+)]
+#[case::server_error_wasnt_found(
+    -32000,
+    "'Browser.setGlobalPrivacyControl' wasn't found",
+    Refusal::MethodUnsupported
+)]
+fn method_unsupported_codes_classify_in_cdp_failure(
+    #[case] code: i64,
+    #[case] message: &str,
+    #[case] expected: Refusal,
+) {
+    assert!(matches!(
+        Failure::refused_parts("Browser.setGlobalPrivacyControl", code, message),
+        Failure::Refused { refusal, .. } if refusal == expected
+    ));
 }
 
 #[test]

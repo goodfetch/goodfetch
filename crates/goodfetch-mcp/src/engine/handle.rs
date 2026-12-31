@@ -226,25 +226,32 @@ impl EngineLinkHandle {
         }
     }
 
-    /// Returns whether this handle has a connector capable of reconnecting.
-    #[must_use]
-    pub(crate) const fn is_reconnectable(&self) -> bool {
-        self.connector.is_some()
+    /// Acquires a live link and runs `op` with at most one transparent
+    /// evict-and-reconnect on a strictly pre-send (`ClosedPreSend`) rejection
+    /// while never replaying queued or in-flight calls.
+    pub(crate) async fn try_with_presend_reconnect<F, T>(
+        &self,
+        cancel: &CancellationToken,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        mut op: F,
+    ) -> Result<T, HandleCallError>
+    where
+        F: FnMut(EngineLink, Option<mpsc::Sender<ProgressUpdate>>) -> Result<T, LinkCallError>,
+    {
+        self.run_with_presend_reconnect(cancel, progress, move |link, prog| {
+            std::future::ready(op(link, prog))
+        })
+        .await
     }
 
-    /// Acquires a live [`EngineLink`], cancelling promptly when `cancel` fires.
-    pub(crate) async fn acquire_cancellable(
+    async fn acquire_cancellable(
         &self,
         cancel: &CancellationToken,
     ) -> Result<AcquiredLink, HandleCallError> {
         self.acquire_with_eviction_cancellable(None, cancel).await
     }
 
-    /// Atomically evicts `stale_generation` (if it is still active) and opens a
-    /// fresh link via single-flight reconnect, cancelling promptly when
-    /// `cancel` fires (used after a strictly pre-send `ClosedPreSend`
-    /// rejection).
-    pub(crate) async fn reconnect_after_pre_send_cancellable(
+    async fn reconnect_after_pre_send_cancellable(
         &self,
         stale_generation: u64,
         cancel: &CancellationToken,
@@ -1340,7 +1347,7 @@ mod tests {
                     losses_cb.fetch_add(1, Ordering::SeqCst);
                 })),
             );
-            assert!(!single.is_reconnectable());
+            assert!(single.connector.is_none());
             assert_eq!(single.acquire().await.expect("open").generation, 1);
 
             drop(engine);

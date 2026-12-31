@@ -9,10 +9,6 @@
 //!
 //! Its file is read and written on the tasks module's blocking policy, or
 //! by an executable before its runtime starts, under a lock beside it.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the list's file is read and written on the tasks module's blocking policy or before any runtime starts, never on an async worker"
-)]
 
 use std::fs::{self, File};
 use std::io;
@@ -114,6 +110,10 @@ impl InstalledList {
     }
 
     /// Rewrites the list's entries with `change` under the list's lock.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rewrites installed-executables.json on the tasks module's blocking policy or before runtime start"
+    )]
     fn rewrite(&self, change: impl FnOnce(&mut Vec<Value>)) -> io::Result<()> {
         fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?;
         let lock = File::options()
@@ -176,6 +176,10 @@ impl InstalledList {
         })
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads installed-executables.json on the tasks module's blocking policy or before runtime start"
+    )]
     fn document(&self) -> io::Result<Option<Document>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -227,6 +231,10 @@ fn same_executable(stored: &Value, executable: &InstalledExecutable) -> bool {
 /// # Errors
 ///
 /// When the file's metadata cannot be read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads executable metadata on the tasks module's blocking policy or before runtime start"
+)]
 pub fn fingerprint(path: &Path) -> io::Result<(u64, SystemTime)> {
     let metadata = fs::metadata(path)?;
     let modified = jiff::Timestamp::try_from(metadata.modified()?)
@@ -335,6 +343,10 @@ pub struct Floor {
 /// previews, whose line has the minor 0 alone. A store that cannot be
 /// read counts as marked for every minor: its engine reports it when it
 /// opens it. Blocking.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads settings files for the major floor on the tasks module's blocking policy or before runtime start"
+)]
 pub fn stores_floor(home: &Home, version: &ProductVersion) -> Option<Floor> {
     if version.line().is_preview() {
         return None;

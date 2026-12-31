@@ -128,7 +128,7 @@ pub enum LaunchError {
     /// Its variable is missing or holds no [`Launch`].
     #[error("the launcher's request cannot be read")]
     Request,
-    /// This OS has no applier yet (#867, #873).
+    /// This OS has no confinement applier.
     #[error("this OS cannot confine a Plugin yet")]
     Unsupported,
     /// The host lacks what confinement needs.

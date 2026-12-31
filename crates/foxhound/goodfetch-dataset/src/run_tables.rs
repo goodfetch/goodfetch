@@ -1,4 +1,4 @@
-//! Each run table the SQL tab reads (ADR 0057), with its columns' types,
+//! Each run table `dataset.query` reads (ADRs 0057 and 0137), with its columns' types,
 //! and where it is in the run file: the Datasets' own tables
 //! ([`crate::TABLES`]), described by this crate, which creates them: each
 //! run table's table, its key and the column each of its columns reads, and

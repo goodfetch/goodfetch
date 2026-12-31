@@ -38,6 +38,7 @@ use crate::sync::Mutex;
 /// always drops the lock before any `.await`.
 pub(crate) struct ContinuationStore {
     limits: ContinuationLimits,
+    validated_limits: Result<super::types::ValidatedContinuationLimits, ErrorObject>,
     clock: ContinuationClock,
     inner: Mutex<StoreInner>,
 }
@@ -55,17 +56,17 @@ impl ContinuationStore {
     /// Creates a new continuation store with the configured limits and clock.
     #[must_use]
     pub(crate) fn new(config: ContinuationConfig) -> Self {
+        let validated_limits = config.limits.validate();
         Self {
             limits: config.limits,
+            validated_limits,
             clock: config.clock,
             inner: Mutex::new(StoreInner::new()),
         }
     }
 
-    /// Returns the configured limits.
-    #[must_use]
-    pub(crate) const fn limits(&self) -> ContinuationLimits {
-        self.limits
+    fn validated_limits(&self) -> Result<super::types::ValidatedContinuationLimits, ErrorObject> {
+        self.validated_limits.clone()
     }
 
     /// Returns the injected continuation clock.
@@ -74,8 +75,21 @@ impl ContinuationStore {
         &self.clock
     }
 
+    /// Checks static admission preconditions (limits, operation policy, caller
+    /// isolation) before acquiring or sending on an engine link.
+    pub(crate) fn validate_preconditions(
+        &self,
+        operation: &str,
+        policy: ContinuationPolicy,
+        caller: &CallerIdentity,
+    ) -> Result<(), ErrorObject> {
+        let _ = self.validated_limits()?;
+        let _ = validate_policy_and_caller(operation, policy, caller)?;
+        Ok(())
+    }
+
     /// Runs every pre-invocation admission check and reserves capacity
-    /// atomically BEFORE any engine message is sent (AC 4).
+    /// atomically BEFORE any engine message is sent.
     ///
     /// # Errors
     ///
@@ -85,7 +99,7 @@ impl ContinuationStore {
         &self,
         req: &AdmissionRequest<'_>,
     ) -> Result<AdmittedContinuation, ErrorObject> {
-        let limits = self.limits.validate()?;
+        let limits = self.validated_limits()?;
         let execution_bound = validate_admission_bounds(req, limits)?;
 
         let now_ms = self.clock.now_ms();
@@ -172,7 +186,7 @@ impl ContinuationStore {
     /// Appends one progress update to a running continuation, setting
     /// `truncated: true` if `mcp.continuation.max_retained_bytes` is reached.
     pub(crate) fn record_progress(&self, continuation_id: &str, update: ProgressUpdate) {
-        let Ok(limits) = self.limits.validate() else {
+        let Ok(limits) = self.validated_limits() else {
             return;
         };
         let notify = {
@@ -218,9 +232,9 @@ impl ContinuationStore {
     /// `truncated: true`, and resolves cancel-vs-delivery races accurately.
     pub(crate) fn finish_success(&self, continuation_id: &str, mut value: Value) {
         let max_retained_bytes = self
-            .limits
-            .validate()
-            .map_or(usize::MAX, |l| l.max_retained_bytes);
+            .validated_limits
+            .as_ref()
+            .map_or(0, |l| l.max_retained_bytes);
         let extracted_screenshot = extract_and_strip_screenshot(&mut value);
         let payload_bytes = serde_json::to_vec(&value).map_or(0, |v| v.len());
         let screenshot_bytes = screenshot_payload_bytes(extracted_screenshot.as_ref());
@@ -401,53 +415,15 @@ impl ContinuationStore {
                         .min(entry.expires_at_ms.saturating_sub(now_ms))
                 })
         };
-        if initial_wait_ms > 0 {
-            let start_ms = self.clock.now_ms();
-            let sleep = tokio::time::sleep(Duration::from_millis(initial_wait_ms));
-            tokio::pin!(sleep);
-            loop {
-                let notify = {
-                    let inner = self.inner.lock();
-                    let Some(entry) = inner.entries.get(&admitted.continuation_id) else {
-                        break;
-                    };
-                    if entry.terminal.is_some() {
-                        break;
-                    }
-                    Arc::clone(&entry.notify)
-                };
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                // Re-check terminal after enabling notification to avoid lost wakeup.
-                {
-                    let inner = self.inner.lock();
-                    if inner
-                        .entries
-                        .get(&admitted.continuation_id)
-                        .is_none_or(|e| e.terminal.is_some())
-                    {
-                        break;
-                    }
-                }
-                tokio::select! {
-                    biased;
-                    () = wait_ct.cancelled() => {
-                        return Err(read_cancelled_error(
-                            &admitted.continuation_id,
-                            &admitted.expires_at,
-                        ));
-                    }
-                    () = &mut notified => {
-                        if self.clock.now_ms().saturating_sub(start_ms) >= initial_wait_ms {
-                            break;
-                        }
-                    }
-                    () = &mut sleep => {
-                        break;
-                    }
-                }
-            }
+        if initial_wait_ms > 0
+            && !self
+                .wait_until_terminal(&admitted.continuation_id, initial_wait_ms, &wait_ct)
+                .await
+        {
+            return Err(read_cancelled_error(
+                &admitted.continuation_id,
+                &admitted.expires_at,
+            ));
         }
 
         if let Some(outcome) = self.take_completed_immediately(admitted) {
@@ -476,7 +452,7 @@ impl ContinuationStore {
         &self,
         admitted: &AdmittedContinuation,
     ) -> Option<InitialWaitOutcome> {
-        let effective_max_bytes = self.limits.validate().ok().map(|limits| {
+        let effective_max_bytes = self.validated_limits.as_ref().ok().map(|limits| {
             admitted
                 .max_bytes
                 .unwrap_or(limits.max_read_bytes)
@@ -540,7 +516,7 @@ impl ContinuationStore {
         params: &ContinuationReadParams,
         read_ct: CancellationToken,
     ) -> Result<ContinuationPage, ErrorObject> {
-        let limits = self.limits.validate()?;
+        let limits = self.validated_limits()?;
         let effective_max_bytes = validate_read_request(caller, params, limits)?;
         let owner = OwnerBinding {
             caller: caller.clone(),
@@ -652,7 +628,7 @@ impl ContinuationStore {
         params: &ContinuationCancelParams,
         wait_ct: CancellationToken,
     ) -> Result<ContinuationPage, ErrorObject> {
-        let limits = self.limits.validate()?;
+        let limits = self.validated_limits()?;
         validate_cancel_request(caller, params, limits)?;
 
         let owner = OwnerBinding {
@@ -660,7 +636,7 @@ impl ContinuationStore {
             profile: profile.to_owned(),
         };
 
-        let (cancel_handle, notify, capped_wait_ms) = {
+        let (cancel_handle, capped_wait_ms) = {
             let mut inner = self.inner.lock();
             let now_ms = self.clock.now_ms();
             let entry = owned_entry_mut(&mut inner, &params.continuation_id, &owner, now_ms)?;
@@ -682,18 +658,15 @@ impl ContinuationStore {
             let capped_wait = params
                 .wait_ms
                 .min(entry.expires_at_ms.saturating_sub(now_ms));
-            (
-                entry.cancel_handle.clone(),
-                Arc::clone(&entry.notify),
-                capped_wait,
-            )
+            (entry.cancel_handle.clone(), capped_wait)
         };
 
         if let Some(handle) = cancel_handle {
             handle.request_cancel();
         }
         if capped_wait_ms > 0 {
-            self.wait_for_terminal(&params.continuation_id, &notify, capped_wait_ms, wait_ct)
+            let _ = self
+                .wait_until_terminal(&params.continuation_id, capped_wait_ms, &wait_ct)
                 .await;
         }
 
@@ -708,17 +681,28 @@ impl ContinuationStore {
         ))
     }
 
-    async fn wait_for_terminal(
+    /// Waits until the continuation reaches a terminal state, `wait_ms`
+    /// elapses, or `wait_ct` fires. Returns `false` if cancelled by `wait_ct`.
+    async fn wait_until_terminal(
         &self,
         continuation_id: &str,
-        notify: &Notify,
-        capped_wait_ms: u64,
-        wait_ct: CancellationToken,
-    ) {
+        wait_ms: u64,
+        wait_ct: &CancellationToken,
+    ) -> bool {
         let start_ms = self.clock.now_ms();
-        let sleep = tokio::time::sleep(Duration::from_millis(capped_wait_ms));
+        let sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
         tokio::pin!(sleep);
         loop {
+            let notify = {
+                let inner = self.inner.lock();
+                let Some(entry) = inner.entries.get(continuation_id) else {
+                    return true;
+                };
+                if entry.terminal.is_some() {
+                    return true;
+                }
+                Arc::clone(&entry.notify)
+            };
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -729,18 +713,18 @@ impl ContinuationStore {
                     .get(continuation_id)
                     .is_none_or(|e| e.terminal.is_some())
                 {
-                    break;
+                    return true;
                 }
             }
             tokio::select! {
                 biased;
-                () = wait_ct.cancelled() => break,
+                () = wait_ct.cancelled() => return false,
                 () = &mut notified => {
-                    if self.clock.now_ms().saturating_sub(start_ms) >= capped_wait_ms {
-                        break;
+                    if self.clock.now_ms().saturating_sub(start_ms) >= wait_ms {
+                        return true;
                     }
                 }
-                () = &mut sleep => break,
+                () = &mut sleep => return true,
             }
         }
     }
@@ -776,18 +760,18 @@ fn owned_entry_mut<'a>(
         .expect("invariant: checked entry exists"))
 }
 
-fn validate_admission_bounds(
-    req: &AdmissionRequest<'_>,
-    limits: super::types::ValidatedContinuationLimits,
-) -> Result<super::types::ExecutionBound, ErrorObject> {
-    let timeout_setting = match req.policy {
+fn validate_policy_and_caller(
+    operation: &str,
+    policy: ContinuationPolicy,
+    caller: &CallerIdentity,
+) -> Result<Option<&'static str>, ErrorObject> {
+    let timeout_setting = match policy {
         ContinuationPolicy::BoundedOperation { timeout_setting } => timeout_setting,
         ContinuationPolicy::SuppressUseRunId => {
             return Err(unsupported_error(
                 ContinuationUnsupportedReason::UseRunId,
                 format!(
-                    "`{}` already yields or operates on a usable Run ID, so MCP call continuation is suppressed.",
-                    req.operation
+                    "`{operation}` already yields or operates on a usable Run ID, so MCP call continuation is suppressed."
                 ),
                 "Call this tool without `continuation` and track progress or results with its `run_id` (or Recipe/Preset retrieval)."
                     .to_owned(),
@@ -796,16 +780,13 @@ fn validate_admission_bounds(
         ContinuationPolicy::Ineligible => {
             return Err(unsupported_error(
                 ContinuationUnsupportedReason::OperationNotEligible,
-                format!(
-                    "`{}` is not opted in to MCP call continuation.",
-                    req.operation
-                ),
+                format!("`{operation}` is not opted in to MCP call continuation."),
                 "Call this tool without `continuation` for an ordinary invocation.".to_owned(),
             ));
         }
     };
 
-    if !req.caller.is_isolated() {
+    if !caller.is_isolated() {
         return Err(unsupported_error(
             ContinuationUnsupportedReason::TransportNotIsolated,
             "MCP call continuation is refused on transports or authentication modes that cannot isolate independent callers."
@@ -815,28 +796,53 @@ fn validate_admission_bounds(
         ));
     }
 
-    if req.request.wait_ms > limits.max_wait_ms {
+    Ok(timeout_setting)
+}
+
+fn validate_wait_and_bytes(
+    wait_ms: u64,
+    max_bytes: Option<usize>,
+    wait_field: &str,
+    bytes_field: &str,
+    limits: super::types::ValidatedContinuationLimits,
+) -> Result<(), ErrorObject> {
+    if wait_ms > limits.max_wait_ms {
         return Err(unsupported_error(
             ContinuationUnsupportedReason::InvalidBound,
             format!(
-                "Requested `continuation.wait_ms` ({}) exceeds `mcp.continuation.max_wait_ms` ({}).",
-                req.request.wait_ms, limits.max_wait_ms
+                "Requested `{wait_field}` ({wait_ms}) exceeds `mcp.continuation.max_wait_ms` ({}).",
+                limits.max_wait_ms
             ),
             format!("Pass `wait_ms` <= {}.", limits.max_wait_ms),
         ));
     }
-    if let Some(max_bytes) = req.request.max_bytes
-        && max_bytes > limits.max_read_bytes
+    if let Some(bytes) = max_bytes
+        && bytes > limits.max_read_bytes
     {
         return Err(unsupported_error(
             ContinuationUnsupportedReason::InvalidBound,
             format!(
-                "Requested `continuation.max_bytes` ({max_bytes}) exceeds `mcp.continuation.max_read_bytes` ({}).",
+                "Requested `{bytes_field}` ({bytes}) exceeds `mcp.continuation.max_read_bytes` ({}).",
                 limits.max_read_bytes
             ),
             format!("Pass `max_bytes` <= {}.", limits.max_read_bytes),
         ));
     }
+    Ok(())
+}
+
+fn validate_admission_bounds(
+    req: &AdmissionRequest<'_>,
+    limits: super::types::ValidatedContinuationLimits,
+) -> Result<super::types::ExecutionBound, ErrorObject> {
+    let timeout_setting = validate_policy_and_caller(req.operation, req.policy, &req.caller)?;
+    validate_wait_and_bytes(
+        req.request.wait_ms,
+        req.request.max_bytes,
+        "continuation.wait_ms",
+        "continuation.max_bytes",
+        limits,
+    )?;
 
     let execution_bound = resolve_execution_bound(
         req.arguments,
@@ -905,28 +911,13 @@ fn validate_read_request(
             "Use an isolated transport and verified caller identity.".to_owned(),
         ));
     }
-    if params.wait_ms > limits.max_wait_ms {
-        return Err(unsupported_error(
-            ContinuationUnsupportedReason::InvalidBound,
-            format!(
-                "Requested `wait_ms` ({}) exceeds `mcp.continuation.max_wait_ms` ({}).",
-                params.wait_ms, limits.max_wait_ms
-            ),
-            format!("Pass `wait_ms` <= {}.", limits.max_wait_ms),
-        ));
-    }
-    if let Some(max_bytes) = params.max_bytes
-        && max_bytes > limits.max_read_bytes
-    {
-        return Err(unsupported_error(
-            ContinuationUnsupportedReason::InvalidBound,
-            format!(
-                "Requested `max_bytes` ({max_bytes}) exceeds `mcp.continuation.max_read_bytes` ({}).",
-                limits.max_read_bytes
-            ),
-            format!("Pass `max_bytes` <= {}.", limits.max_read_bytes),
-        ));
-    }
+    validate_wait_and_bytes(
+        params.wait_ms,
+        params.max_bytes,
+        "wait_ms",
+        "max_bytes",
+        limits,
+    )?;
     Ok(params
         .max_bytes
         .unwrap_or(limits.max_read_bytes)
@@ -946,15 +937,5 @@ fn validate_cancel_request(
             "Use an isolated transport and verified caller identity.".to_owned(),
         ));
     }
-    if params.wait_ms > limits.max_wait_ms {
-        return Err(unsupported_error(
-            ContinuationUnsupportedReason::InvalidBound,
-            format!(
-                "Requested `wait_ms` ({}) exceeds `mcp.continuation.max_wait_ms` ({}).",
-                params.wait_ms, limits.max_wait_ms
-            ),
-            format!("Pass `wait_ms` <= {}.", limits.max_wait_ms),
-        ));
-    }
-    Ok(())
+    validate_wait_and_bytes(params.wait_ms, None, "wait_ms", "max_bytes", limits)
 }

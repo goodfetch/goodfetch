@@ -1510,8 +1510,15 @@ impl HttpTier {
             return Ok(());
         };
         match proxy.ensure_open().await {
+            Ok(()) => Ok(()),
             Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
-            Ok(()) | Err(_) => Ok(()),
+            Err(other) => {
+                tracing::warn!(
+                    ?other,
+                    "non-proxy transport failure during Session proxy open"
+                );
+                Ok(())
+            }
         }
     }
 

@@ -134,6 +134,8 @@ pub struct Measured {
     /// aside, of the document as the Clean-up rules left it; 0 when it has
     /// none, and none when the request names no format read from it.
     pub main_content_length: Option<usize>,
+    /// Whether the request's demand plan ran [`Reader::CleanUp`].
+    pub cleaned_up: bool,
 }
 
 /// The formats `request` names, read from `document` as [`formats`] reads
@@ -259,24 +261,6 @@ pub fn resolve_passage(
         .expect("invariant: resolve=Some populates formats.resolved on Ok"))
 }
 
-fn build_demand_plan(
-    request: &FormatsRequest,
-    resolve_content: Option<MarkdownContent>,
-    wants_passages: bool,
-) -> Plan {
-    let mut plan = Plan::of(&Demand {
-        formats: request,
-        learning: false,
-    });
-    if wants_passages {
-        plan.require_markdown(request.passages_content());
-    }
-    if let Some(slice) = resolve_content {
-        plan.require_markdown(slice);
-    }
-    plan
-}
-
 /// [`measured_formats`], its one tree, when a reader reads one or the
 /// rules run, from `tree_of`.
 fn measured(
@@ -291,8 +275,12 @@ fn measured(
     let resolve_content = resolve.map(|citation| {
         content_from_extraction_id(&citation.extraction).unwrap_or(MarkdownContent::Main)
     });
-    let wants_passages = request.passages.is_some() || selection.is_some();
-    let plan = build_demand_plan(request, resolve_content, wants_passages);
+    let demand = Demand {
+        formats: request,
+        has_selection: selection.is_some(),
+        resolve_content,
+    };
+    let (wants_passages, plan) = (demand.wants_passages(), Plan::of(&demand));
     let clean_up = context.clean_up.filter(|_| plan.runs(Reader::CleanUp));
     let needs_canonical = wants_passages || resolve.is_some();
     let full_markdown = wants_slice(
@@ -338,10 +326,6 @@ fn measured(
             .as_ref()
             .map_or(MainContentSource::None, |(_, _, s)| *s)
     });
-    let main_mut = read_main
-        .as_mut()
-        .and_then(Option::as_mut)
-        .map(|(article, _, _)| article);
     let (markdown_out, passages_out, resolved_out) =
         build_markdown_and_passages(MarkdownPassagesInput {
             document_html: document.html,
@@ -349,7 +333,10 @@ fn measured(
             resolve,
             resolve_content,
             selection,
-            main: main_mut,
+            main: read_main
+                .as_mut()
+                .and_then(Option::as_mut)
+                .map(|(article, _, _)| article),
             main_source,
             lists: whole.lists.as_ref(),
             full: whole.full,
@@ -364,25 +351,25 @@ fn measured(
         .map(|(article, _, _)| article);
     let reports_main_content = request.reads_main_content()
         || (wants_passages && request.passages_content() != MarkdownContent::Full);
-    let whole_outputs = WholeOutputs {
-        tables: whole.tables,
-        structured: whole.structured,
-        contacts: whole.contacts,
-    };
     let formats = assemble_formats(
         document,
         request,
         cleaned.as_deref(),
         references,
-        whole_outputs,
+        WholeOutputs {
+            tables: whole.tables,
+            structured: whole.structured,
+            contacts: whole.contacts,
+        },
         main,
         reports_main_content,
-        read_main.as_ref().is_some_and(Option::is_some),
+        main.is_some(),
         (markdown_out, passages_out, resolved_out),
     );
     Ok(Measured {
         formats,
         main_content_length: read_main.map(|found| found.map_or(0, |(_, length, _)| length)),
+        cleaned_up: plan.runs(Reader::CleanUp),
     })
 }
 

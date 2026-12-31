@@ -22,10 +22,6 @@
 //! a second run changes nothing. A format whose newer major reads its older
 //! one differently converts its copy here, in the release that changes it;
 //! none does yet.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "`upgrade-files` copies files on its command's own thread, before any runtime starts"
-)]
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -167,6 +163,10 @@ pub struct Upgraded {
 ///
 /// [`UpgradeError`]'s refusals, before any file is written, and `Io` when
 /// Goodfetch home cannot be read or a file cannot be copied.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`upgrade-files` reads files on its command's own thread, before any runtime starts"
+)]
 pub fn upgrade_files(
     home: &Home,
     version: &ProductVersion,
@@ -256,6 +256,10 @@ type Major = (VersionLine, String);
 
 /// The newest major older than `current` whose folder Goodfetch home at
 /// `root` holds; none when there is no Goodfetch home yet.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`upgrade-files` scans Goodfetch home on its command's own thread, before any runtime starts"
+)]
 fn newest_older_major(root: &Path, current: VersionLine) -> Result<Option<Major>, UpgradeError> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -277,6 +281,10 @@ fn newest_older_major(root: &Path, current: VersionLine) -> Result<Option<Major>
 
 /// Every regular file under `folder` but its Daemon's and its Response
 /// cache's, which a new major starts without (ADR 0046), in path order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`upgrade-files` walks Goodfetch home on its command's own thread, before any runtime starts"
+)]
 fn files_of(folder: &Path) -> Result<Vec<PathBuf>, UpgradeError> {
     let mut files = Vec::new();
     let mut folders = vec![folder.to_owned()];
@@ -305,6 +313,10 @@ fn files_of(folder: &Path) -> Result<Vec<PathBuf>, UpgradeError> {
     Ok(files)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`upgrade-files` reads files on its command's own thread, before any runtime starts"
+)]
 fn read(path: &Path) -> Result<Vec<u8>, UpgradeError> {
     std::fs::read(path).map_err(|error| io_error(path, &error))
 }

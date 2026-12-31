@@ -183,10 +183,11 @@ pub(crate) fn policy_for_operation(
     timeout_setting: Option<&'static str>,
 ) -> ContinuationPolicy {
     match operation {
-        "run.start" | "run.finish" | "run.cancel" | "run.progress" | "run.report"
-        | "run.records" | "run.export" | "run.export_static" | "run.events" | "run.resume"
-        | "run.retry_failed" | "recipe.start" | "catalog_run.start" | "crawl.start"
-        | "crawl.resume" => ContinuationPolicy::SuppressUseRunId,
+        "run.start" | "run.finish" | "run.stop" | "run.abort" | "run.progress" | "run.report"
+        | "run.records" | "run.export" | "run.export_static" | "run.resume"
+        | "run.retry_failed" | "recipe.start" | "catalog_run.start" | "crawl.start" => {
+            ContinuationPolicy::SuppressUseRunId
+        }
         "page.goto"
         | "page.reload"
         | "page.go_back"

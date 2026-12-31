@@ -584,6 +584,7 @@ pub fn prune_acknowledged(connection: &Connection, cutoff: SystemTime) -> rusqli
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut deleted = 0_u64;
+    let mut secured_search = false;
     let mut delete_index = connection.prepare_cached(
         "DELETE FROM record_search
          WHERE dataset = ?1
@@ -600,6 +601,14 @@ pub fn prune_acknowledged(connection: &Connection, cutoff: SystemTime) -> rusqli
             continue;
         }
         sequences::preserve_record_sequence(connection, &dataset)?;
+        if !secured_search {
+            connection
+                .prepare_cached(
+                    "INSERT INTO record_search(record_search, rank) VALUES ('secure-delete', 1)",
+                )?
+                .execute([])?;
+            secured_search = true;
+        }
         delete_index.execute((&dataset, min_ack, &cutoff_sql))?;
         let removed = delete_records.execute((&dataset, min_ack, &cutoff_sql))?;
         deleted = deleted.saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));

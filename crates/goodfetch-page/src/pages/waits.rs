@@ -71,20 +71,15 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = responding.clone();
                 let for_model = context.acts_for_model();
-                let owner = pages.sessions.page_owner(&params.page_id);
-                let armed = owner
-                    .as_ref()
-                    .ok_or_else(|| crate::sessions::page_closed(&params.page_id))
-                    .and_then(|owner| {
-                        let pattern = params.url.as_ref().map(pattern_of).transpose()?;
-                        let deadline = owner.wait_deadline(params.timeout)?;
-                        Ok(owner.wait_for_response(pattern, deadline, for_model))
-                    });
+                let armed = pages.owner(&params.page_id).and_then(|owner| {
+                    let pattern = params.url.as_ref().map(pattern_of).transpose()?;
+                    let deadline = owner.wait_deadline(params.timeout)?;
+                    let wait = owner.wait_for_response(pattern, deadline, for_model);
+                    Ok((owner, wait))
+                });
                 in_call((PAGE_WAIT_FOR_RESPONSE.name, context.form()), async move {
-                    let armed = armed?;
-                    if let Some(owner) = owner {
-                        owner.ensure_fetch().await?;
-                    }
+                    let (owner, armed) = armed?;
+                    owner.ensure_fetch().await?;
                     let response = Box::pin(pages.waited(&params.page_id, armed, &context)).await?;
                     pages
                         .judge_waited(&params.page_id, PAGE_WAIT_FOR_RESPONSE.name, &context)

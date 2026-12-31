@@ -80,8 +80,7 @@ mod notification_rate_limit;
 pub use notification_rate_limit::NotificationTurns;
 
 /// Who a Connection acts for: the OS user on a single-user install (ADR
-/// 0102), the only caller until accounts arrive (area 12), and the
-/// partition of the user's stores it reads and writes.
+/// 0102), and the partition of the user's stores it reads and writes.
 pub const CALLER: &str = "os_user";
 
 /// A Notification emitted by the engine for delivery through configured
@@ -1223,7 +1222,7 @@ impl EngineContext {
                 trace_page_capturer,
                 notification_turns: OnceLock::new(),
                 secrets,
-                local_dispatcher: Mutex::owned(None, engine_owner),
+                local_dispatcher: Mutex::owned(None, engine_owner.clone()),
                 daemon_serves_accounts: AtomicBool::new(false),
                 daemon_exposed: AtomicBool::new(false),
                 has_live_view: AtomicBool::new(false),
@@ -1234,7 +1233,7 @@ impl EngineContext {
                 plugin_shim,
                 masks,
                 http_listener_active: AtomicBool::new(false),
-                code_source_webhook: Mutex::new(None),
+                code_source_webhook: Mutex::owned(None, engine_owner),
                 http_listener_origin: OnceLock::new(),
                 run_state_writability_epoch: AtomicU64::new(0),
             }),
@@ -1569,12 +1568,6 @@ impl EngineContext {
     /// waits for before it stops; a call outside any Run that blocks, such
     /// as `sink.probe` opening a Sink's destination, blocks there too.
     pub fn owner(&self) -> &Arc<TaskOwner> {
-        &self.stores.owner
-    }
-
-    /// Task starter for short-lived engine-level operations outside a Run
-    /// (such as `identity.import` reading an installed browser over CDP).
-    pub fn tasks(&self) -> &crate::tasks::TaskStarter {
         &self.stores.owner
     }
 
@@ -1936,6 +1929,7 @@ impl EngineContext {
         *self.held.group_peer.lock() = None;
         *self.held.local_dispatcher.lock() = None;
         *self.held.erasure.lock() = None;
+        *self.held.code_source_webhook.lock() = None;
         if let Some(held) = self.held.peer_link.lock().take() {
             held.owner.cancel();
         }

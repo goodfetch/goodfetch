@@ -17,7 +17,7 @@ use goodfetch_protocol::needs_you::NEEDS_YOU_CHANGED;
 use goodfetch_protocol::run::{RUN_PROGRESS, RunProgress};
 use goodfetch_rpc_client::deadline::{ActiveDeadline, Deadlines, now};
 use goodfetch_rpc_client::in_flight::InFlightCap;
-use goodfetch_rpc_client::redirect::HELLO_ID;
+use goodfetch_rpc_client::redirect::{HELLO_ID, HelloLine, classify_hello_line};
 use goodfetch_rpc_client::write_queue::{QueuedLines, WriteQueue, run_writer};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
@@ -854,22 +854,15 @@ async fn await_hello<R: AsyncRead + Unpin>(
         .await
         .map_err(|err| EngineLinkError::Transport(err.to_string()))?
     {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: Message = serde_json::from_str(&line)
-            .map_err(|err| EngineLinkError::Transport(format!("invalid hello reply: {err}")))?;
-        match message {
-            Message::Response(response) if response.id == expected => {
-                return serde_json::from_value(response.result)
-                    .map_err(|err| EngineLinkError::Transport(format!("bad hello result: {err}")));
+        match classify_hello_line(&line, &expected) {
+            HelloLine::Greeted(said) => return Ok(said),
+            HelloLine::Refused(error) => return Err(EngineLinkError::Refused(*error)),
+            HelloLine::InvalidResult(err) => {
+                return Err(EngineLinkError::Transport(format!(
+                    "bad hello result: {err}"
+                )));
             }
-            Message::Error(failure)
-                if failure.id.is_none() || failure.id.as_ref() == Some(&expected) =>
-            {
-                return Err(EngineLinkError::Refused(failure.error));
-            }
-            _ => {}
+            HelloLine::Log(_) | HelloLine::Ignored => {}
         }
     }
     Err(EngineLinkError::Transport(

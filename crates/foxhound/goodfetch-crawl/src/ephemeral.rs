@@ -45,7 +45,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 use crate::crawl_run::CrawlRun;
-use crate::delivery;
+use crate::delivery::{self, SavedDocument};
 use crate::invariants::Invariants;
 use crate::labels;
 use crate::policy::crawl_domain_policy;
@@ -1005,6 +1005,7 @@ pub(crate) fn decode_saved_response(
 }
 
 pub(crate) async fn open_handler_replay(
+    operation: &str,
     recording: Option<&goodfetch_protocol::run::Recording>,
     recording_bytes: Option<&str>,
     settings: &goodfetch_engine::settings::Resolved,
@@ -1017,7 +1018,9 @@ pub(crate) async fn open_handler_replay(
         ) {
             return Err(recording_invalid_error(
                 &rec.path,
-                "crawl.run_handler only replays Response recordings; use mode `replay` or `strict_replay`",
+                format!(
+                    "{operation} only replays Response recordings; use mode `replay` or `strict_replay`"
+                ),
             ));
         }
         let prepared = goodfetch_engine::run::prepare_recording(
@@ -1042,6 +1045,53 @@ pub(crate) async fn open_handler_replay(
         .await;
     }
     Ok(context.engine().empty_replay())
+}
+
+/// Resolves a saved or replayed document for single-attempt `crawl.run_handler`
+/// and `crawl.run_hook` invocations.
+pub(crate) fn prepare_saved_document(
+    saved: Option<&goodfetch_protocol::foxhound::run_handler::SavedResponse>,
+    parsed_url: &goodfetch_frontier::Url,
+    method: &str,
+    use_browser: bool,
+    base_replayed: Replayed,
+) -> Result<(SavedDocument, Replayed), CallError> {
+    if let Some(saved) = saved {
+        let (status, headers, body) = decode_saved_response(saved)?;
+        let attached = if use_browser {
+            base_replayed.with_saved_document(parsed_url, status, headers.clone(), body.clone())
+        } else {
+            base_replayed
+        };
+        return Ok((
+            SavedDocument {
+                parsed_url: parsed_url.clone(),
+                status,
+                headers,
+                body,
+                origin: None,
+            },
+            attached,
+        ));
+    }
+    let (served, recorded_at) = if use_browser {
+        base_replayed.peek(method, parsed_url)?
+    } else {
+        base_replayed.lookup(method, parsed_url)?
+    };
+    let origin = recorded_at.map(|recorded_at| {
+        goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseRecording { recorded_at }
+    });
+    Ok((
+        SavedDocument {
+            parsed_url: parsed_url.clone(),
+            status: served.head.status,
+            headers: served.head.headers.clone(),
+            body: served.body.clone(),
+            origin,
+        },
+        base_replayed,
+    ))
 }
 
 fn seed_synthetic_work_item(

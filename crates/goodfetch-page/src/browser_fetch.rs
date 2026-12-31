@@ -67,8 +67,8 @@ use goodfetch_protocol::page::{
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::cdp_response::{
-    bodiless, coded, cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes,
-    headers_of_list, redirects, short_of_declared,
+    bodiless, coded, coding_tokens, cut_after_sent_on, cut_though_finished, declared_length,
+    encoded_bytes, headers_of_list, redirects, short_of_declared,
 };
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
@@ -138,20 +138,6 @@ const BROTLI_EMPTY_BYTES: u64 = 2;
 const ZSTD_EMPTY_BYTES: u64 = 9;
 /// Theoretical RFC 1951 deflate expansion ceiling (258 B per 2-bit match = 1032 B/B).
 const DEFLATE_MAX_EXPANSION_RATIO: u64 = 1032;
-
-/// Non-identity content-coding tokens listed in `headers`, in order.
-fn coding_tokens(headers: &BTreeMap<String, String>) -> Vec<&str> {
-    headers
-        .get("content-encoding")
-        .map(|coding| {
-            coding
-                .split(['\n', ','])
-                .map(str::trim)
-                .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
-                .collect()
-        })
-        .unwrap_or_default()
-}
 
 /// Whether `headers` declare HTTP/1.1 chunked transfer framing.
 fn is_chunked(headers: &BTreeMap<String, String>) -> bool {
@@ -849,7 +835,8 @@ impl BodyReader<'_> {
                     self.request_url,
                     self.network.relay_mark,
                     &error,
-                ));
+                )
+                .await);
             }
             end => {
                 let (partial, received) = read_cut_body(
@@ -1191,7 +1178,8 @@ impl<'a> Load<'a> {
                                 self.request.url,
                                 self.network.relay_mark,
                                 &error,
-                            ));
+                            )
+                            .await);
                         }
                         Ok(_) => {}
                         Err(failure) => return Err(network_error(self.request.url, &failure.to_string())),
@@ -1264,6 +1252,7 @@ impl<'a> Load<'a> {
             self.network.relay_mark,
             error,
         )
+        .await
     }
 
     /// Acts on a paused request or response; answers the outcome once the
@@ -2018,8 +2007,9 @@ impl<'a> Load<'a> {
 }
 
 /// Translates a browser network failure `error` on `driver` into the
-/// engine's [`CallError`], consulting the egress relay and proxy first.
-fn translate_network_failure(
+/// engine's [`CallError`], consulting the egress relay, certificate examiner,
+/// and proxy via [`PageDriver::translate_network_failure`].
+async fn translate_network_failure(
     driver: &PageDriver,
     chain: &[String],
     request_url: &str,
@@ -2027,15 +2017,9 @@ fn translate_network_failure(
     error: &NetError,
 ) -> CallError {
     let url = chain.last().map_or(request_url, String::as_str);
-    let relayed = driver
-        .relay()
-        .and_then(|relay| relay.net_error(url, error, relay_mark));
-    let error = relayed.as_ref().unwrap_or(error);
     driver
-        .relay()
-        .and_then(|relay| Some(relay.take_refusal(url, Some(relay_mark?))?.error()))
-        .or_else(|| driver.proxy().and_then(|proxy| proxy.failure(url, error)))
-        .unwrap_or_else(|| network_error(url, error.name()))
+        .translate_network_failure(url, error, relay_mark)
+        .await
 }
 
 /// Judges `bytes`, the body of `response` the browser decoded, by the Run's

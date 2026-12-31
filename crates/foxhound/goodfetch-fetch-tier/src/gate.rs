@@ -1590,23 +1590,7 @@ impl Gate {
             tracing::warn!(%error, run_id = %run.id(), "a browser navigation hop was not checked by the Frontier");
             goodfetch_frontier::Hop::Follow
         });
-        let label = if rewrite { "route rewrite" } else { "redirect" };
-        let skipped = match judged {
-            goodfetch_frontier::Hop::OutOfScope => Some((
-                SkipReason::OutOfScope,
-                format!("A {label} to `{url}` leaves the crawl's scope."),
-            )),
-            goodfetch_frontier::Hop::DomainPolicy => Some((
-                SkipReason::DomainPolicy,
-                format!("A {label} to `{url}` goes to a host the Run's domain policy refuses."),
-            )),
-            goodfetch_frontier::Hop::Duplicate if !rewrite => Some((
-                SkipReason::Duplicate,
-                format!("A {label} to `{url}` reaches a URL already admitted for another request."),
-            )),
-            goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate => None,
-        };
-        if let Some((reason, message)) = skipped {
+        if let Some((reason, message)) = frontier_hop_skip(judged, url.as_str(), rewrite) {
             let duplicate = reason == SkipReason::Duplicate;
             self.0.browser_stop.record(Stop::Skipped(Skip {
                 reason,
@@ -1618,33 +1602,53 @@ impl Gate {
     }
 
     fn record_site_preference_stop(&self, url: &Url, not_allowed: &site_preferences::NotAllowed) {
-        match not_allowed {
-            site_preferences::NotAllowed::Refused(refused)
-                if refused.by == RefusedBy::UnreachableRobotsTxt =>
-            {
-                self.0.browser_stop.record(Stop::RobotsTxtUnreachable {
-                    message: refused.message.clone(),
-                    on_own_domain: self.0.of_run.keys.key(url.as_str()) == self.0.domain_key,
-                });
-            }
-            site_preferences::NotAllowed::Refused(refused) => {
-                self.0.browser_stop.record(Stop::Skipped(Skip {
-                    reason: refused.by.skip_reason(),
-                    message: refused.message.clone(),
-                }));
-            }
-            site_preferences::NotAllowed::PastALimit(limit) => {
-                self.0.browser_stop.record(Stop::failed(limit.error()));
-            }
-            site_preferences::NotAllowed::Withheld(error) => {
-                self.0.browser_stop.record(Stop::failed(error.0.clone()));
-            }
-            site_preferences::NotAllowed::NotRecorded(missing) => {
-                self.0
-                    .browser_stop
-                    .record(Stop::failed(missing.to_call_error()));
+        let on_own_domain = self.0.of_run.keys.key(url.as_str()) == self.0.domain_key;
+        self.0
+            .browser_stop
+            .record(not_allowed_to_stop(not_allowed, on_own_domain));
+    }
+}
+
+fn frontier_hop_skip(
+    judged: goodfetch_frontier::Hop,
+    url: &str,
+    rewrite: bool,
+) -> Option<(SkipReason, String)> {
+    let label = if rewrite { "route rewrite" } else { "redirect" };
+    match judged {
+        goodfetch_frontier::Hop::OutOfScope => Some((
+            SkipReason::OutOfScope,
+            format!("A {label} to `{url}` leaves the crawl's scope."),
+        )),
+        goodfetch_frontier::Hop::DomainPolicy => Some((
+            SkipReason::DomainPolicy,
+            format!("A {label} to `{url}` goes to a host the Run's domain policy refuses."),
+        )),
+        goodfetch_frontier::Hop::Duplicate if !rewrite => Some((
+            SkipReason::Duplicate,
+            format!("A {label} to `{url}` reaches a URL already admitted for another request."),
+        )),
+        goodfetch_frontier::Hop::Follow | goodfetch_frontier::Hop::Duplicate => None,
+    }
+}
+
+fn not_allowed_to_stop(not_allowed: &site_preferences::NotAllowed, on_own_domain: bool) -> Stop {
+    match not_allowed {
+        site_preferences::NotAllowed::Refused(refused)
+            if refused.by == RefusedBy::UnreachableRobotsTxt =>
+        {
+            Stop::RobotsTxtUnreachable {
+                message: refused.message.clone(),
+                on_own_domain,
             }
         }
+        site_preferences::NotAllowed::Refused(refused) => Stop::Skipped(Skip {
+            reason: refused.by.skip_reason(),
+            message: refused.message.clone(),
+        }),
+        site_preferences::NotAllowed::PastALimit(limit) => Stop::failed(limit.error()),
+        site_preferences::NotAllowed::Withheld(error) => Stop::failed(error.0.clone()),
+        site_preferences::NotAllowed::NotRecorded(missing) => Stop::failed(missing.to_call_error()),
     }
 }
 
@@ -1969,32 +1973,10 @@ impl HopGate for ChainGate {
     fn admit<'a>(&'a self, hop: &'a Hop) -> Gating<'a, Result<Permit, Stop>> {
         Box::pin(async move {
             let skipped = |reason, message: String| Err(Stop::Skipped(Skip { reason, message }));
-            match self.frontier(hop).await {
-                goodfetch_frontier::Hop::OutOfScope => {
-                    return skipped(
-                        SkipReason::OutOfScope,
-                        format!("A redirect to `{}` leaves the crawl's scope.", hop.url),
-                    );
-                }
-                goodfetch_frontier::Hop::DomainPolicy => {
-                    return skipped(
-                        SkipReason::DomainPolicy,
-                        format!(
-                            "A redirect to `{}` goes to a host the Run's domain policy refuses.",
-                            hop.url
-                        ),
-                    );
-                }
-                goodfetch_frontier::Hop::Duplicate => {
-                    return skipped(
-                        SkipReason::Duplicate,
-                        format!(
-                            "A redirect to `{}` reaches a page the crawl admitted for another request.",
-                            hop.url
-                        ),
-                    );
-                }
-                goodfetch_frontier::Hop::Follow => {}
+            if let Some((reason, message)) =
+                frontier_hop_skip(self.frontier(hop).await, hop.url.as_str(), false)
+            {
+                return skipped(reason, message);
             }
             if let Err(refused) = self.hand_over.of_run.address_check(&hop.url).await {
                 return skipped(
@@ -2011,26 +1993,10 @@ impl HopGate for ChainGate {
                 .await
             {
                 Ok(permit) => Ok(permit),
-                Err(site_preferences::NotAllowed::PastALimit(limit)) => {
-                    Err(Stop::failed(limit.error()))
-                }
-                Err(site_preferences::NotAllowed::Withheld(error)) => Err(Stop::failed(error.0)),
-                Err(site_preferences::NotAllowed::NotRecorded(missing)) => {
-                    Err(Stop::failed(missing.to_call_error()))
-                }
-                // A crawl request retries a hop's unreachable robots.txt as
-                // it retries its own (ADR 0086).
-                Err(site_preferences::NotAllowed::Refused(refusal))
-                    if refusal.by == RefusedBy::UnreachableRobotsTxt =>
-                {
-                    Err(Stop::RobotsTxtUnreachable {
-                        message: refusal.message,
-                        on_own_domain: self.hand_over.of_run.keys.key(hop.url.as_str())
-                            == self.hand_over.domain_key,
-                    })
-                }
-                Err(site_preferences::NotAllowed::Refused(refusal)) => {
-                    skipped(refusal.by.skip_reason(), refusal.message)
+                Err(not_allowed) => {
+                    let on_own_domain = self.hand_over.of_run.keys.key(hop.url.as_str())
+                        == self.hand_over.domain_key;
+                    Err(not_allowed_to_stop(&not_allowed, on_own_domain))
                 }
             }
         })

@@ -47,8 +47,7 @@ pub const COMMANDS: OwnCommands = OwnCommands {
 pub const SKILLS: Skills = Skills::new(&include!("../generated/skills.rs"));
 
 /// The starters Foxhound's executable carries, which its `main` passes to
-/// Collie's executable entry for `init`: Collie's, which Foxhound offers
-/// unchanged; its own `crawl` and `extract` join with issue 1520.
+/// Collie's executable entry for `init`.
 pub const STARTERS: Starters = Starters::COLLIE;
 
 /// The deployment templates Foxhound's executable carries, which its `main`

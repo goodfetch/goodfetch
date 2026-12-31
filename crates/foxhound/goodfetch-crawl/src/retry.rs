@@ -40,7 +40,7 @@ use goodfetch_protocol::foxhound::outcomes::{
     RUN_RETRY_FAILED, RetriedFailed, RunRetryFailedParams,
 };
 use goodfetch_protocol::run::{
-    Lifecycle, RUN_INTERRUPTED, RUN_STATE_UNAVAILABLE, RunDetails, RunId, RunKind,
+    Lifecycle, RUN_INTERRUPTED, RUN_STATE_UNAVAILABLE, RunDetails, RunId, RunKind, StopReason,
 };
 use goodfetch_protocol::settings::{ProjectSettings, RunOrigin};
 use rusqlite::Connection;
@@ -307,19 +307,13 @@ where
     )
     .await?;
     // Atomically claim any declarations kept by a prior `crawl.start` so at
-    // most one concurrent reopen can authorize them (#3542). If reopening
-    // fails before a driver starts, restore the claim for a subsequent retry.
+    // most one concurrent reopen can authorize them (#3542). Until delivery,
+    // `claim` restores its declarations on drop if reopening fails.
     let claim = redeclared.claim(&run_id);
-    if let Some(labels) = claim.as_ref().and_then(crate::redeclare::Claim::labels)
-        && let Err(error) =
-            crate::servable::check_reopen_settings(checked.resolved(), labels, Some(&context))
-    {
-        if let Some(claim) = claim {
-            claim.restore();
-        }
-        return Err(error);
+    if let Some(labels) = claim.as_ref().and_then(crate::redeclare::Claim::labels) {
+        crate::servable::check_reopen_settings(checked.resolved(), labels, Some(&context))?;
     }
-    let Reopened { resumed, settings } = match checked
+    let Reopened { resumed, settings } = checked
         .reopen(
             &context,
             ReopenOptions {
@@ -328,20 +322,10 @@ where
                 ..ReopenOptions::default()
             },
         )
-        .await
-    {
-        Ok(reopened) => reopened,
-        Err(error) => {
-            if let Some(claim) = claim {
-                claim.restore();
-            }
-            return Err(error);
-        }
-    };
+        .await?;
     match resumed {
         Resumed::New { run, kind, .. } => {
             let identity = &run.identity;
-            // Until delivery the claim restores its declarations on drop.
             let driver = prepare_resumed_driver(
                 &context,
                 identity.id(),
@@ -350,7 +334,23 @@ where
                 ResumePurpose::Standalone,
             )
             .await?;
-            let result = readmit_fn(identity.clone(), run.state.clone()).await;
+            let result = match readmit_fn(identity.clone(), run.state.clone()).await {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Err(stop_error) = context
+                        .runs()
+                        .stop(identity.id().clone(), StopReason::Pause, None)
+                        .await
+                    {
+                        tracing::error!(
+                            run_id = %identity.id(),
+                            error = %stop_error,
+                            "could not stop a Run after retry_failed readmission failed"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
             if let Some(driver) = driver {
                 let pending = match claim {
                     Some(claim) => claim.deliver(reopen_own_sinks),
@@ -371,7 +371,7 @@ where
             } else if let Some(claim) = claim {
                 claim.restore();
             }
-            result.map(Some)
+            Ok(Some(result))
         }
         Resumed::Live { .. }
         | Resumed::Unchanged {

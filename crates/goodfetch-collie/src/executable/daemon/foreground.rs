@@ -275,13 +275,14 @@ async fn run_until_drained(
     on_ready: impl FnOnce() -> Result<(), ()> + Send,
 ) -> Result<Option<DaemonEnd>, ExitCode> {
     let grace = options.drain.grace;
+    let clock = dependencies.clock;
     let deadline = async move {
         let signal = signalled.received().await;
         tracing::info!(signal, "the foreground Daemon was asked to drain");
         asked.cancel();
         // The engine's drain ends within the grace; this bounds what
         // follows it too.
-        tokio::time::sleep(grace).await;
+        clock.sleep(grace).await;
     };
     tokio::select! {
         ended = engine.run_daemon_announcing(listener, dependencies, options, on_ready) => {

@@ -5,16 +5,16 @@
 //! normal HTML documents within that depth parse identically to
 //! `dom_query::Document::from`.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
-)]
-
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use dom_query::{Document, NodeId};
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
+)]
+use dom_query::Document;
+use dom_query::NodeId;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
@@ -32,6 +32,10 @@ pub const MAX_HTML_NESTING_DEPTH: usize = 512;
 
 /// Parses `html` into a [`Document`] with element nesting depth capped at
 /// [`MAX_HTML_NESTING_DEPTH`].
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
+)]
 pub(crate) fn parse_html(html: &str) -> Document {
     let sink = DepthCappedTreeSink::new(Document::default());
     let tree_builder = TreeBuilder::new(
@@ -282,6 +286,10 @@ impl DepthCappedTokenSink {
         TokenSinkResult::Continue
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
+    )]
     fn finish(self) -> Document {
         self.tree_builder.sink.finish()
     }
@@ -427,6 +435,10 @@ impl Tracer for OpenDepthTracer<'_> {
 /// `TreeSink` wrapper around [`Document`] that tracks every node's element
 /// depth and guarantees no element is attached deeper than
 /// [`MAX_HTML_NESTING_DEPTH`].
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
+)]
 struct DepthCappedTreeSink {
     inner: Document,
     depths: RefCell<HashMap<NodeId, usize>>,
@@ -435,6 +447,10 @@ struct DepthCappedTreeSink {
 }
 
 impl DepthCappedTreeSink {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
+    )]
     fn new(inner: Document) -> Self {
         let root_id = inner.get_document();
         let mut depths = HashMap::new();
@@ -577,11 +593,19 @@ impl DepthCappedTreeSink {
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
+)]
 impl TreeSink for DepthCappedTreeSink {
     type Handle = NodeId;
     type Output = Document;
     type ElemName<'a> = Ref<'a, QualName>;
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the one counted HTML parser builds dom_query::Document (ADR 0140)"
+    )]
     fn finish(self) -> Document {
         self.inner.finish()
     }

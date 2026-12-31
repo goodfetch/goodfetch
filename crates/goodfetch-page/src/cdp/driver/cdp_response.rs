@@ -134,14 +134,24 @@ pub(crate) fn declared_length(headers: &BTreeMap<String, String>) -> Option<u64>
         .and_then(|length| length.trim().parse().ok())
 }
 
+/// Non-identity content-coding tokens listed in `headers` (by lower-cased
+/// name), in order.
+pub(crate) fn coding_tokens(headers: &BTreeMap<String, String>) -> Vec<&str> {
+    headers
+        .get("content-encoding")
+        .map(|coding| {
+            coding
+                .split(['\n', ','])
+                .map(str::trim)
+                .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Whether `headers`, by lower-cased name, list a content coding.
 pub(crate) fn coded(headers: &BTreeMap<String, String>) -> bool {
-    headers.get("content-encoding").is_some_and(|coding| {
-        coding
-            .split(['\n', ','])
-            .map(str::trim)
-            .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
-    })
+    !coding_tokens(headers).is_empty()
 }
 
 /// Whether `length` bytes of a response of `status` with `headers` (by

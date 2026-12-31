@@ -14,9 +14,7 @@ pub use goodfetch_protocol::mcp_projection::{
     MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS, ProjectionViolation, description_for,
     is_live_view_grant, is_open_world, is_valid_tool_name, tool_name, validate_operation,
 };
-use rmcp::model::{
-    CallToolResult, ContentBlock, JsonObject, ListToolsResult, Tool, ToolAnnotations,
-};
+use rmcp::model::{CallToolResult, ContentBlock, ListToolsResult, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 
 /// Compact JSON wire serialization of a `tools/list` response for `tools`
@@ -79,14 +77,6 @@ pub fn annotations_for(operation: &Operation) -> ToolAnnotations {
             .idempotent(false)
             .open_world(open_world),
     }
-}
-
-/// Builds the JSON Schema object for an operation's `inputSchema`.
-#[must_use]
-pub fn input_schema_for(operation: &Operation) -> Arc<JsonObject> {
-    Arc::new(goodfetch_protocol::mcp_projection::input_schema_for(
-        operation,
-    ))
 }
 
 /// Projects a single catalog [`Operation`] onto an MCP [`ProjectedTool`].

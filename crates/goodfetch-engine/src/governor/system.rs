@@ -19,10 +19,6 @@ use goodfetch_protocol::governor::{AllowanceSource, GovernorLevel};
 use super::storage::{Disks, Filesystem, FilesystemSource, Settled, StorageSample};
 
 pub(crate) use linux::Cgroup;
-#[cfg(all(test, target_os = "macos"))]
-use macos::tree as os_tree;
-#[cfg(all(test, windows))]
-use windows::tree as os_tree;
 
 mod cpus;
 mod linux;

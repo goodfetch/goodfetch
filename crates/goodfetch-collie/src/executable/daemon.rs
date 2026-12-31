@@ -156,8 +156,7 @@ pub struct Machine<'a> {
     pub(super) environment: &'a BTreeMap<OsString, OsString>,
     /// This executable's path, as the OS started it.
     pub(super) executable: Option<PathBuf>,
-    /// The engine's Clock supplies wall time and paces the wait for a
-    /// Daemon to stop.
+    /// The engine's Clock supplies wall time for Daemon operations.
     pub(super) clock: Clock,
     /// The machine's settings, its Operator policy and user configuration,
     /// which `main` read once, or why they cannot be read.

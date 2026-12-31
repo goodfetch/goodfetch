@@ -98,6 +98,16 @@ enum SchemaScope {
     Def,
 }
 
+/// Generates raw schema root and `$defs` once so callers can extract both
+/// `timeout.setting` metadata and the compacted MCP `inputSchema` without
+/// invoking `SchemaGenerator` twice.
+pub(super) fn generate_raw_params_schema(operation: &Operation) -> (Value, Map<String, Value>) {
+    let mut generator = SchemaSettings::draft2020_12().into_generator();
+    let root = (operation.params)(&mut generator).to_value();
+    let defs = generator.definitions().clone();
+    (root, defs)
+}
+
 /// Builds the JSON Schema object for an operation's `inputSchema`.
 ///
 /// The root is always an object schema (`"type": "object"`) with any referenced
@@ -108,16 +118,26 @@ enum SchemaScope {
 /// operations carry `"deprecated": true`.
 #[must_use]
 pub fn input_schema_for(operation: &Operation) -> Map<String, Value> {
-    let mut object = base_input_schema(operation);
+    let (root, defs) = generate_raw_params_schema(operation);
+    input_schema_from_generated(operation, root, defs)
+}
+
+pub(super) fn input_schema_from_generated(
+    operation: &Operation,
+    root: Value,
+    defs: Map<String, Value>,
+) -> Map<String, Value> {
+    let mut object = base_input_schema_from_generated(operation, root, defs);
     compact_schema(&mut object);
     object
 }
 
-fn base_input_schema(operation: &Operation) -> Map<String, Value> {
-    let mut generator = SchemaSettings::draft2020_12().into_generator();
-    let root_schema = (operation.params)(&mut generator);
-    let defs = generator.definitions().clone();
-    let mut object = resolve_root_object(root_schema.to_value(), &defs);
+fn base_input_schema_from_generated(
+    operation: &Operation,
+    root: Value,
+    defs: Map<String, Value>,
+) -> Map<String, Value> {
+    let mut object = resolve_root_object(root, &defs);
 
     if !defs.is_empty() && !object.contains_key("$defs") {
         object.insert("$defs".to_owned(), Value::Object(defs));
@@ -447,20 +467,7 @@ fn strip_property(schema: &mut Map<String, Value>, param: &str) {
     }
 }
 
-/// Applies lossless JSON Schema 2020-12 compaction to an MCP tool `inputSchema`:
-/// strips codegen-only extensions and Rust integer-width `format` hints, drops
-/// the root description and all `$defs` descriptions while keeping root
-/// property descriptions, collapses single-element `enum`s to `const` and pure
-/// string-`const` `oneOf` unions to `enum`, merges structurally identical
-/// tagged-object `oneOf` branches, collapses nullable `anyOf` unions (including
-/// `const` branches, nested multi-branch nullable `const`s, and
-/// exclusively-nullable multi-use `oneOf` `$defs`), flattens pure nested
-/// `anyOf` unions, hoists shared `"type": "object"`, `"required"`,
-/// `"additionalProperties": false` (into `"unevaluatedProperties": false` on
-/// mutually exclusive unions), and identical union `"properties"`, factors
-/// repeated subschemas, shortens multi-use `$defs` keys, widens mixed-nullable
-/// object `$defs` when byte-shrinking, prunes unreachable `$defs`, and inlines
-/// byte-shrinking leaf `$defs` and single-use non-cyclic `$defs`.
+/// Applies lossless JSON Schema 2020-12 compaction to an MCP tool `inputSchema`.
 fn compact_schema(schema: &mut Map<String, Value>) {
     normalize_schema_map(schema, SchemaScope::Root);
     prune_unreachable_defs(schema);
@@ -980,10 +987,15 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::{
-        INTERNAL_EXTENSION_KEYS, RUST_NUMERIC_FORMATS, base_input_schema, break_ref_cycles,
-        collect_refs, compact_schema, decode_defs_ref, input_schema_for, visit_child_subschemas,
-        walk_subschemas,
+        INTERNAL_EXTENSION_KEYS, RUST_NUMERIC_FORMATS, base_input_schema_from_generated,
+        break_ref_cycles, collect_refs, compact_schema, decode_defs_ref,
+        generate_raw_params_schema, input_schema_for, visit_child_subschemas, walk_subschemas,
     };
+
+    fn base_input_schema(operation: &Operation) -> Map<String, Value> {
+        let (root, defs) = generate_raw_params_schema(operation);
+        base_input_schema_from_generated(operation, root, defs)
+    }
     use crate::catalog::{Operation, Product};
     use crate::entries::operations_of;
     use crate::foxhound::crawl::CRAWL_START;

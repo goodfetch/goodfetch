@@ -985,13 +985,23 @@ mod kept_response_surface {
 
     #[tokio::test]
     async fn kept_response_bounds_queue_wait_behind_calls_in_flight_under_timeout_wait() {
-        let (ctx, _recorded, peer) = connect_mock(Some(1), true).await;
+        let (ctx, recorded, peer) = connect_mock(Some(1), true).await;
 
         let first = tokio::spawn({
             let wait = ctx.kept_response(glob("**/api/first")).no_timeout();
             async move { wait.await }
         });
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !recorded
+                .lock()
+                .iter()
+                .any(|(method, _)| method == "crawl_request.kept_response")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first kept_response call reached the mock engine");
 
         let err = ctx
             .kept_response(glob("**/api/queued"))

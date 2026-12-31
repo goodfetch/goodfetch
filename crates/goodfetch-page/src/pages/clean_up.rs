@@ -24,7 +24,7 @@ use goodfetch_clean_up_rules::removal::{self, Removed, Rules, Share};
 use goodfetch_counted_work::{CountedWork, ParsedHtml};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_extractor::{
-    CleanUp, Context, Demand, Document, Extractor, Measured, Plan, Reader, Serialization,
+    CleanUp, Context, Demand, Document, Extractor, Measured, Plan, Serialization,
 };
 use goodfetch_protocol::page::{
     EXTRACTION_REMOVAL_SHARE, FormatsRequest, PageFormats, PageId, PassageInvalidDetails,
@@ -175,9 +175,7 @@ impl CleanUp for Matcher<'_> {
     }
 }
 
-/// The formats `request` names, read from `document`, serialized as
-/// `serialization` says, its main content found by `extractor`, the
-/// Parameters for reading and cleaning a page's formats via [`read`].
+/// Parameters for reading and cleaning a page's formats via [`read_with_options`].
 #[derive(Clone, Copy)]
 pub(super) struct ReadRequest<'a> {
     pub(super) document: &'a SerializedDocument,
@@ -245,6 +243,7 @@ pub(super) fn read_with_options(
     let Measured {
         formats,
         main_content_length,
+        cleaned_up,
     } = match kept {
         Some(kept) => goodfetch_extractor::measured_formats_of_with_options(
             &of(&document.html),
@@ -270,12 +269,6 @@ pub(super) fn read_with_options(
     if selection.is_some() && effective.passages.is_none() {
         effective.passages = Some(goodfetch_protocol::page::Asked);
     }
-    let cleaned_up = Plan::of(&Demand {
-        formats: &effective,
-        learning: false,
-    })
-    .runs(Reader::CleanUp)
-        || resolve.is_some();
     let removed_fields = if took_any {
         RemovedFields::of_request(&effective)
     } else {
@@ -302,7 +295,7 @@ pub(super) fn read_with_options(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal provenance helper keeping read_with_resolve below clippy's line limit"
+    reason = "internal provenance helper keeping read_with_options below clippy's line limit"
 )]
 fn build_provenance(
     document: &SerializedDocument,
@@ -356,16 +349,22 @@ fn build_provenance(
     }
 }
 
-/// Whether `request` reads nothing of the page, so that reading it needs
-/// neither a tree nor a blocking thread (issue 2189).
-pub(super) fn reads_nothing(request: &FormatsRequest) -> bool {
-    Plan::of(&Demand {
-        formats: request,
-        learning: false,
-    })
-    .readers()
-    .next()
-    .is_none()
+/// Whether `request` (with optional `resolve` and `selection`) reads nothing
+/// of the page, so that reading it needs neither a tree nor a blocking thread.
+pub(super) fn reads_nothing(
+    request: &FormatsRequest,
+    has_resolve: bool,
+    has_selection: bool,
+) -> bool {
+    !has_resolve
+        && Plan::of(&Demand {
+            formats: request,
+            has_selection,
+            resolve_content: None,
+        })
+        .readers()
+        .next()
+        .is_none()
 }
 
 #[cfg(test)]

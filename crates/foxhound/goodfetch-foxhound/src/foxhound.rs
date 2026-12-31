@@ -73,11 +73,9 @@ pub const PAID_FETCHES: UsageKind =
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
     collie: goodfetch_collie::ConnectOptions,
-    /// The names of the program's own Fetch backends, which the engine
-    /// calls once #1484 lands.
+    /// Names of the program's own Fetch backends registered with the engine.
     fetch_backends: BTreeSet<String>,
-    /// The names of the program's own Sinks, which the engine delivers to
-    /// once #1491 lands.
+    /// Names of the program's own Sinks registered with the engine.
     sinks: BTreeSet<String>,
 }
 

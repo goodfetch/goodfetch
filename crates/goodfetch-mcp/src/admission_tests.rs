@@ -2452,8 +2452,8 @@ fn supervised_navigation(
     let args = page_goto_args(page, "https://example.test/", Some(json!(5000)));
     link.start_supervised_call(
         "page.goto",
-        args.as_object().cloned().expect("navigation arguments"),
-        TraceContext::default(),
+        args.as_object().expect("navigation arguments"),
+        &TraceContext::default(),
         progress,
         CallMeta {
             cancellable: true,

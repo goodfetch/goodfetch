@@ -525,11 +525,11 @@ pub fn current_window_station_name() -> Option<String> {
 /// The committed Windows confinement probe table for `level` (ADR 0067,
 /// issues 873 and 879).
 #[must_use]
-pub fn committed_probes(level: NetworkLevel) -> Option<&'static str> {
+pub fn committed_probes(level: NetworkLevel) -> &'static str {
     match level {
-        NetworkLevel::None => Some(include_str!("../probes/windows/none.toml")),
-        NetworkLevel::ProxyTcp => Some(include_str!("../probes/windows/proxy_tcp.toml")),
-        NetworkLevel::Direct => Some(include_str!("../probes/windows/direct.toml")),
+        NetworkLevel::None => include_str!("../probes/windows/none.toml"),
+        NetworkLevel::ProxyTcp => include_str!("../probes/windows/proxy_tcp.toml"),
+        NetworkLevel::Direct => include_str!("../probes/windows/direct.toml"),
     }
 }
 

@@ -5484,6 +5484,44 @@ impl PageDriver {
             .record_mask(&self.context, values);
     }
 
+    /// Translates a browser network failure `error` for `url` (with egress
+    /// relay sequence `mark`) into a [`CallError`]: relay net-error rewrite,
+    /// relay refusal, certificate inspection (`certificate_invalid`), proxy
+    /// failure, or fallback `navigation_failed`.
+    pub(crate) async fn translate_network_failure(
+        &self,
+        url: &str,
+        error: &goodfetch_engine::net_error::NetError,
+        mark: Option<u64>,
+    ) -> CallError {
+        let relayed = self
+            .relay()
+            .and_then(|relay| relay.net_error(url, error, mark));
+        let error = relayed.as_ref().unwrap_or(error);
+        if let Some(refused) = self
+            .relay()
+            .and_then(|relay| Some(relay.take_refusal(url, Some(mark?))?.error()))
+        {
+            return refused;
+        }
+        if let Some(failure) = crate::errors::certificate_failure(error) {
+            let examined = match self.relay() {
+                Some(relay) => relay.examine(url).await,
+                None => None,
+            };
+            let host = url::Url::parse(url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            return examined
+                .unwrap_or(goodfetch_engine::tls::CertificateInvalid { host, failure })
+                .error();
+        }
+        self.proxy()
+            .and_then(|proxy| proxy.failure(url, error))
+            .unwrap_or_else(|| crate::errors::network_error(url, error.name()))
+    }
+
     /// Has the worker this driver drives show those of `values` a worker reads,
     /// its user agent, time zone and core count, from now on, within a deadline
     /// of opening a page.

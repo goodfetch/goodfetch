@@ -8,14 +8,18 @@
     unsafe_code,
     reason = "bringing up loopback, passing file descriptors via SCM_RIGHTS, and forking the relay process are Linux system calls"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "the Linux plugin-shim proxy_tcp relay runs synchronously outside Tokio inside the Plugin's network namespace (ADR 0033)"
-)]
 
 use std::io::{self, Read as _, Write as _};
+#[expect(
+    clippy::disallowed_types,
+    reason = "the Linux plugin-shim proxy_tcp relay binds loopback TCP and speaks AF_UNIX outside Tokio (ADR 0033, ADR 0060)"
+)]
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
+#[expect(
+    clippy::disallowed_types,
+    reason = "the Linux plugin-shim proxy_tcp relay speaks AF_UNIX to the engine outside Tokio (ADR 0033, ADR 0060)"
+)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -194,6 +198,10 @@ pub fn recv_fd(control: RawFd) -> io::Result<OwnedFd> {
 /// # Errors
 ///
 /// When binding loopback fails.
+#[expect(
+    clippy::disallowed_types,
+    reason = "binds loopback TCP inside the isolated netns for the plugin-shim relay (ADR 0033, ADR 0060)"
+)]
 pub(crate) fn bind_loopback() -> io::Result<(TcpListener, u16)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
@@ -208,6 +216,10 @@ pub(crate) fn bind_loopback() -> io::Result<(TcpListener, u16)> {
 /// # Errors
 ///
 /// When `fork` fails.
+#[expect(
+    clippy::disallowed_types,
+    reason = "hands the isolated netns loopback listener to the forked relay child (ADR 0033, ADR 0060)"
+)]
 pub(crate) fn spawn_in_netns(control_fd: RawFd, listener: TcpListener) -> io::Result<()> {
     // SAFETY: `plugin-shim` has one thread at this point, so `fork` inherits
     // no locks held by other threads.
@@ -232,6 +244,10 @@ pub(crate) fn spawn_in_netns(control_fd: RawFd, listener: TcpListener) -> io::Re
 #[expect(
     clippy::disallowed_methods,
     reason = "the plugin-shim Linux proxy_tcp relay spawns OS threads in its dedicated non-Tokio process (ADR 0033)"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "accepts loopback TCP and speaks AF_UNIX to the engine in the isolated netns relay child (ADR 0033, ADR 0060)"
 )]
 fn run_relay_child(control_fd: RawFd, listener: &TcpListener) -> ! {
     // SAFETY: `prctl` takes scalar flags only.
@@ -304,6 +320,10 @@ impl Drop for RelayConnectionGuard {
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous relay child process outside Tokio (ADR 0033)"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "bridges loopback TCP to AF_UNIX in the isolated netns relay child (ADR 0033, ADR 0060)"
 )]
 fn bridge(client: TcpStream, upstream: UnixStream) {
     let Ok(mut client_read) = client.try_clone() else {

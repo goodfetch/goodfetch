@@ -3590,10 +3590,6 @@ impl Pages {
         page.owner.take_left_failure()
     }
 
-    /// The formats the request names, read from one serialization of the
-    /// page's document, its shadow roots included, on a blocking thread of
-    /// its Run's, the Clean-up rules of its Session applied before the main
-    /// content (ADR 0047), on a document a fetch tier served those of its
     /// Reads the page's current HTML document: on a document tier, returns the
     /// already-decoded HTML directly with zero parses or CPU hand-offs; on a
     /// browser tier, serializes the live DOM via [`page_reads::document`].
@@ -3626,8 +3622,12 @@ impl Pages {
         })
     }
 
-    /// Run, as in every tier; Provenance records each call with the rules'
-    /// version and what they removed (G6).
+    /// The formats the request names, read from one serialization of the
+    /// page's document, its shadow roots included, on a blocking thread of
+    /// its Run's, with the Clean-up rules of its Session (or of its Run on a
+    /// fetch-tier served document) applied before the main content (ADR 0047);
+    /// Provenance records each call with the rules' version and what they
+    /// removed.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_FORMATS.name, run_id = tracing::field::Empty))]
     async fn formats(
         &self,

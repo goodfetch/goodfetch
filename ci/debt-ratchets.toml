@@ -12,9 +12,8 @@
 version = 1
 
 [blanket_disallowed_expects]
-goodfetch-confinement = 3
-goodfetch-counted-work = 1
-goodfetch-engine = 13
+goodfetch-confinement = 2
+goodfetch-engine = 6
 goodfetch-proving-ground = 13
 goodfetch-sync = 2
 
@@ -36,6 +35,5 @@ goodfetch-session-pool = 1
 goodfetch-sink = 4
 
 [non_module_cfg_test_items]
-goodfetch-engine = 7
-goodfetch-fetch-tier = 1
+goodfetch-engine = 4
 goodfetch-page = 10

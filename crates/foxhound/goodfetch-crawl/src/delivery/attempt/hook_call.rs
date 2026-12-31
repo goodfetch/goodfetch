@@ -168,10 +168,17 @@ struct Calling<'a> {
 }
 
 /// Maps a [`CrawlHookStage`] to its catalog [`HookStageName`].
-fn stage_name(stage: &CrawlHookStage) -> Option<HookStageName> {
+const fn stage_name(stage: &CrawlHookStage) -> Option<HookStageName> {
     match stage {
-        CrawlHookStage::Unknown(_) => None,
-        known => serde_json::from_value(Value::String(known.as_str().to_owned())).ok(),
+        CrawlHookStage::BeforeRequest => Some(HookStageName::from_static("before_request")),
+        CrawlHookStage::AfterResponse => Some(HookStageName::from_static("after_response")),
+        CrawlHookStage::BeforeNavigation => Some(HookStageName::BEFORE_NAVIGATION),
+        CrawlHookStage::AfterNavigation => Some(HookStageName::AFTER_NAVIGATION),
+        CrawlHookStage::PageReady => Some(HookStageName::PAGE_READY),
+        CrawlHookStage::BeforeRecordCommit => {
+            Some(HookStageName::from_static("before_record_commit"))
+        }
+        _ => None,
     }
 }
 

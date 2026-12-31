@@ -9,7 +9,7 @@ use std::sync::Arc;
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::connection::{CONNECTION_LOST, CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{
-    ErrorData, ErrorObject, META, RequestId, RequestMeta, TraceContext, Version,
+    ErrorData, ErrorObject, META, ProtocolFailure, RequestId, RequestMeta, TraceContext, Version,
 };
 use goodfetch_rpc_client::call_bounds::CallBounds;
 use goodfetch_rpc_client::deadline::{Deadline, SubmittedDeadline};
@@ -605,18 +605,18 @@ pub(super) fn connection_closed_error(message: &str) -> ErrorObject {
     error_from_definition(&CONNECTION_LOST, message.to_owned(), details)
 }
 
-/// Builds a canonical `invalid_params` [`ErrorObject`] (`-32001`), optionally
-/// carrying `fix` guidance in `data.details`.
+/// Builds a canonical `invalid_params` [`ErrorObject`], optionally carrying
+/// `fix` guidance in `data.details`.
 pub(crate) fn invalid_params_error(message: impl Into<String>, fix: Option<&str>) -> ErrorObject {
     let mut details = Map::new();
     if let Some(fix) = fix {
         details.insert("fix".to_owned(), Value::String(fix.to_owned()));
     }
     ErrorObject {
-        code: -32001,
+        code: ProtocolFailure::InvalidParams.code(),
         message: message.into(),
         data: ErrorData {
-            code: "invalid_params".to_owned(),
+            code: ProtocolFailure::InvalidParams.name().to_owned(),
             retryable: false,
             details,
         },

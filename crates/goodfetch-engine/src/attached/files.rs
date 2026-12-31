@@ -1,9 +1,5 @@
 //! The private endpoint's folder, socket path and token file. Blocking
 //! calls, made on the tasks module's blocking policy.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the private endpoint's files are written on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -67,11 +63,19 @@ impl PrivateFiles {
 /// # Errors
 ///
 /// When the file cannot be read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads the private endpoint token file on the tasks module's blocking policy"
+)]
 pub(crate) fn read_token(token_file: &Path) -> io::Result<String> {
     Ok(std::fs::read_to_string(token_file)?.trim().to_owned())
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates the private endpoint token file on the tasks module's blocking policy"
+)]
 fn owner_only(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     OpenOptions::new()
@@ -82,6 +86,10 @@ fn owner_only(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates the private endpoint token file on the tasks module's blocking policy"
+)]
 fn owner_only(path: &Path) -> io::Result<File> {
     // A user's temporary folder is the user's own on Windows.
     OpenOptions::new().write(true).create_new(true).open(path)

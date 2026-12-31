@@ -3,7 +3,7 @@
 //! paths no Plugin is ever granted; the seccomp lists per network level;
 //! the probe tables that test each rule (ADR 0067); the engine's startup
 //! probe of what the host allows, which tells whether a Plugin can be
-//! confined at all (ADR 0049); and each OS's applier (Linux and macOS).
+//! confined at all (ADR 0049); and each OS's applier (Linux, macOS, and Windows).
 //!
 //! The engine starts instances through this crate, and the
 //! `goodfetch-sandbox` helper and the filter broker link it too, so it

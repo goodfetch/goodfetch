@@ -218,31 +218,7 @@ fn run(
         if method != CHUNK {
             return Some(0);
         }
-        let bytes = sent["data"]
-            .as_str()
-            .and_then(|data| data_encoding::BASE64.decode(data.as_bytes()).ok())
-            .unwrap_or_default();
-        match &mut destination {
-            // A stdout that takes no more stops the call at once.
-            Destination::Stdout => match output::bytes(&bytes) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-                    reader_left = true;
-                    return None;
-                }
-                Err(error) => {
-                    failed = Some(SaveError::of_storage(&error, "write standard output"));
-                    return None;
-                }
-            },
-            Destination::File(saving) if failed.is_none() => {
-                failed = saving.write(&bytes).err();
-            }
-            // Once a write failed, the bytes left are read and dropped, so
-            // the engine ends the call.
-            Destination::File(_) => {}
-        }
-        Some(1)
+        write_export_chunk(sent, &mut destination, &mut failed, &mut reader_left)
     };
     let command_call = CommandCall {
         method: call.operation().name,
@@ -258,13 +234,17 @@ fn run(
     let reach = call.reach(machine, &warn);
     let answer = engine_choice::call(engine, dependencies, call.product(), &reach, command_call);
     drop(progress);
-    if let (Out::Stdout, false) = (&flags.out, matches!(answer, Answer::Interrupted(_))) {
-        // The call stopped because stdout took no more: what the engine
-        // answered then is no news.
+    if !matches!(answer, Answer::Interrupted(_)) {
         if let Some(error) = failed.take() {
-            return call.fail(stdout_failed(error), human);
+            return match &flags.out {
+                Out::Stdout => call.fail(stdout_failed(error), human),
+                Out::Path { given: path, .. } => {
+                    drop(destination);
+                    call.fail(save_failed(error, path), human)
+                }
+            };
         }
-        if reader_left {
+        if matches!(&flags.out, Out::Stdout) && reader_left {
             return ExitCode::from(exit_codes::SUCCESS);
         }
     }
@@ -278,6 +258,47 @@ fn run(
         ),
         Err(failure) => call.failed(failure, human),
     }
+}
+
+fn write_export_chunk(
+    sent: &Value,
+    destination: &mut Destination,
+    failed: &mut Option<SaveError>,
+    reader_left: &mut bool,
+) -> Option<u32> {
+    let bytes = match decode_chunk(sent) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            if failed.is_none() {
+                *failed = Some(SaveError::of_storage(
+                    &std::io::Error::new(std::io::ErrorKind::InvalidData, message),
+                    "decode export chunk",
+                ));
+            }
+            return None;
+        }
+    };
+    match destination {
+        // A stdout that takes no more stops the call at once.
+        Destination::Stdout => match output::bytes(&bytes) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                *reader_left = true;
+                return None;
+            }
+            Err(error) => {
+                *failed = Some(SaveError::of_storage(&error, "write standard output"));
+                return None;
+            }
+        },
+        Destination::File(saving) if failed.is_none() => {
+            *failed = saving.write(&bytes).err();
+        }
+        // Once a write failed, the bytes left are read and dropped, so
+        // the engine ends the call.
+        Destination::File(_) => {}
+    }
+    Some(1)
 }
 
 /// The exit code of `call` once `export.stream` ended: for a path, the
@@ -525,10 +546,15 @@ fn run_static(
         if method != CHUNK {
             return Some(0);
         }
-        let bytes = sent["data"]
-            .as_str()
-            .and_then(|data| data_encoding::BASE64.decode(data.as_bytes()).ok())
-            .unwrap_or_default();
+        let bytes = match decode_chunk(sent) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                if failed.is_none() {
+                    failed = Some(ClientError::engine_failed(message));
+                }
+                return None;
+            }
+        };
         if failed.is_none() {
             failed = saving.write(&bytes).err();
         }
@@ -548,6 +574,12 @@ fn run_static(
     let reach = call.reach(machine, &warn);
     let answer = engine_choice::call(engine, dependencies, call.product(), &reach, command_call);
     drop(progress);
+    if !matches!(answer, Answer::Interrupted(_))
+        && let Some(error) = failed.take()
+    {
+        drop(saving);
+        return call.fail(folder_save_failed(&error, &flags.out.given), human);
+    }
     match answer.into_result() {
         Ok(_) => {
             let written = match failed {
@@ -607,4 +639,14 @@ fn folder_save_failed(error: &ClientError, path: &Path) -> ErrorObject {
         format!("{} {advice}", error.message()),
         &details,
     )
+}
+
+fn decode_chunk(sent: &Value) -> Result<Vec<u8>, String> {
+    let encoded = sent
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Export chunk arrived without a Base64 `data` field.".to_owned())?;
+    data_encoding::BASE64
+        .decode(encoded.as_bytes())
+        .map_err(|error| format!("Export chunk carried invalid Base64 data: {error}."))
 }

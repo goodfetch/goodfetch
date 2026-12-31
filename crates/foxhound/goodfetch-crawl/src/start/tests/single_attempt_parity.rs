@@ -880,6 +880,7 @@ fn engine_with_ephemeral_hand_over_inspector() -> goodfetch_engine::Engine {
                             )
                             .await?;
                             let attached_replay = crate::ephemeral::open_handler_replay(
+                                "crawl.run_handler",
                                 None,
                                 None,
                                 setup.settings.resolved(),

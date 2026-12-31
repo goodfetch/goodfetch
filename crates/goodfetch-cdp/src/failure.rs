@@ -150,11 +150,12 @@ impl Failure {
             .iter()
             .find(|(text, _)| message.starts_with(text))
             .map_or(Refusal::Unrecognized, |(_, refusal)| *refusal);
+        let party_text = PartyText::new(message);
         if refusal == Refusal::Unrecognized {
             tracing::warn!(
                 method = method.as_ref(),
                 code,
-                message = message.as_str(),
+                message = %party_text,
                 "an unrecognized refusal of the browser's"
             );
         }
@@ -162,7 +163,7 @@ impl Failure {
             method,
             refusal,
             code,
-            message: PartyText::new(message),
+            message: party_text,
         }
     }
 }

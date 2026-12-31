@@ -139,6 +139,25 @@ fn handshake_budget(
     }
 }
 
+/// Upper bound for local `timeout_at` deadlines (~397 days in ms), matching
+/// `goodfetch_rpc_client::deadline::MAX_LOCAL_DEADLINE_MS` to avoid `Instant`
+/// overflow panics on huge explicit `timeout` values.
+const MAX_LOCAL_DEADLINE_MS: u64 = 1u64 << 35;
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "computes bounded local handshake deadline on the active Tokio clock (ADRs 0055, 0059)"
+)]
+fn bounded_deadline(budget: Duration) -> Option<(Duration, tokio::time::Instant)> {
+    let ms = u64::try_from(budget.as_millis()).ok()?;
+    if ms > MAX_LOCAL_DEADLINE_MS {
+        return None;
+    }
+    tokio::time::Instant::now()
+        .checked_add(budget)
+        .map(|at| (budget, at))
+}
+
 /// Opens a temporary WebSocket to `advertise_url`, wraps it in [`Link`]
 /// reusing `interrupts`, and completes `hello` within the clamped handshake
 /// budget. On failure, returns the terminal [`Answer`] alongside `interrupts`
@@ -151,7 +170,7 @@ pub(super) async fn open_redirected_link(
     call_params: &Value,
 ) -> Result<Link, Box<(Answer, Interrupts)>> {
     let (budget, limit) = handshake_budget(cfg.connect_timeout, call_params);
-    let deadline = budget.map(|dur| (dur, tokio::time::sleep(dur).deadline()));
+    let deadline = budget.and_then(bounded_deadline);
 
     let dial = async {
         open_advertise_websocket(advertise_url, cfg.ca_file.clone())

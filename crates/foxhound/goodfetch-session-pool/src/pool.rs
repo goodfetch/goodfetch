@@ -519,12 +519,6 @@ impl SessionPool {
         Self { ladder, ..self }
     }
 
-    /// The Run's proxy-tier escalation ladder.
-    #[must_use]
-    pub fn ladder(&self) -> &Ladder {
-        &self.ladder
-    }
-
     /// The escalation lifecycle state of `domain_key`.
     #[must_use]
     pub fn escalation_state(&self, domain_key: &str) -> State {

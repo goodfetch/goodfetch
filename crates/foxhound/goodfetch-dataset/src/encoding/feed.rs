@@ -96,7 +96,7 @@ impl Feed {
             published: text_of(record, &self.fields.published).and_then(|text| date(&text)),
             summary: text_of(record, &self.fields.summary),
             wall: record
-                .get("#wall")
+                .get(super::WALL_FIELD)
                 .and_then(|marker| marker.get("kind"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),

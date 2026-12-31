@@ -1044,8 +1044,8 @@ fn supervised_cancel_routes_before_redirect_mid_handshake_after_redirect_and_on_
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://a.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://a.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1184,8 +1184,8 @@ fn supervised_cancel_routes_before_redirect_mid_handshake_after_redirect_and_on_
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://drop.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://drop.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1227,8 +1227,8 @@ fn supervised_continuation_honors_expiry_and_handshake_budget() {
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://expired.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://expired.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1276,8 +1276,8 @@ fn supervised_continuation_honors_expiry_and_handshake_budget() {
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://budget.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://budget.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1339,8 +1339,8 @@ fn fail_closed_no_dialer_missing_or_invalid_url_and_second_run_moved() {
             let sup = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://a.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://a.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta::default(),
                 )
@@ -1759,8 +1759,8 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
                     let sup = link
                         .start_supervised_call(
                             "page.goto",
-                            obj(json!({ "page": "p1", "url": "https://sup.test/", "timeout": 4_000 })),
-                            TraceContext::default(),
+                            &obj(json!({ "page": "p1", "url": "https://sup.test/", "timeout": 4_000 })),
+                            &TraceContext::default(),
                             None,
                             CallMeta {
                                 cancellable: true,

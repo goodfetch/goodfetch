@@ -10,8 +10,7 @@
 //! runs, `init`, `needs-you answer`, `runs reindex`, `skill install` and `upgrade-files`, beside the
 //! commands the `catalog_commands` module generates from the catalog for
 //! every other namespace, such as `run start` and `engine info`, and `--color
-//! auto|always|never` on every command; the CLI's other commands join with
-//! area 11. Every command but `daemon launched` and `command-line` first records the
+//! auto|always|never` on every command. Every command but `daemon launched` and `command-line` first records the
 //! executable in the list of installed executables (ADR 0098);
 //! `command-line` runs before any of the executable's set-up.
 //!

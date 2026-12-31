@@ -18,8 +18,8 @@ use crate::continuation::{
     policy_for_operation,
 };
 use crate::engine::{
-    AcquiredLink, CallMeta, EngineLink, EngineLinkHandle, ExpiryBudget, HandleCallError,
-    LinkCallError, ProgressUpdate,
+    CallMeta, EngineLink, EngineLinkHandle, ExpiryBudget, HandleCallError, LinkCallError,
+    ProgressUpdate,
 };
 use crate::profiles::{CONTINUATION_CANCEL_OPERATION, CONTINUATION_READ_OPERATION};
 use crate::projection::{ProjectedTool, error_tool_result};
@@ -87,50 +87,6 @@ impl McpServer {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper validates continuation admission before cancellable engine-link acquire"
-    )]
-    async fn precheck_and_acquire_for_continuation(
-        &self,
-        store: &ContinuationStore,
-        projected: &ProjectedTool,
-        arguments: &Map<String, Value>,
-        request: ContinuationCallRequest,
-        caller: &CallerIdentity,
-        engine_handle: &EngineLinkHandle,
-        cancel: &CancellationToken,
-    ) -> Result<AcquiredLink, goodfetch_protocol::jsonrpc::ErrorObject> {
-        let policy = policy_for_operation(projected.operation, projected.timeout_setting);
-
-        // Fail closed BEFORE connecting to or sending anything to the engine
-        // whenever limits, policy, or caller isolation fail.
-        if !matches!(policy, ContinuationPolicy::BoundedOperation { .. })
-            || !caller.is_isolated()
-            || store.limits().validate().is_err()
-        {
-            let probe = AdmissionRequest {
-                caller: caller.clone(),
-                profile: &self.options.profile.name,
-                operation: projected.operation,
-                class: projected.class,
-                policy,
-                arguments,
-                resolved_engine_timeout_ms: None,
-                request,
-            };
-            let err = store
-                .admit(&probe)
-                .expect_err("invariant: pre-checked admission fails closed");
-            return Err(err);
-        }
-
-        engine_handle
-            .acquire_cancellable(cancel)
-            .await
-            .map_err(HandleCallError::into_error_object)
-    }
-
     fn admit_on_acquired_link(
         &self,
         store: &ContinuationStore,
@@ -181,7 +137,7 @@ impl McpServer {
         request: ContinuationCallRequest,
         caller: &CallerIdentity,
         engine_handle: &EngineLinkHandle,
-        mut eng_progress_tx: mpsc::Sender<ProgressUpdate>,
+        eng_progress_tx: mpsc::Sender<ProgressUpdate>,
         cancel: &CancellationToken,
     ) -> Result<
         (
@@ -190,64 +146,40 @@ impl McpServer {
         ),
         goodfetch_protocol::jsonrpc::ErrorObject,
     > {
-        let mut acquired = self
-            .precheck_and_acquire_for_continuation(
-                store,
-                projected,
-                arguments,
-                request,
-                caller,
-                engine_handle,
-                cancel,
-            )
-            .await?;
-        let mut allow_presend_reconnect = engine_handle.is_reconnectable() && !acquired.reconnected;
+        let policy = policy_for_operation(projected.operation, projected.timeout_setting);
+        store.validate_preconditions(projected.operation, policy, caller)?;
         let meta = CallMeta {
             cancellable: projected.cancellable,
             timeout_setting: projected.timeout_setting,
         };
-        loop {
-            let admitted = self.admit_on_acquired_link(
-                store,
-                projected,
-                arguments,
-                request,
-                caller,
-                &acquired.link,
-            )?;
-            match acquired.link.start_supervised_call_typed(
-                projected.operation,
-                arguments,
-                trace,
-                Some(eng_progress_tx),
-                meta,
-            ) {
-                Ok(call) => {
-                    let clock = store.clock().clone();
-                    let bounded = call.with_expiry(ExpiryBudget::from_clock_ms(
-                        move || clock.now_ms(),
-                        admitted.expires_at_ms,
-                    ));
-                    return Ok((admitted, bounded));
+        engine_handle
+            .try_with_presend_reconnect(cancel, Some(eng_progress_tx), |link, prog| {
+                let admitted = self
+                    .admit_on_acquired_link(store, projected, arguments, request, caller, &link)
+                    .map_err(LinkCallError::Terminal)?;
+                match link.start_supervised_call_typed(
+                    projected.operation,
+                    arguments,
+                    trace,
+                    prog,
+                    meta,
+                ) {
+                    Ok(call) => {
+                        let clock = store.clock().clone();
+                        let bounded = call.with_expiry(ExpiryBudget::from_clock_ms(
+                            move || clock.now_ms(),
+                            admitted.expires_at_ms,
+                        ));
+                        Ok((admitted, bounded))
+                    }
+                    Err(err) => {
+                        store.release_undispatched(&admitted.continuation_id);
+                        Err(err)
+                    }
                 }
-                Err(LinkCallError::ClosedPreSend {
-                    progress: Some(returned_tx),
-                    ..
-                }) if allow_presend_reconnect => {
-                    store.release_undispatched(&admitted.continuation_id);
-                    allow_presend_reconnect = false;
-                    eng_progress_tx = returned_tx;
-                    acquired = engine_handle
-                        .reconnect_after_pre_send_cancellable(acquired.generation, cancel)
-                        .await
-                        .map_err(HandleCallError::into_error_object)?;
-                }
-                Err(err) => {
-                    store.release_undispatched(&admitted.continuation_id);
-                    return Err(err.into_error());
-                }
-            }
-        }
+            })
+            .await
+            .map_err(HandleCallError::into_error_object)
     }
 
     pub(super) async fn call_tool_with_continuation(

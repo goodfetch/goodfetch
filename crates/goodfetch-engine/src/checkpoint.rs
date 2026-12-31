@@ -12,10 +12,6 @@
 //!
 //! The run file's reader opens through the run state's VFS, the crash VFS
 //! in tests (ADR 0060); a Checkpoint is a file of the real filesystem.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "its calls block: the Runs registry runs them under its owner's blocking policy"
-)]
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -188,6 +184,10 @@ pub(crate) fn install(
         )));
     }
     if let Some(folder) = run_file.parent() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates Run folder on the Runs registry's blocking policy"
+        )]
         std::fs::create_dir_all(folder).map_err(|error| storage(&error, "make its folder"))?;
         run_files::unpack(&from, folder).map_err(|error| carry_failed(error, checkpoint))?;
     }
@@ -329,6 +329,10 @@ pub(crate) fn read(connection: &Connection, path: &Path) -> Result<Held, RunStat
 /// The fuzz target's body for Checkpoint files (ADR 0067): reads `data` as
 /// a Checkpoint, in memory, as a resume reads one; it may refuse it, never
 /// panic.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory SQLite database opened only for fuzzing arbitrary Checkpoint bytes (ADR 0067)"
+)]
 pub fn fuzz_checkpoint(data: &[u8]) {
     let Ok(mut connection) = Connection::open_in_memory() else {
         return;
@@ -400,6 +404,10 @@ fn copy_into(
 }
 
 /// Syncs the file at `path` and answers its size and SHA-256.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "syncs and hashes Checkpoint file on the Runs registry's blocking policy"
+)]
 fn sync_and_digest(path: &Path) -> Result<(u64, String), WriteError> {
     let mut file = File::options()
         .read(true)
@@ -454,6 +462,10 @@ impl Temporary {
 
     /// Renames it over `destination` and syncs the folder, so the rename
     /// survives a power cut.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "renames Checkpoint into place on the Runs registry's blocking policy"
+    )]
     fn persist(mut self, destination: &Path) -> Result<(), WriteError> {
         std::fs::rename(&self.path, destination)
             .map_err(|error| storage(&error, "rename it into place"))?;
@@ -465,6 +477,10 @@ impl Temporary {
 }
 
 impl Drop for Temporary {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "cleans up abandoned temporary Checkpoint files on the Runs registry's blocking policy"
+    )]
     fn drop(&mut self) {
         if !self.persisted {
             let _ = std::fs::remove_file(&self.path);

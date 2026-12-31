@@ -77,18 +77,7 @@ impl ResolvedProfile {
         self.code_mode_allowed = Some(allowed);
         if !self.index.contains_key(CODE_MODE_TOOL_NAME) {
             self.tools.push(code_mode_projected_tool());
-            self.tools.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
-            self.cached_tools = self
-                .tools
-                .iter()
-                .map(|projected| projected.tool.clone())
-                .collect();
-            self.index = self
-                .tools
-                .iter()
-                .enumerate()
-                .map(|(i, projected)| (projected.tool.name.to_string(), i))
-                .collect();
+            self.rebuild_tool_index();
         }
         self
     }
@@ -129,6 +118,28 @@ impl ResolvedProfile {
         if !self.index.contains_key(CONTINUATION_CANCEL_TOOL_NAME) {
             self.tools.push(continuation_cancel_projected_tool());
         }
+        self.rebuild_tool_index();
+        self.continuation_eligible_tools = Some(eligible);
+        self
+    }
+
+    /// Builds a profile from an explicit list of operations (used by fixture
+    /// servers or custom test profiles).
+    #[must_use]
+    pub fn from_operations(name: String, operations: Vec<&'static Operation>) -> Self {
+        let mut profile = Self {
+            name,
+            tools: operations.into_iter().map(project_operation).collect(),
+            cached_tools: Arc::from([]),
+            index: BTreeMap::new(),
+            code_mode_allowed: None,
+            continuation_eligible_tools: None,
+        };
+        profile.rebuild_tool_index();
+        profile
+    }
+
+    fn rebuild_tool_index(&mut self) {
         self.tools.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
         self.cached_tools = self
             .tools
@@ -141,33 +152,6 @@ impl ResolvedProfile {
             .enumerate()
             .map(|(i, projected)| (projected.tool.name.to_string(), i))
             .collect();
-        self.continuation_eligible_tools = Some(eligible);
-        self
-    }
-
-    /// Builds a profile from an explicit list of operations (used by fixture
-    /// servers or custom test profiles).
-    #[must_use]
-    pub fn from_operations(name: String, operations: Vec<&'static Operation>) -> Self {
-        let mut tools: Vec<ProjectedTool> = operations.into_iter().map(project_operation).collect();
-        tools.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
-        let cached_tools: Arc<[Tool]> = tools
-            .iter()
-            .map(|projected| projected.tool.clone())
-            .collect();
-        let index = tools
-            .iter()
-            .enumerate()
-            .map(|(i, projected)| (projected.tool.name.to_string(), i))
-            .collect();
-        Self {
-            name,
-            tools,
-            cached_tools,
-            index,
-            code_mode_allowed: None,
-            continuation_eligible_tools: None,
-        }
     }
 
     /// Returns the catalog operation names permitted to `code_mode_run` when

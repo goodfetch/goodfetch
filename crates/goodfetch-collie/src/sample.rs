@@ -1,6 +1,4 @@
-//! The handler of Collie's sample operation, `sample.echo`, which carries the
-//! catalog's pipeline until the areas that own each contract replace it
-//! (spec #130); it goes with the sample entries.
+//! The handler of Collie's sample operation, `sample.echo` (spec #130).
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::sample::{ENTRIES, SampleEchoParams, SampleEchoResult};

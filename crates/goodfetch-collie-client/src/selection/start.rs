@@ -1270,7 +1270,7 @@ mod tests {
             &json!({ "key": "k" }),
         )
         .mark_local_validation()
-        .in_call("crawl.start")
+        .in_call("run.start")
         .with_fix("fix it")
         .clone_without_source();
         assert!(matches!(

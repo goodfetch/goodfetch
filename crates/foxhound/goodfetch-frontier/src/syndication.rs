@@ -29,7 +29,7 @@ use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::crawl::SyndicationSeed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, NotAddedReason};
-use goodfetch_protocol::foxhound::outcomes::{Ending, SkipReason};
+use goodfetch_protocol::foxhound::outcomes::Ending;
 use goodfetch_protocol::foxhound::report::{CountOf, SourceFailure, SourceReport};
 use quick_xml::Reader;
 use quick_xml::escape::resolve_predefined_entity;
@@ -1178,43 +1178,10 @@ pub fn ended(connection: &Connection, id: &str, ending: &Ending) -> rusqlite::Re
     else {
         return Ok(());
     };
-    let (code, status, message) = match ending {
-        Ending::Succeeded { .. } | Ending::Unchanged => return Ok(()),
-        Ending::Failed { error } => (
-            error.code.clone(),
-            error
-                .details
-                .get("status")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|status| u16::try_from(status).ok()),
-            error.message.clone(),
-        ),
-        Ending::Skipped { reason, message } => {
-            let name = match serde_json::to_value(reason) {
-                Ok(serde_json::Value::String(name)) => name,
-                _ => String::new(),
-            };
-            let message = message.clone().unwrap_or_else(|| {
-                if *reason == SkipReason::RobotsTxt {
-                    format!(
-                        "The site's robots.txt disallows the syndication feed {url}, so it was not fetched."
-                    )
-                } else {
-                    format!("The syndication feed {url} was skipped, with `{name}`.")
-                }
-            });
-            (name, None, message)
-        }
-        Ending::Blocked { cause } => {
-            let name = cause.as_str().to_owned();
-            let message = format!("The site blocked the syndication feed {url}, with `{name}`.");
-            (name, None, message)
-        }
-        unknown => {
-            let name = unknown.kind().as_str().to_owned();
-            let message = format!("The syndication feed {url} ended with `{name}`.");
-            (name, None, message)
-        }
+    let Some((code, status, message)) =
+        crate::sitemap::source_failure_of_ending("syndication feed", &url, ending)
+    else {
+        return Ok(());
     };
     connection
         .prepare_cached(

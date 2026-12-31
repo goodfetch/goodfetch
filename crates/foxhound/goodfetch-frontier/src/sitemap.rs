@@ -1381,16 +1381,6 @@ fn keep_refused_nesting(
     )
 }
 
-/// The wire name of `$value`, a unit variant of the protocol.
-macro_rules! name_of {
-    ($value:expr) => {
-        match serde_json::to_value($value) {
-            Ok(serde_json::Value::String(name)) => name,
-            _ => String::new(),
-        }
-    };
-}
-
 /// Keeps `failure`, a sitemap the seed `seed` could not read, in place of
 /// what an earlier attempt kept of it.
 fn keep_failure(
@@ -1415,6 +1405,54 @@ fn keep_failure(
     Ok(())
 }
 
+/// Classifies a non-successful source-fetch [`Ending`] into `(code, status,
+/// message)` for sitemap and syndication failure reporting, or `None` when the
+/// source fetch succeeded or was `304 Not Modified`.
+pub(crate) fn source_failure_of_ending(
+    kind: &str,
+    url: &str,
+    ending: &Ending,
+) -> Option<(String, Option<u16>, String)> {
+    Some(match ending {
+        Ending::Succeeded { .. } | Ending::Unchanged => return None,
+        Ending::Failed { error } => (
+            error.code.clone(),
+            error
+                .details
+                .get("status")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok()),
+            error.message.clone(),
+        ),
+        Ending::Skipped { reason, message } => {
+            let name = match serde_json::to_value(reason) {
+                Ok(serde_json::Value::String(name)) => name,
+                _ => String::new(),
+            };
+            let message = message.clone().unwrap_or_else(|| {
+                if *reason == SkipReason::RobotsTxt {
+                    format!(
+                        "The site's robots.txt disallows the {kind} {url}, so it was not fetched."
+                    )
+                } else {
+                    format!("The {kind} {url} was skipped, with `{name}`.")
+                }
+            });
+            (name, None, message)
+        }
+        Ending::Blocked { cause } => {
+            let name = cause.as_str().to_owned();
+            let message = format!("The site blocked the {kind} {url}, with `{name}`.");
+            (name, None, message)
+        }
+        unknown => {
+            let name = unknown.kind().as_str().to_owned();
+            let message = format!("The {kind} {url} ended with `{name}`.");
+            (name, None, message)
+        }
+    })
+}
+
 /// Keeps how the fetch of the work item `id` ended, when it is a
 /// sitemap's fetch that read nothing: its sitemap is one its seed could
 /// not read, with its fetch's Error code and the status its site answered,
@@ -1436,40 +1474,8 @@ pub fn ended(connection: &Connection, id: &str, ending: &Ending) -> rusqlite::Re
     else {
         return Ok(());
     };
-    let (code, status, message) = match ending {
-        Ending::Succeeded { .. } => return Ok(()),
-        Ending::Failed { error } => (
-            error.code.clone(),
-            error
-                .details
-                .get("status")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|status| u16::try_from(status).ok()),
-            error.message.clone(),
-        ),
-        Ending::Skipped { reason, message } => {
-            let name = name_of!(reason);
-            let message = message.clone().unwrap_or_else(|| {
-                if *reason == SkipReason::RobotsTxt {
-                    format!(
-                        "The site's robots.txt disallows the sitemap {url}, so it was not fetched."
-                    )
-                } else {
-                    format!("The sitemap {url} was skipped, with `{name}`.")
-                }
-            });
-            (name, None, message)
-        }
-        Ending::Blocked { cause } => {
-            let name = name_of!(cause);
-            let message = format!("The site blocked the sitemap {url}, with `{name}`.");
-            (name, None, message)
-        }
-        unknown => {
-            let name = unknown.kind().as_str().to_owned();
-            let message = format!("The sitemap {url} ended with `{name}`.");
-            (name, None, message)
-        }
+    let Some((code, status, message)) = source_failure_of_ending("sitemap", &url, ending) else {
+        return Ok(());
     };
     keep_failure(
         connection,

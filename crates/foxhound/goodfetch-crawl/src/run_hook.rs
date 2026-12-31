@@ -16,7 +16,6 @@ use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::hook::{
     CrawlHookDeclaration, CrawlHookStage, HOOK_UNKNOWN, HookUnknownDetails, closest_hook_name,
 };
-use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 use goodfetch_protocol::foxhound::run_hook::{
     CRAWL_RUN_HOOK, CrawlRunHookParams, CrawlRunHookResult,
 };
@@ -27,7 +26,7 @@ use crate::delivery::{self, SavedDocument, SingleHookArgs, SingleHookPageContext
 use crate::ephemeral::{
     EphemeralAskDrain, EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, RequestIds,
     SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
-    open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
+    open_handler_replay, prepare_ephemeral_setup, prepare_saved_document, start_ephemeral_run,
 };
 use crate::serving::Crawls;
 
@@ -79,42 +78,15 @@ fn prepare_hook_document(
     CallError,
 > {
     if flags.needs_document {
-        if let Some(saved) = &params.response {
-            let (status, headers, body) = decode_saved_response(saved)?;
-            let attached = if flags.use_browser {
-                base_replayed.with_saved_document(parsed_url, status, headers.clone(), body.clone())
-            } else {
-                base_replayed
-            };
-            return Ok((
-                Some(SavedDocument {
-                    parsed_url: parsed_url.clone(),
-                    status,
-                    headers,
-                    body,
-                    origin: None,
-                }),
-                attached,
-            ));
-        }
         let method = params.method.as_ref().map_or("GET", HttpMethod::as_str);
-        let (served, recorded_at) = if flags.use_browser {
-            base_replayed.peek(method, parsed_url)?
-        } else {
-            base_replayed.lookup(method, parsed_url)?
-        };
-        let origin =
-            recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
-        return Ok((
-            Some(SavedDocument {
-                parsed_url: parsed_url.clone(),
-                status: served.head.status,
-                headers: served.head.headers.clone(),
-                body: served.body.clone(),
-                origin,
-            }),
+        let (doc, replayed) = prepare_saved_document(
+            params.response.as_ref(),
+            parsed_url,
+            method,
+            flags.use_browser,
             base_replayed,
-        ));
+        )?;
+        return Ok((Some(doc), replayed));
     }
     if flags.browser_before_nav
         && let Some(saved) = &params.response
@@ -258,6 +230,7 @@ async fn run_hook(
 
     let pushed_record = validate_record_stage(&params, &hook_decl)?;
     let base_replayed = open_handler_replay(
+        CRAWL_RUN_HOOK.name,
         params.recording.as_ref(),
         params.recording_bytes.as_deref(),
         setup.settings.resolved(),

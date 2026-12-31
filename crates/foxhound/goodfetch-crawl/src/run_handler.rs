@@ -18,7 +18,6 @@ use goodfetch_fetch_tier::{FetchTiers, TierChoice};
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, LABEL_UNKNOWN, LabelUnknownDetails};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
-use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 use goodfetch_protocol::foxhound::run_handler::{
     AttemptEffect, CRAWL_RUN_HANDLER, CrawlRunHandlerParams, CrawlRunHandlerResult, StagedEnqueue,
     StagedKeyValueWrite, StagedSeed,
@@ -32,8 +31,8 @@ use crate::crawl_run::CrawlRun;
 use crate::delivery::{self, SavedDocument, SingleHandlerArgs};
 use crate::ephemeral::{
     EphemeralAskDrain, EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, RequestIds,
-    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
-    open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
+    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, open_handler_replay,
+    prepare_ephemeral_setup, prepare_saved_document, start_ephemeral_run,
 };
 use crate::labels;
 use crate::serving::{Crawls, Opened};
@@ -45,54 +44,6 @@ pub(crate) fn handler(crawls: Crawls, tiers: FetchTiers) -> Handler {
     Handler::new(&CRAWL_RUN_HANDLER, move |params, context| {
         run_handler(params, context, crawls.clone(), tiers.clone())
     })
-}
-
-fn prepare_handler_document(
-    saved: Option<&goodfetch_protocol::foxhound::run_handler::SavedResponse>,
-    parsed_url: &goodfetch_frontier::Url,
-    effective_tier: &FetchTier,
-    base_replayed: goodfetch_engine::response_recording::Replayed,
-) -> Result<
-    (
-        SavedDocument,
-        goodfetch_engine::response_recording::Replayed,
-    ),
-    CallError,
-> {
-    if let Some(saved) = saved {
-        let (status, headers, body) = decode_saved_response(saved)?;
-        let attached = if *effective_tier == FetchTier::Browser {
-            base_replayed.with_saved_document(parsed_url, status, headers.clone(), body.clone())
-        } else {
-            base_replayed
-        };
-        return Ok((
-            SavedDocument {
-                parsed_url: parsed_url.clone(),
-                status,
-                headers,
-                body,
-                origin: None,
-            },
-            attached,
-        ));
-    }
-    let (served, recorded_at) = if *effective_tier == FetchTier::Browser {
-        base_replayed.peek("GET", parsed_url)?
-    } else {
-        base_replayed.lookup("GET", parsed_url)?
-    };
-    let origin = recorded_at.map(|recorded_at| ResponseOrigin::ResponseRecording { recorded_at });
-    Ok((
-        SavedDocument {
-            parsed_url: parsed_url.clone(),
-            status: served.head.status,
-            headers: served.head.headers.clone(),
-            body: served.body.clone(),
-            origin,
-        },
-        base_replayed,
-    ))
 }
 
 async fn run_handler(
@@ -137,16 +88,18 @@ async fn run_handler(
     .await?;
 
     let base_replayed = open_handler_replay(
+        CRAWL_RUN_HANDLER.name,
         params.recording.as_ref(),
         params.recording_bytes.as_deref(),
         settings.resolved(),
         &context,
     )
     .await?;
-    let (document, attached_replay) = prepare_handler_document(
+    let (document, attached_replay) = prepare_saved_document(
         params.response.as_ref(),
         &parsed_url,
-        &effective_tier,
+        "GET",
+        effective_tier == FetchTier::Browser,
         base_replayed,
     )?;
 

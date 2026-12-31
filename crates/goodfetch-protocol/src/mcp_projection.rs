@@ -6,7 +6,6 @@
 //! agent surface exposes the exact same tool names, descriptions, input
 //! schemas, operation classes, and profile membership.
 
-use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -555,17 +554,14 @@ fn in_data_profile(operation: &Operation) -> bool {
     )
 }
 
-/// Returns the Duration setting key governing `operation`'s own call-wait
-/// timeout, or `None` when the operation takes no call-wait timeout or is a
-/// Run-lifetime opener (`OperationKind::Opener`, ADR 0080).
-#[must_use]
-pub fn timeout_setting_for(operation: &Operation) -> Option<&'static str> {
+fn timeout_setting_from_generated(
+    operation: &Operation,
+    root: &Value,
+    defs: &Map<String, Value>,
+) -> Option<&'static str> {
     if operation.kind == OperationKind::Opener {
         return None;
     }
-    let mut generator = SchemaSettings::draft2020_12().into_generator();
-    let root = (operation.params)(&mut generator).to_value();
-    let defs = generator.definitions();
     let object = root.as_object().and_then(|map| {
         map.get("$ref")
             .and_then(Value::as_str)
@@ -588,9 +584,24 @@ pub fn timeout_setting_for(operation: &Operation) -> Option<&'static str> {
         .map(|entry| entry.name)
 }
 
+/// Returns the Duration setting key governing `operation`'s own call-wait
+/// timeout, or `None` when the operation takes no call-wait timeout or is a
+/// Run-lifetime opener (`OperationKind::Opener`, ADR 0080).
+#[must_use]
+pub fn timeout_setting_for(operation: &Operation) -> Option<&'static str> {
+    if operation.kind == OperationKind::Opener {
+        return None;
+    }
+    let (root, defs) = schema::generate_raw_params_schema(operation);
+    timeout_setting_from_generated(operation, &root, &defs)
+}
+
 /// Projects a single catalog [`Operation`] onto its [`McpToolSpec`].
 #[must_use]
 pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
+    let (root, defs) = schema::generate_raw_params_schema(operation);
+    let timeout_setting = timeout_setting_from_generated(operation, &root, &defs);
+    let input_schema = schema::input_schema_from_generated(operation, root, defs);
     McpToolSpec {
         name: tool_name(operation.name),
         operation: operation.name,
@@ -598,8 +609,8 @@ pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
         class: operation.class,
         open_world: is_open_world(operation),
         cancellable: operation.cancellable,
-        timeout_setting: timeout_setting_for(operation),
-        input_schema: input_schema_for(operation),
+        timeout_setting,
+        input_schema,
     }
 }
 
@@ -706,6 +717,8 @@ pub fn code_mode_declarations(product: Product, profile: ProfileName) -> String 
 
 #[cfg(test)]
 mod tests {
+    use schemars::generate::SchemaSettings;
+
     use super::*;
 
     fn find_operation(name: &str) -> &'static Operation {

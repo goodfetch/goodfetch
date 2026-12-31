@@ -67,10 +67,12 @@ pub fn cancel_notification(id: i64) -> Notification {
     Notification {
         jsonrpc: Version,
         method: CANCEL.to_owned(),
-        params: serde_json::to_value(CancelParams {
-            id: RequestId::Number(id),
-        })
-        .ok(),
+        params: Some(
+            serde_json::to_value(CancelParams {
+                id: RequestId::Number(id),
+            })
+            .expect("invariant: CancelParams serializes to JSON"),
+        ),
     }
 }
 
@@ -81,11 +83,13 @@ pub fn credit_notification(id: i64, credits: u32) -> Notification {
     Notification {
         jsonrpc: Version,
         method: CREDIT.to_owned(),
-        params: serde_json::to_value(CreditParams {
-            id: RequestId::Number(id),
-            credits,
-        })
-        .ok(),
+        params: Some(
+            serde_json::to_value(CreditParams {
+                id: RequestId::Number(id),
+                credits,
+            })
+            .expect("invariant: CreditParams serializes to JSON"),
+        ),
     }
 }
 

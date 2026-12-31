@@ -35,7 +35,7 @@ use crate::probes::{Errno, Mismatch, Outcome};
 fn every_windows_rule_and_deny_entry_has_its_probe_and_no_probe_lacks_a_rule(
     #[case] level: NetworkLevel,
 ) {
-    let table = WindowsProbeTable::read(committed_probes(level).unwrap()).unwrap();
+    let table = WindowsProbeTable::read(committed_probes(level)).unwrap();
     let denied: Vec<_> = deny_list::on(Host::Windows).collect();
     let level_rules = rules(level).unwrap();
     let mismatches = check_probes(&table, &level_rules, &denied);
@@ -56,16 +56,14 @@ fn windows_probe_check_catches_missing_rule_missing_deny_entry_and_missing_posit
     let denied: Vec<_> = deny_list::on(Host::Windows).collect();
     let level_rules = rules(NetworkLevel::None).unwrap();
 
-    let mut missing_op =
-        WindowsProbeTable::read(committed_probes(NetworkLevel::None).unwrap()).unwrap();
+    let mut missing_op = WindowsProbeTable::read(committed_probes(NetworkLevel::None)).unwrap();
     missing_op.operation.retain(|c| c.rule != "desktop.default");
     assert_eq!(
         check_probes(&missing_op, &level_rules, &denied),
         vec![Mismatch::RuleWithoutProbe("desktop.default".to_owned())]
     );
 
-    let mut missing_deny =
-        WindowsProbeTable::read(committed_probes(NetworkLevel::None).unwrap()).unwrap();
+    let mut missing_deny = WindowsProbeTable::read(committed_probes(NetworkLevel::None)).unwrap();
     missing_deny
         .path
         .retain(|c| c.rule != "deny.credentials_roaming");
@@ -76,8 +74,7 @@ fn windows_probe_check_catches_missing_rule_missing_deny_entry_and_missing_posit
         )]
     );
 
-    let mut bad_control =
-        WindowsProbeTable::read(committed_probes(NetworkLevel::None).unwrap()).unwrap();
+    let mut bad_control = WindowsProbeTable::read(committed_probes(NetworkLevel::None)).unwrap();
     bad_control
         .operation
         .iter_mut()
@@ -115,7 +112,7 @@ fn windows_proxy_tcp_and_direct_require_filter_broker_grant() {
         };
         assert!(check_network_level(level, Some(&grant)).is_ok());
         assert!(rules(level).is_some());
-        assert!(committed_probes(level).is_some());
+        assert!(!committed_probes(level).is_empty());
     }
 }
 

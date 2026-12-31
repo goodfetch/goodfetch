@@ -559,6 +559,7 @@ impl Engine {
             }
         }
         runs.stop_all().await;
+        context.clear_runtime_handles();
         drop(runs);
         owner.stop().await;
         outcome
@@ -664,11 +665,12 @@ impl Engine {
                 runs.clone(),
                 events,
                 Access::BrowserHostOutbound(trace_mirror),
-                context,
+                context.clone(),
             ) => {}
         }
         connection_owner.stop().await;
         runs.stop_all().await;
+        context.clear_runtime_handles();
         drop(runs);
         owner.stop().await;
         Ok(())
@@ -1439,11 +1441,6 @@ pub enum AttachedFailure {
     Panicked,
 }
 
-/// Writes the install Limits the managed Operator policy of the engine's
-/// major, `version`'s, names as that major's managed rows in the Usage
-/// ledger of `context`, as each engine does when it starts (ADR 0041); a
-/// policy that names none, or none at all, leaves that major no managed
-/// row. The Run registry answers no command before it ends.
 /// A part of `owner` named `part` for the actors of a store the engine's
 /// Runs, Connections and calls share, such as the Audit log's writer: its
 /// actors end once every sender is gone, which `owner`'s stop would not
@@ -1503,22 +1500,31 @@ async fn sync_group_redirect_config(context: &EngineContext) {
     if ledger.direct_authority().is_some() || ledger.own_redirect_member().is_some() {
         return;
     }
-    let found = context
+    let row = match context
         .owner()
         .blocking(move || ledger.external_group_redirect())
-        .await;
-    let Ok(Some(row)) = found else {
-        return;
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, "could not read external group redirect row from the Usage ledger");
+            return;
+        }
     };
     context.set_group_member(Some(row.member_name.clone()));
     let timeout = context.waits().await.peer_redirect_timeout;
     let client = crate::ledger::RedirectClient::new(row).with_timeout(timeout);
-    let fetched = context
+    let config = match context
         .owner()
         .blocking(move || client.fetch_config())
-        .await;
-    let Ok(config) = fetched else {
-        return;
+        .await
+    {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(%error, "could not fetch cached group configuration from the local redirect endpoint");
+            return;
+        }
     };
     for (layer, content) in [
         (
@@ -1537,11 +1543,13 @@ async fn sync_group_redirect_config(context: &EngineContext) {
                 .await
                 .ok()
                 .flatten();
-            if existing.as_deref() != Some(text.as_str()) {
-                let _ = context
+            if existing.as_deref() != Some(text.as_str())
+                && let Err(error) = context
                     .settings()
                     .write_cached_file(layer, Some(text))
-                    .await;
+                    .await
+            {
+                tracing::warn!(%error, ?layer, "could not write cached group settings file");
             }
         }
     }

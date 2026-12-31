@@ -305,9 +305,13 @@ fn remove(
     service: &InstalledService,
     keep_token: bool,
 ) -> Result<(), Failure> {
-    remove_with(machine, service, keep_token, |commands| {
-        run(machine, commands)
-    })
+    remove_with(
+        machine,
+        service,
+        keep_token,
+        || {},
+        |commands| run(machine, commands),
+    )
 }
 
 #[expect(
@@ -318,6 +322,7 @@ fn remove_with(
     machine: &Machine<'_>,
     service: &InstalledService,
     keep_token: bool,
+    after_forget: impl FnOnce(),
     mut run_commands: impl FnMut(&[ManagerCommand]) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let files = machine.files();
@@ -331,6 +336,7 @@ fn remove_with(
         files.forget_service().map_err(unavailable(
             "the installed service's record cannot be removed",
         ))?;
+        after_forget();
         let _ = files
             .existing_start_lock()
             .map_err(unavailable("the Daemon's start lock cannot be taken"))?;

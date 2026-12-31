@@ -134,7 +134,7 @@ impl ClientConnection {
     /// The start of a Run this Connection drives (`run.start`), which
     /// `send()` sends.
     pub fn start(&self) -> Start {
-        Start(self.0.start(), self.0.core().clone())
+        Start(self.0.start(), self.0.core().runtime())
     }
 
     /// Starts a Recipe's run, a Run with no handler in the program, and
@@ -148,7 +148,7 @@ impl ClientConnection {
     /// The start of a Recipe's run, as
     /// [`crate::ClientConnection::start_recipe`]'s, which `send()` sends.
     pub fn start_recipe(&self, recipe: &str) -> HandlerlessStart {
-        HandlerlessStart(self.0.start_recipe(recipe), self.0.core().clone())
+        HandlerlessStart(self.0.start_recipe(recipe), self.0.core().runtime())
     }
 
     /// Starts a code-free catalog run, a Run with no handler in the program
@@ -165,7 +165,7 @@ impl ClientConnection {
     /// [`crate::ClientConnection::start_catalog_run`]'s, which `send()`
     /// sends.
     pub fn start_catalog_run(&self, target: CatalogTarget) -> HandlerlessStart {
-        HandlerlessStart(self.0.start_catalog_run(target), self.0.core().clone())
+        HandlerlessStart(self.0.start_catalog_run(target), self.0.core().runtime())
     }
 
     /// Opens a view of the Run `run_id` names, as

@@ -497,8 +497,10 @@ fn run_stdio(
                     )
                     .await
                     {
+                        daemon_context.shutdown_tasks().await;
                         return McpServeOutcome::Failure(failure);
                     }
+                    daemon_context.shutdown_tasks().await;
                 }
             }
         }
@@ -629,7 +631,10 @@ async fn serve_http_probed_engine(
     shutdown: CancellationToken,
 ) -> McpServeOutcome {
     match probe_daemon_for_http(choice, daemon, &daemon_context).await {
-        Err(failure) => McpServeOutcome::Failure(failure),
+        Err(failure) => {
+            daemon_context.shutdown_tasks().await;
+            McpServeOutcome::Failure(failure)
+        }
         Ok(Some((verified_link, resolved_daemon))) => match serve_http_on_daemon(
             choice,
             bind,
@@ -648,24 +653,27 @@ async fn serve_http_probed_engine(
             Ok(()) => McpServeOutcome::Ok,
             Err(err) => McpServeOutcome::Error(err),
         },
-        Ok(None) => match Box::pin(serve_http_in_process(
-            bind,
-            auth,
-            tls,
-            startup_token,
-            server_options,
-            engine,
-            dependencies,
-            product,
-            product_version,
-            refusal_recorder,
-            shutdown,
-        ))
-        .await
-        {
-            Ok(()) => McpServeOutcome::Ok,
-            Err(err) => McpServeOutcome::Error(err),
-        },
+        Ok(None) => {
+            daemon_context.shutdown_tasks().await;
+            match Box::pin(serve_http_in_process(
+                bind,
+                auth,
+                tls,
+                startup_token,
+                server_options,
+                engine,
+                dependencies,
+                product,
+                product_version,
+                refusal_recorder,
+                shutdown,
+            ))
+            .await
+            {
+                Ok(()) => McpServeOutcome::Ok,
+                Err(err) => McpServeOutcome::Error(err),
+            }
+        }
     }
 }
 

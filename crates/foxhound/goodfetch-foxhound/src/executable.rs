@@ -32,14 +32,9 @@ mod run_export;
 mod sink_deliver;
 mod standalone;
 
-/// Foxhound's executable's own commands, which its `main` passes to
-/// Collie's executable entry.
-pub const COMMANDS: OwnCommands = OwnCommands {
-    commands: OWN,
-    standalone: STANDALONE,
-    members,
-    answers: &[],
-};
+/// Foxhound's executable's own commands, inheriting [`OwnCommands::COLLIE`]
+/// (ADR 0095), which its `main` passes to Collie's executable entry.
+pub const COMMANDS: OwnCommands = OwnCommands::extending_collie(OWN, STANDALONE, members, &[]);
 
 /// The agent skills Foxhound's executable carries, its renderings of
 /// `skills/`, which its `main` passes to Collie's executable entry for
@@ -59,9 +54,9 @@ pub const DEPLOY_TEMPLATES: DeployTemplates = include!("../generated/deploy.rs")
 /// (ADRs 0033, 0057, 0087 and 0094; issue 212).
 pub const PLUGIN_SUITES: PluginSuites = include!("../generated/plugin_suites.rs");
 
-/// The commands Foxhound's executable writes by hand.
+/// The Foxhound-only commands Foxhound's executable writes by hand (Collie's
+/// hand-written commands are inherited via [`OwnCommands::extending_collie`]).
 const OWN: &[OwnCommand] = &[
-    goodfetch_collie::executable::run_timeline::COMMAND,
     batch::COMMAND,
     crawl_start::COMMAND,
     map::COMMAND,
@@ -78,7 +73,7 @@ const STANDALONE: &[StandaloneCommand] = &[auth::COMMAND, map::STANDALONE, read:
 
 /// The commands of the generated group `group` of Foxhound's executable.
 fn members(group: Command) -> Command {
-    catalog_commands::members(group, Product::Foxhound, OWN)
+    catalog_commands::members_extending_collie(group, Product::Foxhound, OWN)
 }
 
 #[cfg(test)]

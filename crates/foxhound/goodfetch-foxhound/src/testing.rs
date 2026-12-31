@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use data_encoding::BASE64;
-use goodfetch_collie::testing::{connect_options, reconcile_file};
+use goodfetch_collie::testing::TestEngineCore;
 pub use goodfetch_collie_client::testing::{FakeError, ReconciliationAnswer, TestEngineOptions};
 use goodfetch_collie_client::{Call, Error};
 use goodfetch_protocol::catalog::{Product, SettingScope};
@@ -68,7 +68,6 @@ use goodfetch_protocol::run::{Recording, RunId, RunUsage};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tempfile::TempDir;
 
 use crate::crawl::{Crawl, CrawlId, Dataset, Label};
 use crate::crawl_requests::{Invocation, Registration};
@@ -83,8 +82,7 @@ use crate::settings::Settings;
 /// records.
 #[derive(Debug)]
 pub struct TestEngine {
-    connection: Foxhound,
-    home: TempDir,
+    core: TestEngineCore<Foxhound>,
 }
 
 impl TestEngine {
@@ -101,28 +99,20 @@ impl TestEngine {
     /// Dropping the future before it completes cancels the connection handshake
     /// and removes the temporary Goodfetch home with its `TempDir` drop.
     pub async fn start(options: TestEngineOptions) -> Result<Self, Error> {
-        let home = tempfile::Builder::new()
-            .prefix("goodfetch-test-engine-")
-            .tempdir()
-            .map_err(Error::engine_failed)?;
-        let collie_options = connect_options(
-            options.into_parts(),
-            home.path(),
+        let core = TestEngineCore::start_with(
+            options,
             goodfetch_protocol::settings::FOXHOUND_ENGINE_PATH_VARIABLE,
-        );
-        let connection = Foxhound::connect(ConnectOptions::from_collie(collie_options)).await?;
-        connection.as_ref().enable_empty_replay_by_default();
-        Ok(Self { connection, home })
+            |collie_options| Foxhound::connect(ConnectOptions::from_collie(collie_options)),
+        )
+        .await?;
+        Ok(Self { core })
     }
 
-    // Foxhound's testing-kit façade intentionally mirrors Collie's `TestEngine::connection`
-    // and `reconcile` surface for its Product-specific connection type (ADRs 0029, 0105, and 0106).
-    // jscpd:ignore-start
     /// The connection to the engine, on which the code under test runs
     /// unchanged.
     #[must_use]
     pub fn connection(&self) -> &Foxhound {
-        &self.connection
+        self.core.connection()
     }
 
     /// Stands for a person's answer (`happened` or `did_not_happen`) about an
@@ -145,16 +135,10 @@ impl TestEngine {
         key: &str,
         answer: ReconciliationAnswer,
     ) -> Result<(), Error> {
-        let home = self.home.path().to_path_buf();
-        let version = self.connection.engine().version.clone();
-        let run_id = run_id.clone();
-        let key = key.to_owned();
-        self.connection
-            .as_ref()
-            .run_blocking_in_test(move || reconcile_file(&home, &version, &run_id, &key, answer))
+        self.core
+            .reconcile(&self.connection().engine().version, run_id, key, answer)
             .await
     }
-    // jscpd:ignore-end
 
     /// Runs one Label's handler as the crawl wired it on one saved document or
     /// Response recording, in a Run of its own with one attempt, no Frontier,
@@ -188,8 +172,8 @@ impl TestEngine {
         input: HandlerInput<P>,
     ) -> Result<AttemptResult, Error> {
         let decls = crawl.run_handler_declarations(label.name(), label.crawl_id())?;
-        let client = self.connection.as_ref();
-        let crawl_requests = self.connection.crawl_requests();
+        let client = self.connection().as_ref();
+        let crawl_requests = self.connection().crawl_requests();
 
         let payload = input.payload.transpose()?;
         let settings = input.settings.within(SettingScope::Run)?;
@@ -270,8 +254,8 @@ impl TestEngine {
             .as_ref()
             .map(|(name, crawl_id)| (name.as_str(), *crawl_id));
         let decls = crawl.run_hook_declarations(name, label_arg, dataset_arg)?;
-        let client = self.connection.as_ref();
-        let crawl_requests = self.connection.crawl_requests();
+        let client = self.connection().as_ref();
+        let crawl_requests = self.connection().crawl_requests();
 
         let payload = input.payload.transpose()?;
         let record = input.record.transpose()?;
@@ -331,7 +315,7 @@ impl TestEngine {
         mut registration: Registration<'_>,
         call: Call<T>,
     ) -> Result<T, Error> {
-        let client = self.connection.as_ref();
+        let client = self.connection().as_ref();
         let kind = registration.kind();
         let mut rpc = call.into_future();
         loop {
@@ -369,9 +353,9 @@ impl TestEngine {
     /// drops the connection and temporary Goodfetch home immediately without
     /// waiting for graceful engine shutdown.
     pub async fn close(self) -> Result<(), Error> {
-        let closed = self.connection.close().await;
-        drop(self.home);
-        closed
+        self.core
+            .close_with(|connection| async move { connection.close().await })
+            .await
     }
 }
 

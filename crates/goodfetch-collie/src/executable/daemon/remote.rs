@@ -3,7 +3,7 @@
 //! `SSL_CERT_FILE` resolution to [`crate::discovery::ValidatedRemote`] (ADRs
 //! 0049 and 0083).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use goodfetch_engine::Identity;
 use goodfetch_engine::settings::SettingsError;
@@ -23,14 +23,14 @@ pub(super) fn daemon_target_of(
 ) -> Result<DaemonTarget, ErrorObject> {
     if remote.exposed.tls {
         return Ok(DaemonTarget::Tls {
-            host: remote.exposed.host.clone(),
+            host: remote.exposed.host.to_string(),
             port: remote.exposed.port,
             label: remote.url.clone(),
             ca_file: remote.exposed.ca_file.clone(),
             loopback_localhost_fallback: false,
         });
     }
-    let ip: IpAddr = remote.exposed.host.parse().map_err(|_| {
+    let Some(ip) = remote.exposed.host.as_ip() else {
         let error = SettingsError::Invalid {
             key: URL_VARIABLE.to_owned(),
             layer: None,
@@ -39,8 +39,8 @@ pub(super) fn daemon_target_of(
                 remote.url
             ),
         };
-        local_settings_error(&error, identity).to_error_object()
-    })?;
+        return Err(local_settings_error(&error, identity).to_error_object());
+    };
     Ok(DaemonTarget::Plain(DaemonEndpoint::Tcp(SocketAddr::new(
         ip,
         remote.exposed.port,

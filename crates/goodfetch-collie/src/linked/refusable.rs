@@ -8,6 +8,7 @@ use goodfetch_engine::home::Home;
 use goodfetch_protocol::catalog::Product;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
 
 use super::version;
 use crate::discovery::{self, DaemonRefusalKind, RefusalSurface};
@@ -24,6 +25,7 @@ pub(super) async fn pick_of(
     timeout: ConnectTimeout,
     clock: Clock,
     handle: &Handle,
+    tasks: &TaskTracker,
 ) -> Result<DaemonReach, Error> {
     discovery::wait_for_handover_pick(
         home,
@@ -33,6 +35,7 @@ pub(super) async fn pick_of(
         timeout,
         clock,
         handle,
+        tasks,
     )
     .await
     .map(DaemonReach::from_runtime_file)

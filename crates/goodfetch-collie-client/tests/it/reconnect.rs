@@ -207,7 +207,7 @@ fn remote_daemon(env: &TestEnv, script: &Value) -> (goodfetch_test_support::Proc
 /// same.
 fn exposed() -> Endpoint {
     Endpoint::Exposed(ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
         port: 7878,
         authority: "127.0.0.1:7878".to_owned(),
         tls: false,

@@ -194,70 +194,86 @@ where
     T: Serialize,
     E: From<Error> + Into<BoxError> + 'static,
 {
+    let (outcome, plan) = plan_settle(key, body_result);
+    let close_result: Result<EffectClosed, Error> = host
+        .call(
+            EFFECT_CLOSE.name,
+            EffectCloseParams {
+                run_id,
+                entry,
+                outcome,
+            },
+        )
+        .await;
+    plan.finish(key, close_result)
+}
+
+/// Prepared settlement state shared by async [`DeclareEffect`] and
+/// [`crate::blocking::DeclareEffect`] after the Effect body ends.
+pub(crate) enum SettlePlan<T, E> {
+    Returned(T),
+    NonJson(Error),
+    Failed { error: E, cut_short: bool },
+}
+
+/// Computes the `effect.close` wire outcome and deferred finalizer for
+/// `body_result` without requiring `E: Send`.
+pub(crate) fn plan_settle<T: Serialize, E: 'static>(
+    key: &str,
+    body_result: Result<T, E>,
+) -> (EffectOutcome, SettlePlan<T, E>) {
     match body_result {
         Ok(value) => match serde_json::to_value(&value) {
-            Ok(json_output) => {
-                let closed: EffectClosed = host
-                    .call(
-                        EFFECT_CLOSE.name,
-                        EffectCloseParams {
-                            run_id,
-                            entry,
-                            outcome: EffectOutcome::Returned {
-                                output: Some(json_output),
-                            },
-                        },
-                    )
-                    .await
-                    .map_err(E::from)?;
-                finish_returned(key, value, closed).map_err(E::from)
-            }
-            Err(serde_error) => {
-                let output_error =
-                    Error::effect_output_invalid(key, &serde_error.to_string(), None);
-                let closed: EffectClosed = host
-                    .call(
-                        EFFECT_CLOSE.name,
-                        EffectCloseParams {
-                            run_id,
-                            entry,
-                            outcome: EffectOutcome::Threw,
-                        },
-                    )
-                    .await
-                    .map_err(E::from)?;
-                settle_non_json(output_error, closed)
-            }
+            Ok(json_output) => (
+                EffectOutcome::Returned {
+                    output: Some(json_output),
+                },
+                SettlePlan::Returned(value),
+            ),
+            Err(serde_error) => (
+                EffectOutcome::Threw,
+                SettlePlan::NonJson(Error::effect_output_invalid(
+                    key,
+                    &serde_error.to_string(),
+                    None,
+                )),
+            ),
         },
         Err(error) => {
             let cut_short = is_cut_short(&error);
-            let outcome = close_outcome_for_error(cut_short);
-            let close_result: Result<EffectClosed, Error> = host
-                .call(
-                    EFFECT_CLOSE.name,
-                    EffectCloseParams {
-                        run_id,
-                        entry,
-                        outcome,
-                    },
-                )
-                .await;
-            settle_error(error, cut_short, close_result)
+            let outcome = if cut_short {
+                EffectOutcome::CutShort
+            } else {
+                EffectOutcome::Threw
+            };
+            (outcome, SettlePlan::Failed { error, cut_short })
         }
     }
 }
 
-/// The `effect.close` outcome for a body error, given whether it was cut short.
-pub(crate) fn close_outcome_for_error(cut_short: bool) -> EffectOutcome {
-    if cut_short {
-        EffectOutcome::CutShort
-    } else {
-        EffectOutcome::Threw
+impl<T, E: From<Error> + Into<BoxError>> SettlePlan<T, E> {
+    /// Finalizes the Effect given the `effect.close` reply or transport error.
+    pub(crate) fn finish(
+        self,
+        key: &str,
+        close_result: Result<EffectClosed, Error>,
+    ) -> Result<EffectResult<T>, E> {
+        match self {
+            Self::Returned(value) => {
+                let closed = close_result.map_err(E::from)?;
+                finish_returned(key, value, closed).map_err(E::from)
+            }
+            Self::NonJson(output_error) => {
+                let closed = close_result.map_err(E::from)?;
+                settle_non_json(output_error, closed)
+            }
+            Self::Failed { error, cut_short } => settle_error(error, cut_short, close_result),
+        }
     }
 }
 
 /// Maps `effect.close`'s answer after a non-JSON output error.
-pub(crate) fn settle_non_json<T, E: From<Error>>(
+fn settle_non_json<T, E: From<Error>>(
     output_error: Error,
     closed: EffectClosed,
 ) -> Result<EffectResult<T>, E> {
@@ -271,7 +287,7 @@ pub(crate) fn settle_non_json<T, E: From<Error>>(
 }
 
 /// Maps `effect.close`'s answer after a body returned `Err(error)`.
-pub(crate) fn settle_error<T, E: From<Error> + Into<BoxError>>(
+fn settle_error<T, E: From<Error> + Into<BoxError>>(
     error: E,
     cut_short: bool,
     close_result: Result<EffectClosed, Error>,
@@ -297,11 +313,7 @@ pub(crate) fn settle_error<T, E: From<Error> + Into<BoxError>>(
 
 /// Maps `effect.close`'s answer for a body that returned `value` into an
 /// [`EffectResult`] or an SDK [`Error`].
-pub(crate) fn finish_returned<T>(
-    key: &str,
-    value: T,
-    closed: EffectClosed,
-) -> Result<EffectResult<T>, Error> {
+fn finish_returned<T>(key: &str, value: T, closed: EffectClosed) -> Result<EffectResult<T>, Error> {
     match closed {
         EffectClosed::Done { performed_at } => Ok(EffectResult::Performed {
             output: value,

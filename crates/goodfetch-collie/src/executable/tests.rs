@@ -33,6 +33,7 @@ use super::{
 /// crate holds and tests.
 const FOXHOUNDS_CATALOG: OwnCommands = OwnCommands {
     commands: &[],
+    inherited: &[],
     standalone: &[],
     members: foxhounds_catalog_members,
     answers: &[],

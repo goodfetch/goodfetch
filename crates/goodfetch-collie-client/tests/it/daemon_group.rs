@@ -280,7 +280,7 @@ impl Dial for MultiDial {
 
 fn exposed_endpoint() -> Endpoint {
     Endpoint::Exposed(ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
         port: 9000,
         authority: "127.0.0.1:9000".to_owned(),
         tls: false,

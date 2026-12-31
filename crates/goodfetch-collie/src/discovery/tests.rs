@@ -66,7 +66,10 @@ fn validated_remote_from_environment_validates_url_token_and_ssl_cert_file() {
         .unwrap()
         .expect("validated remote");
     assert_eq!(remote.url, "wss://daemon.example:8443");
-    assert_eq!(remote.exposed.host, "daemon.example");
+    assert_eq!(
+        remote.exposed.host,
+        goodfetch_collie_client::transport::ExposedHost::Name("daemon.example".to_owned())
+    );
     assert_eq!(remote.exposed.port, 8443);
     assert!(remote.exposed.tls);
     assert_eq!(

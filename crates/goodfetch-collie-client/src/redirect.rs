@@ -9,10 +9,16 @@ use std::time::Duration;
 use goodfetch_protocol::connection::{EngineInstance, HelloParams};
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_rpc_client::call_bounds::CallBounds;
+#[doc(hidden)]
+pub use goodfetch_rpc_client::deadline::{now, resolve_expires_at};
 use goodfetch_rpc_client::deadline::{now_on, redirect_engine_deadline, remaining_client_budget};
 use goodfetch_rpc_client::error::RedirectDialError;
 use goodfetch_rpc_client::redirect::{
-    DialFuture, HELLO_ID, RedirectDialer, RedirectOrchestrator, SharedRedirectDialer,
+    DialFuture, RedirectDialer, RedirectOrchestrator, SharedRedirectDialer,
+};
+#[doc(hidden)]
+pub use goodfetch_rpc_client::redirect::{
+    HELLO_ID, run_moved_advertise_url, stream_redirect_error_object,
 };
 use goodfetch_rpc_client::wire::patch_params_timeout;
 use serde_json::Value;

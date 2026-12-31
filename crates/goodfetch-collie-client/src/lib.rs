@@ -53,7 +53,8 @@ mod markers;
 mod opening_process;
 mod published;
 mod raw_call;
-mod redirect;
+#[doc(hidden)]
+pub mod redirect;
 mod relink;
 mod response;
 mod rpc;

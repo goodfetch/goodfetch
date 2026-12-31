@@ -68,7 +68,15 @@ impl Machine<'_> {
     /// its timeout only logs a warning.
     pub(in crate::executable) fn stop(
         &self,
+        stop: Stop<'_>,
+    ) -> Result<Option<DaemonStopping>, Failure> {
+        self.stop_with(stop, || {})
+    }
+
+    pub(super) fn stop_with(
+        &self,
         mut stop: Stop<'_>,
+        mut on_handover_wait: impl FnMut(),
     ) -> Result<Option<DaemonStopping>, Failure> {
         let mut last_stopping = None;
         let mut attempts = 0;
@@ -97,7 +105,7 @@ impl Machine<'_> {
             // A handover drops the serving lock before starting the new
             // Daemon under the start lock. If the replacement has already
             // published, retry directly without taking either lock.
-            if check_handover && !self.wait_for_handover_replacement()? {
+            if check_handover && !self.wait_for_handover_replacement(&mut on_handover_wait)? {
                 if let Some(process) = &stopped_process {
                     StoppedProcess::wait_for_exit(process, STOPPING);
                 }
@@ -168,7 +176,11 @@ impl Machine<'_> {
     /// Never holds `start_lock` across `connect()`, RPC, or `serving_lock()`
     /// because `begin_handover()` takes `start_lock` while holding
     /// `serving_lock`.
-    fn wait_for_handover_replacement(&self) -> Result<bool, Failure> {
+    fn wait_for_handover_replacement(
+        &self,
+        on_handover_wait: &mut impl FnMut(),
+    ) -> Result<bool, Failure> {
+        on_handover_wait();
         let start = self
             .files()
             .existing_start_lock()

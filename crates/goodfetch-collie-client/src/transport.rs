@@ -159,6 +159,42 @@ pub enum Endpoint {
     Exposed(ExposedDaemon),
 }
 
+/// Host part of an [`ExposedDaemon`] address: a parsed IP literal or a
+/// lowercase DNS hostname.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExposedHost {
+    /// An IPv4 or IPv6 literal address.
+    Ip(IpAddr),
+    /// A lowercase DNS hostname.
+    Name(String),
+}
+
+impl ExposedHost {
+    /// Returns the parsed [`IpAddr`] when this host is an IP literal.
+    #[must_use]
+    pub const fn as_ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Ip(ip) => Some(*ip),
+            Self::Name(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ExposedHost {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => fmt::Display::fmt(ip, formatter),
+            Self::Name(name) => formatter.write_str(name),
+        }
+    }
+}
+
+impl From<IpAddr> for ExposedHost {
+    fn from(ip: IpAddr) -> Self {
+        Self::Ip(ip)
+    }
+}
+
 /// An Exposed Daemon's address, reached over WebSocket with the
 /// subprotocol `goodfetch.v<major>` of the protocol version the client
 /// speaks (ADR 0049; spec #606's Transports), its handshake carrying the
@@ -166,8 +202,8 @@ pub enum Endpoint {
 /// plain loopback `ws://`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExposedDaemon {
-    /// The host to dial (DNS name or IP literal, without brackets).
-    pub host: String,
+    /// The host to dial (typed IP address or lowercase DNS hostname).
+    pub host: ExposedHost,
     /// The TCP port (443 when omitted on `wss://`).
     pub port: u16,
     /// The `host:port` (or bare `host` at port 443 over TLS) its URL names,
@@ -246,8 +282,12 @@ impl ExposedDaemon {
             } else {
                 format!("{bracketed}:{port}")
             };
+            let typed_host = match lower.parse::<IpAddr>() {
+                Ok(ip) => ExposedHost::Ip(ip),
+                Err(_) => ExposedHost::Name(lower),
+            };
             return Ok(Self {
-                host: lower,
+                host: typed_host,
                 port,
                 authority: normalized,
                 tls: true,
@@ -288,7 +328,7 @@ impl ExposedDaemon {
             ));
         }
         Ok(Self {
-            host: address.ip().to_string(),
+            host: ExposedHost::Ip(address.ip()),
             port: address.port(),
             authority: authority.to_ascii_lowercase(),
             tls: false,
@@ -676,14 +716,24 @@ async fn tcp_exposed(exposed: &ExposedDaemon) -> io::Result<Link> {
         clippy::disallowed_types,
         reason = "ADR 0060: the client's transport module is the one place on the client side that opens sockets"
     )]
-    let stream = tokio::net::TcpStream::connect((exposed.host.as_str(), exposed.port)).await?;
+    let stream = match &exposed.host {
+        ExposedHost::Ip(ip) => {
+            tokio::net::TcpStream::connect(SocketAddr::new(*ip, exposed.port)).await?
+        }
+        ExposedHost::Name(name) => {
+            tokio::net::TcpStream::connect((name.as_str(), exposed.port)).await?
+        }
+    };
     stream.set_nodelay(true)?;
     if !exposed.tls {
         let (reader, writer) = stream.into_split();
         return Ok(Link::new(reader, writer));
     }
     let config = tls_client_config(exposed.ca_file.as_deref())?;
-    let server_name = ServerName::try_from(exposed.host.clone()).map_err(io::Error::other)?;
+    let server_name = match &exposed.host {
+        ExposedHost::Ip(ip) => ServerName::IpAddress((*ip).into()),
+        ExposedHost::Name(name) => ServerName::try_from(name.clone()).map_err(io::Error::other)?,
+    };
     let tls_stream = TlsConnector::from(Arc::new(config))
         .connect(server_name, stream)
         .await?;
@@ -855,9 +905,10 @@ fn signal_of(_status: std::process::ExitStatus) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
 
-    use super::ExposedDaemon;
+    use super::{ExposedDaemon, ExposedHost};
 
     #[test]
     fn advertise_url_accepts_https_wss_and_loopback_http_ws() {
@@ -866,7 +917,7 @@ mod tests {
         let tls = ExposedDaemon::parse_advertise_url("https://Group.Example:8443/", ca.clone())
             .expect("https advertise_url accepted");
         assert!(tls.tls);
-        assert_eq!(tls.host, "group.example");
+        assert_eq!(tls.host, ExposedHost::Name("group.example".to_owned()));
         assert_eq!(tls.port, 8443);
         assert_eq!(tls.authority, "group.example:8443");
         assert_eq!(tls.ca_file, ca);
@@ -874,7 +925,10 @@ mod tests {
         let upper_tls = ExposedDaemon::parse_advertise_url("HTTPS://[2001:db8::1]", None)
             .expect("uppercase HTTPS IPv6 accepted");
         assert!(upper_tls.tls);
-        assert_eq!(upper_tls.host, "2001:db8::1");
+        assert_eq!(
+            upper_tls.host,
+            ExposedHost::Ip("2001:db8::1".parse::<IpAddr>().unwrap())
+        );
         assert_eq!(upper_tls.port, 443);
         assert_eq!(upper_tls.authority, "[2001:db8::1]");
 
@@ -886,7 +940,10 @@ mod tests {
         let plain_80 = ExposedDaemon::parse_advertise_url("http://127.0.0.1:80", ca.clone())
             .expect("loopback http :80 accepted");
         assert!(!plain_80.tls);
-        assert_eq!(plain_80.host, "127.0.0.1");
+        assert_eq!(
+            plain_80.host,
+            ExposedHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
         assert_eq!(plain_80.port, 80);
         assert_eq!(plain_80.authority, "127.0.0.1:80");
         assert_eq!(plain_80.ca_file, None);
@@ -894,14 +951,20 @@ mod tests {
         let ipv6_loopback = ExposedDaemon::parse_advertise_url("HTTP://[::1]:7878", None)
             .expect("loopback IPv6 HTTP accepted");
         assert!(!ipv6_loopback.tls);
-        assert_eq!(ipv6_loopback.host, "::1");
+        assert_eq!(
+            ipv6_loopback.host,
+            ExposedHost::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
         assert_eq!(ipv6_loopback.port, 7878);
         assert_eq!(ipv6_loopback.authority, "[::1]:7878");
 
         let plain_localhost = ExposedDaemon::parse_advertise_url("WS://LOCALHOST:80", None)
             .expect("uppercase WS localhost:80 accepted");
         assert!(!plain_localhost.tls);
-        assert_eq!(plain_localhost.host, "127.0.0.1");
+        assert_eq!(
+            plain_localhost.host,
+            ExposedHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
         assert_eq!(plain_localhost.port, 80);
         assert_eq!(plain_localhost.authority, "localhost:80");
     }

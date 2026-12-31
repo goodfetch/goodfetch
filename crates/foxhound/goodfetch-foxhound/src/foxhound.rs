@@ -5,7 +5,7 @@
 //! (ADRs 0024 and 0087), through Collie's crate's linked connection, or
 //! reaches a Daemon ([`crate::EngineChoice`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,17 +14,14 @@ use std::time::Duration;
 use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::{Composed, ProductConnection};
 use goodfetch_collie_client::{
-    Call, ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart,
-    Identities, Query, RawCall, RunView, Schedules, SecretRequest, Start, UsageKind,
+    ClientConnection, Error, EventStream, HandlerCall, RawCall, UsageKind,
 };
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
 use goodfetch_protocol::foxhound::batch::BatchInput;
 use goodfetch_protocol::foxhound::quality_compare::{
     RUN_COMPARE_QUALITY, RunCompareQualityParams, RunCompareQualityResult,
 };
-use goodfetch_protocol::run::{CatalogTarget, RunId};
-use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
+use goodfetch_protocol::run::RunId;
 
 use crate::batch::{BatchView, StartBatch};
 use crate::crawl_requests::CrawlRequests;
@@ -73,10 +70,6 @@ pub const PAID_FETCHES: UsageKind =
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
     collie: goodfetch_collie::ConnectOptions,
-    /// Names of the program's own Fetch backends registered with the engine.
-    fetch_backends: BTreeSet<String>,
-    /// Names of the program's own Sinks registered with the engine.
-    sinks: BTreeSet<String>,
 }
 
 impl ConnectOptions {
@@ -149,6 +142,15 @@ impl ConnectOptions {
         self.collie(|collie| collie.max_listener_queue(bound))
     }
 
+    /// Declares a Plugin-kind SDK handler named `name` under `kind` on this
+    /// connection (ADRs 0095 and 0104): sent in `hello.handlers` so Runs
+    /// started by this connection route calls for `(kind, name)` back to this
+    /// Client.
+    #[must_use]
+    pub fn with_handler(self, kind: impl Into<String>, name: impl Into<String>) -> Self {
+        self.collie(|collie| collie.with_handler(kind, name))
+    }
+
     /// Declares that this connection answers `secrets.resolve` requests for
     /// `caller:<name>` Secret references opened by Runs on this connection
     /// through [`Foxhound::secret_requests`] (ADRs 0092 and 0104).
@@ -162,7 +164,10 @@ impl ConnectOptions {
     /// with the program's full rights, never confined.
     #[must_use]
     pub fn fetch_backend(mut self, name: impl Into<String>) -> Self {
-        self.fetch_backends.insert(name.into());
+        self.register_handler(
+            goodfetch_protocol::foxhound::fetch::FETCH_KIND.as_str(),
+            name.into(),
+        );
         self
     }
 
@@ -171,19 +176,22 @@ impl ConnectOptions {
     /// program's full rights, never confined.
     #[must_use]
     pub fn sink(mut self, name: impl Into<String>) -> Self {
-        self.sinks.insert(name.into());
+        self.register_handler(
+            goodfetch_protocol::foxhound::sink::SINK_KIND.as_str(),
+            name.into(),
+        );
         self
+    }
+
+    fn register_handler(&mut self, kind: &'static str, name: String) {
+        self.collie.register_plugin_handler(kind, name);
     }
 
     /// Builds Foxhound options around already-built Collie options (used by
     /// `testing::TestEngine`).
     #[cfg(feature = "test-util")]
     pub(crate) fn from_collie(collie: goodfetch_collie::ConnectOptions) -> Self {
-        Self {
-            collie,
-            fetch_backends: BTreeSet::new(),
-            sinks: BTreeSet::new(),
-        }
+        Self { collie }
     }
 
     /// Collie's options, changed by `change`.
@@ -195,24 +203,15 @@ impl ConnectOptions {
         self
     }
 
-    /// Collie's options, which open the linked connection, carrying the
-    /// program's registered Fetch backends (`fetch`) and Sinks (`sink`) in
-    /// `hello.handlers` (ADR 0104).
+    /// Collie's options, which open the linked connection, carrying every
+    /// registered SDK handler (Collie's kinds, Fetch backends, and Sinks) in
+    /// `hello.handlers` (ADRs 0095 and 0104).
     pub(crate) fn into_collie(self) -> goodfetch_collie::ConnectOptions {
-        let mut collie = self.collie;
-        for name in self.fetch_backends {
-            collie = collie.with_handler(
-                goodfetch_protocol::foxhound::fetch::FETCH_KIND.as_str(),
-                name,
-            );
-        }
-        for name in self.sinks {
-            collie =
-                collie.with_handler(goodfetch_protocol::foxhound::sink::SINK_KIND.as_str(), name);
-        }
-        collie
+        self.collie
     }
 }
+
+goodfetch_collie_client::impl_connect_options_plugin_builders!(ConnectOptions);
 
 /// A connection to Foxhound, which is the Product: it carries every member
 /// of a Collie connection under the same names, so `foxhound.start()`
@@ -433,135 +432,6 @@ impl Foxhound {
         self.linked.connection().raw_call(operation)
     }
 
-    // Foxhound's inherent Connection façade intentionally mirrors Collie's surface
-    // because both Products expose inherent methods without requiring a trait import
-    // (ADRs 0095 and 0099).
-    // jscpd:ignore-start
-    /// Leaving the scope or `close()` stops the Run with a Checkpoint.
-    /// `finish()` ends it.
-    ///
-    /// In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK
-    /// installs no signal handler, and a signal the program does not handle
-    /// ends it as a crash would (ADRs 0078, 0093).
-    ///
-    /// Starts a Run its program drives, and answers once it is started. A
-    /// Run ID names the Run for good, and a start under one acts on what
-    /// the Run index holds (ADR 0102): no such Run begins it, `new`; an
-    /// interrupted Run, stopped, failed, or running with no live writer,
-    /// resumes from its committed state at the next run epoch, `resumed`,
-    /// as `run.resume` does; a finished Run is answered as it ended with no
-    /// handler called, `ended`. A Run live with a writer, in this engine or
-    /// another, fails with `run_in_use`; a Run started with other inputs or
-    /// by another caller with `run_conflict` listing each difference; a Run
-    /// the Run index lists whose state is missing or unreadable with
-    /// `run_state_unavailable`, never starting afresh.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    ///
-    /// The start of a Run the program drives (`run.start`), which awaiting
-    /// sends.
-    pub fn start(&self) -> Start {
-        self.linked.connection().start()
-    }
-
-    /// Starts a Recipe's run, a Run with no handler in the program, and
-    /// answers once it is started. Its Run ID works as `run.start`'s. With
-    /// `detached`, the Run outlives the program that started it: closing
-    /// its value frees only the value, `run.finish` waits for its end and
-    /// `run.stop` stops it.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    ///
-    /// The start of a Recipe's run (`recipe.start`), which awaiting sends:
-    /// `recipe` is an installed Recipe's name or the path to its manifest.
-    pub fn start_recipe(&self, recipe: &str) -> HandlerlessStart {
-        self.linked.connection().start_recipe(recipe)
-    }
-
-    /// Starts a code-free catalog run, a Run with no handler in the program
-    /// whose verbs come from the catalog (ADR 0036): an Extraction of a
-    /// page by a schema, `extract`, an Agent task, `agent`, or a Plan
-    /// replayed with no model call, `plan_replay`; and answers once it is
-    /// started. Its Run ID works as `run.start`'s. With `detached`, the Run
-    /// outlives the program that started it: closing its value frees only
-    /// the value, `run.finish` waits for its end and `run.stop` stops it.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    ///
-    /// The start of a code-free catalog run of `target`
-    /// (`catalog_run.start`), which awaiting sends.
-    pub fn start_catalog_run(&self, target: CatalogTarget) -> HandlerlessStart {
-        self.linked.connection().start_catalog_run(target)
-    }
-
-    /// Opens a view of the Run `run_id` names, one another program started
-    /// such as a detached Run, with no round trip (ADR 0102). The view takes
-    /// no writer role, and closing it frees only the view.
-    ///
-    /// # Errors
-    ///
-    /// `closed` once the connection is closed.
-    pub fn open_run(&self, run_id: &RunId) -> Result<RunView, Error> {
-        self.linked.connection().open_run(run_id)
-    }
-
-    /// The connection's Schedules, reached without I/O (spec 589): each
-    /// call acts on the Schedule store of the engine's major.
-    #[must_use]
-    pub fn schedules(&self) -> Schedules {
-        self.linked.connection().schedules()
-    }
-
-    /// The connection's Saved identities, reached without I/O (ADRs 0035, 0099):
-    /// each call acts on this Product major's encrypted Saved identity store.
-    #[must_use]
-    pub fn identities(&self) -> Identities {
-        self.linked.connection().identities()
-    }
-
-    /// The engine's `secrets.resolve` requests for `caller:<name>` Secret
-    /// references opened by Runs on this connection (ADRs 0092 and 0104).
-    ///
-    /// # Errors
-    ///
-    /// `setting_invalid` when [`ConnectOptions::resolve_secret`] was not
-    /// declared or when another `secret_requests()` stream is already active,
-    /// and `closed` once the connection is closed.
-    pub fn secret_requests(&self) -> Result<EventStream<SecretRequest>, Error> {
-        self.linked.connection().secret_requests()
-    }
-
-    /// Shows each setting's effective value, the layer that set it and the
-    /// layer that locked it, from the built-in defaults, the Operator
-    /// policy, user configuration, the project configuration given and the
-    /// run layer: the Connection's own settings with the run values given
-    /// over them, a live Run's as it opened when `run_id` names one, or an
-    /// open Session's over its Run's and Connection's when `session_id`
-    /// names one; and lists the keys only the other Product honours as that
-    /// Product's.
-    ///
-    /// What the connection runs with (ADR 0083), as `config explain`
-    /// shows it (`config.explain`), which awaiting asks: each setting, or
-    /// those `.keys(…)` names, with the origin that set it, the
-    /// connection's own settings ([`ConnectOptions::settings`]), which each
-    /// Run it starts inherits. A Run's own
-    /// explanation is
-    /// [`Run::explain_settings`](crate::Run::explain_settings). Once the connection is
-    /// closed it fails with `closed`.
-    pub fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
-        self.linked.connection().explain_settings()
-    }
-
-    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
-    /// Markdown, fields, or per-page/layout views with zero network, browser,
-    /// Run, or persistence.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
-        self.linked.connection().convert(params)
-    }
-    // jscpd:ignore-end
-
     /// Reads one URL directly as a single-seed code-free crawl without
     /// following links, committing its Record to the Run's `pages` Dataset
     /// and answering its metadata, requested formats, extracted fields and
@@ -661,50 +531,8 @@ impl Foxhound {
     }
 }
 
-/// The Connection both Products' connections implement (ADRs 0095 and
-/// 0099), so a helper taking `&impl Connection` takes a `Foxhound`; its
-/// members are the inherent ones above.
-impl Connection for Foxhound {
-    fn start(&self) -> Start {
-        Foxhound::start(self)
-    }
-
-    fn start_recipe(&self, recipe: &str) -> HandlerlessStart {
-        Foxhound::start_recipe(self, recipe)
-    }
-
-    fn start_catalog_run(&self, target: CatalogTarget) -> HandlerlessStart {
-        Foxhound::start_catalog_run(self, target)
-    }
-
-    fn open_run(&self, run_id: &RunId) -> Result<RunView, Error> {
-        Foxhound::open_run(self, run_id)
-    }
-
-    fn schedules(&self) -> Schedules {
-        Foxhound::schedules(self)
-    }
-
-    fn identities(&self) -> Identities {
-        Foxhound::identities(self)
-    }
-
-    fn call(&self, operation: &str) -> RawCall {
-        Foxhound::call(self, operation)
-    }
-
-    fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
-        Foxhound::explain_settings(self)
-    }
-
-    fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
-        Foxhound::convert(self, params)
-    }
-
-    async fn close(&self) -> Result<(), Error> {
-        Foxhound::close(self).await
-    }
-}
+goodfetch_collie::__impl_product_connection_methods!(Foxhound);
+goodfetch_collie_client::impl_collie_plugin_streams!(Foxhound);
 
 impl Foxhound {
     /// The engine's Crawl requests to the connection, shared by the serves
@@ -760,14 +588,6 @@ pub(crate) fn register_handler_kinds(connection: &ClientConnection) {
         &[SINK_PLUGIN_PROBE, SINK_PLUGIN_DELIVER, SINK_PLUGIN_FINISH],
         sink_unavailable,
     );
-}
-
-/// The client crate's connection, the way down to its typed `call` of a
-/// runtime method, which the raw `call` (ADR 0099) does not type.
-impl AsRef<ClientConnection> for Foxhound {
-    fn as_ref(&self) -> &ClientConnection {
-        self.linked.connection()
-    }
 }
 
 /// C-SEND-SYNC: a connection's handles move between threads, are shared

@@ -156,10 +156,28 @@ impl OwnCommands {
     /// Collie's executable's own commands.
     pub const COLLIE: Self = Self {
         commands: COLLIE_OWN,
+        inherited: &[],
         standalone: &[],
         members: collies_members,
         answers: &[],
     };
+
+    /// Builds a Product's [`OwnCommands`] inheriting [`OwnCommands::COLLIE`]'s
+    /// hand-written commands alongside its own (ADR 0095).
+    pub const fn extending_collie(
+        commands: &'static [OwnCommand],
+        standalone: &'static [StandaloneCommand],
+        members: fn(clap::Command) -> clap::Command,
+        answers: &'static [ItemPrompt],
+    ) -> Self {
+        Self {
+            commands,
+            inherited: COLLIE_OWN,
+            standalone,
+            members,
+            answers,
+        }
+    }
 }
 
 /// The Goodfetch home's folder of crash reports, which stay on the machine
@@ -840,12 +858,14 @@ fn attach_daemon_and_age_notice(
         return engine;
     }
     let reach = daemon::DaemonOfTheMajor {
-        identity: engine.identity().clone(),
-        home: home.clone(),
-        environment: environment.clone(),
-        executable: std::env::current_exe().ok(),
-        clock,
-        settings: settings.clone(),
+        machine: daemon::OwnedMachine {
+            identity: engine.identity().clone(),
+            home: home.clone(),
+            environment: environment.clone(),
+            executable: std::env::current_exe().ok(),
+            clock,
+            settings: settings.clone(),
+        },
     };
     let engine = engine.with_daemon_reach(Arc::new(reach));
     if !launched && !matches!(parsed, Parsed::HandWritten(Command::Mcp { .. })) {
@@ -1138,14 +1158,14 @@ fn run(
     human: &Human,
 ) -> ExitCode {
     let home = dependencies.home.clone();
-    let machine = daemon::Machine {
-        identity: engine.identity(),
-        home: &home,
+    let machine = daemon::Machine::new(
+        engine.identity(),
+        &home,
         environment,
-        executable: std::env::current_exe().ok(),
-        clock: dependencies.clock,
+        std::env::current_exe().ok(),
+        dependencies.clock,
         settings,
-    };
+    );
     if records_the_executable(&parsed) {
         machine.record();
     }

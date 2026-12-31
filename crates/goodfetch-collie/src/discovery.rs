@@ -691,6 +691,10 @@ pub(crate) fn rest(
 ///
 /// `deadline_exceeded` naming `timeout.connect` when none serves in time, and
 /// `daemon_unreachable` when the runtime file cannot be read.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handover polling tracks home, version, handed-over PID, timeout, Clock, runtime handle, and caller-owned TaskTracker"
+)]
 pub(crate) async fn wait_for_handover_pick(
     home: &Home,
     version: &ProductVersion,
@@ -699,8 +703,8 @@ pub(crate) async fn wait_for_handover_pick(
     timeout: ConnectTimeout,
     clock: Clock,
     handle: &Handle,
+    tasks: &TaskTracker,
 ) -> Result<DaemonRuntimeFile, Error> {
-    let tasks = TaskTracker::new();
     loop {
         let read = tasks.spawn_blocking_on(
             {
@@ -734,11 +738,10 @@ pub(crate) async fn wait_for_handover_pick(
         let sleep_for = remaining
             .remaining()
             .map_or(HANDOVER_POLL, |left| HANDOVER_POLL.min(left));
-        // The timer is the connection's runtime's, so the wait runs on any
-        // executor (ADR 0081).
+        // The timer runs on the connection's runtime and honors `clock` (ADRs 0059, 0081).
         let poll = {
             let _entered = handle.enter();
-            tokio::time::sleep(sleep_for)
+            clock.sleep(sleep_for)
         };
         poll.await;
     }

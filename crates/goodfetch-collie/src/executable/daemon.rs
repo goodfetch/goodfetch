@@ -144,23 +144,100 @@ const STOPPING: Duration = Duration::from_secs(30);
 /// runtime file.
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
+/// Shared machine context fields held borrowed by [`Machine`] and owned by
+/// [`DaemonOfTheMajor`] and MCP Daemon connectors.
+#[doc(hidden)]
+pub struct MachineFields<I, H, E, S> {
+    /// The executable's Product, version and channel.
+    pub(in crate::executable) identity: I,
+    /// Goodfetch home.
+    pub(in crate::executable) home: H,
+    /// The environment `main` read once, which a started Daemon gets.
+    pub(in crate::executable) environment: E,
+    /// This executable's path, as the OS started it.
+    pub(in crate::executable) executable: Option<PathBuf>,
+    /// The engine's Clock supplies wall time for Daemon operations.
+    pub(in crate::executable) clock: Clock,
+    /// The machine's settings, its Operator policy and user configuration,
+    /// which `main` read once, or why they cannot be read.
+    pub(in crate::executable) settings: S,
+}
+
+/// Owned snapshot of [`Machine`]'s six machine-context fields for tasks and
+/// connectors that outlive `main`'s borrows.
+pub(in crate::executable) type OwnedMachine =
+    MachineFields<Identity, Home, BTreeMap<OsString, OsString>, Result<Resolved, SettingsError>>;
+
+impl OwnedMachine {
+    /// Borrows this owned machine snapshot as a [`Machine`] view.
+    pub(in crate::executable) fn as_machine(&self) -> Machine<'_> {
+        Machine(MachineFields {
+            identity: &self.identity,
+            home: &self.home,
+            environment: &self.environment,
+            executable: self.executable.clone(),
+            clock: self.clock,
+            settings: &self.settings,
+        })
+    }
+}
+
 /// What every `daemon` command and every Client of the Daemon works with:
 /// the executable's machine, as `main` read it once, and the one Daemon
 /// client every command reaches its major's Daemon through.
-pub struct Machine<'a> {
-    /// The executable's Product, version and channel.
-    pub(super) identity: &'a Identity,
-    /// Goodfetch home.
-    pub(super) home: &'a Home,
-    /// The environment `main` read once, which a started Daemon gets.
-    pub(super) environment: &'a BTreeMap<OsString, OsString>,
-    /// This executable's path, as the OS started it.
-    pub(super) executable: Option<PathBuf>,
-    /// The engine's Clock supplies wall time for Daemon operations.
-    pub(super) clock: Clock,
-    /// The machine's settings, its Operator policy and user configuration,
-    /// which `main` read once, or why they cannot be read.
-    pub(super) settings: &'a Result<Resolved, SettingsError>,
+pub struct Machine<'a>(
+    pub(super)  MachineFields<
+        &'a Identity,
+        &'a Home,
+        &'a BTreeMap<OsString, OsString>,
+        &'a Result<Resolved, SettingsError>,
+    >,
+);
+
+impl<'a> Machine<'a> {
+    /// Builds a borrowed [`Machine`] view over the executable's resolved state.
+    pub(in crate::executable) const fn new(
+        identity: &'a Identity,
+        home: &'a Home,
+        environment: &'a BTreeMap<OsString, OsString>,
+        executable: Option<PathBuf>,
+        clock: Clock,
+        settings: &'a Result<Resolved, SettingsError>,
+    ) -> Self {
+        Self(MachineFields {
+            identity,
+            home,
+            environment,
+            executable,
+            clock,
+            settings,
+        })
+    }
+
+    /// Clones these borrowed machine fields into an [`OwnedMachine`] snapshot.
+    pub(in crate::executable) fn to_owned_machine(&self) -> OwnedMachine {
+        MachineFields {
+            identity: self.identity.clone(),
+            home: self.home.clone(),
+            environment: self.environment.clone(),
+            executable: self.executable.clone(),
+            clock: self.clock,
+            settings: self.settings.clone(),
+        }
+    }
+}
+
+impl<'a> std::ops::Deref for Machine<'a> {
+    type Target = MachineFields<
+        &'a Identity,
+        &'a Home,
+        &'a BTreeMap<OsString, OsString>,
+        &'a Result<Resolved, SettingsError>,
+    >;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// Why reaching the Daemon failed.
@@ -822,12 +899,10 @@ impl Machine<'_> {
     /// listened at `endpoint` and went away has stopped: a stopping Daemon
     /// drops its listener first, then stops its Runs, and only then lets
     /// its runtime file and serving lock go (608-4).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "polls a stopping Daemon synchronously on the CLI thread with bounded wall-clock patience outside any async worker (ADR 0060)"
-    )]
     pub(super) fn stopped(&self, endpoint: &DaemonEndpoint) -> Result<(), Failure> {
-        let deadline = std::time::Instant::now() + STOPPING;
+        let waiting = runtime();
+        let _on_runtime = waiting.enter();
+        let deadline = self.clock.now() + STOPPING;
         let mut logged = false;
         loop {
             match self.running()? {
@@ -839,15 +914,11 @@ impl Machine<'_> {
                         );
                         logged = true;
                     }
-                    let Some(remaining) =
-                        deadline.checked_duration_since(std::time::Instant::now())
-                    else {
-                        return Ok(());
-                    };
-                    if remaining.is_zero() {
+                    let now = self.clock.now();
+                    if now >= deadline {
                         return Ok(());
                     }
-                    std::thread::sleep(LOOK_AGAIN.min(remaining));
+                    waiting.block_on(self.clock.sleep_until(deadline.min(now + LOOK_AGAIN)));
                 }
                 _ => return Ok(()),
             }

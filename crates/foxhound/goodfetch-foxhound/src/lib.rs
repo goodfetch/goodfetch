@@ -132,7 +132,7 @@ pub use goodfetch_collie_client::{
     Connection, ConvertEncodingSource, ConvertFormats, ConvertParams, ConvertResult,
     CreatedSchedule, DeadlineExceededDetails, DeclareEffect, DispatchDecision, DocumentOmission,
     DocumentOmissionReason, DocumentPage, DocumentPageStatus, DocumentTextStatus, Effect,
-    EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues,
+    EffectResult, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues, HandlerCall,
     HandlerlessStart, HumanPause, HumanPauseDeclinedDetails, HumanPauseResult, Identities,
     InspectRunOutcome, InspectRunsOptions, KeyValueStore, KeyValueStoreView, LayoutBlock,
     LayoutBlockKind, Limits, Locator, LocatorFilterOptions, LocatorQuery, LocatorRegex, Money,
@@ -143,8 +143,8 @@ pub use goodfetch_collie_client::{
     StartRunOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
     StoredBytes, TextInput, TextMatch, TextOptions, TimelineArtifact, TimelineKind, TimelineStep,
     TraceKeep, TraceSaved, TraceStepArtifact, UnsentReason, UrlMatcher, UsageKind,
-    VerifyWebhookOptions, WaitedFor, events, inspect_runs, logging, new_planned_run_id, schemars,
-    secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
+    VerifyWebhookOptions, WaitedFor, events, inspect_runs, logging, new_planned_run_id, plugins,
+    schemars, secret, sort_needs_you_items, stop_runs, verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::batch::{
     AdmissionIdentityProof, BATCH_APPEND_MAX_BYTES, BATCH_APPEND_MAX_INPUTS,

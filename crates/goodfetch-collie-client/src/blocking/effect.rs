@@ -11,8 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::effect::{
-    CutShortGuard, Effect, EffectResult, OpenedAction, close_outcome_for_error, decode_opened,
-    finish_returned, is_cut_short, settle_error, settle_non_json,
+    CutShortGuard, Effect, EffectResult, OpenedAction, decode_opened, plan_settle,
 };
 use crate::error::{BoxError, Error};
 
@@ -136,33 +135,7 @@ where
     T: Serialize,
     E: From<Error> + Into<BoxError> + 'static,
 {
-    match body_result {
-        Ok(value) => match serde_json::to_value(&value) {
-            Ok(json_output) => {
-                let closed = close_blocking(
-                    run,
-                    run_id,
-                    entry,
-                    EffectOutcome::Returned {
-                        output: Some(json_output),
-                    },
-                )
-                .map_err(E::from)?;
-                finish_returned(key, value, closed).map_err(E::from)
-            }
-            Err(serde_error) => {
-                let output_error =
-                    Error::effect_output_invalid(key, &serde_error.to_string(), None);
-                let closed =
-                    close_blocking(run, run_id, entry, EffectOutcome::Threw).map_err(E::from)?;
-                settle_non_json(output_error, closed)
-            }
-        },
-        Err(error) => {
-            let cut_short = is_cut_short(&error);
-            let close_result =
-                close_blocking(run, run_id, entry, close_outcome_for_error(cut_short));
-            settle_error(error, cut_short, close_result)
-        }
-    }
+    let (outcome, plan) = plan_settle(key, body_result);
+    let close_result = close_blocking(run, run_id, entry, outcome);
+    plan.finish(key, close_result)
 }

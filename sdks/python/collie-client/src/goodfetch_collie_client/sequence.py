@@ -21,6 +21,7 @@ from __future__ import annotations
 import collections
 import logging
 import weakref
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 import anyio
@@ -136,7 +137,7 @@ class BaseReading(Generic[_Item]):
         changed.set()
 
 
-class StreamReading(BaseReading[_Item]):
+class StreamReading(BaseReading[_Item], ABC):
     """Ordered, cancellable stream-reading lifecycle over `Streams` + `Order`.
 
     Subclasses implement `_call()` (and optionally override `grant()`,
@@ -197,8 +198,8 @@ class StreamReading(BaseReading[_Item]):
             self._wake()
             await self._release_close()
 
-    async def _call(self) -> None:
-        raise NotImplementedError
+    @abstractmethod
+    async def _call(self) -> None: ...
 
     async def _grant_first(
         self, written: anyio.Event, *, release_order: bool = True

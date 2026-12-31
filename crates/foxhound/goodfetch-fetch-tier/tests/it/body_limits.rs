@@ -17,7 +17,7 @@ use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::robots_txt::Answer;
 use goodfetch_engine::settings::{Layers, Values, resolve};
 use goodfetch_fetch_tier::{
-    FetchBounds, FetchFailure, Fetched, Hop, HttpProfile, NotAllowed, Request, Reqwest,
+    FetchBounds, FetchFailure, Fetched, Hop, HttpProfile, HyperTransport, NotAllowed, Request,
     SitePreferences, Transport, Wreq, fetch,
 };
 use goodfetch_protocol::catalog::Product;
@@ -41,7 +41,7 @@ const HOSTS: [&str; 2] = ["bombs.test", "body-limits.test"];
 fn transport(stack: Stack, proving_ground: &ProvingGround) -> Box<dyn Transport> {
     let config = crate::config(proving_ground, None, &HOSTS);
     match stack {
-        Stack::Reqwest => Box::new(Reqwest::new(config).unwrap()),
+        Stack::Reqwest => Box::new(HyperTransport::new(config).unwrap()),
         Stack::Wreq => Box::new(Wreq::new(config, HttpProfile::default()).unwrap()),
     }
 }

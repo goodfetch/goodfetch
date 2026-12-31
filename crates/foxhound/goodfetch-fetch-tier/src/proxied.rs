@@ -37,7 +37,7 @@ use crate::driver::{
     TransportFailure,
 };
 use crate::headers::Headers;
-use crate::transports::{LocalSource, Reqwest, TransportConfig, TransportIdentity};
+use crate::transports::{HyperTransport, LocalSource, TransportConfig, TransportIdentity};
 
 /// The proxies of a Run's Sessions on its HTTP tier, by Session, each
 /// opened on its Session's first hop; a retired Session's leaves with it.
@@ -169,7 +169,7 @@ pub(crate) struct Proxied {
 /// A Session's proxy and the transport that sends through it.
 struct Opened {
     proxy: TransportProxy,
-    transport: Reqwest,
+    transport: HyperTransport,
 }
 
 /// How a Session's resolved proxy applies to a Fetch backend hop (ADRs 0033,
@@ -251,7 +251,7 @@ impl Proxied {
         let Some(proxy) = opened else {
             return Ok(None);
         };
-        let transport = Reqwest::new(TransportConfig {
+        let transport = HyperTransport::new(TransportConfig {
             proxy: Some(proxy.route()),
             ..self.config.clone()
         })

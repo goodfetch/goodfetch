@@ -7,53 +7,51 @@
 //! and answer validation so single-attempt test invocations stay in lockstep
 //! with live Crawl delivery.
 
+mod classify;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_dataset::Datasets;
-use goodfetch_engine::client::ClientRequestError;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{
-    FetchTiers, HandOver, HeldPlace, HttpTier, Judged, LabelSettings, PAGE_CHECK_CALL, PageFacts,
-    PooledSession, Stop, TierChoice,
+    BrowserOpenOptions, FetchTiers, HandOver, HeldPlace, HttpTier, Judged, LabelSettings,
+    PAGE_CHECK_CALL, PageFacts, PooledSession, SavedResponse, TierChoice,
 };
 use goodfetch_frontier::Url;
-use goodfetch_protocol::browser_cache::ARTIFACT_UNAVAILABLE_OFFLINE;
-use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
-use goodfetch_protocol::egress::EGRESS_REFUSED;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{
-    CRAWL_REQUEST_HANDLE, CrawlRequest, CrawlRequestHandleParams, CrawlRequestHandled,
-    HANDLER_FAILED, PushedRecord, RETRY_REQUESTED,
+    CRAWL_REQUEST_HANDLE, CrawlRequest, CrawlRequestHandleParams, CrawlRequestHandled, PushedRecord,
 };
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::{
     CrawlHookDeclaration, CrawlHookHandleParams, CrawlHookStage, HookPageRef,
 };
-use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
-use goodfetch_protocol::foxhound::run_handler::{AttemptEnd, AttemptEndError};
+use goodfetch_protocol::foxhound::run_handler::AttemptEnd;
 use goodfetch_protocol::foxhound::run_hook::HookEnd;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
-use goodfetch_protocol::page::{PageId, PageResponse, SITE_PREFERENCES_REFUSED, SessionId};
-use goodfetch_protocol::run::{RECORDING_INVALID, RESPONSE_NOT_RECORDED, RunId};
-use serde_json::{Map, Value};
+use goodfetch_protocol::page::{PageId, PageResponse, SessionId};
+use goodfetch_protocol::run::RunId;
 
-use super::super::failure::{AttemptFailure, reported_block};
 pub(crate) use super::hook_call::SingleAskDrain;
 use super::hook_call::{
     DirectAskDrain, SingleHookClassifyCtx, SingleHookDispatch, classify_single_hook_answer,
     dispatch_single_hook, single_hook_deadline,
 };
 use super::tier_driver::{Found, found, judged_with};
-use super::{Answer, failed, run_page_check, status_failure};
+use super::{run_page_check, status_failure};
 use crate::crawl_run::CrawlRun;
 use crate::invariants::Invariants;
 use crate::staging::Staging;
+use classify::{
+    classify_handler_answer, judged_failure_to_attempt_end, short_call_name,
+    single_browser_error_end, single_stop_end,
+};
 
 /// Saved document payload passed into a single-attempt page open.
 pub(crate) struct SavedDocument {
@@ -64,6 +62,18 @@ pub(crate) struct SavedDocument {
     pub(crate) origin: Option<ResponseOrigin>,
 }
 
+impl SavedDocument {
+    fn into_saved_response(self) -> SavedResponse {
+        SavedResponse {
+            url: self.parsed_url,
+            status: self.status,
+            headers: self.headers,
+            body: self.body,
+            origin: self.origin,
+        }
+    }
+}
+
 /// Cancel-safe and error-safe guard for the opened served or browser page of
 /// a single handler or Hook call.
 struct SinglePageGuard {
@@ -71,11 +81,8 @@ struct SinglePageGuard {
     staging: Staging,
     request_id: String,
     lease_epoch: u64,
-    run: Arc<CrawlRun>,
-    session_id: SessionId,
     page_id: PageId,
-    is_browser: bool,
-    context: CallContext,
+    browser_session: Option<SingleBrowserSessionGuard>,
     disarmed: bool,
 }
 
@@ -84,11 +91,8 @@ impl SinglePageGuard {
         self.disarmed = true;
         self.staging
             .clear_active_page(&self.request_id, self.lease_epoch);
-        if self.is_browser {
-            let _ = self
-                .tiers
-                .retire_browser(self.run.identity().id(), &self.session_id, &self.context)
-                .await;
+        if let Some(session) = self.browser_session.take() {
+            session.close().await;
         } else {
             let _ = self.tiers.close(&self.page_id);
         }
@@ -102,15 +106,7 @@ impl Drop for SinglePageGuard {
         }
         self.staging
             .clear_active_page(&self.request_id, self.lease_epoch);
-        if self.is_browser {
-            let tiers = self.tiers.clone();
-            let run_id = self.run.identity().id().clone();
-            let session_id = self.session_id.clone();
-            let context = self.context.clone();
-            self.run.identity().spawn(async move {
-                let _ = tiers.retire_browser(&run_id, &session_id, &context).await;
-            });
-        } else {
+        if self.browser_session.is_none() {
             let _ = self.tiers.close(&self.page_id);
         }
     }
@@ -157,16 +153,15 @@ impl SingleBrowserSessionGuard {
 
 impl Drop for SingleBrowserSessionGuard {
     fn drop(&mut self) {
-        if self.disarmed {
-            return;
+        if !self.disarmed {
+            let tiers = self.tiers.clone();
+            let run_id = self.run.identity().id().clone();
+            let session_id = self.session_id.clone();
+            let context = self.context.clone();
+            self.run.identity().spawn(async move {
+                let _ = tiers.retire_browser(&run_id, &session_id, &context).await;
+            });
         }
-        let tiers = self.tiers.clone();
-        let run_id = self.run.identity().id().clone();
-        let session_id = self.session_id.clone();
-        let context = self.context.clone();
-        self.run.identity().spawn(async move {
-            let _ = tiers.retire_browser(&run_id, &session_id, &context).await;
-        });
     }
 }
 
@@ -231,7 +226,13 @@ async fn open_single_browser_page<D: SingleAskDrain>(
         context.clone(),
     );
     match asks
-        .drive(tiers.browser(hand_over, &pooled, crawl_request, context))
+        .drive(tiers.open_browser(
+            hand_over,
+            &pooled,
+            crawl_request,
+            BrowserOpenOptions::default(),
+            context,
+        ))
         .await
     {
         Ok((page_id, navigated)) => {
@@ -274,17 +275,13 @@ async fn open_single_handler_page<D: SingleAskDrain>(
         };
     }
     let page_id = match args
-        .run
+        .tiers
         .serve_saved(
-            args.tiers,
             args.http_tier,
+            args.run.browser(),
             &args.choice,
             &args.hand_over,
-            document.parsed_url,
-            document.status,
-            document.headers,
-            document.body,
-            document.origin,
+            document.into_saved_response(),
         )
         .await
     {
@@ -337,11 +334,15 @@ pub(crate) async fn execute_single_handler<D: SingleAskDrain>(
         staging: args.staging.clone(),
         request_id,
         lease_epoch: args.lease_epoch,
-        run: Arc::clone(args.run),
-        session_id: args.session.id.clone(),
         page_id: page_id.clone(),
-        is_browser,
-        context: args.context.clone(),
+        browser_session: is_browser.then(|| {
+            SingleBrowserSessionGuard::new(
+                args.tiers.clone(),
+                Arc::clone(args.run),
+                args.session.id.clone(),
+                args.context.clone(),
+            )
+        }),
         disarmed: false,
     };
 
@@ -467,17 +468,13 @@ async fn open_single_hook_page<D: SingleAskDrain>(
         (page_id, response, true)
     } else {
         let page_id = args
-            .run
+            .tiers
             .serve_saved(
-                args.tiers,
                 &http_tier,
+                args.run.browser(),
                 &args.choice,
                 &hand_over,
-                doc.parsed_url,
-                doc.status,
-                doc.headers,
-                doc.body,
-                doc.origin,
+                doc.into_saved_response(),
             )
             .await
             .map_err(|stop| {
@@ -510,11 +507,15 @@ async fn open_single_hook_page<D: SingleAskDrain>(
         staging: args.staging.clone(),
         request_id,
         lease_epoch: args.lease_epoch,
-        run: Arc::clone(args.run),
-        session_id: args.session_id.clone(),
         page_id,
-        is_browser,
-        context: args.context.clone(),
+        browser_session: is_browser.then(|| {
+            SingleBrowserSessionGuard::new(
+                args.tiers.clone(),
+                Arc::clone(args.run),
+                args.session_id.clone(),
+                args.context.clone(),
+            )
+        }),
         disarmed: false,
     };
     Ok(Some(OpenedHookPage {
@@ -712,12 +713,14 @@ async fn execute_before_navigation_browser_hook<D: SingleAskDrain>(
         Some(&before_nav_cb as goodfetch_fetch_tier::BeforeNavigate<'_>);
 
     let open_result = asks
-        .drive(args.tiers.browser_with_before_navigation(
+        .drive(args.tiers.open_browser(
             &hand_over,
             &pooled,
             &args.crawl_request,
-            false,
-            before_nav_arg,
+            BrowserOpenOptions {
+                before_navigate: before_nav_arg,
+                ..BrowserOpenOptions::default()
+            },
             args.context,
         ))
         .await;
@@ -799,193 +802,6 @@ async fn check_page_before_handler(
     }
 
     None
-}
-
-fn judged_failure_to_attempt_end(error: &CallError) -> AttemptEnd {
-    match failed(error) {
-        Answer::Failed(failure) => classify_attempt_error((*failure).into()),
-        Answer::Refused(reason) => AttemptEnd::Skipped {
-            reason,
-            message: None,
-        },
-        Answer::HookSkipped(message) => AttemptEnd::Skipped {
-            reason: SkipReason::Hook,
-            message: Some(message),
-        },
-        Answer::RobotsTxtUnreachable(message) | Answer::HopsRobotsTxtUnreachable(message) => {
-            AttemptEnd::Skipped {
-                reason: SkipReason::RobotsTxt,
-                message: Some(message),
-            }
-        }
-        Answer::Handled(_)
-        | Answer::SourceRead(_)
-        | Answer::Unchanged
-        | Answer::Gone
-        | Answer::LeaseEnded
-        | Answer::ClientGone
-        | Answer::Released => classify_attempt_error(call_error_to_attempt_end_error(error)),
-    }
-}
-
-fn classify_attempt_error(error: AttemptEndError) -> AttemptEnd {
-    if let Some(block) = reported_block(&error.code, &error.details) {
-        return AttemptEnd::Blocked {
-            cause: block.cause.unwrap_or(BlockCause::Challenge),
-        };
-    }
-    if error.code == SITE_PREFERENCES_REFUSED.name {
-        let reason = match error.details.get("by").and_then(Value::as_str) {
-            Some("robots_txt") => SkipReason::RobotsTxt,
-            _ => SkipReason::UseSignals,
-        };
-        return AttemptEnd::Skipped {
-            reason,
-            message: Some(error.message),
-        };
-    }
-    AttemptEnd::Failed { error }
-}
-
-fn classify_handler_answer(
-    answer: Result<CrawlRequestHandled, ClientRequestError>,
-    escalated: Option<&'static str>,
-) -> AttemptEnd {
-    match answer {
-        Ok(CrawlRequestHandled { skipped: None, .. }) => {
-            if let Some(call) = escalated {
-                AttemptEnd::Escalated {
-                    call: short_call_name(call),
-                }
-            } else {
-                AttemptEnd::Returned
-            }
-        }
-        Ok(CrawlRequestHandled {
-            skipped: Some(skip),
-            ..
-        }) => AttemptEnd::Skipped {
-            reason: SkipReason::Handler,
-            message: Some(skip.message),
-        },
-        Err(ClientRequestError::Failed {
-            code,
-            retryable,
-            message,
-            details,
-        }) => {
-            if let Some(call) = escalated {
-                return AttemptEnd::Escalated {
-                    call: short_call_name(call),
-                };
-            }
-            if code == RETRY_REQUESTED.name {
-                let handler_message = details
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map_or(message, str::to_owned);
-                return AttemptEnd::RetryRequested {
-                    message: Some(handler_message),
-                };
-            }
-            classify_attempt_error(AttemptEndError {
-                code,
-                message,
-                retryable,
-                details,
-            })
-        }
-        Err(error) => {
-            let message = match error {
-                ClientRequestError::Malformed(message) => message,
-                other => other.to_string(),
-            };
-            AttemptEnd::Failed {
-                error: AttemptEndError {
-                    code: HANDLER_FAILED.name.to_owned(),
-                    message,
-                    retryable: false,
-                    details: Map::new(),
-                },
-            }
-        }
-    }
-}
-
-/// Renders an internal operation name like `"page.screenshot"` as `"screenshot"`
-/// (ADR 0079 / ADR 0105).
-fn short_call_name(operation: &str) -> String {
-    operation
-        .split_once('.')
-        .map_or_else(|| operation.to_owned(), |(_, member)| member.to_owned())
-}
-
-fn call_error_to_attempt_end_error(error: &CallError) -> AttemptEndError {
-    AttemptEndError {
-        code: error.code().to_owned(),
-        message: error.message().to_owned(),
-        retryable: error.retryable(),
-        details: error.details().cloned().unwrap_or_default(),
-    }
-}
-
-fn single_stop_end(stop: Stop) -> AttemptEnd {
-    match stop {
-        Stop::Failed(failure) => AttemptEnd::Failed {
-            error: call_error_to_attempt_end_error(&failure.into_error()),
-        },
-        Stop::Skipped(skip) => AttemptEnd::Skipped {
-            reason: skip.reason,
-            message: None,
-        },
-        Stop::RobotsTxtUnreachable { message, .. } => AttemptEnd::Skipped {
-            reason: SkipReason::RobotsTxt,
-            message: Some(message),
-        },
-        Stop::NotModified { .. } => AttemptEnd::Returned,
-    }
-}
-
-impl From<AttemptFailure> for AttemptEndError {
-    fn from(failure: AttemptFailure) -> Self {
-        Self {
-            code: failure.code,
-            message: failure.message,
-            retryable: failure.retryable,
-            details: failure.details,
-        }
-    }
-}
-
-/// Maps a browser-open error on a single-attempt call into [`AttemptEnd`],
-/// letting setup and cancellation errors propagate as [`CallError`] (ADR 0105).
-fn single_browser_error_end(
-    recorded: Option<Stop>,
-    error: CallError,
-) -> Result<AttemptEnd, CallError> {
-    if let Some(stop) = recorded {
-        return Ok(single_stop_end(stop));
-    }
-
-    let code = error.code();
-    if code == EGRESS_REFUSED.name {
-        return Ok(AttemptEnd::Skipped {
-            reason: SkipReason::DomainPolicy,
-            message: Some(error.message().to_owned()),
-        });
-    }
-    if error.details().is_none()
-        || code == RESPONSE_NOT_RECORDED.name
-        || code == ARTIFACT_UNAVAILABLE_OFFLINE.name
-        || code == RECORDING_INVALID.name
-        || code == CALL_CANCELLED.name
-        || code == CLOSED.name
-    {
-        return Err(error);
-    }
-    Ok(classify_attempt_error(call_error_to_attempt_end_error(
-        &error,
-    )))
 }
 
 #[cfg(test)]

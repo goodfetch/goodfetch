@@ -30,7 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::{authorization, loopback_acceptor, relay};
 use crate::sync::Mutex;
-use crate::transports::{BridgeUpstream, Reqwest, TransportConfig};
+use crate::transports::{BridgeUpstream, HyperTransport, TransportConfig};
 
 /// The bridge's token in these tests.
 const TOKEN: &str = "a-token-of-the-test";
@@ -51,7 +51,7 @@ const REFUSED: &str = "refused.test";
 /// its private ranges.
 fn upstream() -> BridgeUpstream {
     let loopback = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    Reqwest::new(TransportConfig {
+    HyperTransport::new(TransportConfig {
         trust: Trust::default_roots(),
         exceptions: CertificateExceptions::default(),
         client_certificates: None,

@@ -274,7 +274,7 @@ async fn a_full_jar_makes_room_from_cookies_expired_on_the_clock() {
     );
 }
 
-/// Production [`WithJar`] + [`crate::chain::follow`] on both `Reqwest` and
+/// Production [`WithJar`] + [`crate::chain::follow`] on both `HyperTransport` and
 /// `Wreq` reject bare-CR `Set-Cookie` and `Location` heads with
 /// `net::ERR_INVALID_HTTP_RESPONSE` without mutating the jar or following the
 /// redirect, while a valid `Set-Cookie` and `302 Location` prove the jar and
@@ -305,7 +305,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
     use crate::chain::{FollowRuntime, Following, Gating, HopGate, Stop, follow};
     use crate::driver::{FetchBounds, Hop, Transport, fetch};
     use crate::http_profile::HttpProfile;
-    use crate::transports::{Reqwest, TransportConfig, Wreq};
+    use crate::transports::{HyperTransport, TransportConfig, Wreq};
 
     struct PassGate;
     impl HopGate for PassGate {
@@ -342,7 +342,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
         tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
     }
 
-    // Real loopback TCP I/O with Reqwest/Wreq must run on a real-time runtime
+    // Real loopback TCP I/O with HyperTransport/Wreq must run on a real-time runtime
     // so Tokio's paused-clock auto-advance cannot trip request timeouts early
     // under host CPU load.
     let rt = goodfetch_test_support::real_time_runtime();
@@ -409,7 +409,7 @@ fn with_jar_and_follow_reject_bare_cr_without_mutating_cookies_or_redirects(
         let inner: Arc<dyn Transport> = if use_wreq {
             Arc::new(Wreq::new(cfg, HttpProfile::default()).unwrap())
         } else {
-            Arc::new(Reqwest::new(cfg).unwrap())
+            Arc::new(HyperTransport::new(cfg).unwrap())
         };
         let jar = Arc::new(Jar::new(clock));
         let wrapped = super::WithJar {

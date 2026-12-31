@@ -52,6 +52,7 @@ mod retry;
 mod run_handler;
 mod run_hook;
 mod run_state;
+mod runtime;
 mod seeding;
 mod servable;
 mod serving;
@@ -70,5 +71,6 @@ pub use delivery::count_hook_wire_message;
 pub use feed_staging::{
     FeedRowInput, FeedRowSource, FeedStageRequest, FeedStagingTarget, default_feed_row_source,
 };
-pub use start::{CrawlRuntime, IncomingHold, contribution, contribution_with};
+pub use runtime::{CrawlRuntime, IncomingHold};
+pub use start::{contribution, contribution_with};
 pub use work_items::url_of;

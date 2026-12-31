@@ -423,7 +423,7 @@ mod positive_evidence_loopback {
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_engine::tls::{CertificateExceptions, Trust, read_certificates};
     use goodfetch_fetch_tier::{
-        Hop, HttpProfile, Reqwest, Transport, TransportConfig, Wreq, fetch,
+        Hop, HttpProfile, HyperTransport, Transport, TransportConfig, Wreq, fetch,
     };
     use goodfetch_protocol::home::RUN_TRACE_REQUESTS;
     use goodfetch_test_support::TestEnv;
@@ -706,7 +706,7 @@ mod positive_evidence_loopback {
         };
         match stack {
             Stack::Reqwest => {
-                let mut t = Reqwest::new(cfg).unwrap();
+                let mut t = HyperTransport::new(cfg).unwrap();
                 if let Some(log) = log {
                     t = t.with_resend_trace(log);
                 }

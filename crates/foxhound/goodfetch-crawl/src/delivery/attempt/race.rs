@@ -575,7 +575,17 @@ impl Navigation {
         let _ = sending.send(());
         let opened = tokio::select! {
             biased;
-            opened = self.tiers.browser_raced(&self.hand_over, &self.pooled, &self.crawl_request, &self.context, self.blocking_off) => Some(opened),
+            opened = self.tiers.open_browser(
+                &self.hand_over,
+                &self.pooled,
+                &self.crawl_request,
+                goodfetch_fetch_tier::BrowserOpenOptions {
+                    bypass_cache: true,
+                    filter_lists_off: self.blocking_off,
+                    before_navigate: None,
+                },
+                &self.context,
+            ) => Some(opened),
             _ = &mut cancelled => None,
         };
         self.second_copies.give_back(copy).await;

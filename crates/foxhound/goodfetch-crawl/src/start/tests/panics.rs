@@ -181,10 +181,6 @@ fn a_run_stopped_while_a_page_is_served_leaves_no_table_entry() {
         "page must be served before abort: {during:?}"
     );
     assert_eq!(
-        during.handed, 1,
-        "attempt must be live before abort: {during:?}"
-    );
-    assert_eq!(
         during.by_attempt, 1,
         "attempt ownership must be live before abort: {during:?}"
     );
@@ -284,10 +280,6 @@ fn an_attempt_that_panics_leaves_no_table_entry() {
     assert!(
         during.open >= 1,
         "served page must be live in pages.open when attempt panics, got {during:?}"
-    );
-    assert_eq!(
-        during.handed, 1,
-        "attempt hand-over must be live when attempt panics, got {during:?}"
     );
     assert_eq!(
         during.by_attempt, 1,

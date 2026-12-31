@@ -835,15 +835,18 @@ async fn open_light_page(
         has_before_nav.then_some(&before_nav_cb as goodfetch_fetch_tier::BeforeNavigate<'_>);
     tokio::select! {
         biased;
-        opened = ctx.run.open_light(
-            tiers,
-            http,
-            session.in_browser,
-            request,
-            choice,
-            hand_over,
-            (ctx.context.engine().home(), &pinned_by),
-            before_nav_arg,
+        opened = tiers.open_light(
+            goodfetch_fetch_tier::LightOpen {
+                tier: http,
+                run: ctx.run.browser(),
+                pooled: session.in_browser,
+                request,
+                choice,
+                hand_over,
+                home: ctx.context.engine().home(),
+                pinned_by: &pinned_by,
+                before_navigate: before_nav_arg,
+            },
             ctx.context,
         ) => match opened {
             Ok(opened) => Ok(opened),
@@ -897,28 +900,17 @@ pub(in super::super) async fn open_browser_page(
         has_before_nav.then_some(&before_nav_cb as goodfetch_fetch_tier::BeforeNavigate<'_>);
     tokio::select! {
         biased;
-        opened = async {
-            if before_nav_arg.is_some() {
-                tiers
-                    .browser_with_before_navigation(
-                        hand_over,
-                        session.in_browser,
-                        request,
-                        filter_lists_off,
-                        before_nav_arg,
-                        ctx.context,
-                    )
-                    .await
-            } else if filter_lists_off {
-                tiers
-                    .browser_without_blocking(hand_over, session.in_browser, request, ctx.context)
-                    .await
-            } else {
-                tiers
-                    .browser(hand_over, session.in_browser, request, ctx.context)
-                    .await
-            }
-        } => match opened {
+        opened = tiers.open_browser(
+            hand_over,
+            session.in_browser,
+            request,
+            goodfetch_fetch_tier::BrowserOpenOptions {
+                bypass_cache: false,
+                filter_lists_off,
+                before_navigate: before_nav_arg,
+            },
+            ctx.context,
+        ) => match opened {
             Ok(opened) => Ok(opened),
             Err(error) => {
                 if let Some(answer) = hook_ended.lock().await.take() {

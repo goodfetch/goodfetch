@@ -65,7 +65,7 @@ async fn build_http_tier(
 ) -> Result<HttpTier, goodfetch_fetch_tier::BuiltError> {
     let local =
         run_source(settings, interface).map_err(goodfetch_fetch_tier::BuiltError::Unavailable)?;
-    run.build_http_tier(tiers, context, settings, local).await
+    tiers.built(run.browser(), context, settings, local).await
 }
 
 async fn open_http_tier(
@@ -220,7 +220,7 @@ async fn open_runtime_tier(
     // never loads them for its pages (#2573). A program's handler may read
     // any format of any page.
     if crawl.code_free.as_ref().is_none_or(CodeFree::reads_formats) {
-        launch.run.prepare_served_formats(&launch.tiers);
+        launch.tiers.prepare_served_formats(launch.run.browser());
     }
     // One HTTP tier for the Run, so its hops share connections (#763); the
     // navigation gate fetches robots.txt on it too, from the first

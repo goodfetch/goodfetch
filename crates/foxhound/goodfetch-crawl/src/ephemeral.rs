@@ -465,8 +465,8 @@ pub(crate) async fn build_ephemeral_hand_over(
     operation: &str,
 ) -> Result<EphemeralHandOver, CallError> {
     let run_id = run.identity().id().clone();
-    let http_tier = run
-        .build_http_tier(tiers, context, settings.resolved(), None)
+    let http_tier = tiers
+        .built(run.browser(), context, settings.resolved(), None)
         .await
         .map_err(|error| {
             CallError::protocol(

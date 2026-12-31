@@ -243,7 +243,7 @@ pub(super) async fn forced_wall_test(
 ) -> ForcedWallTest {
     if skip_forced_wall_test(settings, run.is_replaying()) {
         ForcedWallTest::Off
-    } else if run.browser_available(tiers, context).await {
+    } else if tiers.browser_available(run.browser(), context).await {
         ForcedWallTest::Probe
     } else {
         ForcedWallTest::NoBrowser

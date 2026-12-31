@@ -23,7 +23,6 @@
 //! before it reopens (ADR 0104's note of #2912).
 
 use std::future::Future;
-use std::sync::Arc;
 
 use goodfetch_engine::ResumePurpose;
 use goodfetch_engine::run::{
@@ -31,8 +30,7 @@ use goodfetch_engine::run::{
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
-use goodfetch_engine::runs::{Resumed, RunError, RunParts};
-use goodfetch_engine::settings::RunSettings;
+use goodfetch_engine::runs::{Resumed, RunError};
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::catalog::Operation;
@@ -48,54 +46,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::redeclare::{BoundDelivery, PendingDelivery, Redeclared};
+use crate::redeclare::PendingDelivery;
 use crate::run_state::{Asking, StateError};
-use crate::serving::{Crawls, LiveCrawl};
+use crate::runtime::CrawlRuntime;
+use crate::serving::LiveCrawl;
 use crate::work_items::{self, Changed};
-
-type ResumedCrawlSpawner =
-    Arc<dyn Fn(RunParts, CallContext, RunSettings, Option<BoundDelivery>) + Send + Sync>;
-
-/// Narrow runtime handle passed from `start` into `retry` and `batch` so both
-/// reopen and spawn resumed crawls without importing `crate::start` (ADR 0126).
-#[derive(Clone)]
-pub(crate) struct RetryRuntime {
-    crawls: Crawls,
-    redeclared: Redeclared,
-    spawn_resumed_crawl: ResumedCrawlSpawner,
-}
-
-impl RetryRuntime {
-    pub(crate) fn new(
-        crawls: Crawls,
-        redeclared: Redeclared,
-        spawn_resumed_crawl: ResumedCrawlSpawner,
-    ) -> Self {
-        Self {
-            crawls,
-            redeclared,
-            spawn_resumed_crawl,
-        }
-    }
-
-    pub(crate) fn crawls(&self) -> &Crawls {
-        &self.crawls
-    }
-
-    pub(crate) fn redeclared(&self) -> &Redeclared {
-        &self.redeclared
-    }
-
-    pub(crate) fn spawn_resumed_crawl(
-        &self,
-        run: RunParts,
-        context: CallContext,
-        settings: RunSettings,
-        bound: Option<BoundDelivery>,
-    ) {
-        (self.spawn_resumed_crawl)(run, context, settings, bound);
-    }
-}
 
 /// Common routing and ownership context shared by `run.retry_failed` and
 /// `batch.retry`.
@@ -103,7 +58,7 @@ pub(crate) struct RetryContext<'a> {
     pub(crate) operation: &'static Operation,
     pub(crate) run_id: RunId,
     pub(crate) context: CallContext,
-    pub(crate) runtime: &'a RetryRuntime,
+    pub(crate) runtime: &'a CrawlRuntime,
 }
 
 /// Operation-specific hooks executed by [`retry_or_reopen`].
@@ -116,7 +71,7 @@ pub(crate) struct RetrySteps<Live, Authorize, PlanCheck, Readmit, Empty> {
 }
 
 /// The handler of `run.retry_failed` on `runtime`.
-pub(crate) fn handler(runtime: RetryRuntime) -> Handler {
+pub(crate) fn handler(runtime: CrawlRuntime) -> Handler {
     Handler::new(&RUN_RETRY_FAILED, move |params, context| {
         retry_failed(params, context, runtime.clone())
     })
@@ -227,7 +182,7 @@ where
 async fn retry_failed(
     params: RunRetryFailedParams,
     context: CallContext,
-    runtime: RetryRuntime,
+    runtime: CrawlRuntime,
 ) -> Result<RetriedFailed, CallError> {
     let run_id = params.run_id.clone();
     let blocked = params.blocked;
@@ -288,7 +243,7 @@ async fn reopen_with_readmit<T, F, Fut>(
     settings: Map<String, Value>,
     project: Option<ProjectSettings>,
     context: CallContext,
-    runtime: &RetryRuntime,
+    runtime: &CrawlRuntime,
     readmit_fn: F,
 ) -> Result<Option<T>, CallError>
 where

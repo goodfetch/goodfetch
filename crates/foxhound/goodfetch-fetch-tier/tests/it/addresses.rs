@@ -26,7 +26,7 @@ use std::time::Duration;
 use goodfetch_engine::dns::{HostMapping, ResolverConfiguration};
 use goodfetch_engine::egress::Policy;
 use goodfetch_fetch_tier::{
-    AddressCheck, CapturedCall, Hop, HttpProfile, LocalSource, Reqwest, Reuse, Transport,
+    AddressCheck, CapturedCall, Hop, HttpProfile, HyperTransport, LocalSource, Reuse, Transport,
     TransportConfig, TransportFailure, Wreq, infer_plan,
 };
 use goodfetch_protocol::egress::EgressRule;
@@ -125,7 +125,7 @@ fn transport(
 fn built_with_check(stack: Stack, config: TransportConfig) -> (Box<dyn Transport>, AddressCheck) {
     match stack {
         Stack::Reqwest => {
-            let transport = Reqwest::new(config).unwrap();
+            let transport = HyperTransport::new(config).unwrap();
             let check = transport.address_check();
             (Box::new(transport), check)
         }

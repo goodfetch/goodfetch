@@ -26,7 +26,7 @@ use super::{
     FeedRowInput, FeedRowSource, FeedStageRequest, FeedStagingConfig, FeedStagingTarget,
     build_feed_records, is_feed_content_type, referenced_feed_datasets, stage_feed_rows,
 };
-use crate::start::CrawlRuntime;
+use crate::CrawlRuntime;
 use crate::start::tests::{Reply, crawl_on, dependencies, records, run_file};
 
 fn resolved_with(raw: &Value) -> goodfetch_engine::settings::Resolved {

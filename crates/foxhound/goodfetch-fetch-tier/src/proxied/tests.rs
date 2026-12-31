@@ -55,7 +55,7 @@ use url::Url;
 use super::SessionProxies;
 use crate::driver::{FetchBounds, Hop, Reuse, Sending, Sent, Transport, fetch};
 use crate::headers::Headers;
-use crate::transports::{Reqwest, TransportConfig};
+use crate::transports::{HyperTransport, TransportConfig};
 
 const CAPTURE_RUN: Operation = Operation {
     name: "test.capture_proxied_run",
@@ -76,7 +76,7 @@ const CAPTURE_RUN: Operation = Operation {
 
 /// Wraps a direct transport and counts every hop sent through `self.direct`.
 struct CountingDirect {
-    inner: Reqwest,
+    inner: HyperTransport,
     calls: AtomicUsize,
     urls: std::sync::Mutex<Vec<String>>,
 }
@@ -84,7 +84,7 @@ struct CountingDirect {
 impl CountingDirect {
     fn new(config: TransportConfig) -> Arc<Self> {
         Arc::new(Self {
-            inner: Reqwest::new(config).expect("valid direct reqwest transport"),
+            inner: HyperTransport::new(config).expect("valid direct hyper transport"),
             calls: AtomicUsize::new(0),
             urls: std::sync::Mutex::new(Vec::new()),
         })

@@ -510,7 +510,7 @@ mod resend_matrix {
     /// - proxied resend charges `PROXY_BYTES` > 0 under its proxy kind,
     /// - `REQUESTS` == 0 (never charges a second request),
     /// - `E3` covered charge does 0 ledger SQL statements (`Row::ChargeStatements`),
-    /// - direct (unproxied) `Reqwest` and `Wreq` return `None` from `resend_charging`
+    /// - direct (unproxied) `HyperTransport` and `Wreq` return `None` from `resend_charging`
     ///   so direct resends charge 0 `PROXY_BYTES`,
     /// - wrapped `Body::protocol()` (`"h2"`) and `Body::abort()` survive `Teed` and
     ///   `TappedBody` on `421` resends,
@@ -553,7 +553,7 @@ mod resend_matrix {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
         use crate::cookies::{Jar, WithJar};
-        use crate::transports::{Reqwest, TransportConfig, Wreq};
+        use crate::transports::{HyperTransport, TransportConfig, Wreq};
         use crate::warc::{WarcCapture, wrap as wrap_warc};
         use crate::{HttpProfile, cached_transport};
 
@@ -605,7 +605,7 @@ mod resend_matrix {
             let clock = run.identity.clock();
             let work = context.runs().counted_work();
 
-            // Direct Reqwest and Wreq without proxy must return None from resend_charging
+            // Direct HyperTransport and Wreq without proxy must return None from resend_charging
             // even when `.with_resend_charging(...)` is attached.
             let cfg = TransportConfig {
                 trust: Trust::default_roots(),
@@ -619,7 +619,7 @@ mod resend_matrix {
                 local: None,
                 delays: goodfetch_engine::happy_eyeballs::Delays::default(),
             };
-            let direct_reqwest = Reqwest::new(cfg.clone())
+            let direct_hyper = HyperTransport::new(cfg.clone())
                 .unwrap()
                 .with_resend_charging(run.charging.clone(), None);
             let direct_wreq = Wreq::new(cfg, HttpProfile::default())
@@ -627,8 +627,8 @@ mod resend_matrix {
                 .with_resend_charging(run.charging.clone(), None);
             let target_url = Url::parse("https://site.test/item").unwrap();
             assert!(
-                direct_reqwest.resend_charging(&target_url).is_none(),
-                "direct Reqwest must never expose PROXY_BYTES resend charging"
+                direct_hyper.resend_charging(&target_url).is_none(),
+                "direct HyperTransport must never expose PROXY_BYTES resend charging"
             );
             assert!(
                 direct_wreq.resend_charging(&target_url).is_none(),

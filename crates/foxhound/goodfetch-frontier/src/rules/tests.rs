@@ -9,7 +9,7 @@
 
 use rstest::rstest;
 
-use super::pattern;
+use super::evidence::pattern;
 
 #[rstest]
 #[case::numbers("/calendar/2026/10", "/calendar/{number}/{number}")]

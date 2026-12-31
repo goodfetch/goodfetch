@@ -472,6 +472,15 @@ fn ladder_orders_cheapest_first_narrows_and_spends_nothing_when_unconfigured() {
 /// Covers: story:8-241
 #[test]
 fn escalation_decides_from_typed_variants_never_failure_text() {
+    // Public escalation entry points accept only typed enums/records, never
+    // failure text strings.
+    let _: fn(&BlockCause, &Met) -> Action = on_block;
+    let _: fn(
+        State,
+        Event,
+        TierPosition,
+    ) -> Result<Transition, super::InvalidEscalationTransition> = apply;
+
     let ladder = Ladder::from_kinds(vec![ProxyKind::Datacenter, ProxyKind::Isp]);
     let position = ladder.position(ProxyTier::Datacenter);
     assert_eq!(
@@ -486,9 +495,35 @@ fn escalation_decides_from_typed_variants_never_failure_text() {
         Action::Sample
     );
     assert_eq!(
-        on_block(&BlockCause::RateLimit, &on(FetchTier::Http, false)),
-        Action::Blocked
+        on_block(&BlockCause::Challenge, &on(FetchTier::Http, false)),
+        Action::MoveToBrowser
     );
+
+    // Unknown causes carrying text that mimics known causes or raw HTTP
+    // failure messages never trigger sampling or browser escalation: matching
+    // is strictly on typed `BlockCause` variants, never string content.
+    for raw_text in [
+        "ip_block",
+        "challenge",
+        "captcha",
+        "rate_limit",
+        "429 Too Many Requests",
+        "Cloudflare challenge detected",
+    ] {
+        let unknown = BlockCause::Unknown(
+            serde_json::from_str(&serde_json::to_string(raw_text).unwrap()).unwrap(),
+        );
+        assert_eq!(
+            on_block(&unknown, &by_transport(FetchTier::Http, false)),
+            Action::Blocked,
+            "unknown cause `{raw_text}` must not match by text on transport"
+        );
+        assert_eq!(
+            on_block(&unknown, &on(FetchTier::Http, false)),
+            Action::Blocked,
+            "unknown cause `{raw_text}` must not match by text on HTTP tier"
+        );
+    }
 }
 
 fn arb_proxy_tier() -> impl Strategy<Value = ProxyTier> {

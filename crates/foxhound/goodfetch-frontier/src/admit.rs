@@ -54,13 +54,12 @@ use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod, NotAddedReaso
 use rusqlite::Connection;
 use url::Url;
 
-use crate::bounds::count_admitted;
-use crate::identity::{Declared, Fixed, Seen, seen, visit_all};
-use crate::invariants::{BoundsCheck, Invariants};
+use crate::bounds::{count_admitted, count_refused};
+use crate::identity::{Declared, Fixed, Seen, visit_all};
+use crate::invariants::{BoundsCheck, Invariants, Verdict};
 use crate::rules;
 use crate::scope::{Asked, Narrowing};
 use crate::staged::Admitting;
-use crate::unwritten::UnwrittenVisits;
 use crate::url::{parse, parse_link};
 
 /// What the Frontier is asked to admit.
@@ -684,75 +683,76 @@ fn admit_measured(
         shape,
     } = measured;
     let answered = (given, url);
-    if let Some(asked) = asked
-        && !invariants.reached(connection, url, asked, admitting.earlier())?
-    {
-        return Ok(AdmittedWithProof::without_proof(not_added(
-            admitting,
-            answered,
-            NotAddedReason::OutOfScope,
-            None,
-        )));
-    }
     // Held from the keying through the visit, so no reader's chain takes
     // the identity between them (#2168).
-    let mut holding = invariants.unwritten().map(UnwrittenVisits::lock);
-    let identities = invariants.key_identities(connection, fixed, admitting, holding.as_mut())?;
-    let hit = match seen(
+    let mut holding = None;
+    let (budget, identities) = match invariants.evaluate_verdict(
         connection,
-        &identities,
-        admitting.staged_visits(),
-        holding.as_ref(),
-    )? {
-        Seen::New => None,
-        Seen::Visited(visitor) => Some(DuplicateHit::Visited(visitor)),
-        Seen::Merged {
-            rules,
-            crawl_request,
-        } => Some(DuplicateHit::Merged {
-            rules,
-            crawl_request,
-        }),
-    };
-    if let Some(hit) = hit {
-        return finish_duplicate(
-            connection,
-            invariants,
-            SeenContext {
-                answered,
-                fixed_plain: fixed.plain(),
-                capture_proof,
-            },
-            identities,
-            hit,
-            admitting,
-        );
-    }
-    if let Some(reason) =
-        invariants.rule_refuses(connection, fixed, url.as_str(), holding.as_ref())?
-    {
-        admitting.leaves();
-        return Ok(AdmittedWithProof::without_proof(not_added(
-            admitting, answered, reason, None,
-        )));
-    }
-    let budget = match invariants.check_bounds(
-        connection,
+        url,
+        asked.as_ref(),
+        fixed,
         BoundsCheck {
             depth: entering.depth.into(),
             budget_at: *budget,
             shape: shape.as_ref(),
         },
-        admitting,
-        holding.as_mut(),
+        Some(admitting),
+        &mut holding,
     )? {
-        Ok(budget) => budget,
-        Err(reason) => {
+        Verdict::OutOfScope => {
+            return Ok(AdmittedWithProof::without_proof(not_added(
+                admitting,
+                answered,
+                NotAddedReason::OutOfScope,
+                None,
+            )));
+        }
+        Verdict::Duplicate { identities, seen } => {
+            let hit = match seen {
+                Seen::Visited(visitor) => DuplicateHit::Visited(visitor),
+                Seen::Merged {
+                    rules,
+                    crawl_request,
+                } => DuplicateHit::Merged {
+                    rules,
+                    crawl_request,
+                },
+                Seen::New => unreachable!("Duplicate verdict always carries a non-New Seen"),
+            };
+            return finish_duplicate(
+                connection,
+                invariants,
+                SeenContext {
+                    answered,
+                    fixed_plain: fixed.plain(),
+                    capture_proof,
+                },
+                identities,
+                hit,
+                admitting,
+            );
+        }
+        Verdict::RuleRefused { reason, rule } => {
+            rules::merged(
+                connection,
+                rule,
+                url.as_str(),
+                None,
+                invariants.merged_kept(),
+            )?;
             admitting.leaves();
             return Ok(AdmittedWithProof::without_proof(not_added(
                 admitting, answered, reason, None,
             )));
         }
+        Verdict::BoundsRefused { reason, budget } => {
+            count_refused(connection, &reason, budget)?;
+            admitting.leaves();
+            return Ok(AdmittedWithProof::without_proof(not_added(
+                admitting, answered, reason, None,
+            )));
+        }
+        Verdict::Eligible { budget, identities } => (budget, identities),
     };
     let id = add(url)?;
     count_admitted(connection, budget)?;

@@ -35,6 +35,7 @@ use self::scrub::{
     scrub_text_cell, scrub_utf8_document,
 };
 use crate::open::open_dataset;
+use crate::records::RecordDeleter;
 
 /// The handler of `dataset.erase`.
 pub(crate) fn handler() -> Handler {
@@ -238,7 +239,6 @@ fn erase_database(
     criteria: &MatchCriteria,
     value_needles: &mut BTreeSet<String>,
 ) -> rusqlite::Result<DbErased> {
-    let has_search = has_table(connection, "record_search")?;
     let mut records = 0_u64;
     if has_table(connection, "records")? {
         let matched: Vec<(String, i64)> = {
@@ -263,32 +263,7 @@ fn erase_database(
             matched
         };
         if !matched.is_empty() {
-            crate::sequences::preserve_record_sequences(
-                connection,
-                matched.iter().map(|(d, _)| d.as_str()),
-            )?;
-            if has_search {
-                connection
-                    .prepare_cached(
-                        "INSERT INTO record_search(record_search, rank) VALUES ('secure-delete', 1)",
-                    )?
-                    .execute([])?;
-            }
-            let mut delete_record = connection
-                .prepare_cached("DELETE FROM records WHERE dataset = ?1 AND number = ?2")?;
-            let mut delete_search = if has_search {
-                Some(connection.prepare_cached(
-                    "DELETE FROM record_search WHERE dataset = ?1 AND number = ?2",
-                )?)
-            } else {
-                None
-            };
-            for (dataset, number) in matched {
-                if let Some(delete_search) = &mut delete_search {
-                    delete_search.execute((&dataset, number))?;
-                }
-                records += count(delete_record.execute((&dataset, number))?);
-            }
+            records = RecordDeleter::new(connection)?.delete_numbers(&matched)?;
         }
     }
 
@@ -763,23 +738,12 @@ fn scrub_dir_recursive(
 /// The index's `secure-delete` option, which persists in the run file,
 /// has its deleted rows' tokens removed rather than marked.
 fn erase_records(connection: &Connection, dataset: &str) -> rusqlite::Result<(u64, u64)> {
-    crate::sequences::preserve_record_sequence(connection, dataset)?;
+    let records = RecordDeleter::new(connection)?.delete_dataset(dataset)?;
     crate::sequences::preserve_rejected_sequence(connection, dataset)?;
-    connection
-        .prepare_cached(
-            "INSERT INTO record_search(record_search, rank) VALUES ('secure-delete', 1)",
-        )?
-        .execute([])?;
-    connection
-        .prepare_cached("DELETE FROM record_search WHERE dataset = ?1")?
-        .execute([dataset])?;
-    let records = connection
-        .prepare_cached("DELETE FROM records WHERE dataset = ?1")?
-        .execute([dataset])?;
     let rejected = connection
         .prepare_cached("DELETE FROM rejected_records WHERE dataset = ?1")?
         .execute([dataset])?;
-    Ok((count(records), count(rejected)))
+    Ok((records, count(rejected)))
 }
 
 /// A count of rows SQLite answers, which fits.

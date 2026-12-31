@@ -70,7 +70,7 @@ pub use identity::{
 pub use invariants::Invariants;
 pub use learn::{
     EndMerged, Ended, PageSeen, Redirect, completeness_reasons as learned_completeness_reasons,
-    learn, learn_redirect,
+    learn, learn_redirect, learn_redirect_with_cap, learn_with_cap,
 };
 pub use politeness::{
     CrawlDelays, Pace, TABLES as POLITENESS_TABLES, crawl_delay_read, domain_rule, last_start,

@@ -129,6 +129,27 @@ impl Fixed {
         Ok(self.learned(&merged).map(|learned| (learned, rules)))
     }
 
+    /// Resolves this request's learned identity using `holding`'s in-memory
+    /// learned rules when available (counting a state read on fallback), or
+    /// returns `None` without touching SQLite when `learning` is false.
+    fn resolve_learned(
+        &self,
+        connection: &Connection,
+        learning: bool,
+        holding: Option<&Holding<'_>>,
+    ) -> rusqlite::Result<Option<(String, Vec<i64>)>> {
+        if !learning {
+            return Ok(None);
+        }
+        let held = holding.and_then(Holding::rules);
+        if held.is_none()
+            && let Some(holding) = holding
+        {
+            holding.reads_state();
+        }
+        self.learned_of(connection, held)
+    }
+
     /// The identities of this request under the learned rules of the run file
     /// `connection` holds, or `holding`'s memory, when `learning` is true;
     /// otherwise its fixed identity alone, reading nothing.
@@ -142,23 +163,11 @@ impl Fixed {
         learning: bool,
         holding: Option<&Holding<'_>>,
     ) -> rusqlite::Result<Identities<'a>> {
-        if !learning {
-            return Ok(Identities {
-                plain: Cow::Borrowed(&self.plain),
-                learned: None,
-                learning: false,
-            });
-        }
-        let held = holding.and_then(Holding::rules);
-        if held.is_none()
-            && let Some(holding) = holding
-        {
-            holding.reads_state();
-        }
+        let learned = self.resolve_learned(connection, learning, holding)?;
         Ok(Identities {
             plain: Cow::Borrowed(&self.plain),
-            learned: self.learned_of(connection, held)?,
-            learning: true,
+            learned,
+            learning,
         })
     }
 }
@@ -310,12 +319,15 @@ fn visit(connection: &Connection, identity: &str, crawl_request: &str) -> rusqli
 }
 
 /// The identities of a redirect chain's end at `url`, sent with `method`
-/// and `body`.
+/// and `body`, reading held learned rules from `holding` when present and
+/// skipping learned-rule lookups when `learning` is false.
 fn reached_identities(
     connection: &Connection,
     url: &Url,
     method: &HttpMethod,
     body: Option<&[u8]>,
+    learning: bool,
+    holding: Option<&Holding<'_>>,
 ) -> rusqlite::Result<Identities<'static>> {
     let fixed = Fixed::of(
         url,
@@ -326,11 +338,11 @@ fn reached_identities(
             keeps_fragment: false,
         },
     );
-    let learned = fixed.learned_of(connection, None)?;
+    let learned = fixed.resolve_learned(connection, learning, holding)?;
     Ok(Identities {
         plain: Cow::Owned(fixed.plain),
         learned,
-        learning: true,
+        learning,
     })
 }
 
@@ -512,15 +524,25 @@ impl<'a> VisitedStore<'a> {
         policy: &Policy,
         crawl_request: &str,
         hop: HopRequest<'_>,
+        learning: bool,
     ) -> rusqlite::Result<Hop> {
         let HopRequest { url, method, body } = hop;
-        let holding = self.unwritten.map(UnwrittenVisits::lock);
+        // Check scope/policy before locking `self.unwritten` because
+        // `Scope::reached` locks `self.unwritten` internally.
         match self.rewrite(scope, policy, url)? {
             Some(SkipReason::OutOfScope) => return Ok(Hop::OutOfScope),
             Some(_) => return Ok(Hop::DomainPolicy),
             None => {}
         }
-        let reached = reached_identities(self.connection, url, method, body)?;
+        let holding = self.unwritten.map(UnwrittenVisits::lock);
+        let reached = reached_identities(
+            self.connection,
+            url,
+            method,
+            body,
+            learning,
+            holding.as_ref(),
+        )?;
         let found = seen(self.connection, &reached, None, holding.as_ref())?;
         Ok(reached_hop(duplicate(&found, crawl_request)))
     }
@@ -540,7 +562,9 @@ impl<'a> VisitedStore<'a> {
         policy: &Policy,
         url: &Url,
     ) -> rusqlite::Result<Option<SkipReason>> {
-        if !scope.admits(self.connection, url, Narrowing::none())? {
+        if !scope.lets_through(url, Narrowing::none())
+            || !scope.reached(self.connection, url, &scope.asks(url), None, self.unwritten)?
+        {
             return Ok(Some(SkipReason::OutOfScope));
         }
         Ok(judge_url(url, RequestKind::Fetch, policy)
@@ -563,7 +587,8 @@ impl<'a> VisitedStore<'a> {
     pub fn admit_reached(&self, crawl_request: &str, hop: HopRequest<'_>) -> rusqlite::Result<Hop> {
         let HopRequest { url, method, body } = hop;
         let mut holding = self.unwritten.map(UnwrittenVisits::lock);
-        let reached = reached_identities(self.connection, url, method, body)?;
+        let reached =
+            reached_identities(self.connection, url, method, body, true, holding.as_ref())?;
         let found = seen(self.connection, &reached, None, holding.as_ref())?;
         if duplicate(&found, crawl_request) {
             return Ok(Hop::Duplicate);
@@ -592,7 +617,7 @@ impl<'a> VisitedStore<'a> {
     ) -> rusqlite::Result<Reached> {
         let HopRequest { url, method, body } = hop;
         let mut holding = unwritten.lock();
-        let reached = reached_identities(self.connection, url, method, body)?;
+        let reached = reached_identities(self.connection, url, method, body, true, Some(&holding))?;
         if duplicate(
             &seen(self.connection, &reached, None, Some(&holding))?,
             crawl_request,
@@ -647,10 +672,11 @@ pub(crate) fn admit_hop(
     policy: &Policy,
     crawl_request: &str,
     hop: HopRequest<'_>,
+    learning: bool,
 ) -> rusqlite::Result<Hop> {
     VisitedStore::new(connection)
         .with_unwritten(unwritten)
-        .redirect_hop(scope, policy, crawl_request, hop)
+        .redirect_hop(scope, policy, crawl_request, hop, learning)
 }
 
 #[cfg(test)]

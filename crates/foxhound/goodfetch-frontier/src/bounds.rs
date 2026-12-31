@@ -49,15 +49,9 @@ use rusqlite::{Connection, OptionalExtension as _};
 use url::{Position, Url};
 
 use crate::identity::{Identities, Seen, seen};
+use crate::scope::compile_link_pattern;
 use crate::staged::{Admitting, Staged};
 use crate::unwritten::{Counts, Holding};
-
-fn compile_pattern(pattern: &LinkPattern) -> Result<UrlPattern, UnsupportedPattern> {
-    match pattern {
-        LinkPattern::Glob(glob) => UrlPattern::glob(glob),
-        LinkPattern::Matcher(matcher) => UrlPattern::from_matcher(matcher),
-    }
-}
 
 /// The bounds' values and `frontier.learning`, one row, and the path
 /// budgets, in order; the count
@@ -173,7 +167,7 @@ impl Bounds {
     /// `pattern_unsupported`.
     pub fn check(&self) -> Result<(), UnsupportedPattern> {
         for budget in &self.path_budgets {
-            compile_pattern(&budget.pattern)?;
+            compile_link_pattern(&budget.pattern)?;
         }
         Ok(())
     }
@@ -189,7 +183,7 @@ impl Bounds {
             .iter()
             .map(|budget| {
                 Ok(CompiledBudget {
-                    pattern: compile_pattern(&budget.pattern)?,
+                    pattern: compile_link_pattern(&budget.pattern)?,
                     storage_key: budget.pattern.storage_key(),
                     max_requests: budget.max_requests,
                 })
@@ -338,45 +332,6 @@ impl Bounds {
         Ok(None)
     }
 
-    /// Read-only bound check against live `connection` and optional unwritten
-    /// `holding` counts (never mutates `holding` or SQLite; spec #4753, #4822).
-    pub(crate) fn past_readonly(
-        &self,
-        connection: &Connection,
-        depth: u64,
-        budget: Option<&CompiledBudget>,
-        mut holding: Option<&mut Holding<'_>>,
-    ) -> rusqlite::Result<Option<NotAddedReason>> {
-        if self.max_depth.is_some_and(|max| depth > max) {
-            return Ok(Some(NotAddedReason::MaxDepth));
-        }
-        if let Some(max) = self.max_requests {
-            let db_admitted = admitted(connection)?;
-            let held_admitted = match holding.as_deref_mut() {
-                Some(holding) => holding
-                    .counts(false, || counts(connection))?
-                    .map_or(0, Counts::admitted),
-                None => 0,
-            };
-            if db_admitted.max(held_admitted) >= max {
-                return Ok(Some(NotAddedReason::MaxRequests));
-            }
-        }
-        if let Some(budget) = budget {
-            let db_path = path_admitted(connection, &budget.storage_key)?;
-            let held_path = match holding {
-                Some(holding) => holding
-                    .counts(false, || counts(connection))?
-                    .map_or(0, |counts| counts.path_admitted(&budget.storage_key)),
-                None => 0,
-            };
-            if db_path.max(held_path) >= budget.max_requests {
-                return Ok(Some(NotAddedReason::PathBudget));
-            }
-        }
-        Ok(None)
-    }
-
     /// Which cap on its shape `url` is past, if any.
     pub(crate) fn shape_refuses(&self, url: &Url) -> Option<NotAddedReason> {
         let length = url[..Position::AfterQuery].chars().count();
@@ -435,9 +390,18 @@ fn repeats_more_than(segments: &[&str], max: u64) -> bool {
     })
 }
 
+/// Whether [`SoFar`] reads counts for a live admission (with staged counts) or
+/// a read-only `crawl.map` probe (comparing live SQLite and unwritten memory).
+pub(crate) enum CountSource<'h> {
+    /// A live admission with staged counts.
+    Admitting(&'h mut Admitting),
+    /// A read-only probe that writes nothing.
+    ReadOnly,
+}
+
 /// The requests counted so far against `crawl.max_requests` and the path
 /// budgets, read for one admission on `connection` against what
-/// `admitting` adds to the run file: from the Frontier's memory once
+/// `source` adds to the run file: from the Frontier's memory once
 /// `holding` holds the counts, with what an attempt's staged admissions
 /// counted, its earlier calls' and this one's, which memory never holds;
 /// else from the run file, which holds this call's own, with its earlier
@@ -447,8 +411,8 @@ pub(crate) struct SoFar<'h, 'a> {
     pub(crate) connection: &'h Connection,
     /// The Frontier's memory, held for the admission, at a batching level.
     pub(crate) holding: Option<&'h mut Holding<'a>>,
-    /// What the admission adds to the run file.
-    pub(crate) admitting: &'h mut Admitting,
+    /// Whether this check is for a live admission or a read-only probe.
+    pub(crate) source: CountSource<'h>,
     /// Whether the Run learns (`frontier.learning`).
     pub(crate) learning: bool,
 }
@@ -480,9 +444,12 @@ impl SoFar<'_, '_> {
         let Self {
             connection,
             holding,
-            admitting,
+            source,
             learning,
         } = self;
+        let CountSource::Admitting(admitting) = source else {
+            return Ok(None);
+        };
         admitting.overtaken(|plain, learned| {
             let identities = Identities::staged(plain, learned, *learning);
             let seen = seen(connection, &identities, None, holding.as_deref())?;
@@ -492,32 +459,59 @@ impl SoFar<'_, '_> {
 
     /// The requests admitted.
     fn admitted(&mut self) -> rusqlite::Result<u64> {
-        if let Some(holding) = &mut self.holding {
-            if let Some(counts) =
-                holding.counts(self.admitting.writes(), || counts(self.connection))?
-            {
-                return Ok(counts.admitted() + self.admitting.staged_admitted());
+        match &self.source {
+            CountSource::Admitting(admitting) => {
+                if let Some(holding) = &mut self.holding {
+                    if let Some(counts) =
+                        holding.counts(admitting.writes(), || counts(self.connection))?
+                    {
+                        return Ok(counts.admitted() + admitting.staged_admitted());
+                    }
+                    holding.reads_state();
+                }
+                Ok(admitted(self.connection)? + admitting.earlier().map_or(0, Staged::admitted))
             }
-            holding.reads_state();
+            CountSource::ReadOnly => {
+                let db = admitted(self.connection)?;
+                let held = match self.holding.as_deref_mut() {
+                    Some(holding) => holding
+                        .counts(false, || counts(self.connection))?
+                        .map_or(0, Counts::admitted),
+                    None => 0,
+                };
+                Ok(db.max(held))
+            }
         }
-        Ok(admitted(self.connection)? + self.admitting.earlier().map_or(0, Staged::admitted))
     }
 
     /// The requests the path budget of `pattern` admitted.
     fn path_admitted(&mut self, pattern: &str) -> rusqlite::Result<u64> {
-        if let Some(holding) = &mut self.holding {
-            if let Some(counts) =
-                holding.counts(self.admitting.writes(), || counts(self.connection))?
-            {
-                return Ok(counts.path_admitted(pattern) + self.admitting.staged_budget(pattern));
+        match &self.source {
+            CountSource::Admitting(admitting) => {
+                if let Some(holding) = &mut self.holding {
+                    if let Some(counts) =
+                        holding.counts(admitting.writes(), || counts(self.connection))?
+                    {
+                        return Ok(counts.path_admitted(pattern) + admitting.staged_budget(pattern));
+                    }
+                    holding.reads_state();
+                }
+                Ok(path_admitted(self.connection, pattern)?
+                    + admitting
+                        .earlier()
+                        .map_or(0, |staged| staged.budget(pattern)))
             }
-            holding.reads_state();
+            CountSource::ReadOnly => {
+                let db = path_admitted(self.connection, pattern)?;
+                let held = match self.holding.as_deref_mut() {
+                    Some(holding) => holding
+                        .counts(false, || counts(self.connection))?
+                        .map_or(0, |counts| counts.path_admitted(pattern)),
+                    None => 0,
+                };
+                Ok(db.max(held))
+            }
         }
-        Ok(path_admitted(self.connection, pattern)?
-            + self
-                .admitting
-                .earlier()
-                .map_or(0, |staged| staged.budget(pattern)))
     }
 }
 

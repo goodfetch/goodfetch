@@ -41,8 +41,9 @@ use crate::admit::Candidate;
 use crate::invariants::Invariants;
 use crate::revisit::{ONE_WEEK_MS, i64_to_u64, u64_to_i64};
 use crate::sitemap::{
-    MAX_BYTES, MAX_ENTRIES, ReadOptions, Refusal, SitemapDate, Unreadable, admit_source_entry,
-    days_from_civil, decode_body, grouped, parse_w3c_datetime, reason_name,
+    EntryDateCheck, MAX_BYTES, MAX_ENTRIES, ReadOptions, Refusal, SitemapDate, Unreadable,
+    admit_source_entry, check_entry_date, decode_body, grouped, parse_w3c_datetime, prefix_of,
+    reason_name,
 };
 use crate::staged::Admitting;
 use crate::url::parse as parse_url;
@@ -722,106 +723,33 @@ pub fn parse_feed_date(raw: &str) -> Option<SitemapDate> {
 }
 
 /// Parses an RFC 2822 / RFC 5322 date-time string such as
-/// `Mon, 02 Nov 2026 12:30:00 GMT` or `02 Nov 2026 12:30:00 +0200`.
+/// `Mon, 02 Nov 2026 12:30:00 GMT` or `02 Nov 2026 12:30:00 +0200` using
+/// `jiff`, tolerating missing timezones or non-standard `UTC`/`Z` suffixes
+/// found in RSS feeds and rejecting pre-1970 values.
 fn parse_rfc2822_date(raw: &str) -> Option<SitemapDate> {
-    // Strip optional day-of-week prefix (`Mon, `).
-    let rest = match raw.find(',') {
-        Some(comma) => raw.get(comma + 1..)?.trim(),
-        None => raw,
-    };
-    let mut parts = rest.split_ascii_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month_str = parts.next()?;
-    let month: u32 = match month_str.to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    let year_str = parts.next()?;
-    if !matches!(year_str.len(), 2 | 4) || !year_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let year_raw: i64 = year_str.parse().ok()?;
-    let year = if year_str.len() == 2 {
-        if year_raw <= 49 {
-            2000 + year_raw
+    let parser = jiff::fmt::rfc2822::DateTimeParser::new().relaxed_weekday(true);
+    let ts = parser.parse_timestamp(raw).ok().or_else(|| {
+        let mut tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
+        let last = *tokens.last()?;
+        if last.eq_ignore_ascii_case("UTC") || last.eq_ignore_ascii_case("Z") {
+            *tokens.last_mut()? = "GMT";
+            parser.parse_timestamp(tokens.join(" ")).ok()
+        } else if last.contains(':') {
+            tokens.push("GMT");
+            parser.parse_timestamp(tokens.join(" ")).ok()
         } else {
-            1900 + year_raw
+            None
         }
-    } else {
-        year_raw
-    };
-    if !(1970..=9999).contains(&year) {
-        return None;
-    }
-    let time_str = parts.next()?;
-    let mut time_parts = time_str.split(':');
-    let hour: u32 = time_parts.next()?.parse().ok()?;
-    let minute: u32 = time_parts.next()?.parse().ok()?;
-    let second: u32 = match time_parts.next() {
-        Some(s) => s.parse().ok()?,
-        None => 0,
-    };
-    if hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    let tz_offset_secs: i64 = match parts.next() {
-        None => 0,
-        Some(tz) => parse_rfc2822_tz(tz)?,
-    };
-    let days = days_from_civil(year, month, day)?;
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second.min(59)))?
-        .checked_sub(tz_offset_secs)?;
-    let ms = u64::try_from(secs).ok()?.checked_mul(1_000)?;
+    })?;
+    let ms = u64::try_from(ts.as_millisecond()).ok()?;
     Some(SitemapDate {
         ms,
         date_only: false,
     })
 }
 
-fn parse_rfc2822_tz(tz: &str) -> Option<i64> {
-    let bytes = tz.as_bytes();
-    if bytes.len() == 5 && (bytes[0] == b'+' || bytes[0] == b'-') {
-        let sign: i64 = if bytes[0] == b'+' { 1 } else { -1 };
-        let hours: i64 = tz.get(1..3)?.parse().ok()?;
-        let mins: i64 = tz.get(3..5)?.parse().ok()?;
-        if hours > 23 || mins > 59 {
-            return None;
-        }
-        return Some(sign * (hours * 3_600 + mins * 60));
-    }
-    match tz.to_ascii_uppercase().as_str() {
-        "UTC" | "GMT" | "UT" | "Z" => Some(0),
-        "EDT" => Some(-4 * 3_600),
-        "EST" | "CDT" => Some(-5 * 3_600),
-        "CST" | "MDT" => Some(-6 * 3_600),
-        "MST" | "PDT" => Some(-7 * 3_600),
-        "PST" => Some(-8 * 3_600),
-        _ => None,
-    }
-}
-
 fn no_feed() -> Unreadable {
     Unreadable("it is no syndication feed: its root is not `rss`, `RDF` or `feed`".to_owned())
-}
-
-fn prefix_of(element: &BytesStart<'_>) -> Option<Vec<u8>> {
-    element
-        .name()
-        .prefix()
-        .map(|prefix| prefix.as_ref().to_vec())
 }
 
 fn attr_local(element: &BytesStart<'_>, local: &[u8]) -> Result<Option<String>, Unreadable> {
@@ -1076,20 +1004,16 @@ pub fn read(
     let mut changed = false;
     let mut added: u64 = 0;
     for entry in &document.entries {
-        if let Some(prev) = options.previous_fetched_at
-            && let Some(updated) = entry.updated_at
-            && updated.ms > prev
-        {
-            changed = true;
-        }
-        if let Some((now_ms, max_age_ms)) = options.max_entry_age
-            && let Some(updated) = entry.updated_at
-            && now_ms.saturating_sub(updated.ms) > max_age_ms
-        {
-            *counts
-                .entry(reason_name(&NotAddedReason::MaxEntryAge))
-                .or_insert(0) += 1;
-            continue;
+        match check_entry_date(entry.updated_at, options) {
+            EntryDateCheck::Expired => {
+                *counts
+                    .entry(reason_name(&NotAddedReason::MaxEntryAge))
+                    .or_insert(0) += 1;
+                continue;
+            }
+            EntryDateCheck::Fresh {
+                changed: date_changed,
+            } => changed |= date_changed,
         }
         let answer = admit_source_entry(
             connection,

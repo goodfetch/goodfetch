@@ -8,7 +8,8 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{CachedStatement, Connection};
+use goodfetch_engine::sqlite_store::has_table;
+use rusqlite::{CachedStatement, Connection, ErrorCode};
 
 const NEXT_RECORD_SQL: &str = "INSERT INTO dataset_sequences (dataset, last_record_number, last_rejected_number)
      VALUES (
@@ -71,12 +72,19 @@ const LAST_REJECTED_SQL: &str = "SELECT max(
 const LEGACY_LAST_REJECTED_SQL: &str =
     "SELECT coalesce(max(number), 0) FROM rejected_records WHERE dataset = ?1";
 
-fn is_missing_table(error: &rusqlite::Error, table: &str) -> bool {
-    matches!(
+fn is_missing_table(
+    connection: &Connection,
+    error: &rusqlite::Error,
+    table: &str,
+) -> rusqlite::Result<bool> {
+    if matches!(
         error,
-        rusqlite::Error::SqliteFailure(_, Some(message))
-            if message.contains(&format!("no such table: {table}"))
-    )
+        rusqlite::Error::SqliteFailure(sqlite, _) if sqlite.code == ErrorCode::Unknown
+    ) {
+        Ok(!has_table(connection, table)?)
+    } else {
+        Ok(false)
+    }
 }
 
 /// A prepared monotonic sequence allocator for one commit batch, avoiding
@@ -106,7 +114,7 @@ pub(crate) fn prepare_next_record(
 ) -> rusqlite::Result<SequenceAllocator<'_>> {
     let statement = match connection.prepare_cached(NEXT_RECORD_SQL) {
         Ok(statement) => statement,
-        Err(error) if is_missing_table(&error, "dataset_sequences") => {
+        Err(error) if is_missing_table(connection, &error, "dataset_sequences")? => {
             connection.prepare_cached(LEGACY_NEXT_RECORD_SQL)?
         }
         Err(error) => return Err(error),
@@ -124,7 +132,7 @@ pub(crate) fn prepare_next_rejected(
 ) -> rusqlite::Result<SequenceAllocator<'_>> {
     let statement = match connection.prepare_cached(NEXT_REJECTED_SQL) {
         Ok(statement) => statement,
-        Err(error) if is_missing_table(&error, "dataset_sequences") => {
+        Err(error) if is_missing_table(connection, &error, "dataset_sequences")? => {
             connection.prepare_cached(LEGACY_NEXT_REJECTED_SQL)?
         }
         Err(error) => return Err(error),
@@ -141,16 +149,18 @@ pub(crate) fn prepare_next_rejected(
 pub(crate) fn last_record_number(connection: &Connection, dataset: &str) -> rusqlite::Result<u64> {
     let raw: i64 = match connection.prepare_cached(LAST_RECORD_SQL) {
         Ok(mut stmt) => stmt.query_row([dataset], |row| row.get(0))?,
-        Err(error) if is_missing_table(&error, "dataset_sequences") => {
+        Err(error) if is_missing_table(connection, &error, "dataset_sequences")? => {
             match connection.prepare_cached(LEGACY_LAST_RECORD_SQL) {
                 Ok(mut stmt) => stmt.query_row([dataset], |row| row.get(0))?,
-                Err(error) if is_missing_table(&error, "sink_acknowledgements") => connection
-                    .prepare_cached(FALLBACK_LAST_RECORD_SQL)?
-                    .query_row([dataset], |row| row.get(0))?,
+                Err(error) if is_missing_table(connection, &error, "sink_acknowledgements")? => {
+                    connection
+                        .prepare_cached(FALLBACK_LAST_RECORD_SQL)?
+                        .query_row([dataset], |row| row.get(0))?
+                }
                 Err(error) => return Err(error),
             }
         }
-        Err(error) if is_missing_table(&error, "sink_acknowledgements") => connection
+        Err(error) if is_missing_table(connection, &error, "sink_acknowledgements")? => connection
             .prepare_cached(FALLBACK_LAST_RECORD_SQL)?
             .query_row([dataset], |row| row.get(0))?,
         Err(error) => return Err(error),
@@ -170,7 +180,7 @@ pub(crate) fn last_rejected_number(
 ) -> rusqlite::Result<u64> {
     let raw: i64 = match connection.prepare_cached(LAST_REJECTED_SQL) {
         Ok(mut stmt) => stmt.query_row([dataset], |row| row.get(0))?,
-        Err(error) if is_missing_table(&error, "dataset_sequences") => connection
+        Err(error) if is_missing_table(connection, &error, "dataset_sequences")? => connection
             .prepare_cached(LEGACY_LAST_REJECTED_SQL)?
             .query_row([dataset], |row| row.get(0))?,
         Err(error) => return Err(error),
@@ -200,7 +210,7 @@ pub(crate) fn preserve_record_sequence(
              )",
     ) {
         Ok(statement) => statement,
-        Err(error) if is_missing_table(&error, "dataset_sequences") => return Ok(()),
+        Err(error) if is_missing_table(connection, &error, "dataset_sequences")? => return Ok(()),
         Err(error) => return Err(error),
     };
     statement.execute([dataset])?;
@@ -227,7 +237,7 @@ pub(crate) fn preserve_rejected_sequence(
              )",
     ) {
         Ok(statement) => statement,
-        Err(error) if is_missing_table(&error, "dataset_sequences") => return Ok(()),
+        Err(error) if is_missing_table(connection, &error, "dataset_sequences")? => return Ok(()),
         Err(error) => return Err(error),
     };
     statement.execute([dataset])?;

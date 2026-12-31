@@ -263,6 +263,7 @@ fn a_visit_in_an_uncommitted_batch_makes_a_readers_hop_a_duplicate() {
             method: &get,
             body: None,
         },
+        true,
     )
     .unwrap();
     let beside_memory = hop(&file.reader, &invariants, "2", "http://shop.test/a");

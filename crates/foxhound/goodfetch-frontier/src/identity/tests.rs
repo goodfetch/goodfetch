@@ -219,6 +219,7 @@ fn of_two_chains_reaching_one_key_at_once_the_second_to_arrive_is_a_duplicate() 
                     method: &get,
                     body: None,
                 },
+                true,
             )
             .unwrap()
     };
@@ -305,6 +306,7 @@ fn a_redirect_hop_leaving_the_scope_is_out_of_scope() {
                     method: &get,
                     body: None,
                 },
+                true,
             )
             .unwrap()
     };
@@ -394,6 +396,7 @@ fn a_redirect_hop_the_domain_policy_refuses_is_domain_policy_after_the_scope() {
                     method: &get,
                     body: None,
                 },
+                true,
             )
             .unwrap()
     };
@@ -580,7 +583,7 @@ fn visited_store_is_two_words_and_drives_visited_lifecycle() {
     };
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-a", target_hop)
+            .redirect_hop(&scope, &policy, "req-a", target_hop, true)
             .unwrap(),
         Hop::Follow,
     );
@@ -592,7 +595,7 @@ fn visited_store_is_two_words_and_drives_visited_lifecycle() {
     );
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-b", target_hop)
+            .redirect_hop(&scope, &policy, "req-b", target_hop, true)
             .unwrap(),
         Hop::Duplicate,
     );
@@ -607,7 +610,7 @@ fn visited_store_is_two_words_and_drives_visited_lifecycle() {
     // req-a (last_seen_at = 5_000) survived.
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-b", target_hop)
+            .redirect_hop(&scope, &policy, "req-b", target_hop, true)
             .unwrap(),
         Hop::Duplicate,
     );
@@ -617,7 +620,7 @@ fn visited_store_is_two_words_and_drives_visited_lifecycle() {
     assert_eq!(forgotten_later[0].1, "req-a");
     assert_eq!(
         store
-            .redirect_hop(&scope, &policy, "req-b", target_hop)
+            .redirect_hop(&scope, &policy, "req-b", target_hop, true)
             .unwrap(),
         Hop::Follow,
     );

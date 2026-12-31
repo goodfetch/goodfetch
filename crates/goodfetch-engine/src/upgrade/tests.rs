@@ -4,6 +4,11 @@
 //! lists one. Executables' versions are fabricated: no build carries a
 //! version override (ADR 0059).
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "upgrade tests construct and inspect filesystem fixture trees directly"
+)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

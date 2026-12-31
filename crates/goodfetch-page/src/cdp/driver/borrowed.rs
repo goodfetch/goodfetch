@@ -185,25 +185,7 @@ impl BorrowedBrowser {
         Ok((default_ctx, true))
     }
 
-    /// The starting side of the browser's owner, whose tasks end with it.
-    pub(crate) fn tasks(&self) -> &TaskStarter {
-        &self.owner
-    }
-
-    pub(super) fn has_panicked(&self) -> bool {
-        self.owner.has_panicked()
-    }
-
-    pub(super) fn treat_as_crashed(&self) {
-        self.state.panicked.cancel();
-    }
-
-    pub(super) async fn wait_for_panic(
-        &self,
-        stopping: CancellationToken,
-    ) -> Option<Option<String>> {
-        wait_for_owner_panic(&self.owner, stopping).await
-    }
+    impl_browser_owner_methods!();
 
     /// Closes the engine's connection for single-Session `cdp_url` browsers and
     /// then releases any held cloud-browser provider Politeness Permit

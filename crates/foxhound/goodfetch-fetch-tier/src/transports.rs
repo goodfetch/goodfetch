@@ -381,10 +381,6 @@ pub struct HyperTransport {
     resend: ResendAccounting,
 }
 
-/// Legacy alias for [`HyperTransport`]; external callers outside this crate
-/// (such as `goodfetch-foxhound/tests/it/fetch_backend.rs`) still import it.
-pub type Reqwest = HyperTransport;
-
 impl_resend_accounting_builders!(HyperTransport);
 
 /// The clients of one client-certificate scope: those offering HTTP/2 and

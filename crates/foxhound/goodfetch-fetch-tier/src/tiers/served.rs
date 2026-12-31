@@ -9,7 +9,7 @@
 mod attempts;
 mod browser_state;
 mod replay;
-mod types;
+pub(in crate::tiers) mod types;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -36,8 +36,6 @@ pub use attempts::{AttemptPages, HandOverScope};
 pub(in crate::tiers) use attempts::{BorrowedAttemptKey, EarlyLightPageGuard, OwnOpening};
 use replay::Replaying;
 pub(in crate::tiers) use replay::{CursorNext, ReplayCursor, Replayed};
-#[cfg(test)]
-pub(in crate::tiers) use types::release_options_from_resolved;
 pub(in crate::tiers) use types::{
     BrowserCallParts, BrowserRead, History, LightCall, LightPage, LiveLightSession, NotDocument,
     PageCall, ReplacedBody, ServedPage, light_session_id, page_reuse_enabled, release_options,

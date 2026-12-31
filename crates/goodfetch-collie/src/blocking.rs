@@ -70,6 +70,98 @@ impl Collie {
         self.connection.raw_call(operation)
     }
 
+    // ADR 0099: `xtask sdk-exports` verifies manifest-listed methods via static
+    // AST inspection without expanding `macro_rules!`, so these five inherent
+    // forwarders remain explicit on both `blocking::Collie` and `blocking::Foxhound`.
+    // jscpd:ignore-start
+    /// Leaving the scope or `close()` stops the Run with a Checkpoint.
+    /// `finish()` ends it.
+    ///
+    /// In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK installs
+    /// no signal handler, and a signal the program does not handle ends it as a
+    /// crash would (ADRs 0078, 0093).
+    ///
+    /// Starts a Run its program drives, and answers once it is started. A Run
+    /// ID names the Run for good, and a start under one acts on what the Run
+    /// index holds (ADR 0102): no such Run begins it, `new`; an interrupted
+    /// Run, stopped, failed, or running with no live writer, resumes from its
+    /// committed state at the next run epoch, `resumed`, as `run.resume` does;
+    /// a finished Run is answered as it ended with no handler called, `ended`.
+    /// A Run live with a writer, in this engine or another, fails with
+    /// `run_in_use`; a Run started with other inputs or by another caller with
+    /// `run_conflict` listing each difference; a Run the Run index lists whose
+    /// state is missing or unreadable with `run_state_unavailable`, never
+    /// starting afresh.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// The start of a Run the program drives (`run.start`), which `send()`
+    /// sends.
+    pub fn start(&self) -> Start {
+        self.connection.start()
+    }
+
+    /// Starts a Recipe's run, a Run with no handler in the program, and answers
+    /// once it is started. Its Run ID works as `run.start`'s. With `detached`,
+    /// the Run outlives the program that started it: closing its value frees
+    /// only the value, `run.finish` waits for its end and `run.stop` stops it.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// The start of a Recipe's run, which `send()` sends.
+    pub fn start_recipe(&self, recipe: &str) -> HandlerlessStart {
+        self.connection.start_recipe(recipe)
+    }
+
+    /// Starts a code-free catalog run, a Run with no handler in the program
+    /// whose verbs come from the catalog (ADR 0036): an Extraction of a page by
+    /// a schema, `extract`, an Agent task, `agent`, or a Plan replayed with no
+    /// model call, `plan_replay`; and answers once it is started. Its Run ID
+    /// works as `run.start`'s. With `detached`, the Run outlives the program
+    /// that started it: closing its value frees only the value, `run.finish`
+    /// waits for its end and `run.stop` stops it.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// The start of a code-free catalog run, which `send()` sends.
+    pub fn start_catalog_run(
+        &self,
+        target: goodfetch_protocol::run::CatalogTarget,
+    ) -> HandlerlessStart {
+        self.connection.start_catalog_run(target)
+    }
+
+    /// Shows each setting's effective value, the layer that set it and the
+    /// layer that locked it, from the built-in defaults, the Operator policy,
+    /// user configuration, the project configuration given and the run layer:
+    /// the Connection's own settings with the run values given over them, a
+    /// live Run's as it opened when `run_id` names one, or an open Session's
+    /// over its Run's and Connection's when `session_id` names one; and lists
+    /// the keys only the other Product honours as that Product's.
+    ///
+    /// What the connection runs with, which `send()` asks.
+    pub fn explain_settings(
+        &self,
+    ) -> Query<
+        goodfetch_protocol::settings::SettingsExplanation,
+        goodfetch_protocol::settings::ConfigExplainParams,
+    > {
+        self.connection.explain_settings()
+    }
+
+    /// Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
+    /// Markdown, fields, or per-page/layout views with zero network, browser,
+    /// Run, or persistence.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn convert(
+        &self,
+        params: &goodfetch_protocol::convert::ConvertParams,
+    ) -> Call<goodfetch_protocol::convert::ConvertResult> {
+        self.connection.convert(params)
+    }
+    // jscpd:ignore-end
+
     /// Closes the connection for every clone, as [`crate::Collie::close`]
     /// does, and returns once its linked engine, if any, has stopped.
     ///

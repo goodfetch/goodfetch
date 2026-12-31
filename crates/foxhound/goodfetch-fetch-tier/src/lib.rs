@@ -122,7 +122,7 @@ pub use tiers::{
     TableCounts, WebSubSubscribeError, record_race, record_tier, tier_provenance,
 };
 pub use transports::{
-    AddressCheck, HyperTransport, LocalSource, Reqwest, TransportConfig, TransportUnavailable, Wreq,
+    AddressCheck, HyperTransport, LocalSource, TransportConfig, TransportUnavailable, Wreq,
 };
 pub use untouched::{UntouchedDemand, UntouchedReaders};
 pub use use_signals::UseSignals;

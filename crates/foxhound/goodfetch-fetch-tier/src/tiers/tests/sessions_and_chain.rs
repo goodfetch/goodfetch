@@ -490,7 +490,7 @@ async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
     )
     .unwrap();
     assert_eq!(
-        super::super::served::release_options_from_resolved(&cleared, false),
+        super::super::served::types::release_options_from_resolved(&cleared, false),
         ReleaseOptions {
             reuse: false,
             healthy: false,
@@ -521,7 +521,7 @@ async fn release_options_reads_crawl_browser_settings_from_resolved_run() {
     )
     .unwrap();
     assert_eq!(
-        super::super::served::release_options_from_resolved(&custom_idle, true),
+        super::super::served::types::release_options_from_resolved(&custom_idle, true),
         ReleaseOptions {
             reuse: true,
             healthy: true,

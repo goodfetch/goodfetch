@@ -1860,7 +1860,7 @@ fn run_fetch_suite_in_process(
     use goodfetch_engine::response_limits::Limits;
     use goodfetch_engine::tls::{CertificateExceptions, Trust, read_certificates};
     use goodfetch_fetch_tier::{
-        FetchBounds, Hop, HttpProfile, Reqwest, Transport, TransportConfig, Wreq, fetch,
+        FetchBounds, Hop, HttpProfile, HyperTransport, Transport, TransportConfig, Wreq, fetch,
     };
     use goodfetch_page::ProxyRoute;
     use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
@@ -1920,7 +1920,7 @@ fn run_fetch_suite_in_process(
             let transport: Box<dyn Transport> = if impersonate {
                 Box::new(Wreq::new(config, HttpProfile::default()).unwrap())
             } else {
-                Box::new(Reqwest::new(config).unwrap())
+                Box::new(HyperTransport::new(config).unwrap())
             };
             let hop = Hop::get(url);
             let bounds = FetchBounds {

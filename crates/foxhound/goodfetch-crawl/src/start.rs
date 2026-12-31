@@ -11,8 +11,6 @@ mod validate;
 
 #[cfg(test)]
 pub(crate) mod tests;
-#[cfg(test)]
-use crate::runtime::map_handoff_state_error;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};

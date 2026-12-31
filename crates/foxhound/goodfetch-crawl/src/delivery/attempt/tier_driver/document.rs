@@ -724,10 +724,26 @@ pub(in super::super) async fn document<'t>(
                 parsed_url: Some(&parsed),
             };
             let served: Result<PageId, Unfollowed> = if choice.tier == FetchTier::LightBrowser {
-                run.light_in_memory(tiers, http, serve_request, &requester, choice, &hand_over)
+                tiers
+                    .light_in_memory(
+                        http,
+                        run.browser(),
+                        serve_request,
+                        &requester,
+                        choice,
+                        &hand_over,
+                    )
                     .await
             } else {
-                run.serve(tiers, http, serve_request, &requester, choice, &hand_over)
+                tiers
+                    .serve(
+                        http,
+                        run.browser(),
+                        serve_request,
+                        &requester,
+                        choice,
+                        &hand_over,
+                    )
                     .await
             };
             served

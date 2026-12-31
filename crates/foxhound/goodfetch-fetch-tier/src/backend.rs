@@ -2116,7 +2116,7 @@ mod tests {
 
         use crate::driver::{Hop, Reuse, Sending, Sent, Transport, TransportFailure};
         use crate::proxied::{BackendProxyPermit, SessionProxies};
-        use crate::transports::{Reqwest, TransportConfig};
+        use crate::transports::{HyperTransport, TransportConfig};
 
         static CAPTURE_BACKEND_RUN: Operation = Operation {
             name: "test.capture_backend_run",
@@ -2290,7 +2290,7 @@ mod tests {
             local: None,
             delays: Delays::default(),
         };
-        let addresses = Reqwest::new(config.clone()).unwrap().address_check();
+        let addresses = HyperTransport::new(config.clone()).unwrap().address_check();
         let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Run);
         let fallback = Arc::new(CountingFallback {
             calls: AtomicUsize::new(0),

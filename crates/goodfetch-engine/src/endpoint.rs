@@ -14,9 +14,8 @@
 //! token, a `Host` or an `Origin`, is logged under [`REFUSAL_TARGET`] with
 //! its [`Listener`] and its reason, and recorded in the Audit log as an
 //! endpoint authentication failure, `{listener, reason}`; neither ever
-//! holds a token. Listeners of other areas (the HTTP listener, MCP over
-//! HTTP, the Live view, raw CDP, the peer link) are wrapped with this
-//! module by their own tickets.
+//! holds a token. Every listener (HTTP, MCP over HTTP, Live view, raw CDP,
+//! and the peer link) shares this module.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

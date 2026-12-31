@@ -28,9 +28,8 @@ use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{
-    Backoff, DocumentReads, DocumentStart, DomainRule, DomainState, Pace, Parts, TABLES, Wrote,
-};
+use super::starts::{DocumentReads, DocumentStart};
+use super::{Backoff, DomainRule, DomainState, Pace, Parts, TABLES, Wrote};
 use crate::robots_txt;
 
 mod crawl_delays;

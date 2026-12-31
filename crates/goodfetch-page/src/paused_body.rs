@@ -63,9 +63,13 @@ pub(crate) async fn streamed(
 ) -> Result<Vec<u8>, CallError> {
     let stream = match page.take_body_stream(id).await {
         Ok(stream) => stream,
-        Err(failure) => {
+        Err(failure) if failure.is_refused() => {
             tracing::debug!(%failure, "the browser gave no stream of a paused response's body");
             return Ok(Vec::new());
+        }
+        Err(failure) => {
+            tracing::debug!(%failure, "taking a paused response's body stream failed");
+            return Err(broke_off(url, &[], declared));
         }
     };
     let mut bytes = Vec::new();

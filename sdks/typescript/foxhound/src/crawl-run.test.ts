@@ -5,6 +5,8 @@
 // camelCase and its instants as dates, beside every Run's parts.
 import { playScript, test } from "@goodfetch/test-support";
 import { describe, expect, expectTypeOf } from "vitest";
+import { z } from "zod";
+import { createFakeFoxhoundEngine, isRecord } from "../tests/helpers/fake-engine.ts";
 import { crawl, listing } from "../tests/programs/two-page-types.ts";
 import {
   AttemptEndedError,
@@ -21,16 +23,35 @@ import {
   type ResponseUnavailableError,
 } from "./index.ts";
 import type { InFlightWait } from "./generated/types.ts";
-import { z } from "zod";
 import { connectOver } from "./testing.ts";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 
 function endedReasonOf(error: unknown): string | undefined {
   if (!(error instanceof AttemptEndedError)) return undefined;
   return typeof error.details?.reason === "string" ? error.details.reason : undefined;
+}
+
+function dispatchRun1477Handle(
+  send: (message: Record<string, unknown>) => void,
+  srvId: string,
+  reqId: string,
+  url: string,
+  label: string,
+  epoch: number,
+): void {
+  send({
+    jsonrpc: "2.0",
+    id: srvId,
+    method: "crawl_request.handle",
+    params: {
+      run_id: "run-1477",
+      crawl_request: { id: reqId, url, label, method: "GET", depth: 0 },
+      attempt: 1,
+      lease_epoch: epoch,
+      page_id: `page-${reqId}`,
+      session: { id: "s1", pool: "run" },
+      tier: "http",
+    },
+  });
 }
 
 describe("a crawl's Run", () => {
@@ -103,19 +124,6 @@ describe("a crawl's Run", () => {
   });
 
   test("wires each handler's page.session().newPage() with its attempt pair and omits it on program run.newPage()", async () => {
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
-    let emit: ((chunk: Uint8Array) => void) | undefined;
-    let closeReadable: (() => void) | undefined;
-    const readable = new ReadableStream<Uint8Array>({
-      start(controller) {
-        emit = (chunk) => controller.enqueue(chunk);
-        closeReadable = () => controller.close();
-      },
-    });
-    const send = (message: Record<string, unknown>): void => {
-      emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
-    };
     const sessionNewPages: Record<string, unknown>[] = [];
     const runNewPages: Record<string, unknown>[] = [];
     let handled = 0;
@@ -123,101 +131,70 @@ describe("a crawl's Run", () => {
     const allHandled = new Promise<void>((resolve) => {
       resolveHandled = resolve;
     });
-    let buffer = "";
-    const writable = new WritableStream<Uint8Array>({
-      write(chunk) {
-        buffer += decoder.decode(chunk, { stream: true });
-        for (;;) {
-          const newline = buffer.indexOf("\n");
-          if (newline < 0) break;
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          const parsed: unknown = JSON.parse(line);
-          if (!isRecord(parsed)) continue;
-          const method = parsed["method"];
-          const id = parsed["id"];
-          if (method === "hello") {
-            send({
-              jsonrpc: "2.0",
-              id,
-              result: {
-                protocol_version: "0.1",
-                product: "foxhound",
-                product_version: "0.0.0",
-                engine_instance: "01J0000000000000000000000",
-                resolved_settings: [],
-              },
-            });
-          } else if (method === "crawl.start") {
-            send({
-              jsonrpc: "2.0",
-              id,
-              result: {
-                run_id: "run-ts-attempt",
-                lifecycle: "running",
-                needs: "foxhound",
-                started_as: "new",
-                seeds: [],
-              },
-            });
-            for (const [reqId, epoch] of [
-              ["req-a", 1],
-              ["req-b", 2],
-            ] as const) {
-              send({
-                jsonrpc: "2.0",
-                id: `handle-${reqId}`,
-                method: "crawl_request.handle",
-                params: {
-                  run_id: "run-ts-attempt",
-                  crawl_request: {
-                    id: reqId,
-                    url: `https://shop.test/${reqId}`,
-                    label: "page",
-                    method: "GET",
+    const fake = createFakeFoxhoundEngine({
+      onRequest: ({ method, params }, ctx) => {
+        if (method === "crawl.start") {
+          return {
+            result: {
+              run_id: "run-ts-attempt",
+              lifecycle: "running",
+              needs: "foxhound",
+              started_as: "new",
+              seeds: [],
+            },
+            after: () => {
+              for (const [reqId, epoch] of [
+                ["req-a", 1],
+                ["req-b", 2],
+              ] as const) {
+                ctx.send({
+                  jsonrpc: "2.0",
+                  id: `handle-${reqId}`,
+                  method: "crawl_request.handle",
+                  params: {
+                    run_id: "run-ts-attempt",
+                    crawl_request: {
+                      id: reqId,
+                      url: `https://shop.test/${reqId}`,
+                      label: "page",
+                      method: "GET",
+                    },
+                    attempt: 1,
+                    lease_epoch: epoch,
+                    page_id: `page-${reqId}`,
+                    session: { id: "session-1" },
+                    tier: "browser",
                   },
-                  attempt: 1,
-                  lease_epoch: epoch,
-                  page_id: `page-${reqId}`,
-                  session: { id: "session-1" },
-                  tier: "browser",
-                },
-              });
-            }
-          } else if (method === "session.new_page") {
-            const params = parsed["params"];
-            if (!isRecord(params)) continue;
-            sessionNewPages.push(params);
-            send({
-              jsonrpc: "2.0",
-              id,
-              result: {
-                page_id: `opened-${sessionNewPages.length}`,
-                session_id: params["session_id"],
-              },
-            });
-          } else if (method === "run.new_page") {
-            const params = parsed["params"];
-            if (!isRecord(params)) continue;
-            runNewPages.push(params);
-            send({
-              jsonrpc: "2.0",
-              id,
-              result: {
-                page_id: `program-${runNewPages.length}`,
-                session_id: "session-1",
-              },
-            });
-          } else if (method === "run.abort") {
-            send({ jsonrpc: "2.0", id, result: {} });
-          } else if (method === undefined && typeof id === "string") {
-            handled += 1;
-            if (handled === 2) resolveHandled?.();
-          }
+                });
+              }
+            },
+          };
         }
+        if (method === "session.new_page" && isRecord(params)) {
+          sessionNewPages.push(params);
+          return {
+            result: {
+              page_id: `opened-${sessionNewPages.length}`,
+              session_id: params["session_id"],
+            },
+          };
+        }
+        if (method === "run.new_page" && isRecord(params)) {
+          runNewPages.push(params);
+          return {
+            result: {
+              page_id: `program-${runNewPages.length}`,
+              session_id: "session-1",
+            },
+          };
+        }
+        return undefined;
       },
-      close() {
-        closeReadable?.();
+      onReply: (reply) => {
+        if (typeof reply["id"] === "string") {
+          handled += 1;
+          if (handled === 2) resolveHandled?.();
+        }
       },
     });
 
@@ -227,7 +204,7 @@ describe("a crawl's Run", () => {
       await ctx.page.session().newPage();
     });
 
-    const foxhound = await connectOver({ readable, writable });
+    const foxhound = await connectOver(fake.transport);
     const run = await foxhound.startCrawl(attemptCrawl, {
       seeds: [seed("https://shop.test/req-a", pageLabel)],
       runId: "run-ts-attempt",
@@ -258,109 +235,72 @@ describe("a crawl's Run", () => {
     "exposes typed payload, depth, attempt, tier(), response, skip() and retry() on CrawlContext",
     { tags: ["story:11-1026", "story:11-1029", "story:11-1032"] },
     async () => {
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      let emit: ((chunk: Uint8Array) => void) | undefined;
-      let closeReadable: (() => void) | undefined;
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          emit = (chunk) => controller.enqueue(chunk);
-          closeReadable = () => controller.close();
-        },
-      });
-      const send = (message: Record<string, unknown>): void => {
-        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
-      };
       const replies = new Map<string, Record<string, unknown>>();
       let resolveHandled: (() => void) | undefined;
       const allHandled = new Promise<void>((resolve) => {
         resolveHandled = resolve;
       });
-      let buffer = "";
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          buffer += decoder.decode(chunk, { stream: true });
-          for (;;) {
-            const newline = buffer.indexOf("\n");
-            if (newline < 0) break;
-            const line = buffer.slice(0, newline);
-            buffer = buffer.slice(newline + 1);
-            if (!line.trim()) continue;
-            const parsed: unknown = JSON.parse(line);
-            if (!isRecord(parsed)) continue;
-            const id = parsed["id"];
-            const method = parsed["method"];
-            if (method === "hello") {
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  protocol_version: "0.1",
-                  product: "foxhound",
-                  product_version: "0.0.0",
-                  engine_instance: "inst",
-                },
-              });
-            } else if (method === "crawl.start") {
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  run_id: "run-ctx",
-                  lifecycle: "running",
-                  needs: "foxhound",
-                  started_as: "new",
-                },
-              });
-              for (const [reqId, depth, attempt, tier] of [
-                ["req-skip", 2, 1, "http"],
-                ["req-retry", 3, 2, "custom_tier"],
-              ] as const) {
-                send({
-                  jsonrpc: "2.0",
-                  id: `srv-${reqId}`,
-                  method: "crawl_request.handle",
-                  params: {
-                    run_id: "run-ctx",
-                    crawl_request: {
-                      id: reqId,
-                      url: `https://shop.test/${reqId}`,
-                      label: "book",
-                      method: "GET",
-                      depth,
-                      payload: { sku: reqId },
+      const fake = createFakeFoxhoundEngine({
+        onRequest: ({ method }, ctx) => {
+          if (method === "crawl.start") {
+            return {
+              result: {
+                run_id: "run-ctx",
+                lifecycle: "running",
+                needs: "foxhound",
+                started_as: "new",
+              },
+              after: () => {
+                for (const [reqId, depth, attempt, tier] of [
+                  ["req-skip", 2, 1, "http"],
+                  ["req-retry", 3, 2, "custom_tier"],
+                ] as const) {
+                  ctx.send({
+                    jsonrpc: "2.0",
+                    id: `srv-${reqId}`,
+                    method: "crawl_request.handle",
+                    params: {
+                      run_id: "run-ctx",
+                      crawl_request: {
+                        id: reqId,
+                        url: `https://shop.test/${reqId}`,
+                        label: "book",
+                        method: "GET",
+                        depth,
+                        payload: { sku: reqId },
+                      },
+                      attempt,
+                      lease_epoch: 1,
+                      page_id: `page-${reqId}`,
+                      session: { id: "session-1", proxy_tier: "none", revalidate: false },
+                      tier,
+                      response: {
+                        url: `https://shop.test/final/${reqId}`,
+                        status: 200,
+                        status_text: "OK",
+                        headers: { "content-type": "text/html" },
+                        encoding: "UTF-8",
+                        request_id: `doc-${reqId}`,
+                        from_service_worker: false,
+                        redirect_chain: [
+                          { url: `https://shop.test/${reqId}`, status: 302, refresh: false },
+                          { url: `https://shop.test/bounce/${reqId}`, status: 200, refresh: true },
+                        ],
+                      },
                     },
-                    attempt,
-                    lease_epoch: 1,
-                    page_id: `page-${reqId}`,
-                    session: { id: "session-1", proxy_tier: "none", revalidate: false },
-                    tier,
-                    response: {
-                      url: `https://shop.test/final/${reqId}`,
-                      status: 200,
-                      status_text: "OK",
-                      headers: { "content-type": "text/html" },
-                      encoding: "UTF-8",
-                      request_id: `doc-${reqId}`,
-                      from_service_worker: false,
-                      redirect_chain: [
-                        { url: `https://shop.test/${reqId}`, status: 302, refresh: false },
-                        { url: `https://shop.test/bounce/${reqId}`, status: 200, refresh: true },
-                      ],
-                    },
-                  },
-                });
-              }
-            } else if (method === "run.abort") {
-              send({ jsonrpc: "2.0", id, result: {} });
-            } else if (method === undefined && typeof id === "string") {
-              replies.set(id, parsed);
-              if (replies.size === 2) resolveHandled?.();
-            }
+                  });
+                }
+              },
+            };
           }
+          return undefined;
         },
-        close() {
-          closeReadable?.();
+        onReply: (reply) => {
+          const id = reply["id"];
+          if (typeof id === "string") {
+            replies.set(id, reply);
+            if (replies.size === 2) resolveHandled?.();
+          }
         },
       });
 
@@ -410,7 +350,7 @@ describe("a crawl's Run", () => {
         }
       });
 
-      const foxhound = await connectOver({ readable, writable });
+      const foxhound = await connectOver(fake.transport);
       const run = await foxhound.startCrawl(c, {
         seeds: [seed("https://shop.test/req-skip", book, { sku: "req-skip" })],
         runId: "run-ctx",
@@ -466,25 +406,12 @@ describe("a crawl's Run", () => {
     { tags: ["story:11-1030", "story:11-1031"] },
     async () => {
       const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      let emit: ((chunk: Uint8Array) => void) | undefined;
-      let closeReadable: (() => void) | undefined;
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          emit = (chunk) => controller.enqueue(chunk);
-          closeReadable = () => controller.close();
-        },
-      });
-      const send = (message: Record<string, unknown>): void => {
-        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
-      };
       const replies = new Map<string, Record<string, unknown>>();
       let startParams: Record<string, unknown> | undefined;
       let resolveHandled: (() => void) | undefined;
       const allHandled = new Promise<void>((resolve) => {
         resolveHandled = resolve;
       });
-      let buffer = "";
       const pdfBytes = encoder.encode("%PDF-1.7\nbody");
       const jsonBytes = encoder.encode('{"items":[1,2]}');
       const tmp = await import("node:fs/promises");
@@ -496,190 +423,120 @@ describe("a crawl's Run", () => {
       await tmp.writeFile(pdfPath, pdfBytes);
       await tmp.writeFile(jsonPath, jsonBytes);
 
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          buffer += decoder.decode(chunk, { stream: true });
-          for (;;) {
-            const newline = buffer.indexOf("\n");
-            if (newline < 0) break;
-            const line = buffer.slice(0, newline);
-            buffer = buffer.slice(newline + 1);
-            if (!line.trim()) continue;
-            const parsed: unknown = JSON.parse(line);
-            if (!isRecord(parsed)) continue;
-            const id = parsed["id"];
-            const method = parsed["method"];
-            const params = isRecord(parsed["params"]) ? parsed["params"] : undefined;
-            if (method === "hello") {
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  protocol_version: "0.1",
-                  product: "foxhound",
-                  product_version: "0.0.0",
-                  engine_instance: "inst",
-                },
-              });
-            } else if (method === "crawl.start") {
-              startParams = params;
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  run_id: "run-1476",
-                  lifecycle: "running",
-                  needs: "foxhound",
-                  started_as: "new",
-                },
-              });
-              for (const [reqId, label, url, ct] of [
-                ["req-pdf", "pdf", "https://files.test/report.pdf", "application/pdf"],
-                ["req-keep", "keeping", "https://access.test/page-events", "text/html"],
-                ["req-none", "not_keeping", "https://access.test/plain", "text/html"],
-              ] as const) {
-                send({
-                  jsonrpc: "2.0",
-                  id: `srv-${reqId}`,
-                  method: "crawl_request.handle",
-                  params: {
-                    run_id: "run-1476",
-                    crawl_request: {
-                      id: reqId,
-                      url,
-                      label,
-                      method: "GET",
-                      depth: 0,
-                    },
-                    attempt: 1,
-                    lease_epoch: 1,
-                    page_id: `page-${reqId}`,
-                    session: { id: "session-1", proxy_tier: "none", revalidate: false },
-                    tier: label === "pdf" ? "http" : "browser",
-                    response: {
-                      url,
-                      status: 200,
-                      status_text: "OK",
-                      headers: { "content-type": ct },
-                      encoding: null,
-                      request_id: `doc-${reqId}`,
-                      from_service_worker: false,
-                      redirect_chain: [],
-                    },
-                  },
-                });
-              }
-            } else if (method === "page.content" || method === "locator.wait_for") {
-              send({
-                jsonrpc: "2.0",
-                id,
-                error: {
-                  code: -32000,
-                  message: `\`${method}\` reads the page's document, but its response is \`application/pdf\`, which holds none.`,
-                  data: {
-                    code: "response_not_document",
-                    group: "program",
-                    retryable: false,
-                    content_type: "application/pdf",
-                    call: method,
-                    fix: "Read the body from the handler's response (`ctx.response`); its page holds no document.",
-                  },
-                },
-              });
-            } else if (method === "response.body") {
-              const reqId = params?.["request_id"];
-              const isPdf = reqId === "doc-req-pdf";
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  run_id: "run-1476",
-                  body: isPdf ? "a".repeat(64) : "b".repeat(64),
-                  path: isPdf ? pdfPath : jsonPath,
-                  size: isPdf ? pdfBytes.byteLength : jsonBytes.byteLength,
-                  encoding: "UTF-8",
-                },
-              });
-            } else if (method === "crawl_request.kept_response") {
-              if (params?.["crawl_request_id"] === "req-none") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  error: {
-                    code: -32000,
-                    message: "The Label `not_keeping` keeps no responses.",
-                    data: {
-                      code: "responses_not_kept",
-                      group: "program",
-                      retryable: false,
-                      label: "not_keeping",
-                      fix: "set `fetch.kept_responses.urls` on the Label `not_keeping` or on the Run",
-                    },
-                  },
-                });
-              } else {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    url: "https://access.test/page-events/data.json",
-                    status: 200,
-                    status_text: "OK",
-                    headers: { "content-type": "application/json" },
-                    encoding: "UTF-8",
-                    request_id: "kept-json-1",
-                    from_service_worker: false,
-                    redirect_chain: [],
-                  },
-                });
-              }
-            } else if (method === "crawl_request.kept_responses") {
-              if (params?.["crawl_request_id"] === "req-none") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  error: {
-                    code: -32000,
-                    message: "The Label `not_keeping` keeps no responses.",
-                    data: {
-                      code: "responses_not_kept",
-                      group: "program",
-                      retryable: false,
-                      label: "not_keeping",
-                      fix: "set `fetch.kept_responses.urls` on the Label `not_keeping` or on the Run",
-                    },
-                  },
-                });
-              } else {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    responses: [
-                      {
-                        url: "https://access.test/page-events/data.json",
+      const notKeptError = {
+        code: -32000,
+        message: "The Label `not_keeping` keeps no responses.",
+        data: {
+          code: "responses_not_kept",
+          group: "program",
+          retryable: false,
+          label: "not_keeping",
+          fix: "set `fetch.kept_responses.urls` on the Label `not_keeping` or on the Run",
+        },
+      };
+      const keptJsonResponse = {
+        url: "https://access.test/page-events/data.json",
+        status: 200,
+        status_text: "OK",
+        headers: { "content-type": "application/json" },
+        encoding: "UTF-8",
+        request_id: "kept-json-1",
+        from_service_worker: false,
+        redirect_chain: [],
+      };
+
+      const fake = createFakeFoxhoundEngine({
+        onRequest: ({ method, params: rawParams }, ctx) => {
+          const params = isRecord(rawParams) ? rawParams : undefined;
+          if (method === "crawl.start") {
+            startParams = params;
+            return {
+              result: {
+                run_id: "run-1476",
+                lifecycle: "running",
+                needs: "foxhound",
+                started_as: "new",
+              },
+              after: () => {
+                for (const [reqId, label, url, ct] of [
+                  ["req-pdf", "pdf", "https://files.test/report.pdf", "application/pdf"],
+                  ["req-keep", "keeping", "https://access.test/page-events", "text/html"],
+                  ["req-none", "not_keeping", "https://access.test/plain", "text/html"],
+                ] as const) {
+                  ctx.send({
+                    jsonrpc: "2.0",
+                    id: `srv-${reqId}`,
+                    method: "crawl_request.handle",
+                    params: {
+                      run_id: "run-1476",
+                      crawl_request: { id: reqId, url, label, method: "GET", depth: 0 },
+                      attempt: 1,
+                      lease_epoch: 1,
+                      page_id: `page-${reqId}`,
+                      session: { id: "session-1", proxy_tier: "none", revalidate: false },
+                      tier: label === "pdf" ? "http" : "browser",
+                      response: {
+                        url,
                         status: 200,
                         status_text: "OK",
-                        headers: { "content-type": "application/json" },
-                        encoding: "UTF-8",
-                        request_id: "kept-json-1",
+                        headers: { "content-type": ct },
+                        encoding: null,
+                        request_id: `doc-${reqId}`,
                         from_service_worker: false,
                         redirect_chain: [],
                       },
-                    ],
-                  },
-                });
-              }
-            } else if (method === "run.abort") {
-              send({ jsonrpc: "2.0", id, result: {} });
-            } else if (method === undefined && typeof id === "string") {
-              replies.set(id, parsed);
-              if (replies.size === 3) resolveHandled?.();
-            }
+                    },
+                  });
+                }
+              },
+            };
           }
+          if (method === "page.content" || method === "locator.wait_for") {
+            return {
+              error: {
+                code: -32000,
+                message: `\`${method}\` reads the page's document, but its response is \`application/pdf\`, which holds none.`,
+                data: {
+                  code: "response_not_document",
+                  group: "program",
+                  retryable: false,
+                  content_type: "application/pdf",
+                  call: method,
+                  fix: "Read the body from the handler's response (`ctx.response`); its page holds no document.",
+                },
+              },
+            };
+          }
+          if (method === "response.body") {
+            const isPdf = params?.["request_id"] === "doc-req-pdf";
+            return {
+              result: {
+                run_id: "run-1476",
+                body: isPdf ? "a".repeat(64) : "b".repeat(64),
+                path: isPdf ? pdfPath : jsonPath,
+                size: isPdf ? pdfBytes.byteLength : jsonBytes.byteLength,
+                encoding: "UTF-8",
+              },
+            };
+          }
+          if (method === "crawl_request.kept_response") {
+            return params?.["crawl_request_id"] === "req-none"
+              ? { error: notKeptError }
+              : { result: keptJsonResponse };
+          }
+          if (method === "crawl_request.kept_responses") {
+            return params?.["crawl_request_id"] === "req-none"
+              ? { error: notKeptError }
+              : { result: { responses: [keptJsonResponse] } };
+          }
+          return undefined;
         },
-        close() {
-          closeReadable?.();
+        onReply: (reply) => {
+          const id = reply["id"];
+          if (typeof id === "string") {
+            replies.set(id, reply);
+            if (replies.size === 3) resolveHandled?.();
+          }
         },
       });
 
@@ -736,7 +593,7 @@ describe("a crawl's Run", () => {
         }
       });
 
-      const foxhound = await connectOver({ readable, writable });
+      const foxhound = await connectOver(fake.transport);
       const run = await foxhound.startCrawl(c, {
         seeds: [seed("https://files.test/report.pdf", pdf)],
         runId: "run-1476",
@@ -782,138 +639,61 @@ describe("a crawl's Run", () => {
     "fails stale contexts and un-awaited enqueues with attempt_ended reason, unwinds skip/retry, and preserves GoodfetchError vs handler_failed",
     { tags: ["story:11-1033", "story:11-1034", "story:11-1035"] },
     async () => {
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      let emit: ((chunk: Uint8Array) => void) | undefined;
-      let closeReadable: (() => void) | undefined;
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          emit = (chunk) => controller.enqueue(chunk);
-          closeReadable = () => controller.close();
-        },
-      });
-      const send = (message: Record<string, unknown>): void => {
-        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
-      };
       const replies = new Map<string, Record<string, unknown>>();
       const enqueueCalls: string[] = [];
       let resolveHandled: (() => void) | undefined;
       const allHandled = new Promise<void>((resolve) => {
         resolveHandled = resolve;
       });
-      let buffer = "";
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          buffer += decoder.decode(chunk, { stream: true });
-          for (;;) {
-            const newline = buffer.indexOf("\n");
-            if (newline === -1) break;
-            const line = buffer.slice(0, newline);
-            buffer = buffer.slice(newline + 1);
-            if (!line.trim()) continue;
-            const parsed: unknown = JSON.parse(line);
-            if (!isRecord(parsed)) continue;
-            const id = parsed.id;
-            const method = parsed.method;
-            if (typeof method === "string" && id !== undefined) {
-              if (method === "hello") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    protocol_version: "0.1",
-                    product: "foxhound",
-                    product_version: "0.1.0",
-                    engine_instance: "01J0000000000000000000000",
-                    resolved_settings: [],
-                  },
-                });
-              } else if (method === "crawl.start") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    run_id: "run-1477",
-                    lifecycle: "running",
-                    started_as: "new",
-                    needs: "foxhound",
-                    seeds: [{ added: true, id: "1", url: "https://shop.test/store" }],
-                  },
-                });
-                const dispatch = (
-                  srvId: string,
-                  reqId: string,
-                  url: string,
-                  label: string,
-                  epoch: number,
-                ): void => {
-                  send({
-                    jsonrpc: "2.0",
-                    id: srvId,
-                    method: "crawl_request.handle",
-                    params: {
-                      run_id: "run-1477",
-                      crawl_request: {
-                        id: reqId,
-                        url,
-                        label,
-                        method: "GET",
-                        depth: 0,
-                      },
-                      attempt: 1,
-                      lease_epoch: epoch,
-                      page_id: `page-${reqId}`,
-                      session: { id: "s1", pool: "run" },
-                      tier: "http",
-                    },
-                  });
-                };
-                dispatch("srv-store", "req-store", "https://shop.test/store", "page", 1);
-              } else if (method === "crawl_request.enqueue") {
-                if (isRecord(parsed.params) && typeof parsed.params.crawl_request_id === "string") {
-                  enqueueCalls.push(parsed.params.crawl_request_id);
-                }
-                // Deliberately hold reply until aborted by handler return to test
-                // un-awaited `ctx.enqueue(...)` failing with `attempt_ended`.
-              } else if (
-                method === "run.close" ||
-                method === "run.abort" ||
-                method === "connection.close"
-              ) {
-                send({ jsonrpc: "2.0", id, result: {} });
-              }
-            } else if (typeof id === "string") {
-              replies.set(id, parsed);
-              if (id === "srv-store") {
-                for (const [srvId, reqId, url, label, epoch] of [
-                  ["srv-stale", "req-stale", "https://shop.test/stale", "page", 2],
-                  ["srv-skip", "req-skip", "https://shop.test/skip", "page", 3],
-                  ["srv-retry", "req-retry", "https://shop.test/retry", "page", 4],
-                  ["srv-bug", "req-bug", "https://shop.test/bug", "page", 5],
-                  ["srv-gf", "req-gf", "https://shop.test/gf", "page", 6],
-                ] as const) {
-                  send({
-                    jsonrpc: "2.0",
-                    id: srvId,
-                    method: "crawl_request.handle",
-                    params: {
-                      run_id: "run-1477",
-                      crawl_request: { id: reqId, url, label, method: "GET", depth: 0 },
-                      attempt: 1,
-                      lease_epoch: epoch,
-                      page_id: `page-${reqId}`,
-                      session: { id: "s1", pool: "run" },
-                      tier: "http",
-                    },
-                  });
-                }
-              }
-              if (replies.size === 6) resolveHandled?.();
+      const fake = createFakeFoxhoundEngine({
+        onRequest: ({ method, params }, ctx) => {
+          if (method === "crawl.start") {
+            return {
+              result: {
+                run_id: "run-1477",
+                lifecycle: "running",
+                started_as: "new",
+                needs: "foxhound",
+                seeds: [{ added: true, id: "1", url: "https://shop.test/store" }],
+              },
+              after: () => {
+                dispatchRun1477Handle(
+                  ctx.send,
+                  "srv-store",
+                  "req-store",
+                  "https://shop.test/store",
+                  "page",
+                  1,
+                );
+              },
+            };
+          }
+          if (method === "crawl_request.enqueue") {
+            if (isRecord(params) && typeof params["crawl_request_id"] === "string") {
+              enqueueCalls.push(params["crawl_request_id"]);
+            }
+            // Deliberately hold reply until aborted by handler return to test
+            // un-awaited `ctx.enqueue(...)` failing with `attempt_ended`.
+            return { hold: true };
+          }
+          return undefined;
+        },
+        onReply: (reply, ctx) => {
+          const id = reply["id"];
+          if (typeof id !== "string") return;
+          replies.set(id, reply);
+          if (id === "srv-store") {
+            for (const [srvId, reqId, url, label, epoch] of [
+              ["srv-stale", "req-stale", "https://shop.test/stale", "page", 2],
+              ["srv-skip", "req-skip", "https://shop.test/skip", "page", 3],
+              ["srv-retry", "req-retry", "https://shop.test/retry", "page", 4],
+              ["srv-bug", "req-bug", "https://shop.test/bug", "page", 5],
+              ["srv-gf", "req-gf", "https://shop.test/gf", "page", 6],
+            ] as const) {
+              dispatchRun1477Handle(ctx.send, srvId, reqId, url, label, epoch);
             }
           }
-        },
-        close() {
-          closeReadable?.();
+          if (replies.size === 6) resolveHandled?.();
         },
       });
 
@@ -978,7 +758,7 @@ describe("a crawl's Run", () => {
         }
       });
 
-      const foxhound = await connectOver({ readable, writable });
+      const foxhound = await connectOver(fake.transport);
       const run = await foxhound.startCrawl(c, {
         seeds: [seed("https://shop.test/store", page)],
         runId: "run-1477",
@@ -1038,66 +818,24 @@ describe("a crawl's Run", () => {
     "forwards escaped SitePreferencesRefusedError with { url, reason }, exposes page.lend() and types inFlight waiting",
     { tags: ["story:11-1038", "story:11-1039", "story:11-1040"] },
     async () => {
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      let emit: ((chunk: Uint8Array) => void) | undefined;
-      let closeReadable: (() => void) | undefined;
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          emit = (chunk) => controller.enqueue(chunk);
-          closeReadable = () => controller.close();
-        },
-      });
-      const send = (message: Record<string, unknown>): void => {
-        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
-      };
       const replies = new Map<string, Record<string, unknown>>();
       let resolveHandled: (() => void) | undefined;
       const handled = new Promise<void>((resolve) => {
         resolveHandled = resolve;
       });
-      let buffer = "";
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          buffer += decoder.decode(chunk, { stream: true });
-          for (;;) {
-            const newline = buffer.indexOf("\n");
-            if (newline === -1) break;
-            const line = buffer.slice(0, newline);
-            buffer = buffer.slice(newline + 1);
-            if (!line.trim()) continue;
-            const parsed: unknown = JSON.parse(line);
-            if (!isRecord(parsed)) continue;
-            const id = parsed.id;
-            const method = parsed.method;
-            if (typeof method === "string" && id !== undefined) {
-              if (method === "hello") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    protocol_version: "0.1",
-                    product: "foxhound",
-                    product_version: "0.1.0",
-                    engine_instance: "01J0000000000000000000000",
-                    resolved_settings: [],
-                  },
-                });
-              } else if (method === "crawl.start") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    run_id: "run-1479",
-                    lifecycle: "running",
-                    started_as: "new",
-                    needs: "foxhound",
-                    seeds: [
-                      { added: true, id: "1", url: "https://1.access-policy.test/catalog/1" },
-                    ],
-                  },
-                });
-                send({
+      const fake = createFakeFoxhoundEngine({
+        onRequest: ({ method }, ctx) => {
+          if (method === "crawl.start") {
+            return {
+              result: {
+                run_id: "run-1479",
+                lifecycle: "running",
+                started_as: "new",
+                needs: "foxhound",
+                seeds: [{ added: true, id: "1", url: "https://1.access-policy.test/catalog/1" }],
+              },
+              after: () => {
+                ctx.send({
                   jsonrpc: "2.0",
                   id: "srv-refused",
                   method: "crawl_request.handle",
@@ -1124,71 +862,62 @@ describe("a crawl's Run", () => {
                     },
                   },
                 });
-              } else if (method === "page.goto") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  error: {
-                    code: -32004,
-                    message: "disallowed by robots.txt",
-                    data: {
-                      code: "site_preferences_refused",
-                      retryable: false,
-                      url: "https://1.access-policy.test/private/catalog/2",
-                      reason: "robots_txt",
+              },
+            };
+          }
+          if (method === "page.goto") {
+            return {
+              error: {
+                code: -32004,
+                message: "disallowed by robots.txt",
+                data: {
+                  code: "site_preferences_refused",
+                  retryable: false,
+                  url: "https://1.access-policy.test/private/catalog/2",
+                  reason: "robots_txt",
+                },
+              },
+            };
+          }
+          if (method === "run.progress") {
+            return {
+              result: {
+                run_id: "run-1479",
+                lifecycle: "running",
+                at: "2026-01-01T00:00:02Z",
+                epoch: 1,
+                pauses: [],
+                position: 1,
+                writer: "live",
+                in_flight: [
+                  {
+                    request_id: "req-refused",
+                    url: "https://1.access-policy.test/catalog/1",
+                    phase: "waiting_for_permit",
+                    tier: "http",
+                    attempt: 1,
+                    started_at: "2026-01-01T00:00:01Z",
+                    waiting: {
+                      reason: "domain_delay",
+                      setting: {
+                        key: "politeness.domain.delay",
+                        value: 3500,
+                        layer: "run",
+                      },
                     },
                   },
-                });
-              } else if (method === "run.progress") {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    run_id: "run-1479",
-                    lifecycle: "running",
-                    at: "2026-01-01T00:00:02Z",
-                    epoch: 1,
-                    pauses: [],
-                    position: 1,
-                    writer: "live",
-                    in_flight: [
-                      {
-                        request_id: "req-refused",
-                        url: "https://1.access-policy.test/catalog/1",
-                        phase: "waiting_for_permit",
-                        tier: "http",
-                        attempt: 1,
-                        started_at: "2026-01-01T00:00:01Z",
-                        waiting: {
-                          reason: "domain_delay",
-                          setting: {
-                            key: "politeness.domain.delay",
-                            value: 3500,
-                            layer: "run",
-                          },
-                        },
-                      },
-                    ],
-                    last: true,
-                  },
-                });
-              } else if (
-                method === "run.close" ||
-                method === "run.abort" ||
-                method === "connection.close"
-              ) {
-                send({ jsonrpc: "2.0", id, result: {} });
-              } else {
-                send({ jsonrpc: "2.0", id, result: {} });
-              }
-            } else if (typeof id === "string" && id === "srv-refused") {
-              replies.set(id, parsed);
-              resolveHandled?.();
-            }
+                ],
+                last: true,
+              },
+            };
           }
+          return undefined;
         },
-        close() {
-          closeReadable?.();
+        onReply: (reply) => {
+          if (reply["id"] === "srv-refused") {
+            replies.set("srv-refused", reply);
+            resolveHandled?.();
+          }
         },
       });
 
@@ -1200,7 +929,7 @@ describe("a crawl's Run", () => {
         await ctx.page.goto("https://1.access-policy.test/private/catalog/2");
       });
 
-      const foxhound = await connectOver({ readable, writable });
+      const foxhound = await connectOver(fake.transport);
       const run = await foxhound.startCrawl(c, {
         seeds: [seed("https://1.access-policy.test/catalog/1", page)],
         runId: "run-1479",

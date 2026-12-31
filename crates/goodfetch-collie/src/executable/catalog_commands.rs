@@ -190,6 +190,9 @@ pub struct Confirmation {
 pub struct OwnCommands {
     /// The commands written by hand.
     pub commands: &'static [OwnCommand],
+    /// Hand-written commands inherited from Collie (ADR 0095); checked after
+    /// [`Self::commands`] so a Product can override one if needed.
+    pub inherited: &'static [OwnCommand],
     /// Top-level hand-written commands not backed by a catalog operation.
     pub standalone: &'static [StandaloneCommand],
     /// The commands of a generated group: `members(group, <the executable's
@@ -200,19 +203,29 @@ pub struct OwnCommands {
     pub answers: &'static [ItemPrompt],
 }
 
-/// The command of `commands` of `operation`, if it is one.
-fn own_of(commands: &'static [OwnCommand], operation: &Operation) -> Option<&'static OwnCommand> {
+/// The command of `commands` or `inherited` of `operation`, if it is one.
+fn own_of_slices(
+    commands: &'static [OwnCommand],
+    inherited: &'static [OwnCommand],
+    operation: &Operation,
+) -> Option<&'static OwnCommand> {
     commands
         .iter()
+        .chain(inherited.iter())
         .find(|command| command.operation == operation.name)
 }
 
-/// Whether `operation` is a command among the hand-written `own`: one
-/// [`offer`] gives, or a person-only one `own` writes by hand, whose prompt
+/// Whether `operation` is a command among the hand-written `own` / `inherited`:
+/// one [`offer`] gives, or a person-only one written by hand, whose prompt
 /// asks its person (ADR 0031).
-fn offered(own: &'static [OwnCommand], operation: &Operation) -> bool {
+fn offered(
+    own: &'static [OwnCommand],
+    inherited: &'static [OwnCommand],
+    operation: &Operation,
+) -> bool {
     offer(operation).is_some()
-        || (operation.reach == Reach::PersonOnly && own_of(own, operation).is_some())
+        || (operation.reach == Reach::PersonOnly
+            && own_of_slices(own, inherited, operation).is_some())
 }
 
 /// The Product whose catalog the commands of a hand-written group's
@@ -375,6 +388,7 @@ impl Generated {
         call_in(
             self.product,
             self.own.commands,
+            self.own.inherited,
             namespace.name,
             member,
             member_matches,
@@ -384,22 +398,23 @@ impl Generated {
 
 /// The call of `namespace`'s command `member` of `product`'s catalog, from
 /// its parse `matches`, when that command is generated, or written by hand
-/// among `own`.
+/// among `own` / `inherited`.
 fn call_in(
     product: Product,
     own: &'static [OwnCommand],
+    inherited: &'static [OwnCommand],
     namespace: &str,
     member: &str,
     matches: &ArgMatches,
 ) -> Option<Call> {
     let name = format!("{namespace}.{}", canonical(member));
     let operation = operations_of(product)
-        .filter(|operation| offered(own, operation))
+        .filter(|operation| offered(own, inherited, operation))
         .find(|operation| operation.name == name)?;
     Some(Call::of(
         product,
         operation,
-        own_of(own, operation),
+        own_of_slices(own, inherited, operation),
         matches,
     ))
 }
@@ -502,7 +517,7 @@ fn joined_call(
     if !joins(namespace, own, member) {
         return None;
     }
-    call_in(JOINED_PRODUCT, &[], namespace, member, matches)
+    call_in(JOINED_PRODUCT, &[], &[], namespace, member, matches)
 }
 
 /// How the CLI offers an operation.
@@ -602,7 +617,31 @@ pub(crate) fn command_words(name: &str) -> String {
 /// `--color`, which clap copies into them (see [`ColourFlag`]): what an
 /// executable's [`OwnCommands::members`] gives.
 pub fn members(group: Command, product: Product, own: &'static [OwnCommand]) -> Command {
-    members_of(ColourFlag::augment_args(group), operations_of(product), own)
+    members_with_inherited(group, product, own, &[])
+}
+
+/// Like [`members`], inheriting [`OwnCommands::COLLIE`]'s hand-written
+/// commands beneath `own` (ADR 0095).
+pub fn members_extending_collie(
+    group: Command,
+    product: Product,
+    own: &'static [OwnCommand],
+) -> Command {
+    members_with_inherited(group, product, own, OwnCommands::COLLIE.commands)
+}
+
+fn members_with_inherited(
+    group: Command,
+    product: Product,
+    own: &'static [OwnCommand],
+    inherited: &'static [OwnCommand],
+) -> Command {
+    members_of_slices(
+        ColourFlag::augment_args(group),
+        operations_of(product),
+        own,
+        inherited,
+    )
 }
 
 /// The commands of the group `group`, one per operation of `operations` in
@@ -612,12 +651,21 @@ fn members_of(
     operations: impl Iterator<Item = &'static Operation>,
     own: &'static [OwnCommand],
 ) -> Command {
+    members_of_slices(group, operations, own, &[])
+}
+
+fn members_of_slices(
+    group: Command,
+    operations: impl Iterator<Item = &'static Operation>,
+    own: &'static [OwnCommand],
+    inherited: &'static [OwnCommand],
+) -> Command {
     let namespace = canonical(group.get_name());
     group.subcommands(
         operations
-            .filter(|operation| offered(own, operation))
+            .filter(|operation| offered(own, inherited, operation))
             .filter(|operation| self::namespace(operation) == namespace)
-            .map(|operation| command(operation, own_of(own, operation))),
+            .map(|operation| command(operation, own_of_slices(own, inherited, operation))),
     )
 }
 

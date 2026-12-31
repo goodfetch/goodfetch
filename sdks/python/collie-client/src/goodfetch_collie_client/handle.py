@@ -342,8 +342,8 @@ class HandleHost(Protocol[_Id]):
     def loop(self) -> PrivateLoop:
         """The private loop that drives this handle's async calls and Run copies.
 
-        Internal compatibility property retained while in-flight callers in
-        `run.py` and `crawl_run.py` migrate to private loop access.
+        Used by generated `Run.checkpoint` and `Run.trace` in `generated/handles.py`
+        and by `Response._read_body` for remote body streaming.
         """
         ...
 

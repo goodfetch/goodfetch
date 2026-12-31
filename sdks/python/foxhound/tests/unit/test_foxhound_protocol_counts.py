@@ -8,11 +8,9 @@ engine in the Quick suite. Declares no story of its own (ADR 0072).
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client.generated.models import PageField
 from goodfetch_foxhound import (
     AsyncBeforeRequestContext,
@@ -25,12 +23,13 @@ from goodfetch_foxhound.generated.models import CrawlRequestOutcome1
 from goodfetch_foxhound.testing import async_connect_over
 from goodfetch_test_support import (
     Finished,
-    PlayedMessage,
     play_script,
     protocol_counts,
 )
 from goodfetch_test_support.play_script import CORPUS as ENGINE_SCRIPT_CORPUS
 from inline_snapshot import snapshot
+
+from ._fake_engine import JsonRpcFakeEngine, crawl_started_result
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -101,87 +100,61 @@ def _build_two_page_types_crawl() -> tuple[
     return crawl, listing, products
 
 
-class _AddSeedsScriptedStream(ByteStream):
+class _AddSeedsScriptedStream(JsonRpcFakeEngine):
     """Minimal Scripted engine for the 100-seed `add_seeds` counted scenario."""
 
     def __init__(self) -> None:
-        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
-        self._buffer = ""
-        self._total_added = 0
-        self.messages: list[PlayedMessage] = []
-
-    async def _emit(self, message: dict[str, object]) -> None:
-        self.messages.append(PlayedMessage(from_="engine", message=message))
-        await self._send.send(
-            (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
+        super().__init__(
+            engine_instance="0123456789abcdef",
+            auto_hello=False,
+            auto_bye=False,
+            record_messages=True,
+            compact_json=True,
         )
+        self._total_added = 0
 
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._recv.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buffer += item.decode("utf-8")
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            if not line.strip():
-                continue
-            await self._handle_line(line)
-
-    async def _handle_line(self, line: str) -> None:
-        parsed = cast("dict[str, object]", json.loads(line))
-        self.messages.append(PlayedMessage(from_="client", message=parsed))
-        method = parsed.get("method")
-        msg_id = parsed.get("id")
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, Any]
+    ) -> None:
         if method == "hello":
-            await self._emit(
+            await self.reply_result(
+                req_id,
                 {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "protocol_version": "0.1",
-                        "product": "foxhound",
-                        "product_version": "0.0.0",
-                        "engine_instance": "0123456789abcdef",
-                    },
-                }
+                    "protocol_version": "0.1",
+                    "product": "foxhound",
+                    "product_version": "0.0.0",
+                    "engine_instance": "0123456789abcdef",
+                },
             )
             return
         if method == "crawl.start":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
-                        "lifecycle": "running",
-                        "started_as": "new",
-                        "needs": "foxhound",
-                        "seeds": [
-                            {
-                                "kind": "added",
-                                "id": "r-0",
-                                "url": "https://shop.test/0",
-                            }
-                        ],
-                    },
-                }
+            await self.reply_result(
+                req_id,
+                crawl_started_result(
+                    "01ke6p4ym0j8x3v5wq2rtbn7hc",
+                    seeds=[
+                        {
+                            "kind": "added",
+                            "id": "r-0",
+                            "url": "https://shop.test/0",
+                        }
+                    ],
+                ),
             )
             return
-        if method == "run.add_seeds" and isinstance(msg_id, int):
+        if method == "run.add_seeds" and isinstance(req_id, int):
             self._total_added = 0
-            await self._emit(
+            await self.emit(
                 {
                     "jsonrpc": "2.0",
                     "method": "$/credit",
-                    "params": {"id": msg_id, "credits": 256},
+                    "params": {"id": req_id, "credits": 256},
                 }
             )
             return
         if method == "$/seeds":
-            raw_params = cast("dict[str, object]", parsed.get("params") or {})
-            param_id = raw_params.get("id")
-            raw_seeds = raw_params.get("seeds")
+            param_id = params.get("id")
+            raw_seeds = params.get("seeds")
             if isinstance(param_id, int) and isinstance(raw_seeds, list):
                 seeds_list = cast("list[dict[str, object]]", raw_seeds)
                 if seeds_list:
@@ -196,52 +169,38 @@ class _AddSeedsScriptedStream(ByteStream):
                                 "url": url if isinstance(url, str) else "",
                             }
                         )
-                    await self._emit(
+                    await self.emit(
                         {
                             "jsonrpc": "2.0",
                             "method": "$/enqueued",
                             "params": {"id": param_id, "answers": answers},
                         }
                     )
-                    await self._emit(
+                    await self.emit(
                         {
                             "jsonrpc": "2.0",
                             "method": "$/credit",
                             "params": {"id": param_id, "credits": len(seeds_list)},
                         }
                     )
-                if raw_params.get("end") is True:
-                    await self._emit(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": param_id,
-                            "result": {"added": self._total_added, "not_added": 0},
-                        }
+                if params.get("end") is True:
+                    await self.reply_result(
+                        param_id, {"added": self._total_added, "not_added": 0}
                     )
             return
         if method == "run.abort":
-            await self._emit(
+            await self.reply_result(
+                req_id,
                 {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
-                        "lifecycle": "stopped",
-                        "stop_reason": {"kind": "abort", "by": "client"},
-                        "started_at": "2026-01-01T00:00:00Z",
-                        "ended_at": "2026-01-01T00:00:00Z",
-                        "needs": "foxhound",
-                        "completeness": "incomplete",
-                    },
-                }
+                    "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+                    "lifecycle": "stopped",
+                    "stop_reason": {"kind": "abort", "by": "client"},
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "ended_at": "2026-01-01T00:00:00Z",
+                    "needs": "foxhound",
+                    "completeness": "incomplete",
+                },
             )
-
-    async def send_eof(self) -> None:
-        await self._send.aclose()
-
-    async def aclose(self) -> None:
-        await self._send.aclose()
-        await self._recv.aclose()
 
 
 @pytest.mark.anyio

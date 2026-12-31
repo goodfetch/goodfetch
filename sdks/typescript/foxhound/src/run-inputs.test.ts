@@ -6,88 +6,28 @@
 // or `startRun` submission.
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Duplex } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { SettingInvalidError, type Recording } from "@goodfetch/collie-client";
-import type { Transport } from "@goodfetch/collie-client/runtime";
 import { describe, expect, test, vi } from "vitest";
+import {
+  createFakeFoxhoundEngine,
+  isRecord,
+  startFoxhoundWsPeer,
+} from "../tests/helpers/fake-engine.ts";
 import { Foxhound } from "./foxhound.ts";
 import type { CrawlSettings } from "./generated/settings.ts";
 import { Crawl, seed } from "./index.ts";
 import { connectOver } from "./testing.ts";
 
-interface RecordedRpc {
-  readonly method: string;
-  readonly params: unknown;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
 function createFoxhoundTransport(
   onCall?: (method: string, params: unknown) => { result: unknown } | { error: unknown },
-): { readonly transport: Transport; readonly calls: RecordedRpc[] } {
-  const enc = new TextEncoder();
-  const dec = new TextDecoder();
-  const calls: RecordedRpc[] = [];
-  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let pending = "";
-  const push = (frame: unknown): void => {
-    ctrl?.enqueue(enc.encode(`${JSON.stringify(frame)}\n`));
-  };
-
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      ctrl = controller;
-    },
+) {
+  return createFakeFoxhoundEngine({
+    helloResult: { engine_instance: "01J0000000000000000000002" },
+    onRequest: ({ method, params }) => (onCall ? onCall(method, params) : defaultReply(method)),
   });
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      pending += dec.decode(chunk, { stream: true });
-      const lines = pending.split("\n");
-      pending = lines.pop() ?? "";
-      for (const raw of lines) {
-        if (raw.trim().length === 0) continue;
-        const msg: unknown = JSON.parse(raw);
-        if (!isRecord(msg)) continue;
-        const id = msg["id"];
-        const method = typeof msg["method"] === "string" ? msg["method"] : "";
-        const params = msg["params"];
-        if (method === "hello") {
-          push({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocol_version: "0.1",
-              product: "foxhound",
-              product_version: "0.0.0",
-              engine_instance: "01J0000000000000000000002",
-              resolved_settings: [],
-            },
-          });
-        } else if (method === "bye") {
-          push({ jsonrpc: "2.0", id, result: {} });
-          ctrl?.close();
-        } else {
-          calls.push({ method, params });
-          const reply = onCall ? onCall(method, params) : defaultReply(method);
-          push({ jsonrpc: "2.0", id, ...reply });
-        }
-      }
-    },
-    close() {
-      ctrl?.close();
-    },
-    abort() {
-      ctrl?.close();
-    },
-  });
-
-  return { transport: { readable, writable }, calls };
 }
 
 function defaultReply(method: string): { result: unknown } {
@@ -143,138 +83,6 @@ function defaultReply(method: string): { result: unknown } {
     };
   }
   return { result: {} };
-}
-
-function wsTextFrame(text: string): Buffer {
-  const payload = Buffer.from(text, "utf8");
-  if (payload.length < 126) {
-    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-  }
-  const header = Buffer.alloc(4);
-  header[0] = 0x81;
-  header[1] = 126;
-  header.writeUInt16BE(payload.length, 2);
-  return Buffer.concat([header, payload]);
-}
-
-function decodeClientFrame(
-  buf: Buffer,
-): { readonly opcode: number; readonly payload: Buffer; readonly rest: Buffer } | undefined {
-  if (buf.length < 2) return undefined;
-  const opcode = (buf[0] ?? 0) & 0x0f;
-  const masked = (buf[1] ?? 0) & 0x80;
-  let len = (buf[1] ?? 0) & 0x7f;
-  let offset = 2;
-  if (len === 126) {
-    if (buf.length < 4) return undefined;
-    len = buf.readUInt16BE(2);
-    offset = 4;
-  } else if (len === 127) {
-    if (buf.length < 10) return undefined;
-    len = Number(buf.readBigUInt64BE(2));
-    offset = 10;
-  }
-  const maskLen = masked !== 0 ? 4 : 0;
-  if (buf.length < offset + maskLen + len) return undefined;
-  const payload = Buffer.alloc(len);
-  for (let i = 0; i < len; i += 1) {
-    const byte = buf[offset + maskLen + i] ?? 0;
-    payload[i] = masked !== 0 ? byte ^ (buf[offset + (i % 4)] ?? 0) : byte;
-  }
-  return { opcode, payload, rest: buf.subarray(offset + maskLen + len) };
-}
-
-async function startFoxhoundWebSocket(
-  onCall: (
-    method: string,
-    params: unknown,
-    id: unknown,
-    sendNotification: (method: string, params: unknown) => void,
-  ) => { result: unknown } | { error: unknown },
-): Promise<{
-  readonly url: string;
-  readonly calls: RecordedRpc[];
-  readonly close: () => Promise<void>;
-}> {
-  const sockets = new Set<Duplex>();
-  const calls: RecordedRpc[] = [];
-  const server = createServer();
-  server.on("upgrade", (req: IncomingMessage, socket: Duplex) => {
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-    const key = req.headers["sec-websocket-key"] ?? "";
-    const accept = createHash("sha1")
-      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-      .digest("base64");
-    socket.write(
-      [
-        "HTTP/1.1 101 Switching Protocols",
-        "Upgrade: websocket",
-        "Connection: Upgrade",
-        `Sec-WebSocket-Accept: ${accept}`,
-        "Sec-WebSocket-Protocol: goodfetch.v0",
-        "",
-        "",
-      ].join("\r\n"),
-    );
-    const sendNotification = (method: string, params: unknown): void => {
-      socket.write(wsTextFrame(JSON.stringify({ jsonrpc: "2.0", method, params })));
-    };
-    let buffered: Buffer = Buffer.alloc(0);
-    socket.on("data", (chunk: Buffer) => {
-      buffered = Buffer.concat([buffered, chunk]);
-      for (;;) {
-        const frame = decodeClientFrame(buffered);
-        if (frame === undefined) return;
-        buffered = frame.rest;
-        if (frame.opcode === 0x8) {
-          socket.end(Buffer.from([0x88, 0x00]));
-          return;
-        }
-        if (frame.opcode !== 0x1) continue;
-        const parsed: unknown = JSON.parse(frame.payload.toString("utf8"));
-        if (!isRecord(parsed) || !("id" in parsed)) continue;
-        const id = parsed["id"];
-        const method = typeof parsed["method"] === "string" ? parsed["method"] : "";
-        const params = parsed["params"];
-        if (method === "hello") {
-          socket.write(
-            wsTextFrame(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  protocol_version: "0.1",
-                  product: "foxhound",
-                  product_version: "0.0.0",
-                  engine_instance: "run-inputs-ws-test",
-                  resolved_settings: [],
-                },
-              }),
-            ),
-          );
-        } else if (method === "bye") {
-          socket.write(wsTextFrame(JSON.stringify({ jsonrpc: "2.0", id, result: {} })));
-        } else {
-          calls.push({ method, params });
-          const reply = onCall(method, params, id, sendNotification);
-          socket.write(wsTextFrame(JSON.stringify({ jsonrpc: "2.0", id, ...reply })));
-        }
-      }
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const address = server.address();
-  const port = typeof address === "object" && address !== null ? address.port : 0;
-  return {
-    url: `ws://127.0.0.1:${port}`,
-    calls,
-    close: async () => {
-      for (const s of sockets) s.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
-  };
 }
 
 async function deprecationsDuring(act: () => Promise<void>): Promise<string[][]> {
@@ -438,24 +246,27 @@ describe("Foxhound shared Run-input preparation", () => {
     const batchRecord = join(dir, "batch.gfrec");
     const crawlRecord = join(dir, "crawl.gfrec");
 
-    const ws = await startFoxhoundWebSocket((method, params, id, sendNotification) => {
-      if (method === "recording.save_as") {
-        const runId = isRecord(params) ? params["run_id"] : "unknown";
-        const content = `saved:${String(runId)}`;
-        sendNotification("$/chunk", {
-          id,
-          data: Buffer.from(content).toString("base64"),
-        });
-        return {
-          result: {
-            written: false,
-            size: Buffer.from(content).length,
-            sha256: createHash("sha256").update(content).digest("hex"),
-          },
-        };
-      }
-      return defaultReply(method);
-    });
+    const ws = await startFoxhoundWsPeer(
+      (method, params, id, sendNotification) => {
+        if (method === "recording.save_as") {
+          const runId = isRecord(params) ? params["run_id"] : "unknown";
+          const content = `saved:${String(runId)}`;
+          sendNotification("$/chunk", {
+            id,
+            data: Buffer.from(content).toString("base64"),
+          });
+          return {
+            result: {
+              written: false,
+              size: Buffer.from(content).length,
+              sha256: createHash("sha256").update(content).digest("hex"),
+            },
+          };
+        }
+        return defaultReply(method);
+      },
+      { engine_instance: "run-inputs-ws-test" },
+    );
 
     try {
       const foxhound = await Foxhound.connect({

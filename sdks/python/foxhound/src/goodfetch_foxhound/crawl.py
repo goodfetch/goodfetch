@@ -42,6 +42,8 @@ from goodfetch_foxhound._crawl_core import (
     R,
     RequestChange,
     ResponseChange,
+    dispatch_add_seed_async,
+    dispatch_add_seed_sync,
     seed,
     sitemap,
 )
@@ -556,19 +558,19 @@ class AsyncAttemptRun(AttemptRunBase):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        candidate = build_seed_for_crawl(
+        return await dispatch_add_seed_async(
             self._reads.crawl,
+            self._reads.add_seed,
             seed_or_url,
             label,
             payload,
-            method,
-            body,
-            headers,
-            priority,
-            forefront,
-            key,
+            method=method,
+            body=body,
+            headers=headers,
+            priority=priority,
+            forefront=forefront,
+            key=key,
         )
-        return await self._reads.add_seed(candidate)
 
     def add_seeds(
         self,
@@ -739,19 +741,19 @@ class AttemptRun(AttemptRunBase):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        candidate = build_seed_for_crawl(
+        return dispatch_add_seed_sync(
             self._reads.crawl,
+            self._reads.add_seed,
             seed_or_url,
             label,
             payload,
-            method,
-            body,
-            headers,
-            priority,
-            forefront,
-            key,
+            method=method,
+            body=body,
+            headers=headers,
+            priority=priority,
+            forefront=forefront,
+            key=key,
         )
-        return self._reads.add_seed(candidate)
 
     def add_seeds(
         self, seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]

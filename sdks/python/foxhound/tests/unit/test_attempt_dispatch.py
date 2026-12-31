@@ -12,14 +12,12 @@ from __future__ import annotations
 
 import base64
 import gc
-import json
 import threading
 import weakref
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ClosedError,
@@ -67,6 +65,8 @@ from goodfetch_foxhound.testing import (
 )
 from pydantic import BaseModel
 
+from ._fake_engine import JsonRpcFakeEngine, crawl_started_result
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -86,7 +86,7 @@ class _DispatchRecord(BaseModel):
     price: int
 
 
-class _ScriptedAttemptEngine(ByteStream):
+class _ScriptedAttemptEngine(JsonRpcFakeEngine):
     """In-memory JSON-RPC engine scripting arbitrary handler and Hook requests."""
 
     def __init__(
@@ -96,11 +96,13 @@ class _ScriptedAttemptEngine(ByteStream):
         on_client_call: dict[str, dict[str, object]] | None = None,
         stall_methods: set[str] | None = None,
     ) -> None:
+        super().__init__(
+            engine_instance="01J0000000000000000005134",
+            buffer_size=256,
+        )
         self._dispatches = dispatches
         self._on_client_call = on_client_call or {}
         self._stall_methods = stall_methods or set()
-        self._tx, self._rx = anyio.create_memory_object_stream[bytes](256)
-        self._buf = bytearray()
         self.replies: dict[str, dict[str, Any]] = {}
         self.client_calls: list[tuple[str, dict[str, Any]]] = []
         self.all_replied = anyio.Event()
@@ -109,191 +111,98 @@ class _ScriptedAttemptEngine(ByteStream):
         self.stalled_thread_event = threading.Event()
         self._stalled_ids: dict[object, str] = {}
 
-    async def _emit(self, payload: dict[str, object]) -> None:
-        await self._tx.send((json.dumps(payload) + "\n").encode("utf-8"))
+    async def handle_reply(self, req_id: object, frame: dict[str, Any]) -> None:
+        if isinstance(req_id, str):
+            self.replies[req_id] = frame
+            if len(self.replies) >= len(self._dispatches):
+                self.all_replied.set()
+                self.all_replied_thread_event.set()
 
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._rx.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            frame = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
-            await self._handle(frame)
-
-    async def _handle(self, frame: dict[str, Any]) -> None:
-        method = frame.get("method")
-        req_id = frame.get("id")
-        if method is None:
-            if isinstance(req_id, str):
-                self.replies[req_id] = frame
-                if len(self.replies) >= len(self._dispatches):
-                    self.all_replied.set()
-                    self.all_replied_thread_event.set()
-            return
-        params = cast("dict[str, Any]", frame.get("params") or {})
-        if method == "hello":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocol_version": "0.1",
-                        "product": "foxhound",
-                        "product_version": "0.0.0",
-                        "engine_instance": "01J0000000000000000005134",
-                        "resolved_settings": [],
-                    },
-                }
-            )
-            return
-        if method == "bye":
-            await self._emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
-            await self._tx.aclose()
-            return
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, Any]
+    ) -> None:
         if method == "$/cancel":
             cancelled_id = params.get("id")
             if cancelled_id in self._stalled_ids:
                 self._stalled_ids.pop(cancelled_id)
-                await self._emit(
+                await self.reply_error(
+                    cancelled_id,
                     {
-                        "jsonrpc": "2.0",
-                        "id": cancelled_id,
-                        "error": {
-                            "code": -32000,
-                            "message": "call cancelled",
-                            "data": {
-                                "code": "call_cancelled",
-                                "group": "caller",
-                                "retryable": False,
-                            },
+                        "code": -32000,
+                        "message": "call cancelled",
+                        "data": {
+                            "code": "call_cancelled",
+                            "group": "caller",
+                            "retryable": False,
                         },
-                    }
+                    },
                 )
             return
         if method == "crawl.start":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "run_id": "run-5134",
-                        "lifecycle": "running",
-                        "started_as": "new",
-                        "needs": "foxhound",
-                        "seeds": [],
-                    },
-                }
-            )
+            await self.reply_result(req_id, crawl_started_result("run-5134"))
             for item in self._dispatches:
-                await self._emit(item)
+                await self.emit(item)
             return
         if method == "run.abort":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "run_id": "run-5134",
-                        "lifecycle": "stopped",
-                        "verdict": "stopped",
-                    },
-                }
-            )
+            await self.reply_run_abort(req_id, "run-5134")
             return
-        self.client_calls.append((str(method), params))
+        self.client_calls.append((method, params))
         if method in self._stall_methods:
-            self._stalled_ids[req_id] = str(method)
+            self._stalled_ids[req_id] = method
             self.stalled_received.set()
             self.stalled_thread_event.set()
             return
         if method in self._on_client_call:
-            reply = dict(self._on_client_call[method])
-            reply["jsonrpc"] = "2.0"
-            reply["id"] = req_id
-            await self._emit(reply)
+            await self.reply_raw(req_id, self._on_client_call[method])
             return
         if method == "session.new_page":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"page_id": "page-child-1"},
-                }
-            )
+            await self.reply_result(req_id, {"page_id": "page-child-1"})
             return
         if method == "run.add_seed":
             seed_obj = cast("dict[str, Any]", params.get("seed") or {})
-            await self._emit(
+            await self.reply_result(
+                req_id,
                 {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "kind": "added",
-                        "id": "seed-from-attempt",
-                        "url": str(seed_obj.get("url", "")),
-                    },
-                }
+                    "kind": "added",
+                    "id": "seed-from-attempt",
+                    "url": str(seed_obj.get("url", "")),
+                },
             )
             return
         if method == "crawl_request.enqueue":
             url = str(params.get("url", ""))
             if url.endswith("/ended-with-reason"):
-                await self._emit(
+                await self.reply_error(
+                    req_id,
                     {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32000,
-                            "message": "attempt ended by lease",
-                            "data": {
-                                "code": "attempt_ended",
-                                "group": "program",
-                                "retryable": False,
-                                "reason": "lease_expired",
-                            },
+                        "code": -32000,
+                        "message": "attempt ended by lease",
+                        "data": {
+                            "code": "attempt_ended",
+                            "group": "program",
+                            "retryable": False,
+                            "reason": "lease_expired",
                         },
-                    }
+                    },
                 )
                 return
             if url.endswith("/ended-no-reason"):
-                await self._emit(
+                await self.reply_error(
+                    req_id,
                     {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32000,
-                            "message": "attempt ended without reason",
-                            "data": {
-                                "code": "attempt_ended",
-                                "group": "program",
-                                "retryable": False,
-                            },
+                        "code": -32000,
+                        "message": "attempt ended without reason",
+                        "data": {
+                            "code": "attempt_ended",
+                            "group": "program",
+                            "retryable": False,
                         },
-                    }
+                    },
                 )
                 return
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"kind": "added", "id": "enq-1", "url": url},
-                }
+            await self.reply_result(
+                req_id, {"kind": "added", "id": "enq-1", "url": url}
             )
-            return
-
-    async def send_eof(self) -> None:
-        await self._tx.aclose()
-
-    async def aclose(self) -> None:
-        await self._tx.aclose()
-        await self._rx.aclose()
 
 
 def _handler_dispatch(
@@ -624,7 +533,6 @@ async def test_handler_endings_and_decoding_parity_async_and_sync() -> None:
     assert async_swallowed == []
     assert sync_swallowed == []
 
-    # Check exact wire outcomes across every branch.
     assert async_summary["h-ok"] == {"result": {}}
     assert async_summary["h-skip"] == {"result": {"skipped": {"message": "done-skip"}}}
     assert async_summary["h-skip-ret"] == {
@@ -652,7 +560,6 @@ async def test_handler_endings_and_decoding_parity_async_and_sync() -> None:
     assert async_summary["h-missing"]["error_data"]["code"] == "handler_failed"
     assert async_summary["h-missing"]["error_data"]["label"] == "undeclared_label"
 
-    # Verify exact AttemptEnding finish reasons on retained contexts (async & sync).
     expected_reasons = {
         "ok": "returned",
         "skip": "skipped",
@@ -1446,159 +1353,111 @@ def test_run_close_prevents_sync_commit_on_swallowed_close_and_non_sdk_blocking(
     assert hook_engine.replies["k-swallow-close"]["error"]["data"]["code"] == "closed"
 
 
-class _EphemeralEngine(ByteStream):
+class _EphemeralEngine(JsonRpcFakeEngine):
     """In-memory engine simulating `crawl.run_handler` and `crawl.run_hook`."""
 
     def __init__(self) -> None:
-        self._tx, self._rx = anyio.create_memory_object_stream[bytes](64)
-        self._buf = bytearray()
+        super().__init__(engine_instance="01J0000000000000000005134")
         self._pending_rpc_id: object | None = None
         self._pending_kind: str | None = None
         self._pending_stage: str | None = None
         self.observed_replies: list[dict[str, Any]] = []
 
-    async def _emit(self, payload: dict[str, object]) -> None:
-        await self._tx.send((json.dumps(payload) + "\n").encode("utf-8"))
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._rx.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            frame = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
-            await self._handle(frame)
-
-    async def _handle(self, frame: dict[str, Any]) -> None:
-        method = frame.get("method")
-        req_id = frame.get("id")
-        if method is None:
-            self.observed_replies.append(frame)
-            rpc_id = self._pending_rpc_id
-            kind = self._pending_kind
-            stage = self._pending_stage
-            self._pending_rpc_id = None
-            self._pending_kind = None
-            self._pending_stage = None
-            usage = {
-                "requests": 1,
-                "responses": 1,
-                "bytes_in": 0,
-                "bytes_out": 0,
-            }
-            if kind == "handler":
-                if "result" in frame and "skipped" in frame["result"]:
-                    ended: dict[str, object] = {
-                        "kind": "skipped",
-                        "reason": "handler",
-                        "message": frame["result"]["skipped"]["message"],
+    async def handle_reply(self, req_id: object, frame: dict[str, Any]) -> None:
+        del req_id
+        self.observed_replies.append(frame)
+        rpc_id = self._pending_rpc_id
+        kind = self._pending_kind
+        stage = self._pending_stage
+        self._pending_rpc_id = None
+        self._pending_kind = None
+        self._pending_stage = None
+        usage = {
+            "requests": 1,
+            "responses": 1,
+            "bytes_in": 0,
+            "bytes_out": 0,
+        }
+        if kind == "handler":
+            if "result" in frame and "skipped" in frame["result"]:
+                ended: dict[str, object] = {
+                    "kind": "skipped",
+                    "reason": "handler",
+                    "message": frame["result"]["skipped"]["message"],
+                }
+            elif "error" in frame:
+                code = frame["error"]["data"]["code"]
+                if code == "retry_requested":
+                    ended = {
+                        "kind": "retry_requested",
+                        "message": frame["error"]["data"]["message"],
                     }
-                elif "error" in frame:
-                    code = frame["error"]["data"]["code"]
-                    if code == "retry_requested":
-                        ended = {
-                            "kind": "retry_requested",
-                            "message": frame["error"]["data"]["message"],
-                        }
-                    else:
-                        ended = {
-                            "kind": "failed",
-                            "error": {
-                                "code": code,
-                                "message": frame["error"]["message"],
-                            },
-                        }
                 else:
-                    ended = {"kind": "returned"}
-                await self._emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "result": {"ended": ended, "tier": "http", "usage": usage},
-                    }
-                )
-            elif kind == "hook":
-                if "result" in frame and "ending" in frame["result"]:
-                    hook_ending = frame["result"]["ending"]
-                    if hook_ending["kind"] == "block":
-                        h_ended: dict[str, object] = {
-                            "kind": "blocked",
-                            "cause": hook_ending["cause"],
-                            "message": hook_ending.get("message"),
-                        }
-                    else:
-                        h_ended = {"kind": "dropped", "reason": hook_ending["reason"]}
-                else:
-                    h_ended = {"kind": "answered"}
-                await self._emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "result": {
-                            "ended": h_ended,
-                            "stage": stage or "before_request",
-                            "tier": "http",
-                            "usage": usage,
+                    ended = {
+                        "kind": "failed",
+                        "error": {
+                            "code": code,
+                            "message": frame["error"]["message"],
                         },
                     }
-                )
-            return
-        params = cast("dict[str, Any]", frame.get("params") or {})
-        if method == "hello":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocol_version": "0.1",
-                        "product": "foxhound",
-                        "product_version": "0.0.0",
-                        "engine_instance": "01J0000000000000000005134",
-                        "resolved_settings": [],
-                    },
-                }
+            else:
+                ended = {"kind": "returned"}
+            await self.reply_result(
+                rpc_id, {"ended": ended, "tier": "http", "usage": usage}
             )
-            return
-        if method == "bye":
-            await self._emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
-            await self._tx.aclose()
-            return
+        elif kind == "hook":
+            if "result" in frame and "ending" in frame["result"]:
+                hook_ending = frame["result"]["ending"]
+                if hook_ending["kind"] == "block":
+                    h_ended: dict[str, object] = {
+                        "kind": "blocked",
+                        "cause": hook_ending["cause"],
+                        "message": hook_ending.get("message"),
+                    }
+                else:
+                    h_ended = {"kind": "dropped", "reason": hook_ending["reason"]}
+            else:
+                h_ended = {"kind": "answered"}
+            await self.reply_result(
+                rpc_id,
+                {
+                    "ended": h_ended,
+                    "stage": stage or "before_request",
+                    "tier": "http",
+                    "usage": usage,
+                },
+            )
+
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, Any]
+    ) -> None:
         if method == "crawl.run_handler":
             self._pending_rpc_id = req_id
             self._pending_kind = "handler"
             ephemeral_id = str(params["request_id"])
-            await self._emit(
+            await self.send_request(
+                f"srv-{ephemeral_id}",
+                "crawl_request.handle",
                 {
-                    "jsonrpc": "2.0",
-                    "id": f"srv-{ephemeral_id}",
-                    "method": "crawl_request.handle",
-                    "params": {
-                        "run_id": f"eph-{ephemeral_id}",
-                        "crawl_request": {
-                            "id": ephemeral_id,
-                            "url": params["url"],
-                            "label": params["label"],
-                            "method": "GET",
-                            "payload": params.get("payload"),
-                            "depth": 0,
-                        },
-                        "attempt": 1,
-                        "lease_epoch": 1,
-                        "page_id": "page-eph",
-                        "session": {
-                            "id": "session-eph",
-                            "proxy_tier": "none",
-                            "revalidate": False,
-                        },
-                        "tier": "http",
+                    "run_id": f"eph-{ephemeral_id}",
+                    "crawl_request": {
+                        "id": ephemeral_id,
+                        "url": params["url"],
+                        "label": params["label"],
+                        "method": "GET",
+                        "payload": params.get("payload"),
+                        "depth": 0,
                     },
-                }
+                    "attempt": 1,
+                    "lease_epoch": 1,
+                    "page_id": "page-eph",
+                    "session": {
+                        "id": "session-eph",
+                        "proxy_tier": "none",
+                        "revalidate": False,
+                    },
+                    "tier": "http",
+                },
             )
             return
         if method == "crawl.run_hook":
@@ -1636,22 +1495,9 @@ class _EphemeralEngine(ByteStream):
                     "dataset": params["dataset"],
                     "data": params["record"],
                 }
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": f"srv-{ephemeral_id}",
-                    "method": "crawl_hook.handle",
-                    "params": hook_params,
-                }
+            await self.send_request(
+                f"srv-{ephemeral_id}", "crawl_hook.handle", hook_params
             )
-            return
-
-    async def send_eof(self) -> None:
-        await self._tx.aclose()
-
-    async def aclose(self) -> None:
-        await self._tx.aclose()
-        await self._rx.aclose()
 
 
 @pytest.mark.anyio

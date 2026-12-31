@@ -450,6 +450,7 @@ impl StateMachineTest for Subject {
                                 .expect("invariant: every host is an entry"),
                             &crawl_request,
                             request,
+                            true,
                         )?;
                         if hop == Hop::Follow {
                             return store.admit_reached(&crawl_request, request);

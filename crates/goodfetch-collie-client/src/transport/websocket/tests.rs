@@ -7,11 +7,14 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::header::{HOST, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
+use std::net::{IpAddr, Ipv4Addr};
+
+use super::super::ExposedHost;
 use super::{ExposedDaemon, Link, open};
 
 fn exposed() -> ExposedDaemon {
     ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: ExposedHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         port: 7700,
         authority: "127.0.0.1:7700".to_owned(),
         tls: false,

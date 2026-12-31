@@ -75,20 +75,21 @@ fn ran(request: &FormatsRequest) -> (u32, u64) {
     json!({ "links": true, "text": true }),
     &[Reader::Untouched, Reader::CleanUp, Reader::MainContent],
 )]
+#[case::passages_main(
+    json!({ "passages": true }),
+    &[Reader::CleanUp, Reader::MainContent],
+)]
+#[case::passages_full(
+    json!({ "passages": true, "markdown": { "content": "full" } }),
+    &[Reader::CleanUp],
+)]
 fn no_reader_outside_the_plan_runs(
     #[case] request: serde_json::Value,
     #[case] formats_readers: &[Reader],
-    #[values(true, false)] learning: bool,
 ) {
     let request: FormatsRequest = serde_json::from_value(request).unwrap();
-    let plan = Plan::of(&Demand {
-        formats: &request,
-        learning,
-    });
+    let plan = Plan::of(&Demand::formats(&request));
     let mut expected = formats_readers.to_vec();
-    if learning {
-        expected.push(Reader::PageSignature);
-    }
     expected.sort_unstable();
     let mut planned: Vec<Reader> = plan.readers().collect();
     planned.sort_unstable();
@@ -102,4 +103,24 @@ fn no_reader_outside_the_plan_runs(
         ),
         "the clean-up's and the main-content step's runs against the plan {plan:?}",
     );
+}
+
+#[test]
+fn selection_and_resolve_drive_demand_plan_clean_up_and_main_content() {
+    let empty = FormatsRequest::default();
+    let selection_plan = Plan::of(&Demand {
+        formats: &empty,
+        has_selection: true,
+        resolve_content: None,
+    });
+    assert!(selection_plan.runs(Reader::CleanUp));
+    assert!(selection_plan.runs(Reader::MainContent));
+
+    let resolve_full_plan = Plan::of(&Demand {
+        formats: &empty,
+        has_selection: false,
+        resolve_content: Some(goodfetch_protocol::page::MarkdownContent::Full),
+    });
+    assert!(resolve_full_plan.runs(Reader::CleanUp));
+    assert!(!resolve_full_plan.runs(Reader::MainContent));
 }

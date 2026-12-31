@@ -78,14 +78,14 @@ fn a_start_with_no_executable_able_to_be_the_pick_fails_with_the_version_refusal
     let settings =
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(std::env::current_exe().unwrap()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(std::env::current_exe().unwrap()),
+        Clock::system(),
+        &settings,
+    );
     machine.record();
 
     let failure = machine
@@ -148,22 +148,22 @@ fn a_newer_collie_raising_the_run_index_past_an_older_foxhound_becomes_the_pick(
         SettingsFiles::of(&home, &foxhound.product_version).machine_settings(Product::Foxhound);
     let collie_settings =
         SettingsFiles::of(&home, &collie.product_version).machine_settings(Product::Collie);
-    let on_foxhound = Machine {
-        identity: &foxhound,
-        home: &home,
-        environment: &environment,
-        executable: Some(foxhound_path),
-        clock: Clock::system(),
-        settings: &foxhound_settings,
-    };
-    let on_collie = Machine {
-        identity: &collie,
-        home: &home,
-        environment: &environment,
-        executable: Some(collie_path),
-        clock: Clock::system(),
-        settings: &collie_settings,
-    };
+    let on_foxhound = Machine::new(
+        &foxhound,
+        &home,
+        &environment,
+        Some(foxhound_path),
+        Clock::system(),
+        &foxhound_settings,
+    );
+    let on_collie = Machine::new(
+        &collie,
+        &home,
+        &environment,
+        Some(collie_path),
+        Clock::system(),
+        &collie_settings,
+    );
     on_foxhound.record();
     on_collie.record();
     if let Some(lowest_minor) = lowest_minor {
@@ -197,29 +197,35 @@ fn stop_waits_across_start_lock_and_stops_newly_published_daemon() {
     let settings =
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(std::env::current_exe().unwrap()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(std::env::current_exe().unwrap()),
+        Clock::system(),
+        &settings,
+    );
     let files = DaemonFiles::of(&home, &identity.product_version);
     let start_lock = files.start_lock().unwrap();
 
-    let (started_tx, started_rx) = mpsc::channel();
+    let (waiting_tx, waiting_rx) = mpsc::channel();
     let (result_tx, result_rx) = mpsc::channel();
 
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            started_tx.send(()).unwrap();
-            let outcome = machine.stop(Stop::request(&super::runtime()));
+            let mut notified = false;
+            let outcome = machine.stop_with(Stop::request(&super::runtime()), || {
+                if !notified {
+                    notified = true;
+                    waiting_tx.send(()).unwrap();
+                }
+            });
             let _ = result_tx.send(outcome);
         });
 
-        started_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        waiting_rx.recv_timeout(Duration::from_secs(5)).expect(
+            "Machine::stop should reach wait_for_handover_replacement while start_lock is held",
+        );
         if let Ok(early) = result_rx.try_recv() {
             panic!(
                 "Machine::stop returned early while start_lock was held: {:?}",
@@ -307,14 +313,14 @@ fn stop_on_empty_home_returns_none_without_creating_start_lock() {
     let settings =
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(std::env::current_exe().unwrap()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(std::env::current_exe().unwrap()),
+        Clock::system(),
+        &settings,
+    );
 
     let stopped = machine
         .stop(Stop::request(&super::runtime()))
@@ -417,14 +423,14 @@ fn stop_retries_when_handover_replacement_publishes(#[case] old_reply: Option<u6
     let settings =
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(std::env::current_exe().unwrap()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(std::env::current_exe().unwrap()),
+        Clock::system(),
+        &settings,
+    );
     let files = DaemonFiles::of(&home, &identity.product_version);
     let pid = std::process::id();
 
@@ -501,14 +507,14 @@ fn stop_does_not_deadlock_when_replacement_already_holds_serving_lock(
     let settings =
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(std::env::current_exe().unwrap()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(std::env::current_exe().unwrap()),
+        Clock::system(),
+        &settings,
+    );
     let files = DaemonFiles::of(&home, &identity.product_version);
     let pid = std::process::id();
 
@@ -581,14 +587,16 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
     let settings =
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(std::env::current_exe().unwrap()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let waiting = goodfetch_test_support::runtime();
+    let clock = waiting.block_on(async { Clock::paused(std::time::UNIX_EPOCH) });
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(std::env::current_exe().unwrap()),
+        clock,
+        &settings,
+    );
     let files = DaemonFiles::of(&home, &identity.product_version);
     let pid = std::process::id();
 
@@ -606,6 +614,31 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
 
     let daemon_files = files.clone();
     let replacement_version = identity.product_version.clone();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let (published_tx, published_rx) = mpsc::channel::<()>();
+    let new_listener = bind_loopback_listener();
+    let new_addr = new_listener.local_addr().unwrap();
+    let publish_files = files.clone();
+    let publish_tasks = TaskTracker::new();
+    let publish_task = publish_tasks.spawn_on(
+        async move {
+            let _ = closed_rx.await;
+            // Advance virtual time across multiple STOP_POLL ticks while
+            // `serving_lock` is held and no runtime file is published yet.
+            clock.sleep(Duration::from_millis(40)).await;
+            publish_files
+                .publish(&DaemonRuntimeFile {
+                    endpoint: DaemonEndpoint::Tcp(new_addr),
+                    token: DaemonToken::new("replacement-token"),
+                    version: replacement_version,
+                    pid,
+                })
+                .unwrap();
+            drop(handover_start_lock);
+            let _ = published_tx.send(());
+        },
+        waiting.handle(),
+    );
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let (old_stream, stop_request) = accept_stop_request(&old_listener);
@@ -613,31 +646,24 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
             drop(old_serving_lock);
 
             // Replacement holds `serving_lock` before publishing its runtime file.
-            let new_listener = bind_loopback_listener();
             let new_serving_lock = daemon_files.serving_lock().unwrap();
             finish_stop_request(old_stream, &stop_request, None);
+            let _ = closed_tx.send(());
 
-            std::thread::sleep(Duration::from_millis(40));
-            daemon_files
-                .publish(&DaemonRuntimeFile {
-                    endpoint: DaemonEndpoint::Tcp(new_listener.local_addr().unwrap()),
-                    token: DaemonToken::new("replacement-token"),
-                    version: replacement_version,
-                    pid,
-                })
-                .unwrap();
-            drop(handover_start_lock);
-
+            published_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("paused-clock task should publish replacement runtime file");
             serve_one_stop(&new_listener, Some(5));
             daemon_files.unpublish(pid).unwrap();
             drop(new_serving_lock);
         });
 
         let stopped = machine
-            .stop(Stop::request(&super::runtime()))
+            .stop(Stop::request(&waiting))
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 5 }));
     });
+    waiting.block_on(publish_task).unwrap();
 
     assert!(
         files.running().unwrap().is_none(),
@@ -680,14 +706,14 @@ impl SlowDaemon {
         let environment = BTreeMap::new();
         let waiting = goodfetch_test_support::runtime();
         let clock = waiting.block_on(async { Clock::paused(std::time::UNIX_EPOCH) });
-        let machine = Machine {
-            identity: &identity,
-            home: &home,
-            environment: &environment,
-            executable: Some(std::env::current_exe().unwrap()),
+        let machine = Machine::new(
+            &identity,
+            &home,
+            &environment,
+            Some(std::env::current_exe().unwrap()),
             clock,
-            settings: &settings,
-        };
+            &settings,
+        );
         let files = machine.files();
         let serving_lock = files.serving_lock().unwrap();
         let running = DaemonRuntimeFile {
@@ -940,14 +966,14 @@ fn logon_task_exits_without_starting_pick_once_service_record_is_removed() {
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
     let executable = std::env::current_exe().unwrap();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(executable.clone()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(executable.clone()),
+        Clock::system(),
+        &settings,
+    );
     machine.record();
 
     // Without a service record (`daemon uninstall` already removed `service.json`),

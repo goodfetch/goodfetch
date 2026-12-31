@@ -6,7 +6,6 @@
 //! agent surface exposes the exact same tool names, descriptions, input
 //! schemas, operation classes, and profile membership.
 
-use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -15,7 +14,8 @@ mod dedup;
 mod hoist;
 mod nullable;
 mod schema;
-pub use schema::input_schema_for;
+mod walk;
+pub use schema::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS, input_schema_for};
 
 use crate::catalog::{Operation, OperationClass, OperationKind, Product, Reach, SDK_ONLY};
 use crate::entries::{MODULES, operations_of};
@@ -25,26 +25,6 @@ pub const MAX_TOOL_NAME_CHARS: usize = 39;
 
 /// Maximum length of an MCP tool description (ADR 0065, spec #608).
 pub const MAX_DESCRIPTION_CHARS: usize = 2048;
-
-/// Parameter omitted from `run_start` and `recipe_start` input schemas on MCP
-/// and Framework adapter surfaces because accepting a plugin change is a
-/// granting operation (ADR 0011, ADR 0033, spec #608).
-pub const OMITTED_GRANTING_PARAMS: &[(&str, &str)] = &[
-    ("run.start", "accept_plugin_change"),
-    ("recipe.start", "accept_plugin_change"),
-];
-
-/// Handler-bearing parameters omitted from `crawl_start`'s MCP input schema
-/// because no SDK handler or Hook in code crosses MCP (ADR 0104, spec #611,
-/// issue 1516).
-pub const OMITTED_HANDLER_PARAMS: &[(&str, &str)] = &[
-    ("crawl.start", "hooks"),
-    ("crawl.start", "labels"),
-    ("crawl.start", "datasets"),
-    ("batch.start", "hooks"),
-    ("batch.start", "labels"),
-    ("batch.start", "datasets"),
-];
 
 /// Operations kept off every MCP profile and Framework adapter regardless of
 /// Product (ADRs 0011, 0029, 0041, 0042, 0089, 0092, 0099, 0101, 0106;
@@ -555,17 +535,14 @@ fn in_data_profile(operation: &Operation) -> bool {
     )
 }
 
-/// Returns the Duration setting key governing `operation`'s own call-wait
-/// timeout, or `None` when the operation takes no call-wait timeout or is a
-/// Run-lifetime opener (`OperationKind::Opener`, ADR 0080).
-#[must_use]
-pub fn timeout_setting_for(operation: &Operation) -> Option<&'static str> {
+fn timeout_setting_from_generated(
+    operation: &Operation,
+    root: &Value,
+    defs: &Map<String, Value>,
+) -> Option<&'static str> {
     if operation.kind == OperationKind::Opener {
         return None;
     }
-    let mut generator = SchemaSettings::draft2020_12().into_generator();
-    let root = (operation.params)(&mut generator).to_value();
-    let defs = generator.definitions();
     let object = root.as_object().and_then(|map| {
         map.get("$ref")
             .and_then(Value::as_str)
@@ -588,9 +565,24 @@ pub fn timeout_setting_for(operation: &Operation) -> Option<&'static str> {
         .map(|entry| entry.name)
 }
 
+/// Returns the Duration setting key governing `operation`'s own call-wait
+/// timeout, or `None` when the operation takes no call-wait timeout or is a
+/// Run-lifetime opener (`OperationKind::Opener`, ADR 0080).
+#[must_use]
+pub fn timeout_setting_for(operation: &Operation) -> Option<&'static str> {
+    if operation.kind == OperationKind::Opener {
+        return None;
+    }
+    let (root, defs) = schema::generate_raw_params_schema(operation);
+    timeout_setting_from_generated(operation, &root, &defs)
+}
+
 /// Projects a single catalog [`Operation`] onto its [`McpToolSpec`].
 #[must_use]
 pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
+    let (root, defs) = schema::generate_raw_params_schema(operation);
+    let timeout_setting = timeout_setting_from_generated(operation, &root, &defs);
+    let input_schema = schema::input_schema_from_generated(operation, root, defs);
     McpToolSpec {
         name: tool_name(operation.name),
         operation: operation.name,
@@ -598,8 +590,8 @@ pub fn project_operation(operation: &'static Operation) -> McpToolSpec {
         class: operation.class,
         open_world: is_open_world(operation),
         cancellable: operation.cancellable,
-        timeout_setting: timeout_setting_for(operation),
-        input_schema: input_schema_for(operation),
+        timeout_setting,
+        input_schema,
     }
 }
 
@@ -706,6 +698,8 @@ pub fn code_mode_declarations(product: Product, profile: ProfileName) -> String 
 
 #[cfg(test)]
 mod tests {
+    use schemars::generate::SchemaSettings;
+
     use super::*;
 
     fn find_operation(name: &str) -> &'static Operation {

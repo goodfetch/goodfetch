@@ -43,6 +43,8 @@ from goodfetch_foxhound.generated.errors import PayloadInvalidError
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_test_support import Finished, play_script, protocol_counts
 
+from ._fake_engine import JsonRpcFakeEngine, crawl_started_result
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
@@ -463,7 +465,7 @@ def test_names_a_handlers_own_exception_with_its_type_message_and_frames() -> No
     }
 
 
-class _AttemptFakeEngine(ByteStream):
+class _AttemptFakeEngine(JsonRpcFakeEngine):
     """In-memory fake engine serving scripted `crawl_request.handle` attempts."""
 
     def __init__(
@@ -473,131 +475,76 @@ class _AttemptFakeEngine(ByteStream):
         *,
         dispatch_on_start: bool = True,
     ) -> None:
+        super().__init__(auto_bye=False, product_version="0.1.0")
         self._run_id = run_id
         self._requests = list(requests)
         self._dispatch_on_start = dispatch_on_start
-        self._to_client_send, self._to_client_recv = anyio.create_memory_object_stream[
-            bytes
-        ](64)
-        self._buf = bytearray()
         self.new_page_params: list[dict[str, object]] = []
         self.run_new_page_params: list[dict[str, object]] = []
         self.handled = anyio.Event()
         self.done = threading.Event()
         self._answers = 0
 
-    async def _send_json(self, message: dict[str, object]) -> None:
-        await self._to_client_send.send((json.dumps(message) + "\n").encode("utf-8"))
-
     async def send_attempt(self, req_id: str, epoch: int) -> None:
         """Sends one `crawl_request.handle` request in `session-1`."""
-        await self._send_json(
+        await self.send_request(
+            f"handle-{req_id}",
+            "crawl_request.handle",
             {
-                "jsonrpc": "2.0",
-                "id": f"handle-{req_id}",
-                "method": "crawl_request.handle",
-                "params": {
-                    "run_id": self._run_id,
-                    "crawl_request": {
-                        "id": req_id,
-                        "url": f"https://shop.test/{req_id}",
-                        "label": "page",
-                        "method": "GET",
-                    },
-                    "attempt": 1,
-                    "lease_epoch": epoch,
-                    "page_id": f"page-{req_id}",
-                    "session": {"id": "session-1"},
-                    "tier": "browser",
+                "run_id": self._run_id,
+                "crawl_request": {
+                    "id": req_id,
+                    "url": f"https://shop.test/{req_id}",
+                    "label": "page",
+                    "method": "GET",
                 },
-            }
+                "attempt": 1,
+                "lease_epoch": epoch,
+                "page_id": f"page-{req_id}",
+                "session": {"id": "session-1"},
+                "tier": "browser",
+            },
         )
 
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._to_client_recv.receive()
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, object]
+    ) -> None:
+        if method == "crawl.start":
+            await self.reply_result(req_id, crawl_started_result(self._run_id))
+            if self._dispatch_on_start:
+                for item_id, epoch in self._requests:
+                    await self.send_attempt(item_id, epoch)
+        elif method == "run.new_page":
+            self.run_new_page_params.append(params)
+            await self.reply_result(
+                req_id,
+                {
+                    "page_id": f"program-{len(self.run_new_page_params)}",
+                    "session_id": "session-1",
+                },
+            )
+            if not self._dispatch_on_start:
+                for item_id, epoch in self._requests:
+                    await self.send_attempt(item_id, epoch)
+        elif method == "session.new_page":
+            self.new_page_params.append(params)
+            await self.reply_result(
+                req_id,
+                {
+                    "page_id": f"opened-{len(self.new_page_params)}",
+                    "session_id": params["session_id"],
+                },
+            )
+        elif method == "run.abort":
+            await self.reply_result(req_id, {})
 
-    async def send(self, item: bytes) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            line, _, rest = self._buf.partition(b"\n")
-            self._buf = bytearray(rest)
-            message = cast("dict[str, object]", json.loads(line.decode("utf-8")))
-            method = message.get("method")
-            msg_id = message.get("id")
-            if method == "hello":
-                await self._send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "engine_version": "0.1.0",
-                            "product": "foxhound",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "crawl.start":
-                await self._send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "run_id": self._run_id,
-                            "lifecycle": "running",
-                            "needs": "foxhound",
-                            "started_as": "new",
-                            "seeds": [],
-                        },
-                    }
-                )
-                if self._dispatch_on_start:
-                    for req_id, epoch in self._requests:
-                        await self.send_attempt(req_id, epoch)
-            elif method == "run.new_page":
-                params = cast("dict[str, object]", message["params"])
-                self.run_new_page_params.append(params)
-                await self._send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "page_id": f"program-{len(self.run_new_page_params)}",
-                            "session_id": "session-1",
-                        },
-                    }
-                )
-                if not self._dispatch_on_start:
-                    for req_id, epoch in self._requests:
-                        await self.send_attempt(req_id, epoch)
-            elif method == "session.new_page":
-                params = cast("dict[str, object]", message["params"])
-                self.new_page_params.append(params)
-                await self._send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "page_id": f"opened-{len(self.new_page_params)}",
-                            "session_id": params["session_id"],
-                        },
-                    }
-                )
-            elif method == "run.abort":
-                await self._send_json({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-            elif method is None and isinstance(msg_id, str):
-                self._answers += 1
-                if self._answers >= len(self._requests):
-                    self.handled.set()
-                    self.done.set()
-
-    async def send_eof(self) -> None:
-        await self._to_client_send.aclose()
-
-    async def aclose(self) -> None:
-        await self._to_client_send.aclose()
-        await self._to_client_recv.aclose()
+    async def handle_reply(self, req_id: object, frame: dict[str, object]) -> None:
+        del frame
+        if isinstance(req_id, str):
+            self._answers += 1
+            if self._answers >= len(self._requests):
+                self.handled.set()
+                self.done.set()
 
 
 def _attempt_pair(params: dict[str, object]) -> tuple[object, object]:
@@ -1190,133 +1137,79 @@ def test_sync_crawl_context_kept_response_and_kept_responses() -> None:
     assert sync_queued_error[0].details.get("waited_for") == "calls_in_flight"
 
 
-class _ContextContractEngine(ByteStream):
+class _ContextContractEngine(JsonRpcFakeEngine):
     """Minimal in-memory engine serving two requests with depth, tier, and response."""
 
     def __init__(self, run_id: str) -> None:
+        super().__init__(auto_bye=False, engine_instance="inst")
         self._run_id = run_id
-        self._incoming: list[bytes] = []
-        self._buffer = b""
-        self._ready = anyio.Event()
-        self._closed = False
         self.replies: dict[str, dict[str, object]] = {}
         self.handled = anyio.Event()
         self.done = threading.Event()
 
-    def _push(self, message: dict[str, object]) -> None:
-        self._incoming.append(f"{json.dumps(message)}\n".encode())
-        self._ready.set()
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        while not self._incoming:
-            if self._closed:
-                raise anyio.EndOfStream
-            self._ready = anyio.Event()
-            await self._ready.wait()
-        return self._incoming.pop(0)
-
-    async def send(self, item: bytes | bytearray | memoryview) -> None:
-        self._buffer += bytes(item)
-        while b"\n" in self._buffer:
-            line, self._buffer = self._buffer.split(b"\n", 1)
-            if not line.strip():
-                continue
-            parsed: dict[str, object] = json.loads(line)
-            msg_id = parsed.get("id")
-            method = parsed.get("method")
-            if method == "hello":
-                self._push(
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, object]
+    ) -> None:
+        del params
+        if method == "crawl.start":
+            await self.reply_result(req_id, crawl_started_result(self._run_id))
+            for item_id, depth, attempt, tier in (
+                ("req-skip", 2, 1, "http"),
+                ("req-retry", 3, 2, "custom_tier"),
+            ):
+                await self.send_request(
+                    f"srv-{item_id}",
+                    "crawl_request.handle",
                     {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "inst",
+                        "run_id": self._run_id,
+                        "crawl_request": {
+                            "id": item_id,
+                            "url": f"https://shop.test/{item_id}",
+                            "label": "page",
+                            "method": "GET",
+                            "depth": depth,
                         },
-                    }
-                )
-            elif method == "crawl.start":
-                self._push(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "run_id": self._run_id,
-                            "lifecycle": "running",
-                            "needs": "foxhound",
-                            "started_as": "new",
+                        "attempt": attempt,
+                        "lease_epoch": 1,
+                        "page_id": f"page-{item_id}",
+                        "session": {
+                            "id": "session-1",
+                            "proxy_tier": "none",
+                            "revalidate": False,
                         },
-                    }
-                )
-                for req_id, depth, attempt, tier in (
-                    ("req-skip", 2, 1, "http"),
-                    ("req-retry", 3, 2, "custom_tier"),
-                ):
-                    self._push(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": f"srv-{req_id}",
-                            "method": "crawl_request.handle",
-                            "params": {
-                                "run_id": self._run_id,
-                                "crawl_request": {
-                                    "id": req_id,
-                                    "url": f"https://shop.test/{req_id}",
-                                    "label": "page",
-                                    "method": "GET",
-                                    "depth": depth,
+                        "tier": tier,
+                        "response": {
+                            "url": f"https://shop.test/final/{item_id}",
+                            "status": 200,
+                            "status_text": "OK",
+                            "headers": {"content-type": "text/html"},
+                            "encoding": "UTF-8",
+                            "request_id": f"doc-{item_id}",
+                            "from_service_worker": False,
+                            "redirect_chain": [
+                                {
+                                    "url": f"https://shop.test/{item_id}",
+                                    "status": 302,
+                                    "refresh": False,
                                 },
-                                "attempt": attempt,
-                                "lease_epoch": 1,
-                                "page_id": f"page-{req_id}",
-                                "session": {
-                                    "id": "session-1",
-                                    "proxy_tier": "none",
-                                    "revalidate": False,
-                                },
-                                "tier": tier,
-                                "response": {
-                                    "url": f"https://shop.test/final/{req_id}",
+                                {
+                                    "url": f"https://shop.test/bounce/{item_id}",
                                     "status": 200,
-                                    "status_text": "OK",
-                                    "headers": {"content-type": "text/html"},
-                                    "encoding": "UTF-8",
-                                    "request_id": f"doc-{req_id}",
-                                    "from_service_worker": False,
-                                    "redirect_chain": [
-                                        {
-                                            "url": f"https://shop.test/{req_id}",
-                                            "status": 302,
-                                            "refresh": False,
-                                        },
-                                        {
-                                            "url": f"https://shop.test/bounce/{req_id}",
-                                            "status": 200,
-                                            "refresh": True,
-                                        },
-                                    ],
+                                    "refresh": True,
                                 },
-                            },
-                        }
-                    )
-            elif method == "run.abort":
-                self._push({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-            elif method is None and isinstance(msg_id, str):
-                self.replies[msg_id] = parsed
-                if len(self.replies) == 2:
-                    self.handled.set()
-                    self.done.set()
+                            ],
+                        },
+                    },
+                )
+        elif method == "run.abort":
+            await self.reply_result(req_id, {})
 
-    async def send_eof(self) -> None:
-        self._closed = True
-        self._ready.set()
-
-    async def aclose(self) -> None:
-        self._closed = True
-        self._ready.set()
+    async def handle_reply(self, req_id: object, frame: dict[str, object]) -> None:
+        if isinstance(req_id, str):
+            self.replies[req_id] = frame
+            if len(self.replies) == 2:
+                self.handled.set()
+                self.done.set()
 
 
 @pytest.mark.covers("story:11-1026", "story:11-1029", "story:11-1032")
@@ -1440,12 +1333,13 @@ def test_sync_crawl_context_exposes_depth_attempt_tier_response_skip_retry() -> 
     assert err["data"]["code"] == "retry_requested"
 
 
-class _ContentTypesAndKeptEngine(ByteStream):
+class _ContentTypesAndKeptEngine(JsonRpcFakeEngine):
     """In-memory engine for `crawl.content_types` and `kept_response(s)`."""
 
     def __init__(
         self, run_id: str, pdf_path: str, json_path: str, pdf_len: int, json_len: int
     ) -> None:
+        super().__init__(auto_bye=False, engine_instance="inst")
         self.run_id = run_id
         self.pdf_path = pdf_path
         self.json_path = json_path
@@ -1453,162 +1347,105 @@ class _ContentTypesAndKeptEngine(ByteStream):
         self.json_len = json_len
         self.start_params: dict[str, object] = {}
         self.replies: dict[str, dict[str, object]] = {}
-        self._incoming: list[bytes] = []
-        self._buffer = b""
-        self._closed = False
-        self._ready = anyio.Event()
         self.handled = anyio.Event()
         self.done = threading.Event()
 
-    def _push(self, message: dict[str, object]) -> None:
-        self._incoming.append(f"{json.dumps(message)}\n".encode())
-        self._ready.set()
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        while not self._incoming:
-            if self._closed:
-                raise anyio.EndOfStream
-            self._ready = anyio.Event()
-            await self._ready.wait()
-        return self._incoming.pop(0)
-
-    def _on_message(self, message: dict[str, object]) -> None:
-        req_id = message.get("id")
-        method = message.get("method")
-        params = message.get("params")
-        params_dict: dict[str, object] = (
-            cast("dict[str, object]", params) if isinstance(params, dict) else {}
-        )
-        if method == "hello":
-            self._push(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocol_version": "0.1",
-                        "product": "foxhound",
-                        "product_version": "0.0.0",
-                        "engine_instance": "inst",
-                    },
-                }
-            )
-        elif method == "crawl.start":
-            self.start_params = params_dict
-            self._push(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "run_id": self.run_id,
-                        "lifecycle": "running",
-                        "needs": "foxhound",
-                        "started_as": "new",
-                    },
-                }
-            )
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, object]
+    ) -> None:
+        if method == "crawl.start":
+            self.start_params = params
+            await self.reply_result(req_id, crawl_started_result(self.run_id))
             for rid, label, url, ct in (
                 ("req-pdf", "pdf", "https://files.test/report.pdf", "application/pdf"),
                 ("req-keep", "keeping", "https://access.test/page-events", "text/html"),
                 ("req-none", "not_keeping", "https://access.test/plain", "text/html"),
             ):
-                self._push(
+                await self.send_request(
+                    f"srv-{rid}",
+                    "crawl_request.handle",
                     {
-                        "jsonrpc": "2.0",
-                        "id": f"srv-{rid}",
-                        "method": "crawl_request.handle",
-                        "params": {
-                            "run_id": self.run_id,
-                            "crawl_request": {
-                                "id": rid,
-                                "url": url,
-                                "label": label,
-                                "method": "GET",
-                                "depth": 0,
-                            },
-                            "attempt": 1,
-                            "lease_epoch": 1,
-                            "page_id": f"page-{rid}",
-                            "session": {
-                                "id": "session-1",
-                                "proxy_tier": "none",
-                                "revalidate": False,
-                            },
-                            "tier": "http" if label == "pdf" else "browser",
-                            "response": {
-                                "url": url,
-                                "status": 200,
-                                "status_text": "OK",
-                                "headers": {"content-type": ct},
-                                "encoding": None,
-                                "request_id": f"doc-{rid}",
-                                "from_service_worker": False,
-                                "redirect_chain": [],
-                            },
+                        "run_id": self.run_id,
+                        "crawl_request": {
+                            "id": rid,
+                            "url": url,
+                            "label": label,
+                            "method": "GET",
+                            "depth": 0,
                         },
-                    }
+                        "attempt": 1,
+                        "lease_epoch": 1,
+                        "page_id": f"page-{rid}",
+                        "session": {
+                            "id": "session-1",
+                            "proxy_tier": "none",
+                            "revalidate": False,
+                        },
+                        "tier": "http" if label == "pdf" else "browser",
+                        "response": {
+                            "url": url,
+                            "status": 200,
+                            "status_text": "OK",
+                            "headers": {"content-type": ct},
+                            "encoding": None,
+                            "request_id": f"doc-{rid}",
+                            "from_service_worker": False,
+                            "redirect_chain": [],
+                        },
+                    },
                 )
         elif method in ("page.content", "locator.wait_for"):
-            self._push(
+            await self.reply_error(
+                req_id,
                 {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32000,
-                        "message": (
-                            f"`{method}` reads the page's document, but its "
-                            "response is `application/pdf`, which holds none."
+                    "code": -32000,
+                    "message": (
+                        f"`{method}` reads the page's document, but its "
+                        "response is `application/pdf`, which holds none."
+                    ),
+                    "data": {
+                        "code": "response_not_document",
+                        "group": "program",
+                        "retryable": False,
+                        "content_type": "application/pdf",
+                        "call": method,
+                        "fix": (
+                            "Read the body from the handler's response "
+                            "(`ctx.response`); its page holds no document."
                         ),
+                    },
+                },
+            )
+        elif method == "response.body":
+            is_pdf = params.get("request_id") == "doc-req-pdf"
+            await self.reply_result(
+                req_id,
+                {
+                    "run_id": self.run_id,
+                    "body": ("a" if is_pdf else "b") * 64,
+                    "path": self.pdf_path if is_pdf else self.json_path,
+                    "size": self.pdf_len if is_pdf else self.json_len,
+                    "encoding": "UTF-8",
+                },
+            )
+        elif method in ("crawl_request.kept_response", "crawl_request.kept_responses"):
+            if params.get("crawl_request_id") == "req-none":
+                await self.reply_error(
+                    req_id,
+                    {
+                        "code": -32000,
+                        "message": "The Label `not_keeping` keeps no responses.",
                         "data": {
-                            "code": "response_not_document",
+                            "code": "responses_not_kept",
                             "group": "program",
                             "retryable": False,
-                            "content_type": "application/pdf",
-                            "call": method,
+                            "label": "not_keeping",
                             "fix": (
-                                "Read the body from the handler's response "
-                                "(`ctx.response`); its page holds no document."
+                                "set `fetch.kept_responses.urls` on the "
+                                "Label `not_keeping` or on the Run"
                             ),
                         },
                     },
-                }
-            )
-        elif method == "response.body":
-            is_pdf = params_dict.get("request_id") == "doc-req-pdf"
-            self._push(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "run_id": self.run_id,
-                        "body": ("a" if is_pdf else "b") * 64,
-                        "path": self.pdf_path if is_pdf else self.json_path,
-                        "size": self.pdf_len if is_pdf else self.json_len,
-                        "encoding": "UTF-8",
-                    },
-                }
-            )
-        elif method in ("crawl_request.kept_response", "crawl_request.kept_responses"):
-            if params_dict.get("crawl_request_id") == "req-none":
-                self._push(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32000,
-                            "message": "The Label `not_keeping` keeps no responses.",
-                            "data": {
-                                "code": "responses_not_kept",
-                                "group": "program",
-                                "retryable": False,
-                                "label": "not_keeping",
-                                "fix": (
-                                    "set `fetch.kept_responses.urls` on the "
-                                    "Label `not_keeping` or on the Run"
-                                ),
-                            },
-                        },
-                    }
                 )
             else:
                 kept: dict[str, object] = {
@@ -1626,29 +1463,16 @@ class _ContentTypesAndKeptEngine(ByteStream):
                     if method == "crawl_request.kept_response"
                     else {"responses": [kept]}
                 )
-                self._push({"jsonrpc": "2.0", "id": req_id, "result": result})
+                await self.reply_result(req_id, result)
         elif method == "run.abort":
-            self._push({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method is None and isinstance(req_id, str):
-            self.replies[req_id] = message
+            await self.reply_result(req_id, {})
+
+    async def handle_reply(self, req_id: object, frame: dict[str, object]) -> None:
+        if isinstance(req_id, str):
+            self.replies[req_id] = frame
             if len(self.replies) == 3:
                 self.handled.set()
                 self.done.set()
-
-    async def send(self, item: bytes | bytearray | memoryview) -> None:
-        self._buffer += bytes(item)
-        while b"\n" in self._buffer:
-            line, self._buffer = self._buffer.split(b"\n", 1)
-            if line.strip():
-                self._on_message(json.loads(line))
-
-    async def send_eof(self) -> None:
-        self._closed = True
-        self._ready.set()
-
-    async def aclose(self) -> None:
-        self._closed = True
-        self._ready.set()
 
 
 @pytest.mark.covers("story:11-1030", "story:11-1031")
@@ -1820,142 +1644,86 @@ def test_sync_content_types_and_kept_responses(tmp_path: Path) -> None:
     assert kept_json == [{"items": [1, 2]}]
 
 
-class _AttemptEndingsEngine(ByteStream):
+class _AttemptEndingsEngine(JsonRpcFakeEngine):
     """In-memory engine dispatching store/stale/skip/retry/bug/goodfetch cases."""
 
     def __init__(self, run_id: str) -> None:
+        super().__init__(
+            auto_bye=False,
+            product_version="0.1.0",
+            engine_instance="test-engine",
+        )
         self.run_id = run_id
         self.replies: dict[str, dict[str, object]] = {}
         self.enqueued_ids: list[str] = []
-        self._incoming: list[bytes] = []
-        self._buffer = b""
-        self._closed = False
-        self._ready = anyio.Event()
         self.handled = anyio.Event()
         self.done = threading.Event()
 
-    def _emit(self, message: dict[str, object]) -> None:
-        self._incoming.append(f"{json.dumps(message)}\n".encode())
-        self._ready.set()
-
-    def _dispatch(self, srv_id: str, req_id: str, url: str, epoch: int) -> None:
-        self._emit(
+    async def _dispatch(self, srv_id: str, req_id: str, url: str, epoch: int) -> None:
+        await self.send_request(
+            srv_id,
+            "crawl_request.handle",
             {
-                "jsonrpc": "2.0",
-                "id": srv_id,
-                "method": "crawl_request.handle",
-                "params": {
-                    "run_id": self.run_id,
-                    "crawl_request": {
-                        "id": req_id,
-                        "url": url,
-                        "label": "page",
-                        "method": "GET",
-                        "depth": 0,
-                    },
-                    "attempt": 1,
-                    "lease_epoch": epoch,
-                    "page_id": f"page-{req_id}",
-                    "session": {"id": "s1", "pool": "run"},
-                    "tier": "http",
+                "run_id": self.run_id,
+                "crawl_request": {
+                    "id": req_id,
+                    "url": url,
+                    "label": "page",
+                    "method": "GET",
+                    "depth": 0,
                 },
-            }
+                "attempt": 1,
+                "lease_epoch": epoch,
+                "page_id": f"page-{req_id}",
+                "session": {"id": "s1", "pool": "run"},
+                "tier": "http",
+            },
         )
 
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        while not self._incoming:
-            if self._closed:
-                raise anyio.EndOfStream
-            self._ready = anyio.Event()
-            await self._ready.wait()
-        return self._incoming.pop(0)
-
-    async def send(self, item: bytes) -> None:
-        self._buffer += item
-        while b"\n" in self._buffer:
-            line, self._buffer = self._buffer.split(b"\n", 1)
-            if not line.strip():
-                continue
-            parsed: object = json.loads(line.decode())
-            if not isinstance(parsed, dict):
-                continue
-            msg = cast("dict[str, object]", parsed)
-            method = msg.get("method")
-            msg_id = msg.get("id")
-            if isinstance(method, str) and msg_id is not None:
-                if method == "hello":
-                    self._emit(
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, object]
+    ) -> None:
+        if method == "crawl.start":
+            await self.reply_result(
+                req_id,
+                crawl_started_result(
+                    self.run_id,
+                    seeds=[
                         {
-                            "jsonrpc": "2.0",
-                            "id": msg_id,
-                            "result": {
-                                "protocol_version": "0.1",
-                                "product": "foxhound",
-                                "product_version": "0.1.0",
-                                "engine_instance": "test-engine",
-                                "resolved_settings": [],
-                            },
+                            "added": True,
+                            "id": "1",
+                            "url": "https://shop.test/store",
                         }
-                    )
-                elif method == "crawl.start":
-                    self._emit(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": msg_id,
-                            "result": {
-                                "run_id": self.run_id,
-                                "lifecycle": "running",
-                                "started_as": "new",
-                                "needs": "foxhound",
-                                "seeds": [
-                                    {
-                                        "added": True,
-                                        "id": "1",
-                                        "url": "https://shop.test/store",
-                                    }
-                                ],
-                            },
-                        }
-                    )
-                    self._dispatch(
-                        "srv-store", "req-store", "https://shop.test/store", 1
-                    )
-                elif method == "crawl_request.enqueue":
-                    raw_params = msg.get("params")
-                    if isinstance(raw_params, dict):
-                        params = cast("dict[str, object]", raw_params)
-                        self.enqueued_ids.append(
-                            str(params.get("crawl_request_id", ""))
-                        )
-                elif method in ("run.abort", "run.close", "connection.close"):
-                    self._emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-            elif isinstance(msg_id, str):
-                self.replies[msg_id] = msg
-                if msg_id == "srv-store":
-                    self._dispatch(
-                        "srv-stale", "req-stale", "https://shop.test/stale", 2
-                    )
-                    self._dispatch("srv-skip", "req-skip", "https://shop.test/skip", 3)
-                    self._dispatch(
-                        "srv-retry", "req-retry", "https://shop.test/retry", 4
-                    )
-                    self._dispatch("srv-bug", "req-bug", "https://shop.test/bug", 5)
-                    self._dispatch("srv-gf", "req-gf", "https://shop.test/gf", 6)
-                    self._dispatch(
-                        "srv-gf-retry", "req-gf-retry", "https://shop.test/gf-retry", 7
-                    )
-                if len(self.replies) == 7:
-                    self.handled.set()
-                    self.done.set()
+                    ],
+                ),
+            )
+            await self._dispatch("srv-store", "req-store", "https://shop.test/store", 1)
+        elif method == "crawl_request.enqueue":
+            self.enqueued_ids.append(str(params.get("crawl_request_id", "")))
+        elif method in ("run.abort", "run.close", "connection.close"):
+            await self.reply_result(req_id, {})
 
-    async def send_eof(self) -> None:
-        self._closed = True
-        self._ready.set()
-
-    async def aclose(self) -> None:
-        self._closed = True
-        self._ready.set()
+    async def handle_reply(self, req_id: object, frame: dict[str, object]) -> None:
+        if isinstance(req_id, str):
+            self.replies[req_id] = frame
+            if req_id == "srv-store":
+                await self._dispatch(
+                    "srv-stale", "req-stale", "https://shop.test/stale", 2
+                )
+                await self._dispatch(
+                    "srv-skip", "req-skip", "https://shop.test/skip", 3
+                )
+                await self._dispatch(
+                    "srv-retry", "req-retry", "https://shop.test/retry", 4
+                )
+                await self._dispatch("srv-bug", "req-bug", "https://shop.test/bug", 5)
+                await self._dispatch("srv-gf", "req-gf", "https://shop.test/gf", 6)
+                await self._dispatch(
+                    "srv-gf-retry", "req-gf-retry", "https://shop.test/gf-retry", 7
+                )
+            if len(self.replies) == 7:
+                self.handled.set()
+                self.done.set()
 
 
 @pytest.mark.anyio

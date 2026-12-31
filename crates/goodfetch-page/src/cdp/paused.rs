@@ -474,6 +474,13 @@ impl NotTaken {
     pub(crate) fn is_withheld(&self) -> bool {
         matches!(self.0, Failure::Withheld { .. })
     }
+
+    /// Whether the browser explicitly refused the command (e.g. no body stream
+    /// available for a bodiless paused response) as opposed to transport loss,
+    /// timeout, or lease withholding.
+    pub(crate) fn is_refused(&self) -> bool {
+        matches!(self.0, Failure::Refused { .. })
+    }
 }
 
 impl From<Failure> for NotTaken {

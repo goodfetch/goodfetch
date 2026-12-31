@@ -344,6 +344,7 @@ proptest! {
                         method: &method,
                         body: None,
                     },
+                    true,
                 )
                 .expect("admit_hop");
                 if answer == Hop::Duplicate {
@@ -388,6 +389,7 @@ proptest! {
                         method: &method,
                         body: None,
                     },
+                    true,
                 )
                 .expect("admit_hop");
                 prop_assert_eq!(answer, Hop::Follow);

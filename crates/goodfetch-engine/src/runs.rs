@@ -110,7 +110,6 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-pub(crate) use self::checkpoint::StagedCheckpointFile;
 pub use self::clean_up::{
     Answering, Chosen, CleanUpRefresher, CleanUpVersions, Fallback, Holding, RulesContext, Switched,
 };
@@ -132,6 +131,7 @@ pub(crate) use self::send_window::SendWindow;
 pub use self::send_window::{
     ActiveEffects, ExternalDriverGuard, ObservedEffect, ObservedEffectState, RunSendWindow,
 };
+pub(crate) use self::staged_checkpoint::StagedCheckpointFile;
 pub use self::writer::{Writer, test_writer};
 pub use crate::plugin_kinds::{limit_not_understood, limit_reached};
 pub use crate::run_state::UnsupportedFolder;
@@ -152,6 +152,7 @@ use self::plugin_secret::PluginSecretResolver;
 use self::progress::Progressing;
 use self::reader::Following;
 pub(crate) use self::slices::Limits;
+pub use self::storage_metrics::SampledFolderResolver;
 use self::takeover::TakeOver;
 use crate::CallError;
 use crate::admission::{self, Admission, AdmissionError, Gates};
@@ -170,14 +171,8 @@ use crate::ledger::{
 };
 use crate::local_addresses::{self, Rotation};
 use crate::mask::{Masks, Redaction, Scope};
+use crate::metrics::Metrics;
 pub use crate::metrics::StorageHolds;
-use crate::metrics::{FolderStorage, Metrics};
-
-/// A folder a Product crate contributes to the storage metrics under its own
-/// `holds` label (ADR 0122), resolved from the engine's settings (such as
-/// Foxhound's `warc.folder` under `holds: warc`).
-pub type SampledFolderResolver =
-    Arc<dyn Fn(&crate::settings::Resolved) -> Option<PathBuf> + Send + Sync>;
 use crate::plugin_kinds::SdkHandlers;
 use crate::plugin_kinds::run_plugins::RunPlugins;
 use crate::politeness::{
@@ -950,25 +945,25 @@ fn worst<'a>(
 
 /// The engine's own folders the governor samples while the registry lives
 /// (ADR 0122), and what each holds.
-struct EngineFolders {
+pub(super) struct EngineFolders {
     /// The folder of the filesystem holding run state: the per-major
     /// folder, which holds the install database, in the per-install
     /// layout, the run folders' otherwise.
-    run_state: PathBuf,
+    pub(super) run_state: PathBuf,
     /// The run folders' folder, which holds each Run's lock, its page
     /// bodies and its default Checkpoint in either layout.
-    runs: PathBuf,
+    pub(super) runs: PathBuf,
     /// The Goodfetch home, which holds the Usage ledger and the Politeness
     /// file.
-    home: PathBuf,
+    pub(super) home: PathBuf,
     /// The temporary folder.
-    temporary: PathBuf,
+    pub(super) temporary: PathBuf,
 }
 
 impl EngineFolders {
     /// Each folder the runtime's metrics give series of, with what it
     /// holds (ADR 0050).
-    fn labelled(&self) -> [(SampledFolder, &PathBuf); 3] {
+    pub(super) fn labelled(&self) -> [(SampledFolder, &PathBuf); 3] {
         [
             (SampledFolder::RunState, &self.run_state),
             (SampledFolder::Home, &self.home),
@@ -3825,7 +3820,7 @@ impl Runs {
         let governor = answered.await.map_err(|_| stopped())?;
         let owner = Arc::clone(&self.limits.owner);
         owner
-            .blocking(move || build_trace_copy(&folder, &run_id, &governor))
+            .blocking(move || trace_copy::build_trace_copy(&folder, &run_id, &governor))
             .await
     }
 
@@ -4743,18 +4738,18 @@ fn parse_recorded_inputs(
     // Strict recordings include pinned digests. Their verifier checks
     // those extra fields and gives the recording-specific refusal.
     if let Some(value) = &recording
-        && !is_strict_replay(Some(value))
+        && !is_strict_replay_recording(value)
     {
         serde_json::from_value::<goodfetch_protocol::run::Recording>(value.clone()).ok()?;
     }
     Some((recipe, recording))
 }
 
-fn is_strict_replay(recording: Option<&Value>) -> bool {
-    recording
-        .and_then(|value| value.get("mode"))
-        .and_then(Value::as_str)
-        == Some("strict_replay")
+/// Whether a persisted `StartInput::Recording` JSON value specifies
+/// `mode: "strict_replay"` (ADR 0105, #4868).
+#[must_use]
+pub fn is_strict_replay_recording(recording: &Value) -> bool {
+    recording.get("mode").and_then(Value::as_str) == Some("strict_replay")
 }
 
 impl Runs {
@@ -5648,7 +5643,7 @@ impl Registry {
                     let snapshot = settings.snapshot().await;
                     match snapshot.resolved() {
                         Ok(resolved) => {
-                            if let Some(configured) = resolve_configured_folders(
+                            if let Some(configured) = storage_metrics::resolve_configured_folders(
                                 resolved,
                                 &resolvers,
                                 &mut last_configured,
@@ -5841,7 +5836,9 @@ impl Registry {
             .map(|watched| (watched.holds, watched.folder.as_path()));
         self.setup
             .metrics
-            .storage(collect_storage_metrics(folders, extra, sample));
+            .storage(storage_metrics::collect_storage_metrics(
+                folders, extra, sample,
+            ));
     }
 
     /// Acts on a storage sample (ADR 0122): each live Run with an essential
@@ -8418,7 +8415,7 @@ impl Registry {
             ..
         } = activation;
         let (recipe, recording) = parse_recorded_inputs(&inputs).unwrap_or_default();
-        let strict_replay = is_strict_replay(recording.as_ref());
+        let strict_replay = recording.as_ref().is_some_and(is_strict_replay_recording);
         let (run, let_finish) = self.new_run(NewRunArgs {
             run_id: &run_id,
             kind,
@@ -8977,7 +8974,10 @@ mod reindex;
 mod report;
 mod send_window;
 mod slices;
+mod staged_checkpoint;
+mod storage_metrics;
 mod takeover;
+mod trace_copy;
 mod writer;
 
 /// Stops the Run of `identity` at its next safe point through `stop`, as
@@ -9166,561 +9166,8 @@ fn replay_cache_mode(identity: &RunIdentity) -> Option<String> {
         .map(|mode| mode.as_str().to_owned())
 }
 
-/// Collects every regular file under `dir`, returning `(relative_posix_path, path)` sorted.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the Runs TaskOwner blocking policy"
-)]
-fn collect_trace_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            collect_trace_files(root, &path, out)?;
-        } else if file_type.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((relative, path));
-        }
-    }
-    Ok(())
-}
-
-/// Packages `<folder>/trace/` into a deterministic ZIP stored atomically under
-/// `<folder>/trace-copies/<sha256>`, or returns `Ok(None)` when no trace files exist.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the Runs TaskOwner blocking policy"
-)]
-fn build_trace_copy(
-    folder: &Path,
-    run_id: &RunId,
-    governor: &Governor,
-) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, KeepError> {
-    use std::io::{Cursor, Write as _};
-
-    let trace_dir = folder.join("trace");
-    let mut files = Vec::new();
-    collect_trace_files(&trace_dir, &trace_dir, &mut files)
-        .map_err(|error| KeepError::io(&error, "read the Run trace folder"))?;
-    let synthesized_har = run_trace::har::build_har(folder)
-        .map_err(|error| KeepError::io(&error, "synthesize trace.har from the Run trace"))?;
-    if files.is_empty() && synthesized_har.is_none() {
-        return Ok(None);
-    }
-    if governor
-        .storage_at(folder)
-        .is_some_and(|filesystem| filesystem.is_critical())
-    {
-        return Err(KeepError::Storage {
-            reason: "storage_full",
-            os_code: None,
-            message: format!(
-                "the filesystem of `{}` is at the critical storage level",
-                folder.display()
-            ),
-        });
-    }
-    files.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let has_har = files.iter().any(|(name, _)| name == "trace.har");
-    let mut buffer = Cursor::new(Vec::new());
-    {
-        let mut archive = zip::ZipWriter::new(&mut buffer);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .last_modified_time(zip::DateTime::default());
-        for (name, path) in files {
-            let bytes = std::fs::read(&path)
-                .map_err(|error| KeepError::io(&error, "read a Run trace file"))?;
-            archive
-                .start_file(name, options)
-                .map_err(|error| KeepError::Storage {
-                    reason: "other",
-                    os_code: None,
-                    message: format!("could not write the Run trace archive: {error}"),
-                })?;
-            archive
-                .write_all(&bytes)
-                .map_err(|error| KeepError::io(&error, "write the Run trace archive"))?;
-        }
-        if !has_har && let Some(har_bytes) = synthesized_har {
-            archive
-                .start_file("trace.har", options)
-                .map_err(|error| KeepError::Storage {
-                    reason: "other",
-                    os_code: None,
-                    message: format!(
-                        "could not write trace.har into the Run trace archive: {error}"
-                    ),
-                })?;
-            archive.write_all(&har_bytes).map_err(|error| {
-                KeepError::io(&error, "write trace.har into the Run trace archive")
-            })?;
-        }
-        archive.finish().map_err(|error| KeepError::Storage {
-            reason: "other",
-            os_code: None,
-            message: format!("could not finish the Run trace archive: {error}"),
-        })?;
-    }
-    let bytes = buffer.into_inner();
-    let mut cursor = Cursor::new(bytes);
-    let (digest, size) = run_files::store_trace(folder, &mut cursor)
-        .map_err(|error| KeepError::io(&error, "write the Run trace copy in the Run's folder"))?;
-    let location = run_files::trace_copy_file(folder, &digest)
-        .expect("invariant: store_trace returns a lowercase hex SHA-256")
-        .display()
-        .to_string();
-    Ok(Some(goodfetch_protocol::run_trace::RunTrace {
-        run_id: run_id.clone(),
-        location,
-        size,
-        digest,
-    }))
-}
-
-/// Resolves extra sampled folders from `resolved` and returns `Some(folders)`
-/// whenever the result differs from `last_configured` (including when cleared
-/// to empty), updating `last_configured`.
-fn resolve_configured_folders(
-    resolved: &Resolved,
-    resolvers: &[(StorageHolds, SampledFolderResolver)],
-    last_configured: &mut Vec<(StorageHolds, PathBuf)>,
-) -> Option<Vec<(StorageHolds, PathBuf)>> {
-    let configured: Vec<(StorageHolds, PathBuf)> = resolvers
-        .iter()
-        .filter_map(|(holds, resolve)| Some((*holds, resolve(resolved)?)))
-        .collect();
-    if configured == *last_configured {
-        return None;
-    }
-    last_configured.clone_from(&configured);
-    Some(configured)
-}
-
-/// Folds the engine's own folders and any configured or live-Run extra folders
-/// into one [`FolderStorage`] series per `holds` label, choosing the worst
-/// [`StorageLevel`] (and lowest free bytes on a tie) so duplicate `holds`
-/// series are never emitted (ADR 0122).
-fn collect_storage_metrics<'a>(
-    folders: &'a EngineFolders,
-    extra: impl IntoIterator<Item = (StorageHolds, &'a Path)>,
-    sample: &StorageSample,
-) -> Vec<FolderStorage> {
-    let mut by_holds: BTreeMap<StorageHolds, &Filesystem> = BTreeMap::new();
-    let all = folders
-        .labelled()
-        .into_iter()
-        .map(|(holds, folder)| (StorageHolds::from(holds), folder.as_path()))
-        .chain(extra);
-    for (holds, folder) in all {
-        let Some(filesystem) = sample.of(folder) else {
-            continue;
-        };
-        by_holds
-            .entry(holds)
-            .and_modify(|kept| {
-                if filesystem.level > kept.level
-                    || (filesystem.level == kept.level && filesystem.free < kept.free)
-                {
-                    *kept = filesystem;
-                }
-            })
-            .or_insert(filesystem);
-    }
-    by_holds
-        .into_iter()
-        .map(|(holds, filesystem)| FolderStorage {
-            holds,
-            level: filesystem.level,
-            free: filesystem.free,
-            free_inodes: filesystem.free_inodes,
-        })
-        .collect()
-}
+#[cfg(test)]
+mod storage_metrics_tests;
 
 #[cfg(test)]
-mod storage_metrics_tests {
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use goodfetch_protocol::catalog::{Product, ProtocolVersion, SharedType, SharedTypeValue};
-    use goodfetch_protocol::ops::ADDRESS;
-    use goodfetch_protocol::settings::SettingsLayer;
-    use goodfetch_protocol::storage::{SampledFolder, StorageLevel};
-    use serde_json::{Value, json};
-
-    use super::{
-        EngineFolders, Filesystem, FolderStorage, SampledFolderResolver, StorageHolds,
-        StorageSample, collect_storage_metrics, resolve_configured_folders,
-    };
-    use crate::settings::{Layers, Values, resolve};
-
-    const EXTRA_SAMPLED_FOLDER: SharedTypeValue = SharedTypeValue {
-        shared_type: SharedType::SampledFolder,
-        name: "extra",
-        description: "Test extra sampled folder.",
-        arrived_in: ProtocolVersion { major: 0, minor: 1 },
-    };
-
-    fn engine_folders() -> EngineFolders {
-        EngineFolders {
-            run_state: PathBuf::from("/disk/run_state"),
-            runs: PathBuf::from("/disk/runs"),
-            home: PathBuf::from("/disk/home"),
-            temporary: PathBuf::from("/disk/temp"),
-        }
-    }
-
-    fn filesystem(
-        folders: &[&str],
-        level: StorageLevel,
-        free: u64,
-        free_inodes: Option<u64>,
-    ) -> Filesystem {
-        Filesystem {
-            folders: folders.iter().map(PathBuf::from).collect(),
-            level,
-            free,
-            free_inodes,
-            limit: None,
-        }
-    }
-
-    fn by_holds(
-        metrics: Vec<FolderStorage>,
-    ) -> Vec<(&'static str, StorageLevel, u64, Option<u64>)> {
-        metrics
-            .into_iter()
-            .map(|entry| {
-                (
-                    entry.holds.as_str(),
-                    entry.level,
-                    entry.free,
-                    entry.free_inodes,
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn collect_storage_metrics_picks_worst_level_and_lowest_free_bytes_per_holds() {
-        let folders = engine_folders();
-        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
-        let run_state = StorageHolds::from(SampledFolder::RunState);
-        let sample = StorageSample {
-            number: 1,
-            filesystems: vec![
-                filesystem(
-                    &["/disk/run_state", "/disk/home", "/disk/temp"],
-                    StorageLevel::Normal,
-                    10_000,
-                    Some(100),
-                ),
-                filesystem(&["/extra/a"], StorageLevel::Low, 500, Some(50)),
-                filesystem(&["/extra/b"], StorageLevel::Critical, 1_000, Some(80)),
-                filesystem(&["/extra/c"], StorageLevel::Low, 200, Some(20)),
-                filesystem(&["/extra/run_state"], StorageLevel::Low, 300, Some(30)),
-            ],
-        };
-
-        // Worst level beats lower free bytes (Critical@1000 beats Low@500), and
-        // extra folder sharing a built-in holds deduplicates into one series.
-        let reported = by_holds(collect_storage_metrics(
-            &folders,
-            [
-                (extra, PathBuf::from("/extra/a").as_path()),
-                (extra, PathBuf::from("/extra/b").as_path()),
-                (run_state, PathBuf::from("/extra/run_state").as_path()),
-            ],
-            &sample,
-        ));
-        assert_eq!(
-            reported,
-            vec![
-                ("extra", StorageLevel::Critical, 1_000, Some(80)),
-                ("home", StorageLevel::Normal, 10_000, Some(100)),
-                ("run_state", StorageLevel::Low, 300, Some(30)),
-                ("temp", StorageLevel::Normal, 10_000, Some(100)),
-            ]
-        );
-
-        // Equal worst level breaks ties by lowest free bytes (Low@200 beats Low@500).
-        let tied = by_holds(collect_storage_metrics(
-            &folders,
-            [
-                (extra, PathBuf::from("/extra/a").as_path()),
-                (extra, PathBuf::from("/extra/c").as_path()),
-            ],
-            &sample,
-        ));
-        assert_eq!(
-            tied,
-            vec![
-                ("extra", StorageLevel::Low, 200, Some(20)),
-                ("home", StorageLevel::Normal, 10_000, Some(100)),
-                ("run_state", StorageLevel::Normal, 10_000, Some(100)),
-                ("temp", StorageLevel::Normal, 10_000, Some(100)),
-            ]
-        );
-    }
-
-    #[test]
-    fn collect_storage_metrics_reports_live_run_extra_without_configured_folder() {
-        let folders = engine_folders();
-        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
-        let sample = StorageSample {
-            number: 1,
-            filesystems: vec![
-                filesystem(
-                    &["/disk/run_state", "/disk/home", "/disk/temp"],
-                    StorageLevel::Normal,
-                    10_000,
-                    Some(100),
-                ),
-                filesystem(&["/runs/r1/extra"], StorageLevel::Critical, 64, Some(4)),
-            ],
-        };
-
-        let reported = by_holds(collect_storage_metrics(
-            &folders,
-            [(extra, PathBuf::from("/runs/r1/extra").as_path())],
-            &sample,
-        ));
-        assert_eq!(
-            reported,
-            vec![
-                ("extra", StorageLevel::Critical, 64, Some(4)),
-                ("home", StorageLevel::Normal, 10_000, Some(100)),
-                ("run_state", StorageLevel::Normal, 10_000, Some(100)),
-                ("temp", StorageLevel::Normal, 10_000, Some(100)),
-            ]
-        );
-    }
-
-    #[test]
-    fn resolve_configured_folders_tracks_set_change_and_clear() {
-        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
-        let resolver: SampledFolderResolver = Arc::new(|settings| {
-            settings
-                .get::<Option<&str>>(&ADDRESS)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        });
-        let resolvers = vec![(extra, resolver)];
-        let mut last = Vec::new();
-
-        let resolve_with = |address: Option<&str>| {
-            let value = match address {
-                Some(addr) => json!({ "ops": { "address": addr } }),
-                None => json!({}),
-            };
-            let Value::Object(set) = value else {
-                panic!("settings are a table");
-            };
-            let layers = Layers {
-                user_configuration: Values::read(
-                    SettingsLayer::UserConfiguration,
-                    &set,
-                    Product::Collie,
-                )
-                .unwrap(),
-                ..Layers::default()
-            };
-            resolve(&layers, Product::Collie, Product::Collie).unwrap()
-        };
-
-        // Initially unset: no change from empty `last`.
-        assert_eq!(
-            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
-            None
-        );
-
-        // Set at runtime.
-        assert_eq!(
-            resolve_configured_folders(
-                &resolve_with(Some("127.0.0.1:9001")),
-                &resolvers,
-                &mut last
-            ),
-            Some(vec![(extra, PathBuf::from("127.0.0.1:9001"))])
-        );
-
-        // Unchanged on next sample: no re-registration.
-        assert_eq!(
-            resolve_configured_folders(
-                &resolve_with(Some("127.0.0.1:9001")),
-                &resolvers,
-                &mut last
-            ),
-            None
-        );
-
-        // Changed to a different value.
-        assert_eq!(
-            resolve_configured_folders(
-                &resolve_with(Some("127.0.0.1:9002")),
-                &resolvers,
-                &mut last
-            ),
-            Some(vec![(extra, PathBuf::from("127.0.0.1:9002"))])
-        );
-
-        // Cleared back to unset: returns `Some(vec![])` so old watch is dropped.
-        assert_eq!(
-            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
-            Some(vec![])
-        );
-        assert_eq!(last, Vec::new());
-
-        // Still unset: no further update.
-        assert_eq!(
-            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "unit tests inspect temporary staging files on disk outside async engine workers"
-)]
-mod staged_checkpoint_tests {
-    use std::future::Future as _;
-    #[cfg(unix)]
-    use std::path::PathBuf;
-    use std::task::{Context, Waker};
-
-    use hyper::body::Bytes;
-
-    use super::StagedCheckpointFile;
-    use crate::tasks::{BlockingPolicy, TaskOwner};
-
-    #[test]
-    fn staged_checkpoint_write_cleans_up_when_future_is_dropped_mid_write() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let staged = dir.path().join(".resume-checkpoint-cancel.sqlite");
-        let payload = Bytes::from(vec![0xAB_u8; 64 * 1024]);
-
-        let runtime = goodfetch_test_support::real_time_runtime();
-        runtime.block_on(async {
-            let owner = TaskOwner::root(BlockingPolicy::Threads);
-            let blocking = owner.blocking_threads();
-
-            // Happy path writes the staged file and explicit `remove` deletes it.
-            let ok_path = dir.path().join(".resume-checkpoint-ok.sqlite");
-            let guard = StagedCheckpointFile::write(&blocking, ok_path.clone(), payload.clone())
-                .await
-                .unwrap();
-            assert_eq!(std::fs::read(guard.path()).unwrap(), payload.as_ref());
-            guard.remove(&blocking).await;
-            assert!(!ok_path.exists());
-
-            // Poll once to schedule the blocking write, then drop the future
-            // before awaiting completion: the blocking closure still owns the
-            // guard and must remove the file when its unreceived result drops.
-            let mut fut = Box::pin(StagedCheckpointFile::write(
-                &blocking,
-                staged.clone(),
-                payload,
-            ));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            let _ = fut.as_mut().poll(&mut cx);
-            drop(fut);
-
-            owner.wait().await;
-        });
-        drop(runtime);
-
-        assert!(
-            !staged.exists(),
-            "cancelled staged write must not leak {staged:?}"
-        );
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "expected no leftover staging files: {leftovers:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn staged_checkpoint_write_cleans_up_on_post_persist_sync_folder_error() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        struct RestoreMode(PathBuf);
-        impl Drop for RestoreMode {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let run_dir = dir.path().join("run");
-        std::fs::create_dir(&run_dir).unwrap();
-        // `0o300` (write + execute, no read) allows `NamedTempFile` creation,
-        // `file.persist`, and `remove_file`, while `sync_folder` (`File::open`)
-        // fails with `EACCES` after `file.persist` has already created `staged`.
-        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let restore = RestoreMode(run_dir.clone());
-        if std::fs::File::open(&run_dir).is_ok() {
-            // Running with root/CAP_DAC_OVERRIDE bypasses `0o300` read denial.
-            return;
-        }
-
-        let staged = run_dir.join(".resume-checkpoint-sync-err.sqlite");
-        let runtime = goodfetch_test_support::real_time_runtime();
-        let error = runtime.block_on(async {
-            let owner = TaskOwner::root(BlockingPolicy::Threads);
-            let blocking = owner.blocking_threads();
-            let result = StagedCheckpointFile::write(
-                &blocking,
-                staged.clone(),
-                Bytes::from_static(b"sqlite-bytes"),
-            )
-            .await;
-            owner.wait().await;
-            result.err().expect("sync_folder must fail on 0o300 folder")
-        });
-        drop(runtime);
-        drop(restore);
-
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(
-            !staged.exists(),
-            "post-persist sync_folder error must not leak {staged:?}"
-        );
-    }
-
-    #[test]
-    fn unknown_stop_reason_maps_to_stop_event_without_panicking() {
-        let unknown: super::StopReason =
-            serde_json::from_str(r#"{"kind":"future_reason"}"#).expect("valid unknown stop reason");
-        assert!(matches!(unknown, super::StopReason::Unknown(_)));
-        let event = super::End::Stopped(unknown).event();
-        assert_eq!(
-            super::lifecycle::apply(super::Lifecycle::Running, event),
-            Ok(super::Next::To(super::Lifecycle::Stopped))
-        );
-    }
-}
+mod staged_checkpoint_tests;

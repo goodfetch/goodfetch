@@ -211,6 +211,24 @@ fn validate_navigation_hook(
     Ok(())
 }
 
+/// Builds a Label-scoped `timeout.hook` deadline from a millisecond override.
+pub(crate) fn hook_timeout_deadline(millis: u64) -> Deadline {
+    Deadline::set(&TIMEOUT_HOOK, millis, RunOrigin::Settings)
+}
+
+/// Resolves the `timeout.hook` deadline for a single Hook call on `label`,
+/// preferring a Label override over the Run's setting (`None` when unset).
+pub(crate) fn deadline_for_label<'a>(
+    label: &str,
+    hook_timeouts: impl IntoIterator<Item = (&'a str, u64)>,
+    resolved: &Resolved,
+) -> Option<Deadline> {
+    if let Some((_, millis)) = hook_timeouts.into_iter().find(|(name, _)| *name == label) {
+        return Some(hook_timeout_deadline(millis));
+    }
+    Deadline::of(resolved, &TIMEOUT_HOOK)
+}
+
 impl Hooks {
     /// The chains of `declared`, under the Run's `resolved` settings and
     /// its Labels' `hook_timeouts`. Counts one `F5.builds` (`Row::HookBuilds`)
@@ -249,12 +267,7 @@ impl Hooks {
             run_deadline: Deadline::of_resolved(Some(resolved), &TIMEOUT_HOOK),
             label_deadlines: hook_timeouts
                 .into_iter()
-                .map(|(label, millis)| {
-                    (
-                        label.to_owned(),
-                        Deadline::set(&TIMEOUT_HOOK, millis, RunOrigin::Settings),
-                    )
-                })
+                .map(|(label, millis)| (label.to_owned(), hook_timeout_deadline(millis)))
                 .collect(),
         }
     }

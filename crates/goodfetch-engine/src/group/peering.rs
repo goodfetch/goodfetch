@@ -1224,6 +1224,10 @@ impl crate::engine_context::GroupPeer for GroupPeerImpl {
         self.peering.name()
     }
 
+    fn directory_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.peering.directory.subscribe_changes())
+    }
+
     fn is_lead(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, CallError>> + Send>> {

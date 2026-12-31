@@ -391,13 +391,30 @@ pub fn point_in_time(at: Timestamp) -> SystemTime {
 }
 
 /// Shared group-ledger hook slots cloned alongside a [`Ledger`].
-#[derive(Default)]
 struct GroupHooks {
     authority: crate::sync::RwLock<Option<Arc<dyn SliceAuthority>>>,
     own_redirect_member: crate::sync::RwLock<Option<String>>,
     /// Persistent SQLite connection reused by Lead Daemon peer-ledger RPCs so
     /// taking a Slice costs 0 opens and 1 SQLite transaction (ADR 0140 E3).
     direct_connection: crate::sync::Mutex<Option<Connection>>,
+}
+
+impl GroupHooks {
+    fn unowned() -> Self {
+        Self {
+            authority: crate::sync::RwLock::new(None),
+            own_redirect_member: crate::sync::RwLock::new(None),
+            direct_connection: crate::sync::Mutex::new(None),
+        }
+    }
+
+    fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            authority: crate::sync::RwLock::owned(None, owner.clone()),
+            own_redirect_member: crate::sync::RwLock::owned(None, owner.clone()),
+            direct_connection: crate::sync::Mutex::owned(None, owner),
+        }
+    }
 }
 
 impl std::fmt::Debug for GroupHooks {
@@ -427,12 +444,23 @@ impl Ledger {
     /// The ledger at `path`, opened through the SQLite VFS named `vfs`:
     /// none in production, the crash VFS in tests (ADR 0060).
     pub fn at(path: PathBuf, vfs: Option<String>) -> Self {
+        Self::with_hooks(path, vfs, GroupHooks::unowned())
+    }
+
+    /// As [`Ledger::at`], with its shared group-hook locks bound to `owner` so
+    /// a panic interrupting a hook update or direct connection notifies the
+    /// owning engine (ADR 0148).
+    pub fn owned(path: PathBuf, vfs: Option<String>, owner: crate::sync::StateOwner) -> Self {
+        Self::with_hooks(path, vfs, GroupHooks::owned(owner))
+    }
+
+    fn with_hooks(path: PathBuf, vfs: Option<String>, group: GroupHooks) -> Self {
         Self {
             changes: Changes::of(&path),
             path,
             vfs,
             work: CountedWork::default(),
-            group: Arc::new(GroupHooks::default()),
+            group: Arc::new(group),
             settings: None,
         }
     }

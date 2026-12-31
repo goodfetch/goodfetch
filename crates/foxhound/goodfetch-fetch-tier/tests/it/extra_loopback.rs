@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use goodfetch_engine::dns::{HostMapping, ResolverConfiguration};
 use goodfetch_engine::egress::Policy;
 use goodfetch_fetch_tier::{
-    FetchFailure, Hop, HttpProfile, LocalSource, Reqwest, Reuse, Transport, TransportConfig,
+    FetchFailure, Hop, HttpProfile, HyperTransport, LocalSource, Reuse, Transport, TransportConfig,
     TransportFailure, Wreq,
 };
 use goodfetch_protocol::dns::IpFamily;
@@ -33,7 +33,7 @@ const BOUND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 /// `stack`'s transport under `config`.
 fn built(stack: Stack, config: TransportConfig) -> Box<dyn Transport> {
     match stack {
-        Stack::Reqwest => Box::new(Reqwest::new(config).unwrap()),
+        Stack::Reqwest => Box::new(HyperTransport::new(config).unwrap()),
         Stack::Wreq => Box::new(Wreq::new(config, HttpProfile::default()).unwrap()),
     }
 }

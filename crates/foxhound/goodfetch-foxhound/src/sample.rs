@@ -1,6 +1,4 @@
-//! The handler of Foxhound's sample operation, `sample.crawl`, which carries
-//! the catalog's pipeline until the crawl areas replace it (spec #130); it
-//! goes with the sample entries.
+//! The handler of Foxhound's sample operation, `sample.crawl` (spec #130).
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::foxhound::{ENTRIES, SampleCrawlParams, SampleCrawlResult};

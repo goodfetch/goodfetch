@@ -31,9 +31,12 @@ pub(super) fn timeout_on<F: IntoFuture>(
 
 /// Computes a sleep deadline `after` from now under `handle`'s reactor so it
 /// runs on any executor (ADR 0081).
-pub(super) fn enter_sleep_deadline(handle: &Handle, after: Duration) -> tokio::time::Instant {
-    let _entered = handle.enter();
-    tokio::time::sleep(after).deadline()
+pub(super) fn enter_sleep_deadline(
+    handle: &Handle,
+    after: Duration,
+) -> Option<tokio::time::Instant> {
+    let now = goodfetch_rpc_client::deadline::now_on(handle);
+    goodfetch_rpc_client::deadline::resolve_expires_at(now, after)
 }
 
 /// The runtime a Connection's tasks run on. Cloning it shares the runtime:

@@ -130,3 +130,269 @@ pub use pins::pinned_artifacts;
 mod docs_samples {
     include!(concat!(env!("OUT_DIR"), "/docs_samples.rs"));
 }
+
+/// Emits the shared async `Connection` inherent forwarding methods, `impl
+/// Connection`, and `impl AsRef<ClientConnection>` for a Product connection
+/// wrapping `linked: ProductConnection` (ADRs 0087, 0095, and 0099).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __impl_product_connection_methods {
+    ($ty:ty) => {
+        impl $ty {
+            /// Opens a view of the Run `run_id` names, one another program
+            /// started such as a detached Run, with no round trip (ADR 0102).
+            /// The view takes no writer role, and closing it frees only the
+            /// view.
+            ///
+            /// # Errors
+            ///
+            /// `closed` once the connection is closed.
+            pub fn open_run(
+                &self,
+                run_id: &::goodfetch_protocol::run::RunId,
+            ) -> ::std::result::Result<
+                ::goodfetch_collie_client::RunView,
+                ::goodfetch_collie_client::Error,
+            > {
+                self.linked.connection().open_run(run_id)
+            }
+
+            /// The connection's Schedules, reached without I/O (spec 589):
+            /// each call acts on the Schedule store of the engine's major.
+            #[must_use]
+            pub fn schedules(&self) -> ::goodfetch_collie_client::Schedules {
+                self.linked.connection().schedules()
+            }
+
+            /// The connection's Saved identities, reached without I/O (ADRs
+            /// 0035, 0099): each call acts on this Product major's encrypted
+            /// Saved identity store.
+            #[must_use]
+            pub fn identities(&self) -> ::goodfetch_collie_client::Identities {
+                self.linked.connection().identities()
+            }
+
+            /// The engine's `secrets.resolve` requests for `caller:<name>`
+            /// Secret references opened by Runs on this connection (ADRs 0092
+            /// and 0104).
+            ///
+            /// # Errors
+            ///
+            /// `setting_invalid` when [`ConnectOptions::resolve_secret`] was
+            /// not declared or when another `secret_requests()` stream is
+            /// already active, and `closed` once the connection is closed.
+            pub fn secret_requests(
+                &self,
+            ) -> ::std::result::Result<
+                ::goodfetch_collie_client::EventStream<::goodfetch_collie_client::SecretRequest>,
+                ::goodfetch_collie_client::Error,
+            > {
+                self.linked.connection().secret_requests()
+            }
+        }
+
+        /// The Connection both Products' connections implement (ADRs 0095 and
+        /// 0099), so a helper taking `&impl Connection` accepts this Product's
+        /// connection; its members are the inherent ones above.
+        impl ::goodfetch_collie_client::Connection for $ty {
+            fn start(&self) -> ::goodfetch_collie_client::Start {
+                <$ty>::start(self)
+            }
+
+            fn start_recipe(&self, recipe: &str) -> ::goodfetch_collie_client::HandlerlessStart {
+                <$ty>::start_recipe(self, recipe)
+            }
+
+            fn start_catalog_run(
+                &self,
+                target: ::goodfetch_protocol::run::CatalogTarget,
+            ) -> ::goodfetch_collie_client::HandlerlessStart {
+                <$ty>::start_catalog_run(self, target)
+            }
+
+            fn open_run(
+                &self,
+                run_id: &::goodfetch_protocol::run::RunId,
+            ) -> ::std::result::Result<
+                ::goodfetch_collie_client::RunView,
+                ::goodfetch_collie_client::Error,
+            > {
+                <$ty>::open_run(self, run_id)
+            }
+
+            fn schedules(&self) -> ::goodfetch_collie_client::Schedules {
+                <$ty>::schedules(self)
+            }
+
+            fn identities(&self) -> ::goodfetch_collie_client::Identities {
+                <$ty>::identities(self)
+            }
+
+            fn call(&self, operation: &str) -> ::goodfetch_collie_client::RawCall {
+                <$ty>::call(self, operation)
+            }
+
+            fn explain_settings(
+                &self,
+            ) -> ::goodfetch_collie_client::Query<
+                ::goodfetch_protocol::settings::SettingsExplanation,
+                ::goodfetch_protocol::settings::ConfigExplainParams,
+            > {
+                <$ty>::explain_settings(self)
+            }
+
+            fn convert(
+                &self,
+                params: &::goodfetch_protocol::convert::ConvertParams,
+            ) -> ::goodfetch_collie_client::Call<::goodfetch_protocol::convert::ConvertResult> {
+                <$ty>::convert(self, params)
+            }
+
+            async fn close(&self) -> ::std::result::Result<(), ::goodfetch_collie_client::Error> {
+                <$ty>::close(self).await
+            }
+        }
+
+        /// The client crate's connection, the way down to its typed `call` of
+        /// a runtime method, which the raw `call` (ADR 0099) does not type.
+        impl ::std::convert::AsRef<::goodfetch_collie_client::ClientConnection> for $ty {
+            fn as_ref(&self) -> &::goodfetch_collie_client::ClientConnection {
+                self.linked.connection()
+            }
+        }
+    };
+}
+
+/// Emits the shared blocking `Connection` inherent forwarding methods, `impl
+/// blocking::Connection`, and `impl AsRef<blocking::ClientConnection>` for a
+/// blocking Product connection wrapping `connection: blocking::ClientConnection`
+/// (ADRs 0081, 0087, 0095, and 0099).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __impl_blocking_product_connection_methods {
+    ($ty:ty) => {
+        impl $ty {
+            /// Opens a view of the Run `run_id` names with no round trip, so
+            /// nothing blocks.
+            ///
+            /// # Errors
+            ///
+            /// `closed` once the connection is closed.
+            pub fn open_run(
+                &self,
+                run_id: &::goodfetch_protocol::run::RunId,
+            ) -> ::std::result::Result<
+                ::goodfetch_collie_client::blocking::RunView,
+                ::goodfetch_collie_client::Error,
+            > {
+                self.connection.open_run(run_id)
+            }
+
+            /// The connection's Schedules, reached without I/O.
+            #[must_use]
+            pub fn schedules(&self) -> ::goodfetch_collie_client::blocking::Schedules {
+                self.connection.schedules()
+            }
+
+            /// The connection's Saved identities, reached without I/O.
+            #[must_use]
+            pub fn identities(&self) -> ::goodfetch_collie_client::blocking::Identities {
+                self.connection.identities()
+            }
+
+            /// The engine's `secrets.resolve` requests as a blocking iterator.
+            ///
+            /// # Errors
+            ///
+            /// `setting_invalid` when `ConnectOptions::resolve_secret` was not
+            /// declared or when another `secret_requests()` stream is already
+            /// active, and `closed` once the connection is closed.
+            pub fn secret_requests(
+                &self,
+            ) -> ::std::result::Result<
+                ::goodfetch_collie_client::blocking::EventIter<
+                    ::goodfetch_collie_client::SecretRequest,
+                >,
+                ::goodfetch_collie_client::Error,
+            > {
+                self.connection.secret_requests()
+            }
+        }
+
+        /// The blocking Connection both Products' blocking connections
+        /// implement (ADRs 0095 and 0099), so a helper taking
+        /// `&impl blocking::Connection` accepts this Product's blocking
+        /// connection; its members are the inherent ones above.
+        impl ::goodfetch_collie_client::blocking::Connection for $ty {
+            fn start(&self) -> ::goodfetch_collie_client::blocking::Start {
+                <$ty>::start(self)
+            }
+
+            fn start_recipe(
+                &self,
+                recipe: &str,
+            ) -> ::goodfetch_collie_client::blocking::HandlerlessStart {
+                <$ty>::start_recipe(self, recipe)
+            }
+
+            fn start_catalog_run(
+                &self,
+                target: ::goodfetch_protocol::run::CatalogTarget,
+            ) -> ::goodfetch_collie_client::blocking::HandlerlessStart {
+                <$ty>::start_catalog_run(self, target)
+            }
+
+            fn open_run(
+                &self,
+                run_id: &::goodfetch_protocol::run::RunId,
+            ) -> ::std::result::Result<
+                ::goodfetch_collie_client::blocking::RunView,
+                ::goodfetch_collie_client::Error,
+            > {
+                <$ty>::open_run(self, run_id)
+            }
+
+            fn schedules(&self) -> ::goodfetch_collie_client::blocking::Schedules {
+                <$ty>::schedules(self)
+            }
+
+            fn identities(&self) -> ::goodfetch_collie_client::blocking::Identities {
+                <$ty>::identities(self)
+            }
+
+            fn call(&self, operation: &str) -> ::goodfetch_collie_client::blocking::RawCall {
+                <$ty>::call(self, operation)
+            }
+
+            fn explain_settings(
+                &self,
+            ) -> ::goodfetch_collie_client::blocking::Query<
+                ::goodfetch_protocol::settings::SettingsExplanation,
+                ::goodfetch_protocol::settings::ConfigExplainParams,
+            > {
+                <$ty>::explain_settings(self)
+            }
+
+            fn convert(
+                &self,
+                params: &::goodfetch_protocol::convert::ConvertParams,
+            ) -> ::goodfetch_collie_client::blocking::Call<
+                ::goodfetch_protocol::convert::ConvertResult,
+            > {
+                <$ty>::convert(self, params)
+            }
+
+            fn close(&self) -> ::std::result::Result<(), ::goodfetch_collie_client::Error> {
+                <$ty>::close(self)
+            }
+        }
+
+        /// The client crate's connection, the way down to its typed `call` of
+        /// a runtime method, which the raw `call` (ADR 0099) does not type.
+        impl ::std::convert::AsRef<::goodfetch_collie_client::blocking::ClientConnection> for $ty {
+            fn as_ref(&self) -> &::goodfetch_collie_client::blocking::ClientConnection {
+                &self.connection
+            }
+        }
+    };
+}

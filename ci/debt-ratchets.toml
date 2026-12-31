@@ -12,30 +12,27 @@
 version = 1
 
 [blanket_disallowed_expects]
-goodfetch-confinement = 3
-goodfetch-counted-work = 1
-goodfetch-engine = 13
+goodfetch-confinement = 2
+goodfetch-engine = 6
 goodfetch-proving-ground = 13
 goodfetch-sync = 2
 
 [size_header_files]
 goodfetch-collie = 4
 goodfetch-confinement = 1
-goodfetch-crawl = 7
+goodfetch-crawl = 6
 goodfetch-engine = 33
-goodfetch-fetch-tier = 8
+goodfetch-fetch-tier = 6
 goodfetch-filter-broker = 1
 goodfetch-foxhound = 2
-goodfetch-frontier = 6
-goodfetch-page = 25
+goodfetch-frontier = 4
+goodfetch-page = 23
 goodfetch-partitioned-crawl = 9
 goodfetch-plugin-sink-mongodb = 1
 goodfetch-protocol = 11
 goodfetch-proving-ground = 2
-goodfetch-session-pool = 1
 goodfetch-sink = 4
 
 [non_module_cfg_test_items]
-goodfetch-engine = 7
-goodfetch-fetch-tier = 1
-goodfetch-page = 10
+goodfetch-engine = 4
+goodfetch-page = 1

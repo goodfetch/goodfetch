@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import time
+import threading
 from typing import Any, cast
 
 import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie.testing import async_connect_over as collie_async_connect_over
 from goodfetch_collie_client.generated.errors import (
     HookDuplicateError,
@@ -39,8 +37,14 @@ from goodfetch_foxhound.generated.errors import (
     LabelUnknownError,
 )
 from goodfetch_foxhound.testing import async_connect_over, connect_over
-from goodfetch_test_support import PlayedMessage, protocol_counts
+from goodfetch_test_support import protocol_counts
 from pydantic import BaseModel
+
+from ._fake_engine import (
+    JsonRpcFakeEngine,
+    ScriptedFoxhoundEngine,
+    crawl_started_result,
+)
 
 
 class BookPayload(BaseModel):
@@ -55,63 +59,25 @@ class BookRecord(BaseModel):
     title: str
 
 
-class _ScriptedHookStream(ByteStream):
+class _ScriptedHookStream(JsonRpcFakeEngine):
     """In-memory ByteStream delivering 6 stage Hook calls on crawl.start."""
 
     def __init__(self) -> None:
-        self._incoming_send, self._incoming_recv = anyio.create_memory_object_stream[
-            bytes
-        ](64)
-        self._buffer = ""
+        super().__init__(auto_bye=False)
         self.replies: dict[str, object] = {}
         self.all_replied = anyio.Event()
+        self.all_replied_thread = threading.Event()
         self.sent_hooks: list[dict[str, object]] = []
 
-    async def send(self, item: bytes) -> None:
-        self._buffer += item.decode("utf-8")
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            if not line.strip():
-                continue
-            await self._handle_line(line)
-
-    async def _handle_line(self, line: str) -> None:
-        msg = cast("dict[str, object]", json.loads(line))
-        method = msg.get("method")
-        msg_id = msg.get("id")
-        if method == "hello":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "protocol_version": "0.1",
-                        "product": "foxhound",
-                        "product_version": "0.0.0",
-                        "engine_instance": "01J0000000000000000000000",
-                        "resolved_settings": [],
-                    },
-                }
-            )
-        elif method == "crawl.start":
-            params = cast("dict[str, object]", msg.get("params") or {})
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, Any]
+    ) -> None:
+        if method == "crawl.start":
             raw_hooks = params.get("hooks")
             if isinstance(raw_hooks, list):
                 hooks_list = cast("list[object]", raw_hooks)
                 self.sent_hooks = [cast("dict[str, object]", h) for h in hooks_list]
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "run_id": "run-py-hooks",
-                        "lifecycle": "running",
-                        "started_as": "new",
-                        "needs": "foxhound",
-                        "seeds": [],
-                    },
-                }
-            )
+            await self.reply_result(req_id, crawl_started_result("run-py-hooks"))
             base: dict[str, object] = {
                 "run_id": "run-py-hooks",
                 "crawl_request": {
@@ -170,43 +136,18 @@ class _ScriptedHookStream(ByteStream):
             for call in calls:
                 cid = call["id"]
                 extra = {k: v for k, v in call.items() if k != "id"}
-                await self._emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "method": "crawl_hook.handle",
-                        "params": {**base, **extra},
-                    }
-                )
+                await self.send_request(cid, "crawl_hook.handle", {**base, **extra})
         elif method == "run.abort":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {"run_id": "run-py-hooks", "lifecycle": "stopped"},
-                }
-            )
+            await self.reply_run_abort(req_id, "run-py-hooks", verdict=None)
         elif method == "shutdown":
-            await self._emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-            await self._incoming_send.aclose()
-        elif isinstance(msg_id, str) and msg_id.startswith("h"):
-            self.replies[msg_id] = msg.get("result")
+            await self.reply_bye(req_id)
+
+    async def handle_reply(self, req_id: object, frame: dict[str, Any]) -> None:
+        if isinstance(req_id, str) and req_id.startswith("h"):
+            self.replies[req_id] = frame.get("result")
             if len(self.replies) == 6:
                 self.all_replied.set()
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._incoming_recv.receive()
-
-    async def send_eof(self) -> None:
-        await self._incoming_send.aclose()
-
-    async def aclose(self) -> None:
-        await self._incoming_send.aclose()
-        await self._incoming_recv.aclose()
-
-    async def _emit(self, payload: dict[str, object]) -> None:
-        await self._incoming_send.send((json.dumps(payload) + "\n").encode("utf-8"))
+                self.all_replied_thread.set()
 
 
 @pytest.mark.covers("story:11-1041", "story:11-1045")
@@ -219,7 +160,6 @@ def test_immediate_hook_declaration_checks_and_decorator_identity() -> None:
     titles = crawl.dataset("titles", schema=BookRecord)
     foreign_ds = other.dataset("other_titles")
 
-    # Empty labels -> HookIneffectiveError immediately
     with pytest.raises(HookIneffectiveError) as empty_lbl:
 
         @crawl.before_request(labels=[])
@@ -228,7 +168,6 @@ def test_immediate_hook_declaration_checks_and_decorator_identity() -> None:
 
     assert empty_lbl.value.details["stage"] == "before_request"
 
-    # Empty datasets -> HookIneffectiveError immediately
     with pytest.raises(HookIneffectiveError) as empty_ds:
 
         @crawl.before_record_commit(datasets=[])
@@ -237,28 +176,24 @@ def test_immediate_hook_declaration_checks_and_decorator_identity() -> None:
 
     assert empty_ds.value.details["stage"] == "before_record_commit"
 
-    # Foreign Label -> LabelUnknownError immediately
     with pytest.raises(LabelUnknownError):
 
         @crawl.before_request(labels=[foreign_label])
         def _foreign_lbl(ctx: BeforeRequestContext[None]) -> None:
             del ctx
 
-    # Foreign Dataset -> DatasetUnknownError immediately
     with pytest.raises(DatasetUnknownError):
 
         @crawl.before_record_commit(datasets=[foreign_ds])
         def _foreign_ds(ctx: BeforeRecordCommitContext[Any]) -> None:
             del ctx
 
-    # Decorator returns the function unchanged and defaults name to __qualname__
     def add_token(ctx: BeforeRequestContext[BookPayload]) -> None:
         del ctx
 
     returned = crawl.before_request(labels=[book])(add_token)
     assert returned is add_token
 
-    # Duplicate name across stages -> HookDuplicateError immediately
     with pytest.raises(HookDuplicateError) as dup:
         crawl.after_response(name=add_token.__qualname__)(lambda _ctx: None)
     assert dup.value.details == {
@@ -266,7 +201,7 @@ def test_immediate_hook_declaration_checks_and_decorator_identity() -> None:
         "stage": "after_response",
     }
 
-    # Lambda gets `stage#position` (position 2 at before_request)
+    # Lambda gets `stage#position` (position 2 at before_request).
     def _ignore(_ctx: object) -> None:
         return None
 
@@ -275,7 +210,6 @@ def test_immediate_hook_declaration_checks_and_decorator_identity() -> None:
     with pytest.raises(HookDuplicateError):
         crawl.after_response(name="before_request#2")(lambda ctx: _ignore(ctx))
 
-    # All six stages appear in declaration order
     crawl.after_response(name="ar")(lambda ctx: _ignore(ctx))
     crawl.before_navigation(labels=[book], name="bn")(lambda ctx: _ignore(ctx))
     crawl.after_navigation(labels=[book], name="an")(lambda ctx: _ignore(ctx))
@@ -414,9 +348,7 @@ def test_sync_crawl_dispatches_all_six_hook_stages() -> None:
         run = foxhound.start_crawl(
             crawl, seeds=[seed("https://shop.test/book/1", book, BookPayload(shelf=5))]
         )
-        deadline = time.monotonic() + 5.0
-        while len(stream.replies) < 6 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        assert stream.all_replied_thread.wait(timeout=5.0)
         run.close()
 
     assert len(stream.replies) == 6
@@ -430,140 +362,98 @@ def test_sync_crawl_dispatches_all_six_hook_stages() -> None:
     }
 
 
-class _LifecycleHookFailedStream(ByteStream):
+def _lifecycle_hook_failed_stream() -> ScriptedFoxhoundEngine:
     """Scripted stream that fails `run.start` with `hook_failed` (`label: null`)."""
-
-    def __init__(self) -> None:
-        self._buf = bytearray()
-        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        try:
-            return await self._recv.receive()
-        except anyio.EndOfStream as exc:
-            raise anyio.EndOfStream from exc
-
-    async def send(self, item: bytes | bytearray | memoryview) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            msg = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
-            method = msg.get("method")
-            msg_id = msg.get("id")
-            if method == "hello":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "01J0000000000000000000000",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "run.start":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "error": {
-                            "code": -32004,
-                            "message": (
-                                "The `run_started` Hook `audit` failed with "
-                                "RuntimeError: lifecycle boom"
-                            ),
-                            "data": {
-                                "code": "hook_failed",
-                                "retryable": True,
-                                "stage": "run_started",
-                                "hook": "audit",
-                                "label": None,
-                                "exception_type": "RuntimeError",
-                                "exception_message": "lifecycle boom",
-                                "exception_stack": "at audit",
-                                "wrapped_code": None,
-                            },
-                        },
-                    }
-                )
-                await self._send.aclose()
-
-    async def _write(self, obj: dict[str, Any]) -> None:
-        await self._send.send((json.dumps(obj) + "\n").encode("utf-8"))
-
-    async def send_eof(self) -> None:
-        await self._send.aclose()
-
-    async def aclose(self) -> None:
-        await self._send.aclose()
-        await self._recv.aclose()
+    return ScriptedFoxhoundEngine.for_method(
+        "run.start",
+        lambda _params: {
+            "error": {
+                "code": -32004,
+                "message": (
+                    "The `run_started` Hook `audit` failed with "
+                    "RuntimeError: lifecycle boom"
+                ),
+                "data": {
+                    "code": "hook_failed",
+                    "retryable": True,
+                    "stage": "run_started",
+                    "hook": "audit",
+                    "label": None,
+                    "exception_type": "RuntimeError",
+                    "exception_message": "lifecycle boom",
+                    "exception_stack": "at audit",
+                    "wrapped_code": None,
+                },
+            }
+        },
+        close_after_reply=True,
+    )
 
 
-class _HookFailureProbeStream(ByteStream):
+class _HookFailureProbeStream(JsonRpcFakeEngine):
     """Scripted stream recording wire `error.data` for three failing Hooks."""
 
     def __init__(self) -> None:
-        self._buf = bytearray()
-        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
+        super().__init__(auto_bye=False)
         self.error_data: dict[str, dict[str, Any]] = {}
         self.all_done = anyio.Event()
 
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        try:
-            return await self._recv.receive()
-        except anyio.EndOfStream as exc:
-            raise anyio.EndOfStream from exc
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, Any]
+    ) -> None:
+        del params
+        if method == "crawl.start":
+            await self.reply_result(req_id, crawl_started_result("run-err"))
+            base = {
+                "run_id": "run-err",
+                "stage": "before_request",
+                "crawl_request": {
+                    "id": "r1",
+                    "url": "https://shop.test/1",
+                    "label": "page",
+                    "method": "GET",
+                },
+                "attempt": 1,
+                "lease_epoch": 1,
+            }
+            for call_id, hook in [
+                ("e1", "prog"),
+                ("e2", "retryable_gf"),
+                ("e3", "nonretryable_gf"),
+            ]:
+                await self.send_request(
+                    call_id, "crawl_hook.handle", {**base, "hook": hook}
+                )
+        elif method == "run.abort":
+            await self.reply_run_abort(req_id, "run-err", verdict=None, close=True)
 
-    async def send(self, item: bytes | bytearray | memoryview) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            msg = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
-            method = msg.get("method")
-            msg_id = msg.get("id")
-            if method == "hello":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "01J0000000000000000000000",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "crawl.start":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "run_id": "run-err",
-                            "lifecycle": "running",
-                            "started_as": "new",
-                            "needs": "foxhound",
-                            "seeds": [],
-                        },
-                    }
-                )
-                base = {
-                    "run_id": "run-err",
+    async def handle_reply(self, req_id: object, frame: dict[str, Any]) -> None:
+        if isinstance(req_id, str) and req_id.startswith("e"):
+            err = cast("dict[str, Any]", frame["error"])
+            self.error_data[req_id] = cast("dict[str, Any]", err["data"])
+            if len(self.error_data) == 3:
+                self.all_done.set()
+
+
+class _BeforeRequestCountStream(JsonRpcFakeEngine):
+    """Scripted stream recording frames for a request through `before_request`."""
+
+    def __init__(self) -> None:
+        super().__init__(auto_bye=False, record_messages=True)
+        self.handled = anyio.Event()
+
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, Any]
+    ) -> None:
+        del params
+        if method == "crawl.start":
+            await self.reply_result(req_id, crawl_started_result("run-cnt"))
+            await self.send_request(
+                "h1",
+                "crawl_hook.handle",
+                {
+                    "run_id": "run-cnt",
+                    "hook": "stamp",
                     "stage": "before_request",
                     "crawl_request": {
                         "id": "r1",
@@ -573,179 +463,47 @@ class _HookFailureProbeStream(ByteStream):
                     },
                     "attempt": 1,
                     "lease_epoch": 1,
-                }
-                for call_id, hook in [
-                    ("e1", "prog"),
-                    ("e2", "retryable_gf"),
-                    ("e3", "nonretryable_gf"),
-                ]:
-                    await self._write(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": call_id,
-                            "method": "crawl_hook.handle",
-                            "params": {**base, "hook": hook},
-                        }
-                    )
-            elif method == "run.abort":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {"run_id": "run-err", "lifecycle": "stopped"},
-                    }
-                )
-                await self._send.aclose()
-            elif isinstance(msg_id, str) and msg_id.startswith("e"):
-                err = cast("dict[str, Any]", msg["error"])
-                self.error_data[msg_id] = cast("dict[str, Any]", err["data"])
-                if len(self.error_data) == 3:
-                    self.all_done.set()
+                },
+            )
+        elif method == "run.abort":
+            await self.reply_run_abort(req_id, "run-cnt", verdict=None, close=True)
 
-    async def _write(self, obj: dict[str, Any]) -> None:
-        await self._send.send((json.dumps(obj) + "\n").encode("utf-8"))
-
-    async def send_eof(self) -> None:
-        await self._send.aclose()
-
-    async def aclose(self) -> None:
-        await self._send.aclose()
-        await self._recv.aclose()
-
-
-class _BeforeRequestCountStream(ByteStream):
-    """Scripted stream recording frames for a request through `before_request`."""
-
-    def __init__(self) -> None:
-        self._buf = bytearray()
-        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
-        self.messages: list[PlayedMessage] = []
-        self.handled = anyio.Event()
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        try:
-            return await self._recv.receive()
-        except anyio.EndOfStream as exc:
-            raise anyio.EndOfStream from exc
-
-    async def send(self, item: bytes | bytearray | memoryview) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            msg = cast("dict[str, Any]", json.loads(raw.decode("utf-8")))
-            self.messages.append(PlayedMessage(from_="client", message=msg))
-            method = msg.get("method")
-            msg_id = msg.get("id")
-            if method == "hello":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "01J0000000000000000000000",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "crawl.start":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "run_id": "run-cnt",
-                            "lifecycle": "running",
-                            "started_as": "new",
-                            "needs": "foxhound",
-                            "seeds": [],
-                        },
-                    }
-                )
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": "h1",
-                        "method": "crawl_hook.handle",
-                        "params": {
-                            "run_id": "run-cnt",
-                            "hook": "stamp",
-                            "stage": "before_request",
-                            "crawl_request": {
-                                "id": "r1",
-                                "url": "https://shop.test/1",
-                                "label": "page",
-                                "method": "GET",
-                            },
-                            "attempt": 1,
-                            "lease_epoch": 1,
-                        },
-                    }
-                )
-            elif msg_id == "h1":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": "req1",
-                        "method": "crawl_request.handle",
-                        "params": {
-                            "run_id": "run-cnt",
-                            "crawl_request": {
-                                "id": "r1",
-                                "url": "https://shop.test/1",
-                                "label": "page",
-                                "method": "GET",
-                            },
-                            "attempt": 1,
-                            "lease_epoch": 1,
-                            "tier": "http",
-                            "response": {
-                                "url": "https://shop.test/1",
-                                "status": 200,
-                                "status_text": "OK",
-                                "headers": {},
-                                "request_id": "net1",
-                                "from_service_worker": False,
-                            },
-                        },
-                    }
-                )
-            elif msg_id == "req1":
-                self.handled.set()
-            elif method == "run.abort":
-                await self._write(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {"run_id": "run-cnt", "lifecycle": "stopped"},
-                    }
-                )
-                await self._send.aclose()
-
-    async def _write(self, obj: dict[str, Any]) -> None:
-        self.messages.append(PlayedMessage(from_="engine", message=obj))
-        await self._send.send((json.dumps(obj) + "\n").encode("utf-8"))
-
-    async def send_eof(self) -> None:
-        await self._send.aclose()
-
-    async def aclose(self) -> None:
-        await self._send.aclose()
-        await self._recv.aclose()
+    async def handle_reply(self, req_id: object, frame: dict[str, Any]) -> None:
+        del frame
+        if req_id == "h1":
+            await self.send_request(
+                "req1",
+                "crawl_request.handle",
+                {
+                    "run_id": "run-cnt",
+                    "crawl_request": {
+                        "id": "r1",
+                        "url": "https://shop.test/1",
+                        "label": "page",
+                        "method": "GET",
+                    },
+                    "attempt": 1,
+                    "lease_epoch": 1,
+                    "tier": "http",
+                    "response": {
+                        "url": "https://shop.test/1",
+                        "status": 200,
+                        "status_text": "OK",
+                        "headers": {},
+                        "request_id": "net1",
+                        "from_service_worker": False,
+                    },
+                },
+            )
+        elif req_id == "req1":
+            self.handled.set()
 
 
 @pytest.mark.covers("story:11-1046")
 @pytest.mark.anyio
 async def test_hook_failed_from_collie_client_and_wrapped_retryable_flags() -> None:
     """HookFailedError catches from both connections and keeps wrapped retryable."""
-    async with collie_async_connect_over(_LifecycleHookFailedStream()) as collie:
+    async with collie_async_connect_over(_lifecycle_hook_failed_stream()) as collie:
         with pytest.raises(HookFailedError) as exc_info:
             await collie.start()
         details = exc_info.value.typed_details
@@ -757,7 +515,7 @@ async def test_hook_failed_from_collie_client_and_wrapped_retryable_flags() -> N
         assert details.exception_message == "lifecycle boom"
         assert details.wrapped_code is None
 
-    async with async_connect_over(_LifecycleHookFailedStream()) as foxhound:
+    async with async_connect_over(_lifecycle_hook_failed_stream()) as foxhound:
         with pytest.raises(HookFailedError):
             await foxhound.start()
 
@@ -843,135 +601,83 @@ class _MutableProduct(BaseModel):
     price: int
 
 
-class _HookRegressionProbeStream(ByteStream):
+class _HookRegressionProbeStream(JsonRpcFakeEngine):
     """Tests in-place record edits, nested HookFailedError, and unknown stages."""
 
+    _EXPECTED_IDS = frozenset(
+        {
+            "m-dict",
+            "s-dict",
+            "m-model",
+            "h-nest",
+            "h-plain",
+            "h-unk",
+            "h-nopage-ar",
+            "h-nopage-pr",
+        }
+    )
+
     def __init__(self) -> None:
-        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
-        self._buf = ""
+        super().__init__(auto_bye=False, product_version="0.1.0")
         self.results: dict[str, dict[str, Any]] = {}
         self.all_done = anyio.Event()
 
-    async def _push(self, msg: dict[str, object]) -> None:
-        await self._send.send((json.dumps(msg) + "\n").encode("utf-8"))
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._recv.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buf += item.decode("utf-8")
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            if not line.strip():
-                continue
-            msg = json.loads(line)
-            method = msg.get("method")
-            req_id = msg.get("id")
-            if method == "hello":
-                await self._push(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "product": "foxhound",
-                            "version": "0.1.0",
-                            "protocol_version": "0.1",
-                        },
-                    }
-                )
-            elif method == "crawl.start":
-                await self._push(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "run_id": "run-reg",
-                            "lifecycle": "running",
-                            "started_as": "new",
-                            "needs": "foxhound",
-                            "seeds": [],
-                        },
-                    }
-                )
-                base_req = {
-                    "id": "r1",
-                    "url": "https://shop.test/1",
-                    "label": "page",
-                    "method": "GET",
+    async def handle_request(
+        self, method: str, req_id: object, params: dict[str, Any]
+    ) -> None:
+        del params
+        if method == "crawl.start":
+            await self.reply_result(req_id, crawl_started_result("run-reg"))
+            base_req = {
+                "id": "r1",
+                "url": "https://shop.test/1",
+                "label": "page",
+                "method": "GET",
+            }
+            for cid, hook_name, stage, rec in [
+                (
+                    "m-dict",
+                    "mutate_dict",
+                    "before_record_commit",
+                    {"dataset": "raw_items", "data": {"sku": "d1", "price": 10}},
+                ),
+                (
+                    "s-dict",
+                    "mutate_dict",
+                    "before_record_commit",
+                    {"dataset": "raw_items", "data": {"sku": "keep", "price": 10}},
+                ),
+                (
+                    "m-model",
+                    "mutate_model",
+                    "before_record_commit",
+                    {"dataset": "typed_items", "data": {"sku": "m1", "price": 10}},
+                ),
+                ("h-nest", "rethrow_nested", "before_request", None),
+                ("h-plain", "rethrow_plain", "before_request", None),
+                ("h-unk", "rethrow_plain", "future_stage", None),
+                ("h-nopage-ar", "ar_nopage", "after_response", None),
+                ("h-nopage-pr", "pr_nopage", "page_ready", None),
+            ]:
+                hook_params: dict[str, object] = {
+                    "run_id": "run-reg",
+                    "hook": hook_name,
+                    "stage": stage,
+                    "crawl_request": base_req,
+                    "attempt": 1,
+                    "lease_epoch": 1,
                 }
-                for cid, hook_name, stage, rec in [
-                    (
-                        "m-dict",
-                        "mutate_dict",
-                        "before_record_commit",
-                        {"dataset": "raw_items", "data": {"sku": "d1", "price": 10}},
-                    ),
-                    (
-                        "s-dict",
-                        "mutate_dict",
-                        "before_record_commit",
-                        {"dataset": "raw_items", "data": {"sku": "keep", "price": 10}},
-                    ),
-                    (
-                        "m-model",
-                        "mutate_model",
-                        "before_record_commit",
-                        {"dataset": "typed_items", "data": {"sku": "m1", "price": 10}},
-                    ),
-                    ("h-nest", "rethrow_nested", "before_request", None),
-                    ("h-plain", "rethrow_plain", "before_request", None),
-                    ("h-unk", "rethrow_plain", "future_stage", None),
-                    ("h-nopage-ar", "ar_nopage", "after_response", None),
-                    ("h-nopage-pr", "pr_nopage", "page_ready", None),
-                ]:
-                    params: dict[str, object] = {
-                        "run_id": "run-reg",
-                        "hook": hook_name,
-                        "stage": stage,
-                        "crawl_request": base_req,
-                        "attempt": 1,
-                        "lease_epoch": 1,
-                    }
-                    if rec is not None:
-                        params["record"] = rec
-                    await self._push(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": cid,
-                            "method": "crawl_hook.handle",
-                            "params": params,
-                        }
-                    )
-            elif isinstance(req_id, str) and req_id in {
-                "m-dict",
-                "s-dict",
-                "m-model",
-                "h-nest",
-                "h-plain",
-                "h-unk",
-                "h-nopage-ar",
-                "h-nopage-pr",
-            }:
-                self.results[req_id] = msg
-                if len(self.results) == 8:
-                    self.all_done.set()
-            elif method == "run.abort":
-                await self._push(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {"run_id": "run-reg", "lifecycle": "stopped"},
-                    }
-                )
-                await self._send.aclose()
+                if rec is not None:
+                    hook_params["record"] = rec
+                await self.send_request(cid, "crawl_hook.handle", hook_params)
+        elif method == "run.abort":
+            await self.reply_run_abort(req_id, "run-reg", verdict=None, close=True)
 
-    async def send_eof(self) -> None:
-        await self._send.aclose()
-
-    async def aclose(self) -> None:
-        await self._send.aclose()
-        await self._recv.aclose()
+    async def handle_reply(self, req_id: object, frame: dict[str, Any]) -> None:
+        if isinstance(req_id, str) and req_id in self._EXPECTED_IDS:
+            self.results[req_id] = frame
+            if len(self.results) == len(self._EXPECTED_IDS):
+                self.all_done.set()
 
 
 @pytest.mark.anyio

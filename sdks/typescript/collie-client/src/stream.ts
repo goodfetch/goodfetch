@@ -13,6 +13,18 @@ import {
 } from "./generated/errors.ts";
 import type { Channel, OpenCall } from "./rpc.ts";
 
+/** A call the engine streams to, as many notifications as its Client grants credits for. */
+export interface Stream {
+  /** The call's JSON-RPC request ID, when opened directly on a `ClientConnection`. */
+  readonly id?: MessageId;
+  /** Its answer, once the engine has sent what it streams. */
+  readonly result: Promise<unknown>;
+  /** Lets the engine send `credits` more notifications. */
+  grant(credits: number): void;
+  /** Sends a client-to-engine notification (such as `$/seeds`), when opened directly on a `ClientConnection`. */
+  notify?(method: string, params: unknown): void;
+}
+
 /** The last event a Client read: its engine instance, from `hello`, and its position. */
 export interface LastRead {
   readonly engine_instance: string;
@@ -176,7 +188,11 @@ function lastReadOf(value: unknown): LastRead | undefined {
   return { engine_instance: engineInstance, position };
 }
 
-function runMovedUrlOf(error: unknown): string | undefined {
+/**
+ * Extracts `advertise_url` from a `run_moved` error's details, when present
+ * and non-empty (ADR 0055).
+ */
+export function runMovedAdvertiseUrl(error: unknown): string | undefined {
   if (!(error instanceof GoodfetchError) || error.code !== "run_moved") {
     return undefined;
   }
@@ -362,7 +378,7 @@ export function openEventsStream(
             continue;
           }
           const advertiseUrl =
-            !onRedirectedLink && runId !== undefined ? runMovedUrlOf(error) : undefined;
+            !onRedirectedLink && runId !== undefined ? runMovedAdvertiseUrl(error) : undefined;
           if (advertiseUrl !== undefined && options.redirect !== undefined) {
             currentCall = await followRedirect(advertiseUrl, error);
             continue;

@@ -51,6 +51,9 @@ use goodfetch_protocol::foxhound::report::{
     CountOf, SITEMAP_FAILURES_LISTED, SitemapFailure, SitemapReport,
 };
 use goodfetch_protocol::response_limits::LimitSetting;
+use jiff::Timestamp;
+use jiff::civil::{Date, DateTime};
+use jiff::tz::Offset;
 use quick_xml::Reader;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
@@ -699,184 +702,89 @@ fn declares_news_namespace(element: &BytesStart<'_>) -> bool {
     })
 }
 
+/// Result of evaluating an entry's date against [`ReadOptions`]: checks
+/// `max_entry_age` first so expired entries are skipped without marking the
+/// source changed, then checks `previous_fetched_at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryDateCheck {
+    /// The entry is older than `max_entry_age` and must be refused with
+    /// [`NotAddedReason::MaxEntryAge`].
+    Expired,
+    /// The entry is within age bounds (or undated); `changed` is `true` when
+    /// its date is strictly after `previous_fetched_at`.
+    Fresh { changed: bool },
+}
+
+/// Evaluates `date` against `options.max_entry_age` and
+/// `options.previous_fetched_at` in canonical order (`max_entry_age` first).
+pub(crate) fn check_entry_date(date: Option<SitemapDate>, options: ReadOptions) -> EntryDateCheck {
+    let Some(date) = date else {
+        return EntryDateCheck::Fresh { changed: false };
+    };
+    if let Some((now_ms, max_age_ms)) = options.max_entry_age
+        && now_ms.saturating_sub(date.ms) > max_age_ms
+    {
+        return EntryDateCheck::Expired;
+    }
+    let changed = options
+        .previous_fetched_at
+        .is_some_and(|prev| date.ms > prev);
+    EntryDateCheck::Fresh { changed }
+}
+
 /// Parses a W3C Datetime / ISO 8601 date or timestamp (`YYYY`, `YYYY-MM`,
 /// `YYYY-MM-DD`, or `YYYY-MM-DDThh:mm[:ss[.fff]][Z|±hh:mm]`) into a
 /// [`SitemapDate`]. Returns `None` for malformed or pre-1970 values.
 #[must_use]
 pub fn parse_w3c_datetime(raw: &str) -> Option<SitemapDate> {
     let s = raw.trim();
-    if s.len() < 4 || !s.is_ascii() {
+    if s.len() < 4 || !s.is_ascii() || s.contains(['[', ']']) {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let year: i16 = s.get(0..4)?.parse().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
     if s.len() == 4 {
-        let days = days_from_civil(year, 1, 1)?;
-        return Some(SitemapDate {
-            ms: u64::try_from(days).ok()?.checked_mul(86_400_000)?,
-            date_only: true,
-        });
+        let date = Date::new(year, 1, 1).ok()?;
+        return date_only_ms(date);
     }
     if s.as_bytes().get(4) != Some(&b'-') {
         return None;
     }
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    if !(1..=12).contains(&month) {
-        return None;
-    }
     if s.len() == 7 {
-        let days = days_from_civil(year, month, 1)?;
-        return Some(SitemapDate {
-            ms: u64::try_from(days).ok()?.checked_mul(86_400_000)?,
-            date_only: true,
-        });
+        let month: i8 = s.get(5..7)?.parse().ok()?;
+        let date = Date::new(year, month, 1).ok()?;
+        return date_only_ms(date);
     }
-    if s.as_bytes().get(7) != Some(&b'-') {
-        return None;
-    }
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    if day == 0 || day > days_in_month(year, month) {
-        return None;
-    }
-    let days = days_from_civil(year, month, day)?;
     if s.len() == 10 {
-        return Some(SitemapDate {
-            ms: u64::try_from(days).ok()?.checked_mul(86_400_000)?,
-            date_only: true,
-        });
+        let date: Date = s.parse().ok()?;
+        return date_only_ms(date);
     }
-    let sep = *s.as_bytes().get(10)?;
-    if sep != b'T' && sep != b't' && sep != b' ' {
+    if s.len() < 16
+        || !matches!(s.as_bytes().get(10), Some(b'T' | b't' | b' '))
+        || s.as_bytes().get(13) != Some(&b':')
+    {
         return None;
     }
-    let time_part = s.get(11..)?;
-    let (hour, minute, second, frac_ms, tz_offset_secs) = parse_time_and_tz(time_part)?;
-    let total_secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?
-        .checked_sub(tz_offset_secs)?;
-    let ms = u64::try_from(total_secs)
-        .ok()?
-        .checked_mul(1_000)?
-        .checked_add(u64::from(frac_ms))?;
+    let ts = s.parse::<Timestamp>().ok().or_else(|| {
+        let dt: DateTime = s.parse().ok()?;
+        Offset::UTC.to_timestamp(dt).ok()
+    })?;
+    let ms = u64::try_from(ts.as_millisecond()).ok()?;
     Some(SitemapDate {
         ms,
         date_only: false,
     })
 }
 
-fn parse_time_and_tz(s: &str) -> Option<(u32, u32, u32, u32, i64)> {
-    let hour: u32 = s.get(0..2)?.parse().ok()?;
-    if s.as_bytes().get(2) != Some(&b':') {
-        return None;
-    }
-    let minute: u32 = s.get(3..5)?.parse().ok()?;
-    if hour > 23 || minute > 59 {
-        return None;
-    }
-    let mut rest = s.get(5..)?;
-    let mut second = 0_u32;
-    let mut frac_ms = 0_u32;
-    if let Some(after_colon) = rest.strip_prefix(':') {
-        second = after_colon.get(0..2)?.parse().ok()?;
-        if second > 60 {
-            return None;
-        }
-        rest = after_colon.get(2..)?;
-        if let Some(after_dot) = rest.strip_prefix('.') {
-            let digits_end = after_dot
-                .bytes()
-                .position(|b| !b.is_ascii_digit())
-                .unwrap_or(after_dot.len());
-            if digits_end == 0 {
-                return None;
-            }
-            let frac_str = &after_dot[..digits_end];
-            frac_ms = parse_millis_fraction(frac_str);
-            rest = &after_dot[digits_end..];
-        }
-    }
-    let tz_offset_secs = parse_tz_offset(rest)?;
-    Some((hour, minute, second.min(59), frac_ms, tz_offset_secs))
-}
-
-fn parse_millis_fraction(digits: &str) -> u32 {
-    let mut ms = 0_u32;
-    let mut scale = 100_u32;
-    for byte in digits.bytes().take(3) {
-        ms += u32::from(byte - b'0') * scale;
-        scale /= 10;
-    }
-    ms
-}
-
-fn parse_tz_offset(rest: &str) -> Option<i64> {
-    if rest.is_empty() || rest == "Z" || rest == "z" {
-        return Some(0);
-    }
-    let sign = match rest.as_bytes().first()? {
-        b'+' => 1_i64,
-        b'-' => -1_i64,
-        _ => return None,
-    };
-    let offset = &rest[1..];
-    let (h_str, m_str) = if let Some((h, m)) = offset.split_once(':') {
-        (h, m)
-    } else if offset.len() == 4 {
-        (&offset[..2], &offset[2..])
-    } else {
-        return None;
-    };
-    if h_str.len() != 2 || m_str.len() != 2 {
-        return None;
-    }
-    let hours: i64 = h_str.parse().ok()?;
-    let mins: i64 = m_str.parse().ok()?;
-    if hours > 23 || mins > 59 {
-        return None;
-    }
-    Some(sign * (hours * 3_600 + mins * 60))
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm), rejecting
-/// years outside `1970..=9999` and invalid month/day pairs.
-pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    if day > days_in_month(year, month) {
-        return None;
-    }
-    let y = year.checked_sub(i64::from(month <= 2))?;
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era
-        .checked_mul(146_097)?
-        .checked_add(doe)?
-        .checked_sub(719_468)?;
-    (days >= 0).then_some(days)
-}
-
-const fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-const fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+fn date_only_ms(date: Date) -> Option<SitemapDate> {
+    let ts = Offset::UTC.to_timestamp(date.at(0, 0, 0, 0)).ok()?;
+    let ms = u64::try_from(ts.as_millisecond()).ok()?;
+    Some(SitemapDate {
+        ms,
+        date_only: true,
+    })
 }
 
 /// A file whose root is neither `urlset` nor `sitemapindex`.
@@ -887,7 +795,7 @@ fn no_sitemap() -> Unreadable {
 /// The namespace prefix `element` is written with, if any: a `<loc>` is
 /// an entry's only under the prefix of its `<url>` or `<sitemap>`, so an
 /// extension's (`image:loc`) is none.
-fn prefix_of(element: &BytesStart<'_>) -> Option<Vec<u8>> {
+pub(crate) fn prefix_of(element: &BytesStart<'_>) -> Option<Vec<u8>> {
     element
         .name()
         .prefix()
@@ -1307,23 +1215,18 @@ fn read_urlset_entries(
         *counts.entry(name).or_insert(0) += 1;
     };
     for entry in entries {
-        if options.read_lastmod
-            && let Some(date) = entry.effective_date()
-        {
-            if let Some((now_ms, max_age_ms)) = options.max_entry_age
-                && now_ms.saturating_sub(date.ms) > max_age_ms
-            {
+        let date = entry.effective_date().filter(|_| options.read_lastmod);
+        match check_entry_date(date, options) {
+            EntryDateCheck::Expired => {
                 count(&Enqueued::NotAdded {
                     reason: NotAddedReason::MaxEntryAge,
                     url: entry.loc.clone(),
                 });
                 continue;
             }
-            if let Some(prev) = options.previous_fetched_at
-                && date.ms > prev
-            {
-                changed = true;
-            }
+            EntryDateCheck::Fresh {
+                changed: date_changed,
+            } => changed |= date_changed,
         }
         let answer = admit_entry(connection, invariants, policy, base, entry, rules, add)?;
         if matches!(answer, Enqueued::Added { .. }) {
@@ -1381,16 +1284,6 @@ fn keep_refused_nesting(
     )
 }
 
-/// The wire name of `$value`, a unit variant of the protocol.
-macro_rules! name_of {
-    ($value:expr) => {
-        match serde_json::to_value($value) {
-            Ok(serde_json::Value::String(name)) => name,
-            _ => String::new(),
-        }
-    };
-}
-
 /// Keeps `failure`, a sitemap the seed `seed` could not read, in place of
 /// what an earlier attempt kept of it.
 fn keep_failure(
@@ -1415,6 +1308,54 @@ fn keep_failure(
     Ok(())
 }
 
+/// Classifies a non-successful source-fetch [`Ending`] into `(code, status,
+/// message)` for sitemap and syndication failure reporting, or `None` when the
+/// source fetch succeeded or was `304 Not Modified`.
+pub(crate) fn source_failure_of_ending(
+    kind: &str,
+    url: &str,
+    ending: &Ending,
+) -> Option<(String, Option<u16>, String)> {
+    Some(match ending {
+        Ending::Succeeded { .. } | Ending::Unchanged => return None,
+        Ending::Failed { error } => (
+            error.code.clone(),
+            error
+                .details
+                .get("status")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok()),
+            error.message.clone(),
+        ),
+        Ending::Skipped { reason, message } => {
+            let name = match serde_json::to_value(reason) {
+                Ok(serde_json::Value::String(name)) => name,
+                _ => String::new(),
+            };
+            let message = message.clone().unwrap_or_else(|| {
+                if *reason == SkipReason::RobotsTxt {
+                    format!(
+                        "The site's robots.txt disallows the {kind} {url}, so it was not fetched."
+                    )
+                } else {
+                    format!("The {kind} {url} was skipped, with `{name}`.")
+                }
+            });
+            (name, None, message)
+        }
+        Ending::Blocked { cause } => {
+            let name = cause.as_str().to_owned();
+            let message = format!("The site blocked the {kind} {url}, with `{name}`.");
+            (name, None, message)
+        }
+        unknown => {
+            let name = unknown.kind().as_str().to_owned();
+            let message = format!("The {kind} {url} ended with `{name}`.");
+            (name, None, message)
+        }
+    })
+}
+
 /// Keeps how the fetch of the work item `id` ended, when it is a
 /// sitemap's fetch that read nothing: its sitemap is one its seed could
 /// not read, with its fetch's Error code and the status its site answered,
@@ -1436,40 +1377,8 @@ pub fn ended(connection: &Connection, id: &str, ending: &Ending) -> rusqlite::Re
     else {
         return Ok(());
     };
-    let (code, status, message) = match ending {
-        Ending::Succeeded { .. } => return Ok(()),
-        Ending::Failed { error } => (
-            error.code.clone(),
-            error
-                .details
-                .get("status")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|status| u16::try_from(status).ok()),
-            error.message.clone(),
-        ),
-        Ending::Skipped { reason, message } => {
-            let name = name_of!(reason);
-            let message = message.clone().unwrap_or_else(|| {
-                if *reason == SkipReason::RobotsTxt {
-                    format!(
-                        "The site's robots.txt disallows the sitemap {url}, so it was not fetched."
-                    )
-                } else {
-                    format!("The sitemap {url} was skipped, with `{name}`.")
-                }
-            });
-            (name, None, message)
-        }
-        Ending::Blocked { cause } => {
-            let name = name_of!(cause);
-            let message = format!("The site blocked the sitemap {url}, with `{name}`.");
-            (name, None, message)
-        }
-        unknown => {
-            let name = unknown.kind().as_str().to_owned();
-            let message = format!("The sitemap {url} ended with `{name}`.");
-            (name, None, message)
-        }
+    let Some((code, status, message)) = source_failure_of_ending("sitemap", &url, ending) else {
+        return Ok(());
     };
     keep_failure(
         connection,

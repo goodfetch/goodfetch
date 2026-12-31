@@ -8,16 +8,15 @@ in memory. TypeScript's `seed-stream.ts` is its twin.
 
 from __future__ import annotations
 
-import collections
 import logging
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from typing import TYPE_CHECKING, cast
 
 import anyio
+from goodfetch_collie_client._runtime import StreamReading
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
-from goodfetch_collie_client.listeners import wait_for
 
 from goodfetch_foxhound.crawl import check_startable
 from goodfetch_foxhound.generated.models import (
@@ -78,11 +77,8 @@ async def _close_source(
             )
 
 
-class SeedStreamReading:
+class SeedStreamReading(StreamReading[Enqueued]):
     """Implements `Reads[Enqueued]` for bidirectional `run.add_seeds`."""
-
-    regrant = 16
-    """How many answers the iterator hands out before waking the pump."""
 
     def __init__(
         self,
@@ -94,62 +90,21 @@ class SeedStreamReading:
         order: Order,
     ) -> None:
         """Takes connection, `run.add_seeds` params, crawl, seed source and order."""
-        self._connection = connection
+        super().__init__(connection, "run.add_seeds", order, regrant=16)
         self._params = _wire_model(params)
         self._crawl = crawl
         self._source = source
-        self._order = order
-        self._previous, self._sent = order.hold()
-        self._closing: tuple[anyio.Event | None, anyio.Event] | None = None
-        self._close_asked = anyio.Event()
-        self._id: int | None = None
         self._credits = 0
         self._pump_wake = anyio.Event()
-        self.received: collections.deque[Enqueued] = collections.deque()
-        self.ended = False
-        self.closed = False
-        self.failure: BaseException | None = None
-        self._changed = anyio.Event()
 
-    async def changed(self) -> None:
-        """Waits until an answer arrives, the call ends or it is closed."""
-        await self._changed.wait()
-
-    def close(self) -> None:
-        """Stops streaming and cancels the in-flight call. Idempotent."""
-        if self.closed:
-            return
-        self.closed = True
-        self.received.clear()
-        self._cancel()
+    def _on_close(self) -> None:
+        super()._on_close()
         self._wake_pump()
-        self._wake()
-
-    def _cancel(self) -> None:
-        if not self.ended and self._closing is None:
-            self._closing = self._order.hold()
-            self._close_asked.set()
 
     async def grant(self, credits: int) -> None:
         """Wakes the pump once the consumer drains buffered answers."""
         _ = credits
         self._wake_pump()
-
-    async def run(self) -> None:
-        """Sends `run.add_seeds` in call order and streams batches under credits."""
-        try:
-            await wait_for(self._previous)
-            if not self.closed:
-                await self._call()
-        except Exception:
-            logging.getLogger(CLIENT_LOGGER).exception(
-                "invariant: run.add_seeds stream failed"
-            )
-        finally:
-            self.ended = True
-            self._sent.set()
-            self._wake()
-            await self._release_close()
 
     async def _call(self) -> None:
         written = anyio.Event()
@@ -238,20 +193,6 @@ class SeedStreamReading:
             with anyio.CancelScope(shield=True):
                 await _close_source(closing)
 
-    async def _cancel_when_closed(self, call: anyio.CancelScope) -> None:
-        await self._close_asked.wait()
-        if self._closing is not None:
-            await wait_for(self._closing[0])
-        call.cancel()
-
-    async def _release_close(self) -> None:
-        if self._closing is None:
-            return
-        previous, closed = self._closing
-        with anyio.CancelScope(shield=True):
-            await wait_for(previous)
-        closed.set()
-
     def _notified(self, method: str, params: object) -> None:
         if self.closed or self.failure is not None or not isinstance(params, dict):
             return
@@ -272,7 +213,3 @@ class SeedStreamReading:
     def _wake_pump(self) -> None:
         wake, self._pump_wake = self._pump_wake, anyio.Event()
         wake.set()
-
-    def _wake(self) -> None:
-        changed, self._changed = self._changed, anyio.Event()
-        changed.set()

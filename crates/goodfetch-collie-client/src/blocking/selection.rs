@@ -1,15 +1,15 @@
 //! Blocking twins of [`crate::RunSelection::start`], [`crate::inspect_runs`],
 //! and [`crate::stop_runs`] (ADR 0081, #4832, #4833).
 
-use goodfetch_protocol::run::{RUN_LIST, RunId, RunList};
+use goodfetch_protocol::run::{RUN_LIST, RunId};
 
 use super::{ClientConnection, Connection, Run, RunView};
-use crate::answer::Answer;
 use crate::error::Error;
 use crate::selection::{
-    InspectBatchPlan, InspectRunOutcome, InspectRunsOptions, RunSelection, SelectedRunKind,
-    SelectionReview, StartOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget,
-    StopRunsOptions, UnsentReason, classify_stop_outcome, is_cancelled, race_cancel,
+    InspectBatchPlan, InspectRunOutcome, InspectRunsOptions, PendingStart, PreparedStart,
+    ReadyStop, RunSelection, SelectedRunKind, SelectionReview, StartOutcome, StartSelectionOptions,
+    StopRunOutcome, StopRunPlan, StopRunTarget, StopRunsOptions, UnsentReason, decode_run_list,
+    encode_run_list_params, is_cancelled, race_cancel, start_prepared,
 };
 
 /// Blocking twin of [`crate::StartRunOutcome`].
@@ -47,28 +47,47 @@ pub fn start_selection(
     options: StartSelectionOptions,
 ) -> Result<Vec<BlockingStartRunOutcome>, Error> {
     selection.verify_review(review)?;
-    let Some(first) = review.planned().first() else {
+    let planned = review.planned();
+    if planned.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     if is_cancelled(options.cancel.as_ref()) {
-        return Ok(review
-            .planned()
+        return Ok(planned
             .iter()
-            .map(|planned| BlockingStartRunOutcome::Unsent {
-                position: planned.position,
-                run_id: planned.run_id.clone(),
+            .map(|entry| BlockingStartRunOutcome::Unsent {
+                position: entry.position,
+                run_id: entry.run_id.clone(),
                 reason: UnsentReason::Cancelled,
                 error: None,
             })
             .collect());
     }
-    let core = match &first.spec.kind {
-        SelectedRunKind::Run { .. } => connection.start().1,
-        SelectedRunKind::Recipe { recipe, .. } => connection.start_recipe(recipe).1,
-        SelectedRunKind::Catalog { target, .. } => connection.start_catalog_run(target.clone()).1,
-    };
-    let client = crate::ClientConnection::from_core(core);
-    run_blocking_selection(client, selection, review, options)
+    let mut runtime = None;
+    let mut prepared = Vec::with_capacity(planned.len());
+    for entry in planned {
+        let (starter, entry_runtime) = match &entry.spec.kind {
+            SelectedRunKind::Run { .. } => {
+                let (start, rt) = connection.start().into_parts();
+                (PendingStart::Run(start), rt)
+            }
+            SelectedRunKind::Recipe { recipe, .. } => {
+                let (start, rt) = connection.start_recipe(recipe).into_parts();
+                (PendingStart::Handlerless(start), rt)
+            }
+            SelectedRunKind::Catalog { target, .. } => {
+                let (start, rt) = connection.start_catalog_run(target.clone()).into_parts();
+                (PendingStart::Handlerless(start), rt)
+            }
+        };
+        runtime.get_or_insert(entry_runtime);
+        prepared.push(PreparedStart::new(entry.clone(), starter));
+    }
+    let runtime = runtime.expect("invariant: planned is non-empty");
+    let outcomes = runtime.wait(async move { Ok(start_prepared(&prepared, &options).await) })?;
+    Ok(outcomes
+        .into_iter()
+        .map(|outcome| outcome.map_run(Run::from))
+        .collect())
 }
 
 /// Inspects each Run ID in `run_ids`, blocking the calling thread (blocking
@@ -83,18 +102,13 @@ pub fn inspect_runs(
         Err(early) => return early,
     };
     while let Some(params) = plan.next_batch() {
-        let result: Result<Answer<RunList>, Error> = match serde_json::to_value(params)
-            .map_err(Error::shape)
-        {
-            Ok(value) => {
-                let (raw_call, runtime) = connection.call(RUN_LIST.name).params(value).into_parts();
-                let cancel_cloned = plan.cancel().cloned();
-                let raw = runtime
-                    .wait(async move { race_cancel(cancel_cloned.as_ref(), raw_call).await });
-                raw.and_then(|value| serde_json::from_value(value).map_err(Error::shape))
-            }
-            Err(error) => Err(error),
-        };
+        let result = encode_run_list_params(&params).and_then(|value| {
+            let (raw_call, runtime) = connection.call(RUN_LIST.name).params(value).into_parts();
+            let cancel_cloned = plan.cancel().cloned();
+            let raw =
+                runtime.wait(async move { race_cancel(cancel_cloned.as_ref(), raw_call).await })?;
+            decode_run_list(raw)
+        });
         if !plan.record(result) {
             break;
         }
@@ -104,50 +118,30 @@ pub fn inspect_runs(
 
 /// Stops each selected Run in `targets`, blocking the calling thread (blocking
 /// twin of [`crate::stop_runs`]).
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "matches the async stop_runs owned-options signature"
-)]
 pub fn stop_runs<T: Into<StopRunTarget>>(
     connection: &impl Connection,
     targets: impl IntoIterator<Item = T>,
     options: StopRunsOptions,
 ) -> Vec<StopRunOutcome> {
     let targets: Vec<StopRunTarget> = targets.into_iter().map(Into::into).collect();
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    let cancel = options.cancel.as_ref();
-    let mut outcomes = Vec::with_capacity(targets.len());
-    for target in targets {
-        if is_cancelled(cancel) {
-            outcomes.push(StopRunOutcome::Unsent {
-                run_id: target.run_id,
-            });
-            continue;
-        }
-        let view: RunView = match connection.open_run(&target.run_id) {
-            Ok(view) => view,
-            Err(error) => {
-                outcomes.push(StopRunOutcome::Failed {
-                    run_id: target.run_id,
-                    error,
-                });
-                continue;
-            }
-        };
-        let async_view = view.into_inner();
-        let runtime = async_view.runtime();
-        let (run_id, call) = target.into_stop_call(&async_view);
-        let cancel_cloned = options.cancel.clone();
+    let mut plan = StopRunPlan::new(targets, options);
+    while let Some(ReadyStop {
+        run_id,
+        view,
+        target,
+    }) = plan.next_ready(|id| connection.open_run(id).map(RunView::into_inner))
+    {
+        let runtime = view.runtime();
+        let (_, call) = target.into_stop_call(&view);
+        let cancel_cloned = plan.cancel().cloned();
         let outcome = runtime.wait(async move {
             let result = race_cancel(cancel_cloned.as_ref(), call).await;
-            async_view.close();
+            view.close();
             result
         });
-        outcomes.push(classify_stop_outcome(run_id, outcome));
+        plan.record(run_id, outcome);
     }
-    outcomes
+    plan.finish()
 }
 
 impl ClientConnection {

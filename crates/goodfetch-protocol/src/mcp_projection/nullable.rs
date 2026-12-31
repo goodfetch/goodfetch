@@ -13,49 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
-use super::hoist::object_branches_have_disjoint_required_discriminator;
-use super::schema::{
-    decode_defs_ref, resource_allows_def_rewrites, walk_resource_subschemas,
-    walk_resource_subschemas_mut, walk_subschemas,
+use super::walk::{
+    NON_INTERACTING_ONE_OF_SIBLINGS, decode_defs_ref, def_has_forbidden_single_use_keyword,
+    is_annotation_only_key, object_branches_have_disjoint_required_discriminator,
+    resource_allows_def_rewrites, walk_resource_subschemas, walk_resource_subschemas_mut,
 };
-
-/// Outer keywords that do not interact semantically with a single `oneOf` or
-/// nullable `anyOf` branch when unwrapping/collapsing into its parent object.
-pub(super) const NON_INTERACTING_ONE_OF_SIBLINGS: &[&str] = &[
-    "$defs",
-    "$schema",
-    "title",
-    "description",
-    "deprecated",
-    "default",
-    "examples",
-    "$comment",
-];
-
-/// Draft 2020-12 resource, anchor, and dynamic-scope keywords that disqualify
-/// a single-use `$defs` entry from being inlined into its call site.
-pub(super) const SINGLE_USE_DEF_FORBIDDEN_KEYWORDS: &[&str] = &[
-    "$id",
-    "$schema",
-    "$anchor",
-    "$dynamicAnchor",
-    "$dynamicRef",
-    "$defs",
-    "$vocabulary",
-];
-
-pub(super) fn def_has_forbidden_single_use_keyword(def: &Map<String, Value>) -> bool {
-    let mut forbidden = false;
-    walk_subschemas(def, true, &mut |sub| {
-        if SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
-            .iter()
-            .any(|&key| sub.contains_key(key))
-        {
-            forbidden = true;
-        }
-    });
-    forbidden
-}
 
 /// Draft 2020-12 keywords that are either annotations or type-scoped validation
 /// keywords (ignored when the instance is `null`), allowing
@@ -102,20 +64,6 @@ const NULL_SAFE_BRANCH_KEYWORDS: &[&str] = &[
     "examples",
     "$comment",
 ];
-
-pub(super) fn is_annotation_only_key(key: &str) -> bool {
-    matches!(
-        key,
-        "title"
-            | "description"
-            | "default"
-            | "deprecated"
-            | "readOnly"
-            | "writeOnly"
-            | "examples"
-            | "$comment"
-    )
-}
 
 fn is_pure_null_branch(obj: &Map<String, Value>) -> bool {
     obj.get("type").and_then(Value::as_str) == Some("null")

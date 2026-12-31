@@ -28,11 +28,10 @@ use rusqlite::Connection;
 use url::Url;
 
 use crate::bounds::Bounds;
-use crate::identity::{Declared, Fixed, Seen, seen};
-use crate::invariants::{BoundsCheck, Invariants};
+use crate::identity::{Declared, Fixed};
+use crate::invariants::{BoundsCheck, Invariants, Verdict};
 use crate::scope::Narrowing;
 use crate::sitemap::{self, Document, Refusal};
-use crate::unwritten::UnwrittenVisits;
 use crate::url::parse;
 
 /// Default maximum sitemap nesting depth when neither request nor `crawl.max_sitemap_nesting` sets one.
@@ -196,55 +195,42 @@ pub fn evaluate_candidate(
         return Ok(denied_candidate(url_str, canonical_url, reason));
     }
 
-    if let Some(asked) = &asked
-        && !invariants.reached(connection, &url, asked, None)?
-    {
-        return Ok(denied_candidate(
-            url_str,
-            canonical_url,
-            NotAddedReason::OutOfScope,
-        ));
-    }
-
-    let mut holding = invariants.unwritten().map(UnwrittenVisits::lock);
-    // Pass `None` for held rules so live mutations in `learned_rules` are
-    // always observed immediately, even while a shared lookup is pending.
-    let identities = fixed.identities(connection, invariants.bounds().learning, None)?;
-    if !matches!(
-        seen(connection, &identities, None, holding.as_ref())?,
-        Seen::New
-    ) {
-        return Ok(denied_candidate(
-            url_str,
-            canonical_url,
-            NotAddedReason::Duplicate,
-        ));
-    }
-
-    if let Some(reason) = invariants.rule_refuses_readonly(connection, &fixed)? {
-        return Ok(denied_candidate(url_str, canonical_url, reason));
-    }
-
     let (budget_at, shape) = invariants.measure_bounds(&url);
-    if let Some(reason) = invariants.check_bounds_readonly(
+    let mut holding = None;
+    match invariants.evaluate_verdict(
         connection,
+        &url,
+        asked.as_ref(),
+        &fixed,
         BoundsCheck {
             depth: u64::from(input.depth),
             budget_at,
             shape: shape.as_ref(),
         },
-        holding.as_mut(),
+        None,
+        &mut holding,
     )? {
-        return Ok(denied_candidate(url_str, canonical_url, reason));
+        Verdict::OutOfScope => Ok(denied_candidate(
+            url_str,
+            canonical_url,
+            NotAddedReason::OutOfScope,
+        )),
+        Verdict::Duplicate { .. } => Ok(denied_candidate(
+            url_str,
+            canonical_url,
+            NotAddedReason::Duplicate,
+        )),
+        Verdict::RuleRefused { reason, .. } | Verdict::BoundsRefused { reason, .. } => {
+            Ok(denied_candidate(url_str, canonical_url, reason))
+        }
+        Verdict::Eligible { .. } => Ok(EvaluatedCandidate {
+            url: url_str,
+            canonical_url,
+            decision: AdmissionDecision::Eligible,
+            reason: None,
+            detail: None,
+        }),
     }
-
-    Ok(EvaluatedCandidate {
-        url: url_str,
-        canonical_url,
-        decision: AdmissionDecision::Eligible,
-        reason: None,
-        detail: None,
-    })
 }
 
 /// Evaluates one redirect hop read-only against live Scope seeds (when

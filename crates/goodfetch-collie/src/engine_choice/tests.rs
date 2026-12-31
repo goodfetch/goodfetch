@@ -2,9 +2,9 @@
 //! read through `connect()` (`tests/it/sdk/engine_choice.rs`).
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
-use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon};
+use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon, ExposedHost};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use rstest::rstest;
@@ -38,7 +38,7 @@ fn a_loopback_ws_url_with_a_port_names_its_address(
     assert_eq!(
         daemon.endpoint(),
         Endpoint::Exposed(ExposedDaemon {
-            host: parsed.ip().to_string(),
+            host: ExposedHost::Ip(parsed.ip()),
             port: parsed.port(),
             authority: authority.to_owned(),
             tls: false,
@@ -76,10 +76,14 @@ fn a_wss_url_defaults_port_443_and_sets_tls(
     let Ok(Reach::Daemon(daemon)) = chosen else {
         panic!("{url} reaches no Daemon");
     };
+    let expected_host = match host.parse::<IpAddr>() {
+        Ok(ip) => ExposedHost::Ip(ip),
+        Err(_) => ExposedHost::Name(host.to_owned()),
+    };
     assert_eq!(
         daemon.endpoint(),
         Endpoint::Exposed(ExposedDaemon {
-            host: host.to_owned(),
+            host: expected_host,
             port,
             authority: authority.to_owned(),
             tls: true,

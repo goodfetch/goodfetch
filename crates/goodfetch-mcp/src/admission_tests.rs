@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use crate::engine::{
@@ -17,10 +16,13 @@ use crate::engine::{
 use crate::profiles::{ProfileName, ResolvedProfile};
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
+use crate::test_harness::{
+    FakeEngine, await_handle, connect_fake_engine, paused_runtime, poll_once, pump,
+};
 use crate::transports;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, TraceContext};
+use goodfetch_protocol::jsonrpc::{Message, RequestId, TraceContext};
 use goodfetch_protocol::page::{Navigated, PageResponse};
 use goodfetch_sync::Mutex;
 use rmcp::handler::client::ClientHandler;
@@ -37,42 +39,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-fn paused_runtime() -> tokio::runtime::Runtime {
-    goodfetch_runtime::current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .expect("paused runtime builds")
-}
-
-/// Polls a future once without advancing a paused Tokio clock.
-async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
-    std::future::poll_fn(|cx| match Pin::new(&mut fut).poll(cx) {
-        Poll::Ready(val) => Poll::Ready(Some(val)),
-        Poll::Pending => Poll::Ready(None),
-    })
-    .await
-}
-
-/// Yields the current task `turns` times without advancing the paused clock.
-async fn pump(turns: usize) {
-    for _ in 0..turns {
-        tokio::task::yield_now().await;
-    }
-}
-
-/// Awaits a `JoinHandle` by yielding on a paused clock without triggering
-/// Tokio timer auto-advance.
-async fn await_handle<T>(handle: &mut JoinHandle<T>, label: &str) -> T {
-    for _ in 0..600 {
-        if handle.is_finished() {
-            return handle.await.expect("spawned task should not panic");
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("timed out waiting (600 yields) for {label}");
-}
-
 #[derive(Clone, Default)]
 struct RecordingClient {
     progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
@@ -85,143 +51,6 @@ impl ClientHandler for RecordingClient {
         _context: NotificationContext<RoleClient>,
     ) {
         self.progress.lock().push(params);
-    }
-}
-
-/// Controlled JSON-RPC engine peer speaking directly over an in-memory duplex.
-struct FakeEngine {
-    lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
-    write: WriteHalf<DuplexStream>,
-}
-
-impl FakeEngine {
-    fn new(stream: DuplexStream) -> Self {
-        let (read, write) = tokio::io::split(stream);
-        Self {
-            lines: BufReader::new(read).lines(),
-            write,
-        }
-    }
-
-    async fn read_message(&mut self) -> Message {
-        for _ in 0..600 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                let line = outcome
-                    .expect("engine read error")
-                    .expect("engine stream closed unexpectedly");
-                return serde_json::from_str(&line).expect("valid JSON-RPC message");
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("expected a JSON-RPC message from MCP server, but none arrived within 600 yields");
-    }
-
-    async fn read_request(&mut self) -> Request {
-        match self.read_message().await {
-            Message::Request(req) => req,
-            other => panic!("expected JSON-RPC request, got {other:?}"),
-        }
-    }
-
-    async fn try_read_message(&mut self) -> Option<Message> {
-        for _ in 0..32 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                return outcome.expect("engine read error").map(|line| {
-                    serde_json::from_str::<Message>(&line).expect("valid JSON-RPC message")
-                });
-            }
-            tokio::task::yield_now().await;
-        }
-        None
-    }
-
-    async fn expect_cancel(&mut self, id: &RequestId) {
-        let Message::Notification(notification) = self.read_message().await else {
-            panic!("expected a cancellation notification");
-        };
-        assert_eq!(notification.method, "$/cancel");
-        let number = notification.params.unwrap()["id"]
-            .as_i64()
-            .expect("numeric request ID");
-        assert_eq!(&RequestId::Number(number), id);
-    }
-
-    async fn assert_no_message(&mut self, context: &str) {
-        if let Some(msg) = self.try_read_message().await {
-            panic!("expected no engine message ({context}), but received: {msg:?}");
-        }
-    }
-
-    async fn write_json(&mut self, value: &Value) {
-        let mut bytes = serde_json::to_vec(value).expect("JSON value serializes");
-        bytes.push(b'\n');
-        self.write
-            .write_all(&bytes)
-            .await
-            .expect("write to duplex succeeds");
-        self.write.flush().await.expect("flush duplex succeeds");
-    }
-
-    async fn reply_hello(
-        &mut self,
-        id: &RequestId,
-        product: Product,
-        max_calls_in_flight: Option<u64>,
-        timeouts: Vec<Value>,
-    ) {
-        let mut result = Map::new();
-        result.insert("protocol_version".to_owned(), json!("0.1"));
-        result.insert("product".to_owned(), json!(product.as_str()));
-        result.insert("product_version".to_owned(), json!("0.1.0"));
-        result.insert(
-            "engine_instance".to_owned(),
-            json!("01testengineinstance000000"),
-        );
-        if let Some(cap) = max_calls_in_flight {
-            result.insert("max_calls_in_flight".to_owned(), json!(cap));
-        }
-        if !timeouts.is_empty() {
-            result.insert("timeouts".to_owned(), Value::Array(timeouts));
-        }
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": Value::Object(result),
-        }))
-        .await;
-    }
-
-    async fn reply_ok(&mut self, id: &RequestId, result: Value) {
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        }))
-        .await;
-    }
-
-    async fn reply_error(
-        &mut self,
-        id: &RequestId,
-        code: i32,
-        error_code: &str,
-        retryable: bool,
-        message: &str,
-        details: &Value,
-    ) {
-        let mut data = details.as_object().cloned().unwrap_or_default();
-        data.insert("code".to_owned(), json!(error_code));
-        data.insert("retryable".to_owned(), json!(retryable));
-        self.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": code,
-                "message": message,
-                "data": Value::Object(data),
-            }
-        }))
-        .await;
     }
 }
 
@@ -241,9 +70,6 @@ impl Harness {
         hello_timeouts: Vec<Value>,
     ) -> Self {
         let tasks = TaskTracker::new();
-        let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
-        let mut engine = FakeEngine::new(fake_engine_side);
-
         let config = EngineLinkConfig {
             product,
             product_version: ProductVersion::parse("0.1.0").expect("valid version"),
@@ -252,20 +78,15 @@ impl Harness {
             redirect_dialer: None,
             connect_timeout: None,
         };
-
-        let mut connect_handle = tasks.spawn(async move {
-            EngineLink::connect_with_bounds(mcp_engine_side, config, bounds).await
-        });
-
-        let hello_req = engine.read_request().await;
-        assert_eq!(hello_req.method, "hello");
-        engine
-            .reply_hello(&hello_req.id, product, max_calls_in_flight, hello_timeouts)
-            .await;
-
-        let (link, _hello) = await_handle(&mut connect_handle, "EngineLink::connect_with_bounds")
-            .await
-            .expect("hello handshake succeeded");
+        let (link, engine) = connect_fake_engine(
+            &tasks,
+            config,
+            bounds,
+            "01testengineinstance000000",
+            max_calls_in_flight,
+            &hello_timeouts,
+        )
+        .await;
 
         let server = McpServer::new(
             ServerOptions {
@@ -1400,7 +1221,13 @@ fn direct_link_queued_cancel_returns_call_cancelled() {
         let mut conn = tasks.spawn(EngineLink::connect(mcp_io, config));
         let hello = engine.read_request().await;
         engine
-            .reply_hello(&hello.id, Product::Collie, Some(1), Vec::new())
+            .reply_hello(
+                &hello.id,
+                Product::Collie,
+                "01testengineinstance000000",
+                Some(1),
+                &[],
+            )
             .await;
         let (link, _) = await_handle(&mut conn, "direct link connect")
             .await
@@ -1656,7 +1483,13 @@ impl EngineConnector for ScriptedConnector {
             let mut handle = self.tasks.spawn(EngineLink::connect(mcp_io, config));
             let hello = engine.read_request().await;
             engine
-                .reply_hello(&hello.id, Product::Collie, cap, Vec::new())
+                .reply_hello(
+                    &hello.id,
+                    Product::Collie,
+                    "01testengineinstance000000",
+                    cap,
+                    &[],
+                )
                 .await;
             let (link, _) = await_handle(&mut handle, "scripted connect").await?;
             self.engines.lock().push(engine);
@@ -1913,7 +1746,7 @@ impl EngineConnector for FallibleScriptedConnector {
                     let mut handle = self.tasks.spawn(EngineLink::connect(mcp_io, config));
                     let hello = engine.read_request().await;
                     engine
-                        .reply_hello(&hello.id, product, cap, Vec::new())
+                        .reply_hello(&hello.id, product, "01testengineinstance000000", cap, &[])
                         .await;
                     let (link, _) = await_handle(&mut handle, "fallible scripted connect").await?;
                     self.engines.lock().push(engine);
@@ -1935,6 +1768,10 @@ impl EngineConnector for ArcFallibleConnector {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies call_tool and read_resource error projection across connect failure variants"
+)]
 fn call_tool_projects_engine_link_errors_while_read_resource_keeps_internal_error() {
     use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
     use rmcp::model::{ErrorCode, ReadResourceRequestParams};
@@ -2118,6 +1955,10 @@ fn call_tool_projects_engine_link_errors_while_read_resource_keeps_internal_erro
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies lazy events.subscribe reopen and cap-1 admission interaction"
+)]
 fn lazy_events_subscribe_reopens_only_on_progress_call_and_respects_cap_one() {
     async fn send_client(w: &mut WriteHalf<DuplexStream>, msg: Value) {
         let mut bytes = serde_json::to_vec(&msg).unwrap();
@@ -2398,7 +2239,13 @@ async fn connect_direct_link(
     let mut conn = tasks.spawn(EngineLink::connect_with_bounds(mcp_io, config, bounds));
     let hello = engine.read_request().await;
     engine
-        .reply_hello(&hello.id, Product::Collie, max_calls_in_flight, Vec::new())
+        .reply_hello(
+            &hello.id,
+            Product::Collie,
+            "01testengineinstance000000",
+            max_calls_in_flight,
+            &[],
+        )
         .await;
     let (link, _) = await_handle(&mut conn, "direct link connect")
         .await
@@ -2452,8 +2299,8 @@ fn supervised_navigation(
     let args = page_goto_args(page, "https://example.test/", Some(json!(5000)));
     link.start_supervised_call(
         "page.goto",
-        args.as_object().cloned().expect("navigation arguments"),
-        TraceContext::default(),
+        args.as_object().expect("navigation arguments"),
+        &TraceContext::default(),
         progress,
         CallMeta {
             cancellable: true,
@@ -2897,6 +2744,10 @@ fn queued_cancel_race_skips_progress_call_before_events_subscribe() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies control frames charge writer bytes while bypassing saturation"
+)]
 fn control_frames_charge_writer_bytes_and_pass_saturation() {
     let rt = paused_runtime();
     rt.block_on(async {

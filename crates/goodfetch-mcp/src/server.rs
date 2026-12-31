@@ -436,10 +436,7 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let is_stateless = context
-            .meta
-            .protocol_version()
-            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+        let is_stateless = is_stateless_request(&context);
 
         if request.name == CONTINUATION_READ_TOOL_NAME {
             let arguments = request.arguments.unwrap_or_default();
@@ -579,10 +576,7 @@ impl McpServer {
             traceparent: context.meta.get_traceparent().map(str::to_owned),
             tracestate: context.meta.get_tracestate().map(str::to_owned),
         };
-        let is_stateless = context
-            .meta
-            .protocol_version()
-            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+        let is_stateless = is_stateless_request(context);
         let engine = self.engine_handle(is_stateless);
         let bytes = match engine
             .stream_export(
@@ -629,6 +623,14 @@ impl McpServer {
             contents,
         ])))
     }
+}
+
+/// Whether `context` negotiated a stateless MCP protocol revision (`>= 2026-07-28`).
+fn is_stateless_request(context: &RequestContext<RoleServer>) -> bool {
+    context
+        .meta
+        .protocol_version()
+        .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
 }
 
 /// Rejects handler-bearing `crawl_start` inputs over MCP (ADR 0104, issue 1516):

@@ -434,11 +434,12 @@ async fn wait_redirected(
         };
     }
 
-    let (greeted, temp_tasks) = match open_supervised_redirect(
+    let (greeted, temp_tasks) = match open_redirect_link(
         &redirect_payload.context,
         original.clone(),
         call_timeout,
         &handshake_cancel,
+        "The continued call was cancelled during redirect handshake.",
     )
     .await
     {
@@ -557,11 +558,12 @@ async fn run_on_redirected_link(
     }
 }
 
-async fn open_supervised_redirect(
+pub(super) async fn open_redirect_link(
     context: &RedirectContext,
     original: ErrorObject,
     call_timeout: Option<Duration>,
     handshake_cancel: &CancellationToken,
+    cancel_message: &str,
 ) -> Result<(GreetedRedirect, TaskTracker), ErrorObject> {
     let hello_params = build_hello_params(&context.temp_config);
     let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
@@ -572,7 +574,7 @@ async fn open_supervised_redirect(
             drop(tracker_guard);
             Err(cancelled_call_error(
                 CancelledBy::Client,
-                "The continued call was cancelled during redirect handshake.",
+                cancel_message,
             ))
         }
         res = context.orchestrator.open_for_run_moved(
@@ -581,7 +583,6 @@ async fn open_supervised_redirect(
             call_timeout,
             &runtime,
             tracker_guard.tracker(),
-            None,
         ) => match res {
             Ok(greeted) => Ok((greeted, tracker_guard.take())),
             Err(err) => {

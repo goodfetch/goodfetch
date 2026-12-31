@@ -441,8 +441,8 @@ rows! {
     /// `E6.opens`: a Politeness file opened. Its statement preparations are
     /// the benchmark's, read from Callgrind, as no wrapper sees them.
     PolitenessOpens => "E6.opens", "politeness_permit", "opens";
-    /// `E6.script_sends`: a script sent whole to Valkey or Redis, which no
-    /// code does until a Politeness store lands.
+    /// `E6.script_sends`: a script sent whole to Valkey or Redis by the
+    /// Politeness store.
     PolitenessScriptSends => "E6.script_sends", "politeness_permit", "script_sends";
     /// `E6.robots_parses`: a robots.txt parsed for the copy a user's runs
     /// share.

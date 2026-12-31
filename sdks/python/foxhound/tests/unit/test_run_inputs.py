@@ -9,17 +9,16 @@ import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client.generated.errors import SettingInvalidError
 from goodfetch_collie_client.generated.models import Recording, RecordingMode
 from goodfetch_collie_client.limits import Limits
 from goodfetch_foxhound import CrawlDeclaration, seed
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 
+from ._fake_engine import ScriptedFoxhoundEngine
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -66,83 +65,12 @@ class _BytesCheckpoint(os.PathLike[bytes]):
         return self._fspath
 
 
-class _RunInputFakeEngine(ByteStream):
-    """Fake engine answering `crawl.read`, `batch.start`, and `crawl.start`."""
-
-    def __init__(
-        self,
-        *,
-        on_call: Callable[[str, dict[str, object]], dict[str, object]] | None = None,
-    ) -> None:
-        self._on_call = on_call
-        self._tx, self._rx = anyio.create_memory_object_stream[bytes](64)
-        self._buf = bytearray()
-        self.calls: list[tuple[str, dict[str, object]]] = []
-
-    async def _reply(self, payload: dict[str, object]) -> None:
-        await self._tx.send((json.dumps(payload) + "\n").encode("utf-8"))
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._rx.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            frame = json.loads(raw.decode("utf-8"))
-            method = str(frame.get("method", ""))
-            req_id = frame.get("id")
-            if method == "hello":
-                await self._reply(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "01J0000000000000000000099",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "bye":
-                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {}})
-                await self._tx.aclose()
-            elif method == "run.abort":
-                params = frame.get("params", {})
-                await self._reply(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "run_id": params.get("run_id", "run-1"),
-                            "lifecycle": "stopped",
-                            "verdict": "stopped",
-                        },
-                    }
-                )
-            else:
-                params = frame.get("params", {})
-                self.calls.append((method, params))
-                reply = (
-                    self._on_call(method, params)
-                    if self._on_call is not None
-                    else _default_reply(method, params)
-                )
-                await self._reply({"jsonrpc": "2.0", "id": req_id, **reply})
-
-    async def send_eof(self) -> None:
-        await self._tx.aclose()
-
-    async def aclose(self) -> None:
-        await self._tx.aclose()
-        await self._rx.aclose()
+def _run_input_engine() -> ScriptedFoxhoundEngine:
+    return ScriptedFoxhoundEngine(
+        _default_reply,
+        engine_instance="01J0000000000000000000099",
+        auto_abort=True,
+    )
 
 
 def _default_reply(method: str, params: dict[str, object]) -> dict[str, object]:
@@ -199,7 +127,7 @@ def _default_reply(method: str, params: dict[str, object]) -> dict[str, object]:
 @pytest.mark.anyio
 async def test_async_checkpoint_uses_os_fspath_for_batch_and_crawl() -> None:
     """Both `start_batch` and `start_crawl` resolve `os.PathLike` via `os.fspath`."""
-    engine = _RunInputFakeEngine()
+    engine = _run_input_engine()
     checkpoint = _CustomCheckpoint("/tmp/foxhound-checkpoint.sqlite")
     async with async_connect_over(engine) as foxhound:
         async with await foxhound.start_batch(
@@ -242,7 +170,7 @@ async def test_async_checkpoint_uses_os_fspath_for_batch_and_crawl() -> None:
 
 def test_sync_checkpoint_uses_os_fspath_for_batch_and_crawl() -> None:
     """Sync `start_batch` and `start_crawl` resolve `os.PathLike` via `os.fspath`."""
-    engine = _RunInputFakeEngine()
+    engine = _run_input_engine()
     checkpoint = _CustomCheckpoint("/tmp/foxhound-sync-checkpoint.sqlite")
     with connect_over(engine) as foxhound:
         with foxhound.start_batch(
@@ -303,7 +231,7 @@ async def test_async_checkpoint_rejects_bytes_before_recording_and_wire(
     bad_checkpoint: object,
 ) -> None:
     """`bytes` and `os.PathLike[bytes]` fail fast with `TypeError` before I/O."""
-    engine = _RunInputFakeEngine()
+    engine = _run_input_engine()
     missing_replay = Recording(
         mode=RecordingMode.replay, path=str(tmp_path / "missing.gfr")
     )
@@ -346,7 +274,7 @@ def test_sync_checkpoint_rejects_bytes_before_recording_and_wire(
     bad_checkpoint: object,
 ) -> None:
     """Sync `start_batch`/`start_crawl` reject `bytes`/`PathLike[bytes]` before I/O."""
-    engine = _RunInputFakeEngine()
+    engine = _run_input_engine()
     missing_replay = Recording(
         mode=RecordingMode.replay, path=str(tmp_path / "missing.gfr")
     )
@@ -375,7 +303,7 @@ async def test_shared_run_inputs_framing_across_read_batch_and_crawl(
     tmp_path: Path,
 ) -> None:
     """`read`, `start_batch`, and `start_crawl` share identical Run-input framing."""
-    engine = _RunInputFakeEngine()
+    engine = _run_input_engine()
     rec_path = str(tmp_path / "out.gfr")
     recording = Recording(mode=RecordingMode.record, path=rec_path)
     tags = ["alpha", "beta"]

@@ -21,7 +21,7 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tls::{CertificateExceptions, Trust};
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_fetch_tier::{
-    FetchBounds, FetchTiers, Following, Reqwest, SitePreferences, Transport, TransportConfig,
+    FetchBounds, FetchTiers, Following, HyperTransport, SitePreferences, Transport, TransportConfig,
 };
 use goodfetch_frontier::map::{CompiledPriority, EffectiveMapLimits, paginate_result};
 use goodfetch_frontier::{Bounds, Invariants, Scope, SharedRobotsTxt, Url};
@@ -281,13 +281,13 @@ async fn build_transport(
         local: None,
         delays: Delays::of(resolved),
     };
-    let reqwest = Reqwest::new(config).map_err(|error| {
+    let direct = HyperTransport::new(config).map_err(|error| {
         CallError::protocol(
             ProtocolFailure::InternalError,
             format!("Failed to build HTTP transport for `crawl.map`: {error}"),
         )
     })?;
-    Ok(Arc::new(reqwest))
+    Ok(Arc::new(direct))
 }
 
 async fn open_robots_copies(

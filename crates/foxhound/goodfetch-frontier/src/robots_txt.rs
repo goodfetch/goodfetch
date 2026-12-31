@@ -227,39 +227,63 @@ impl KeyState for RobotsCopy {
     }
 
     fn encode_store(&self) -> Option<Vec<u8>> {
-        self.0.as_ref().and_then(|copy| {
-            let body: Vec<u8> = copy.body.clone();
-            serde_json::to_vec(&serde_json::json!({
-                "fetched_at": copy.fetched_at,
-                "status": copy.status,
-                "body": body,
-            }))
-            .ok()
-        })
+        self.0.as_ref().map(Copy::encode_store_bytes)
     }
 
     fn load_store(bytes: Option<&[u8]>, reads: bool) -> Option<Self> {
-        Some(Self(if reads {
-            bytes
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-                .and_then(|value| {
-                    let fetched_at = value.get("fetched_at")?.as_i64()?;
-                    let status = u16::try_from(value.get("status")?.as_u64()?).ok()?;
-                    let body = value
-                        .get("body")?
-                        .as_array()?
-                        .iter()
-                        .map(|byte| u8::try_from(byte.as_u64()?).ok())
-                        .collect::<Option<Vec<u8>>>()?;
-                    Some(Copy {
-                        fetched_at,
-                        status,
-                        body,
-                    })
-                })
-        } else {
-            None
-        }))
+        if !reads {
+            return Some(Self(None));
+        }
+        let copy = bytes.and_then(|raw| match Copy::decode_store_bytes(raw) {
+            Ok(copy) => Some(copy),
+            Err(reason) => {
+                tracing::warn!(
+                    reason,
+                    bytes = raw.len(),
+                    "ignoring malformed robots_txt store entry; origin will be refetched"
+                );
+                None
+            }
+        });
+        Some(Self(copy))
+    }
+}
+
+/// Binary framing version for [`RobotsCopy`] in the shared Politeness store:
+/// `[version: u8 = 1][fetched_at: i64 BE][status: u16 BE][body: raw bytes]`.
+const STORE_VERSION: u8 = 1;
+const STORE_HEADER_LEN: usize = 1 + 8 + 2;
+
+impl Copy {
+    fn encode_store_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(STORE_HEADER_LEN + self.body.len());
+        buf.push(STORE_VERSION);
+        buf.extend_from_slice(&self.fetched_at.to_be_bytes());
+        buf.extend_from_slice(&self.status.to_be_bytes());
+        buf.extend_from_slice(&self.body);
+        buf
+    }
+
+    fn decode_store_bytes(raw: &[u8]) -> Result<Self, &'static str> {
+        if raw.len() < STORE_HEADER_LEN {
+            return Err("truncated header");
+        }
+        if raw[0] != STORE_VERSION {
+            return Err("unsupported store version");
+        }
+        let body = &raw[STORE_HEADER_LEN..];
+        if body.len() > MAX_SIZE {
+            return Err("body exceeds robots.txt maximum size");
+        }
+        let fetched_at =
+            i64::from_be_bytes(raw[1..9].try_into().expect("invariant: slice length is 8"));
+        let status =
+            u16::from_be_bytes(raw[9..11].try_into().expect("invariant: slice length is 2"));
+        Ok(Self {
+            fetched_at,
+            status,
+            body: body.to_vec(),
+        })
     }
 }
 

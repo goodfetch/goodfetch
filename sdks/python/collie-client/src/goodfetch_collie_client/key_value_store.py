@@ -390,9 +390,10 @@ class AsyncKeyValueStoreView:
     and `keys` without taking a writer lock.
     """
 
-    def __init__(self, store: AsyncKeyValueStore) -> None:
-        """Takes the store whose read methods this view exposes."""
-        self._store = store
+    def __init__(self, host: AsyncStoreHost) -> None:
+        """Takes the read-only Run host this view queries."""
+        self._host = host
+        self._calls = StoreCalls(host.id, None)
 
     @overload
     async def get(self, key: str) -> JSONValue: ...
@@ -413,9 +414,9 @@ class AsyncKeyValueStoreView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        if schema is None:
-            return await self._store.get(key)
-        return await self._store.get(key, schema)
+        warn_entry(GET, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        result = await self._host.call(GET, self._calls.key_params(key))
+        return cast("JSONValue | T", read_back(key, result, schema))
 
     async def get_bytes(self, key: str) -> StoredBytes | None:
         """The bytes stored for `key`, or `None` when the key is absent.
@@ -427,7 +428,8 @@ class AsyncKeyValueStoreView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        return await self._store.get_bytes(key)
+        warn_entry(GET_BYTES, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        return bytes_of(await self._host.call(GET_BYTES, self._calls.key_params(key)))
 
     def keys(self, *, prefix: str | None = None) -> AsyncSequence[str]:
         """The committed keys that start with `prefix`, every key when left out.
@@ -439,25 +441,7 @@ class AsyncKeyValueStoreView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        return self._store.keys(prefix=prefix)
-
-
-class _SyncReadStore(Protocol):
-    """Read-only subset of `KeyValueStore` that `KeyValueStoreView` delegates to."""
-
-    @overload
-    def get(self, key: str) -> JSONValue: ...
-    @overload
-    def get(self, key: str, schema: JSONSchema) -> JSONValue: ...
-    @overload
-    def get(self, key: str, schema: TypeForm[T]) -> T | None: ...
-    def get(
-        self, key: str, schema: JSONSchema | TypeForm[T] | None = None
-    ) -> JSONValue | T: ...
-
-    def get_bytes(self, key: str) -> StoredBytes | None: ...
-
-    def keys(self, *, prefix: str | None = None) -> Sequence[str]: ...
+        return _read_view_keys(self._host, self._calls, prefix)
 
 
 class KeyValueStoreView:
@@ -467,9 +451,10 @@ class KeyValueStoreView:
     `keys` without taking a writer lock.
     """
 
-    def __init__(self, store: _SyncReadStore) -> None:
-        """Takes the store whose read methods this view exposes."""
-        self._store = store
+    def __init__(self, host: StoreHost) -> None:
+        """Takes the read-only Run host this view queries."""
+        self._host = host
+        self._calls = StoreCalls(host.id, None)
 
     @overload
     def get(self, key: str) -> JSONValue: ...
@@ -490,9 +475,9 @@ class KeyValueStoreView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        if schema is None:
-            return self._store.get(key)
-        return self._store.get(key, schema)
+        warn_entry(GET, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        result = self._host.call(GET, self._calls.key_params(key))
+        return cast("JSONValue | T", read_back(key, result, schema))
 
     def get_bytes(self, key: str) -> StoredBytes | None:
         """The bytes stored for `key`, or `None` when the key is absent.
@@ -504,7 +489,8 @@ class KeyValueStoreView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        return self._store.get_bytes(key)
+        warn_entry(GET_BYTES, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        return bytes_of(self._host.call(GET_BYTES, self._calls.key_params(key)))
 
     def keys(self, *, prefix: str | None = None) -> Sequence[str]:
         """The committed keys that start with `prefix`, every key when left out.
@@ -516,4 +502,19 @@ class KeyValueStoreView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        return self._store.keys(prefix=prefix)
+        return _read_view_keys(self._host, self._calls, prefix)
+
+
+@overload
+def _read_view_keys(
+    host: AsyncStoreHost, calls: StoreCalls, prefix: str | None
+) -> AsyncSequence[str]: ...
+@overload
+def _read_view_keys(
+    host: StoreHost, calls: StoreCalls, prefix: str | None
+) -> Sequence[str]: ...
+def _read_view_keys(
+    host: AsyncStoreHost | StoreHost, calls: StoreCalls, prefix: str | None
+) -> AsyncSequence[str] | Sequence[str]:
+    warn_entry(KEYS, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS, extra_frames=1)
+    return host.read(KEYS, calls.keys_params(prefix), key_of)

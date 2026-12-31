@@ -12,6 +12,7 @@
 //! [`Query`] takes, in number order: the one query a reader, an Export and
 //! a Sink share, which [`Pages`] reads a page at a time.
 
+mod delete;
 pub(crate) mod gaps;
 mod search_text;
 mod selection;
@@ -33,6 +34,7 @@ use rusqlite::{Connection, ToSql as _};
 
 use crate::rejections::{self, Rejection};
 use crate::sequences;
+pub(crate) use delete::RecordDeleter;
 use search_text::{SearchTextScratch, extract_search_text};
 pub(crate) use selection::{ExportPage, SelectionSnapshot, selection_bounds};
 
@@ -375,19 +377,7 @@ impl Committing<'_> {
                     index.execute((&record.dataset, number, text))?;
                 }
                 bytes = bytes.saturating_add(row_bytes);
-                match counted
-                    .iter_mut()
-                    .find(|counted| counted.dataset == record.dataset)
-                {
-                    Some(counted) => counted.committed += 1,
-                    None => counted.push(DatasetRecords {
-                        dataset: record.dataset.clone(),
-                        committed: 1,
-                        dropped: 0,
-                        rejected: 0,
-                        dropped_by_reason: BTreeMap::new(),
-                    }),
-                }
+                rejections::count_entry(&mut counted, &record.dataset).committed += 1;
             }
         }
         rejections::write(
@@ -402,23 +392,10 @@ impl Committing<'_> {
             if total == 0 {
                 continue;
             }
-            match counted
-                .iter_mut()
-                .find(|counted| counted.dataset == *dataset)
-            {
-                Some(counted) => {
-                    counted.dropped += total;
-                    for (reason, count) in reasons {
-                        *counted.dropped_by_reason.entry(reason.clone()).or_insert(0) += count;
-                    }
-                }
-                None => counted.push(DatasetRecords {
-                    dataset: dataset.clone(),
-                    committed: 0,
-                    dropped: total,
-                    rejected: 0,
-                    dropped_by_reason: reasons.clone(),
-                }),
+            let entry = rejections::count_entry(&mut counted, dataset);
+            entry.dropped += total;
+            for (reason, count) in reasons {
+                *entry.dropped_by_reason.entry(reason.clone()).or_insert(0) += count;
             }
         }
         Ok((counted, bytes))
@@ -575,36 +552,22 @@ pub fn acknowledge_sink(
 ///
 /// The run file's, when the rows cannot be read or deleted.
 pub fn prune_acknowledged(connection: &Connection, cutoff: SystemTime) -> rusqlite::Result<u64> {
-    let cutoff = StoredTime(cutoff);
-    let cutoff_sql = cutoff.to_sql()?;
     let mut watermarks = connection.prepare_cached(
         "SELECT dataset, min(acknowledged_number) FROM sink_acknowledgements GROUP BY dataset",
     )?;
     let targets: Vec<(String, i64)> = watermarks
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut deleted = 0_u64;
-    let mut delete_index = connection.prepare_cached(
-        "DELETE FROM record_search
-         WHERE dataset = ?1
-           AND number IN (
-               SELECT number FROM records
-               WHERE dataset = ?1 AND number <= ?2 AND committed_at <= ?3
-           )",
-    )?;
-    let mut delete_records = connection.prepare_cached(
-        "DELETE FROM records WHERE dataset = ?1 AND number <= ?2 AND committed_at <= ?3",
-    )?;
+    let mut deleter = RecordDeleter::new(connection)?;
+    let mut removed = 0_u64;
     for (dataset, min_ack) in targets {
         if min_ack <= 0 {
             continue;
         }
-        sequences::preserve_record_sequence(connection, &dataset)?;
-        delete_index.execute((&dataset, min_ack, &cutoff_sql))?;
-        let removed = delete_records.execute((&dataset, min_ack, &cutoff_sql))?;
-        deleted = deleted.saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
+        removed =
+            removed.saturating_add(deleter.delete_acknowledged_through(&dataset, min_ack, cutoff)?);
     }
-    Ok(deleted)
+    Ok(removed)
 }
 
 /// Which committed Records a read takes: one Dataset's, after a number,

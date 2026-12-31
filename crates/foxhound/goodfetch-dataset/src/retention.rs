@@ -9,13 +9,14 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::Row;
-use goodfetch_engine::StoredTime;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunState, RunStateError};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::dataset::{DATASETS, read_dataset_settings};
 use rusqlite::Connection;
+
+use crate::records::RecordDeleter;
 
 /// Shortest interval between retention prune passes so a zero or very short
 /// retention never busy-loops.
@@ -55,62 +56,18 @@ pub fn prune_expired(
     retentions: &BTreeMap<String, Duration>,
     now: SystemTime,
 ) -> rusqlite::Result<u64> {
-    let mut deleted = 0_u64;
     if !has_table(connection, "records")? {
         return Ok(0);
     }
-    let has_search = has_table(connection, "record_search")?;
-    let mut secured = false;
+    let mut deleter = RecordDeleter::new(connection)?;
+    let mut removed = 0_u64;
     for (dataset, retention) in retentions {
         let Some(cutoff) = now.checked_sub(*retention) else {
             continue;
         };
-        let expired: Vec<i64> = {
-            let mut select = connection
-                .prepare_cached("SELECT number, committed_at FROM records WHERE dataset = ?1")?;
-            let rows = select.query_map([dataset.as_str()], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, StoredTime>(1)?.0))
-            })?;
-            let mut numbers = Vec::new();
-            for row in rows {
-                let (number, committed_at) = row?;
-                if committed_at < cutoff {
-                    numbers.push(number);
-                }
-            }
-            numbers
-        };
-        if expired.is_empty() {
-            continue;
-        }
-        crate::sequences::preserve_record_sequence(connection, dataset)?;
-        if has_search && !secured {
-            connection
-                .prepare_cached(
-                    "INSERT INTO record_search(record_search, rank) VALUES ('secure-delete', 1)",
-                )?
-                .execute([])?;
-            secured = true;
-        }
-        let mut delete_record =
-            connection.prepare_cached("DELETE FROM records WHERE dataset = ?1 AND number = ?2")?;
-        let mut delete_search =
-            if has_search {
-                Some(connection.prepare_cached(
-                    "DELETE FROM record_search WHERE dataset = ?1 AND number = ?2",
-                )?)
-            } else {
-                None
-            };
-        for number in expired {
-            if let Some(delete_search) = &mut delete_search {
-                delete_search.execute((dataset.as_str(), number))?;
-            }
-            let rows = delete_record.execute((dataset.as_str(), number))?;
-            deleted += u64::try_from(rows).unwrap_or(u64::MAX);
-        }
+        removed = removed.saturating_add(deleter.delete_before(dataset, cutoff)?);
     }
-    Ok(deleted)
+    Ok(removed)
 }
 
 /// Starts Dataset retention pruning for a live crawl Run when any Dataset has

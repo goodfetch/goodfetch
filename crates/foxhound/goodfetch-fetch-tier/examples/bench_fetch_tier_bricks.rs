@@ -1,5 +1,5 @@
 //! Layer 1 HTTP fetch bricks exercising Foxhound's real `goodfetch-fetch-tier`
-//! crate (`Reqwest` transport + `goodfetch_fetch_tier::fetch` driver + content
+//! crate (`HyperTransport` + `goodfetch_fetch_tier::fetch` driver + content
 //! coding decompression + ADR 0119 charset decoding) against a real loopback
 //! HTTP/1.1 server rather than raw hyper/flate2/zstd calls (Spec #4663 /
 //! Ticket #4707).
@@ -38,7 +38,9 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::tls::{CertificateExceptions, Trust};
-use goodfetch_fetch_tier::{FetchBounds, Hop, Reqwest, Transport, TransportConfig, fetch, sniff};
+use goodfetch_fetch_tier::{
+    FetchBounds, Hop, HyperTransport, Transport, TransportConfig, fetch, sniff,
+};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -257,7 +259,7 @@ fn main() {
             local: None,
             delays: Delays::default(),
         };
-        let transport = Reqwest::new(config).expect("invariant: Reqwest transport builds");
+        let transport = HyperTransport::new(config).expect("invariant: HyperTransport builds");
         let bounds = FetchBounds {
             first_byte: Deadline::given(&TIMEOUT_FIRST_BYTE, 30_000, SettingsLayer::Run),
             navigation: Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Run),

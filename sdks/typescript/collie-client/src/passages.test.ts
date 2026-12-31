@@ -1,8 +1,12 @@
 // Passage citations, selection, refusal (`passage_invalid`), and cancellation
 // over the TypeScript Collie client `Page.formats` projection (#4864, #4866).
 import { describe, expect, test } from "vitest";
-import { playedEngine } from "../tests/helpers/played-engine.ts";
-import { ClientConnection } from "./client-connection.ts";
+import {
+  closePlayedPage,
+  openPlayedPage,
+  type PlayedEngine,
+} from "../tests/helpers/played-engine.ts";
+import type { ClientConnection } from "./client-connection.ts";
 import {
   PassageInvalidError,
   type PassageRef,
@@ -10,7 +14,6 @@ import {
   type Passages,
   type ResolvedPassage,
 } from "./index.ts";
-import { collieErrorClasses, collieOperationNames } from "./generated/index.ts";
 
 const SAMPLE_DIGEST = "a".repeat(64);
 const SAMPLE_EXTRACTION = "dom_smoothie@0.18|main|retry|rules:1|clean:none";
@@ -33,73 +36,9 @@ const SAMPLE_SELECTION: PassageSelection = {
   numberedLinks: true,
 };
 
-async function openPage() {
-  const engine = playedEngine();
-  const opening = ClientConnection.open({
-    transport: engine.transport,
-    needs: "collie",
-    errorClasses: collieErrorClasses,
-    operationNames: collieOperationNames,
-  });
-  const hello = await engine.next();
-  engine.send({
-    id: hello["id"],
-    result: {
-      protocol_version: "0.1",
-      product: "collie",
-      product_version: "0.0.0",
-      engine_instance: "01J0000000000000000000000",
-      resolved_settings: [],
-    },
-  });
-  const connection = await opening;
-
-  const startRun = connection.start();
-  const runReq = await engine.next();
-  engine.send({
-    id: runReq["id"],
-    result: {
-      run_id: "run-passages",
-      started_as: "new",
-      lifecycle: "running",
-      needs: "collie",
-    },
-  });
-  const run = await startRun;
-
-  const newSession = run.newSession();
-  const sessReq = await engine.next();
-  engine.send({ id: sessReq["id"], result: { session_id: "sess-1" } });
-  const session = await newSession;
-
-  const newPage = session.newPage();
-  const pageReq = await engine.next();
-  engine.send({ id: pageReq["id"], result: { page_id: "page-1" } });
-  const page = await newPage;
-
-  return { engine, connection, page };
-}
-
-async function closePage(
-  engine: ReturnType<typeof playedEngine>,
-  connection: ClientConnection,
-): Promise<void> {
-  const closing = connection.close();
-  const abortReq = await engine.next();
-  engine.send({
-    id: abortReq["id"],
-    result: {
-      run_id: "run-passages",
-      lifecycle: "stopped",
-      verdict: "verified",
-      completeness: "complete",
-      started_at: "2026-01-01T00:00:00Z",
-      ended_at: "2026-01-01T00:00:00Z",
-      usage: {},
-    },
-  });
-  await closing;
-}
+const openPage = () => openPlayedPage("run-passages");
+const closePage = (engine: PlayedEngine, connection: ClientConnection) =>
+  closePlayedPage(engine, connection, "run-passages");
 
 describe("Page.formats passages, resolve, selection, refusal, and cancellation", () => {
   test("frames snake_case wire params and decodes passages, chunks, budget, and resolved", async () => {

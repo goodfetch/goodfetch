@@ -105,7 +105,7 @@ describe("a page's listeners", () => {
         await texts.at(2);
         expect(texts.items).toEqual(["first", "second"]);
         consoleSubscription.close();
-        expect(errors).toBeDefined();
+        expect(errors[Symbol.dispose]).toBeTypeOf("function");
       }
       await run.finish();
       await collie.close();

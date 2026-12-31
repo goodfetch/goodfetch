@@ -1556,7 +1556,7 @@ pub async fn verify_strict_replay_resume(
     checkpoint: Option<&str>,
     context: &CallContext,
 ) -> Result<Option<crate::response_recording::Replayed>, CallError> {
-    if recording_val.get("mode").and_then(Value::as_str) != Some("strict_replay") {
+    if !crate::runs::is_strict_replay_recording(recording_val) {
         return Ok(None);
     }
     let stored: crate::response_recording::StrictRecordingInput =
@@ -2075,9 +2075,7 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
             .map_err(|error| run_error(error, &context))?
             .as_ref()
             .and_then(RecordedResume::recording)
-            .and_then(|value| value.get("mode"))
-            .and_then(Value::as_str)
-            == Some("strict_replay")
+            .is_some_and(crate::runs::is_strict_replay_recording)
     {
         return Err(CallError::new(
             &goodfetch_protocol::response_cache::REPLAY_NOT_ALLOWED,

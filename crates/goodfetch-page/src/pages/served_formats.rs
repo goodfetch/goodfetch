@@ -63,7 +63,7 @@ impl ServedFormatsReader {
             run,
             request,
             label,
-            clean_up::reads_nothing(&request),
+            clean_up::reads_nothing(&request, false, false),
         )
         .await
     }
@@ -191,8 +191,7 @@ pub(crate) async fn read(
         publish(served, page_id, ahead.as_ref()).await;
         return Ok(formats.clone());
     }
-    let reads_nothing =
-        clean_up::reads_nothing(&request) && resolve.is_none() && selection.is_none();
+    let reads_nothing = clean_up::reads_nothing(&request, resolve.is_some(), selection.is_some());
     let reader = ServedFormatsReader::prepare(
         interception,
         &served.run,

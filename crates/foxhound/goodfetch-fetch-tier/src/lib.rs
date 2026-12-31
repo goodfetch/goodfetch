@@ -5,7 +5,7 @@
 //! what each of its variants leads to, the engine's timeouts and the
 //! decoding of a body's content codings (`decoding`); each tier that sends
 //! HTTP itself fills its one primitive, `send(hop)`, with a transport
-//! (`transports`: reqwest in `standard` and `identified` Sessions, `wreq`
+//! (`transports`: direct `hyper-util` in `standard` and `identified` Sessions, `wreq`
 //! in HTTP-only `stealth` ones, presenting the Session's HTTP profile,
 //! `http_profile`, and browser-fetch, from inside the Session's browser
 //! context, in any Session that may move to the browser). The
@@ -116,13 +116,13 @@ pub use site_preferences::{
 pub use sniffing::sniff;
 pub use tiers::calls::markup::compile_selectors as compile_served_call_selectors;
 pub use tiers::{
-    AttemptPages, BuiltError, Chosen, FetchTiers, FieldsFound, HandOverScope, HttpTier, Judged,
-    Lesson, LinksUnread, PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServeRequest, ServedLinks,
-    Signed, SourceFetched, SourceHeaders, SourceKind, TableCounts, WebSubSubscribeError,
-    record_race, record_tier, tier_provenance,
+    AttemptPages, BrowserOpenOptions, BuiltError, Chosen, FetchTiers, FieldsFound, HandOverScope,
+    HttpTier, Judged, Lesson, LightOpen, LinksUnread, PAGE_CHECK_CALL, PageFacts, Race, RaceEnd,
+    SavedResponse, ServeRequest, ServedLinks, Signed, SourceFetched, SourceHeaders, SourceKind,
+    TableCounts, WebSubSubscribeError, record_race, record_tier, tier_provenance,
 };
 pub use transports::{
-    AddressCheck, LocalSource, Reqwest, TransportConfig, TransportUnavailable, Wreq,
+    AddressCheck, HyperTransport, LocalSource, TransportConfig, TransportUnavailable, Wreq,
 };
 pub use untouched::{UntouchedDemand, UntouchedReaders};
 pub use use_signals::UseSignals;

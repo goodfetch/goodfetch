@@ -743,6 +743,17 @@ impl Shared {
         won
     }
 
+    fn cancel_idle_stop(&self) {
+        self.presence.send_if_modified(|presence| {
+            if presence.idle_stopping {
+                presence.idle_stopping = false;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     fn open_client(
         &self,
         surface: Surface,
@@ -1202,7 +1213,8 @@ async fn drain_if_entered(
 
 /// Atomically confirms the Daemon is still idle and transitions it to
 /// `EngineState::Stopping`; returns `false` if activity resumed in the race
-/// window so the caller resets its idle wait.
+/// window or if the state table refused the transition (ADR 0128), clearing
+/// `idle_stopping` so the caller resets its idle wait.
 fn enter_idle_stop(
     shared: &Shared,
     state: &watch::Sender<EngineState>,
@@ -1211,9 +1223,22 @@ fn enter_idle_stop(
     if !shared.try_begin_idle_stop() {
         return false;
     }
-    let _ = transition(state, EngineEvent::Idle);
-    decide_no_more(asked_of_the_loop);
-    true
+    match transition(state, EngineEvent::Idle) {
+        Ok(EngineState::Stopping) => {
+            decide_no_more(asked_of_the_loop);
+            true
+        }
+        Ok(
+            EngineState::Attached
+            | EngineState::Serving
+            | EngineState::HandingOver
+            | EngineState::Draining,
+        )
+        | Err(_) => {
+            shared.cancel_idle_stop();
+            false
+        }
+    }
 }
 
 /// Serves every Connection of `listener` until the Daemon stops, its tasks

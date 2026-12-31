@@ -12,7 +12,7 @@ impl ActiveEffects {
     /// Whether at least one declared Effect body is currently running.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.0.load(Ordering::Acquire) > 0
+        self.count() > 0
     }
 
     /// Updates the running body count.
@@ -32,7 +32,8 @@ impl ActiveEffects {
         weak.upgrade().map(Self)
     }
 
-    #[cfg(test)]
+    /// Current count of active declared Effect bodies for this Run.
+    #[must_use]
     pub(crate) fn count(&self) -> u64 {
         self.0.load(Ordering::Acquire)
     }

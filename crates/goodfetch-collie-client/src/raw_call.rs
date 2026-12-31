@@ -11,6 +11,8 @@
 use std::future::IntoFuture;
 use std::time::Duration;
 
+use goodfetch_protocol::catalog::OperationKind;
+use goodfetch_protocol::entries::MODULES;
 use goodfetch_protocol::jsonrpc::{META, RequestMeta};
 use serde_json::{Map, Value};
 
@@ -24,12 +26,13 @@ use crate::rpc::Sender;
 type Closed = Box<dyn FnOnce() -> bool + Send + 'static>;
 
 /// Operations whose `timeout` parameter bounds a Run's lifetime
-/// (`timeout.run`) rather than a single call's wait (ADR 0080).
+/// (`timeout.run`) rather than a single call's wait (ADR 0080): looked up from
+/// the catalog's [`OperationKind::Opener`] metadata across all Products.
 fn is_run_lifetime_opener(operation: &str) -> bool {
-    matches!(
-        operation,
-        "run.start" | "recipe.start" | "catalog_run.start" | "crawl.start"
-    )
+    MODULES
+        .iter()
+        .flat_map(|entries| entries.operations)
+        .any(|entry| entry.name == operation && entry.kind == OperationKind::Opener)
 }
 
 /// The `_meta` of a raw call: its raw mark (ADR 0099), which tells the

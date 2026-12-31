@@ -446,16 +446,19 @@ impl<T> Deadlines<T> {
     }
 }
 
-/// Returns the current Tokio clock instant without calling the disallowed
-/// `tokio::time::Instant::now` directly (honors paused Tokio clocks).
+/// Returns the current Tokio clock instant (honoring paused Tokio clocks).
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "central client-side monotonic clock read honoring paused Tokio clocks (ADRs 0059, 0081)"
+)]
 pub fn now() -> Instant {
-    tokio::time::sleep(Duration::ZERO).deadline()
+    Instant::now()
 }
 
-/// Returns the current Tokio clock instant on `runtime` without calling the
-/// disallowed `tokio::time::Instant::now` directly. Safe to call from outside
-/// any Tokio runtime (ADR 0081) while honoring paused clocks on `runtime`.
+/// Returns the current Tokio clock instant on `runtime`. Safe to call from
+/// outside any Tokio runtime (ADR 0081) while honoring paused clocks on
+/// `runtime`.
 #[must_use]
 pub fn now_on(runtime: &tokio::runtime::Handle) -> Instant {
     let _entered = runtime.enter();

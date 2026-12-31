@@ -22,7 +22,6 @@ impl UnwrittenVisits {
                 .held
                 .write(Space::Seed, (measure.as_str(), 0), "", tag);
         }
-        holding.held.report();
     }
 
     /// Notes transferred `identities` (from a Partition handoff or `runs adopt`,
@@ -39,7 +38,6 @@ impl UnwrittenVisits {
                 .held
                 .write(Space::Visited, (identity.as_str(), 0), "handoff", tag);
         }
-        holding.held.report();
     }
 
     /// Evicts `identities` (pending visits removed when their domain was handed
@@ -55,6 +53,5 @@ impl UnwrittenVisits {
                 holding.held.entries.remove(id);
             }
         }
-        holding.held.report();
     }
 }

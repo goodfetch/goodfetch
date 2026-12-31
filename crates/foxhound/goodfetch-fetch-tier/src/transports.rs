@@ -1,5 +1,5 @@
 //! The HTTP transports (spec #579; ADRs 0020, 0060, 0118, 0127), each
-//! filling the driver's `send(hop)`: direct `hyper-util` ([`Reqwest`], backed
+//! filling the driver's `send(hop)`: direct `hyper-util` ([`HyperTransport`], backed
 //! by [`hyper_client::HyperClient`]) in `standard` and `identified` Sessions,
 //! here, and `wreq` in HTTP-only `stealth` Sessions (`impersonated`), which
 //! sends its Identity profile's TLS and HTTP/2
@@ -38,7 +38,7 @@
 //! sent, and every later hop to that host in the Run too. A handshake that
 //! stops for the exception's decision is sent again once it is taken, on a
 //! new connection, nothing having gone to the host. Since rustls picks a
-//! client certificate without the server name, [`Reqwest`] keeps one set of
+//! client certificate without the server name, [`HyperTransport`] keeps one set of
 //! clients per listed domain of `tls.client_certificates`, built when a
 //! host of the domain is first reached, and sends each hop to its host's.
 //!
@@ -76,7 +76,7 @@
 //! `http_client::race_addresses` and `LocalBinding::forget` do: the proxy's
 //! name through a proxy, else the host's.
 //!
-//! Size: one standard HTTP transport ([`Reqwest`], backed by direct
+//! Size: one standard HTTP transport ([`HyperTransport`], backed by direct
 //! `hyper-util`), with its clients per client-certificate scope, its
 //! resolver and its failure classification: each is read only by its `send`,
 //! so they stay one concern.
@@ -357,7 +357,7 @@ impl fmt::Debug for ResendAccounting {
 
 /// Direct `hyper-util` transport of `standard` and `identified` Sessions.
 #[derive(Clone, Debug)]
-pub struct Reqwest {
+pub struct HyperTransport {
     /// The clients of each listed domain of `tls.client_certificates`,
     /// the domain's certificate presented, and those of every other host,
     /// presenting none. Clones share them.
@@ -381,7 +381,7 @@ pub struct Reqwest {
     resend: ResendAccounting,
 }
 
-impl_resend_accounting_builders!(Reqwest);
+impl_resend_accounting_builders!(HyperTransport);
 
 /// The clients of one client-certificate scope: those offering HTTP/2 and
 /// HTTP/1.1, and those offering HTTP/1.1 alone, for the origins that asked.
@@ -426,7 +426,7 @@ struct Clients {
 /// a first use pins, then the next handshake passes.
 const DECISIONS: usize = 3;
 
-impl Reqwest {
+impl HyperTransport {
     /// A transport under `config`, holding its own connection pools, so
     /// hops of one Run reuse connections.
     ///
@@ -720,7 +720,7 @@ impl Reqwest {
 }
 
 /// Applies the per-host TLS certificate exception [`Decision`] shared by
-/// [`Reqwest`] and [`Wreq`]: returns `Ok(())` to retry on [`Decision::Again`],
+/// [`HyperTransport`] and [`Wreq`]: returns `Ok(())` to retry on [`Decision::Again`],
 /// or maps [`Decision::Changed`] / [`Decision::Excepted`] to their typed
 /// [`TransportFailure`].
 fn apply_tls_decision(
@@ -742,7 +742,7 @@ fn apply_tls_decision(
 }
 
 /// Classifies transport-level connection reuse and proxy failures shared by
-/// [`Reqwest`] and [`Wreq`] (ADR 0118).
+/// [`HyperTransport`] and [`Wreq`] (ADR 0118).
 fn map_pool_failure(
     failure: TransportFailure,
     has_proxy: bool,
@@ -784,7 +784,7 @@ struct SentHead {
 
 /// Assembles a [`Sent`] response from its head and body builder, computing
 /// ADR 0118 idle-reuse proof and HTTP/1.1 keep-alive mark-idle state once for
-/// both [`Reqwest`] and [`Wreq`].
+/// both [`HyperTransport`] and [`Wreq`].
 fn finish_sent_head(
     hop: &Hop,
     sent: SentHead,
@@ -843,7 +843,7 @@ fn tls_error(error: &(dyn Error + 'static)) -> Option<rustls::Error> {
     None
 }
 
-impl Transport for Reqwest {
+impl Transport for HyperTransport {
     fn proxy(&self) -> Option<Url> {
         self.proxy.as_ref().and_then(proxy_named)
     }
@@ -1662,7 +1662,7 @@ impl BridgeUpstream {
 
     /// Opens a TLS stream to `host` over `addresses`:`port`, applying the same
     /// per-host [`SharedTrust`] and [`ClientCertificates`] decisions as the
-    /// standard HTTP tier (`Reqwest::send_to`).
+    /// standard HTTP tier (`HyperTransport::send_to`).
     #[expect(
         clippy::disallowed_types,
         reason = "the light-browser bridge opens its upstream TLS sockets through this helper (ADR 0060)"

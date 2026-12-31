@@ -8,7 +8,7 @@ use std::time::Duration;
 use goodfetch_protocol::run::{Recording, RunId, Tags};
 
 use super::Run;
-use crate::connection::Core;
+use crate::connection::BlockingRuntime;
 use crate::error::Error;
 use crate::run::DispatchEvidence;
 
@@ -44,8 +44,8 @@ macro_rules! impl_blocking_start_tail {
         ///
         #[doc = $send_err_doc]
         pub fn send(self) -> Result<Run, Error> {
-            let Self(start, connection) = self;
-            let inner = connection.wait(start.into_future())?;
+            let Self(start, runtime) = self;
+            let inner = runtime.wait(start.into_future())?;
             Ok(Run { inner })
         }
     };
@@ -55,9 +55,13 @@ macro_rules! impl_blocking_start_tail {
 /// [`Start::send`].
 #[must_use = "a start is sent only by send()"]
 #[derive(Debug)]
-pub struct Start(pub(super) crate::Start, pub(super) Core);
+pub struct Start(pub(super) crate::Start, pub(super) BlockingRuntime);
 
 impl Start {
+    /// Splits this blocking start into its async builder and driving runtime.
+    pub(super) fn into_parts(self) -> (crate::Start, BlockingRuntime) {
+        (self.0, self.1)
+    }
     /// Names the Run for good: a start with an existing Run ID resumes the
     /// Run if it was interrupted, or returns it as it ended (ADR 0102), as
     /// [`crate::Start::run_id`] says.
@@ -159,9 +163,16 @@ impl Start {
 /// [`HandlerlessStart::send`].
 #[must_use = "a start is sent only by send()"]
 #[derive(Debug)]
-pub struct HandlerlessStart(pub(super) crate::HandlerlessStart, pub(super) Core);
+pub struct HandlerlessStart(
+    pub(super) crate::HandlerlessStart,
+    pub(super) BlockingRuntime,
+);
 
 impl HandlerlessStart {
+    /// Splits this blocking handlerless start into its async builder and driving runtime.
+    pub(super) fn into_parts(self) -> (crate::HandlerlessStart, BlockingRuntime) {
+        (self.0, self.1)
+    }
     /// Names the Run for good, as [`crate::HandlerlessStart::run_id`] does.
     pub fn run_id(self, run_id: &RunId) -> Self {
         Self(self.0.run_id(run_id), self.1)

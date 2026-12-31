@@ -10,10 +10,6 @@
 //! The opens a sample's Cost contract counts (ADR 0140's E4) go through
 //! [`CountedWork::open_file`]: `meminfo`, `self/cgroup` and `self/mountinfo`,
 //! and each process's `smaps_rollup`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "every read here runs under the governor's blocking policy (STYLE.md)"
-)]
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -45,6 +41,10 @@ pub(super) struct Proc<'a> {
 }
 
 impl Proc<'_> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads /proc entries under the governor's blocking policy (STYLE.md)"
+    )]
     fn read(&self, relative: &str) -> Option<String> {
         std::fs::read_to_string(self.folder.join(relative)).ok()
     }
@@ -224,6 +224,10 @@ impl Proc<'_> {
         .map_or(0, |kilobytes| kilobytes * 1024)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "walks /proc/<pid>/task/*/children under the governor's blocking policy (STYLE.md)"
+    )]
     fn children(&self, process: &str) -> Vec<String> {
         let Ok(threads) = self.folder.join(process).join("task").read_dir() else {
             return Vec::new();
@@ -379,6 +383,10 @@ impl Cgroup {
     /// `cpu.max` or v1's `cpu.cfs_quota_us` over `cpu.cfs_period_us`,
     /// rounded down and at least one, as `available_parallelism` counts
     /// them; none without a quota.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads cgroup v1 CPU quota files under the governor's blocking policy (STYLE.md)"
+    )]
     pub(super) fn cpu_quota(&self) -> Option<u64> {
         let v2 = tightest(&self.v2, "cpu.max", |text| {
             let mut fields = text.split_whitespace();
@@ -416,6 +424,10 @@ fn cpus_of(quota: u64, period: u64) -> Option<u64> {
 
 /// The tightest of `file` in `folders`, each read by `parse`; `max`, `-1`
 /// and missing files are none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads cgroup limit files under the governor's blocking policy (STYLE.md)"
+)]
 fn tightest(folders: &[PathBuf], file: &str, parse: impl Fn(&str) -> Option<u64>) -> Option<u64> {
     folders
         .iter()

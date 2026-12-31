@@ -3,12 +3,14 @@
 //! unregistering it.
 #![expect(
     clippy::disallowed_methods,
-    reason = "unit tests drive synchronous filesystem, clock, and thread setup"
+    clippy::disallowed_types,
+    reason = "unit tests drive synchronous filesystem, clock, atomic, and thread setup"
 )]
 
 use std::collections::BTreeMap;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::home::Home;
@@ -18,8 +20,8 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::{InstalledService, ServiceManager};
 
+use super::super::daemon::Machine;
 use super::super::daemon::tests::{SlowDaemon, assert_unconfirmed_stop};
-use super::super::daemon::{Machine, read_with_transient_retry};
 use super::{remove_with, rotate_token};
 
 /// A rotation whose service's Daemon is still stopping at the limit has
@@ -84,14 +86,14 @@ fn task_scheduler_remove_forgets_service_and_drains_start_lock_before_before_rem
         SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
     let environment = BTreeMap::new();
     let executable = std::env::current_exe().unwrap();
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(executable.clone()),
-        clock: Clock::system(),
-        settings: &settings,
-    };
+    let machine = Machine::new(
+        &identity,
+        &home,
+        &environment,
+        Some(executable.clone()),
+        Clock::system(),
+        &settings,
+    );
     let service = InstalledService {
         manager: ServiceManager::TaskScheduler,
         name: "goodfetch-2".to_owned(),
@@ -103,43 +105,55 @@ fn task_scheduler_remove_forgets_service_and_drains_start_lock_before_before_rem
     files.record_service(&service).unwrap();
 
     let start_lock = files.start_lock().unwrap();
+    let (forgotten_tx, forgotten_rx) = mpsc::channel::<()>();
     let (events_tx, events_rx) = mpsc::channel::<&'static str>();
+    let lock_released = Arc::new(AtomicBool::new(false));
     let holder_tx = events_tx.clone();
     let holder_files = files.clone();
+    let holder_released = Arc::clone(&lock_released);
 
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while read_with_transient_retry(|| holder_files.service())
-                .unwrap()
-                .is_some()
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "remove_with did not forget daemon-service.json before waiting on start_lock"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // Hold start_lock briefly after service.json disappears so a buggy
-            // remove() that skips existing_start_lock() would invoke
-            // before_removal before we release the lock.
-            std::thread::sleep(Duration::from_millis(40));
+            forgotten_rx.recv_timeout(Duration::from_secs(5)).expect(
+                "remove_with did not forget daemon-service.json before waiting on start_lock",
+            );
+            assert!(
+                holder_files.service().unwrap().is_none(),
+                "daemon-service.json must already be absent when draining start_lock"
+            );
             holder_tx.send("start_lock_released").unwrap();
+            holder_released.store(true, Ordering::Release);
             drop(start_lock);
         });
 
-        remove_with(&machine, &service, false, |commands| {
-            if !commands.is_empty() {
+        remove_with(
+            &machine,
+            &service,
+            false,
+            || {
                 assert!(
                     files.service().unwrap().is_none(),
-                    "daemon-service.json must be removed before before_removal runs"
+                    "daemon-service.json must be removed before draining start_lock"
                 );
-                assert_eq!(commands[0].program, "schtasks");
-                assert_eq!(commands[0].arguments[0], "/End");
-                events_tx.send("before_removal").unwrap();
-            }
-            Ok(())
-        })
+                forgotten_tx.send(()).unwrap();
+            },
+            |commands| {
+                if !commands.is_empty() {
+                    assert!(
+                        lock_released.load(Ordering::Acquire),
+                        "start_lock must be drained before before_removal runs"
+                    );
+                    assert!(
+                        files.service().unwrap().is_none(),
+                        "daemon-service.json must be removed before before_removal runs"
+                    );
+                    assert_eq!(commands[0].program, "schtasks");
+                    assert_eq!(commands[0].arguments[0], "/End");
+                    events_tx.send("before_removal").unwrap();
+                }
+                Ok(())
+            },
+        )
         .unwrap_or_else(|failure| panic!("remove_with failed: {:?}", failure.into_error()));
     });
 

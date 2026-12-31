@@ -8,9 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
@@ -21,9 +19,7 @@ use goodfetch_protocol::page::{Navigated, PageResponse};
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{RoleClient, RunningService, ServiceExt as _};
 use serde_json::{Map, Value, json};
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf, WriteHalf,
-};
+use tokio::io::DuplexStream;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -40,166 +36,60 @@ use crate::profiles::{
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
+use crate::test_harness::{FakeEngine, paused_runtime as paused_rt, pump as yield_turns};
 use crate::transports;
 
-fn paused_rt() -> tokio::runtime::Runtime {
-    goodfetch_runtime::current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .expect("paused runtime builds")
-}
-
-async fn poll_once<F: Future + Unpin>(mut fut: F) -> Option<F::Output> {
-    std::future::poll_fn(|cx| match Pin::new(&mut fut).poll(cx) {
-        Poll::Ready(val) => Poll::Ready(Some(val)),
-        Poll::Pending => Poll::Ready(None),
-    })
-    .await
-}
-
-async fn yield_turns(turns: usize) {
-    for _ in 0..turns {
-        tokio::task::yield_now().await;
-    }
-}
-
-struct PeerIo {
-    lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
-    write: WriteHalf<DuplexStream>,
-}
+struct PeerIo(FakeEngine);
 
 impl PeerIo {
     fn new(stream: DuplexStream) -> Self {
-        let (read, write) = tokio::io::split(stream);
-        Self {
-            lines: BufReader::new(read).lines(),
-            write,
-        }
+        Self(FakeEngine::new(stream))
     }
 
     async fn next_message(&mut self) -> Option<Message> {
-        for _ in 0..800 {
-            if let Some(res) = poll_once(Box::pin(self.lines.next_line())).await {
-                return res
-                    .expect("duplex read ok")
-                    .map(|line| serde_json::from_str(&line).expect("valid JSON-RPC"));
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("no message arrived on PeerIo within 800 yields");
+        self.0.next_message().await
     }
 
     async fn expect_request(&mut self) -> Request {
-        match self.next_message().await.expect("peer stream open") {
-            Message::Request(req) => req,
-            other => panic!("expected request, got {other:?}"),
-        }
+        self.0.read_request().await
     }
 
     async fn expect_tool_request(&mut self) -> Request {
-        loop {
-            match self.next_message().await.expect("peer stream open") {
-                Message::Request(req) if req.method == "events.subscribe" => {}
-                Message::Notification(n) if n.method == "$/credit" => {}
-                Message::Request(req) => return req,
-                Message::Notification(_) | Message::Response(_) | Message::Error(_) => {}
-            }
-        }
+        self.0.read_tool_request().await
     }
 
     async fn expect_cancel_for(&mut self, expected_id: &RequestId) {
-        loop {
-            let msg = self
-                .next_message()
-                .await
-                .expect("$/cancel expected before EOF");
-            let Message::Notification(notif) = msg else {
-                panic!("expected $/cancel notification, got {msg:?}");
-            };
-            assert_eq!(notif.method, "$/cancel");
-            let id = notif.params.unwrap()["id"].clone();
-            if id == json!(2) && *expected_id != RequestId::Number(2) {
-                continue;
-            }
-            assert_eq!(id, json!(expected_id));
-            return;
-        }
+        self.0.expect_cancel_ignoring_sub(expected_id).await;
     }
 
     async fn expect_initial_sequence_credit(&mut self, expected_id: i64) {
-        let credit = self.next_message().await.expect("initial $/credit");
-        let Message::Notification(credit) = credit else {
-            panic!("expected initial $/credit, got {credit:?}");
-        };
-        assert_eq!(credit.method, "$/credit");
-        assert_eq!(credit.params.as_ref().unwrap()["id"], expected_id);
-        assert_eq!(credit.params.as_ref().unwrap()["credits"], 32);
+        self.0
+            .expect_credit(&RequestId::Number(expected_id), 32)
+            .await;
     }
 
     async fn expect_eof(&mut self) {
-        for _ in 0..800 {
-            if let Some(res) = poll_once(Box::pin(self.lines.next_line())).await {
-                match res.expect("duplex read ok") {
-                    None => return,
-                    Some(line) => {
-                        let msg: Message = serde_json::from_str(&line).expect("valid json");
-                        if matches!(
-                            msg,
-                            Message::Notification(ref n)
-                                if n.method == "$/credit"
-                                    || (n.method == "$/cancel"
-                                        && n.params.as_ref().and_then(|p| p.get("id"))
-                                            == Some(&json!(2)))
-                        ) {
-                            continue;
-                        }
-                        panic!("expected EOF, got message: {msg:?}");
-                    }
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("expected peer EOF within 800 yields");
+        self.0.expect_eof().await;
     }
 
     async fn send_json(&mut self, value: &Value) {
-        let mut bytes = serde_json::to_vec(value).expect("json encodes");
-        bytes.push(b'\n');
-        self.write.write_all(&bytes).await.expect("duplex write ok");
-        self.write.flush().await.expect("duplex flush ok");
+        self.0.write_json(value).await;
     }
 
     async fn reply_hello(&mut self, id: &RequestId, instance: &str, max_in_flight: Option<u64>) {
-        let mut result = Map::new();
-        result.insert("protocol_version".to_owned(), json!("0.1"));
-        result.insert("product".to_owned(), json!("collie"));
-        result.insert("product_version".to_owned(), json!("0.1.0"));
-        result.insert("engine_instance".to_owned(), json!(instance));
-        if let Some(cap) = max_in_flight {
-            result.insert("max_calls_in_flight".to_owned(), json!(cap));
-        }
-        result.insert(
-            "timeouts".to_owned(),
-            json!([
-                { "key": "timeout.navigation", "value": 5000, "layer": "default" }
-            ]),
-        );
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        }))
-        .await;
+        self.0
+            .reply_hello(
+                id,
+                Product::Collie,
+                instance,
+                max_in_flight,
+                &[json!({ "key": "timeout.navigation", "value": 5000, "layer": "default" })],
+            )
+            .await;
     }
 
     async fn reply_error(&mut self, id: &RequestId, error: &ErrorObject) {
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": error,
-        }))
-        .await;
+        self.0.reply_error_object(id, error).await;
     }
 }
 
@@ -1044,8 +934,8 @@ fn supervised_cancel_routes_before_redirect_mid_handshake_after_redirect_and_on_
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://a.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://a.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1184,8 +1074,8 @@ fn supervised_cancel_routes_before_redirect_mid_handshake_after_redirect_and_on_
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://drop.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://drop.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1227,8 +1117,8 @@ fn supervised_continuation_honors_expiry_and_handshake_budget() {
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://expired.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://expired.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1276,8 +1166,8 @@ fn supervised_continuation_honors_expiry_and_handshake_budget() {
             let call = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://budget.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://budget.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta {
                         cancellable: true,
@@ -1339,8 +1229,8 @@ fn fail_closed_no_dialer_missing_or_invalid_url_and_second_run_moved() {
             let sup = link
                 .start_supervised_call(
                     "page.goto",
-                    obj(json!({ "page": "p1", "url": "https://a.test/" })),
-                    TraceContext::default(),
+                    &obj(json!({ "page": "p1", "url": "https://a.test/" })),
+                    &TraceContext::default(),
                     None,
                     CallMeta::default(),
                 )
@@ -1759,8 +1649,8 @@ fn queued_first_dispatched_timeout_preserved_across_unary_sequence_and_supervise
                     let sup = link
                         .start_supervised_call(
                             "page.goto",
-                            obj(json!({ "page": "p1", "url": "https://sup.test/", "timeout": 4_000 })),
-                            TraceContext::default(),
+                            &obj(json!({ "page": "p1", "url": "https://sup.test/", "timeout": 4_000 })),
+                            &TraceContext::default(),
                             None,
                             CallMeta {
                                 cancellable: true,

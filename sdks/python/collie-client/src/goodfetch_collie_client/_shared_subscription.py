@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import anyio
 
@@ -32,7 +32,19 @@ from goodfetch_collie_client.listeners import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from goodfetch_collie_client.listeners import Streams
+
+    class _EventsStreams(Streams, Protocol):
+        async def stream_events(
+            self,
+            params: Mapping[str, object],
+            notified: Callable[[str, object], None] | None,
+            *,
+            sent: Callable[[int], None] | None = None,
+        ) -> object: ...
+
 
 RESYNC = "events.resync"
 """The event that says the engine no longer held the Subscription's position."""
@@ -55,7 +67,7 @@ class SharedSubscription:
     `str` Run ID opens one shared `events.subscribe { run_id }` per active Run.
     """
 
-    def __init__(self, connection: Streams, listener_queue: int) -> None:
+    def __init__(self, connection: _EventsStreams, listener_queue: int) -> None:
         """Sends nothing until a reader joins.
 
         `listener_queue`, already checked, bounds each listener's own queue.
@@ -142,7 +154,7 @@ class _Open:
     def __init__(
         self,
         shared: SharedSubscription,
-        connection: Streams,
+        connection: _EventsStreams,
         *,
         run_id: str | None = None,
     ) -> None:
@@ -187,8 +199,8 @@ class _Open:
                 # context, whichever listener's join spawned it (ADR 0132).
                 with self._call, untraced():
                     try:
-                        await self._connection.stream(
-                            "events.subscribe", params, self._notified, sent=self._sent
+                        await self._connection.stream_events(
+                            params, self._notified, sent=self._sent
                         )
                     except GoodfetchError as failure:
                         error = failure

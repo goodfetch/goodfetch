@@ -18,7 +18,6 @@
 //! `crawl.browser.spare_page_idle` with no hop.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
@@ -28,21 +27,14 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use super::spare_store::{
+    KeptPage, KeptPageStack, KeptReleaseWatch, navigate_blank_if_configured, next_kept_order,
+    take_ready_kept,
+};
 use super::{EnginePage, EngineWork, Session, lease_holds};
 use crate::cdp::driver::{PageDriver, counted_as_releasing};
 use crate::page_value::{PageValue, ReleaseOptions, SparePageMode};
 use crate::pool::InBrowser;
-
-/// Monotonic order assigned to each kept hop page as it enters its Session's
-/// stack, used to identify one kept page across async idle/cleanup tasks.
-fn next_hop_order() -> u64 {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "monotonic atomic sequence for kept hop pages, never locked (ADR 0060)"
-    )]
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
 
 /// Bounded cumulative decoded body-byte ceiling after which a reused hidden hop
 /// page closes on release so Chromium drops its target-scoped durable message
@@ -65,97 +57,35 @@ pub(super) struct KeptHopPage {
     pub(super) ready: watch::Receiver<Option<bool>>,
 }
 
+impl KeptPage for KeptHopPage {
+    fn order(&self) -> u64 {
+        self.order
+    }
+
+    fn cancel(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    fn ready(&self) -> &watch::Receiver<Option<bool>> {
+        &self.ready
+    }
+
+    fn is_lost(&self) -> bool {
+        self.driver.is_lost()
+    }
+
+    fn is_recycled(&self) -> bool {
+        self.in_browser.is_recycled()
+    }
+}
+
 /// LIFO stack of kept hidden hop pages belonging to one Session, completely
 /// separate from program Spare pages.
-#[derive(Default)]
-pub(super) struct SessionHopPages {
-    held: crate::sync::Mutex<HeldHopPages>,
-}
-
-#[derive(Default)]
-struct HeldHopPages {
-    pages: Vec<KeptHopPage>,
-    ended: bool,
-}
-
-impl SessionHopPages {
-    /// An empty hop-page stack whose lock notifies `owner` on panic (ADR 0148).
-    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
-        Self {
-            held: crate::sync::Mutex::owned(HeldHopPages::default(), owner),
-        }
-    }
-
-    /// Pushes `kept` unless the Session has already ended.
-    pub(super) fn push(&self, kept: KeptHopPage) -> Result<(), Box<KeptHopPage>> {
-        let mut held = self.held.lock();
-        if held.ended {
-            drop(held);
-            return Err(Box::new(kept));
-        }
-        held.pages.push(kept);
-        Ok(())
-    }
-
-    /// Pops the newest kept hop page (LIFO) for reuse.
-    pub(super) fn take_newest(&self) -> Option<KeptHopPage> {
-        self.held.lock().pages.pop()
-    }
-
-    /// Removes a specific kept hop page by its `order`.
-    pub(super) fn take_by_order(&self, order: u64) -> Option<KeptHopPage> {
-        let mut held = self.held.lock();
-        let pos = held.pages.iter().position(|page| page.order == order)?;
-        Some(held.pages.remove(pos))
-    }
-
-    /// Drains all kept hop pages whose browser has been recycled.
-    pub(super) fn take_recycled(&self) -> Vec<KeptHopPage> {
-        let mut held = self.held.lock();
-        let mut taken = Vec::new();
-        let mut idx = 0;
-        while idx < held.pages.len() {
-            if held.pages[idx].in_browser.is_recycled() {
-                taken.push(held.pages.remove(idx));
-            } else {
-                idx += 1;
-            }
-        }
-        taken
-    }
-
-    /// Drains all kept hop pages (e.g. on governor memory pressure; #3267).
-    pub(super) fn take_all(&self) -> Vec<KeptHopPage> {
-        std::mem::take(&mut self.held.lock().pages)
-    }
-
-    /// Marks the Session ended so no hop page is kept after, returning every
-    /// kept hop page currently held.
-    pub(super) fn end(&self) -> Vec<KeptHopPage> {
-        let mut held = self.held.lock();
-        held.ended = true;
-        std::mem::take(&mut held.pages)
-    }
-}
+pub(super) type SessionHopPages = KeptPageStack<KeptHopPage>;
 
 /// Cancels a kept hop page's idle/cleanup timer before closing or dropping it.
 pub(super) fn cancel_kept_hop(kept: &KeptHopPage) {
     kept.cancel.cancel();
-}
-
-/// Closes a popped [`KeptHopPage`] if `hop_engine_page` is cancelled while
-/// awaiting its release task, preventing target and `InBrowser` leaks.
-struct PendingHopTake<'a> {
-    open: &'a Arc<Session>,
-    kept: Option<KeptHopPage>,
-}
-
-impl Drop for PendingHopTake<'_> {
-    fn drop(&mut self) {
-        if let Some(kept) = self.kept.take() {
-            close_kept_hop_page(self.open, kept);
-        }
-    }
 }
 
 /// Returns a hidden engine page for a browser-fetch HTTP hop on `open`,
@@ -175,45 +105,27 @@ pub(super) async fn hop_engine_page(
     }
     open.life.call().await?;
     lease_holds(value)?;
-    if reuse {
-        while let Some(kept) = open.hop_pages.take_newest() {
-            kept.cancel.cancel();
-            let mut pending = PendingHopTake {
-                open,
-                kept: Some(kept),
-            };
-            let ready = {
-                let mut rx = pending
-                    .kept
-                    .as_ref()
-                    .expect("invariant: kept hop held across wait")
-                    .ready
-                    .clone();
-                rx.wait_for(Option::is_some).await.ok().and_then(|v| *v)
-            };
-            let kept = pending
-                .kept
-                .take()
-                .expect("invariant: kept hop still held after wait");
-            if ready != Some(true)
-                || kept.driver.is_lost()
-                || kept.in_browser.is_recycled()
-                || !open.life.serves()
-            {
-                close_kept_hop_page(open, kept);
-                continue;
-            }
-            kept.driver.replace_value(value.clone());
-            kept.in_browser.record_request_served();
-            return Ok(EnginePage {
-                driver: kept.driver,
-                in_browser: Some(kept.in_browser),
-                owner: kept.owner,
-                document_continued: kept.document_continued,
-                isolated: true,
-                retained_body_bytes: kept.retained_body_bytes,
-            });
-        }
+    if reuse
+        && let Some(pending) = take_ready_kept(
+            &open.hop_pages,
+            || open.life.serves(),
+            |_| {},
+            |kept| close_kept_hop_page(open, kept),
+            |kept| close_kept_hop_page(open, kept),
+        )
+        .await
+    {
+        let kept = pending.take();
+        kept.driver.replace_value(value.clone());
+        kept.in_browser.record_request_served();
+        return Ok(EnginePage {
+            driver: kept.driver,
+            in_browser: Some(kept.in_browser),
+            owner: kept.owner,
+            document_continued: kept.document_continued,
+            isolated: true,
+            retained_body_bytes: kept.retained_body_bytes,
+        });
     }
     let page = open.open_engine_page(value, EngineWork::Request).await?;
     page.driver().work().count(Row::HopPagesOpened);
@@ -257,7 +169,7 @@ pub(super) fn release_hop_page(
     let document_continued = engine_page.document_continued;
     let retained_body_bytes = engine_page.retained_body_bytes;
     driver.replace_value(PageValue::empty());
-    let order = next_hop_order();
+    let order = next_kept_order();
     let cancel = CancellationToken::new();
     let (ready_tx, ready_rx) = watch::channel(None);
     let kept = KeptHopPage {
@@ -282,32 +194,27 @@ pub(super) fn release_hop_page(
     open.owner.spawn(
         async move {
             let cleaned = if options.spare_page == SparePageMode::Blank {
-                counted_as_releasing(async { driver.navigate_blank().await.is_ok() }).await
+                counted_as_releasing(navigate_blank_if_configured(&driver, options.spare_page))
+                    .await
             } else {
                 true
             };
-            if !cleaned || driver.is_lost() {
-                let _ = ready_tx.send_replace(Some(false));
-                if let Some(kept) = open_session.hop_pages.take_by_order(order) {
-                    close_kept_hop_page(&open_session, kept);
-                }
-                return;
+            KeptReleaseWatch {
+                stack: &open_session.hop_pages,
+                order,
+                cancel: &cancel,
+                ready_tx,
+                idle_timeout: options.idle_timeout,
+                clock,
             }
-            let _ = ready_tx.send_replace(Some(true));
-            let idle = async {
-                match options.idle_timeout {
-                    Some(timeout) => clock.sleep(timeout).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                () = idle => {}
-            }
-            if let Some(kept) = open_session.hop_pages.take_by_order(order) {
-                close_kept_hop_page(&open_session, kept);
-            }
+            .finish_and_watch(
+                cleaned && !driver.is_lost(),
+                None,
+                std::future::pending::<()>(),
+                (),
+                |kept, _| close_kept_hop_page(&open_session, kept),
+            )
+            .await;
         }
         .instrument(span),
     );

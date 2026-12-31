@@ -47,7 +47,8 @@ use serde::{Deserialize, Serialize};
 use crate::deny_list::Denied;
 use crate::policy::Policy;
 use crate::probes::{
-    Access, Errno, Mismatch, OsOpCase, OsOpRule, OsPathCase, Outcome, Placed, check_os_table,
+    Access, Errno, Mismatch, OsOperationCase, OsPathProbe, OsProbeTable, OsRule, Outcome, Placed,
+    check_os_probe_table,
 };
 use crate::seccomp::Verdict;
 use broker::AllowedDestination;
@@ -133,12 +134,7 @@ pub enum WindowsOperation {
 }
 
 /// One declarative Windows confinement rule for a network level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowsRule {
-    pub name: &'static str,
-    pub operation: WindowsOperation,
-    pub verdict: Verdict,
-}
+pub type WindowsRule = OsRule<WindowsOperation>;
 
 const fn rule(name: &'static str, operation: WindowsOperation, verdict: Verdict) -> WindowsRule {
     WindowsRule {
@@ -525,45 +521,22 @@ pub fn current_window_station_name() -> Option<String> {
 /// The committed Windows confinement probe table for `level` (ADR 0067,
 /// issues 873 and 879).
 #[must_use]
-pub fn committed_probes(level: NetworkLevel) -> Option<&'static str> {
+pub fn committed_probes(level: NetworkLevel) -> &'static str {
     match level {
-        NetworkLevel::None => Some(include_str!("../probes/windows/none.toml")),
-        NetworkLevel::ProxyTcp => Some(include_str!("../probes/windows/proxy_tcp.toml")),
-        NetworkLevel::Direct => Some(include_str!("../probes/windows/direct.toml")),
+        NetworkLevel::None => include_str!("../probes/windows/none.toml"),
+        NetworkLevel::ProxyTcp => include_str!("../probes/windows/proxy_tcp.toml"),
+        NetworkLevel::Direct => include_str!("../probes/windows/direct.toml"),
     }
 }
 
 /// One Windows network level's probe cases (ADR 0067): `AppContainer` / desktop
 /// / process-isolation operations, the signal rule, every Windows deny-list
 /// entry, and every policy file rule.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WindowsProbeTable {
-    pub operation: Vec<WindowsOperationCase>,
-    pub path: Vec<WindowsPathCase>,
-}
-
-impl WindowsProbeTable {
-    /// Parses a committed Windows probe table from TOML.
-    ///
-    /// # Errors
-    ///
-    /// Returns a TOML parse error if the table is malformed.
-    pub fn read(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
-    }
-}
+pub type WindowsProbeTable = OsProbeTable<WindowsOperation, WindowsPathCase>;
 
 /// One Windows operation probe case with its unconfined positive control and
 /// exact confined outcome under `AppContainer`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WindowsOperationCase {
-    pub rule: String,
-    pub operation: WindowsOperation,
-    pub unconfined: Outcome,
-    pub confined: Outcome,
-}
+pub type WindowsOperationCase = OsOperationCase<WindowsOperation>;
 
 /// One Windows filesystem probe case (deny-list entry or file rule) with its
 /// unconfined positive control and exact confined outcome under `AppContainer`.
@@ -577,6 +550,24 @@ pub struct WindowsPathCase {
     pub appcontainer: Outcome,
 }
 
+impl OsPathProbe for WindowsPathCase {
+    fn rule(&self) -> &str {
+        &self.rule
+    }
+
+    fn path(&self) -> &Placed {
+        &self.path
+    }
+
+    fn unconfined(&self) -> Outcome {
+        self.unconfined
+    }
+
+    fn confined(&self) -> Outcome {
+        self.appcontainer
+    }
+}
+
 /// Checks `table` against `level_rules`, `denied` (`deny_list::on(Host::Windows)`),
 /// `FILE_RULES`, and `SIGNAL_RULE` (ADR 0067): returns empty when every rule
 /// has a probe, no probe lacks a rule, and every refusal keeps a positive
@@ -587,34 +578,13 @@ pub fn check_probes(
     level_rules: &[WindowsRule],
     denied: &[&Denied],
 ) -> Vec<Mismatch> {
-    let op_cases: Vec<OsOpCase<'_>> = table
-        .operation
-        .iter()
-        .map(|case| OsOpCase {
-            rule: &case.rule,
-            is_signal_op: case.operation == WindowsOperation::ProcessOpenParent,
-            unconfined: case.unconfined,
-            confined: case.confined,
-        })
-        .collect();
-    let path_cases: Vec<OsPathCase<'_>> = table
-        .path
-        .iter()
-        .map(|case| OsPathCase {
-            rule: &case.rule,
-            path: &case.path,
-            unconfined: case.unconfined,
-            confined: case.appcontainer,
-        })
-        .collect();
-    let op_rules: Vec<OsOpRule<'_>> = level_rules
-        .iter()
-        .map(|rule| OsOpRule {
-            name: rule.name,
-            verdict: rule.verdict,
-        })
-        .collect();
-    check_os_table(&op_cases, &path_cases, &op_rules, denied, Errno::Eacces)
+    check_os_probe_table(
+        table,
+        level_rules,
+        denied,
+        &WindowsOperation::ProcessOpenParent,
+        Errno::Eacces,
+    )
 }
 
 #[cfg(test)]

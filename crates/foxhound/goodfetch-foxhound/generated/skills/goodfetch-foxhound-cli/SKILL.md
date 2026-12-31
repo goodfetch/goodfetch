@@ -56,4 +56,11 @@ $ goodfetch-foxhound run report <run-id> --json
 - `goodfetch-foxhound run usage <run-id>` answers what the Run used and what each of its Limits leaves.
 - `goodfetch-foxhound run stop <run-id>` stops a Run at its next safe point, resumable by its Run ID: a later `goodfetch-foxhound run start --run-id <run-id>` resumes it.
 - `goodfetch-foxhound needs-you list` lists what waits for a person across every Run.
-- A Limit reached is a person's to raise: stop, and ask the person to run `goodfetch-foxhound usage raise` at their own terminal.
+
+## What only a person answers
+
+Some answers are a person's, never an agent's: raising a Limit, pinning a host's changed certificate key, and removing a host's pin. Each is refused with `person_required` under `--json` and when standard input is no terminal. When a task stops on one of them, stop and ask the person to answer it at their own terminal:
+
+- To raise a Limit, ask the person to run `goodfetch-foxhound usage raise`.
+- To pin a host's changed key, ask the person to run `goodfetch-foxhound certs accept <host>`.
+- To remove a host's pin, ask the person to run `goodfetch-foxhound certs forget <host>`.

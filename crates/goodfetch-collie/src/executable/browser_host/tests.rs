@@ -27,14 +27,7 @@ fn test_machine<'a>(
         goodfetch_engine::settings::SettingsError,
     >,
 ) -> Machine<'a> {
-    Machine {
-        identity,
-        home,
-        environment,
-        executable: None,
-        clock: Clock::system(),
-        settings,
-    }
+    Machine::new(identity, home, environment, None, Clock::system(), settings)
 }
 
 fn test_dependencies(

@@ -90,7 +90,7 @@ pub struct ConnectOptions {
     settings: Settings,
     project: ProjectChoice,
     handlers: BTreeMap<String, BTreeSet<String>>,
-    duplicate_handlers: Vec<(&'static str, String)>,
+    duplicate_handlers: Vec<(String, String)>,
     resolve_secret: bool,
 }
 
@@ -224,15 +224,24 @@ impl ConnectOptions {
         self
     }
 
-    pub(crate) fn register_handler(&mut self, kind: &'static str, name: String) {
+    pub(crate) fn register_handler(&mut self, kind: impl Into<String>, name: String) {
+        let kind = kind.into();
         if !self
             .handlers
-            .entry(kind.to_owned())
+            .entry(kind.clone())
             .or_default()
             .insert(name.clone())
         {
             self.duplicate_handlers.push((kind, name));
         }
+    }
+
+    /// Registers a Plugin-kind SDK handler and tracks duplicate registrations
+    /// for validation at connect time (used by Foxhound's `ConnectOptions`,
+    /// ADRs 0095 and 0104).
+    #[doc(hidden)]
+    pub fn register_plugin_handler(&mut self, kind: impl Into<String>, name: String) {
+        self.register_handler(kind, name);
     }
 
     /// Declares a Plugin-kind SDK handler named `name` under `kind` on this
@@ -247,10 +256,7 @@ impl ConnectOptions {
     /// ```
     #[must_use]
     pub fn with_handler(mut self, kind: impl Into<String>, name: impl Into<String>) -> Self {
-        self.handlers
-            .entry(kind.into())
-            .or_default()
-            .insert(name.into());
+        self.register_handler(kind, name.into());
         self
     }
 
@@ -275,11 +281,15 @@ impl ConnectOptions {
     )]
     fn into_parts(self) -> Result<Parts, Error> {
         if let Some((kind, name)) = self.duplicate_handlers.first() {
-            let key = goodfetch_collie_client::plugins::PLUGIN_KIND_SPECS
+            let key = goodfetch_protocol::entries::MODULES
                 .iter()
-                .find(|spec| spec.kind == *kind)
-                .and_then(|spec| spec.chosen_by)
-                .map_or_else(|| format!("handlers.{kind}"), str::to_owned);
+                .flat_map(|entries| entries.plugin_kinds)
+                .find(|plugin_kind| plugin_kind.name == kind.as_str())
+                .and_then(|plugin_kind| plugin_kind.chosen_by)
+                .map_or_else(
+                    || format!("handlers.{kind}"),
+                    |setting| setting.name.to_owned(),
+                );
             return Err(Error::setting_invalid(
                 format!("SDK handler `{name}` of kind `{kind}` was registered more than once"),
                 &SettingInvalidDetails {
@@ -597,76 +607,110 @@ impl ProductConnection {
                 Self::open(runtime, handle, engine, hello, *dependencies, asked, None).await
             }
             Target::Daemon { daemon, home, auto } => {
-                let clock = Clock::system();
-                let started = clock.now();
-                let mut daemon = *daemon;
-                loop {
-                    let timeout = refusable::rest(asked.timeout, clock, started)?;
-                    let opened = Self::open_daemon(
-                        runtime.clone(),
-                        handle.clone(),
-                        &daemon,
-                        home.as_ref(),
-                        hello.clone(),
-                        timeout,
-                        &asked,
-                    )
-                    .await;
-                    let refused = match opened {
-                        Ok(opened) => return opened.reached(asked).await,
-                        Err(error) => error,
-                    };
-                    let (Some(handed_over), Some(home_dir)) = (daemon.pid(), home.as_ref()) else {
-                        return Err(refused);
-                    };
-                    let Some(handover) = refusable::refusal(&refused) else {
-                        return Err(refused);
-                    };
-                    if handover {
-                        daemon = refusable::pick_of(
-                            home_dir,
-                            handed_over,
-                            started,
-                            asked.timeout,
-                            clock,
-                            &handle,
-                        )
-                        .await?;
-                        continue;
-                    }
-                    let product = engine.product;
-                    let given = refused.fix().unwrap_or_default();
-                    let fix = refusable::linked_fix(given, product);
-                    let Some(environment) = auto else {
-                        return Err(refused.with_fix(fix));
-                    };
-                    let dependencies = dependencies(environment, home, LinkedKeychain::Os)?;
-                    let url = daemon.url();
-                    let (code, message) = (refused.code(), refused.message());
-                    tracing::warn!(
-                        target: CLIENT,
-                        "{} runs on its linked engine instead of the Daemon at {url}, which refused it with {code}: {message} {fix}",
-                        product.name(),
-                    );
-                    let fallback = EngineFallback {
-                        cause: format!(
-                            "The Daemon at {url} refused this Client with {code}: {message}"
-                        ),
-                        fix,
-                    };
-                    return Self::open(
-                        runtime,
-                        handle,
-                        engine,
-                        hello,
-                        dependencies,
-                        asked,
-                        Some(fallback),
-                    )
-                    .await;
-                }
+                Self::open_planned_daemon(
+                    runtime, handle, engine, hello, *daemon, home, auto, asked,
+                )
+                .await
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards unpacked Opening fields into the Daemon handover and Auto-fallback loop"
+    )]
+    async fn open_planned_daemon(
+        runtime: ConnectionRuntime,
+        handle: Handle,
+        engine: Composed,
+        hello: HelloParams,
+        mut daemon: DaemonReach,
+        home: Option<Home>,
+        auto: Option<BTreeMap<OsString, OsString>>,
+        asked: Asked,
+    ) -> Result<Self, Error> {
+        let clock = Clock::system();
+        let started = clock.now();
+        let tasks = TaskTracker::new();
+        let outcome = loop {
+            let timeout = match refusable::rest(asked.timeout, clock, started) {
+                Ok(timeout) => timeout,
+                Err(error) => break Err(error),
+            };
+            let opened = Self::open_daemon(
+                runtime.clone(),
+                handle.clone(),
+                &daemon,
+                home.as_ref(),
+                hello.clone(),
+                timeout,
+                &asked,
+            )
+            .await;
+            let refused = match opened {
+                Ok(opened) => break opened.reached(asked).await,
+                Err(error) => error,
+            };
+            let (Some(handed_over), Some(home_dir)) = (daemon.pid(), home.as_ref()) else {
+                break Err(refused);
+            };
+            let Some(handover) = refusable::refusal(&refused) else {
+                break Err(refused);
+            };
+            if handover {
+                match refusable::pick_of(
+                    home_dir,
+                    handed_over,
+                    started,
+                    asked.timeout,
+                    clock,
+                    &handle,
+                    &tasks,
+                )
+                .await
+                {
+                    Ok(next) => {
+                        daemon = next;
+                        continue;
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+            let product = engine.product;
+            let given = refused.fix().unwrap_or_default();
+            let fix = refusable::linked_fix(given, product);
+            let Some(environment) = auto else {
+                break Err(refused.with_fix(fix));
+            };
+            let dependencies = match dependencies(environment, home, LinkedKeychain::Os) {
+                Ok(dependencies) => dependencies,
+                Err(error) => break Err(error),
+            };
+            let url = daemon.url();
+            let (code, message) = (refused.code(), refused.message());
+            tracing::warn!(
+                target: CLIENT,
+                "{} runs on its linked engine instead of the Daemon at {url}, which refused it with {code}: {message} {fix}",
+                product.name(),
+            );
+            let fallback = EngineFallback {
+                cause: format!("The Daemon at {url} refused this Client with {code}: {message}"),
+                fix,
+            };
+            break Self::open(
+                runtime,
+                handle,
+                engine,
+                hello,
+                dependencies,
+                asked,
+                Some(fallback),
+            )
+            .await;
+        };
+        tasks.close();
+        tasks.wait().await;
+        outcome
     }
 
     /// A connection on `runtime` saying `hello`, to a linked `engine` that

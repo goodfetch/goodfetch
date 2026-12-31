@@ -51,7 +51,7 @@ use crate::proxied::{Proxied, SessionProxies};
 use crate::redundant::{OfRun, Redundant, Requester};
 use crate::sync::{AtomicU64, Mutex, Ordering};
 use crate::transports::{
-    AddressCheck, BridgeUpstream, BrowserFetch, LocalSource, Reqwest, TransportConfig,
+    AddressCheck, BridgeUpstream, BrowserFetch, HyperTransport, LocalSource, TransportConfig,
     TransportIdentity,
 };
 
@@ -379,7 +379,7 @@ pub(super) struct SessionTransports {
 /// One kept local source: its shared transport and the open Sessions that
 /// currently hold it.
 struct KeptSource {
-    transport: (Arc<Reqwest>, Arc<SessionUpstream>),
+    transport: (Arc<HyperTransport>, Arc<SessionUpstream>),
     holders: BTreeSet<SessionId>,
 }
 
@@ -393,7 +393,7 @@ struct Built {
 }
 
 /// A Session's own local source with its built transport and upstream policy.
-type OwnSessionTransport<'a> = (&'a LocalSource, Arc<Reqwest>, Arc<SessionUpstream>);
+type OwnSessionTransport<'a> = (&'a LocalSource, Arc<HyperTransport>, Arc<SessionUpstream>);
 
 impl SessionTransports {
     pub(super) fn owned(
@@ -443,7 +443,7 @@ impl SessionTransports {
         &self,
         session: &SessionId,
         local: &LocalSource,
-    ) -> Result<(Arc<Reqwest>, Arc<SessionUpstream>), String> {
+    ) -> Result<(Arc<HyperTransport>, Arc<SessionUpstream>), String> {
         let mut built = self.built.lock();
         if built.sessions.get(session) == Some(local)
             && let Some(kept) = built.transports.get(local)
@@ -466,7 +466,7 @@ impl SessionTransports {
             );
             return Ok(transport);
         }
-        let mut transport = Reqwest::new(TransportConfig {
+        let mut transport = HyperTransport::new(TransportConfig {
             local: Some(local.clone()),
             ..self.config.clone()
         })
@@ -757,7 +757,7 @@ fn select_run_site_transport(
     settings: &Resolved,
     config: &TransportConfig,
     presents: Option<&TransportIdentity>,
-    reqwest: Reqwest,
+    direct: HyperTransport,
 ) -> RunSiteTransport {
     match transport_override {
         Some(transport) => RunSiteTransport {
@@ -771,7 +771,7 @@ fn select_run_site_transport(
                 settings,
                 config.clone(),
                 presents.cloned(),
-                Arc::new(reqwest),
+                Arc::new(direct),
             );
             let run_proxy = proxies.of_run();
             RunSiteTransport {
@@ -781,7 +781,7 @@ fn select_run_site_transport(
             }
         }
         None => RunSiteTransport {
-            site_transport: Arc::new(reqwest),
+            site_transport: Arc::new(direct),
             proxies: None,
             run_proxy: None,
         },
@@ -852,13 +852,13 @@ impl HttpTier {
             .await
             .map_err(BuiltError::Call)?;
         let resend_trace = goodfetch_engine::run_trace::RequestLog::new(&run.trace);
-        let reqwest = Reqwest::new(config.clone())
+        let direct = HyperTransport::new(config.clone())
             .map_err(|error| BuiltError::Unavailable(error.to_string()))?
             .presenting(presents.clone())
             .with_resend_trace(resend_trace.clone())
             .with_run_trace(run.trace.clone());
-        let addresses = reqwest.address_check();
-        let bridge_upstream = reqwest.bridge_upstream();
+        let addresses = direct.address_check();
+        let bridge_upstream = direct.bridge_upstream();
         let RunSiteTransport {
             site_transport,
             proxies,
@@ -869,7 +869,7 @@ impl HttpTier {
             settings,
             &config,
             presents.as_ref(),
-            reqwest,
+            direct,
         );
         let bounds = FetchBounds::of(settings);
         let backend = configured_backend(
@@ -1042,7 +1042,7 @@ impl HttpTier {
     }
 
     /// The engine's innermost HTTP transport for this tier (Session proxy,
-    /// Session local-source `Reqwest`, or Run `site_transport`), bypassing any
+    /// Session local-source `HyperTransport`, or Run `site_transport`), bypassing any
     /// Fetch backend.
     fn resolve_engine_transport(&self) -> Arc<dyn Transport> {
         if let Some(network) = &self.session.network {
@@ -1510,8 +1510,15 @@ impl HttpTier {
             return Ok(());
         };
         match proxy.ensure_open().await {
+            Ok(()) => Ok(()),
             Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
-            Ok(()) | Err(_) => Ok(()),
+            Err(other) => {
+                tracing::warn!(
+                    ?other,
+                    "non-proxy transport failure during Session proxy open"
+                );
+                Ok(())
+            }
         }
     }
 
@@ -1806,7 +1813,7 @@ mod test_helpers {
     use crate::driver::{FetchBounds, Transport};
     use crate::redundant::Redundant;
     use crate::sync::{AtomicU64, Ordering};
-    use crate::transports::{Reqwest, TransportConfig, TransportIdentity};
+    use crate::transports::{HyperTransport, TransportConfig, TransportIdentity};
 
     impl SessionTransports {
         pub(in crate::tiers) fn kept_count(&self) -> usize {
@@ -1821,12 +1828,12 @@ mod test_helpers {
             presents: Option<TransportIdentity>,
         ) -> (Self, FetchBounds) {
             let bounds = FetchBounds::of(resolved);
-            let reqwest = Reqwest::new(cfg.clone())
+            let direct = HyperTransport::new(cfg.clone())
                 .expect("invariant: test loopback transport config is valid")
                 .presenting(presents.clone());
-            let addresses = reqwest.address_check();
-            let bridge_upstream = reqwest.bridge_upstream();
-            let base: Arc<dyn Transport> = Arc::new(reqwest);
+            let addresses = direct.address_check();
+            let bridge_upstream = direct.bridge_upstream();
+            let base: Arc<dyn Transport> = Arc::new(direct);
             let tier_config = Arc::new(HttpTierConfig {
                 egress: Arc::new(cfg.egress.clone()),
                 addresses,

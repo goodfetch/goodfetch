@@ -129,7 +129,7 @@ impl Strategy {
 
     /// The query that answers whether a seed of the run file reaches a URL
     /// under this strategy, by the URL's measures; none for `all`, which
-    /// reaches every URL. [`crate::prepare`] prepares it as the Run starts.
+    /// reaches every URL. [`crate::admission_statements`] prepares it as the Run starts.
     pub(crate) fn query(self) -> Option<&'static str> {
         match self {
             Self::SameHostname => Some("SELECT EXISTS (SELECT 1 FROM scope_seeds WHERE host = ?1)"),

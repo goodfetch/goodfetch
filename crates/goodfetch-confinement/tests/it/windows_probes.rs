@@ -395,7 +395,7 @@ fn decode_status_and_stderr(
 /// Covers: story:7-105
 #[test]
 fn every_windows_probe_at_none_passes_unconfined_then_refuses_under_appcontainer() {
-    let table = WindowsProbeTable::read(committed_probes(NetworkLevel::None).unwrap()).unwrap();
+    let table = WindowsProbeTable::read(committed_probes(NetworkLevel::None)).unwrap();
     let fixture = Fixture::new(&table);
 
     let mechanism = fixture.run_confined(Probe::Mechanism);
@@ -491,7 +491,7 @@ fn every_windows_probe_at_none_passes_unconfined_then_refuses_under_appcontainer
 #[test]
 fn windows_proxy_tcp_and_direct_probe_tables_specify_broker_filter_outcomes() {
     for level in [NetworkLevel::ProxyTcp, NetworkLevel::Direct] {
-        let table = WindowsProbeTable::read(committed_probes(level).unwrap()).unwrap();
+        let table = WindowsProbeTable::read(committed_probes(level)).unwrap();
         let expected_rules = goodfetch_confinement::windows::rules(level).unwrap();
         let denied: Vec<_> =
             goodfetch_confinement::deny_list::on(goodfetch_confinement::deny_list::Host::Windows)

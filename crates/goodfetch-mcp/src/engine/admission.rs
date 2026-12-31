@@ -9,7 +9,7 @@ use std::sync::Arc;
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::connection::{CONNECTION_LOST, CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{
-    ErrorData, ErrorObject, META, RequestId, RequestMeta, TraceContext, Version,
+    ErrorData, ErrorObject, META, ProtocolFailure, RequestId, RequestMeta, TraceContext, Version,
 };
 use goodfetch_rpc_client::call_bounds::CallBounds;
 use goodfetch_rpc_client::deadline::{Deadline, SubmittedDeadline};
@@ -605,18 +605,18 @@ pub(super) fn connection_closed_error(message: &str) -> ErrorObject {
     error_from_definition(&CONNECTION_LOST, message.to_owned(), details)
 }
 
-/// Builds a canonical `invalid_params` [`ErrorObject`] (`-32001`), optionally
-/// carrying `fix` guidance in `data.details`.
+/// Builds a canonical `invalid_params` [`ErrorObject`], optionally carrying
+/// `fix` guidance in `data.details`.
 pub(crate) fn invalid_params_error(message: impl Into<String>, fix: Option<&str>) -> ErrorObject {
     let mut details = Map::new();
     if let Some(fix) = fix {
         details.insert("fix".to_owned(), Value::String(fix.to_owned()));
     }
     ErrorObject {
-        code: -32001,
+        code: ProtocolFailure::InvalidParams.code(),
         message: message.into(),
         data: ErrorData {
-            code: "invalid_params".to_owned(),
+            code: ProtocolFailure::InvalidParams.name().to_owned(),
             retryable: false,
             details,
         },
@@ -743,15 +743,35 @@ mod tests {
 
     #[test]
     fn bounds_validation_rejects_zero_with_setting_invalid() {
+        let default_bounds = validate_bounds(EngineLinkBounds::default()).expect("default bounds");
+        assert!(default_bounds.max_pending_calls() >= 1);
+        assert!(default_bounds.max_queued_write_bytes() >= 1);
+
+        let custom = validate_bounds(EngineLinkBounds {
+            max_pending_calls: Some(7),
+            max_queued_write_bytes: Some(4096),
+        })
+        .expect("positive overrides accepted");
+        assert_eq!(custom.max_pending_calls(), 7);
+        assert_eq!(custom.max_queued_write_bytes(), 4096);
+
         let err_pending = validate_bounds(EngineLinkBounds {
             max_pending_calls: Some(0),
             max_queued_write_bytes: None,
         })
         .unwrap_err();
         assert_eq!(err_pending.data.code, "setting_invalid");
+        assert!(!err_pending.data.retryable);
         assert_eq!(
             err_pending.data.details["key"],
             "connection.max_pending_calls"
+        );
+        assert!(
+            err_pending.data.details["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains('0')),
+            "reason must cite the invalid value: {:?}",
+            err_pending.data.details
         );
 
         let err_bytes = validate_bounds(EngineLinkBounds {
@@ -760,13 +780,25 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err_bytes.data.code, "setting_invalid");
+        assert!(!err_bytes.data.retryable);
         assert_eq!(
             err_bytes.data.details["key"],
             "connection.max_queued_write_bytes"
         );
+        assert!(
+            err_bytes.data.details["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains('0')),
+            "reason must cite the invalid value: {:?}",
+            err_bytes.data.details
+        );
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises reserve, overload, idle commit, cancel, and close races sequentially"
+    )]
     fn off_lock_encoding_releases_mutex_between_reserve_and_commit_and_handles_races() {
         let bounds = validate_bounds(EngineLinkBounds {
             max_pending_calls: Some(1),
@@ -780,7 +812,7 @@ mod tests {
             .unwrap();
         let queued = Unwritten::new();
         let writer = Unwritten::new();
-        let (wake_tx, _wake_rx) = mpsc::channel(1);
+        let (wake_tx, mut wake_rx) = mpsc::channel(1);
         let admission = Admission::new(
             bounds,
             queued.clone(),
@@ -794,10 +826,7 @@ mod tests {
         // callers / cancel / drain are never blocked during off-lock encoding.
         let (id, permit) = admission.reserve_slot().expect("first slot reserved");
         assert_eq!(id, 3);
-        assert!(
-            admission.state.try_lock().is_some(),
-            "admission mutex must not be held while encoding"
-        );
+        assert_eq!(admission.state.lock().pending_calls, 1);
         // Concurrent second caller sees pending_calls == 1 -> overloaded immediately.
         let ReserveError::Overloaded(overloaded) = admission
             .reserve_slot()
@@ -807,7 +836,9 @@ mod tests {
             panic!("expected Overloaded refusal while first encodes");
         };
         assert_eq!(overloaded.data.code, "connection_overloaded");
+        assert!(overloaded.data.retryable);
         assert_eq!(overloaded.data.details["bound"], "pending_calls");
+        assert_eq!(overloaded.data.details["value"], 1);
 
         // 2) While encoding off-lock, writer absorbs 20 bytes -> commit sees
         // `queued + writer + len > 32`, refuses with `queued_write_bytes`, and
@@ -831,16 +862,46 @@ mod tests {
             panic!("expected Rejected overload on byte cap");
         };
         assert_eq!(byte_err.data.code, "connection_overloaded");
+        assert!(byte_err.data.retryable);
         assert_eq!(byte_err.data.details["bound"], "queued_write_bytes");
+        assert_eq!(byte_err.data.details["value"], 32);
         assert_eq!(queued.bytes(), 0);
         assert_eq!(admission.state.lock().pending_calls, 0);
         drop(held_writer);
 
-        // 3) Close racing with off-lock encoding fails with strictly pre-send
+        // 3) Happy-path commit when idle admits even an oversized frame, charges
+        // queued bytes, signals the actor wake channel, and cancellation drains cleanly.
+        let (id_ok, permit_ok) = admission
+            .reserve_slot()
+            .expect("slot freed after byte refusal");
+        assert_eq!(id_ok, 4);
+        let (committed_id, _rx_ok) = admission
+            .commit_submission(
+                id_ok,
+                permit_ok,
+                encoded.clone(),
+                CallMeta::default(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("idle oversized frame admitted");
+        assert_eq!(committed_id, id_ok);
+        assert_eq!(queued.bytes(), encoded.len());
+        assert_eq!(admission.state.lock().pending_calls, 1);
+        assert!(wake_rx.try_recv().is_ok(), "commit must wake the actor");
+        admission.cancel(id_ok, CancelReply::Discard);
+        assert_eq!(queued.bytes(), 0);
+        assert_eq!(admission.state.lock().pending_calls, 0);
+
+        // 4) Close racing with off-lock encoding fails with strictly pre-send
         // `ClosedPreSend` (`connection_lost`) and leaves pending_calls and
         // queued bytes at zero.
-        let (id2, permit2) = admission.reserve_slot().expect("slot freed after refusal");
+        let (id2, permit2) = admission.reserve_slot().expect("slot freed after cancel");
+        assert_eq!(id2, 5);
         admission.close();
+        assert!(admission.is_closed());
         let SubmitError::ClosedPreSend {
             error: closed_err, ..
         } = admission
@@ -859,7 +920,12 @@ mod tests {
             panic!("expected ClosedPreSend when link closes before inbox enqueue");
         };
         assert_eq!(closed_err.data.code, "connection_lost");
+        assert!(closed_err.data.retryable);
         assert_eq!(queued.bytes(), 0);
         assert_eq!(admission.state.lock().pending_calls, 0);
+        assert!(
+            matches!(admission.reserve_slot(), Err(ReserveError::Closed(_))),
+            "closed gate must reject subsequent reservations"
+        );
     }
 }

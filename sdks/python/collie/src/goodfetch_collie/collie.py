@@ -15,9 +15,10 @@ import functools
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack
 
-from goodfetch_collie_client._lifecycle import Opening, open_sync
-from goodfetch_collie_client._sdk_handlers import (
+from goodfetch_collie_client._runtime import (
+    Connecting,
     declared_handlers,
+    open_sync,
     serve_async_handlers,
     serve_sync_handlers,
 )
@@ -41,7 +42,7 @@ from goodfetch_collie._internal import register_connection
 
 if TYPE_CHECKING:
     import os
-    from collections.abc import Awaitable, Callable, Generator, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
     from datetime import timedelta
 
     from anyio.abc import ByteStream
@@ -99,7 +100,7 @@ class AsyncCollie(AsyncConnection):
         project: str | os.PathLike[str] | NotGiven | None = not_given,
         resolve_secret: AsyncSecretResolver | None = None,
         **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
-    ) -> Connecting:
+    ) -> Connecting[AsyncCollie]:
         """Reaches Collie's engine and finishes `hello`.
 
         Await it, or open it with `async with`, which closes it. `engine`
@@ -161,7 +162,7 @@ class AsyncCollie(AsyncConnection):
         engine is reached.
         """
         serve_handlers = serve_async_handlers(sdk_handlers)
-        return Connecting(
+        return _connecting(
             functools.partial(
                 open_engine,
                 _COLLIE,
@@ -179,28 +180,13 @@ class AsyncCollie(AsyncConnection):
         )
 
 
-class Connecting:
-    """An `AsyncCollie` being opened: await it, or open it with `async with`."""
+def _connecting(
+    opening: Callable[[], Awaitable[ClientConnection]],
+) -> Connecting[AsyncCollie]:
+    async def connect() -> AsyncCollie:
+        return AsyncCollie(await opening())
 
-    def __init__(self, opening: Callable[[], Awaitable[ClientConnection]]) -> None:
-        """Takes what opens the Connection, run once it is awaited or entered."""
-
-        async def connect() -> AsyncCollie:
-            return AsyncCollie(await opening())
-
-        self._opening = Opening(connect)
-
-    def __await__(self) -> Generator[object, None, AsyncCollie]:
-        """Opens the Connection."""
-        return self._opening.__await__()
-
-    async def __aenter__(self) -> AsyncCollie:
-        """Opens the Connection for an `async with` block."""
-        return await self._opening.enter()
-
-    async def __aexit__(self, *_: object) -> None:
-        """Closes the Connection the block opened."""
-        await self._opening.close()
+    return Connecting(connect)
 
 
 class Collie(Connection):
@@ -313,14 +299,14 @@ def async_connect_over(
     settings: Settings | None = None,
     resolve_secret: AsyncSecretResolver | None = None,
     **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
-) -> Connecting:
+) -> Connecting[AsyncCollie]:
     """Opens an `AsyncCollie` over `transport`, with no process behind it.
 
     `max_listener_queue`, `settings`, `resolve_secret` and the Plugin-kind
     handler maps are `connect()`'s.
     """
     serve_handlers = serve_async_handlers(sdk_handlers)
-    return Connecting(
+    return _connecting(
         functools.partial(
             open_over,
             _COLLIE,

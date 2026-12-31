@@ -17,7 +17,6 @@ though one page may hand more items than the credit left. TypeScript's
 
 from __future__ import annotations
 
-import collections
 import logging
 from typing import TYPE_CHECKING, Generic, TypeVar
 
@@ -25,6 +24,7 @@ import anyio
 
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
+from goodfetch_collie_client.sequence import BaseReading
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -35,7 +35,7 @@ _Page = TypeVar("_Page")
 _Item = TypeVar("_Item")
 
 
-class PagedReading(Generic[_Page, _Item]):
+class PagedReading(BaseReading[_Item], Generic[_Page, _Item]):
     """A paged read's items, which its task and a sequence's iterator share.
 
     A followed read is one whose every page is one item.
@@ -57,36 +57,17 @@ class PagedReading(Generic[_Page, _Item]):
         any; `regrant`, how many the iterator hands out before it grants as
         many again.
         """
+        super().__init__(regrant=regrant)
         self._read = read
         self._items = items
         self._position = position
         self._last = last
         self._credits = credits
-        self.regrant = regrant
-        """How many items the iterator hands out before it grants as many again."""
         self._granted = anyio.Event()
         self._reading = anyio.CancelScope()
-        self.received: collections.deque[_Item] = collections.deque()
-        self.ended = False
-        """Whether its reads ended: nothing more is received."""
-        self.closed = False
-        """Whether the program stopped reading, or read it to its end."""
-        self.failure: BaseGoodfetchError | None = None
-        """What failed a read, unless the program stopped reading first."""
-        self._changed = anyio.Event()
 
-    async def changed(self) -> None:
-        """Waits until an item comes, its reads end or it is closed."""
-        await self._changed.wait()
-
-    def close(self) -> None:
-        """Stops reading: the read in flight is cancelled. Idempotent."""
-        if self.closed:
-            return
-        self.closed = True
-        self.received.clear()
+    def _on_close(self) -> None:
         self._reading.cancel()
-        self._wake()
 
     async def grant(self, credits: int) -> None:
         """Lets `credits` more items be read."""
@@ -122,7 +103,3 @@ class PagedReading(Generic[_Page, _Item]):
             if self._last(page):
                 return
             after = self._position(page)
-
-    def _wake(self) -> None:
-        changed, self._changed = self._changed, anyio.Event()
-        changed.set()

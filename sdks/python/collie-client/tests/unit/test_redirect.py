@@ -35,8 +35,9 @@ from goodfetch_collie_client.generated.errors import (
     RunMovedError,
 )
 from goodfetch_collie_client.generated.handles import AsyncPage
-from goodfetch_collie_client.generated.models import RunParams
+from goodfetch_collie_client.generated.models import PageId, RunParams
 from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
+from goodfetch_collie_client.raw_call import carried_id
 from websockets.frames import Frame, Opcode
 from websockets.http11 import Request
 from websockets.server import ServerProtocol
@@ -627,10 +628,10 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
 
                 assert len(seen_pages) == 2
                 assert all(isinstance(p, AsyncPage) for p in seen_pages)
-                assert [
-                    p._host.id.root  # pyright: ignore[reportPrivateUsage]
-                    for p in seen_pages
-                ] == ["page-from-a", "page-from-b"]
+                assert [carried_id(p) for p in seen_pages] == [
+                    PageId("page-from-a"),
+                    PageId("page-from-b"),
+                ]
                 assert target_subscribe_params[0] == {
                     "run_id": "run-sr-1",
                     "after": {"engine_instance": "eng-a", "position": 7},
@@ -651,9 +652,7 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
 
                 async def run_global_redirect() -> None:
                     with pytest.raises(RunMovedError) as exc_info:
-                        await connection.stream(
-                            "events.subscribe", {}, lambda _m, _p: None
-                        )
+                        await connection.stream_events({}, lambda _m, _p: None)
                     assert exc_info.value.details.get("owner") == "member-b"
 
                 cursor = len(primary.written)
@@ -679,8 +678,7 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
 
                 async def run_second_redirect() -> None:
                     with pytest.raises(RunMovedError) as exc_info:
-                        await connection.stream(
-                            "events.subscribe",
+                        await connection.stream_events(
                             {"run_id": "run-sr-1"},
                             lambda _m, _p: None,
                         )
@@ -708,8 +706,7 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
                 # 4) Invalid/refused StreamRedirect URL fails closed without dialing.
                 async def run_invalid_redirect_url() -> None:
                     with pytest.raises(RunMovedError) as exc_info:
-                        await connection.stream(
-                            "events.subscribe",
+                        await connection.stream_events(
                             {"run_id": "run-sr-1"},
                             lambda _m, _p: None,
                         )
@@ -783,8 +780,7 @@ async def test_stream_redirect_handshake_timeout_fails_closed() -> None:
 
                 async def run_sub() -> None:
                     with pytest.raises(DeadlineExceededError) as exc_info:
-                        await connection.stream(
-                            "events.subscribe",
+                        await connection.stream_events(
                             {"run_id": "run-timeout-1"},
                             lambda _m, _p: None,
                         )
@@ -882,8 +878,7 @@ async def test_redirected_events_reissues_on_primary_after_mid_stream_drop() -> 
                     sent_ready.set()
 
                 async def run_stream() -> None:
-                    await connection.stream(
-                        "events.subscribe",
+                    await connection.stream_events(
                         {"run_id": "run-reissue"},
                         on_notified,
                         sent=on_sent,
@@ -1034,8 +1029,7 @@ async def test_primary_relink_preserves_run_id_alongside_after() -> None:
 
         async def run_sub() -> None:
             with contextlib.suppress(CallCancelledError):
-                await connection.stream(
-                    "events.subscribe",
+                await connection.stream_events(
                     {"run_id": "run-relink-1"},
                     on_notified,
                     sent=on_sent,
@@ -1127,8 +1121,7 @@ async def test_connection_close_cancels_active_redirected_events_stream() -> Non
 
             async def run_redirected() -> None:
                 with pytest.raises(CallCancelledError) as exc_info:
-                    await connection.stream(
-                        "events.subscribe",
+                    await connection.stream_events(
                         {"run_id": "run-close-1"},
                         lambda _m, _p: None,
                     )
@@ -1330,8 +1323,7 @@ async def test_connection_close_cancels_in_flight_redirect_dial() -> None:
 
             async def run_sub() -> None:
                 with pytest.raises(CallCancelledError) as exc_info:
-                    await connection.stream(
-                        "events.subscribe",
+                    await connection.stream_events(
                         {"run_id": "run-close-dial"},
                         lambda _m, _p: None,
                     )

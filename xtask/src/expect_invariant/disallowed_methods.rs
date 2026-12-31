@@ -33,21 +33,14 @@ const SCAN_ROOTS: [&str; 2] = ["crates", "proving-ground"];
 ///
 /// Removing a waiver from one of these files requires removing its path here in
 /// the same change; adding a new file here is forbidden without explicit review.
-const ALLOWED_PROD_FILES: [&str; 15] = [
+const ALLOWED_PROD_FILES: [&str; 8] = [
     "crates/goodfetch-confinement/src/bin/goodfetch-confinement-probe.rs",
-    "crates/goodfetch-engine/src/attached/files.rs",
     "crates/goodfetch-engine/src/browser_cache/extract.rs",
     "crates/goodfetch-engine/src/browser_cache/store.rs",
-    "crates/goodfetch-engine/src/checkpoint.rs",
     "crates/goodfetch-engine/src/daemon/files.rs",
-    "crates/goodfetch-engine/src/governor/system/linux.rs",
-    "crates/goodfetch-engine/src/installed.rs",
     "crates/goodfetch-engine/src/plugin_bundle.rs",
     "crates/goodfetch-engine/src/plugin_setup.rs",
     "crates/goodfetch-engine/src/plugin_store.rs",
-    "crates/goodfetch-engine/src/run_files/carry.rs",
-    "crates/goodfetch-engine/src/secrets/secretfile.rs",
-    "crates/goodfetch-engine/src/upgrade.rs",
     "proving-ground/src/firefox_profile.rs",
 ];
 

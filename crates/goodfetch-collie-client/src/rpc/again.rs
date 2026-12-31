@@ -288,9 +288,12 @@ pub(super) async fn relink(
     calls: &mut Calls,
 ) -> Result<Input, Ended> {
     calls.hold();
-    let expiry = relinking
-        .within()
-        .map(|within| tokio::time::sleep(within).deadline());
+    let expiry = relinking.within().and_then(|within| {
+        goodfetch_rpc_client::deadline::resolve_expires_at(
+            goodfetch_rpc_client::deadline::now(),
+            within,
+        )
+    });
     let mut attempt = 0_u32;
     loop {
         let wait = tokio::time::sleep(relink::delay(attempt));

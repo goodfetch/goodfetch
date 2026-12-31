@@ -17,7 +17,6 @@
 use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::net_error::NetError;
-use goodfetch_engine::tls::CertificateInvalid;
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::page::{PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, WaitUntil};
 use tracing::Instrument as _;
@@ -26,9 +25,7 @@ use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::navigation::{Arrived, Ended};
 use crate::cdp::{CdpPage, Going};
 use crate::egress_relay::EgressRelay;
-use crate::errors::{
-    self, Call, interrupted, network_error, renderer_crashed, too_many_redirects, truncated,
-};
+use crate::errors::{Call, interrupted, renderer_crashed, too_many_redirects, truncated};
 use crate::page_owner::PageOwner;
 
 /// Where a navigation goes.
@@ -248,48 +245,9 @@ impl Navigating {
         }
     }
 
-    /// The error of a navigation to `url` that failed with the browser's
-    /// network error `error`, the Session's egress relay standing at
-    /// `mark` as it began: the relay's refusal, else the proxy's own
-    /// failure, else the site's, named as the browser names it when it
-    /// connects itself, since behind the relay it sees only the relay's
-    /// answer. A certificate the browser refused is `certificate_invalid`,
-    /// named by the relay's own look at it where it can.
+    /// Translates a navigation network failure for `url` at relay `mark`.
     async fn failed(&self, url: &str, error: &NetError, mark: Option<u64>) -> CallError {
-        let relayed = self
-            .page
-            .relay()
-            .and_then(|relay| relay.net_error(url, error, mark));
-        let error = relayed.as_ref().unwrap_or(error);
-        if let Some(refused) = self.refused_by_relay(mark, url) {
-            return refused;
-        }
-        if let Some(failure) = errors::certificate_failure(error) {
-            let examined = match self.page.relay() {
-                Some(relay) => relay.examine(url).await,
-                None => None,
-            };
-            let host = url::Url::parse(url)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .unwrap_or_default();
-            return examined
-                .unwrap_or(CertificateInvalid { host, failure })
-                .error();
-        }
-        self.page
-            .proxy()
-            .and_then(|proxy| proxy.failure(url, error))
-            .unwrap_or_else(|| network_error(url, error.name()))
-    }
-
-    /// The egress relay's refusal since `mark`, as it was when the navigation
-    /// to `url` began (`egress_refused`, `certificate_*`, or `navigation_failed`
-    /// carrying `net::ERR_INVALID_HTTP_RESPONSE` for a malformed response head
-    /// rejected before reaching Chromium): the browser reports that refusal
-    /// only as a network error.
-    fn refused_by_relay(&self, mark: Option<u64>, url: &str) -> Option<CallError> {
-        Some(self.page.relay()?.take_refusal(url, Some(mark?))?.error())
+        self.page.translate_network_failure(url, error, mark).await
     }
 }
 

@@ -13,8 +13,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use goodfetch_engine::dns::{HostMapping, ResolverConfiguration};
 use goodfetch_engine::egress::Policy;
 use goodfetch_fetch_tier::{
-    Hop, HttpProfile, LocalSource, Reqwest, Reuse, Transport, TransportConfig, TransportFailure,
-    Wreq,
+    Hop, HttpProfile, HyperTransport, LocalSource, Reuse, Transport, TransportConfig,
+    TransportFailure, Wreq,
 };
 use goodfetch_page::ProxyRoute;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -49,7 +49,7 @@ fn transport(
         ..crate::config(proving_ground, None, &[])
     };
     match stack {
-        Stack::Reqwest => Box::new(Reqwest::new(config).unwrap()),
+        Stack::Reqwest => Box::new(HyperTransport::new(config).unwrap()),
         Stack::Wreq => Box::new(Wreq::new(config, HttpProfile::default()).unwrap()),
     }
 }
@@ -325,7 +325,7 @@ fn a_replaying_transport_reaches_loopback_resolved_host_live_and_sends_no_dns_qu
         }),
         ..crate::config(&proving_ground, None, &[])
     };
-    let live_transport: Arc<dyn Transport> = Arc::new(Reqwest::new(config).unwrap());
+    let live_transport: Arc<dyn Transport> = Arc::new(HyperTransport::new(config).unwrap());
 
     let recordings = Recordings::default();
     let owner = TaskOwner::root(BlockingPolicy::Inline);

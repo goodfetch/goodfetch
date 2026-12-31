@@ -143,3 +143,18 @@ tokio_rustls = ["transport"]
 events = ["handles"]
 handles = []
 plugins = []
+
+# Blocking submodules stay acyclic: leaf facades depend only on the generated
+# blocking twins and shared blocking helpers.
+[submodules.blocking]
+effect = []
+identities = []
+key_value_store = ["twins"]
+locator = ["twins"]
+run = ["effect", "twins"]
+run_copies = []
+run_view = ["key_value_store", "run_copies"]
+schedules = ["twins"]
+selection = ["run_view", "twins"]
+start = ["twins"]
+twins = ["run_copies"]

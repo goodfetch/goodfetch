@@ -24,7 +24,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::dns::{HostMapping, ResolverSource};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::tls::{CertificateExceptions, Trust, read_certificates};
-use goodfetch_fetch_tier::{HttpProfile, Reqwest, Transport, TransportConfig, Wreq};
+use goodfetch_fetch_tier::{HttpProfile, HyperTransport, Transport, TransportConfig, Wreq};
 use goodfetch_page::ProxyRoute;
 use goodfetch_test_support::ProvingGround;
 use url::Url;
@@ -107,14 +107,14 @@ fn config(proving_ground: &ProvingGround, proxy: Option<Url>, trusted: &[&str]) 
 }
 
 /// reqwest, under [`config`].
-fn reqwest(proving_ground: &ProvingGround, proxy: Option<Url>) -> Reqwest {
-    Reqwest::new(config(proving_ground, proxy, &[])).unwrap()
+fn reqwest(proving_ground: &ProvingGround, proxy: Option<Url>) -> HyperTransport {
+    HyperTransport::new(config(proving_ground, proxy, &[])).unwrap()
 }
 
 /// `stack`'s transport under `config`.
 fn built(stack: Stack, config: TransportConfig) -> Box<dyn Transport> {
     match stack {
-        Stack::Reqwest => Box::new(Reqwest::new(config).unwrap()),
+        Stack::Reqwest => Box::new(HyperTransport::new(config).unwrap()),
         Stack::Wreq => Box::new(Wreq::new(config, HttpProfile::default()).unwrap()),
     }
 }

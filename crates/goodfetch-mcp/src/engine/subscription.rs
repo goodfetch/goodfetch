@@ -172,7 +172,16 @@ impl Actor {
             .initial_subscription_id
             .take()
             .unwrap_or_else(|| self.admission.alloc_id());
-        let parsed_run_id = run_id.and_then(|id| RunId::parse(id).ok());
+        let parsed_run_id = match run_id {
+            Some(id) => match RunId::parse(id) {
+                Ok(parsed) => Some(parsed),
+                Err(error) => {
+                    tracing::warn!(%error, run_id = id, "skipping events.subscribe for invalid run_id");
+                    return Ok(None);
+                }
+            },
+            None => None,
+        };
         let sub_params = serde_json::to_value(EventsSubscribeParams {
             after: None,
             system_info: false,

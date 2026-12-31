@@ -133,6 +133,22 @@ pub fn learn(
     pending: &mut dyn EndMerged,
     work: &CountedWork,
 ) -> rusqlite::Result<()> {
+    learn_with_cap(connection, page, pending, work, None)
+}
+
+/// As [`learn`], bounding per-rule stored merged URLs to `merged_kept` when
+/// set (`crawl.continuous.merged_kept`, ADR 0139).
+///
+/// # Errors
+///
+/// When the run file cannot be read or written.
+pub fn learn_with_cap(
+    connection: &Connection,
+    page: PageSeen<'_>,
+    pending: &mut dyn EndMerged,
+    work: &CountedWork,
+    merged_kept: Option<usize>,
+) -> rusqlite::Result<()> {
     if !is_evidence(page.method, page.body) {
         return Ok(());
     }
@@ -149,7 +165,7 @@ pub fn learn(
         },
         work,
     )?;
-    apply(connection, changes, pending, None)
+    apply(connection, changes, pending, merged_kept)
 }
 
 /// Learns from `redirect` in the run file `connection` holds, handing
@@ -165,6 +181,22 @@ pub fn learn_redirect(
     pending: &mut dyn EndMerged,
     work: &CountedWork,
 ) -> rusqlite::Result<()> {
+    learn_redirect_with_cap(connection, redirect, pending, work, None)
+}
+
+/// As [`learn_redirect`], bounding per-rule stored merged URLs to
+/// `merged_kept` when set (`crawl.continuous.merged_kept`, ADR 0139).
+///
+/// # Errors
+///
+/// When the run file cannot be read or written.
+pub fn learn_redirect_with_cap(
+    connection: &Connection,
+    redirect: Redirect<'_>,
+    pending: &mut dyn EndMerged,
+    work: &CountedWork,
+    merged_kept: Option<usize>,
+) -> rusqlite::Result<()> {
     if !is_evidence(redirect.method, redirect.body) {
         return Ok(());
     }
@@ -175,7 +207,12 @@ pub fn learn_redirect(
         &identity::keyed(redirect.to),
         work,
     )?;
-    apply(connection, change.into_iter().collect(), pending, None)
+    apply(
+        connection,
+        change.into_iter().collect(),
+        pending,
+        merged_kept,
+    )
 }
 
 /// Whether a request sent with `method` and `body` says anything of its

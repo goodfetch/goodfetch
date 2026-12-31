@@ -186,7 +186,7 @@ pub(crate) fn ws_scripted_daemon(
     let parsed: std::net::SocketAddr = reported.address.parse().unwrap();
     let ws_url = format!("ws://{}", reported.address);
     let endpoint = Endpoint::Exposed(ExposedDaemon {
-        host: parsed.ip().to_string(),
+        host: parsed.ip().into(),
         port: parsed.port(),
         authority: reported.address,
         tls: false,

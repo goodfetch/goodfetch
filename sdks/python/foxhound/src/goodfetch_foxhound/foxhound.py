@@ -19,13 +19,12 @@ import functools
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack, overload
 
-from goodfetch_collie_client._internal import (
+from goodfetch_collie_client._runtime import (
+    Connecting,
+    declared_handlers,
+    open_sync,
     register_async_model_crawl_run_opener,
     register_sync_model_crawl_run_opener,
-)
-from goodfetch_collie_client._lifecycle import Opening, open_sync
-from goodfetch_collie_client._sdk_handlers import (
-    declared_handlers,
     serve_async_handlers,
     serve_sync_handlers,
 )
@@ -97,7 +96,7 @@ from goodfetch_foxhound.read import async_read as _async_read
 
 if TYPE_CHECKING:
     import os
-    from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
     from datetime import timedelta
 
     from anyio.abc import ByteStream
@@ -227,7 +226,7 @@ class AsyncFoxhound(AsyncConnection):
         sinks: Mapping[str, AsyncSinkHandler] | None = None,
         resolve_secret: AsyncSecretResolver | None = None,
         **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
-    ) -> Connecting:
+    ) -> Connecting[AsyncFoxhound]:
         """Reaches Foxhound's engine and finishes `hello`, naming Foxhound.
 
         Await it, or open it with `async with`, which closes it. It takes
@@ -255,7 +254,7 @@ class AsyncFoxhound(AsyncConnection):
             serve_async_handlers(sdk_handlers, error_classes=_FOXHOUND.error_classes),
             _serve_async_foxhound_handlers(fetch_backends, sinks),
         )
-        return Connecting(
+        return _connecting(
             functools.partial(
                 open_engine,
                 _FOXHOUND,
@@ -568,39 +567,18 @@ class AsyncFoxhound(AsyncConnection):
         return await _async_compare_quality(self._connection, params)
 
 
-class Connecting:
-    """An `AsyncFoxhound` being opened: await it, or open it with `async with`."""
+def _connecting(
+    opening: Callable[[], Awaitable[ClientConnection]],
+    *,
+    fetch_backends: Mapping[str, AsyncFetchBackendHandler] | None = None,
+    sinks: Mapping[str, AsyncSinkHandler] | None = None,
+) -> Connecting[AsyncFoxhound]:
+    async def connect() -> AsyncFoxhound:
+        return AsyncFoxhound(
+            await opening(), fetch_backends=fetch_backends, sinks=sinks
+        )
 
-    def __init__(
-        self,
-        opening: Callable[[], Awaitable[ClientConnection]],
-        *,
-        fetch_backends: Mapping[str, AsyncFetchBackendHandler] | None = None,
-        sinks: Mapping[str, AsyncSinkHandler] | None = None,
-    ) -> None:
-        """Takes what opens the Connection, run once it is awaited or entered.
-
-        `fetch_backends` and `sinks` are the handlers the Connection registers.
-        """
-
-        async def connect() -> AsyncFoxhound:
-            return AsyncFoxhound(
-                await opening(), fetch_backends=fetch_backends, sinks=sinks
-            )
-
-        self._opening = Opening(connect)
-
-    def __await__(self) -> Generator[object, None, AsyncFoxhound]:
-        """Opens the Connection."""
-        return self._opening.__await__()
-
-    async def __aenter__(self) -> AsyncFoxhound:
-        """Opens the Connection for an `async with` block."""
-        return await self._opening.enter()
-
-    async def __aexit__(self, *_: object) -> None:
-        """Closes the Connection the block opened."""
-        await self._opening.close()
+    return Connecting(connect)
 
 
 class Foxhound(Connection):
@@ -1004,7 +982,7 @@ def async_connect_over(
     sinks: Mapping[str, AsyncSinkHandler] | None = None,
     resolve_secret: AsyncSecretResolver | None = None,
     **sdk_handlers: Unpack[AsyncSdkHandlerOptions],
-) -> Connecting:
+) -> Connecting[AsyncFoxhound]:
     """Opens an `AsyncFoxhound` over `transport`, with no process behind it.
 
     `max_listener_queue`, `settings`, `fetch_backends`, `sinks`,
@@ -1014,7 +992,7 @@ def async_connect_over(
         serve_async_handlers(sdk_handlers, error_classes=_FOXHOUND.error_classes),
         _serve_async_foxhound_handlers(fetch_backends, sinks),
     )
-    return Connecting(
+    return _connecting(
         functools.partial(
             open_over,
             _FOXHOUND,

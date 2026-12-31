@@ -941,7 +941,7 @@ async fn read_chromium_import_source(
 ) -> Result<ReadImportSource, CallError> {
     let outcome = crate::cdp::import::read_chromium_browser(
         request,
-        context.engine().tasks(),
+        context.engine().task_starter(),
         goodfetch_counted_work::CountedWork::default(),
         context.engine(),
     )

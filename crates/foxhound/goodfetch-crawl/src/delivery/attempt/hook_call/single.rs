@@ -1,6 +1,6 @@
 //! Single-attempt `crawl.run_hook` dispatch, deadline enforcement, and
-//! answer/ending/rewrite/header/Record classification sharing `hook_call`
-//! primitives (ADRs 0104 and 0105; Spec #5186, ticket #5194).
+//! answer/ending/rewrite/header/Record classification sharing `hooks` and
+//! `hook_call` primitives (ADRs 0104 and 0105; Spec #5186, ticket #5194).
 
 use std::collections::BTreeMap;
 
@@ -12,8 +12,8 @@ use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::LabelSettings;
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, PushedRecord};
 use goodfetch_protocol::foxhound::hook::{
-    CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookEnding, CrawlHookHandleParams,
-    CrawlHookHandled, CrawlHookStage,
+    CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandleParams, CrawlHookHandled,
+    CrawlHookStage,
 };
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::foxhound::run_handler::AttemptEndError;
@@ -21,29 +21,22 @@ use goodfetch_protocol::foxhound::run_hook::HookEnd;
 use goodfetch_protocol::hook::HOOK_FAILED;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
-use goodfetch_protocol::settings::{RunOrigin, TIMEOUT_HOOK};
 use serde_json::Map;
 
 use super::{
-    count_hook_wire_message, parse_rewritten_url, raised, unexpected_ending_failure,
-    validate_before_request_headers,
+    HookRpcError, StageEnding, classify_rpc_error, classify_stage_ending, count_hook_wire_message,
+    deadline_exceeded_failure, parse_rewritten_url, raised, validate_before_request_headers,
 };
 use crate::crawl_run::CrawlRun;
 
 /// Resolves the `timeout.hook` deadline for a single-attempt Hook call on
-/// `label`, preferring a Label override over the Run's setting.
+/// `label`, delegating to [`crate::hooks::deadline_for_label`].
 pub(in super::super) fn single_hook_deadline(
     label: &str,
     label_settings: &LabelSettings,
     resolved: &Resolved,
 ) -> Option<Deadline> {
-    if let Some((_, millis)) = label_settings
-        .hook_timeouts()
-        .find(|(name, _)| *name == label)
-    {
-        return Some(Deadline::set(&TIMEOUT_HOOK, millis, RunOrigin::Settings));
-    }
-    Deadline::of(resolved, &TIMEOUT_HOOK)
+    crate::hooks::deadline_for_label(label, label_settings.hook_timeouts(), resolved)
 }
 
 /// Raw dispatch outcome of a single-attempt `crawl_hook.handle` call.
@@ -108,12 +101,7 @@ pub(in super::super) async fn dispatch_single_hook<D: SingleAskDrain>(
                 Ok(answer) => SingleHookDispatch::Answered(answer),
                 Err(exceeded) => {
                     sent.cancel().await;
-                    SingleHookDispatch::TimedOut(AttemptEndError {
-                        code: exceeded.code().to_owned(),
-                        message: exceeded.message().to_owned(),
-                        retryable: exceeded.retryable(),
-                        details: exceeded.details().cloned().unwrap_or_default(),
-                    })
+                    SingleHookDispatch::TimedOut(deadline_exceeded_failure(&exceeded).into())
                 }
             }
         }
@@ -147,43 +135,19 @@ pub(in super::super) async fn classify_single_hook_answer(
     let label = ctx.crawl_request.label.as_str();
     let handled = match answer {
         Ok(handled) => handled,
-        Err(ClientRequestError::Failed {
-            code,
-            retryable,
-            message,
-            details,
-        }) => {
-            let failure = raised(
-                &ctx.hook_decl.stage,
-                (&ctx.hook_decl.name, label),
-                (code, retryable),
-                &message,
-                &details,
-            );
-            return Ok(HookEnd::Failed {
-                error: failure.into(),
-            });
-        }
-        Err(ClientRequestError::Malformed(message)) => {
-            let failure = raised(
-                &ctx.hook_decl.stage,
-                (&ctx.hook_decl.name, label),
-                (HOOK_FAILED.name.to_owned(), true),
-                &message,
-                &Map::new(),
-            );
-            return Ok(HookEnd::Failed {
-                error: failure.into(),
-            });
-        }
-        Err(other) => {
-            let failure = raised(
-                &ctx.hook_decl.stage,
-                (&ctx.hook_decl.name, label),
-                (HOOK_FAILED.name.to_owned(), false),
-                &other.to_string(),
-                &Map::new(),
-            );
+        Err(error) => {
+            let failure =
+                match classify_rpc_error(&ctx.hook_decl.stage, (&ctx.hook_decl.name, label), error)
+                {
+                    HookRpcError::Failed(failure) => failure,
+                    HookRpcError::Transport(other) => raised(
+                        &ctx.hook_decl.stage,
+                        (&ctx.hook_decl.name, label),
+                        (HOOK_FAILED.name.to_owned(), false),
+                        &other.to_string(),
+                        &Map::new(),
+                    ),
+                };
             return Ok(HookEnd::Failed {
                 error: failure.into(),
             });
@@ -191,40 +155,24 @@ pub(in super::super) async fn classify_single_hook_answer(
     };
 
     if let Some(ending) = handled.ending {
-        return Ok(classify_single_hook_ending(ctx.hook_decl, label, ending));
+        return Ok(match classify_stage_ending(ctx.hook_decl, label, ending) {
+            Ok(StageEnding::Skip { message }) => HookEnd::Skipped {
+                reason: SkipReason::Hook,
+                message: Some(message),
+            },
+            Ok(StageEnding::Block { cause, message }) => HookEnd::Blocked { cause, message },
+            Ok(StageEnding::Retry { message }) => HookEnd::RetryRequested {
+                message: Some(message),
+            },
+            Ok(StageEnding::Drop { reason }) => HookEnd::Dropped { reason },
+            Ok(StageEnding::Reject { reason }) => HookEnd::Rejected { reason },
+            Err(failure) => HookEnd::Failed {
+                error: (*failure).into(),
+            },
+        });
     }
 
     classify_single_hook_change(ctx, handled).await
-}
-
-fn classify_single_hook_ending(
-    hook_decl: &CrawlHookDeclaration,
-    label: &str,
-    ending: CrawlHookEnding,
-) -> HookEnd {
-    match (&hook_decl.stage, ending) {
-        (CrawlHookStage::BeforeRequest, CrawlHookEnding::Skip { message }) => HookEnd::Skipped {
-            reason: SkipReason::Hook,
-            message: Some(message),
-        },
-        (CrawlHookStage::AfterResponse, CrawlHookEnding::Block { cause, message }) => {
-            HookEnd::Blocked { cause, message }
-        }
-        (CrawlHookStage::AfterResponse, CrawlHookEnding::Retry { message }) => {
-            HookEnd::RetryRequested {
-                message: Some(message),
-            }
-        }
-        (CrawlHookStage::BeforeRecordCommit, CrawlHookEnding::Drop { reason }) => {
-            HookEnd::Dropped { reason }
-        }
-        (CrawlHookStage::BeforeRecordCommit, CrawlHookEnding::Reject { reason }) => {
-            HookEnd::Rejected { reason }
-        }
-        (_, other) => HookEnd::Failed {
-            error: unexpected_ending_failure(hook_decl, label, &other).into(),
-        },
-    }
 }
 
 async fn classify_single_hook_change(
@@ -247,24 +195,25 @@ async fn classify_single_hook_change(
             {
                 return Ok(early);
             }
+            let url = handled.url.clone();
             let mut plain = ctx.crawl_request.headers.clone();
             let mut secret = ctx.initial_secret_headers.clone();
-            if let Err(failure) = validate_before_request_headers(
+            let (headers, secret_headers) = match validate_before_request_headers(
                 ctx.hook_decl,
                 label,
-                handled.clone(),
+                handled,
                 &mut plain,
                 &mut secret,
             ) {
-                return Ok(HookEnd::Failed {
-                    error: (*failure).into(),
-                });
-            }
-            let headers = strip_protected_headers(handled.headers, ctx.initial_secret_headers);
-            let secret_headers =
-                strip_protected_headers(handled.secret_headers, ctx.initial_secret_headers);
+                Ok(deltas) => deltas,
+                Err(failure) => {
+                    return Ok(HookEnd::Failed {
+                        error: (*failure).into(),
+                    });
+                }
+            };
             Ok(HookEnd::Answered {
-                url: handled.url,
+                url,
                 headers,
                 secret_headers,
                 body: None,
@@ -318,21 +267,6 @@ async fn classify_single_hook_change(
             record: None,
         }),
     }
-}
-
-fn strip_protected_headers<V>(
-    returned: Option<BTreeMap<String, V>>,
-    protected: &BTreeMap<String, SecretHeader>,
-) -> Option<BTreeMap<String, V>> {
-    let mut map = returned?;
-    if !protected.is_empty() {
-        map.retain(|name, _| {
-            !protected
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
-        });
-    }
-    (!map.is_empty()).then_some(map)
 }
 
 async fn check_single_rewritten_url(

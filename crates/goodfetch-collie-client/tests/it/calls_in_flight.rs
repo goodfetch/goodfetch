@@ -1285,7 +1285,7 @@ impl Dial for RelinkDial {
 
 fn exposed_endpoint() -> Endpoint {
     Endpoint::Exposed(ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
         port: 7878,
         authority: "127.0.0.1:7878".to_owned(),
         tls: false,
@@ -2697,7 +2697,7 @@ fn empty_wheel_resets_past_delay_queue_horizon_and_across_relink_hold() {
     let network = Network::in_memory(MultiDial(incoming_tx));
     let past_horizon = Duration::from_millis((1_u64 << 36) + 60_000);
     let exposed = Endpoint::Exposed(ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
         port: 7878,
         authority: "127.0.0.1:7878".to_owned(),
         tls: false,

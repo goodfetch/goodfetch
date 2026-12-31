@@ -6,6 +6,11 @@
 //! this engine cannot read; installing one makes it a run file. Fuzz
 //! replay of the Checkpoint target's seeds and crashers (ADR 0067).
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "checkpoint tests inspect SQLite and filesystem fixtures directly"
+)]
+
 mod model;
 
 use std::path::Path;

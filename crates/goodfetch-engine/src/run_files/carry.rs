@@ -6,10 +6,6 @@
 //! folder, each checked against its SHA-256, then dropped from the run
 //! file, whose live copy never holds them. Its calls block: run them under
 //! the owner's blocking policy.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "its calls block under their caller's blocking policy, and the Run files store runs its SQLite statements once per Checkpoint pack/unpack on a short-lived connection (ADR 0138)"
-)]
 
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
@@ -44,6 +40,10 @@ pub(crate) enum CarryError {
 /// # Errors
 ///
 /// When a recorded file cannot be read or the chunks cannot be written.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs under caller's blocking policy; prepares one-shot Checkpoint pack statements on a short-lived connection (ADR 0138)"
+)]
 pub(crate) fn pack(copy: &Connection, folder: &Path) -> Result<(), CarryError> {
     if !has_table(copy, "run_files")? {
         return Ok(());
@@ -85,6 +85,10 @@ pub(crate) fn pack(copy: &Connection, folder: &Path) -> Result<(), CarryError> {
 /// `Damaged` when the chunks are not whole or do not hash to their name,
 /// and when a file cannot be written; no partial file is left under a
 /// kept file's name.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs under caller's blocking policy; prepares one-shot Checkpoint unpack statements on a short-lived connection (ADR 0138)"
+)]
 pub(crate) fn unpack(checkpoint: &Connection, folder: &Path) -> Result<(), CarryError> {
     if !has_table(checkpoint, "run_file_chunks")? {
         return Ok(());

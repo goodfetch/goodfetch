@@ -490,7 +490,10 @@ fn the_engines_tree_holds_a_child_it_started() {
         .spawn()
         .unwrap();
 
-    let tree = super::os_tree(std::process::id());
+    #[cfg(target_os = "macos")]
+    let tree = super::macos::tree(std::process::id());
+    #[cfg(windows)]
+    let tree = super::windows::tree(std::process::id());
     let footprint = super::footprint_of(child.id());
     child.kill().unwrap();
     child.wait().unwrap();

@@ -8,15 +8,13 @@
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { FileWriteFailedError, PathNotWritableError } from "@goodfetch/collie-client";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { ClientConnection, type Reached } from "../../collie-client/src/client-connection.ts";
-import { collieErrorClasses } from "../../collie-client/src/generated/errors.ts";
-import { collieOperationNames } from "../../collie-client/src/generated/operations.ts";
+import type { Reached } from "../../collie-client/src/client-connection.ts";
+import { playedEngine } from "../../collie-client/tests/helpers/played-engine.ts";
 import {
-  playedEngine,
-  type PlayedEngine,
-} from "../../collie-client/tests/helpers/played-engine.ts";
+  expectPostSwitchPermissionDenied,
+  openFoxhoundClient,
+} from "../tests/helpers/fake-engine.ts";
 import { makeStaticExport } from "./export.ts";
 
 let folder: string;
@@ -55,28 +53,6 @@ function encodeBundle(entries: readonly (readonly [string, Uint8Array])[]): Uint
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
 
-async function openFoxhound(engine: PlayedEngine, reached: Reached): Promise<ClientConnection> {
-  const opening = ClientConnection.open({
-    transport: engine.transport,
-    reached,
-    needs: "foxhound",
-    errorClasses: collieErrorClasses,
-    operationNames: collieOperationNames,
-  });
-  const hello = await engine.next();
-  engine.send({
-    jsonrpc: "2.0",
-    id: hello.id,
-    result: {
-      protocol_version: "0.1",
-      product: "foxhound",
-      product_version: "0.1.0",
-      engine_instance: "0123456789abcdef",
-    },
-  });
-  return opening;
-}
-
 describe("StaticExport.saveAs", () => {
   const localDaemon: Reached = {
     kind: "daemon",
@@ -91,7 +67,7 @@ describe("StaticExport.saveAs", () => {
 
   test("sends absolute path over Attached engine when engine switches directly", async () => {
     const engine = playedEngine();
-    const connection = await openFoxhound(engine, attached);
+    const connection = await openFoxhoundClient(engine, attached);
     const exported = makeStaticExport(connection, {
       exportId: "run-1:1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       runEpoch: 1,
@@ -141,7 +117,7 @@ describe("StaticExport.saveAs", () => {
 
   test("omits path over Daemon, unpacks streamed GFSE chunks, and switches atomically", async () => {
     const engine = playedEngine();
-    const connection = await openFoxhound(engine, localDaemon);
+    const connection = await openFoxhoundClient(engine, localDaemon);
     const exported = makeStaticExport(connection, {
       exportId: "run-2:1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       runEpoch: 1,
@@ -226,7 +202,7 @@ describe("StaticExport.saveAs", () => {
 
       try {
         const engine = playedEngine();
-        const connection = await openFoxhound(engine, localDaemon);
+        const connection = await openFoxhoundClient(engine, localDaemon);
         const exported = makeStaticExport(connection, {
           exportId: "run-3:1:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
           runEpoch: 1,
@@ -268,28 +244,7 @@ describe("StaticExport.saveAs", () => {
         } catch (error) {
           caught = error;
         }
-        expect(caught).toBeInstanceOf(FileWriteFailedError);
-        expect(caught).not.toBeInstanceOf(PathNotWritableError);
-        expect(caught).toMatchObject({
-          code: "file_write_failed",
-          retryable: false,
-          details: {
-            reason: "permission_denied",
-            os_code: "EACCES",
-            path: target,
-            side: "program",
-            replaced: true,
-            durability: "uncertain",
-          },
-          typedDetails: {
-            reason: "permission_denied",
-            osCode: "EACCES",
-            path: target,
-            side: "program",
-            replaced: true,
-            durability: "uncertain",
-          },
-        });
+        expectPostSwitchPermissionDenied(caught, target);
         expect(await readFile(join(target, "index.html"), "utf8")).toBe("<h1>New</h1>");
         await connection.close();
       } finally {

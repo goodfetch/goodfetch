@@ -313,25 +313,66 @@ impl RedirectOrchestrator {
         call_timeout: Option<Duration>,
         runtime: &Handle,
         tracker: &TaskTracker,
-        on_log: Option<fn(Option<Value>)>,
     ) -> Result<GreetedRedirect, ErrorObject> {
         let Some(advertise_url) = run_moved_advertise_url(&original) else {
             return Err(original);
         };
         let advertise_url = advertise_url.to_owned();
         match self
-            .open_greeted(
-                &advertise_url,
-                hello,
-                call_timeout,
-                runtime,
-                tracker,
-                on_log,
-            )
+            .open_greeted(&advertise_url, hello, call_timeout, runtime, tracker, None)
             .await
         {
             Ok(greeted) => Ok(greeted),
             Err(error) => Err(error.into_error_object(original)),
+        }
+    }
+}
+
+/// Outcome of inspecting a single newline-delimited JSON-RPC frame while
+/// waiting for the `hello` handshake response.
+#[derive(Debug)]
+pub enum HelloLine {
+    /// Target engine answered `hello` with a valid [`HelloResult`].
+    Greeted(HelloResult),
+    /// Target engine refused `hello` with a JSON-RPC [`ErrorObject`].
+    Refused(Box<ErrorObject>),
+    /// Target engine emitted a `$/log` notification before `hello` completed.
+    Log(Option<Value>),
+    /// Line was empty, a non-`hello` JSON-RPC frame, or non-JSON chatter.
+    Ignored,
+    /// `hello` response payload failed to deserialize into [`HelloResult`].
+    InvalidResult(String),
+}
+
+/// Classifies one line received while awaiting a `hello` reply matching
+/// `expected_id`, shared by both primary and redirected links.
+#[must_use]
+pub fn classify_hello_line(line: &str, expected_id: &RequestId) -> HelloLine {
+    if line.trim().is_empty() {
+        return HelloLine::Ignored;
+    }
+    match serde_json::from_str::<Message>(line) {
+        Ok(Message::Response(response)) if &response.id == expected_id => {
+            match serde_json::from_value::<HelloResult>(response.result) {
+                Ok(said) => HelloLine::Greeted(said),
+                Err(err) => HelloLine::InvalidResult(err.to_string()),
+            }
+        }
+        Ok(Message::Error(failure))
+            if failure.id.is_none() || failure.id.as_ref() == Some(expected_id) =>
+        {
+            HelloLine::Refused(Box::new(failure.error))
+        }
+        Ok(Message::Notification(notification)) if notification.method == LOG => {
+            HelloLine::Log(notification.params)
+        }
+        Ok(_) => {
+            tracing::debug!("ignoring non-hello message before hello completed");
+            HelloLine::Ignored
+        }
+        Err(error) => {
+            tracing::debug!(%error, "ignoring non-JSON line before hello completed");
+            HelloLine::Ignored
         }
     }
 }
@@ -366,35 +407,22 @@ async fn perform_hello(
         if read == 0 {
             return Err(RedirectError::Closed);
         }
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Message>(&line) {
-            Ok(Message::Response(response)) if response.id == expected_id => {
-                let said: HelloResult = serde_json::from_value(response.result)
-                    .map_err(|err| RedirectError::InvalidHello(err.to_string()))?;
+        match classify_hello_line(&line, &expected_id) {
+            HelloLine::Greeted(said) => {
                 return Ok(GreetedRedirect {
                     reader: Box::new(buf_reader),
                     writer,
                     hello: said,
                 });
             }
-            Ok(Message::Error(failure))
-                if failure.id.is_none() || failure.id.as_ref() == Some(&expected_id) =>
-            {
-                return Err(RedirectError::HelloRefused(Box::new(failure.error)));
-            }
-            Ok(Message::Notification(notification)) if notification.method == LOG => {
+            HelloLine::Refused(error) => return Err(RedirectError::HelloRefused(error)),
+            HelloLine::Log(params) => {
                 if let Some(relay) = on_log {
-                    relay(notification.params);
+                    relay(params);
                 }
             }
-            Ok(_) => {
-                tracing::debug!("ignoring non-hello message before redirect hello completed");
-            }
-            Err(error) => {
-                tracing::debug!(%error, "ignoring non-JSON line before redirect hello completed");
-            }
+            HelloLine::Ignored => {}
+            HelloLine::InvalidResult(err) => return Err(RedirectError::InvalidHello(err)),
         }
     }
 }
@@ -535,7 +563,6 @@ mod tests {
                     Some(Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 100)),
                     &tokio::runtime::Handle::current(),
                     &tracker,
-                    None,
                 )
                 .await
                 .expect("redirect hello succeeds");
@@ -682,7 +709,6 @@ mod tests {
                     None,
                     &tokio::runtime::Handle::current(),
                     &tracker,
-                    None,
                 )
                 .await
                 .unwrap_err();
@@ -698,7 +724,6 @@ mod tests {
                     None,
                     &tokio::runtime::Handle::current(),
                     &tracker,
-                    None,
                 )
                 .await
                 .unwrap_err();

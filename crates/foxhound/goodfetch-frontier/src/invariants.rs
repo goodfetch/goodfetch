@@ -28,9 +28,9 @@ use rusqlite::Connection;
 use url::{Position, Url};
 
 use crate::behind::{Behind, Lesson, Watches};
-use crate::bounds::{Bounds, CompiledBudget, SoFar, count_refused, keep_counts};
-use crate::identity::{self, Fixed, Hop, HopRequest, Identities, VisitedStore, keep_learned};
-use crate::learn::EndMerged;
+use crate::bounds::{Bounds, CompiledBudget, CountSource, SoFar, keep_counts};
+use crate::identity::{self, Fixed, Hop, HopRequest, Identities, Seen, VisitedStore, keep_learned};
+use crate::learn::{self, EndMerged, PageSeen, Redirect};
 use crate::rules;
 use crate::scope::{Asked, Narrowing, Scope, ScopeSeed, compile_link_pattern};
 use crate::staged::{Admitting, Staged};
@@ -42,6 +42,31 @@ pub(crate) struct BoundsCheck<'a> {
     pub(crate) depth: u64,
     pub(crate) budget_at: Option<usize>,
     pub(crate) shape: Option<&'a NotAddedReason>,
+}
+
+/// Pure admission verdict shared by live admission (`admit`) and read-only
+/// discovery mapping (`map`), produced before committing any SQLite side
+/// effects.
+pub(crate) enum Verdict<'a, 'b> {
+    /// Eligible for admission under the optional matched path budget.
+    Eligible {
+        budget: Option<&'b CompiledBudget>,
+        identities: Identities<'a>,
+    },
+    /// Rejected because no Scope seed reaches the URL.
+    OutOfScope,
+    /// Rejected because its plain or learned identity was already seen.
+    Duplicate {
+        identities: Identities<'a>,
+        seen: Seen,
+    },
+    /// Rejected by a learned rule (e.g. trap path or cursor pagination).
+    RuleRefused { reason: NotAddedReason, rule: i64 },
+    /// Rejected by a Run bound, path budget, or URL-shape cap.
+    BoundsRefused {
+        reason: NotAddedReason,
+        budget: Option<&'b CompiledBudget>,
+    },
 }
 
 /// What every admission of a Run measures a candidate against, built once.
@@ -165,6 +190,7 @@ impl Invariants {
             policy,
             crawl_request,
             hop,
+            self.bounds.learning,
         )
     }
 
@@ -180,7 +206,9 @@ impl Invariants {
         policy: &Policy,
         url: &Url,
     ) -> rusqlite::Result<Option<goodfetch_protocol::foxhound::outcomes::SkipReason>> {
-        VisitedStore::new(connection).rewrite(&self.scope, policy, url)
+        VisitedStore::new(connection)
+            .with_unwritten(self.unwritten())
+            .rewrite(&self.scope, policy, url)
     }
 
     /// The core statements this Run's invariants prepare once on each writer
@@ -268,97 +296,79 @@ impl Invariants {
         fixed.identities(connection, self.bounds.learning, holding.as_deref())
     }
 
-    /// Checks whether a learned rule refuses `fixed`'s keyed URL, recording the
-    /// merge against `url` when it does.
+    /// Evaluates Scope seeds, visited/learned identities, learned rule
+    /// refusals, and Bounds without writing any SQLite rows.
+    ///
+    /// Populates `holding` with the [`UnwrittenVisits`] lock after the Scope
+    /// seed check so callers that commit (`admit`) retain the lock through the
+    /// subsequent visit write (#2168). When `admitting` is `None` (read-only
+    /// `crawl.map`), live `learned_rules` are read directly from `connection`
+    /// so concurrent mutations take effect immediately.
     ///
     /// # Errors
     ///
-    /// When the run file cannot be read or written.
-    pub(crate) fn rule_refuses(
-        &self,
+    /// When the run file cannot be read.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared pure verdict core threading pre-measured inputs, optional staging, and caller-owned unwritten lock"
+    )]
+    pub(crate) fn evaluate_verdict<'a, 'b>(
+        &'b self,
         connection: &Connection,
-        fixed: &identity::Fixed,
-        url: &str,
-        holding: Option<&Holding<'_>>,
-    ) -> rusqlite::Result<Option<NotAddedReason>> {
-        let held = holding.and_then(Holding::rules);
-        let Some((reason, rule)) = fixed.rule_refusal(connection, self.bounds.learning, held)?
-        else {
-            return Ok(None);
+        url: &Url,
+        asked: Option<&Asked>,
+        fixed: &'a Fixed,
+        check: BoundsCheck<'_>,
+        admitting: Option<&mut Admitting>,
+        holding: &mut Option<Holding<'b>>,
+    ) -> rusqlite::Result<Verdict<'a, 'b>> {
+        if let Some(asked) = asked {
+            let staged = admitting.as_deref().and_then(Admitting::earlier);
+            if !self.reached(connection, url, asked, staged)? {
+                return Ok(Verdict::OutOfScope);
+            }
+        }
+        *holding = self.unwritten().map(UnwrittenVisits::lock);
+        let identities = match admitting.as_deref() {
+            Some(admitting) => {
+                self.key_identities(connection, fixed, admitting, holding.as_mut())?
+            }
+            None => fixed.identities(connection, self.bounds.learning, None)?,
         };
-        rules::merged(connection, rule, url, None, self.merged_kept())?;
-        Ok(Some(reason))
-    }
-
-    /// Read-only learned-rule refusal check against live `connection` state
-    /// (spec #4753, #4822): observes rule mutations immediately and writes
-    /// nothing to `learned_merges`.
-    pub(crate) fn rule_refuses_readonly(
-        &self,
-        connection: &Connection,
-        fixed: &identity::Fixed,
-    ) -> rusqlite::Result<Option<NotAddedReason>> {
-        Ok(fixed
-            .rule_refusal(connection, self.bounds.learning, None)?
-            .map(|(reason, _)| reason))
-    }
-
-    /// Read-only Bounds check against live `connection` and unwritten counts
-    /// (spec #4753, #4822): never writes refusal counts.
-    pub(crate) fn check_bounds_readonly(
-        &self,
-        connection: &Connection,
-        check: BoundsCheck<'_>,
-        holding: Option<&mut Holding<'_>>,
-    ) -> rusqlite::Result<Option<NotAddedReason>> {
+        let staged_visits = admitting.as_deref().and_then(Admitting::staged_visits);
+        let found = identity::seen(connection, &identities, staged_visits, holding.as_ref())?;
+        if !matches!(found, Seen::New) {
+            return Ok(Verdict::Duplicate {
+                identities,
+                seen: found,
+            });
+        }
+        let held_rules = admitting
+            .as_ref()
+            .and_then(|_| holding.as_ref().and_then(Holding::rules));
+        if let Some((reason, rule)) =
+            fixed.rule_refusal(connection, self.bounds.learning, held_rules)?
+        {
+            return Ok(Verdict::RuleRefused { reason, rule });
+        }
         let budget = check.budget_at.and_then(|at| self.budgets.get(at));
-        Ok(self
-            .bounds
-            .past_readonly(connection, check.depth, budget, holding)?
-            .or_else(|| check.shape.cloned()))
-    }
-
-    /// The Run's Bounds.
-    pub(crate) fn bounds(&self) -> &Bounds {
-        &self.bounds
-    }
-
-    /// Checks whether a candidate at `depth`, matching `budget_at`, with
-    /// pre-measured `shape` refusal is past the Run's Bounds, recording the
-    /// refusal count when refused and returning the matched [`PathBudget`]
-    /// when allowed.
-    ///
-    /// # Errors
-    ///
-    /// When the run file cannot be read or written.
-    pub(crate) fn check_bounds(
-        &self,
-        connection: &Connection,
-        check: BoundsCheck<'_>,
-        admitting: &mut Admitting,
-        holding: Option<&mut Holding<'_>>,
-    ) -> rusqlite::Result<Result<Option<&CompiledBudget>, NotAddedReason>> {
-        let BoundsCheck {
-            depth,
-            budget_at,
-            shape,
-        } = check;
-        let budget = budget_at.and_then(|at| self.budgets.get(at));
         let mut so_far = SoFar {
             connection,
-            holding,
-            admitting,
+            holding: holding.as_mut(),
+            source: match admitting {
+                Some(admitting) => CountSource::Admitting(admitting),
+                None => CountSource::ReadOnly,
+            },
             learning: self.bounds.learning,
         };
         if let Some(reason) = self
             .bounds
-            .past(depth, budget, &mut so_far)?
-            .or_else(|| shape.cloned())
+            .past(check.depth, budget, &mut so_far)?
+            .or_else(|| check.shape.cloned())
         {
-            count_refused(connection, &reason, budget)?;
-            return Ok(Err(reason));
+            return Ok(Verdict::BoundsRefused { reason, budget });
         }
-        Ok(Ok(budget))
+        Ok(Verdict::Eligible { budget, identities })
     }
 
     /// Has the Frontier's memory, when the Run holds the batches' visits, read
@@ -484,7 +494,7 @@ impl Invariants {
         let mut so_far = SoFar {
             connection,
             holding,
-            admitting,
+            source: CountSource::Admitting(admitting),
             learning: self.bounds.learning,
         };
         self.bounds.refuses(url, level, budget, &mut so_far)
@@ -575,6 +585,38 @@ impl Invariants {
         self.behind.get().map_or(Ok(()), |behind| {
             behind.teach(connection, pending, work, merged_kept)
         })
+    }
+
+    /// Learns synchronously from `page` while enforcing this Run's
+    /// `crawl.continuous.merged_kept` cap when set.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read or written.
+    pub fn learn(
+        &self,
+        connection: &Connection,
+        page: PageSeen<'_>,
+        pending: &mut dyn EndMerged,
+        work: &CountedWork,
+    ) -> rusqlite::Result<()> {
+        learn::learn_with_cap(connection, page, pending, work, self.merged_kept())
+    }
+
+    /// Learns synchronously from `redirect` while enforcing this Run's
+    /// `crawl.continuous.merged_kept` cap when set.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be read or written.
+    pub fn learn_redirect(
+        &self,
+        connection: &Connection,
+        redirect: Redirect<'_>,
+        pending: &mut dyn EndMerged,
+        work: &CountedWork,
+    ) -> rusqlite::Result<()> {
+        learn::learn_redirect_with_cap(connection, redirect, pending, work, self.merged_kept())
     }
 
     /// Sets the per-rule merged URL cap for a Continuous crawl
@@ -671,33 +713,6 @@ impl Invariants {
         self.unwritten().map_or(Ok(()), |unwritten| {
             unwritten.read(connection, self.scope.strategy().seed_keys())
         })
-    }
-
-    /// Inserts transferred `identities` (seen fingerprints from a Partition
-    /// handoff or `runs adopt`, ADR 0054) into both SQLite `visited` and the
-    /// Frontier's in-memory [`UnwrittenVisits`].
-    ///
-    /// # Errors
-    ///
-    /// When the run file cannot be written.
-    pub fn install_transferred_visits(
-        &self,
-        connection: &Connection,
-        identities: &[String],
-    ) -> rusqlite::Result<()> {
-        if identities.is_empty() {
-            return Ok(());
-        }
-        let mut stmt = connection.prepare_cached(
-            "INSERT OR IGNORE INTO visited (identity, crawl_request) VALUES (?1, 'handoff')",
-        )?;
-        for identity in identities {
-            stmt.execute([identity.as_str()])?;
-        }
-        if let Some(unwritten) = self.unwritten() {
-            unwritten.note_transferred_visits(identities);
-        }
-        Ok(())
     }
 
     /// Evicts deleted pending `identities` from the Frontier's in-memory

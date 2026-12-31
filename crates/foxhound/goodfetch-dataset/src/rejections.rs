@@ -63,6 +63,27 @@ pub(crate) struct Why {
     pub(crate) hook: Option<String>,
 }
 
+/// Returns the mutable [`DatasetRecords`] entry for `dataset`, inserting a
+/// zeroed entry at the end if `dataset` has not been counted yet.
+pub(crate) fn count_entry<'a>(
+    counted: &'a mut Vec<DatasetRecords>,
+    dataset: &str,
+) -> &'a mut DatasetRecords {
+    if let Some(index) = counted.iter().position(|entry| entry.dataset == dataset) {
+        return &mut counted[index];
+    }
+    counted.push(DatasetRecords {
+        dataset: dataset.to_owned(),
+        committed: 0,
+        dropped: 0,
+        rejected: 0,
+        dropped_by_reason: BTreeMap::new(),
+    });
+    counted
+        .last_mut()
+        .expect("invariant: entry was just pushed")
+}
+
 /// Writes `rejections`, which the attempt of the crawl request `work_item`
 /// staged, in `connection`'s transaction: each takes its Dataset's next
 /// number, its Record and why written with every value the Run resolved as
@@ -97,19 +118,7 @@ pub(crate) fn write(
             masks.json_text(rejection.data.raw(), Scope::Kept),
             masks.json(&why, Scope::Kept),
         ))?;
-        match counted
-            .iter_mut()
-            .find(|counted| counted.dataset == rejection.dataset)
-        {
-            Some(counted) => counted.rejected += 1,
-            None => counted.push(DatasetRecords {
-                dataset: rejection.dataset.clone(),
-                committed: 0,
-                dropped: 0,
-                rejected: 1,
-                dropped_by_reason: BTreeMap::new(),
-            }),
-        }
+        count_entry(counted, &rejection.dataset).rejected += 1;
     }
     Ok(())
 }

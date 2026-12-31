@@ -4,13 +4,7 @@
 //! engine this crate composes, in the program's own process (ADR 0087), or
 //! reaches a Daemon ([`crate::EngineChoice`]).
 
-use goodfetch_collie_client::{
-    Call, ClientConnection, Connection, Error, EventStream, HandlerlessStart, Identities, Query,
-    RawCall, RunView, Schedules, SecretRequest, Start,
-};
-use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
-use goodfetch_protocol::run::{CatalogTarget, RunId};
-use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
+use goodfetch_collie_client::{Error, RawCall};
 
 use crate::EngineInfo;
 use crate::linked::{Composed, ConnectOptions, ProductConnection};
@@ -198,119 +192,91 @@ impl Collie {
         self.linked.connection().raw_call(operation)
     }
 
+    // ADR 0099: `xtask sdk-exports` verifies manifest-listed methods via static
+    // AST inspection without expanding `macro_rules!`, so these five inherent
+    // forwarders remain explicit on both `Collie` and `Foxhound`.
+    // jscpd:ignore-start
     /// Leaving the scope or `close()` stops the Run with a Checkpoint.
     /// `finish()` ends it.
     ///
-    /// In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK
-    /// installs no signal handler, and a signal the program does not handle
-    /// ends it as a crash would (ADRs 0078, 0093).
+    /// In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK installs
+    /// no signal handler, and a signal the program does not handle ends it as a
+    /// crash would (ADRs 0078, 0093).
     ///
-    /// Starts a Run its program drives, and answers once it is started. A
-    /// Run ID names the Run for good, and a start under one acts on what
-    /// the Run index holds (ADR 0102): no such Run begins it, `new`; an
-    /// interrupted Run, stopped, failed, or running with no live writer,
-    /// resumes from its committed state at the next run epoch, `resumed`,
-    /// as `run.resume` does; a finished Run is answered as it ended with no
-    /// handler called, `ended`. A Run live with a writer, in this engine or
-    /// another, fails with `run_in_use`; a Run started with other inputs or
-    /// by another caller with `run_conflict` listing each difference; a Run
-    /// the Run index lists whose state is missing or unreadable with
-    /// `run_state_unavailable`, never starting afresh.
+    /// Starts a Run its program drives, and answers once it is started. A Run
+    /// ID names the Run for good, and a start under one acts on what the Run
+    /// index holds (ADR 0102): no such Run begins it, `new`; an interrupted
+    /// Run, stopped, failed, or running with no live writer, resumes from its
+    /// committed state at the next run epoch, `resumed`, as `run.resume` does;
+    /// a finished Run is answered as it ended with no handler called, `ended`.
+    /// A Run live with a writer, in this engine or another, fails with
+    /// `run_in_use`; a Run started with other inputs or by another caller with
+    /// `run_conflict` listing each difference; a Run the Run index lists whose
+    /// state is missing or unreadable with `run_state_unavailable`, never
+    /// starting afresh.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// The start of a Run the program drives (`run.start`), which awaiting
-    /// sends: a resume is logged at info and a start that found its Run
-    /// ended at warning, through `tracing`.
-    pub fn start(&self) -> Start {
+    /// sends: a resume is logged at info and a start that found its Run ended
+    /// at warning, through `tracing`.
+    pub fn start(&self) -> goodfetch_collie_client::Start {
         self.linked.connection().start()
     }
 
-    /// Starts a Recipe's run, a Run with no handler in the program, and
-    /// answers once it is started. Its Run ID works as `run.start`'s. With
-    /// `detached`, the Run outlives the program that started it: closing
-    /// its value frees only the value, `run.finish` waits for its end and
-    /// `run.stop` stops it.
+    /// Starts a Recipe's run, a Run with no handler in the program, and answers
+    /// once it is started. Its Run ID works as `run.start`'s. With `detached`,
+    /// the Run outlives the program that started it: closing its value frees
+    /// only the value, `run.finish` waits for its end and `run.stop` stops it.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// The start of a Recipe's run (`recipe.start`), which awaiting sends:
     /// `recipe` is an installed Recipe's name or the path to its manifest.
-    pub fn start_recipe(&self, recipe: &str) -> HandlerlessStart {
+    pub fn start_recipe(&self, recipe: &str) -> goodfetch_collie_client::HandlerlessStart {
         self.linked.connection().start_recipe(recipe)
     }
 
     /// Starts a code-free catalog run, a Run with no handler in the program
-    /// whose verbs come from the catalog (ADR 0036): an Extraction of a
-    /// page by a schema, `extract`, an Agent task, `agent`, or a Plan
-    /// replayed with no model call, `plan_replay`; and answers once it is
-    /// started. Its Run ID works as `run.start`'s. With `detached`, the Run
-    /// outlives the program that started it: closing its value frees only
-    /// the value, `run.finish` waits for its end and `run.stop` stops it.
+    /// whose verbs come from the catalog (ADR 0036): an Extraction of a page by
+    /// a schema, `extract`, an Agent task, `agent`, or a Plan replayed with no
+    /// model call, `plan_replay`; and answers once it is started. Its Run ID
+    /// works as `run.start`'s. With `detached`, the Run outlives the program
+    /// that started it: closing its value frees only the value, `run.finish`
+    /// waits for its end and `run.stop` stops it.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
-    /// The start of a code-free catalog run of `target`
-    /// (`catalog_run.start`), which awaiting sends.
-    pub fn start_catalog_run(&self, target: CatalogTarget) -> HandlerlessStart {
+    /// The start of a code-free catalog run of `target` (`catalog_run.start`),
+    /// which awaiting sends.
+    pub fn start_catalog_run(
+        &self,
+        target: goodfetch_protocol::run::CatalogTarget,
+    ) -> goodfetch_collie_client::HandlerlessStart {
         self.linked.connection().start_catalog_run(target)
     }
 
-    /// Opens a view of the Run `run_id` names, one another program started
-    /// such as a detached Run, with no round trip (ADR 0102). The view takes
-    /// no writer role, and closing it frees only the view.
-    ///
-    /// # Errors
-    ///
-    /// `closed` once the connection is closed.
-    pub fn open_run(&self, run_id: &RunId) -> Result<RunView, Error> {
-        self.linked.connection().open_run(run_id)
-    }
-
-    /// The connection's Schedules, reached without I/O (spec 589): each
-    /// call acts on the Schedule store of the engine's major.
-    #[must_use]
-    pub fn schedules(&self) -> Schedules {
-        self.linked.connection().schedules()
-    }
-
-    /// The connection's Saved identities, reached without I/O (ADRs 0035, 0099):
-    /// each call acts on this Product major's encrypted Saved identity store.
-    #[must_use]
-    pub fn identities(&self) -> Identities {
-        self.linked.connection().identities()
-    }
-
-    /// The engine's `secrets.resolve` requests for `caller:<name>` Secret
-    /// references opened by Runs on this connection (ADRs 0092 and 0104).
-    ///
-    /// # Errors
-    ///
-    /// `setting_invalid` when [`ConnectOptions::resolve_secret`] was not
-    /// declared or when another `secret_requests()` stream is already active,
-    /// and `closed` once the connection is closed.
-    pub fn secret_requests(&self) -> Result<EventStream<SecretRequest>, Error> {
-        self.linked.connection().secret_requests()
-    }
-
     /// Shows each setting's effective value, the layer that set it and the
-    /// layer that locked it, from the built-in defaults, the Operator
-    /// policy, user configuration, the project configuration given and the
-    /// run layer: the Connection's own settings with the run values given
-    /// over them, a live Run's as it opened when `run_id` names one, or an
-    /// open Session's over its Run's and Connection's when `session_id`
-    /// names one; and lists the keys only the other Product honours as that
-    /// Product's.
+    /// layer that locked it, from the built-in defaults, the Operator policy,
+    /// user configuration, the project configuration given and the run layer:
+    /// the Connection's own settings with the run values given over them, a
+    /// live Run's as it opened when `run_id` names one, or an open Session's
+    /// over its Run's and Connection's when `session_id` names one; and lists
+    /// the keys only the other Product honours as that Product's.
     ///
-    /// What the connection runs with (ADR 0083), as `config explain`
-    /// shows it (`config.explain`), which awaiting asks: each setting, or
-    /// those `.keys(…)` names, with the origin that set it, the
-    /// connection's own settings ([`ConnectOptions::settings`]), which each
-    /// Run it starts inherits. A Run's own
-    /// explanation is
-    /// [`Run::explain_settings`](crate::Run::explain_settings). Once the connection is
-    /// closed it fails with `closed`.
-    pub fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
+    /// What the connection runs with (ADR 0083), as `config explain` shows it
+    /// (`config.explain`), which awaiting asks: each setting, or those
+    /// `.keys(…)` names, with the origin that set it, the connection's own
+    /// settings ([`ConnectOptions::settings`]), which each Run it starts
+    /// inherits. A Run's own explanation is
+    /// [`Run::explain_settings`](crate::Run::explain_settings). Once the
+    /// connection is closed it fails with `closed`.
+    pub fn explain_settings(
+        &self,
+    ) -> goodfetch_collie_client::Query<
+        goodfetch_protocol::settings::SettingsExplanation,
+        goodfetch_protocol::settings::ConfigExplainParams,
+    > {
         self.linked.connection().explain_settings()
     }
 
@@ -319,9 +285,13 @@ impl Collie {
     /// Run, or persistence.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
+    pub fn convert(
+        &self,
+        params: &goodfetch_protocol::convert::ConvertParams,
+    ) -> goodfetch_collie_client::Call<goodfetch_protocol::convert::ConvertResult> {
         self.linked.connection().convert(params)
     }
+    // jscpd:ignore-end
 
     /// Closes the connection for every clone: first every Run it started
     /// that still runs, then the linked engine, which checkpoints and stops;
@@ -344,60 +314,8 @@ impl Collie {
     }
 }
 
+crate::__impl_product_connection_methods!(Collie);
 goodfetch_collie_client::impl_collie_plugin_streams!(Collie);
-
-/// The Connection both Products' connections implement (ADRs 0095 and
-/// 0099), so a helper taking `&impl Connection` takes a `Collie`; its
-/// members are the inherent ones above.
-impl Connection for Collie {
-    fn start(&self) -> Start {
-        Collie::start(self)
-    }
-
-    fn start_recipe(&self, recipe: &str) -> HandlerlessStart {
-        Collie::start_recipe(self, recipe)
-    }
-
-    fn start_catalog_run(&self, target: CatalogTarget) -> HandlerlessStart {
-        Collie::start_catalog_run(self, target)
-    }
-
-    fn open_run(&self, run_id: &RunId) -> Result<RunView, Error> {
-        Collie::open_run(self, run_id)
-    }
-
-    fn schedules(&self) -> Schedules {
-        Collie::schedules(self)
-    }
-
-    fn identities(&self) -> Identities {
-        Collie::identities(self)
-    }
-
-    fn call(&self, operation: &str) -> RawCall {
-        Collie::call(self, operation)
-    }
-
-    fn explain_settings(&self) -> Query<SettingsExplanation, ConfigExplainParams> {
-        Collie::explain_settings(self)
-    }
-
-    fn convert(&self, params: &ConvertParams) -> Call<ConvertResult> {
-        Collie::convert(self, params)
-    }
-
-    async fn close(&self) -> Result<(), Error> {
-        Collie::close(self).await
-    }
-}
-
-/// The client crate's connection, the way down to its typed `call` of a
-/// runtime method, which the raw `call` (ADR 0099) does not type.
-impl AsRef<ClientConnection> for Collie {
-    fn as_ref(&self) -> &ClientConnection {
-        self.linked.connection()
-    }
-}
 
 /// C-SEND-SYNC: a connection's handles move between threads, are shared
 /// between them and outlive the borrow that made them (ADR 0081).

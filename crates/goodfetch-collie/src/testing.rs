@@ -17,12 +17,13 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use goodfetch_collie_client::Error;
 use goodfetch_collie_client::testing::TestEngineParts;
 pub use goodfetch_collie_client::testing::{FakeError, ReconciliationAnswer, TestEngineOptions};
+use goodfetch_collie_client::{ClientConnection, Error};
 use goodfetch_engine::browser_cache::CacheLocation;
 use goodfetch_engine::effect::{Reconciliation, reconcile_run_file};
 use goodfetch_engine::home::Home;
@@ -38,6 +39,92 @@ use tempfile::TempDir;
 use crate::collie::Collie;
 use crate::linked::{self, ConnectOptions, EnvironmentSource};
 
+/// Shared temporary-home lifecycle and Effect-reconciliation core backing
+/// both Collie's and Foxhound's `TestEngine` facades (ADRs 0087 and 0105).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TestEngineCore<C> {
+    connection: C,
+    home: TempDir,
+}
+
+impl<C: AsRef<ClientConnection>> TestEngineCore<C> {
+    /// Creates an isolated temporary Goodfetch home, connects via `connect`,
+    /// and enables empty-replay-by-default on the opened connection.
+    ///
+    /// # Errors
+    ///
+    /// `engine_exited` when the temporary Goodfetch home cannot be created,
+    /// or whatever `connect` returns.
+    pub async fn start_with<F, Fut>(
+        options: TestEngineOptions,
+        engine_path_variable: &str,
+        connect: F,
+    ) -> Result<Self, Error>
+    where
+        F: FnOnce(ConnectOptions) -> Fut,
+        Fut: Future<Output = Result<C, Error>>,
+    {
+        let home = tempfile::Builder::new()
+            .prefix("goodfetch-test-engine-")
+            .tempdir()
+            .map_err(Error::engine_failed)?;
+        let connection = connect(connect_options(
+            options.into_parts(),
+            home.path(),
+            engine_path_variable,
+        ))
+        .await?;
+        connection.as_ref().enable_empty_replay_by_default();
+        Ok(Self { connection, home })
+    }
+
+    /// The connection to the test engine.
+    #[must_use]
+    pub const fn connection(&self) -> &C {
+        &self.connection
+    }
+
+    /// Reconciles an uncertain Effect directly in the temporary home's Run
+    /// file on the connection's blocking pool (ADRs 0029 and 0106).
+    ///
+    /// # Errors
+    ///
+    /// As [`reconcile_file`].
+    pub async fn reconcile(
+        &self,
+        version: &ProductVersion,
+        run_id: &RunId,
+        key: &str,
+        answer: ReconciliationAnswer,
+    ) -> Result<(), Error> {
+        let home = self.home.path().to_path_buf();
+        let version = version.clone();
+        let run_id = run_id.clone();
+        let key = key.to_owned();
+        self.connection
+            .as_ref()
+            .run_blocking_in_test(move || reconcile_file(&home, &version, &run_id, &key, answer))
+            .await
+    }
+
+    /// Closes the connection via `close`, then removes the temporary Goodfetch
+    /// home even if `close` fails.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `close` returns.
+    pub async fn close_with<F, Fut>(self, close: F) -> Result<(), Error>
+    where
+        F: FnOnce(C) -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
+        let closed = close(self.connection).await;
+        drop(self.home);
+        closed
+    }
+}
+
 /// A real Collie engine for a test, linked in its process: in a temporary
 /// Goodfetch home, removed when it closes or drops, with a cleared
 /// environment, `egress.offline` on, short durations and no project file
@@ -48,8 +135,7 @@ use crate::linked::{self, ConnectOptions, EnvironmentSource};
 /// `goodfetch-collie browser install`.
 #[derive(Debug)]
 pub struct TestEngine {
-    connection: Collie,
-    home: TempDir,
+    core: TestEngineCore<Collie>,
 }
 
 impl TestEngine {
@@ -61,25 +147,17 @@ impl TestEngine {
     /// and what [`Collie::connect`] fails with, such as `setting_invalid`
     /// for a project file that is not there.
     pub async fn start(options: TestEngineOptions) -> Result<Self, Error> {
-        let home = tempfile::Builder::new()
-            .prefix("goodfetch-test-engine-")
-            .tempdir()
-            .map_err(Error::engine_failed)?;
-        let connection = Collie::connect(connect_options(
-            options.into_parts(),
-            home.path(),
-            COLLIE_ENGINE_PATH_VARIABLE,
-        ))
-        .await?;
-        connection.as_ref().enable_empty_replay_by_default();
-        Ok(Self { connection, home })
+        let core =
+            TestEngineCore::start_with(options, COLLIE_ENGINE_PATH_VARIABLE, Collie::connect)
+                .await?;
+        Ok(Self { core })
     }
 
     /// The connection to the engine, on which the code under test runs
     /// unchanged.
     #[must_use]
     pub fn connection(&self) -> &Collie {
-        &self.connection
+        self.core.connection()
     }
 
     /// Stands for a person's answer (`happened` or `did_not_happen`) about an
@@ -102,13 +180,8 @@ impl TestEngine {
         key: &str,
         answer: ReconciliationAnswer,
     ) -> Result<(), Error> {
-        let home = self.home.path().to_path_buf();
-        let version = self.connection.engine().version.clone();
-        let run_id = run_id.clone();
-        let key = key.to_owned();
-        self.connection
-            .as_ref()
-            .run_blocking_in_test(move || reconcile_file(&home, &version, &run_id, &key, answer))
+        self.core
+            .reconcile(&self.connection().engine().version, run_id, key, answer)
             .await
     }
 
@@ -118,9 +191,9 @@ impl TestEngine {
     ///
     /// What [`Collie::close`] fails with; the home is removed even then.
     pub async fn close(self) -> Result<(), Error> {
-        let closed = self.connection.close().await;
-        drop(self.home);
-        closed
+        self.core
+            .close_with(|connection| async move { connection.close().await })
+            .await
     }
 }
 

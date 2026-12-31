@@ -608,25 +608,74 @@ pub enum Resource {
     Storage,
 }
 
-/// A Limit flagged *must understand* that a Run's engine cannot evaluate,
-/// as the Run stopped for it names it (ADR 0041): its scope, Usage kind,
-/// currency and period as the ledger holds them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct NotUnderstoodLimit {
-    /// The Limit's scope.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub scope: LimitScope,
-    /// The Usage kind it caps.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub usage_kind: String,
-    /// The currency it caps a price in, for a price Limit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub currency: Option<String>,
-    /// Its period; none for a Limit that never starts again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub period: Option<Period>,
+/// Declares a flat Limit descriptor struct sharing `scope`, `usage_kind`,
+/// `currency`, `period`, and optional `resets_at` wire fields across `run`,
+/// `run::report`, and `usage` while keeping Rust layouts and JSON Schema
+/// byte-identical (ADR 0041).
+macro_rules! limit_descriptor_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            scope_doc = $scope_doc:literal,
+            usage_kind_doc = $usage_kind_doc:literal,
+            currency_doc = $currency_doc:literal,
+            period_doc = $period_doc:literal,
+            $(
+                resets_at_doc = $resets_at_doc:literal,
+            )?
+            $(
+                $(#[$tail_meta:meta])*
+                pub $tail_field:ident: $tail_ty:ty,
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub struct $name {
+            #[doc = $scope_doc]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub scope: LimitScope,
+            #[doc = $usage_kind_doc]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub usage_kind: String,
+            #[doc = $currency_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub currency: Option<String>,
+            #[doc = $period_doc]
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[schemars(extend("arrived_in" = "0.1"))]
+            pub period: Option<Period>,
+            $(
+                #[doc = $resets_at_doc]
+                #[serde(
+                    with = "crate::point_in_time::nullable",
+                    default,
+                    skip_serializing_if = "Option::is_none"
+                )]
+                #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
+                pub resets_at: Option<SystemTime>,
+            )?
+            $(
+                $(#[$tail_meta])*
+                pub $tail_field: $tail_ty,
+            )*
+        }
+    };
+}
+
+pub(crate) use limit_descriptor_struct;
+
+limit_descriptor_struct! {
+    /// A Limit flagged *must understand* that a Run's engine cannot evaluate,
+    /// as the Run stopped for it names it (ADR 0041): its scope, Usage kind,
+    /// currency and period as the ledger holds them.
+    pub struct NotUnderstoodLimit {
+        scope_doc = "The Limit's scope.",
+        usage_kind_doc = "The Usage kind it caps.",
+        currency_doc = "The currency it caps a price in, for a price Limit.",
+        period_doc = "Its period; none for a Limit that never starts again.",
+    }
 }
 
 /// What a Limit is on: a scope kind, a value of a type both Products share
@@ -681,32 +730,16 @@ pub struct Period {
     pub time_zone: String,
 }
 
-/// The Limit a Run cannot take more of: what `limit_reached` details, and
-/// what a Run stopped for it names (ADR 0041).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReachedLimit {
-    /// The Limit's scope.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub scope: LimitScope,
-    /// The Usage kind it caps.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub usage_kind: String,
-    /// The currency it caps a price in, for a price Limit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub currency: Option<String>,
-    /// Its period; none for a Limit that never starts again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub period: Option<Period>,
-    /// When its period starts again; none for a Limit without one.
-    #[serde(
-        with = "crate::point_in_time::nullable",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
-    pub resets_at: Option<SystemTime>,
+limit_descriptor_struct! {
+    /// The Limit a Run cannot take more of: what `limit_reached` details, and
+    /// what a Run stopped for it names (ADR 0041).
+    pub struct ReachedLimit {
+        scope_doc = "The Limit's scope.",
+        usage_kind_doc = "The Usage kind it caps.",
+        currency_doc = "The currency it caps a price in, for a price Limit.",
+        period_doc = "Its period; none for a Limit that never starts again.",
+        resets_at_doc = "When its period starts again; none for a Limit without one.",
+    }
 }
 
 /// What kind of Run it is: a Collie Run its program drives, or a crawl

@@ -9,15 +9,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use goodfetch_collie_client::ConnectTimeout;
+pub(super) use goodfetch_collie_client::redirect::run_moved_advertise_url;
+use goodfetch_collie_client::redirect::{
+    HELLO_ID, now, resolve_expires_at, stream_redirect_error_object,
+};
 use goodfetch_collie_client::transport::{AdvertiseDialError, open_advertise_websocket};
 use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::{
     DEADLINE_EXCEEDED, DeadlineExceededDetails, HELLO, HelloParams, WaitedFor,
 };
-use goodfetch_protocol::group::RUN_MOVED;
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::settings::{RunOrigin, SettingLimit, SettingsLayer};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::super::link::{Interrupts, Link, Opening, connection_lost_at, unreachable};
 use super::Answer;
@@ -31,25 +34,8 @@ pub(super) struct DaemonRedirectConfig {
     pub(super) hello: HelloParams,
 }
 
-/// Request ID used for `hello` on a temporary redirected WebSocket.
-const REDIRECT_HELLO_ID: i64 = 1;
-
 /// First call ID used on a temporary redirected WebSocket (after `hello`).
-pub(super) const REDIRECT_CALL_ID: i64 = 2;
-
-/// Extracts a non-empty `advertise_url` from a `run_moved` [`ErrorObject`].
-pub(super) fn run_moved_advertise_url(error: &ErrorObject) -> Option<&str> {
-    if error.data.code != RUN_MOVED.name {
-        return None;
-    }
-    error
-        .data
-        .details
-        .get("advertise_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-}
+pub(super) const REDIRECT_CALL_ID: i64 = HELLO_ID + 1;
 
 /// Builds a canonical `run_moved` [`ErrorObject`] for a `StreamRedirect` that
 /// cannot be followed (global subscription, invalid URL, or second hop).
@@ -59,17 +45,7 @@ pub(super) fn stream_redirect_error(
     url: &str,
     message: String,
 ) -> ErrorObject {
-    let mut details = Map::new();
-    if let Some(run_id) = run_id {
-        details.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
-    }
-    if !owner.is_empty() {
-        details.insert("owner".to_owned(), Value::String(owner.to_owned()));
-    }
-    if !url.is_empty() {
-        details.insert("advertise_url".to_owned(), Value::String(url.to_owned()));
-    }
-    CallError::new(&RUN_MOVED, message, &Value::Object(details)).to_error_object()
+    stream_redirect_error_object(run_id, owner, url, message)
 }
 
 /// Which timeout bound governs a redirected handshake: `timeout.connect` or a
@@ -139,6 +115,10 @@ fn handshake_budget(
     }
 }
 
+fn bounded_deadline(budget: Duration) -> Option<(Duration, tokio::time::Instant)> {
+    resolve_expires_at(now(), budget).map(|at| (budget, at))
+}
+
 /// Opens a temporary WebSocket to `advertise_url`, wraps it in [`Link`]
 /// reusing `interrupts`, and completes `hello` within the clamped handshake
 /// budget. On failure, returns the terminal [`Answer`] alongside `interrupts`
@@ -151,7 +131,7 @@ pub(super) async fn open_redirected_link(
     call_params: &Value,
 ) -> Result<Link, Box<(Answer, Interrupts)>> {
     let (budget, limit) = handshake_budget(cfg.connect_timeout, call_params);
-    let deadline = budget.map(|dur| (dur, tokio::time::sleep(dur).deadline()));
+    let deadline = budget.and_then(bounded_deadline);
 
     let dial = async {
         open_advertise_websocket(advertise_url, cfg.ca_file.clone())
@@ -193,7 +173,7 @@ pub(super) async fn open_redirected_link(
     let mut link = Link::from_halves(Box::new(read), Box::new(writer), interrupts);
     let greeted = if let Some((dur, at)) = deadline {
         let Ok(outcome) =
-            tokio::time::timeout_at(at, link.hello_with_id(REDIRECT_HELLO_ID, &cfg.hello)).await
+            tokio::time::timeout_at(at, link.hello_with_id(HELLO_ID, &cfg.hello)).await
         else {
             link.close().await;
             return Err(Box::new((
@@ -203,7 +183,7 @@ pub(super) async fn open_redirected_link(
         };
         outcome
     } else {
-        link.hello_with_id(REDIRECT_HELLO_ID, &cfg.hello).await
+        link.hello_with_id(HELLO_ID, &cfg.hello).await
     };
 
     match greeted {

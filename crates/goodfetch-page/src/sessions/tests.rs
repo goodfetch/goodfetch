@@ -57,7 +57,7 @@ use goodfetch_test_support::{
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::life::{Ending, PageLife};
 use super::opening::settings::set_outside_code;
@@ -618,7 +618,7 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
         .unwrap();
     let panicked = async {
         open.seat.open().await?;
-        let browser = open.seat.browser(1).unwrap();
+        let browser = crate::pool::tests::browser_of(&open.seat, 1).unwrap();
         browser
             .tasks()
             .spawn(async { panic!("a bug in a task of the browser's owner") });
@@ -1947,29 +1947,18 @@ async fn verify_post_timeout_retry(
             .await;
     }
     let closed_before_teardown = closed_targets_rx.borrow().clone();
-    let (hidden_after_timeout, attaching_after_timeout) = sessions
-        .index
-        .session(session)
-        .and_then(|open| open.seat.browser(1))
-        .map_or((0, 0), |b| (b.hidden_count(), b.attaching_count()));
     let retry = open_page_once(sessions, session, scenario.kind, context).await;
     let retry_ok = retry.is_ok();
     if let Err(error) = retry {
         extra.insert("retry_error".to_owned(), json!(error.code()));
     }
+    let pages_after_retry = sessions.pages(session, context).await.unwrap().pages.len();
     extra.insert("pages_after_timeout".to_owned(), json!(pages_after_timeout));
     extra.insert(
         "closed_before_teardown".to_owned(),
         json!(closed_before_teardown),
     );
-    extra.insert(
-        "hidden_after_timeout".to_owned(),
-        json!(hidden_after_timeout),
-    );
-    extra.insert(
-        "attaching_after_timeout".to_owned(),
-        json!(attaching_after_timeout),
-    );
+    extra.insert("pages_after_retry".to_owned(), json!(pages_after_retry));
     extra.insert("retry_ok".to_owned(), json!(retry_ok));
 }
 
@@ -2128,8 +2117,11 @@ fn page_opening_is_bounded_by_timeout_navigation(#[case] engine_page: bool) {
             .is_some_and(|a| !a.is_empty()),
         "{reply}"
     );
-    assert_eq!(r["hidden_after_timeout"], json!(0), "{reply}");
-    assert_eq!(r["attaching_after_timeout"], json!(0), "{reply}");
+    assert_eq!(
+        r["pages_after_retry"],
+        json!(usize::from(!engine_page)),
+        "{reply}"
+    );
     assert_eq!(r["retry_ok"], json!(true), "{reply}");
 }
 
@@ -2203,8 +2195,7 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
             .is_some_and(|a| !a.is_empty()),
         "{reply}"
     );
-    assert_eq!(r["hidden_after_timeout"], json!(0), "{reply}");
-    assert_eq!(r["attaching_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["pages_after_retry"], json!(1), "{reply}");
     assert_eq!(r["retry_ok"], json!(true), "{reply}");
 }
 
@@ -2301,8 +2292,7 @@ fn page_opening_timeout_in_seating_cancels_keep_place() {
     );
     assert_eq!(r["pages_after_timeout"], json!(0), "{reply}");
     assert_eq!(r["closed_before_teardown"], json!([]), "{reply}");
-    assert_eq!(r["hidden_after_timeout"], json!(0), "{reply}");
-    assert_eq!(r["attaching_after_timeout"], json!(0), "{reply}");
+    assert_eq!(r["pages_after_retry"], json!(1), "{reply}");
     assert_eq!(r["retry_ok"], json!(true), "{reply}");
 }
 
@@ -3922,11 +3912,10 @@ async fn reopen_failed_enforced(params: Value, context: CallContext) -> Result<V
             .await
             .map(|_| json!(true)),
     );
-    let s1_seated = sessions
-        .index
-        .session(&s1)
-        .and_then(|open| open.seat.browser(1))
-        .is_some();
+    let s1_seated = match sessions.index.session(&s1) {
+        Some(open) => open.seat.is_in(1).await,
+        None => false,
+    };
 
     let_go(&run).await;
     Ok(json!({
@@ -4331,11 +4320,10 @@ async fn profile_directory_reopen(params: Value, context: CallContext) -> Result
             .await
             .map(|()| json!(true)),
     );
-    let legacy_seated = sessions2
-        .index
-        .session(&s3)
-        .and_then(|open| open.seat.browser(1))
-        .is_some();
+    let legacy_seated = match sessions2.index.session(&s3) {
+        Some(open) => open.seat.is_in(1).await,
+        None => false,
+    };
     let setting_locked_err = sessions2
         .index
         .session(&s4)
@@ -4359,11 +4347,10 @@ async fn profile_directory_reopen(params: Value, context: CallContext) -> Result
             .await
             .map(|()| json!(true)),
     );
-    let missing_seated = sessions3
-        .index
-        .session(&s1)
-        .and_then(|open| open.seat.browser(1))
-        .is_some();
+    let missing_seated = match sessions3.index.session(&s1) {
+        Some(open) => open.seat.is_in(1).await,
+        None => false,
+    };
 
     let_go(&run).await;
     Ok(json!({
@@ -7512,6 +7499,18 @@ async fn setup_seat_race(
     })
 }
 
+struct WakeNotify(Notify);
+
+impl std::task::Wake for WakeNotify {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 async fn poll_until_recording<F>(
     open_fut: &mut std::pin::Pin<&mut F>,
     sessions: &Sessions,
@@ -7523,8 +7522,16 @@ where
             Output = Result<goodfetch_protocol::page::session::SessionOpened, CallError>,
         >,
 {
+    let wake = Arc::new(WakeNotify(Notify::new()));
     loop {
-        let polled = std::future::poll_fn(|cx| Poll::Ready(open_fut.as_mut().poll(cx))).await;
+        let notified = wake.0.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let polled = {
+            let waker = std::task::Waker::from(Arc::clone(&wake));
+            let mut cx = std::task::Context::from_waker(&waker);
+            open_fut.as_mut().poll(&mut cx)
+        };
         assert!(
             polled.is_pending(),
             "new_session finished before entering record(): {polled:?}"
@@ -7539,7 +7546,7 @@ where
         {
             return found;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        notified.await;
     }
 }
 
@@ -7569,13 +7576,9 @@ async fn seat_and_record_clean_run_stop(
             .end
             .end(runs::Ending::Stopped(StopReason::Timeout))
             .await;
-        for _ in 0..5_000 {
-            if fixture.run1.state.is_stopped_cleanly()
-                && fixture.run1.identity.owner().is_cancelled()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        fixture.run1.identity.owner().cancelled().await;
+        while !fixture.run1.state.is_stopped_cleanly() {
+            tokio::task::yield_now().await;
         }
         assert!(
             fixture.run1.state.is_stopped_cleanly(),

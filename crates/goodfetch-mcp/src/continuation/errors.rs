@@ -202,28 +202,8 @@ fn build_error<T: Serialize>(
 }
 
 /// Formats a Unix epoch timestamp in milliseconds as an RFC 3339 UTC string
-/// (`YYYY-MM-DDTHH:MM:SS.sssZ`) without calling `SystemTime::now()`.
+/// (`YYYY-MM-DDTHH:MM:SS.sssZ`).
 #[must_use]
 pub(super) fn format_rfc3339_utc_ms(epoch_ms: u64) -> String {
-    let total_secs = epoch_ms / 1_000;
-    let millis = epoch_ms % 1_000;
-    let days = i64::try_from(total_secs / 86_400).unwrap_or(i64::MAX / 2);
-    let secs_of_day = total_secs % 86_400;
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-
-    // Civil date from Unix days (Howard Hinnant's Euclidean affine algorithm).
-    let z = days.saturating_add(719_468);
-    let era = z.div_euclid(146_097);
-    let doe = u64::try_from(z.rem_euclid(146_097)).unwrap_or(0);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    goodfetch_protocol::point_in_time::to_rfc3339_ms(epoch_ms)
 }

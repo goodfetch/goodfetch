@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actor::{Actor, build_hello_params, hello_timeout_map};
+use actor::{Actor, hello_timeout_map};
 pub(crate) use admission::invalid_params_error;
 use admission::{
     Admission, CallFailure, CancelReply, SubmitError, cancelled_call_error,
@@ -41,9 +41,9 @@ use goodfetch_rpc_client::redirect::{
 };
 use goodfetch_rpc_client::wire::patch_map_timeout;
 use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
-pub(crate) use handle::{AcquiredLink, EngineLinkHandle, HandleCallError, LinkLossCallback};
+pub(crate) use handle::{EngineLinkHandle, HandleCallError, LinkLossCallback};
 pub use redirect::{ExpiryBudget, SupervisedCancelHandle, SupervisedEngineCall};
-use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard, TrackerCloseGuard};
+use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard};
 use sequence::{CallOutcome, SequenceSpec};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -498,33 +498,13 @@ impl EngineLink {
     pub fn start_supervised_call(
         &self,
         method: &str,
-        arguments: Map<String, Value>,
-        trace: TraceContext,
+        arguments: &Map<String, Value>,
+        trace: &TraceContext,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         meta: CallMeta,
     ) -> Result<SupervisedEngineCall, ErrorObject> {
-        let redirect_progress = self.redirect.as_ref().and_then(|_| progress.clone());
-        let (req_id, reply_rx) = self
-            .admission
-            .submit(method, &arguments, &trace, meta, progress, None)
-            .map_err(SubmitError::into_error)?;
-        let redirect = self.redirect.as_ref().map(|context| {
-            Box::new(SupervisedRedirectPayload {
-                context: Arc::clone(context),
-                shared_across_callers: self.admission.is_shared_across_callers(),
-                method: method.to_owned(),
-                arguments,
-                trace,
-                progress: redirect_progress,
-                meta,
-            })
-        });
-        Ok(SupervisedEngineCall::new(
-            req_id,
-            Arc::clone(&self.admission),
-            reply_rx,
-            redirect,
-        ))
+        self.start_supervised_call_typed(method, arguments, trace, progress, meta)
+            .map_err(LinkCallError::into_error)
     }
 
     /// Internal variant of [`Self::start_supervised_call`] that borrows
@@ -784,32 +764,17 @@ impl EngineLink {
         if let Some(reduced_ms) = failure.first_dispatched_timeout_ms {
             patch_map_timeout(&mut saved_args, reduced_ms);
         }
-        let hello_params = build_hello_params(&context.temp_config);
-        let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
-        let runtime = tokio::runtime::Handle::current();
-        let greeted = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                drop(tracker_guard);
-                return Err(LinkCallError::Terminal(cancelled_call_error(
-                    CancelledBy::Client,
-                    "The tool call was cancelled.",
-                )));
-            }
-            res = context.orchestrator.open_for_run_moved(
-                failure.error,
-                &hello_params,
-                call_timeout,
-                &runtime,
-                tracker_guard.tracker(),
-                None,
-            ) => match res {
-                Ok(greeted) => greeted,
-                Err(err) => {
-                    tracker_guard.close_and_wait().await;
-                    return Err(LinkCallError::Terminal(err));
-                }
-            }
+        let (greeted, temp_tasks) = match redirect::open_redirect_link(
+            context,
+            failure.error,
+            call_timeout,
+            &cancel,
+            "The tool call was cancelled.",
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return Err(LinkCallError::Terminal(err)),
         };
 
         let temp_link = Self::from_greeted(
@@ -817,7 +782,7 @@ impl EngineLink {
             context.temp_config.clone(),
             context.bounds,
             self.admission.is_shared_across_callers(),
-            tracker_guard.take(),
+            temp_tasks,
         );
         // Declared before `call_once` so dropping this future mid-redirect
         // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `TempLinkGuard::drop`

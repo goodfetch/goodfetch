@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from datetime import timedelta
-from typing import TYPE_CHECKING
 
-import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client.generated.errors import (
     SettingInvalidError,
     SettingNotApplicableError,
@@ -29,70 +25,7 @@ from goodfetch_collie_client.generated.models import (
 from goodfetch_foxhound import CrawlReadResult
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-
-class _ReadFakeEngine(ByteStream):
-    """In-memory fake engine answering `hello`, `crawl.read`, and `bye`."""
-
-    def __init__(
-        self,
-        on_read: Callable[[dict[str, object]], dict[str, object]],
-    ) -> None:
-        self._on_read = on_read
-        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
-        self._buf = bytearray()
-        self.calls: list[dict[str, object]] = []
-
-    async def _send_json(self, message: dict[str, object]) -> None:
-        await self._send.send((json.dumps(message) + "\n").encode("utf-8"))
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._recv.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            message = json.loads(raw.decode("utf-8"))
-            method = message.get("method")
-            req_id = message.get("id")
-            if method == "hello":
-                await self._send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "01J0000000000000000000000",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "crawl.read":
-                params = message.get("params", {})
-                self.calls.append(params)
-                reply = self._on_read(params)
-                await self._send_json({"jsonrpc": "2.0", "id": req_id, **reply})
-            elif method == "bye":
-                await self._send_json({"jsonrpc": "2.0", "id": req_id, "result": {}})
-                await self._send.aclose()
-
-    async def send_eof(self) -> None:
-        await self._send.aclose()
-
-    async def aclose(self) -> None:
-        await self._send.aclose()
-        await self._recv.aclose()
-
+from ._fake_engine import ScriptedFoxhoundEngine
 
 _SAMPLE_RESULT: dict[str, object] = {
     "result": {
@@ -134,7 +67,9 @@ _SAMPLE_RESULT: dict[str, object] = {
 @pytest.mark.anyio
 async def test_async_read_frames_params_and_decodes_result() -> None:
     """AsyncFoxhound.read sends crawl.read and decodes flat CrawlReadResult."""
-    fake = _ReadFakeEngine(lambda _params: _SAMPLE_RESULT)
+    fake = ScriptedFoxhoundEngine.for_method(
+        "crawl.read", lambda _params: _SAMPLE_RESULT
+    )
     async with async_connect_over(fake) as foxhound:
         result = await foxhound.read(
             "https://news.test/start",
@@ -161,11 +96,11 @@ async def test_async_read_frames_params_and_decodes_result() -> None:
         )
 
     assert isinstance(result, CrawlReadResult)
-    assert len(fake.calls) == 1
-    assert fake.calls[0]["url"] == "https://news.test/start"
-    assert fake.calls[0]["run_id"] == "read-1"
-    assert fake.calls[0]["timeout"] == 5000
-    assert fake.calls[0]["settings"] == {"fetch": {"tier": "http"}}
+    assert len(fake.call_params) == 1
+    assert fake.call_params[0]["url"] == "https://news.test/start"
+    assert fake.call_params[0]["run_id"] == "read-1"
+    assert fake.call_params[0]["timeout"] == 5000
+    assert fake.call_params[0]["settings"] == {"fetch": {"tier": "http"}}
     assert result.run_id.root == "read-1"
     assert result.source_url == "https://news.test/start"
     assert result.final_url == "https://news.test/article"
@@ -180,7 +115,9 @@ async def test_async_read_frames_params_and_decodes_result() -> None:
 
 def test_sync_read_frames_params_and_refuses_zero_timeout() -> None:
     """Sync Foxhound.read matches async behavior and refuses zero timeout locally."""
-    fake = _ReadFakeEngine(lambda _params: _SAMPLE_RESULT)
+    fake = ScriptedFoxhoundEngine.for_method(
+        "crawl.read", lambda _params: _SAMPLE_RESULT
+    )
     with connect_over(fake) as foxhound:
         with pytest.raises(SettingInvalidError):
             foxhound.read("https://news.test/start", timeout=timedelta(0))
@@ -194,7 +131,8 @@ def test_sync_read_frames_params_and_refuses_zero_timeout() -> None:
 @pytest.mark.anyio
 async def test_async_read_maps_setting_not_applicable_error() -> None:
     """Engine setting_not_applicable refusal maps to SettingNotApplicableError."""
-    fake = _ReadFakeEngine(
+    fake = ScriptedFoxhoundEngine.for_method(
+        "crawl.read",
         lambda _params: {
             "error": {
                 "code": -32004,
@@ -207,7 +145,7 @@ async def test_async_read_maps_setting_not_applicable_error() -> None:
                     "fix": "`dataset.records: true`",
                 },
             }
-        }
+        },
     )
     async with async_connect_over(fake) as foxhound:
         with pytest.raises(SettingNotApplicableError):
@@ -221,7 +159,8 @@ async def test_async_read_with_passages_frames_and_decodes_passages() -> None:
     """`crawl.read` with `passages=True` frames request and decodes `Passages`."""
     digest = "c" * 64
     extraction_id = "dom_smoothie@0.18|main|retry|rules:1|clean:none"
-    fake = _ReadFakeEngine(
+    fake = ScriptedFoxhoundEngine.for_method(
+        "crawl.read",
         lambda _params: {
             "result": {
                 "run_id": "read-passages",
@@ -268,7 +207,7 @@ async def test_async_read_with_passages_frames_and_decodes_passages() -> None:
                     "url": "https://news.test/start",
                 },
             }
-        }
+        },
     )
     async with async_connect_over(fake) as foxhound:
         result = await foxhound.read(
@@ -276,8 +215,8 @@ async def test_async_read_with_passages_frames_and_decodes_passages() -> None:
             formats=FormatsRequest(passages=Asked(True)),
         )
 
-    assert len(fake.calls) == 1
-    assert fake.calls[0]["formats"] == {"passages": True}
+    assert len(fake.call_params) == 1
+    assert fake.call_params[0]["formats"] == {"passages": True}
     assert result.passages is not None
     assert result.passages.source_sha256 == digest
     assert result.passages.passages[0].excerpt == "Body text."
@@ -286,7 +225,8 @@ async def test_async_read_with_passages_frames_and_decodes_passages() -> None:
 @pytest.mark.anyio
 async def test_async_read_with_expanded_table_grid_frames_and_decodes_grid() -> None:
     """`crawl.read` with `tables.expand_grid` frames options and decodes `TableGrid`."""
-    fake = _ReadFakeEngine(
+    fake = ScriptedFoxhoundEngine.for_method(
+        "crawl.read",
         lambda _params: {
             "result": {
                 "run_id": "read-tables",
@@ -324,7 +264,7 @@ async def test_async_read_with_expanded_table_grid_frames_and_decodes_grid() -> 
                     "url": "https://prices.test/eu",
                 },
             }
-        }
+        },
     )
     async with async_connect_over(fake) as foxhound:
         result = await foxhound.read(
@@ -340,8 +280,8 @@ async def test_async_read_with_expanded_table_grid_frames_and_decodes_grid() -> 
             ),
         )
 
-    assert len(fake.calls) == 1
-    assert fake.calls[0]["formats"] == {
+    assert len(fake.call_params) == 1
+    assert fake.call_params[0]["formats"] == {
         "tables": {
             "expand_grid": True,
             "max_area": 1024,

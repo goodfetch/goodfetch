@@ -9,11 +9,12 @@ the view: the Run goes on. TypeScript's `run-view.ts` is its twin.
 from __future__ import annotations
 
 import functools
-import os
-from typing import TYPE_CHECKING, TypeVar, overload
+from typing import TYPE_CHECKING, TypeVar
 
-from goodfetch_collie_client._file_saving import save_file
-from goodfetch_collie_client._followed import PagedReading
+from goodfetch_collie_client._run_ops import (
+    open_run_progress,
+    save_run_recording,
+)
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import ClosedError
 from goodfetch_collie_client.generated.operations import (
@@ -22,10 +23,8 @@ from goodfetch_collie_client.generated.operations import (
 )
 from goodfetch_collie_client.goodfetch_error import runtime_message
 from goodfetch_collie_client.key_value_store import (
-    AsyncKeyValueStore,
     AsyncKeyValueStoreView,
     KeyValueStoreView,
-    StoredBytes,
 )
 from goodfetch_collie_client.listeners import Order, spawner
 from goodfetch_collie_client.markers import warn_entry
@@ -34,11 +33,11 @@ from goodfetch_collie_client.run_copies import AsyncRunTrace, RunTrace
 from goodfetch_collie_client.sequence import AsyncSequence, Reading
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import Awaitable, Callable, Mapping
     from typing import Self
 
     from pydantic import BaseModel
-    from typing_extensions import TypeForm
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.models import (
@@ -49,14 +48,11 @@ if TYPE_CHECKING:
         RunTimelineResult,
     )
     from goodfetch_collie_client.generated.open_values import TimelineKind
-    from goodfetch_collie_client.json_values import JSONValue
     from goodfetch_collie_client.portal import PrivateLoop
-    from goodfetch_collie_client.schema import JSONSchema
     from goodfetch_collie_client.sequence import Sequence
 
 __all__ = ["AsyncRunView", "RunView"]
 
-_T = TypeVar("_T")
 _Progress = TypeVar("_Progress", bound="RunProgress")
 _Report = TypeVar("_Report", bound="RunReport")
 
@@ -97,41 +93,34 @@ class _AsyncViewStoreHost:
         return AsyncSequence(reading)
 
 
-class _SyncViewStore:
-    """Bridges a sync `RunView`'s Key-value store reads to `AsyncKeyValueStoreView`."""
+class _SyncViewStoreHost:
+    """Sync `StoreHost` backed directly by `_AsyncViewStoreHost` on `PrivateLoop`."""
 
-    def __init__(self, loop: PrivateLoop, store: AsyncKeyValueStoreView) -> None:
+    def __init__(self, loop: PrivateLoop, host: _AsyncViewStoreHost) -> None:
         self._loop = loop
-        self._store = store
+        self._host = host
 
-    @overload
-    def get(self, key: str) -> JSONValue: ...
-    @overload
-    def get(self, key: str, schema: JSONSchema) -> JSONValue: ...
-    @overload
-    def get(self, key: str, schema: TypeForm[_T]) -> _T | None: ...
-    def get(
-        self, key: str, schema: JSONSchema | TypeForm[_T] | None = None
-    ) -> JSONValue | _T:
-        async def _reading() -> JSONValue | _T:
-            if schema is None:
-                return await self._store.get(key)
-            return await self._store.get(key, schema)
+    @property
+    def id(self) -> RunId:
+        return self._host.id
 
-        return call_sync(self._loop, "key_value_store.get", _reading)
-
-    def get_bytes(self, key: str) -> StoredBytes | None:
+    def call(self, operation: str, params: BaseModel) -> object:
         return call_sync(
             self._loop,
-            "key_value_store.get_bytes",
-            functools.partial(self._store.get_bytes, key),
+            operation,
+            functools.partial(self._host.call, operation, params),
         )
 
-    def keys(self, *, prefix: str | None = None) -> Sequence[str]:
+    def read(
+        self,
+        operation: str,
+        params: Mapping[str, object],
+        item_of: Callable[[str, object], str | None],
+    ) -> Sequence[str]:
         return open_sequence(
             self._loop,
-            "key_value_store.keys",
-            functools.partial(self._store.keys, prefix=prefix),
+            operation,
+            functools.partial(self._host.read, operation, params, item_of),
         )
 
 
@@ -143,8 +132,8 @@ class AsyncRunView:
         self._connection = connection
         self._id = run_id
         self._closed = False
-        store_host = _AsyncViewStoreHost(connection, run_id, self._ensure_open)
-        self._key_value_store = AsyncKeyValueStoreView(AsyncKeyValueStore(store_host))
+        self._store_host = _AsyncViewStoreHost(connection, run_id, self._ensure_open)
+        self._key_value_store = AsyncKeyValueStoreView(self._store_host)
 
     def _ensure_open(self, operation: str) -> None:
         self._connection.ensure_owner(operation)
@@ -171,30 +160,13 @@ class AsyncRunView:
     def _progress(self, model: type[_Progress]) -> AsyncSequence[_Progress]:
         """Follows `run.progress`, decoding each value as `model`."""
         self._ensure_open("run.progress")
-        from goodfetch_collie_client.generated.models import (
-            RunId,
-            RunProgressParams,
-        )
+        from goodfetch_collie_client.generated.models import RunId
 
-        run_id = RunId(self._id)
+        async def call_checked(operation: str, params: BaseModel) -> object:
+            self._ensure_open(operation)
+            return await self._connection.call(operation, params)
 
-        async def read(after: int | None) -> _Progress:
-            self._ensure_open("run.progress")
-            params = RunProgressParams(run_id=run_id)
-            if after is not None:
-                params.after = after
-            return result_of(model, await self._connection.call("run.progress", params))
-
-        reading = PagedReading(
-            read,
-            items=lambda value: (value,),
-            position=lambda value: value.position,
-            last=lambda value: value.last,
-            credits=1,
-            regrant=1,
-        )
-        spawner()(reading.run)
-        return AsyncSequence(reading)
+        return open_run_progress(call_checked, RunId(self._id), model)
 
     async def _report(self, model: type[_Report]) -> _Report:
         """Reads `run.report`, decoding the result as `model`."""
@@ -373,17 +345,7 @@ class AsyncRunView:
         """
         warn_entry("recording.save_as", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         self._ensure_open("recording.save_as")
-        target = os.fspath(path)
-        raw = await save_file(
-            self._connection,
-            "recording.save_as",
-            {"run_id": self._id, "filename": os.path.basename(target)},
-            target,
-            call="save_recording",
-        )
-        from goodfetch_collie_client.generated.models import RecordingSaved
-
-        return result_of(RecordingSaved, raw)
+        return await save_run_recording(self._connection, self._id, path)
 
     async def close(self) -> None:
         """Closes the view; idempotent. Frees only the view: the Run goes on."""
@@ -407,7 +369,7 @@ class RunView:
         self._loop = loop
         self._view = view
         self._key_value_store = KeyValueStoreView(
-            _SyncViewStore(loop, view.key_value_store)
+            _SyncViewStoreHost(loop, view._store_host)  # pyright: ignore[reportPrivateUsage]
         )
 
     @property

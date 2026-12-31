@@ -364,7 +364,6 @@ class AsyncResponse(_ResponseHead):
         self._host = host
 
     async def _read_body(self) -> tuple[bytes, str]:
-        warn_experimental(_BODY)
         from goodfetch_collie_client.generated import models
 
         answer = await self._host.call(
@@ -434,6 +433,7 @@ class AsyncResponse(_ResponseHead):
             BodyUnavailableError: The browser no longer holds the body, as
                 `body()` raises it.
         """
+        warn_experimental(_BODY)
         body, encoding = await self._read_body()
         return _decoding.decode(body, encoding)
 
@@ -464,7 +464,6 @@ class Response(_ResponseHead):
         self._host = host
 
     def _read_body(self) -> tuple[bytes, str]:
-        warn_experimental(_BODY)
         from goodfetch_collie_client.generated import models
 
         answer = self._host.call(
@@ -537,6 +536,7 @@ class Response(_ResponseHead):
             BodyUnavailableError: The browser no longer holds the body, as
                 `body()` raises it.
         """
+        warn_experimental(_BODY)
         body, encoding = self._read_body()
         return _decoding.decode(body, encoding)
 

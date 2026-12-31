@@ -1543,42 +1543,35 @@ export function runHookDeclaration(
       );
     }
     resolvedLabel = label;
-  } else if (scopedLabels !== undefined && scopedLabels.length === 1) {
-    const only = scopedLabels[0];
-    const handle = only === undefined ? undefined : labelNamed(crawl, only);
-    if (only === undefined || handle === undefined) {
-      throw markLocalValidation(
-        new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
-          fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
-          details: { field: "label", hook: hookName },
-        }),
-      );
-    }
-    labelName = only;
-    resolvedLabel = handle;
-  } else if (labelNames.length === 1) {
-    const only = labelNames[0];
-    const handle = only === undefined ? undefined : labelNamed(crawl, only);
-    if (only === undefined || handle === undefined) {
-      throw markLocalValidation(
-        new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
-          fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
-          details: { field: "label", hook: hookName },
-        }),
-      );
-    }
-    labelName = only;
-    resolvedLabel = handle;
   } else {
-    throw markLocalValidation(
-      new ValueInvalidError(
-        `\`runHook\` for \`${hookName}\` requires \`label\` when multiple or no Labels match.`,
-        {
+    const fallbackLabel =
+      scopedLabels !== undefined && scopedLabels.length === 1
+        ? scopedLabels[0]
+        : labelNames.length === 1
+          ? labelNames[0]
+          : undefined;
+    if (fallbackLabel === undefined) {
+      throw markLocalValidation(
+        new ValueInvalidError(
+          `\`runHook\` for \`${hookName}\` requires \`label\` when multiple or no Labels match.`,
+          {
+            fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
+            details: { field: "label", hook: hookName },
+          },
+        ),
+      );
+    }
+    const handle = labelNamed(crawl, fallbackLabel);
+    if (handle === undefined) {
+      throw markLocalValidation(
+        new ValueInvalidError(`\`runHook\` for \`${hookName}\` requires a \`label\`.`, {
           fix: "Pass `label` in `HookInput` naming one of the Labels this Hook is scoped to.",
           details: { field: "label", hook: hookName },
-        },
-      ),
-    );
+        }),
+      );
+    }
+    labelName = fallbackLabel;
+    resolvedLabel = handle;
   }
 
   const datasetHandles = datasetsIn(crawl);

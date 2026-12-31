@@ -2,81 +2,13 @@
 // over an in-memory transport: verifies wire framing, camelCase result decoding,
 // client-side AbortSignal refusal before sending, and engine refusal error mapping.
 import { RunNotFoundError } from "@goodfetch/collie-client";
-import type { Transport } from "@goodfetch/collie-client/runtime";
 import { describe, expect, test } from "vitest";
+import { createMethodFakeEngine } from "../tests/helpers/fake-engine.ts";
 import { connectOver } from "./testing.ts";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-interface RecordedCall {
-  readonly method: string;
-  readonly params: unknown;
-}
-
-function makeCompareTransport(
-  onCompare: (params: unknown) => { result: unknown } | { error: unknown },
-): { transport: Transport; calls: RecordedCall[] } {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const calls: RecordedCall[] = [];
-  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let buffer = "";
-  const send = (msg: unknown): void => {
-    ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
-  };
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      ctrl = controller;
-    },
-  });
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim() === "") continue;
-        const parsed: unknown = JSON.parse(line);
-        if (!isRecord(parsed)) continue;
-        const method = typeof parsed["method"] === "string" ? parsed["method"] : "";
-        const id = parsed["id"];
-        if (method === "hello") {
-          send({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocol_version: "0.1",
-              product: "foxhound",
-              product_version: "0.0.0",
-              engine_instance: "01J0000000000000000000000",
-              resolved_settings: [],
-            },
-          });
-        } else if (method === "run.compare_quality") {
-          calls.push({ method, params: parsed["params"] });
-          const reply = onCompare(parsed["params"]);
-          send({ jsonrpc: "2.0", id, ...reply });
-        } else if (method === "bye") {
-          send({ jsonrpc: "2.0", id, result: {} });
-          ctrl?.close();
-        }
-      }
-    },
-    close() {
-      ctrl?.close();
-    },
-    abort() {
-      ctrl?.close();
-    },
-  });
-  return { transport: { readable, writable }, calls };
-}
 
 describe("Foxhound.compareQuality", () => {
   test("frames run.compare_quality params on the wire and decodes RunCompareQualityResult", async () => {
-    const fake = makeCompareTransport(() => ({
+    const fake = createMethodFakeEngine("run.compare_quality", () => ({
       result: {
         run_id: "cur-1",
         dataset: "pages",
@@ -186,7 +118,7 @@ describe("Foxhound.compareQuality", () => {
   });
 
   test("refuses an aborted signal locally without sending run.compare_quality", async () => {
-    const fake = makeCompareTransport(() => ({ result: {} }));
+    const fake = createMethodFakeEngine("run.compare_quality", () => ({ result: {} }));
     const foxhound = await connectOver(fake.transport);
     const controller = new AbortController();
     controller.abort(new Error("cancelled-compare"));
@@ -200,7 +132,7 @@ describe("Foxhound.compareQuality", () => {
   });
 
   test("maps engine run_not_found refusal to RunNotFoundError", async () => {
-    const fake = makeCompareTransport(() => ({
+    const fake = createMethodFakeEngine("run.compare_quality", () => ({
       error: {
         code: -32001,
         message: "Run `missing` not found",

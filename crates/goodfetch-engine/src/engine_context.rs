@@ -7,43 +7,32 @@
 //! calls and to its listeners, so no module reaches these values through the
 //! Runs.
 //!
-//! Size: one concern, the engine's shared per-instance handles and peer-link
-//! traits (`GroupRouter`, `GroupPeer`, `PeerExtensionHandler`, `LocalDispatcher`)
-//! held behind `Arc<Held>` so every handler, listener and Run shares one context
-//! without cyclic ownership.
+//! Size: one concern, the engine's shared per-instance handles held behind
+//! `Arc<Held>` so every handler, listener and Run shares one context without
+//! cyclic ownership; host environment parsing lives in `host_env` and Daemon
+//! group/peering interfaces live in `group`.
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock, Weak};
-
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use goodfetch_confinement::deny_list::Places;
 use goodfetch_counted_work::CountedWork;
 use goodfetch_protocol::catalog::{Operation, Product};
 use goodfetch_protocol::connection::{Form, ProductVersion, Surface};
-use goodfetch_protocol::daemon::DaemonToken;
-use goodfetch_protocol::events::EventsSubscribeParams;
-use goodfetch_protocol::group::{
-    ErasureTarget, GroupLeadStatus, LeadEpoch, MemberRoute, PlacementRequest,
-};
-use goodfetch_protocol::jsonrpc::RequestId;
-use goodfetch_protocol::live_view::LiveViewScreen;
+use goodfetch_protocol::group::ErasureTarget;
 use goodfetch_protocol::needs_you::{NeedsYouList, NeedsYouListParams};
 use goodfetch_protocol::notifications::NotificationEvent;
-use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::response_cache::{CACHE_MODE, CacheMode};
 use goodfetch_protocol::response_limits::NETWORK_MAX_DECOMPRESSION_RATIO;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::schedule::ScheduleId;
 use jiff::Timestamp;
-use jiff::tz::TimeZone;
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use crate::audit::AuditLog;
 use crate::call_error::CallError;
@@ -75,13 +64,26 @@ use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
 use crate::websub::WebSubRegistry;
 
+mod group;
+mod host_env;
 mod notification_rate_limit;
 
+pub use group::{
+    AdoptHookOutcome, AdoptPeerClient, GroupHostHandles, GroupMembershipContext,
+    GroupMembershipHook, GroupPeer, LocalRunCoordinator, PeerExtensionAnswer, PeerExtensionContext,
+    PeerExtensionHandler, ResumePurpose, RunAdoptHook,
+};
+pub(crate) use group::{
+    ErasureBroadcaster, EventsRoute, ForwardedCall, ForwardedEvent, ForwardedEventsFuture,
+    GroupRemovalSummary, GroupRouter, LiveViewRelay, LiveViewRoute, LocalDispatcher,
+    PeerLinkControl, RoutedCall,
+};
+pub use host_env::BrowserRoots;
+pub(crate) use host_env::{HostZone, has_display, host_lang, os_user, places};
 pub use notification_rate_limit::NotificationTurns;
 
 /// Who a Connection acts for: the OS user on a single-user install (ADR
-/// 0102), the only caller until accounts arrive (area 12), and the
-/// partition of the user's stores it reads and writes.
+/// 0102), and the partition of the user's stores it reads and writes.
 pub const CALLER: &str = "os_user";
 
 /// A Notification emitted by the engine for delivery through configured
@@ -150,383 +152,6 @@ pub trait NotificationDispatcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = bool> + Send>>;
 }
 
-/// Boxed future answered by a [`PeerExtensionHandler`].
-pub type PeerExtensionAnswer = Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
-
-/// Typed context passed to a [`PeerExtensionHandler`] on every authenticated
-/// `group.peer.extension` dispatch (ADRs 0054, 0055 and 0087).
-#[derive(Clone)]
-pub struct PeerExtensionContext {
-    /// Authenticated Group member that sent the extension request.
-    pub sender_member: String,
-    /// Lead epoch carried by the authenticated request.
-    pub lead_epoch: LeadEpoch,
-    /// Active Daemon group peer handle for this Group member.
-    pub peer: Arc<dyn GroupPeer>,
-}
-
-/// Handles a contribution-registered Daemon group peer-link extension RPC
-/// (`group.peer.extension`), authenticated by mTLS and fenced by `lead_epoch`
-/// (ADRs 0054, 0055 and 0087).
-pub trait PeerExtensionHandler: Send + Sync {
-    /// Handles one authenticated peer-extension request with its sender,
-    /// `lead_epoch`, active [`GroupPeer`], and JSON `payload`.
-    fn handle(&self, context: PeerExtensionContext, payload: Value) -> PeerExtensionAnswer;
-}
-
-/// Engine handles handed to a [`GroupMembershipHook`] without forming an
-/// `EngineContext <-> Peering` `Arc` cycle (ADRs 0054, 0055 and 0087).
-#[derive(Clone)]
-pub struct GroupMembershipContext {
-    /// Peer-communication bridge for the running Daemon group.
-    pub peer: Arc<dyn GroupPeer>,
-    /// Goodfetch home of this engine.
-    pub home: Home,
-    /// Product version of this engine.
-    pub product_version: ProductVersion,
-    /// Engine clock.
-    pub clock: Clock,
-    /// Local Run index (for reading/writing per-domain Wall allowance state).
-    pub run_index: RunIndex,
-    /// Tracked task starter owned by this engine.
-    pub task_starter: crate::tasks::TaskStarter,
-}
-
-/// Complete typed host bundle handed atomically to a [`GroupMembershipHook`]
-/// once engine startup wiring completes (and refreshed when the Daemon group
-/// peer changes), without forming an `EngineContext` or `Runs` strong
-/// reference cycle (ADRs 0054, 0055 and 0087).
-#[derive(Clone)]
-pub struct GroupHostHandles {
-    /// Local Run index (for reading/writing per-domain Wall allowance state).
-    pub run_index: RunIndex,
-    /// Engine clock.
-    pub clock: Clock,
-    /// Tracked task starter owned by this engine.
-    pub task_starter: crate::tasks::TaskStarter,
-    /// Weak reference to the current Daemon group peer, if already active.
-    pub peer: Option<Weak<dyn GroupPeer>>,
-    /// Contributed user stores opened by this engine.
-    stores: Arc<[UserStore]>,
-}
-
-impl GroupHostHandles {
-    /// Constructs a complete typed host bundle (for engine startup and tests).
-    #[must_use]
-    pub fn new(
-        run_index: RunIndex,
-        clock: Clock,
-        task_starter: crate::tasks::TaskStarter,
-        peer: Option<Weak<dyn GroupPeer>>,
-        stores: Vec<UserStore>,
-    ) -> Self {
-        Self {
-            run_index,
-            clock,
-            task_starter,
-            peer,
-            stores: Arc::from(stores),
-        }
-    }
-
-    /// The contributed user store for `kind`, if declared by a contribution.
-    #[must_use]
-    pub fn user_store(&self, kind: &UserStoreKind) -> Option<&UserStore> {
-        self.stores
-            .iter()
-            .find(|store| store.kind().file() == kind.file())
-    }
-}
-
-/// Why a Run is being resumed when [`GroupMembershipHook::prepare_resume`]
-/// runs, so Partition contributions distinguish a Partition `crawl.start`
-/// carrying its own explicit attachment from standalone `run.resume`,
-/// `run.retry_failed`, or startup auto-resume (#5205).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResumePurpose {
-    /// A Partition `crawl.start` resuming an interrupted Partition Run or
-    /// Checkpoint, which attaches its Partition forwarder explicitly when
-    /// spawning the resumed driver.
-    PartitionStart,
-    /// Standalone `run.resume`, `run.retry_failed`, `batch.retry`, raw
-    /// `crawl.start`, or Group member startup auto-resume.
-    Standalone,
-}
-
-/// Contribution callback invoked when Daemon group membership changes or when a
-/// Group member drains for removal (ADRs 0054, 0055 and 0087).
-pub trait GroupMembershipHook: Send + Sync {
-    /// Commit member state for an accepted resume before the driver can
-    /// admit work. A refusal stops the Run at its new epoch.
-    fn prepare_resume(
-        &self,
-        run_id: &RunId,
-        settings: &Resolved,
-        purpose: ResumePurpose,
-    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
-
-    /// Atomically bind the complete typed host bundle (contributed stores,
-    /// runtime handles, and weak group peer) once startup wiring finishes or
-    /// when the Daemon group peer changes. Retain only individual handles,
-    /// never `EngineContext` or `Runs`.
-    fn bind_host(&self, host: GroupHostHandles) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    /// Synchronously clear all bound runtime and peer handles on engine
-    /// shutdown so no strong reference cycle survives shutdown.
-    fn unbind_host(&self);
-
-    /// Called on the Lead Daemon after a new Group member joins the group.
-    fn on_member_added(
-        &self,
-        member: String,
-        peer_address: String,
-        context: GroupMembershipContext,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    /// Called on the Lead Daemon after a Group member is removed or leaves.
-    fn on_member_removed(
-        &self,
-        member: String,
-        context: GroupMembershipContext,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    /// Called on a leaving/scaling-down Group member before generic Checkpoint
-    /// handoff. Returns Run IDs owned by this contribution (which are skipped
-    /// by generic Checkpoint transfer because this contribution hands off or
-    /// leaves them for `runs adopt` itself).
-    fn on_removal_drain(
-        &self,
-        member: String,
-        deadline: tokio::time::Instant,
-        context: GroupMembershipContext,
-    ) -> Pin<Box<dyn Future<Output = Vec<RunId>> + Send>>;
-}
-
-/// Contribution-registered synchronous predicate reporting whether `run_id` is
-/// coordinated locally on this Group member (such as a Partitioned crawl ID
-/// held in `CrawlRegistry` rather than `run_index`), so Daemon group
-/// single-Run placement and route forwarding skip it (ADRs 0054, 0055 and
-/// 0087).
-pub type LocalRunCoordinator = Arc<dyn Fn(&RunId) -> bool + Send + Sync>;
-
-/// Peer client exposed to [`RunAdoptHook`] during offline `runs adopt`
-/// (ADRs 0054, 0055 and 0087).
-pub trait AdoptPeerClient: Send + Sync {
-    /// Name of the Group member running `runs adopt`.
-    fn member_name(&self) -> &str;
-
-    /// Invokes a peer extension on the Lead Daemon over mTLS.
-    fn call_lead_extension(
-        &self,
-        extension_method: String,
-        payload: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
-
-    /// Invokes a peer extension on a named Group member over mTLS.
-    fn call_member_extension(
-        &self,
-        member: String,
-        peer_address: String,
-        extension_method: String,
-        payload: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
-}
-
-/// Outcome returned by a [`RunAdoptHook`] for one Run folder.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AdoptHookOutcome {
-    /// This folder does not belong to this hook; let standard Checkpoint
-    /// adoption proceed.
-    NotMine,
-    /// Handled by this hook: added these adopted Runs and/or skipped Run IDs.
-    Handled {
-        /// Runs adopted (e.g. Partition domains handed off to their owners).
-        adopted: Vec<goodfetch_protocol::run::AdoptedRun>,
-        /// Run IDs skipped (e.g. already handed off or finished).
-        skipped: Vec<String>,
-    },
-}
-
-/// Contribution hook invoked by `runs adopt` for each kept Run folder before
-/// generic Checkpoint transfer (ADRs 0054, 0055 and 0087).
-pub trait RunAdoptHook: Send + Sync {
-    /// Inspects `folder` on a removed Group member's kept volume and, if it
-    /// belongs to this contribution (such as a Partition of a Partitioned
-    /// crawl), completes its handoff over `peer`.
-    fn try_adopt_folder(
-        &self,
-        folder: PathBuf,
-        from_member: Option<String>,
-        peer: Arc<dyn AdoptPeerClient>,
-    ) -> Pin<Box<dyn Future<Output = Result<AdoptHookOutcome, CallError>> + Send>>;
-}
-
-/// The OS user's name, as the engine's environment map gives it: `USER`
-/// or `LOGNAME` on Unix, `USERNAME` on Windows; [`CALLER`] when none is
-/// set, as for a Daemon started with an empty environment.
-pub(crate) fn os_user(environment: &BTreeMap<OsString, OsString>) -> String {
-    ["USER", "LOGNAME", "USERNAME"]
-        .into_iter()
-        .find_map(|name| {
-            environment
-                .get(&OsString::from(name))
-                .and_then(|value| value.to_str())
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or(CALLER)
-        .to_owned()
-}
-
-/// Whether the engine's environment map names a display server, X11's
-/// `DISPLAY` or Wayland's `WAYLAND_DISPLAY`, on which a headful browser
-/// shows its window.
-pub(crate) fn has_display(environment: &BTreeMap<OsString, OsString>) -> bool {
-    ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|name| {
-        environment
-            .get(OsStr::new(name))
-            .is_some_and(|value| !value.is_empty())
-    })
-}
-
-/// Resolves the host's time zone as an IANA name from a captured `TZ` value
-/// (with or without a leading `:`, UTC when empty), the system's when `TZ`
-/// is unset; UTC, with a warning, when neither names an IANA zone, such as
-/// a POSIX rule.
-fn resolve_host_zone(tz: Option<&OsStr>) -> String {
-    let zone = match tz.map(OsStr::to_str) {
-        None => TimeZone::try_system().ok(),
-        Some(Some(value)) => match value.strip_prefix(':').unwrap_or(value) {
-            "" => Some(TimeZone::UTC),
-            name => TimeZone::get(name).ok(),
-        },
-        Some(None) => None,
-    };
-    if let Some(name) = zone.as_ref().and_then(TimeZone::iana_name) {
-        return name.to_owned();
-    }
-    tracing::warn!("the host's time zone has no IANA name; schedules default to UTC");
-    "UTC".to_owned()
-}
-
-/// The host's time zone as an IANA name, resolved lazily on first read from
-/// the `TZ` variable captured at engine startup so engines that never need a
-/// time zone skip probing the host's time zone database.
-pub(crate) struct HostZone {
-    tz: Option<OsString>,
-    resolved: OnceLock<String>,
-}
-
-impl HostZone {
-    /// Captures `TZ` from `environment` without probing the host's time zone
-    /// database until [`Self::get`] is first called.
-    pub(crate) fn from_environment(environment: &BTreeMap<OsString, OsString>) -> Self {
-        Self {
-            tz: environment.get(OsStr::new("TZ")).cloned(),
-            resolved: OnceLock::new(),
-        }
-    }
-
-    /// Resolves (once) and returns the host's IANA time zone name.
-    pub(crate) fn get(&self) -> &str {
-        self.resolved
-            .get_or_init(|| resolve_host_zone(self.tz.as_deref()))
-    }
-}
-
-/// The host's `LANG` environment variable as read once from the engine's
-/// environment map (ADR 0059), when set and valid UTF-8.
-pub(crate) fn host_lang(environment: &BTreeMap<OsString, OsString>) -> Option<String> {
-    environment
-        .get(OsStr::new("LANG"))
-        .and_then(|value| value.to_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-/// The user and installation directories for browser discovery and Profile
-/// directory checks in every Run of this engine (ADRs 0056 and 0059).
-pub struct BrowserRoots {
-    home: Option<PathBuf>,
-    config_home: Option<PathBuf>,
-    local_app_data: Option<PathBuf>,
-    program_files: Option<PathBuf>,
-    program_files_x86: Option<PathBuf>,
-}
-
-impl BrowserRoots {
-    /// Captures only the Unicode paths the browser lookups use. Windows
-    /// preserves the case of names such as `ProgramFiles(x86)` in its map.
-    #[must_use]
-    pub fn from_environment(environment: &BTreeMap<OsString, OsString>) -> Self {
-        let path = |name: &str| {
-            let value = environment.get(OsStr::new(name));
-            #[cfg(windows)]
-            let value = value.or_else(|| {
-                environment
-                    .iter()
-                    .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
-            });
-            value?.to_str().map(PathBuf::from)
-        };
-        Self {
-            home: path("HOME"),
-            config_home: path("XDG_CONFIG_HOME").filter(|dir| !dir.as_os_str().is_empty()),
-            local_app_data: path("LOCALAPPDATA"),
-            program_files: path("PROGRAMFILES"),
-            program_files_x86: path("PROGRAMFILES(X86)"),
-        }
-    }
-
-    /// The user's `HOME`, distinct from the Goodfetch home.
-    pub fn home(&self) -> Option<&Path> {
-        self.home.as_deref()
-    }
-
-    /// The nonempty `XDG_CONFIG_HOME` override.
-    pub fn config_home(&self) -> Option<&Path> {
-        self.config_home.as_deref()
-    }
-
-    /// The Windows user's `LOCALAPPDATA` directory.
-    pub fn local_app_data(&self) -> Option<&Path> {
-        self.local_app_data.as_deref()
-    }
-
-    /// Windows browser installation roots, user first.
-    pub fn windows_executable_bases(&self) -> impl Iterator<Item = &Path> {
-        [
-            self.local_app_data(),
-            self.program_files.as_deref(),
-            self.program_files_x86.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-    }
-}
-
-/// The user's folders a Plugin's confinement denies paths under (ADR
-/// 0033), from the engine's environment map: the home folder, `HOME` on
-/// macOS and Linux, `USERPROFILE` on Windows, with `APPDATA` and
-/// `LOCALAPPDATA` when set, and the Goodfetch home `home`. None without a
-/// home folder, as for a Daemon started with an empty environment: no
-/// Plugin starts then, since its deny list cannot be placed.
-pub(crate) fn places(home: &Home, environment: &BTreeMap<OsString, OsString>) -> Option<Places> {
-    let folder = |name: &str| {
-        environment
-            .get(&OsString::from(name))
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    let user_home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    Some(Places {
-        home: folder(user_home)?,
-        goodfetch_home: home.root().to_owned(),
-        app_data: folder("APPDATA"),
-        local_app_data: folder("LOCALAPPDATA"),
-    })
-}
-
 /// What sends the calls its major's Daemon keeps, such as `schedule.*`
 /// (spec 589), from an Attached engine to that Daemon, starting it when
 /// none runs: the forward module's, which this module cannot name.
@@ -541,348 +166,6 @@ pub(crate) trait ToTheDaemon: Send + Sync {
         operation: &'static Operation,
         params: Value,
         client: (Surface, Form),
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
-}
-
-/// Broadcasts an erasure (a discarded Run or deleted Saved identity) and
-/// verifies named tokens across a Daemon group (ADRs 0046 and 0055).
-pub(crate) trait ErasureBroadcaster: Send + Sync {
-    /// Broadcasts `target` through the Lead Daemon to every Group member.
-    fn broadcast(
-        &self,
-        target: ErasureTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
-
-    /// Verifies a named token's SHA-256 digest against the Lead Daemon (or
-    /// cached token verification valid for at most 10 minutes while the Lead
-    /// Daemon is unreachable).
-    fn check_named_token(
-        &self,
-        token_sha256: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, CallError>> + Send>>;
-}
-
-/// One unary Client JSON-RPC call forwarded across a Daemon group peer link
-/// without decoding `params_raw` into a `Value` copy (ADRs 0055, 0132 and 0140).
-#[derive(Clone, Debug)]
-pub(crate) struct ForwardedCall {
-    /// The Client's JSON-RPC request ID.
-    pub(crate) id: RequestId,
-    /// The catalog operation method name.
-    pub(crate) method: String,
-    /// Raw JSON text of the call's params (preserving `_meta` Trace context).
-    pub(crate) params_raw: Option<String>,
-    /// The Client's surface.
-    pub(crate) surface: Surface,
-    /// The Client's error-name spelling form.
-    pub(crate) form: Form,
-    /// Whether the Client reached the receiving Group member behind a gateway.
-    pub(crate) behind_gateway: bool,
-    /// Whether the Client's Connection answers as a person.
-    pub(crate) answers_as_a_person: bool,
-    /// Whether this call acts for a model, either from its Connection surface
-    /// or per-call `_meta.acting_for_model` (ADR 0092).
-    pub(crate) acting_for_model: bool,
-}
-
-/// Executes a forwarded unary JSON-RPC call locally on the owning Group
-/// member and returns its raw JSON-RPC response line (ADR 0055).
-pub(crate) trait LocalDispatcher: Send + Sync {
-    /// Dispatches `call` locally, opening its `SERVER` span from `_meta` and
-    /// returning the encoded JSON-RPC reply line (newline-terminated).
-    fn dispatch(&self, call: ForwardedCall) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>>;
-}
-
-/// Outcome of routing a unary Client call in a Daemon group (ADR 0055).
-pub(crate) enum RoutedCall {
-    /// Handle the call locally on this Group member.
-    Local,
-    /// Handled by the owning Group member: exact JSON-RPC reply line bytes to
-    /// pass straight to the Client without decoding or encoding again (ADR 0140).
-    Forwarded(Vec<u8>),
-}
-
-/// Outcome of routing an `events.subscribe` stream in a Daemon group (ADR 0055).
-pub(crate) enum EventsRoute {
-    /// Serve locally on this Group member.
-    Local,
-    /// Redirect the Client to the owning Group member's `daemon.advertise_url`.
-    Redirect { url: String, owner: String },
-    /// Forward events over the peer link from the owning Group member.
-    Forward { owner: String, peer_address: String },
-}
-
-/// Outcome of routing a Live view channel in a Daemon group (ADRs 0055 and 0149).
-pub(crate) enum LiveViewRoute {
-    /// Serve locally (or no remote Group member owns this Session).
-    Local,
-    /// Redirect the viewer to the owning Group member's `daemon.advertise_url`
-    /// using the single-use channel token minted in that owner's memory.
-    Redirect {
-        url: String,
-        token: DaemonToken,
-        owner: String,
-    },
-    /// Relay the Live view channel over the peer link to the owning Group member.
-    Relay { owner: String, peer_address: String },
-}
-
-/// Bidirectional newline-JSON relay handle for a Live view channel forwarded
-/// over a peer link when the owning Group member has no `daemon.advertise_url`.
-pub(crate) struct LiveViewRelay {
-    /// Sends viewer JSON messages to the owning Group member.
-    pub(crate) to_owner: mpsc::Sender<String>,
-    /// Receives engine JSON messages and frames from the owning Group member.
-    pub(crate) from_owner: mpsc::Receiver<String>,
-}
-
-/// Summary of Run handoffs completed during `group.leave` removal drain.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct GroupRemovalSummary {
-    /// Run IDs handed off and resumed on another Group member.
-    pub(crate) handed_off: Vec<String>,
-    /// Run IDs left checkpointed and still assigned to this Group member.
-    pub(crate) left_checkpointed: Vec<String>,
-    /// Run IDs bound to this machine (ADR 0056) that stayed assigned here.
-    pub(crate) machine_bound: Vec<String>,
-}
-
-/// Typed control interface for a running Daemon group peer link held on
-/// [`EngineContext`] without `Any` downcasting or importing `group` (ADR 0126).
-pub(crate) trait PeerLinkControl: Send + Sync {
-    /// Product version of the running peer link.
-    fn product_version(&self) -> &ProductVersion;
-
-    /// Requires that this Daemon is a confirmed Lead Daemon before acting.
-    fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError>;
-
-    /// Requires that this Lead Daemon may change group membership right now.
-    fn require_membership_change_allowed(&self) -> Result<LeadEpoch, CallError>;
-
-    /// Requires that this Lead Daemon may perform a protected control-state
-    /// action right now (confirmed and reconciled).
-    fn require_protected_action_allowed(&self) -> Result<LeadEpoch, CallError>;
-
-    /// Publishes a protected control-state change and waits until a strict
-    /// majority has durably persisted it (ADR 0055).
-    fn publish_protected_control_store(
-        &self,
-        store_name: String,
-        content: Option<String>,
-        deadline: tokio::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<
-                        Option<goodfetch_protocol::group::ControlStateSnapshot>,
-                        CallError,
-                    >,
-                > + Send,
-        >,
-    >;
-
-    /// Checks whether this Daemon is currently in a group as its Lead Daemon.
-    fn is_lead_member(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>>;
-
-    /// Retains an encrypted Saved identity write-back on a non-lead Group
-    /// member until a covering Group backup is announced.
-    fn retain_saved_identity_writeback(
-        &self,
-        name: String,
-        sealed_record_base64: String,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, CallError>> + Send>>;
-
-    /// Current Lead Daemon confirmation status (`group.lead`), optionally
-    /// confirming by hand when `confirm` is `true`.
-    fn lead_status(&self, confirm: bool) -> Result<GroupLeadStatus, CallError>;
-
-    /// Closes open links and notifies hooks after a Group member is revoked.
-    fn on_member_removed(&self, member: &str);
-
-    /// Drains live Runs and hands off Checkpoints during `group.leave`.
-    fn drain_and_handoff_for_removal(
-        &self,
-        grace: Duration,
-    ) -> Pin<Box<dyn Future<Output = GroupRemovalSummary> + Send>>;
-
-    /// Takes a consistent Group backup and announces it to Group members.
-    fn take_group_backup(
-        &self,
-        destination: Option<String>,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<goodfetch_protocol::group::GroupBackupTaken, CallError>>
-                + Send,
-        >,
-    >;
-
-    /// Stops role-specific background tasks during peer link shutdown.
-    fn stop_role_tasks(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    /// Serializes Lead Daemon demotion against in-flight promotion-recovery
-    /// writes, marking in-memory leadership demoted while running `work`.
-    fn run_demotion(
-        &self,
-        work: Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-}
-
-/// One peer-forwarded event whose pre-encoded JSON `data` payload is kept as a
-/// raw JSON slice so forwarding never decodes or re-encodes payloads (ADR 0140's E1).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ForwardedEvent {
-    /// Its position in the originating engine's stream.
-    pub(crate) position: goodfetch_protocol::events::Position,
-    /// The catalog's name of the event.
-    pub(crate) event: String,
-    /// Its pre-encoded JSON payload.
-    pub(crate) data: Box<serde_json::value::RawValue>,
-    /// For a telemetry event, how many of the same kind and scope it replaced.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub(crate) dropped: u64,
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's `skip_serializing_if` passes a reference"
-)]
-fn is_zero_u64(count: &u64) -> bool {
-    *count == 0
-}
-
-/// Boxed future yielding a peer-forwarded event batch receiver.
-pub(crate) type ForwardedEventsFuture =
-    Pin<Box<dyn Future<Output = Result<mpsc::Receiver<Vec<ForwardedEvent>>, CallError>> + Send>>;
-
-/// Routes unary Client calls, event streams, Live view channels and run
-/// placement across a Daemon group (ADRs 0055, 0056, 0132, 0140 and 0149).
-pub(crate) trait GroupRouter: Send + Sync {
-    /// Routes a unary call for `run_id` (or places a new/resumed run given
-    /// `placement`). Answers `RoutedCall::Local` when this Group member handles
-    /// it, or `RoutedCall::Forwarded(line)` with the owner's raw response line
-    /// (retrying once after a cache refresh on `run_moved`).
-    fn route_unary(
-        &self,
-        call: ForwardedCall,
-        run_id: Option<RunId>,
-        placement: Option<PlacementRequest>,
-    ) -> Pin<Box<dyn Future<Output = Result<RoutedCall, CallError>> + Send>>;
-
-    /// Verifies that this Group member owns `run_id` before starting a
-    /// Run-scoped streaming operation (other than `events.subscribe`).
-    /// Fast-paths locally owned Runs with zero network round trips and answers
-    /// `Err(run_moved)` carrying `advertise_url` when another Group member
-    /// owns `run_id` (ADR 0055).
-    fn verify_streaming_run_ownership(
-        &self,
-        run_id: RunId,
-    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
-
-    /// Resolves how `events.subscribe` for `run_id` should be served: locally,
-    /// redirected to `daemon.advertise_url`, or forwarded over the peer link.
-    fn route_events(
-        &self,
-        run_id: RunId,
-    ) -> Pin<Box<dyn Future<Output = Result<EventsRoute, CallError>> + Send>>;
-
-    /// Opens a forwarded event stream over the peer link from `owner` at
-    /// `peer_address` for `params`, retrying once after a cache refresh on
-    /// `run_moved`. `for_model` preserves Human-pause model isolation across
-    /// the peer link (ADR 0092).
-    fn forward_events(
-        &self,
-        owner: String,
-        peer_address: String,
-        params: EventsSubscribeParams,
-        for_model: bool,
-    ) -> ForwardedEventsFuture;
-
-    /// Resolves how a Live view channel for `session` should be served when
-    /// not open locally: redirected with a single-use token or relayed over
-    /// the peer link.
-    fn route_live_view(
-        &self,
-        session: SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<LiveViewRoute, CallError>> + Send>>;
-
-    /// Opens a relayed Live view channel over the peer link to `owner`.
-    fn open_live_view_relay(
-        &self,
-        owner: String,
-        peer_address: String,
-        session: SessionId,
-        screen: LiveViewScreen,
-    ) -> Pin<Box<dyn Future<Output = Result<LiveViewRelay, CallError>> + Send>>;
-
-    /// Verifies and consumes a single-use Live view redirect token minted in
-    /// this Group member's memory for `session` (ADR 0149).
-    fn verify_live_view_token(&self, session: &SessionId, token: &str) -> bool;
-
-    /// Hands off checkpointed Runs over the peer link before `deadline` when a
-    /// `SIGTERM` drain is a scale-down removal rather than a restart (ADR 0055).
-    fn handoff_after_drain(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-
-    /// This Group member's name.
-    fn member_name(&self) -> &str;
-}
-
-/// Public Daemon group peer-communication interface exposed on
-/// [`EngineContext`] for contributions (such as Foxhound's Partitioned crawls)
-/// without `goodfetch-engine` naming any contribution types (ADRs 0054, 0055
-/// and 0087).
-pub trait GroupPeer: Send + Sync {
-    /// This Group member's name.
-    fn member_name(&self) -> &str;
-
-    /// Whether this Group member is currently the Lead Daemon.
-    fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>>;
-
-    /// Queries the Lead Daemon for all eligible ready Group members satisfying
-    /// `request`, ordered by descending headroom.
-    fn eligible_members(
-        &self,
-        request: PlacementRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<MemberRoute>, CallError>> + Send>>;
-
-    /// Resolves `member`'s current route (`member`, `peer_address`,
-    /// `advertise_url`), or `None` if no such member exists in the group.
-    fn member_route(
-        &self,
-        member: String,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<MemberRoute>, CallError>> + Send>>;
-
-    /// Invokes a contribution-registered peer extension `extension_method` on
-    /// `member` (dispatched locally when `member == self.member_name()`, over
-    /// mTLS `group.peer.extension` otherwise).
-    fn call_member_extension(
-        &self,
-        member: String,
-        peer_address: String,
-        extension_method: String,
-        payload: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
-
-    /// Invokes a contribution-registered peer extension `extension_method` on
-    /// the Lead Daemon (locally when this member is the Lead Daemon).
-    fn call_lead_extension(
-        &self,
-        extension_method: String,
-        payload: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
-
-    /// Invokes a catalog JSON-RPC `method` with `params` on `member` (locally
-    /// when `member == self.member_name()`, over `group.rpc.forward`
-    /// otherwise), returning its parsed JSON `result` or `CallError`.
-    fn call_member_rpc(
-        &self,
-        member: String,
-        peer_address: String,
-        method: String,
-        params: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>;
 }
 
@@ -1028,7 +311,8 @@ impl Stores {
             blocking_off: crate::blocking_off::BlockingOffSync::default(),
             run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections)
                 .with_settings(settings.clone()),
-            ledger: Ledger::at(home.usage_ledger(), vfs).with_settings(settings.clone()),
+            ledger: Ledger::owned(home.usage_ledger(), vfs, owner.state_owner())
+                .with_settings(settings.clone()),
             owner,
             contributed,
         }
@@ -1223,7 +507,7 @@ impl EngineContext {
                 trace_page_capturer,
                 notification_turns: OnceLock::new(),
                 secrets,
-                local_dispatcher: Mutex::owned(None, engine_owner),
+                local_dispatcher: Mutex::owned(None, engine_owner.clone()),
                 daemon_serves_accounts: AtomicBool::new(false),
                 daemon_exposed: AtomicBool::new(false),
                 has_live_view: AtomicBool::new(false),
@@ -1234,7 +518,7 @@ impl EngineContext {
                 plugin_shim,
                 masks,
                 http_listener_active: AtomicBool::new(false),
-                code_source_webhook: Mutex::new(None),
+                code_source_webhook: Mutex::owned(None, engine_owner),
                 http_listener_origin: OnceLock::new(),
                 run_state_writability_epoch: AtomicU64::new(0),
             }),
@@ -1569,12 +853,6 @@ impl EngineContext {
     /// waits for before it stops; a call outside any Run that blocks, such
     /// as `sink.probe` opening a Sink's destination, blocks there too.
     pub fn owner(&self) -> &Arc<TaskOwner> {
-        &self.stores.owner
-    }
-
-    /// Task starter for short-lived engine-level operations outside a Run
-    /// (such as `identity.import` reading an installed browser over CDP).
-    pub fn tasks(&self) -> &crate::tasks::TaskStarter {
         &self.stores.owner
     }
 
@@ -1936,6 +1214,7 @@ impl EngineContext {
         *self.held.group_peer.lock() = None;
         *self.held.local_dispatcher.lock() = None;
         *self.held.erasure.lock() = None;
+        *self.held.code_source_webhook.lock() = None;
         if let Some(held) = self.held.peer_link.lock().take() {
             held.owner.cancel();
         }

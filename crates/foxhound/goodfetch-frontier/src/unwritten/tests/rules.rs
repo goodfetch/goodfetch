@@ -16,7 +16,7 @@ use rusqlite::Connection;
 
 use super::{RAN, RunFile, record, run_file, seeds, staged, within};
 use crate::invariants::Invariants;
-use crate::rules::pattern;
+use crate::rules::evidence::pattern;
 use crate::staged::Staged;
 
 /// Commits, on `file`'s writer, the rule of `kind` on the shop about

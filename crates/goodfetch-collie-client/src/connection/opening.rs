@@ -72,7 +72,7 @@ impl ClientConnection {
         // (ADR 0081).
         let expiry = deadline
             .as_ref()
-            .map(|deadline| enter_sleep_deadline(&handle, deadline.remaining));
+            .and_then(|deadline| enter_sleep_deadline(&handle, deadline.remaining));
         let opened = open_transport(
             &tasks,
             &handle,

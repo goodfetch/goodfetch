@@ -74,16 +74,13 @@ impl Pipeline {
     /// `sheet_capacity_exceeded`, before any byte is written, for an XLSX
     /// Export whose sheet would pass what Excel opens.
     pub(crate) fn encoding(self, dataset: &str) -> Result<Encoding, CallError> {
-        if self.format == ExportFormat::Xlsx {
-            sheet_fits(&self.columns).map_err(|refused| sheet_refused(dataset, refused))?;
-        }
-        let mut encoder = ExportEncoder::new(self.format, &self.options, self.columns);
-        let mut compressor = Compressor::new(self.compression);
-        encoder.begin(compressor.input());
-        Ok(Encoding {
-            encoder,
-            compressor,
-        })
+        Encoding::begin(
+            dataset,
+            self.format,
+            &self.options,
+            self.columns,
+            self.compression,
+        )
     }
 }
 
@@ -95,6 +92,42 @@ pub(crate) struct Encoding {
 }
 
 impl Encoding {
+    /// Starts an Export encoding for `dataset` in `format` with `options`,
+    /// `columns`, and `compression`, writing the format header.
+    ///
+    /// # Errors
+    ///
+    /// `sheet_capacity_exceeded`, before any byte is written, for an XLSX
+    /// Export whose sheet would pass what Excel opens.
+    fn begin(
+        dataset: &str,
+        format: ExportFormat,
+        options: &ExportOptions,
+        columns: Columns,
+        compression: ExportCompression,
+    ) -> Result<Self, CallError> {
+        if format == ExportFormat::Xlsx {
+            sheet_fits(&columns).map_err(|refused| sheet_refused(dataset, refused))?;
+        }
+        let mut encoder = ExportEncoder::new(format, options, columns);
+        let mut compressor = Compressor::new(compression);
+        encoder.begin(compressor.input());
+        Ok(Self {
+            encoder,
+            compressor,
+        })
+    }
+
+    /// Encodes one [`Exported`] Record into the stream.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError`] when the Record's value or Wall marker cannot be
+    /// parsed or formatted as JSON.
+    fn write_exported(&mut self, record: &Exported<'_>) -> Result<(), EncodingError> {
+        self.encoder.value(record, self.compressor.input())
+    }
+
     /// Encodes `page`'s Records, after those before.
     ///
     /// # Errors
@@ -102,11 +135,15 @@ impl Encoding {
     /// [`EncodingError`] when a committed Record's value or Wall marker
     /// cannot be parsed or formatted as JSON.
     pub(crate) fn write(&mut self, page: &[CommittedText]) -> Result<(), EncodingError> {
-        let out = self.compressor.input();
         for record in page {
-            self.encoder.value(&exported(record), out)?;
+            self.write_exported(&exported(record))?;
         }
         Ok(())
+    }
+
+    /// Number of uncompressed bytes currently buffered for the compressor.
+    fn buffered_input_len(&mut self) -> usize {
+        self.compressor.input().len()
     }
 
     /// Compresses what it encoded since it last did, after the file's
@@ -287,10 +324,7 @@ const PART_COMPRESS_THRESHOLD: usize = 64 * 1024;
 /// Encodes Records incrementally and drains bounded compressed chunks so
 /// callers never accumulate a full contiguous uncompressed copy in RAM.
 #[derive(Debug)]
-pub struct PartEncoder {
-    encoder: ExportEncoder,
-    compressor: Compressor,
-}
+pub struct PartEncoder(Encoding);
 
 impl PartEncoder {
     /// Encodes one Record into the active part stream.
@@ -305,16 +339,16 @@ impl PartEncoder {
             wall: None,
             committed_at: record.committed_at,
         };
-        self.encoder.value(&exported, self.compressor.input())
+        self.0.write_exported(&exported)
     }
 
     /// Compresses buffered input and drains any ready output bytes once
     /// buffered uncompressed input reaches `min_input_bytes`.
     pub fn take_chunk(&mut self, min_input_bytes: usize) -> Option<Vec<u8>> {
-        if self.compressor.input().len() < min_input_bytes {
+        if self.0.buffered_input_len() < min_input_bytes {
             return None;
         }
-        let chunk = self.compressor.take();
+        let chunk = self.0.take();
         (!chunk.is_empty()).then_some(chunk)
     }
 
@@ -323,9 +357,8 @@ impl PartEncoder {
     /// # Errors
     ///
     /// [`EncodingError`] when flushing buffered typed columns fails.
-    pub fn finish(mut self) -> Result<Vec<u8>, EncodingError> {
-        self.encoder.end(self.compressor.input())?;
-        Ok(self.compressor.finish())
+    pub fn finish(self) -> Result<Vec<u8>, EncodingError> {
+        self.0.finish()
     }
 }
 
@@ -350,19 +383,8 @@ impl PartColumns {
         if records.is_empty() {
             return Ok(());
         }
-        let mut staged = self.columns.clone();
-        for record in records {
-            let exported = Exported {
-                number: record.number,
-                value: record.value,
-                wall: None,
-                committed_at: record.committed_at,
-            };
-            let marked = exported.marked()?;
-            staged.see(&marked)?;
-        }
-        self.columns = staged;
-        Ok(())
+        self.columns
+            .see_batch(records.iter().map(|record| record.value))
     }
 
     /// Starts a streaming [`PartEncoder`] for one Export part in `format` with
@@ -378,16 +400,13 @@ impl PartColumns {
         options: &ExportOptions,
         compression: ExportCompression,
     ) -> Result<PartEncoder, WriteExportError> {
-        if format == ExportFormat::Xlsx {
-            sheet_fits(&self.columns).map_err(|refused| sheet_refused(dataset, refused))?;
-        }
-        let mut encoder = ExportEncoder::new(format, options, self.columns.clone());
-        let mut compressor = Compressor::new(compression);
-        encoder.begin(compressor.input());
-        Ok(PartEncoder {
-            encoder,
-            compressor,
-        })
+        Ok(PartEncoder(Encoding::begin(
+            dataset,
+            format,
+            options,
+            self.columns.clone(),
+            compression,
+        )?))
     }
 
     /// Encodes `records` as one complete, valid Export part in `format` with
@@ -408,8 +427,8 @@ impl PartColumns {
         let mut part = self.begin_part(dataset, format, options, compression)?;
         for record in records {
             part.write_record(record)?;
-            if part.compressor.input().len() >= PART_COMPRESS_THRESHOLD {
-                part.compressor.compress();
+            if part.0.buffered_input_len() >= PART_COMPRESS_THRESHOLD {
+                part.0.compress();
             }
         }
         Ok(part.finish()?)

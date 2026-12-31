@@ -364,15 +364,11 @@ impl PageRecovery {
 }
 
 impl RequestPart {
-    /// Replaces it with the next request's, `next`: its Page ID names
-    /// `next`, written once by its events under their state, before its
-    /// earlier request's listeners, dialog handlers and Routes end, its
-    /// init scripts are removed, and the failure a route handler left and
-    /// its pending navigation go.
-    fn replace_request(&self, next: PageId) {
-        self.events.replace_request(&self.page_id, next);
+    /// Resets every per-request component shared between request replacement
+    /// and Spare-page release so new per-request fields cannot drift between
+    /// the two lifecycle paths.
+    fn reset_common(&self) {
         self.dialogs.replace_request();
-        self.init_scripts.replace_request();
         self.interception.replace_request();
         self.recovery.reset();
         self.challenge.reset();
@@ -380,6 +376,17 @@ impl RequestPart {
         self.observed_document.reset();
         self.page_quarantine.clear();
         self.in_flight_gestures.reset();
+    }
+
+    /// Replaces it with the next request's, `next`: its Page ID names
+    /// `next`, written once by its events under their state, before its
+    /// earlier request's listeners, dialog handlers and Routes end, its
+    /// init scripts are removed, and the failure a route handler left and
+    /// its pending navigation go.
+    fn replace_request(&self, next: PageId) {
+        self.events.replace_request(&self.page_id, next);
+        self.init_scripts.replace_request();
+        self.reset_common();
     }
 }
 
@@ -481,14 +488,7 @@ impl PageOwner {
     pub(crate) fn clear_for_release(&self) {
         self.parts.browser.walls.new_document();
         self.parts.request.events.clear_for_release();
-        self.parts.request.dialogs.replace_request();
-        self.parts.request.interception.replace_request();
-        self.parts.request.recovery.reset();
-        self.parts.request.challenge.reset();
-        self.parts.request.wall_ask.clear();
-        self.parts.request.observed_document.reset();
-        self.parts.request.page_quarantine.clear();
-        self.parts.request.in_flight_gestures.reset();
+        self.parts.request.reset_common();
     }
 
     /// Activates a Spare page's owner for its next request `next` (ADR 0143,

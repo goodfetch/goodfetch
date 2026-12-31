@@ -41,7 +41,7 @@ use goodfetch_protocol::settings::session_source::{SESSION_SOURCE_SHAPE, Session
 use rustls::pki_types::CertificateDer;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::limits::lead_unreachable_error;
 use super::wire::{Lines, connect_peer_tls, write};
@@ -133,15 +133,28 @@ impl RouteCache {
 
 /// Lead Daemon's live view of every Group member's headroom, capabilities,
 /// `daemon.advertise_url`, and registered Sessions (ADR 0055).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct MemberDirectory {
     members: Mutex<BTreeMap<String, MemberRecord>>,
     sessions: Mutex<BTreeMap<SessionId, String>>,
+    changes: watch::Sender<u64>,
+}
+
+impl Default for MemberDirectory {
+    fn default() -> Self {
+        let (changes, _) = watch::channel(0);
+        Self {
+            members: Mutex::default(),
+            sessions: Mutex::default(),
+            changes,
+        }
+    }
 }
 
 impl MemberDirectory {
     pub(super) fn upsert(&self, record: MemberRecord) {
         self.members.lock().insert(record.name.clone(), record);
+        self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     pub(super) fn get(&self, name: &str) -> Option<MemberRecord> {
@@ -150,6 +163,11 @@ impl MemberDirectory {
 
     pub(super) fn remove(&self, name: &str) {
         self.members.lock().remove(name);
+        self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    pub(super) fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     pub(super) fn register_session(&self, session: SessionId, owner: String) {

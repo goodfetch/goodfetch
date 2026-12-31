@@ -43,6 +43,16 @@ pub fn to_rfc3339(at: SystemTime) -> Result<String, jiff::Error> {
     jiff::Timestamp::try_from(at).map(|at| at.to_string())
 }
 
+/// Formats a Unix epoch timestamp in milliseconds as an RFC 3339 UTC string
+/// with fixed millisecond precision (`YYYY-MM-DDTHH:MM:SS.sssZ`), clamping
+/// out-of-range values to `jiff::Timestamp::MAX`.
+#[must_use]
+pub fn to_rfc3339_ms(epoch_ms: u64) -> String {
+    let millis = i64::try_from(epoch_ms).unwrap_or(i64::MAX);
+    let ts = jiff::Timestamp::from_millisecond(millis).unwrap_or(jiff::Timestamp::MAX);
+    ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
 /// The point in time RFC 3339 `text` names, whatever its offset.
 ///
 /// # Errors

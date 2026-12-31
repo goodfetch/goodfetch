@@ -11,10 +11,6 @@
 //! It is a translation point (ADR 0127): what age and the file system
 //! answer becomes a [`ProviderFailure`] in [`translate`] and
 //! [`translate_io`] and nowhere else, and their own text is never logged.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the files are read on the tasks module's blocking policy, never on an async worker"
-)]
 
 #[cfg(windows)]
 mod acl;
@@ -65,6 +61,10 @@ impl SecretProvider for SecretFiles {
 }
 
 /// Reads the encrypted file `name` in `folder`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads secret files on the tasks module's blocking policy"
+)]
 pub(super) fn read(folder: &Path, name: &str) -> Result<SecretString, ProviderFailure> {
     let identity_path = folder.join(IDENTITY);
     let file = folder.join(format!("{name}.age"));
@@ -182,6 +182,10 @@ fn write_with(
 /// `replace` is true), so a reader never sees half of one. The folder is
 /// synced after the link/rename, so the file survives a power cut once this
 /// answers (ADR 0002).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "publishes secret files atomically on the tasks module's blocking policy"
+)]
 fn publish(folder: &Path, path: &Path, bytes: &[u8], replace: bool) -> Result<(), ProviderFailure> {
     use std::io::Write as _;
 
@@ -205,6 +209,10 @@ fn publish(folder: &Path, path: &Path, bytes: &[u8], replace: bool) -> Result<()
 
 /// The X25519 identities of the identity file at `path`, which only its
 /// owner may read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads identity.txt on the tasks module's blocking policy"
+)]
 fn identities(path: &Path) -> Result<Vec<x25519::Identity>, ProviderFailure> {
     let not_configured = |fix: String| ProviderFailure::NotConfigured(ConfigProblem { fix });
     let create = || {
@@ -262,6 +270,10 @@ fn widened(path: &Path) -> String {
 /// Whether only the file's owner may read it: on Unix, no permission bit
 /// for its group or others.
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "checks identity.txt mode bits on the tasks module's blocking policy"
+)]
 fn owner_only(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt as _;
     let shared = std::fs::metadata(path)?.permissions().mode() & 0o077;

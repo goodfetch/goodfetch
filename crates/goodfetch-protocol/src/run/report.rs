@@ -562,42 +562,26 @@ pub struct KindUsage {
     pub amount: u64,
 }
 
-/// A Limit that applies to a Run (ADRs 0041 and 0101): its scope's kind and
-/// ID, what it caps, its period, what it allows, what is left of it and who
-/// set it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AppliedLimit {
-    /// What it is on; a scope kind this reader does not know is kept.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub scope: LimitScope,
-    /// The Usage kind it caps.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub usage_kind: String,
-    /// The currency it caps a price in, for a price Limit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub currency: Option<String>,
-    /// Its period; none for a Limit that never starts again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub period: Option<Period>,
-    /// When its period starts again; none for a Limit without one.
-    #[serde(
-        with = "crate::point_in_time::nullable",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
-    pub resets_at: Option<SystemTime>,
-    /// What it allows per period: a count, or millionths of the currency.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub amount: u64,
-    /// What is left of it in the current period.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub left: u64,
-    /// Who set it.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub set_by: LimitSetter,
+super::limit_descriptor_struct! {
+    /// A Limit that applies to a Run (ADRs 0041 and 0101): its scope's kind and
+    /// ID, what it caps, its period, what it allows, what is left of it and who
+    /// set it.
+    pub struct AppliedLimit {
+        scope_doc = "What it is on; a scope kind this reader does not know is kept.",
+        usage_kind_doc = "The Usage kind it caps.",
+        currency_doc = "The currency it caps a price in, for a price Limit.",
+        period_doc = "Its period; none for a Limit that never starts again.",
+        resets_at_doc = "When its period starts again; none for a Limit without one.",
+        /// What it allows per period: a count, or millionths of the currency.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub amount: u64,
+        /// What is left of it in the current period.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub left: u64,
+        /// Who set it.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub set_by: LimitSetter,
+    }
 }
 
 /// What a Run did with its Plan file (ADR 0091).

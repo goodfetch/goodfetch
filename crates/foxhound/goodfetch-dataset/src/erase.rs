@@ -35,6 +35,7 @@ use self::scrub::{
     scrub_text_cell, scrub_utf8_document,
 };
 use crate::open::open_dataset;
+use crate::records::RecordDeleter;
 
 /// The handler of `dataset.erase`.
 pub(crate) fn handler() -> Handler {
@@ -238,8 +239,6 @@ fn erase_database(
     criteria: &MatchCriteria,
     value_needles: &mut BTreeSet<String>,
 ) -> rusqlite::Result<DbErased> {
-    let has_search = has_table(connection, "record_search")?;
-    let mut secured_search = false;
     let mut records = 0_u64;
     if has_table(connection, "records")? {
         let matched: Vec<(String, i64)> = {
@@ -264,36 +263,9 @@ fn erase_database(
             matched
         };
         if !matched.is_empty() {
-            crate::sequences::preserve_record_sequences(
-                connection,
-                matched.iter().map(|(d, _)| d.as_str()),
-            )?;
-            if has_search && !secured_search {
-                connection
-                    .prepare_cached(
-                        "INSERT INTO record_search(record_search, rank) VALUES ('secure-delete', 1)",
-                    )?
-                    .execute([])?;
-                secured_search = true;
-            }
-            let mut delete_record = connection
-                .prepare_cached("DELETE FROM records WHERE dataset = ?1 AND number = ?2")?;
-            let mut delete_search = if has_search {
-                Some(connection.prepare_cached(
-                    "DELETE FROM record_search WHERE dataset = ?1 AND number = ?2",
-                )?)
-            } else {
-                None
-            };
-            for (dataset, number) in matched {
-                if let Some(delete_search) = &mut delete_search {
-                    delete_search.execute((&dataset, number))?;
-                }
-                records += count(delete_record.execute((&dataset, number))?);
-            }
+            records = RecordDeleter::new(connection)?.delete_numbers(&matched)?;
         }
     }
-    let _ = secured_search;
 
     let mut rejected_records = 0_u64;
     if has_table(connection, "rejected_records")? {
@@ -538,12 +510,16 @@ struct RowUpdate {
     updates: Vec<(usize, String)>,
 }
 
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the Dataset erase store builds one-off dynamic PRAGMA SQL per table (ADR 0138)"
 )]
 fn load_table_cols(connection: &Connection, table: &str) -> rusqlite::Result<Vec<TableCol>> {
-    let mut stmt = connection.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let mut stmt = connection.prepare(&format!("PRAGMA table_info({})", quote_ident(table)))?;
     let rows = stmt.query_map([], |row| {
         let name: String = row.get(1)?;
         let col_type: String = row.get(2)?;
@@ -587,7 +563,7 @@ fn scrub_generic_table(
         if name == "rowid" && use_rowid {
             "rowid".to_owned()
         } else {
-            format!("\"{name}\"")
+            quote_ident(name)
         }
     };
     let quoted_select = pk_names
@@ -606,12 +582,14 @@ fn scrub_generic_table(
 
     let mut to_delete: Vec<Vec<rusqlite::types::Value>> = Vec::new();
     let mut to_update: Vec<RowUpdate> = Vec::new();
+    let quoted_table = quote_ident(table);
     {
         #[expect(
             clippy::disallowed_methods,
             reason = "the Dataset erase store builds one-off dynamic SQL per table and column set (ADR 0138)"
         )]
-        let mut stmt = connection.prepare(&format!("SELECT {quoted_select} FROM \"{table}\""))?;
+        let mut stmt =
+            connection.prepare(&format!("SELECT {quoted_select} FROM {quoted_table}"))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let mut pk_vals = Vec::with_capacity(pk_len);
@@ -665,10 +643,11 @@ fn apply_generic_scrub(
     to_delete: Vec<Vec<rusqlite::types::Value>>,
     to_update: Vec<RowUpdate>,
 ) -> rusqlite::Result<u64> {
+    let quoted_table = quote_ident(table);
     let mut changed = 0_u64;
     if !to_delete.is_empty() {
         let mut delete =
-            connection.prepare(&format!("DELETE FROM \"{table}\" WHERE {where_pk}"))?;
+            connection.prepare(&format!("DELETE FROM {quoted_table} WHERE {where_pk}"))?;
         for pk_vals in to_delete {
             let params: Vec<&dyn rusqlite::ToSql> =
                 pk_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
@@ -681,11 +660,15 @@ fn apply_generic_scrub(
             .iter()
             .enumerate()
             .map(|(idx, (col_offset, _))| {
-                format!("\"{}\" = ?{}", non_pk_text[*col_offset], pk_len + idx + 1)
+                format!(
+                    "{} = ?{}",
+                    quote_ident(non_pk_text[*col_offset]),
+                    pk_len + idx + 1
+                )
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("UPDATE \"{table}\" SET {set_clause} WHERE {where_pk}");
+        let sql = format!("UPDATE {quoted_table} SET {set_clause} WHERE {where_pk}");
         let mut stmt = connection.prepare(&sql)?;
         let mut params: Vec<&dyn rusqlite::ToSql> =
             pk_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
@@ -755,23 +738,12 @@ fn scrub_dir_recursive(
 /// The index's `secure-delete` option, which persists in the run file,
 /// has its deleted rows' tokens removed rather than marked.
 fn erase_records(connection: &Connection, dataset: &str) -> rusqlite::Result<(u64, u64)> {
-    crate::sequences::preserve_record_sequence(connection, dataset)?;
+    let records = RecordDeleter::new(connection)?.delete_dataset(dataset)?;
     crate::sequences::preserve_rejected_sequence(connection, dataset)?;
-    connection
-        .prepare_cached(
-            "INSERT INTO record_search(record_search, rank) VALUES ('secure-delete', 1)",
-        )?
-        .execute([])?;
-    connection
-        .prepare_cached("DELETE FROM record_search WHERE dataset = ?1")?
-        .execute([dataset])?;
-    let records = connection
-        .prepare_cached("DELETE FROM records WHERE dataset = ?1")?
-        .execute([dataset])?;
     let rejected = connection
         .prepare_cached("DELETE FROM rejected_records WHERE dataset = ?1")?
         .execute([dataset])?;
-    Ok((count(records), count(rejected)))
+    Ok((records, count(rejected)))
 }
 
 /// A count of rows SQLite answers, which fits.

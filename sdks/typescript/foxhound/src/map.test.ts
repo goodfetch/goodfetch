@@ -3,82 +3,13 @@
 // timeout, settings), result decoding, client-side timeout/abort refusal before
 // sending, and engine refusal error mapping.
 import { SettingInvalidError } from "@goodfetch/collie-client";
-import type { Transport } from "@goodfetch/collie-client/runtime";
 import { describe, expect, test } from "vitest";
+import { createMethodFakeEngine } from "../tests/helpers/fake-engine.ts";
 import { connectOver } from "./testing.ts";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-interface RecordedCall {
-  readonly method: string;
-  readonly params: unknown;
-}
-
-function makeMapTransport(onMap: (params: unknown) => { result: unknown } | { error: unknown }): {
-  transport: Transport;
-  calls: RecordedCall[];
-} {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const calls: RecordedCall[] = [];
-  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let buffer = "";
-  const send = (msg: unknown): void => {
-    ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
-  };
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      ctrl = controller;
-    },
-  });
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim() === "") continue;
-        const parsed: unknown = JSON.parse(line);
-        if (!isRecord(parsed)) continue;
-        const method = typeof parsed["method"] === "string" ? parsed["method"] : "";
-        const id = parsed["id"];
-        if (method === "hello") {
-          send({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocol_version: "0.1",
-              product: "foxhound",
-              product_version: "0.0.0",
-              engine_instance: "01J0000000000000000000000",
-              resolved_settings: [],
-            },
-          });
-        } else if (method === "crawl.map") {
-          calls.push({ method, params: parsed["params"] });
-          const reply = onMap(parsed["params"]);
-          send({ jsonrpc: "2.0", id, ...reply });
-        } else if (method === "bye") {
-          send({ jsonrpc: "2.0", id, result: {} });
-          ctrl?.close();
-        }
-      }
-    },
-    close() {
-      ctrl?.close();
-    },
-    abort() {
-      ctrl?.close();
-    },
-  });
-  return { transport: { readable, writable }, calls };
-}
 
 describe("Foxhound.map (crawl.map)", () => {
   test("frames sources, map_limits, priority, pagination, and decodes result", async () => {
-    const { transport, calls } = makeMapTransport(() => ({
+    const { transport, calls } = createMethodFakeEngine("crawl.map", () => ({
       result: {
         status: "complete",
         seed_url: "https://example.test/",
@@ -180,7 +111,7 @@ describe("Foxhound.map (crawl.map)", () => {
   });
 
   test("refuses zero timeout and pre-aborted signal before sending", async () => {
-    const { transport, calls } = makeMapTransport(() => ({
+    const { transport, calls } = createMethodFakeEngine("crawl.map", () => ({
       result: {},
     }));
     const foxhound = await connectOver(transport);

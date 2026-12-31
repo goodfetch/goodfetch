@@ -161,6 +161,9 @@ function safeTraceState(createTraceState: unknown, header: string): unknown {
   try {
     return Reflect.apply(createTraceState, undefined, [header]);
   } catch {
+    // Best-effort per ADR 0132 and W3C Trace Context: an unreadable or rejected
+    // `tracestate` header is dropped so the incoming handler still runs under
+    // the valid `traceparent`.
     return undefined;
   }
 }

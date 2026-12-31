@@ -171,79 +171,89 @@ impl Columns {
     /// [`EncodingError::CsvHeaderCollision`] under [`Nested::Flatten`] when two
     /// distinct source paths flatten to the same column header.
     pub(crate) fn see(&mut self, json: &str) -> Result<(), EncodingError> {
-        match self.nested {
-            Nested::Json => {
-                let mut parsed = Vec::new();
-                for (name, value) in members(json)?.unwrap_or_default() {
-                    let (cell, kind) = read(value)?;
-                    parsed.push((name, cell, kind));
-                }
-                for (name, cell, kind) in parsed {
-                    let column = if let Some(&column) = self.index.get(&name) {
-                        column
-                    } else {
-                        self.measure(&name);
-                        self.index.insert(name.clone(), self.names.len());
-                        self.names.push(name);
-                        self.kinds.push(Kind::Unseen);
-                        self.names.len() - 1
-                    };
-                    self.measure(cell.text());
-                    self.kinds[column] = self.kinds[column].with(kind);
-                }
-            }
-            Nested::Flatten => {
-                let mut leaves = Vec::new();
-                let mut stack = Vec::new();
-                for (name, value) in members(json)?.unwrap_or_default() {
-                    stack.push(name);
-                    collect_flattened(&mut stack, value, &mut leaves)?;
-                    stack.pop();
-                }
-                let mut seen_in_record: HashMap<&str, &[String]> = HashMap::new();
-                for (name, path, _) in &leaves {
-                    if let Some(&column) = self.index.get(name) {
-                        if self.paths[column] != *path {
-                            return Err(EncodingError::CsvHeaderCollision(CsvHeaderCollision {
-                                header: name.clone(),
-                                first: self.paths[column].clone(),
-                                second: path.clone(),
-                            }));
+        self.see_batch([json])
+    }
+
+    /// Incorporates every Record in `jsons` atomically without cloning
+    /// [`Columns`]: if any Record fails JSON parsing or triggers a flattened
+    /// CSV header collision, the previously accepted column state stays
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodingError::InvalidRecordJson`] when any item is not valid JSON, or
+    /// [`EncodingError::CsvHeaderCollision`] under [`Nested::Flatten`] when two
+    /// distinct source paths flatten to the same column header.
+    pub(crate) fn see_batch<'a>(
+        &mut self,
+        jsons: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), EncodingError> {
+        let mut staged: Vec<(String, Option<Vec<String>>, Cell, Kind)> = Vec::new();
+        let mut batch_paths: HashMap<String, Vec<String>> = HashMap::new();
+        let mut count = 0_u64;
+        for json in jsons {
+            count += 1;
+            visit_fields(self.nested, json, &mut |stack, value| {
+                let name = if stack.len() == 1 {
+                    stack[0].clone()
+                } else {
+                    stack.join(".")
+                };
+                let path = match self.nested {
+                    Nested::Json => None,
+                    Nested::Flatten => {
+                        if let Some(&column) = self.index.get(&name) {
+                            if self.paths[column].as_slice() != stack {
+                                return Err(EncodingError::CsvHeaderCollision(
+                                    CsvHeaderCollision {
+                                        header: name,
+                                        first: self.paths[column].clone(),
+                                        second: stack.to_vec(),
+                                    },
+                                ));
+                            }
+                            None
+                        } else if let Some(prev) = batch_paths.get(&name) {
+                            if prev.as_slice() != stack {
+                                return Err(EncodingError::CsvHeaderCollision(
+                                    CsvHeaderCollision {
+                                        header: name,
+                                        first: prev.clone(),
+                                        second: stack.to_vec(),
+                                    },
+                                ));
+                            }
+                            None
+                        } else {
+                            let path = stack.to_vec();
+                            batch_paths.insert(name.clone(), path.clone());
+                            Some(path)
                         }
-                    } else if let Some(&prev) = seen_in_record.get(name.as_str()) {
-                        if prev != path.as_slice() {
-                            return Err(EncodingError::CsvHeaderCollision(CsvHeaderCollision {
-                                header: name.clone(),
-                                first: prev.to_vec(),
-                                second: path.clone(),
-                            }));
-                        }
-                    } else {
-                        seen_in_record.insert(name.as_str(), path.as_slice());
                     }
-                }
-                let mut parsed = Vec::with_capacity(leaves.len());
-                for (name, path, value) in leaves {
-                    let (cell, kind) = read(value)?;
-                    parsed.push((name, path, cell, kind));
-                }
-                for (name, path, cell, kind) in parsed {
-                    let column = if let Some(&column) = self.index.get(&name) {
-                        column
-                    } else {
-                        self.measure(&name);
-                        self.index.insert(name.clone(), self.names.len());
-                        self.names.push(name);
-                        self.paths.push(path);
-                        self.kinds.push(Kind::Unseen);
-                        self.names.len() - 1
-                    };
-                    self.measure(cell.text());
-                    self.kinds[column] = self.kinds[column].with(kind);
-                }
-            }
+                };
+                let (cell, kind) = read(value)?;
+                staged.push((name, path, cell, kind));
+                Ok(())
+            })?;
         }
-        self.records += 1;
+        for (name, path, cell, kind) in staged {
+            let column = if let Some(&column) = self.index.get(&name) {
+                column
+            } else {
+                self.measure(&name);
+                let column = self.names.len();
+                self.index.insert(name.clone(), column);
+                self.names.push(name);
+                if let Some(path) = path {
+                    self.paths.push(path);
+                }
+                self.kinds.push(Kind::Unseen);
+                column
+            };
+            self.measure(cell.text());
+            self.kinds[column] = self.kinds[column].with(kind);
+        }
+        self.records += count;
         Ok(())
     }
 
@@ -291,62 +301,57 @@ impl Columns {
     /// [`EncodingError::InvalidRecordJson`] when `json` is not valid JSON.
     pub(crate) fn row(&self, json: &str) -> Result<Vec<Cell>, EncodingError> {
         let mut cells = vec![Cell::Empty; self.names.len()];
-        for (name, value) in self.fields(json)? {
-            if let Some(&column) = self.index.get(&name) {
+        visit_fields(self.nested, json, &mut |stack, value| {
+            let column = if stack.len() == 1 {
+                self.index.get(&stack[0]).copied()
+            } else {
+                self.index.get(&stack.join(".")).copied()
+            };
+            if let Some(column) = column {
                 cells[column] = read(value)?.0;
             }
-        }
+            Ok(())
+        })?;
         Ok(cells)
-    }
-
-    /// The fields of the Record whose committed JSON text is `json` as
-    /// columns, in the order the text holds them: its own, or under
-    /// [`Nested::Flatten`] each leaf of its objects by its dotted path.
-    fn fields<'a>(&self, json: &'a str) -> Result<Vec<(String, &'a RawValue)>, EncodingError> {
-        let mut fields = Vec::new();
-        for (name, value) in members(json)?.unwrap_or_default() {
-            self.field(name, value, &mut fields)?;
-        }
-        Ok(fields)
-    }
-
-    fn field<'a>(
-        &self,
-        name: String,
-        value: &'a RawValue,
-        fields: &mut Vec<(String, &'a RawValue)>,
-    ) -> Result<(), EncodingError> {
-        let object = match self.nested {
-            Nested::Flatten => members(value.get())?.filter(|object| !object.is_empty()),
-            Nested::Json => None,
-        };
-        match object {
-            Some(object) => {
-                for (inner, value) in object {
-                    self.field(format!("{name}.{inner}"), value, fields)?;
-                }
-            }
-            None => fields.push((name, value)),
-        }
-        Ok(())
     }
 }
 
-/// Collects each flattened leaf under [`Nested::Flatten`] as its dotted
-/// header, its ordered path segments, and its raw JSON value.
-fn collect_flattened<'a>(
+/// Walks every field of the JSON Record `json` in text order: top-level
+/// members under [`Nested::Json`], or recursively flattened leaf paths under
+/// [`Nested::Flatten`], invoking `on_leaf` with each leaf's path segments and
+/// raw JSON value.
+fn visit_fields<'a>(
+    nested: Nested,
+    json: &'a str,
+    on_leaf: &mut impl FnMut(&[String], &'a RawValue) -> Result<(), EncodingError>,
+) -> Result<(), EncodingError> {
+    let mut stack = Vec::new();
+    for (name, value) in members(json)?.unwrap_or_default() {
+        stack.push(name);
+        visit_value(nested, &mut stack, value, on_leaf)?;
+        stack.pop();
+    }
+    Ok(())
+}
+
+fn visit_value<'a>(
+    nested: Nested,
     stack: &mut Vec<String>,
     value: &'a RawValue,
-    leaves: &mut Vec<(String, Vec<String>, &'a RawValue)>,
+    on_leaf: &mut impl FnMut(&[String], &'a RawValue) -> Result<(), EncodingError>,
 ) -> Result<(), EncodingError> {
-    if let Some(object) = members(value.get())?.filter(|object| !object.is_empty()) {
+    let object = match nested {
+        Nested::Flatten => members(value.get())?.filter(|object| !object.is_empty()),
+        Nested::Json => None,
+    };
+    if let Some(object) = object {
         for (inner, child) in object {
             stack.push(inner);
-            collect_flattened(stack, child, leaves)?;
+            visit_value(nested, stack, child, on_leaf)?;
             stack.pop();
         }
     } else {
-        leaves.push((stack.join("."), stack.clone(), value));
+        on_leaf(stack, value)?;
     }
     Ok(())
 }

@@ -10,7 +10,7 @@ import { isAbsolute, resolve as resolvePath } from "node:path";
 import { AttachedEngine, type EngineExit } from "./attached-engine.ts";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import { errorOfReply, type ErrorClasses } from "./errors.ts";
-import { isRecord, META, type MessageId } from "./framing.ts";
+import { isRecord, META } from "./framing.ts";
 import {
   markLocalValidation,
   runtimeMessage,
@@ -23,8 +23,6 @@ import {
   ClosedError,
   CollieOperations,
   collieOperations,
-  DaemonUnreachableError,
-  DeadlineExceededError,
   EngineExitedError,
   EngineOutputInvalidError,
   GoodfetchError,
@@ -79,7 +77,6 @@ import {
   phaseExceeded,
   type ChannelBounds,
   type ChannelOpenOptions,
-  type ClientDeadline,
   type OperationClasses,
   type Transport,
   type TransportEnd,
@@ -93,10 +90,18 @@ import {
   type TraceContextRunner,
   type TraceContextSource,
 } from "./trace-context.ts";
-import { openEventsStream, type RedirectedEventsChannel } from "./stream.ts";
-import { normalizeRedirectUrl } from "./remote-address.ts";
-import { openWebSocket } from "./websocket-transport.ts";
-import { WEBSOCKET_SUBPROTOCOL } from "./generated/connection.ts";
+import {
+  openEventsStream,
+  runMovedAdvertiseUrl,
+  type RedirectedEventsChannel,
+  type Stream,
+} from "./stream.ts";
+import {
+  followRunMovedCall,
+  openRedirectableStream,
+  openRedirectChannel,
+  type ConnectLimit,
+} from "./redirect.ts";
 import { fromWire, toWire, type Wire, type WireTypes } from "./wire.ts";
 
 /** How long opening waits for `hello`'s answer when `connect()`'s `timeout` is left out: `timeout.connect`'s default (ADR 0083). */
@@ -342,17 +347,7 @@ export interface ClientConnectionOptions extends SdkHandlerOptions {
 /** What serves one kind of the engine's requests: it answers the result, or throws the error to answer. */
 export type Served = (params: unknown, signal: AbortSignal) => Promise<unknown>;
 
-/** A call the engine streams to, as many notifications as its Client grants credits for. */
-export interface Stream {
-  /** The call's JSON-RPC request ID, when opened directly on a `ClientConnection`. */
-  readonly id?: MessageId;
-  /** Its answer, once the engine has sent what it streams. */
-  readonly result: Promise<unknown>;
-  /** Lets the engine send `credits` more notifications. */
-  grant(credits: number): void;
-  /** Sends a client-to-engine notification (such as `$/seeds`), when opened directly on a `ClientConnection`. */
-  notify?(method: string, params: unknown): void;
-}
+export type { Stream } from "./stream.ts";
 
 /** The common Connection under each Product's Connection type. */
 export class ClientConnection implements AsyncDisposable {
@@ -544,18 +539,15 @@ export class ClientConnection implements AsyncDisposable {
    */
   #subscribe(opened: ChannelOpenOptions, runId?: string): Stream {
     // It belongs to no one caller, so it carries no Trace context (ADR 0132).
-    return this.#openEventsSubscribe(runId === undefined ? {} : { run_id: runId }, opened);
+    return this.openEventsStream(runId === undefined ? {} : { run_id: runId }, opened);
   }
 
   /**
-   * Opens an `events.subscribe` stream with relink param preservation,
+   * @internal Opens an `events.subscribe` stream with relink param preservation,
    * single-hop `StreamRedirect` / `run_moved` handling, and mid-stream primary
    * re-issue (ADR 0055).
    */
-  #openEventsSubscribe(
-    params: Readonly<Record<string, unknown>>,
-    options: ChannelOpenOptions,
-  ): Stream {
+  openEventsStream(params: Readonly<Record<string, unknown>>, options: ChannelOpenOptions): Stream {
     this.#openOrThrow("events.subscribe");
     const signal =
       options.signal === undefined
@@ -1000,119 +992,21 @@ export class ClientConnection implements AsyncDisposable {
   /** Sends the streamed call `method` with `params` as they are, following `run_moved` once before any item arrives (ADR 0055). */
   #open(method: string, params: unknown, options: ChannelOpenOptions): Stream {
     this.#openOrThrow(method);
-    if (method === "events.subscribe") {
-      return this.#openEventsSubscribe(isRecord(params) ? params : {}, options);
-    }
-    const streamSignal =
-      options.signal === undefined
-        ? this.#closingStreams.signal
-        : AbortSignal.any([options.signal, this.#closingStreams.signal]);
-    let receivedAny = false;
-    const wrappedNotified =
-      options.notified === undefined
-        ? undefined
-        : (noteMethod: string, noteParams: unknown): void => {
-            receivedAny = true;
-            options.notified?.(noteMethod, noteParams);
-          };
-    const initial = this.#channel.open(method, params, {
-      ...options,
-      notified: wrappedNotified,
-    });
-    let activeChannel: Channel = this.#channel;
-    let activeId: MessageId = initial.id;
-    let redirecting = false;
-    let grantedBeforeRedirect = 0;
-    let pendingGrants = 0;
-    const pendingNotes: Array<{ readonly method: string; readonly params: unknown }> = [];
-
-    const remapParams = (noteParams: unknown): unknown => {
-      if (
-        activeChannel !== this.#channel &&
-        isRecord(noteParams) &&
-        noteParams["id"] === initial.id
-      ) {
-        return { ...noteParams, id: activeId };
-      }
-      return noteParams;
-    };
-
-    const result = initial.result.catch(async (error: unknown) => {
-      if (receivedAny) {
-        throw error;
-      }
-      const advertiseUrl = runMovedAdvertiseUrl(error);
-      if (advertiseUrl === undefined) {
-        throw error;
-      }
-      const { clientDeadline } = initial;
-      const handshakeBudgetMs =
-        clientDeadline === undefined
-          ? undefined
-          : this.#remainingClientBudget(method, clientDeadline);
-      redirecting = true;
-      let redirected: RedirectedEventsChannel;
-      try {
-        redirected = await this.#openRedirectChannel(
+    return openRedirectableStream(
+      this.#channel,
+      (advertiseUrl, callOptions, originalError, callBudgetMs, callLimit) =>
+        this.#openRedirectChannel(
           advertiseUrl,
-          { signal: streamSignal, deadline: options.deadline },
-          error,
-          handshakeBudgetMs,
-          clientDeadline?.limit,
-        );
-      } catch (redirectError) {
-        redirecting = false;
-        throw redirectError;
-      }
-      try {
-        let redirectOptions: ChannelOpenOptions = { ...options, signal: streamSignal };
-        if (clientDeadline !== undefined && options.deadline !== undefined) {
-          const remainingAfter = this.#remainingClientBudget(method, clientDeadline);
-          redirectOptions = {
-            ...redirectOptions,
-            deadline: { ...options.deadline, value: remainingAfter },
-          };
-        }
-        const next = redirected.channel.open(method, params, redirectOptions);
-        activeChannel = redirected.channel;
-        activeId = next.id;
-        redirecting = false;
-        const totalCredits = grantedBeforeRedirect + pendingGrants;
-        pendingGrants = 0;
-        if (totalCredits > 0) {
-          redirected.channel.notify("$/credit", { id: next.id, credits: totalCredits });
-        }
-        for (const note of pendingNotes.splice(0)) {
-          redirected.channel.notify(note.method, remapParams(note.params));
-        }
-        return await next.result;
-      } finally {
-        redirecting = false;
-        await redirected.close();
-      }
-    });
-
-    return {
-      id: initial.id,
-      result,
-      grant: (credits) => {
-        if (redirecting) {
-          pendingGrants += credits;
-          return;
-        }
-        if (!receivedAny && activeChannel === this.#channel) {
-          grantedBeforeRedirect += credits;
-        }
-        activeChannel.notify("$/credit", { id: activeId, credits });
-      },
-      notify: (noteMethod, noteParams) => {
-        if (redirecting) {
-          pendingNotes.push({ method: noteMethod, params: noteParams });
-          return;
-        }
-        activeChannel.notify(noteMethod, remapParams(noteParams));
-      },
-    };
+          callOptions,
+          originalError,
+          callBudgetMs,
+          callLimit,
+        ),
+      this.#closingStreams.signal,
+      method,
+      params,
+      options,
+    );
   }
 
   /** Serves the engine's requests of `method` with `served`; a method none serves is answered `-32601`. */
@@ -1154,7 +1048,9 @@ export class ClientConnection implements AsyncDisposable {
     if (advertiseUrl === undefined) {
       throw outcome.error;
     }
-    return await this.#followRunMoved(
+    return await followRunMovedCall(
+      (url, callOptions, originalError, callBudgetMs, callLimit) =>
+        this.#openRedirectChannel(url, callOptions, originalError, callBudgetMs, callLimit),
       advertiseUrl,
       operation,
       carried,
@@ -1165,233 +1061,29 @@ export class ClientConnection implements AsyncDisposable {
     );
   }
 
-  /**
-   * Opens a temporary WebSocket channel to `advertiseUrl`, completes `hello`
-   * bounded by the tighter of `timeout.connect` and the call's budget
-   * (reduced `firstDispatchedTimeoutMs`, remaining Client-kept budget, or
-   * explicit deadline), and checks `speaks()` on the redirected `hello` reply
-   * (ADR 0038, ADR 0055).
-   */
-  async #openRedirectChannel(
+  #openRedirectChannel(
     advertiseUrl: string,
     options: CallOptions,
     originalError: unknown,
     callBudgetMs?: number,
     callLimit?: ErrorLimit,
   ): Promise<RedirectedEventsChannel> {
-    const target = normalizeRedirectUrl(advertiseUrl);
-    if (target === undefined) {
-      throw originalError;
-    }
-    const connect = connectLimit(this.#options.timeout, this.#options.project);
-    const callMs =
-      callBudgetMs ??
-      (typeof options.deadline?.value === "number" ? options.deadline.value : undefined);
-    let boundMs: number | undefined = connect?.value;
-    if (callMs !== undefined && (boundMs === undefined || callMs < boundMs)) {
-      boundMs = callMs;
-    }
-    const startedAt = Date.now();
-    const timeoutController = boundMs === undefined ? undefined : new AbortController();
-    let timedOut = false;
-    const timer =
-      boundMs === undefined || timeoutController === undefined
-        ? undefined
-        : setTimeout(() => {
-            timedOut = true;
-            timeoutController.abort();
-          }, boundMs);
-    const handshakeSignal =
-      options.signal !== undefined && timeoutController !== undefined
-        ? AbortSignal.any([options.signal, timeoutController.signal])
-        : (options.signal ?? timeoutController?.signal);
-
-    const exceeded = (): Error => {
-      const limit: ErrorLimit =
-        connect !== null && boundMs === connect.value
-          ? connect.limit
-          : (callLimit ?? {
-              key: options.deadline?.key ?? TIMEOUT_CONNECT,
-              value: boundMs ?? 0,
-              layer: "run",
-              origin: "argument",
-            });
-      return phaseExceeded(
-        `${limit.key} (${boundMs ?? 0} ms) passed before the Group member at ${advertiseUrl} completed the redirected handshake`,
-        `Raise connect()'s timeout, or check why the target Group member at ${advertiseUrl} did not answer.`,
-        limit,
-        startedAt,
-        "hello",
-      );
-    };
-
-    try {
-      const transport = await openWebSocket(target.wsUrl, {
-        origin: target.origin,
-        signal: handshakeSignal,
-      });
-      if (timedOut) {
-        throw exceeded();
-      }
-      if (transport === undefined) {
-        throw new DaemonUnreachableError(
-          `No Group member at ${advertiseUrl} opened a WebSocket of subprotocol ${WEBSOCKET_SUBPROTOCOL}`,
-          {
-            fix: "Check that the target Group member is running and reachable at its advertise_url.",
-          },
-        );
-      }
-      const { errorClasses, operationNames, bounds } = this.#options;
-      let transportEnded = false;
-      const channel = new Channel(
-        transport,
-        {
-          ended: async () => {
-            transportEnded = true;
-            return new ClosedError(
-              runtimeMessage("the redirected Group member closed the connection", {
-                fix: CONNECT_AGAIN,
-              }),
-              { fix: CONNECT_AGAIN },
-            );
-          },
-          failure: (error) => errorOfReply(error, errorClasses),
-          operationNames,
-          serve: (method, reqParams, signal) => this.#served.get(method)?.(reqParams, signal),
-          notified: (method, reqParams) => {
-            if (method === LOG) {
-              logEngineEvent(this.#logger, reqParams);
-            }
-          },
-        },
-        bounds,
-      );
-      let engineInstance: string | undefined;
-      try {
-        const answer = await channel.call("hello", this.#helloParams(this.#options), {
-          signal: handshakeSignal,
-        });
-        this.#assertProtocolVersion(answer);
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the one answer checked is the protocol version it speaks, above (STYLE.md).
-        const greeted = fromWire(
-          answer,
-          { type: "HelloResult" satisfies CollieWireType },
-          collieWire.types,
-        ) as HelloResult;
-        channel.capCallsInFlight(greeted.maxCallsInFlight ?? Number.POSITIVE_INFINITY);
-        channel.boundByTimeoutSettings(greeted.timeouts ?? []);
-        engineInstance =
-          typeof greeted.engineInstance === "string" ? greeted.engineInstance : undefined;
-      } catch (error) {
-        await channel.close();
-        if (timedOut) {
-          throw exceeded();
-        }
-        throw error;
-      }
-      return {
-        channel,
-        engineInstance,
-        transportEnded: () => transportEnded,
-        close: () => channel.close(),
-      };
-    } catch (error) {
-      if (timedOut) {
-        throw exceeded();
-      }
-      throw error;
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-    }
-  }
-
-  /**
-   * Follows a `run_moved` redirect to the named Group member's `advertise_url`
-   * once (ADR 0038, ADR 0055). For engine-kept explicit timeouts, sends any
-   * reduced `firstDispatchedTimeoutMs` untouched as wire `params["timeout"]`
-   * without subtracting redirect RTT or handshake duration; for Client-kept
-   * deadlines (`rewriteTimeoutParam: false`, e.g. `dispatchTimeout`), fails
-   * closed when expired and carries remaining wall budget (1 ms floor) across
-   * handshake and redirected call without mutating wire `params["timeout"]`.
-   */
-  async #followRunMoved(
-    advertiseUrl: string,
-    operation: string,
-    params: unknown,
-    options: CallOptions,
-    firstDispatchedTimeoutMs: number | undefined,
-    clientDeadline: ClientDeadline | undefined,
-    originalError: unknown,
-  ): Promise<unknown> {
-    const deadline = options.deadline;
-    const handshakeBudgetMs =
-      clientDeadline !== undefined
-        ? this.#remainingClientBudget(operation, clientDeadline)
-        : firstDispatchedTimeoutMs;
-    const redirected = await this.#openRedirectChannel(
+    return openRedirectChannel(
+      {
+        connect: connectLimit(this.#options.timeout, this.#options.project),
+        errorClasses: this.#options.errorClasses,
+        operationNames: this.#options.operationNames,
+        bounds: this.#options.bounds,
+        logger: this.#logger,
+        serve: (method, reqParams, signal) => this.#served.get(method)?.(reqParams, signal),
+        helloParams: () => this.#helloParams(this.#options),
+        assertProtocolVersion: (answer) => this.#assertProtocolVersion(answer),
+      },
       advertiseUrl,
       options,
       originalError,
-      handshakeBudgetMs,
-      clientDeadline?.limit,
-    );
-    let redirectParams = params;
-    let redirectOptions: CallOptions = options;
-    if (clientDeadline !== undefined && deadline !== undefined) {
-      let remainingAfter: number;
-      try {
-        remainingAfter = this.#remainingClientBudget(operation, clientDeadline);
-      } catch (budgetError) {
-        await redirected.close();
-        throw budgetError;
-      }
-      redirectOptions = {
-        ...options,
-        deadline: { ...deadline, value: remainingAfter },
-      };
-    } else {
-      if (firstDispatchedTimeoutMs !== undefined && isRecord(params)) {
-        redirectParams = { ...params, timeout: firstDispatchedTimeoutMs };
-      }
-      if (firstDispatchedTimeoutMs !== undefined && deadline !== undefined) {
-        redirectOptions = {
-          ...options,
-          deadline: { ...deadline, value: firstDispatchedTimeoutMs },
-        };
-      }
-    }
-    try {
-      return await redirected.channel.call(operation, redirectParams, redirectOptions);
-    } finally {
-      await redirected.close();
-    }
-  }
-
-  #remainingClientBudget(operation: string, deadline: ClientDeadline): number {
-    const remaining = deadline.expiresAt - Date.now();
-    if (remaining <= 0) {
-      throw this.#clientDeadlineExceeded(operation, deadline);
-    }
-    return Math.max(1, Math.ceil(remaining));
-  }
-
-  #clientDeadlineExceeded(
-    operation: string,
-    { limit, expiresAt }: ClientDeadline,
-  ): DeadlineExceededError {
-    return new DeadlineExceededError(
-      `the call waited ${limit.value} ms after dispatch without an answer`,
-      {
-        code: "deadline_exceeded",
-        group: "deadline_exceeded",
-        retryable: true,
-        operation,
-        fix: "Inspect the Run through authorized reads before trying again.",
-        limit,
-        details: { elapsed: Math.max(0, Date.now() - (expiresAt - limit.value)) },
-      },
+      callBudgetMs,
+      callLimit,
     );
   }
 
@@ -1661,12 +1353,6 @@ export class ClientConnection implements AsyncDisposable {
   }
 }
 
-/** How long opening a Connection waits for `hello`'s answer, and the setting that says so. */
-interface ConnectLimit {
-  readonly value: number;
-  readonly limit: ErrorLimit;
-}
-
 /**
  * The `timeout.connect` limit of a `connect()` whose `timeout` is
  * `timeout`, already checked by `timeoutOf`, and which read `project`: at
@@ -1886,25 +1572,4 @@ function speaks(version: string): boolean {
     return ownMajor === 0 && minor === ownMinor;
   }
   return major === ownMajor && minor >= ownMinor;
-}
-
-/**
- * Extracts `advertise_url` from a `run_moved` error's details, when present
- * and non-empty (ADR 0055).
- */
-function runMovedAdvertiseUrl(error: unknown): string | undefined {
-  if (!(error instanceof GoodfetchError) || error.code !== "run_moved") {
-    return undefined;
-  }
-  const details = error.details;
-  if (typeof details !== "object" || details === null) {
-    return undefined;
-  }
-  const url =
-    "advertise_url" in details
-      ? details.advertise_url
-      : "advertiseUrl" in details
-        ? details.advertiseUrl
-        : undefined;
-  return typeof url === "string" && url.length > 0 ? url : undefined;
 }

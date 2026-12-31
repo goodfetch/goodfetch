@@ -15,7 +15,7 @@ use data_encoding::BASE64URL_NOPAD;
 use ed25519_dalek::{Signer as _, SigningKey};
 use goodfetch_protocol::catalog::{OperationClass, Product};
 use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
-use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Message, RequestId};
 use goodfetch_protocol::mcp::ContinuationUnsupportedReason;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ProtocolVersion};
 use rmcp::service::{RoleClient, ServiceExt as _};
@@ -23,7 +23,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt as _, BufReader, DuplexStream};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -48,16 +48,12 @@ use crate::projection::{tools_list_wire_bytes, verify_zero_inline_base64_in_json
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
+use crate::test_harness::{
+    hello_ok_value, multi_thread_runtime as test_runtime, try_read_json_message as read_message,
+    try_read_tool_request_from_lines as read_next_tool_request, write_json_line as write_line,
+};
 use crate::tests::{BROWSER_CAP, CRAWL_CAP, FULL_CAP, ToolsListCap};
 use crate::transports;
-
-fn test_runtime() -> tokio::runtime::Runtime {
-    goodfetch_runtime::multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-}
 
 fn default_limits() -> ContinuationLimits {
     ContinuationLimits {
@@ -91,45 +87,14 @@ fn structured(result: &CallToolResult) -> &Value {
 }
 
 fn hello_ok(id: &RequestId, timeouts: &Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "protocol_version": "0.1",
-            "product": "collie",
-            "product_version": "0.1.0",
-            "engine_instance": "01continuationtestengine00",
-            "max_calls_in_flight": 16,
-            "timeouts": timeouts,
-        }
-    })
-}
-
-async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
-    let mut bytes = serde_json::to_vec(value).unwrap();
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await.unwrap();
-    writer.flush().await.unwrap();
-}
-
-async fn read_message<R: tokio::io::AsyncRead + Unpin>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-) -> Option<Message> {
-    let line = lines.next_line().await.ok()??;
-    serde_json::from_str(&line).ok()
-}
-
-async fn read_next_tool_request<R: tokio::io::AsyncRead + Unpin>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-) -> Option<Request> {
-    loop {
-        match read_message(lines).await? {
-            Message::Request(req) if req.method == "events.subscribe" => {}
-            Message::Notification(notif) if notif.method == "$/credit" => {}
-            Message::Request(req) => return Some(req),
-            Message::Notification(_) | Message::Response(_) | Message::Error(_) => {}
-        }
-    }
+    let entries = timeouts.as_array().map_or(&[][..], Vec::as_slice);
+    hello_ok_value(
+        id,
+        Product::Collie,
+        "01continuationtestengine00",
+        Some(16),
+        entries,
+    )
 }
 
 async fn start_in_memory_continuation<F, Fut>(
@@ -2647,17 +2612,16 @@ impl EngineConnector for ReconnectContinuationConnector {
     }
 }
 
-async fn poll_until_continuation_lost<F, Fut>(mut read_once: F) -> Value
+async fn await_continuation_lost<F, Fut>(mut read_once: F) -> Value
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Value>,
 {
-    for _ in 0..80 {
+    for _ in 0..8 {
         let page = read_once().await;
         if page["status"] == "lost" {
             return page;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
     }
     panic!("continuation did not transition to lost after link drop");
 }
@@ -2731,14 +2695,14 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
         assert_eq!(structured(&started)["status"], "running");
 
         stdio_drop.cancel();
-        let lost_page = poll_until_continuation_lost(|| {
+        let lost_page = await_continuation_lost(|| {
             let peer = stdio_client.peer().clone();
             let id = cont_id.clone();
             async move {
                 let res = peer
                     .call_tool(
                         CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(
-                            obj(json!({ "continuation_id": id, "cursor": 0, "wait_ms": 0 })),
+                            obj(json!({ "continuation_id": id, "cursor": 0, "wait_ms": 5_000 })),
                         ),
                     )
                     .await
@@ -2870,14 +2834,14 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
             .unwrap()
             .to_owned();
         http_drop.cancel();
-        let stateful_lost = poll_until_continuation_lost(|| {
+        let stateful_lost = await_continuation_lost(|| {
             let peer = http_client.peer().clone();
             let id = stateful_cont_id.clone();
             async move {
                 let res = peer
                     .call_tool(
                         CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(
-                            obj(json!({ "continuation_id": id, "cursor": 0, "wait_ms": 0 })),
+                            obj(json!({ "continuation_id": id, "cursor": 0, "wait_ms": 5_000 })),
                         ),
                     )
                     .await
@@ -2991,7 +2955,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
             .to_owned();
 
         stateless_drop.cancel();
-        let stateless_lost = poll_until_continuation_lost(|| {
+        let stateless_lost = await_continuation_lost(|| {
             let http = http.clone();
             let url = stateless_url.clone();
             let tok = token_alice.clone();
@@ -3002,7 +2966,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
                     &url,
                     &tok,
                     CONTINUATION_READ_TOOL_NAME,
-                    json!({ "continuation_id": id, "cursor": 0, "wait_ms": 0 }),
+                    json!({ "continuation_id": id, "cursor": 0, "wait_ms": 5_000 }),
                 )
                 .await;
                 body["result"]["structuredContent"].clone()

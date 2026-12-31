@@ -971,7 +971,7 @@ mod tests {
 #[cfg(all(test, goodfetch_loom))]
 mod loom_tests {
     use super::{AttemptCounter, Counter};
-    use crate::sync::Arc;
+    use goodfetch_sync::Arc;
     use loom::thread;
 
     /// Concurrent adds, subtracts and reads across two threads always end at 0

@@ -68,7 +68,7 @@ describe("an AI work result", { tags: ["story:11-34", "error:not_verified"] }, (
       ],
       reported: { claim: "done", message: "found her" },
     });
-    expect(error.fix).toBeDefined();
+    expect(error.fix).toContain("`ended` and `verdict`");
     expect(error.message).toContain("rejected");
   });
 

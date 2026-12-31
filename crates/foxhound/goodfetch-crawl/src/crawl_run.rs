@@ -15,7 +15,6 @@ use goodfetch_engine::admission::{Admission, AdmissionError};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::governor::RunGovernor;
-use goodfetch_engine::home::Home;
 use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::politeness::{Politeness, RunPoliteness};
 use goodfetch_engine::response_recording::Recorder;
@@ -29,18 +28,15 @@ use goodfetch_engine::runs::{
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{
-    BrowserRun, BuiltError, FetchTiers, HandOver, HopChecks, HttpTier, LocalSource, PooledSession,
-    Requester, RobotsTxtCopies, RunHandOver, ServeRequest, SitePreferences, TierChoice, Unfollowed,
+    BrowserRun, HopChecks, HttpTier, RobotsTxtCopies, RunHandOver, SitePreferences,
 };
 use goodfetch_frontier::DomainKeys;
-use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::foxhound::crawl::{
-    CRAWL_ANALYSIS_BUDGET_SCOPE, CRAWL_ANALYSIS_MAX_PENDING_BYTES, CrawlRequest,
+    CRAWL_ANALYSIS_BUDGET_SCOPE, CRAWL_ANALYSIS_MAX_PENDING_BYTES,
 };
 use goodfetch_protocol::foxhound::settings::{
     POLITENESS_DOMAIN_ADAPTIVE_DELAY, POLITENESS_DOMAIN_CONCURRENCY, POLITENESS_DOMAIN_DELAY,
 };
-use goodfetch_protocol::page::{Navigated, PageId};
 use goodfetch_protocol::response_limits::NETWORK_MAX_BODY_SIZE;
 use goodfetch_protocol::run::{EndingError, RunKind};
 use goodfetch_sink::{Delivery, Sinks};
@@ -48,8 +44,8 @@ use goodfetch_sink::{Delivery, Sinks};
 /// A crawl's record of its live Run, which its delivery, its attempts and
 /// the calls that reach the live crawl share.
 ///
-/// Shared Run powers live on the private `browser` (`BrowserRun`); this struct
-/// exposes only the powers and delegated fetch-tier operations a crawl needs.
+/// Shared Run powers live on [`BrowserRun`], exposed via [`Self::browser`] so
+/// callers invoke `FetchTiers` directly without pass-through wrappers.
 pub(crate) struct CrawlRun {
     /// Its end, with whether `run.finish` let it finish.
     end: RunEnd,
@@ -356,6 +352,11 @@ impl CrawlRun {
         self.end.is_decided()
     }
 
+    /// The shared [`BrowserRun`] record passed directly to `FetchTiers`.
+    pub(crate) fn browser(&self) -> &Arc<BrowserRun> {
+        &self.browser
+    }
+
     /// The Run's identity.
     pub(crate) fn identity(&self) -> &RunIdentity {
         &self.browser.identity
@@ -432,32 +433,6 @@ impl CrawlRun {
             .recorder(self.browser.identity.id())
     }
 
-    /// Builds this Run's shared HTTP tier on `tiers`.
-    pub(crate) fn build_http_tier<'a>(
-        &'a self,
-        tiers: &'a FetchTiers,
-        context: &'a CallContext,
-        settings: &'a Resolved,
-        local: Option<LocalSource>,
-    ) -> impl Future<Output = Result<HttpTier, BuiltError>> + 'a {
-        tiers.built(&self.browser, context, settings, local)
-    }
-
-    /// Starts preparing served-page formats on `tiers` for this Run.
-    pub(crate) fn prepare_served_formats(&self, tiers: &FetchTiers) {
-        tiers.prepare_served_formats(&self.browser);
-    }
-
-    /// Whether a browser is available for this Run on `tiers` without
-    /// downloading a missing build.
-    pub(crate) fn browser_available<'a>(
-        &'a self,
-        tiers: &'a FetchTiers,
-        context: &'a CallContext,
-    ) -> impl Future<Output = bool> + 'a {
-        tiers.browser_available(&self.browser, context)
-    }
-
     /// Builds the shared [`RunHandOver`] carried into each attempt of this Run
     /// (ADR 0138).
     pub(crate) fn hand_over(
@@ -500,106 +475,6 @@ impl CrawlRun {
                 settings.get(&NETWORK_MAX_BODY_SIZE),
             ),
         })
-    }
-
-    /// Serves a light-browser in-memory request on `tiers` for this Run.
-    pub(crate) fn light_in_memory<'a>(
-        &'a self,
-        tiers: &'a FetchTiers,
-        tier: &'a HttpTier,
-        request: ServeRequest<'a>,
-        requester: &'a Requester<'a>,
-        choice: &'a TierChoice,
-        hand_over: &'a Arc<HandOver>,
-    ) -> impl Future<Output = Result<PageId, Unfollowed>> + 'a {
-        tiers.light_in_memory(tier, &self.browser, request, requester, choice, hand_over)
-    }
-
-    /// Serves an HTTP or browser-fetch request on `tiers` for this Run.
-    pub(crate) fn serve<'a>(
-        &'a self,
-        tiers: &'a FetchTiers,
-        tier: &'a HttpTier,
-        request: ServeRequest<'a>,
-        requester: &'a Requester<'a>,
-        choice: &'a TierChoice,
-        hand_over: &'a Arc<HandOver>,
-    ) -> impl Future<Output = Result<PageId, Unfollowed>> + 'a {
-        tiers.serve(tier, &self.browser, request, requester, choice, hand_over)
-    }
-
-    /// Replaces the response body of `page_id` after an `after_response` Hook
-    /// returned `{ body }` (ADR 0104).
-    pub(crate) fn replace_body<'a>(
-        &'a self,
-        tiers: &'a FetchTiers,
-        page_id: &'a PageId,
-        request_id: Option<&'a str>,
-        body: Vec<u8>,
-        encoding: goodfetch_engine::run_files::BodyEncodingHint<'a>,
-    ) -> impl Future<Output = Option<goodfetch_fetch_tier::PageFacts>> + 'a {
-        tiers.replace_body(&self.browser, page_id, request_id, body, encoding)
-    }
-
-    /// Opens a light-browser page on `tiers` for this Run.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors FetchTiers::open_light while keeping BrowserRun encapsulated"
-    )]
-    pub(crate) fn open_light<'a>(
-        &'a self,
-        tiers: &'a FetchTiers,
-        tier: &'a HttpTier,
-        pooled: &'a PooledSession,
-        request: &'a CrawlRequest,
-        choice: &'a TierChoice,
-        hand_over: &'a Arc<HandOver>,
-        pinned: (&'a Home, &'a PinnedBy),
-        before_navigate: Option<goodfetch_fetch_tier::BeforeNavigate<'a>>,
-        context: &'a CallContext,
-    ) -> impl Future<Output = Result<(PageId, Navigated), CallError>> + 'a {
-        tiers.open_light(
-            tier,
-            &self.browser,
-            pooled,
-            request,
-            choice,
-            hand_over,
-            pinned,
-            before_navigate,
-            context,
-        )
-    }
-
-    /// Serves a saved document on `tiers` for this Run (used by
-    /// `crawl.run_handler`, ADR 0105).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors FetchTiers::serve_saved while keeping BrowserRun encapsulated"
-    )]
-    pub(crate) fn serve_saved<'a>(
-        &'a self,
-        tiers: &'a FetchTiers,
-        tier: &'a HttpTier,
-        choice: &'a TierChoice,
-        hand_over: &'a Arc<HandOver>,
-        url: goodfetch_frontier::Url,
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: bytes::Bytes,
-        origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
-    ) -> impl Future<Output = Result<PageId, goodfetch_fetch_tier::Stop>> + 'a {
-        tiers.serve_saved(
-            tier,
-            &self.browser,
-            choice,
-            hand_over,
-            url,
-            status,
-            headers,
-            body,
-            origin,
-        )
     }
 
     /// Ends the Run as `ending` says, once its Sinks hold what its run

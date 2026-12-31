@@ -636,7 +636,7 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
         });
 
         let endpoint = Endpoint::Exposed(ExposedDaemon {
-            host: "127.0.0.1".to_owned(),
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
             port: 7878,
             authority: "127.0.0.1:7878".to_owned(),
             tls: false,
@@ -1015,7 +1015,7 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
     );
 
     let endpoint = Endpoint::Exposed(ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
         port: 7878,
         authority: "127.0.0.1:7878".to_owned(),
         tls: false,
@@ -1348,7 +1348,7 @@ fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_n
     );
 
     let endpoint = Endpoint::Exposed(ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
         port: 7878,
         authority: "127.0.0.1:7878".to_owned(),
         tls: false,
@@ -1701,7 +1701,7 @@ fn inspect_runs_batches_over_256_unique_ids_deduplicates_preserves_order_and_can
     );
 
     let endpoint = Endpoint::Exposed(ExposedDaemon {
-        host: "127.0.0.1".to_owned(),
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
         port: 7878,
         authority: "127.0.0.1:7878".to_owned(),
         tls: false,

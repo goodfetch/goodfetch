@@ -145,6 +145,7 @@ class AsyncConnection:
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            _warn=False,
         )
 
     async def start_recipe(
@@ -192,6 +193,7 @@ class AsyncConnection:
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            _warn=False,
         )
 
     async def start_catalog_run(
@@ -240,6 +242,7 @@ class AsyncConnection:
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            _warn=False,
         )
 
     async def open_run(self, run_id: str) -> AsyncRunView:
@@ -437,6 +440,7 @@ class Connection:
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            _warn=False,
         )
         run = call_sync(
             self._loop,
@@ -491,6 +495,7 @@ class Connection:
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            _warn=False,
         )
         run = call_sync(
             self._loop,
@@ -546,6 +551,7 @@ class Connection:
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            _warn=False,
         )
         run = call_sync(
             self._loop,

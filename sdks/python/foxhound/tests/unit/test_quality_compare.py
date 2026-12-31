@@ -2,12 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from typing import TYPE_CHECKING
-
-import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client.generated.errors import RunNotFoundError
 from goodfetch_collie_client.generated.models import RunId
 from goodfetch_foxhound import (
@@ -19,70 +14,7 @@ from goodfetch_foxhound import (
 )
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-
-class _CompareFakeEngine(ByteStream):
-    """In-memory fake engine answering `hello`, `run.compare_quality`, and `bye`."""
-
-    def __init__(
-        self,
-        on_compare: Callable[[dict[str, object]], dict[str, object]],
-    ) -> None:
-        self._on_compare = on_compare
-        self._send, self._recv = anyio.create_memory_object_stream[bytes](64)
-        self._buf = bytearray()
-        self.calls: list[dict[str, object]] = []
-
-    async def _send_json(self, message: dict[str, object]) -> None:
-        await self._send.send((json.dumps(message) + "\n").encode("utf-8"))
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._recv.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            message = json.loads(raw.decode("utf-8"))
-            method = message.get("method")
-            req_id = message.get("id")
-            if method == "hello":
-                await self._send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "01J0000000000000000000000",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "run.compare_quality":
-                params = message.get("params", {})
-                self.calls.append(params)
-                reply = self._on_compare(params)
-                await self._send_json({"jsonrpc": "2.0", "id": req_id, **reply})
-            elif method == "bye":
-                await self._send_json({"jsonrpc": "2.0", "id": req_id, "result": {}})
-                await self._send.aclose()
-
-    async def send_eof(self) -> None:
-        await self._send.aclose()
-
-    async def aclose(self) -> None:
-        await self._send.aclose()
-        await self._recv.aclose()
-
+from ._fake_engine import ScriptedFoxhoundEngine
 
 _SAMPLE_RESULT: dict[str, object] = {
     "result": {
@@ -163,7 +95,9 @@ _SAMPLE_RESULT: dict[str, object] = {
 @pytest.mark.anyio
 async def test_async_compare_quality_frames_params_and_decodes_result() -> None:
     """AsyncFoxhound.compare_quality sends run.compare_quality and decodes result."""
-    fake = _CompareFakeEngine(lambda _params: _SAMPLE_RESULT)
+    fake = ScriptedFoxhoundEngine.for_method(
+        "run.compare_quality", lambda _params: _SAMPLE_RESULT
+    )
     async with async_connect_over(fake) as foxhound:
         result = await foxhound.compare_quality(
             RunCompareQualityParams(
@@ -178,10 +112,10 @@ async def test_async_compare_quality_frames_params_and_decodes_result() -> None:
         )
 
     assert isinstance(result, RunCompareQualityResult)
-    assert len(fake.calls) == 1
-    assert fake.calls[0]["run_id"] == "cur-1"
-    assert fake.calls[0]["history_run_ids"] == ["hist-1"]
-    assert fake.calls[0]["sample_size"] == 2
+    assert len(fake.call_params) == 1
+    assert fake.call_params[0]["run_id"] == "cur-1"
+    assert fake.call_params[0]["history_run_ids"] == ["hist-1"]
+    assert fake.call_params[0]["sample_size"] == 2
     assert result.status == QualityStatus.warned
     assert result.population == QualityPopulation.sample
     assert result.reads_performed == 2
@@ -193,7 +127,9 @@ async def test_async_compare_quality_frames_params_and_decodes_result() -> None:
 
 def test_sync_compare_quality_frames_params_and_decodes_result() -> None:
     """Sync Foxhound.compare_quality matches async behavior."""
-    fake = _CompareFakeEngine(lambda _params: _SAMPLE_RESULT)
+    fake = ScriptedFoxhoundEngine.for_method(
+        "run.compare_quality", lambda _params: _SAMPLE_RESULT
+    )
     with connect_over(fake) as foxhound:
         result = foxhound.compare_quality(
             RunCompareQualityParams(run_id=RunId("cur-1"), disabled=False)
@@ -207,7 +143,8 @@ def test_sync_compare_quality_frames_params_and_decodes_result() -> None:
 @pytest.mark.anyio
 async def test_async_compare_quality_maps_run_not_found_error() -> None:
     """Engine run_not_found refusal maps to RunNotFoundError."""
-    fake = _CompareFakeEngine(
+    fake = ScriptedFoxhoundEngine.for_method(
+        "run.compare_quality",
         lambda _params: {
             "error": {
                 "code": -32001,
@@ -218,7 +155,7 @@ async def test_async_compare_quality_maps_run_not_found_error() -> None:
                     "run_id": "missing",
                 },
             }
-        }
+        },
     )
     async with async_connect_over(fake) as foxhound:
         with pytest.raises(RunNotFoundError):

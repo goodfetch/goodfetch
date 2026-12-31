@@ -6,8 +6,9 @@ import { z } from "zod";
 import { HookFailedError, type HookFailedDetails } from "@goodfetch/collie-client";
 import { idOfSession } from "@goodfetch/collie-client/generated";
 import { connectOver as connectCollieOver } from "@goodfetch/collie/testing";
-import { protocolCounts, type PlayedMessage } from "@goodfetch/test-support";
+import { protocolCounts } from "@goodfetch/test-support";
 import type { Transport } from "@goodfetch/collie-client/runtime";
+import { createFakeFoxhoundEngine, isRecord } from "../tests/helpers/fake-engine.ts";
 import { crawlDeclaration, runHookDeclaration } from "./crawl.ts";
 import {
   Crawl,
@@ -23,72 +24,70 @@ import { connectOver } from "./testing.ts";
 
 function addToken(): void {}
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+function makeBeforeRequestHookFrame(
+  id: string,
+  runId: string,
+  hook: string,
+): Record<string, unknown> {
+  return {
+    jsonrpc: "2.0",
+    id,
+    method: "crawl_hook.handle",
+    params: {
+      run_id: runId,
+      hook,
+      stage: "before_request",
+      crawl_request: {
+        id: "r1",
+        url: "https://shop.test/1",
+        label: "page",
+        method: "GET",
+      },
+      attempt: 1,
+      lease_epoch: 1,
+    },
+  };
+}
+
+async function runHookScenario(
+  crawl: Crawl,
+  page: ReturnType<Crawl["label"]>,
+  transport: Transport,
+  done: Promise<void>,
+): Promise<void> {
+  const fh = await connectOver(transport);
+  const run = await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
+  await done;
+  await run.close();
+  await fh.close();
 }
 
 function makeLifecycleFailTransport(): Transport {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let buffer = "";
-  const send = (msg: unknown): void => {
-    ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
-  };
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      ctrl = controller;
-    },
-  });
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim() === "") continue;
-        const parsed: unknown = JSON.parse(line);
-        if (!isRecord(parsed)) continue;
-        const method = parsed["method"];
-        const id = parsed["id"];
-        if (method === "hello") {
-          send({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocol_version: "0.1",
-              product: "foxhound",
-              product_version: "0.0.0",
-              engine_instance: "01J0000000000000000000000",
-              resolved_settings: [],
+  return createFakeFoxhoundEngine({
+    onRequest: ({ method }, ctx) => {
+      if (method === "run.start") {
+        return {
+          error: {
+            code: -32004,
+            message: "The `run_started` Hook `audit` failed with Error: boom",
+            data: {
+              code: "hook_failed",
+              retryable: true,
+              stage: "run_started",
+              hook: "audit",
+              label: null,
+              exception_type: "Error",
+              exception_message: "boom",
+              exception_stack: "at audit",
+              wrapped_code: null,
             },
-          });
-        } else if (method === "run.start") {
-          send({
-            jsonrpc: "2.0",
-            id,
-            error: {
-              code: -32004,
-              message: "The `run_started` Hook `audit` failed with Error: boom",
-              data: {
-                code: "hook_failed",
-                retryable: true,
-                stage: "run_started",
-                hook: "audit",
-                label: null,
-                exception_type: "Error",
-                exception_message: "boom",
-                exception_stack: "at audit",
-                wrapped_code: null,
-              },
-            },
-          });
-          ctrl?.close();
-        }
+          },
+          after: () => ctx.close(),
+        };
       }
+      return undefined;
     },
-  });
-  return { readable, writable };
+  }).transport;
 }
 
 describe("Crawl Hooks in code", () => {
@@ -120,7 +119,6 @@ describe("Crawl Hooks in code", () => {
       const titles = crawl.dataset("titles", { schema: z.object({ title: z.string() }) });
       const foreignDataset = other.dataset("other_titles");
 
-      // Empty labels -> hook_ineffective with no I/O
       let caught: unknown;
       try {
         crawl.beforeRequest(() => undefined, { labels: [] });
@@ -133,7 +131,6 @@ describe("Crawl Hooks in code", () => {
         stage: "before_request",
       });
 
-      // Empty datasets -> hook_ineffective with no I/O
       caught = undefined;
       try {
         crawl.beforeRecordCommit(() => undefined, { datasets: [] });
@@ -146,20 +143,16 @@ describe("Crawl Hooks in code", () => {
         stage: "before_record_commit",
       });
 
-      // Foreign Label -> label_unknown immediately
       expect(() => {
         crawl.beforeRequest(() => undefined, { labels: [foreignLabel] });
       }).toThrow(LabelUnknownError);
 
-      // Foreign Dataset -> dataset_unknown immediately
       expect(() => {
         crawl.beforeRecordCommit(() => undefined, { datasets: [foreignDataset] });
       }).toThrow(DatasetUnknownError);
 
-      // Named function defaults to function name
       crawl.beforeRequest(addToken, { labels: [book] });
 
-      // Duplicate name across stages -> hook_duplicate immediately
       caught = undefined;
       try {
         crawl.afterResponse(() => undefined, { labels: [book], name: "addToken" });
@@ -172,13 +165,11 @@ describe("Crawl Hooks in code", () => {
         stage: "after_response",
       });
 
-      // Anonymous arrow gets `stage#position` (position 2 at before_request)
       crawl.beforeRequest(() => undefined, { labels: [book] });
       expect(() => {
         crawl.afterResponse(() => undefined, { name: "before_request#2" });
       }).toThrow(HookDuplicateError);
 
-      // All six stages appear in declaration in order
       crawl.afterResponse(() => undefined, { name: "after_r" });
       crawl.beforeNavigation(() => undefined, { labels: [book], name: "before_nav" });
       crawl.afterNavigation(() => undefined, { labels: [book], name: "after_nav" });
@@ -258,23 +249,6 @@ describe("Crawl Hooks in code", () => {
       );
       crawl.handle(book, () => undefined);
 
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      let emit: ((chunk: Uint8Array) => void) | undefined;
-      let closeReadable: (() => void) | undefined;
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          emit = (chunk) => {
-            controller.enqueue(chunk);
-          };
-          closeReadable = () => {
-            controller.close();
-          };
-        },
-      });
-      const send = (message: Record<string, unknown>): void => {
-        emit?.(encoder.encode(`${JSON.stringify(message)}\n`));
-      };
       const hookReplies = new Map<string, unknown>();
       let resolveAll: (() => void) | undefined;
       const allReplied = new Promise<void>((resolve) => {
@@ -336,79 +310,66 @@ describe("Crawl Hooks in code", () => {
         },
       ];
       let nextHookIndex = 0;
-      const sendNextHook = (): void => {
-        const next = hookCalls[nextHookIndex];
-        if (next === undefined) {
-          resolveAll?.();
-          return;
-        }
-        nextHookIndex += 1;
-        const { id, ...extra } = next;
-        send({
-          jsonrpc: "2.0",
-          id,
-          method: "crawl_hook.handle",
-          params: { ...hookBase, ...extra },
-        });
-      };
-      let buffer = "";
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          buffer += decoder.decode(chunk, { stream: true });
-          for (;;) {
-            const newline = buffer.indexOf("\n");
-            if (newline < 0) break;
-            const line = buffer.slice(0, newline);
-            buffer = buffer.slice(newline + 1);
-            const parsed: unknown = JSON.parse(line);
-            if (!isRecord(parsed)) continue;
-            const method = parsed["method"];
-            const msgId = parsed["id"];
-            if (method === "hello") {
-              send({
-                jsonrpc: "2.0",
-                id: msgId,
-                result: {
-                  protocol_version: "0.1",
-                  product: "foxhound",
-                  product_version: "0.0.0",
-                  engine_instance: "01J0000000000000000000000",
-                  resolved_settings: [],
-                },
-              });
-            } else if (method === "crawl.start") {
-              send({
-                jsonrpc: "2.0",
-                id: msgId,
-                result: {
-                  run_id: "run-hooks",
-                  lifecycle: "running",
-                  started_as: "new",
-                  needs: "foxhound",
-                  seeds: [],
-                },
-              });
-              // Dispatch each stage after the previous stage replies, matching
-              // the engine's sequential attempt lifecycle rather than relying
-              // on reader microtask timing across `#crawlRuns` registration.
-              sendNextHook();
-            } else if (method === "run.abort") {
-              send({
-                jsonrpc: "2.0",
-                id: msgId,
-                result: { run_id: "run-hooks", lifecycle: "stopped" },
-              });
-              closeReadable?.();
-            } else if (typeof msgId === "string" && msgId.startsWith("h")) {
-              hookReplies.set(msgId, parsed["result"]);
-              sendNextHook();
-            }
+      const fake = createFakeFoxhoundEngine({
+        onRequest: ({ method }, ctx) => {
+          if (method === "crawl.start") {
+            return {
+              result: {
+                run_id: "run-hooks",
+                lifecycle: "running",
+                started_as: "new",
+                needs: "foxhound",
+                seeds: [],
+              },
+              after: () => {
+                // Dispatch each stage after the previous stage replies, matching
+                // the engine's sequential attempt lifecycle rather than relying
+                // on reader microtask timing across `#crawlRuns` registration.
+                const first = hookCalls[nextHookIndex];
+                if (first === undefined) {
+                  resolveAll?.();
+                  return;
+                }
+                nextHookIndex += 1;
+                const { id, ...extra } = first;
+                ctx.send({
+                  jsonrpc: "2.0",
+                  id,
+                  method: "crawl_hook.handle",
+                  params: { ...hookBase, ...extra },
+                });
+              },
+            };
           }
+          if (method === "run.abort") {
+            return {
+              result: { run_id: "run-hooks", lifecycle: "stopped" },
+              after: () => ctx.close(),
+            };
+          }
+          return undefined;
+        },
+        onReply: (reply, ctx) => {
+          const msgId = reply["id"];
+          if (typeof msgId !== "string" || !msgId.startsWith("h")) return;
+          hookReplies.set(msgId, reply["result"]);
+          const next = hookCalls[nextHookIndex];
+          if (next === undefined) {
+            resolveAll?.();
+            return;
+          }
+          nextHookIndex += 1;
+          const { id, ...extra } = next;
+          ctx.send({
+            jsonrpc: "2.0",
+            id,
+            method: "crawl_hook.handle",
+            params: { ...hookBase, ...extra },
+          });
         },
       });
-      const transport: Transport = { readable, writable };
 
-      const foxhound = await connectOver(transport);
+      const foxhound = await connectOver(fake.transport);
       await foxhound.startCrawl(crawl, {
         seeds: [seed("https://shop.test/book/1", book, { shelf: 4 })],
       });
@@ -480,101 +441,68 @@ describe("Crawl Hooks in code", () => {
       crawl.handle(page, () => undefined);
 
       const errorReplies = new Map<string, Record<string, unknown>>();
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      let closeReadable: (() => void) | undefined;
-      let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
       let resolveAll: (() => void) | undefined;
       const allReplied = new Promise<void>((resolve) => {
         resolveAll = resolve;
       });
-      const send = (msg: unknown): void => {
-        ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
-      };
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          ctrl = controller;
-          closeReadable = () => controller.close();
-        },
-      });
-      let buffer = "";
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          buffer += decoder.decode(chunk, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (line.trim() === "") continue;
-            const parsed: unknown = JSON.parse(line);
-            if (!isRecord(parsed)) continue;
-            const method = parsed["method"];
-            const msgId = parsed["id"];
-            if (method === "hello") {
-              send({
-                jsonrpc: "2.0",
-                id: msgId,
-                result: {
-                  protocol_version: "0.1",
-                  product: "foxhound",
-                  product_version: "0.0.0",
-                  engine_instance: "01J0000000000000000000000",
-                  resolved_settings: [],
-                },
-              });
-            } else if (method === "crawl.start") {
-              send({
-                jsonrpc: "2.0",
-                id: msgId,
-                result: {
-                  run_id: "run-err",
-                  lifecycle: "running",
-                  started_as: "new",
-                  needs: "foxhound",
-                  seeds: [],
-                },
-              });
-              const base = {
+      const fake = createFakeFoxhoundEngine({
+        onRequest: ({ method }, ctx) => {
+          if (method === "crawl.start") {
+            return {
+              result: {
                 run_id: "run-err",
-                stage: "before_request",
-                crawl_request: {
-                  id: "r1",
-                  url: "https://shop.test/1",
-                  label: "page",
-                  method: "GET",
-                },
-                attempt: 1,
-                lease_epoch: 1,
-              };
-              for (const [id, hook] of [
-                ["e1", "prog"],
-                ["e2", "retryable_gf"],
-                ["e3", "nonretryable_gf"],
-              ] as const) {
-                send({
-                  jsonrpc: "2.0",
-                  id,
-                  method: "crawl_hook.handle",
-                  params: { ...base, hook },
-                });
-              }
-            } else if (method === "run.abort") {
-              send({
-                jsonrpc: "2.0",
-                id: msgId,
-                result: { run_id: "run-err", lifecycle: "stopped" },
-              });
-              closeReadable?.();
-            } else if (typeof msgId === "string" && msgId.startsWith("e")) {
-              const errObj = parsed["error"];
-              if (isRecord(errObj) && isRecord(errObj["data"])) {
-                errorReplies.set(msgId, errObj["data"]);
-              }
-              if (errorReplies.size === 3) resolveAll?.();
-            }
+                lifecycle: "running",
+                started_as: "new",
+                needs: "foxhound",
+                seeds: [],
+              },
+              after: () => {
+                const base = {
+                  run_id: "run-err",
+                  stage: "before_request",
+                  crawl_request: {
+                    id: "r1",
+                    url: "https://shop.test/1",
+                    label: "page",
+                    method: "GET",
+                  },
+                  attempt: 1,
+                  lease_epoch: 1,
+                };
+                for (const [id, hook] of [
+                  ["e1", "prog"],
+                  ["e2", "retryable_gf"],
+                  ["e3", "nonretryable_gf"],
+                ] as const) {
+                  ctx.send({
+                    jsonrpc: "2.0",
+                    id,
+                    method: "crawl_hook.handle",
+                    params: { ...base, hook },
+                  });
+                }
+              },
+            };
           }
+          if (method === "run.abort") {
+            return {
+              result: { run_id: "run-err", lifecycle: "stopped" },
+              after: () => ctx.close(),
+            };
+          }
+          return undefined;
+        },
+        onReply: (reply) => {
+          const msgId = reply["id"];
+          if (typeof msgId !== "string" || !msgId.startsWith("e")) return;
+          const errObj = reply["error"];
+          if (isRecord(errObj) && isRecord(errObj["data"])) {
+            errorReplies.set(msgId, errObj["data"]);
+          }
+          if (errorReplies.size === 3) resolveAll?.();
         },
       });
-      const fh = await connectOver({ readable, writable });
+      const fh = await connectOver(fake.transport);
       await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
       await allReplied;
       await fh.close();
@@ -613,125 +541,71 @@ describe("Crawl Hooks in code", () => {
       });
       crawl.handle(page, () => undefined);
 
-      const messages: PlayedMessage[] = [];
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
-      let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
       let resolveDone: (() => void) | undefined;
       const done = new Promise<void>((resolve) => {
         resolveDone = resolve;
       });
-      const send = (msg: Record<string, unknown>): void => {
-        messages.push({ from: "engine", message: msg });
-        ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
-      };
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          ctrl = controller;
+      const fake = createFakeFoxhoundEngine({
+        recordMessages: true,
+        onRequest: ({ method }, ctx) => {
+          if (method === "crawl.start") {
+            return {
+              result: {
+                run_id: "run-cnt",
+                lifecycle: "running",
+                started_as: "new",
+                needs: "foxhound",
+                seeds: [],
+              },
+              after: () => {
+                ctx.send(makeBeforeRequestHookFrame("h1", "run-cnt", "stamp"));
+              },
+            };
+          }
+          if (method === "run.abort") {
+            return {
+              result: { run_id: "run-cnt", lifecycle: "stopped" },
+              after: () => ctx.close(),
+            };
+          }
+          return undefined;
         },
-      });
-      let buffer = "";
-      const writable = new WritableStream<Uint8Array>({
-        write(chunk) {
-          buffer += decoder.decode(chunk, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (line.trim() === "") continue;
-            const parsed: unknown = JSON.parse(line);
-            if (!isRecord(parsed)) continue;
-            messages.push({ from: "client", message: parsed });
-            const method = parsed["method"];
-            const id = parsed["id"];
-            if (method === "hello") {
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  protocol_version: "0.1",
-                  product: "foxhound",
-                  product_version: "0.0.0",
-                  engine_instance: "01J0000000000000000000000",
-                  resolved_settings: [],
+        onReply: (reply, ctx) => {
+          if (reply["id"] === "h1") {
+            ctx.send({
+              jsonrpc: "2.0",
+              id: "req1",
+              method: "crawl_request.handle",
+              params: {
+                run_id: "run-cnt",
+                crawl_request: {
+                  id: "r1",
+                  url: "https://shop.test/1",
+                  label: "page",
+                  method: "GET",
                 },
-              });
-            } else if (method === "crawl.start") {
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  run_id: "run-cnt",
-                  lifecycle: "running",
-                  started_as: "new",
-                  needs: "foxhound",
-                  seeds: [],
+                attempt: 1,
+                lease_epoch: 1,
+                tier: "http",
+                response: {
+                  url: "https://shop.test/1",
+                  status: 200,
+                  status_text: "OK",
+                  headers: {},
+                  request_id: "net1",
+                  from_service_worker: false,
                 },
-              });
-              send({
-                jsonrpc: "2.0",
-                id: "h1",
-                method: "crawl_hook.handle",
-                params: {
-                  run_id: "run-cnt",
-                  hook: "stamp",
-                  stage: "before_request",
-                  crawl_request: {
-                    id: "r1",
-                    url: "https://shop.test/1",
-                    label: "page",
-                    method: "GET",
-                  },
-                  attempt: 1,
-                  lease_epoch: 1,
-                },
-              });
-            } else if (id === "h1") {
-              send({
-                jsonrpc: "2.0",
-                id: "req1",
-                method: "crawl_request.handle",
-                params: {
-                  run_id: "run-cnt",
-                  crawl_request: {
-                    id: "r1",
-                    url: "https://shop.test/1",
-                    label: "page",
-                    method: "GET",
-                  },
-                  attempt: 1,
-                  lease_epoch: 1,
-                  tier: "http",
-                  response: {
-                    url: "https://shop.test/1",
-                    status: 200,
-                    status_text: "OK",
-                    headers: {},
-                    request_id: "net1",
-                    from_service_worker: false,
-                  },
-                },
-              });
-            } else if (id === "req1") {
-              resolveDone?.();
-            } else if (method === "run.abort") {
-              send({
-                jsonrpc: "2.0",
-                id,
-                result: { run_id: "run-cnt", lifecycle: "stopped" },
-              });
-              ctrl?.close();
-            }
+              },
+            });
+          } else if (reply["id"] === "req1") {
+            resolveDone?.();
           }
         },
       });
 
-      const fh = await connectOver({ readable, writable });
-      const run = await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
-      await done;
-      await run.close();
-      await fh.close();
+      await runHookScenario(crawl, page, fake.transport, done);
 
-      expect(protocolCounts(messages)).toMatchInlineSnapshot(`
+      expect(protocolCounts(fake.messages)).toMatchInlineSnapshot(`
         {
           "answers": 3,
           "events": 0,
@@ -767,76 +641,38 @@ describe("Crawl Hooks in code", () => {
     );
     crawl.handle(page, () => undefined);
 
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
-    let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-    let buffer = "";
     const wireReplies = new Map<string, unknown>();
     let resolveDone: (() => void) | undefined;
     const done = new Promise<void>((r) => {
       resolveDone = r;
     });
-    const send = (msg: unknown): void => {
-      ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
-    };
-    const readable = new ReadableStream<Uint8Array>({
-      start(controller) {
-        ctrl = controller;
+    const fake = createFakeFoxhoundEngine({
+      onRequest: ({ method }, ctx) => {
+        if (method === "crawl.start") {
+          return {
+            result: { run_id: "run-sec", lifecycle: "running" },
+            after: () => {
+              ctx.send(makeBeforeRequestHookFrame("h-sec", "run-sec", "inject_secrets"));
+            },
+          };
+        }
+        if (method === "run.abort") {
+          return {
+            result: { run_id: "run-sec", lifecycle: "stopped" },
+            after: () => ctx.close(),
+          };
+        }
+        return undefined;
       },
-    });
-    const writable = new WritableStream<Uint8Array>({
-      write(chunk) {
-        buffer += decoder.decode(chunk, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          if (line.trim() === "") continue;
-          const parsed: unknown = JSON.parse(line);
-          if (!isRecord(parsed)) continue;
-          const id = parsed.id;
-          const method = parsed.method;
-          if (method === "hello") {
-            send({
-              jsonrpc: "2.0",
-              id,
-              result: { product: "foxhound", version: "0.1.0", protocol_version: "0.1" },
-            });
-          } else if (method === "crawl.start") {
-            send({ jsonrpc: "2.0", id, result: { run_id: "run-sec", lifecycle: "running" } });
-            send({
-              jsonrpc: "2.0",
-              id: "h-sec",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-sec",
-                hook: "inject_secrets",
-                stage: "before_request",
-                crawl_request: {
-                  id: "r1",
-                  url: "https://shop.test/1",
-                  label: "page",
-                  method: "GET",
-                },
-                attempt: 1,
-                lease_epoch: 1,
-              },
-            });
-          } else if (id === "h-sec") {
-            wireReplies.set("h-sec", parsed.result);
-            resolveDone?.();
-          } else if (method === "run.abort") {
-            send({ jsonrpc: "2.0", id, result: { run_id: "run-sec", lifecycle: "stopped" } });
-            ctrl?.close();
-          }
+      onReply: (reply) => {
+        if (reply["id"] === "h-sec") {
+          wireReplies.set("h-sec", reply["result"]);
+          resolveDone?.();
         }
       },
     });
 
-    const fh = await connectOver({ readable, writable });
-    const run = await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
-    await done;
-    await run.close();
-    await fh.close();
+    await runHookScenario(crawl, page, fake.transport, done);
 
     expect(wireReplies.get("h-sec")).toEqual({
       headers: { "X-Plain": "ok" },
@@ -905,10 +741,6 @@ describe("Crawl Hooks in code", () => {
     crawl.pageReady(() => undefined, { labels: [page], name: "pr_nopage" });
     crawl.handle(page, () => undefined);
 
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
-    let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-    let buffer = "";
     const results = new Map<string, Record<string, unknown>>();
     const pending = new Set([
       "r-mut",
@@ -924,163 +756,79 @@ describe("Crawl Hooks in code", () => {
     const done = new Promise<void>((r) => {
       resolveDone = r;
     });
-    const send = (msg: unknown): void => {
-      ctrl?.enqueue(encoder.encode(`${JSON.stringify(msg)}\n`));
+    const baseReq = {
+      id: "r1",
+      url: "https://shop.test/1",
+      label: "page",
+      method: "GET",
     };
-    const readable = new ReadableStream<Uint8Array>({
-      start(controller) {
-        ctrl = controller;
+    const hookDispatches: readonly Record<string, unknown>[] = [
+      {
+        id: "r-mut",
+        hook: "curate",
+        stage: "before_record_commit",
+        record: { dataset: "items", data: { sku: "mutate", price: 10 } },
       },
-    });
-    const writable = new WritableStream<Uint8Array>({
-      write(chunk) {
-        buffer += decoder.decode(chunk, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          if (line.trim() === "") continue;
-          const parsed: unknown = JSON.parse(line);
-          if (!isRecord(parsed)) continue;
-          const id = parsed.id;
-          const method = parsed.method;
-          if (method === "hello") {
-            send({
-              jsonrpc: "2.0",
-              id,
-              result: { product: "foxhound", version: "0.1.0", protocol_version: "0.1" },
-            });
-          } else if (method === "crawl.start") {
-            send({ jsonrpc: "2.0", id, result: { run_id: "run-reg", lifecycle: "running" } });
-            const baseReq = {
-              id: "r1",
-              url: "https://shop.test/1",
-              label: "page",
-              method: "GET",
-            };
-            send({
-              jsonrpc: "2.0",
-              id: "r-mut",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "curate",
-                stage: "before_record_commit",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-                record: { dataset: "items", data: { sku: "mutate", price: 10 } },
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id: "r-same",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "curate",
-                stage: "before_record_commit",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-                record: { dataset: "items", data: { sku: "keep", price: 10 } },
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id: "r-bad",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "curate",
-                stage: "before_record_commit",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-                record: { dataset: "items", data: { sku: "non_object", price: 10 } },
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id: "h-nest",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "rethrow_nested",
-                stage: "before_request",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id: "h-plain",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "rethrow_plain",
-                stage: "before_request",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id: "h-unk",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "rethrow_plain",
-                stage: "future_stage",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id: "h-nopage-ar",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "ar_nopage",
-                stage: "after_response",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-              },
-            });
-            send({
-              jsonrpc: "2.0",
-              id: "h-nopage-pr",
-              method: "crawl_hook.handle",
-              params: {
-                run_id: "run-reg",
-                hook: "pr_nopage",
-                stage: "page_ready",
-                crawl_request: baseReq,
-                attempt: 1,
-                lease_epoch: 1,
-              },
-            });
-          } else if (typeof id === "string" && pending.has(id)) {
-            results.set(id, parsed);
-            pending.delete(id);
-            if (pending.size === 0) resolveDone?.();
-          } else if (method === "run.abort") {
-            send({ jsonrpc: "2.0", id, result: { run_id: "run-reg", lifecycle: "stopped" } });
-            ctrl?.close();
-          }
+      {
+        id: "r-same",
+        hook: "curate",
+        stage: "before_record_commit",
+        record: { dataset: "items", data: { sku: "keep", price: 10 } },
+      },
+      {
+        id: "r-bad",
+        hook: "curate",
+        stage: "before_record_commit",
+        record: { dataset: "items", data: { sku: "non_object", price: 10 } },
+      },
+      { id: "h-nest", hook: "rethrow_nested", stage: "before_request" },
+      { id: "h-plain", hook: "rethrow_plain", stage: "before_request" },
+      { id: "h-unk", hook: "rethrow_plain", stage: "future_stage" },
+      { id: "h-nopage-ar", hook: "ar_nopage", stage: "after_response" },
+      { id: "h-nopage-pr", hook: "pr_nopage", stage: "page_ready" },
+    ];
+    const fake = createFakeFoxhoundEngine({
+      onRequest: ({ method }, ctx) => {
+        if (method === "crawl.start") {
+          return {
+            result: { run_id: "run-reg", lifecycle: "running" },
+            after: () => {
+              for (const { id, ...extra } of hookDispatches) {
+                ctx.send({
+                  jsonrpc: "2.0",
+                  id,
+                  method: "crawl_hook.handle",
+                  params: {
+                    run_id: "run-reg",
+                    crawl_request: baseReq,
+                    attempt: 1,
+                    lease_epoch: 1,
+                    ...extra,
+                  },
+                });
+              }
+            },
+          };
+        }
+        if (method === "run.abort") {
+          return {
+            result: { run_id: "run-reg", lifecycle: "stopped" },
+            after: () => ctx.close(),
+          };
+        }
+        return undefined;
+      },
+      onReply: (reply) => {
+        const id = reply["id"];
+        if (typeof id === "string" && pending.has(id)) {
+          results.set(id, reply);
+          pending.delete(id);
+          if (pending.size === 0) resolveDone?.();
         }
       },
     });
 
-    const fh = await connectOver({ readable, writable });
-    const run = await fh.startCrawl(crawl, { seeds: [seed("https://shop.test/1", page)] });
-    await done;
-    await run.close();
-    await fh.close();
+    await runHookScenario(crawl, page, fake.transport, done);
 
     const errorDataOf = (id: string): Record<string, unknown> | undefined => {
       const err = results.get(id)?.error;

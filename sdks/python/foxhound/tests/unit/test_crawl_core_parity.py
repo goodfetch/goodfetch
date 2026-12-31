@@ -42,6 +42,8 @@ from goodfetch_foxhound.generated.errors import (
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 from pydantic import BaseModel
 
+from ._fake_engine import JsonRpcFakeEngine, crawl_started_result
+
 if TYPE_CHECKING:
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_foxhound.crawl import AsyncAttemptRun
@@ -66,13 +68,15 @@ _MODULE_ASYNC_CRAWL = AsyncCrawl()
 _MODULE_SYNC_CRAWL = Crawl()
 
 
-class _CoreParityEngine(ByteStream):
+class _CoreParityEngine(JsonRpcFakeEngine):
     """Fake engine exercising enqueue, enqueue_links, push, kept, and seeds."""
 
     def __init__(self, *, reject_sent_push_index: int | None = None) -> None:
+        super().__init__(
+            engine_instance="01J0000000000000000000051",
+            buffer_size=128,
+        )
         self._reject_sent_push_index = reject_sent_push_index
-        self._tx, self._rx = anyio.create_memory_object_stream[bytes](128)
-        self._buf = bytearray()
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.handler_reply: dict[str, object] | None = None
         self._handler_done = False
@@ -80,83 +84,40 @@ class _CoreParityEngine(ByteStream):
         self._stream_seed_count = 0
 
     async def _emit(self, payload: dict[str, object]) -> None:
-        await self._tx.send((json.dumps(payload) + "\n").encode("utf-8"))
+        await self.emit(payload)
 
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._rx.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._buf.extend(item)
-        while b"\n" in self._buf:
-            idx = self._buf.index(b"\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[: idx + 1]
-            if not raw.strip():
-                continue
-            frame = cast("dict[str, object]", json.loads(raw.decode("utf-8")))
-            await self._dispatch(frame)
+    async def handle_frame(self, frame: dict[str, object]) -> None:
+        method = frame.get("method")
+        if method in ("hello", "bye"):
+            await super().handle_frame(frame)
+            return
+        await self._dispatch(frame)
 
     async def _dispatch(self, frame: dict[str, object]) -> None:
         method = frame.get("method")
         req_id = frame.get("id")
         if method is None:
-            # Reply to our `crawl_request.handle` request.
             self.handler_reply = frame
             self._handler_done = True
             if self._finish_req_id is not None:
                 finish_id = self._finish_req_id
                 self._finish_req_id = None
-                await self._emit(
+                await self.reply_result(
+                    finish_id,
                     {
-                        "jsonrpc": "2.0",
-                        "id": finish_id,
-                        "result": {
-                            "run_id": "parity-run",
-                            "lifecycle": "finished",
-                            "started_at": "2026-12-28T00:00:00Z",
-                            "ended_at": "2026-12-28T00:00:01Z",
-                            "needs": "foxhound",
-                            "completeness": "complete",
-                        },
-                    }
+                        "run_id": "parity-run",
+                        "lifecycle": "finished",
+                        "started_at": "2026-12-28T00:00:00Z",
+                        "ended_at": "2026-12-28T00:00:01Z",
+                        "needs": "foxhound",
+                        "completeness": "complete",
+                    },
                 )
             return
         params = cast("dict[str, object]", frame.get("params") or {})
-        if method == "hello":
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocol_version": "0.1",
-                        "product": "foxhound",
-                        "product_version": "0.0.0",
-                        "engine_instance": "01J0000000000000000000051",
-                        "resolved_settings": [],
-                    },
-                }
-            )
-            return
-        if method == "bye":
-            await self._emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
-            await self._tx.aclose()
-            return
         if method == "crawl.start":
             self.calls.append((str(method), params))
-            await self._emit(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "run_id": "parity-run",
-                        "started_as": "new",
-                        "lifecycle": "running",
-                        "needs": "foxhound",
-                        "seeds": [],
-                    },
-                }
-            )
+            await self.reply_result(req_id, crawl_started_result("parity-run"))
             await self._emit(
                 {
                     "jsonrpc": "2.0",
@@ -402,21 +363,9 @@ class _CoreParityEngine(ByteStream):
                     }
                 )
             if params.get("end"):
-                await self._emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": stream_id,
-                        "result": {"added": self._stream_seed_count, "not_added": 0},
-                    }
+                await self.reply_result(
+                    stream_id, {"added": self._stream_seed_count, "not_added": 0}
                 )
-            return
-
-    async def send_eof(self) -> None:
-        await self._tx.aclose()
-
-    async def aclose(self) -> None:
-        await self._tx.aclose()
-        await self._rx.aclose()
 
 
 def _glob(pattern: str) -> UrlMatcher:
@@ -515,7 +464,6 @@ async def test_async_and_sync_context_and_attempt_run_parity() -> None:
         )
         await run.finish()
 
-    # Sync twin exercises the exact same operations through CrawlContext and AttemptRun.
     sync_engine = _CoreParityEngine(reject_sent_push_index=1)
     sync_crawl = Crawl()
     sync_item = sync_crawl.label("item", payload=_PagePayload)
@@ -611,7 +559,6 @@ async def test_async_and_sync_context_and_attempt_run_parity() -> None:
     assert async_observed["add_seed"] == "added"
     assert async_observed["add_seeds"] == ["added"]
 
-    # Both sent identical callable-payloads list: [{"rank": 4}, None].
     async_link_enqs = [
         p for m, p in async_engine.calls if m == "crawl_request.enqueue_links"
     ]
@@ -697,7 +644,6 @@ def test_hook_declarations_and_crawl_origin_parity() -> None:
     assert [h.labels for h in crawl_hooks(a)] == [h.labels for h in crawl_hooks(s)]
     assert [h.datasets for h in crawl_hooks(a)] == [h.datasets for h in crawl_hooks(s)]
 
-    # Verify crawl_origin captures module scope vs function scope accurately.
     mod_a, file_a, at_mod_a, _ = crawl_origin(_MODULE_ASYNC_CRAWL)
     mod_s, file_s, at_mod_s, _ = crawl_origin(_MODULE_SYNC_CRAWL)
     assert (mod_a, file_a, at_mod_a) == (__name__, __file__, True)

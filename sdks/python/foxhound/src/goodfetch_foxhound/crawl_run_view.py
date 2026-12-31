@@ -9,21 +9,25 @@ TypeScript's `crawl-run-view.ts` and Rust's `crawl/view.rs` are its twins.
 from __future__ import annotations
 
 import functools
-import os
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from goodfetch_collie_client._followed import PagedReading
-from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client._runtime import PagedReading
 from goodfetch_collie_client.generated.models import RunId
-from goodfetch_collie_client.listeners import CREDITS, REGRANT, Order, spawner
+from goodfetch_collie_client.listeners import Order, spawner
 from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.portal import call_sync, open_sequence
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.sequence import AsyncSequence, Reading
-from goodfetch_collie_client.settings import settings_on_wire
 
-from goodfetch_foxhound.crawl import Dataset, DatasetRecord, Label, read_record
-from goodfetch_foxhound.crawl_run import record_of, resumed_records
+from goodfetch_foxhound._crawl_reads import (
+    CrawlReadHost,
+    export_crawl_dataset,
+    export_crawl_static,
+    read_crawl_failed_requests,
+    read_crawl_outcomes,
+    read_crawl_records,
+    read_crawl_rejected_records,
+)
 from goodfetch_foxhound.export import (
     AsyncExport,
     AsyncStaticExport,
@@ -32,28 +36,11 @@ from goodfetch_foxhound.export import (
 )
 from goodfetch_foxhound.generated.models import (
     CrawlRequestOutcome,
-    CrawlRequestOutcomes,
     CrawlRunProgress,
     CrawlRunReport,
     ExportCompression,
     ExportFormat,
-    FailedRequests,
-    Now,
-    OutcomesAfter,
-    OutcomesAfter1,
     RejectedRecord,
-    RejectedRecords,
-    RunExportParams,
-    RunExportStaticParams,
-    RunFailedRequestsParams,
-    RunOutcomesParams,
-    RunRejectedRecordsParams,
-)
-from goodfetch_foxhound.generated.models import (
-    Export as WireExport,
-)
-from goodfetch_foxhound.generated.models import (
-    StaticExport as WireStaticExport,
 )
 from goodfetch_foxhound.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -61,13 +48,17 @@ from goodfetch_foxhound.generated.operations import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    import os
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Sequence as Items
 
-    from goodfetch_collie_client._relink import ResumableStream
+    from goodfetch_collie_client._runtime import ResumableStream
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import Sequence
+    from pydantic import BaseModel
 
+    from goodfetch_foxhound.crawl import Dataset, DatasetRecord, Label
     from goodfetch_foxhound.generated.open_values import OutcomeKind
     from goodfetch_foxhound.generated.settings import CrawlSettings
 
@@ -75,6 +66,7 @@ __all__ = ["AsyncCrawlRunView", "CrawlRunView"]
 
 R = TypeVar("R")
 _Item = TypeVar("_Item")
+_Page = TypeVar("_Page")
 
 
 class AsyncCrawlRunView(AsyncRunView):
@@ -90,6 +82,18 @@ class AsyncCrawlRunView(AsyncRunView):
         """Takes the Connection and the Run ID `open_crawl_run()` was given."""
         super().__init__(connection, run_id)
         self._acting_for_model = acting_for_model
+        self._read_host = CrawlReadHost(
+            run_id=RunId(run_id),
+            connection=connection,
+            call=self._call,
+            read=self._read,
+            paged=self._paged,
+            ensure_open=self._ensure_open,
+        )
+
+    async def _call(self, operation: str, params: BaseModel) -> object:
+        self._ensure_open(operation)
+        return await self._connection.call(operation, params)
 
     def _read(
         self,
@@ -102,6 +106,29 @@ class AsyncCrawlRunView(AsyncRunView):
         self._ensure_open(operation)
         reading = Reading(
             self._connection, operation, params, item_of, Order(), resume=resume
+        )
+        spawner()(reading.run)
+        return AsyncSequence(reading)
+
+    def _paged(
+        self,
+        operation: str,
+        read: Callable[[int | None], Awaitable[_Page]],
+        *,
+        items: Callable[[_Page], Items[_Item]],
+        position: Callable[[_Page], int],
+        last: Callable[[_Page], bool],
+        credits: int = 1,
+        regrant: int = 1,
+    ) -> AsyncSequence[_Item]:
+        self._ensure_open(operation)
+        reading = PagedReading(
+            read,
+            items=items,
+            position=position,
+            last=last,
+            credits=credits,
+            regrant=regrant,
         )
         spawner()(reading.run)
         return AsyncSequence(reading)
@@ -160,24 +187,14 @@ class AsyncCrawlRunView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        params: dict[str, object] = {"run_id": self._id, "dataset": dataset.name}
-        if after is not None:
-            params["after"] = after
-        if through is not None:
-            params["through"] = through
-        if wall is not None:
-            params["wall"] = wall
-        if fresh:
-            params["fresh"] = True
-        if self._acting_for_model:
-            params["_meta"] = {"form": "tool", "acting_for_model": True}
-
-        def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
-            record = record_of(method, notified)
-            return None if record is None else read_record(dataset, record)
-
-        return self._read(
-            "run.records", params, item_of, resume=resumed_records(params)
+        return read_crawl_records(
+            self._read_host,
+            dataset,
+            after=after,
+            through=through,
+            wall=wall,
+            fresh=fresh,
+            acting_for_model=self._acting_for_model,
         )
 
     def rejected_records(
@@ -195,30 +212,9 @@ class AsyncCrawlRunView(AsyncRunView):
         warn_entry(
             "run.rejected_records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
         )
-        self._ensure_open("run.rejected_records")
-        run_id = RunId(self._id)
-
-        async def read(position: int | None) -> RejectedRecords:
-            self._ensure_open("run.rejected_records")
-            cursor = after if position is None else position
-            params = RunRejectedRecordsParams(
-                run_id=run_id,
-                dataset=dataset.name,
-                after=cursor,
-            )
-            answer = await self._connection.call("run.rejected_records", params)
-            return result_of(RejectedRecords, answer)
-
-        reading = PagedReading(
-            read,
-            items=lambda page: page.records,
-            position=lambda page: page.next,
-            last=lambda page: page.ended,
-            credits=CREDITS,
-            regrant=REGRANT,
+        return read_crawl_rejected_records(
+            self._read_host, dataset, after=after, committed=False
         )
-        spawner()(reading.run)
-        return AsyncSequence(reading)
 
     async def export(
         self,
@@ -241,25 +237,14 @@ class AsyncCrawlRunView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.export", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.export")
-        fields: dict[str, object] = {
-            "run_id": RunId(self._id),
-            "dataset": dataset.name,
-            "format": ExportFormat(format),
-        }
-        if compression is not None:
-            fields["compression"] = ExportCompression(compression)
-        if wall is not None:
-            fields["wall"] = wall
-        if settings is not None:
-            fields["settings"] = settings_on_wire(settings)
-        project = self._connection.project
-        if project is not None:
-            fields["project"] = project
-        params = RunExportParams.model_validate(fields)
-        answer = await self._connection.call("run.export", params)
-        descriptor = result_of(WireExport, answer)
-        return AsyncExport(self._connection, descriptor, self._read)
+        return await export_crawl_dataset(
+            self._read_host,
+            dataset,
+            format=format,
+            compression=compression,
+            wall=wall,
+            settings=settings,
+        )
 
     async def export_static(
         self,
@@ -277,20 +262,13 @@ class AsyncCrawlRunView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.export_static", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.export_static")
-        fields: dict[str, object] = {"run_id": RunId(self._id)}
-        if path is not None:
-            fields["path"] = os.fspath(path)
-        if include_assets is not None:
-            fields["include_assets"] = include_assets
-        if max_pages is not None:
-            fields["max_pages"] = max_pages
-        if max_bytes is not None:
-            fields["max_bytes"] = max_bytes
-        params = RunExportStaticParams.model_validate(fields)
-        answer = await self._connection.call("run.export_static", params)
-        descriptor = result_of(WireStaticExport, answer)
-        return AsyncStaticExport(self._connection, descriptor)
+        return await export_crawl_static(
+            self._read_host,
+            path=path,
+            include_assets=include_assets,
+            max_pages=max_pages,
+            max_bytes=max_bytes,
+        )
 
     def outcomes(
         self,
@@ -315,52 +293,9 @@ class AsyncCrawlRunView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.outcomes", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.outcomes")
-        run_id = RunId(self._id)
-        kind_list: list[OutcomeKind] | None = None if kinds is None else list(kinds)
-        label_list = (
-            None
-            if labels is None
-            else [lbl.name if isinstance(lbl, Label) else lbl for lbl in labels]
+        return read_crawl_outcomes(
+            self._read_host, kinds=kinds, labels=labels, codes=codes, after=after
         )
-        code_list = None if codes is None else list(codes)
-        initial_after: OutcomesAfter | None = (
-            None
-            if after is None
-            else (
-                OutcomesAfter(Now.now)
-                if after == "now"
-                else OutcomesAfter(OutcomesAfter1(after))
-            )
-        )
-
-        async def read(position: int | None) -> CrawlRequestOutcomes:
-            self._ensure_open("run.outcomes")
-            cursor = (
-                initial_after
-                if position is None
-                else OutcomesAfter(OutcomesAfter1(position))
-            )
-            params = RunOutcomesParams(
-                run_id=run_id,
-                kinds=kind_list,
-                labels=label_list,
-                codes=code_list,
-                after=cursor,
-            )
-            answer = await self._connection.call("run.outcomes", params)
-            return result_of(CrawlRequestOutcomes, answer)
-
-        reading = PagedReading(
-            read,
-            items=lambda page: page.outcomes,
-            position=lambda page: page.next,
-            last=lambda page: page.ended,
-            credits=CREDITS,
-            regrant=REGRANT,
-        )
-        spawner()(reading.run)
-        return AsyncSequence(reading)
 
     async def failed_requests(
         self, *, blocked: bool = False
@@ -377,10 +312,7 @@ class AsyncCrawlRunView(AsyncRunView):
         warn_entry(
             "run.failed_requests", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
         )
-        self._ensure_open("run.failed_requests")
-        params = RunFailedRequestsParams(run_id=RunId(self._id), blocked=blocked)
-        answer = await self._connection.call("run.failed_requests", params)
-        return list(result_of(FailedRequests, answer).requests)
+        return await read_crawl_failed_requests(self._read_host, blocked=blocked)
 
 
 class CrawlRunView(RunView):

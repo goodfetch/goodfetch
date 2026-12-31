@@ -5,15 +5,13 @@
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FileWriteFailedError, PathNotWritableError } from "@goodfetch/collie-client";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { ClientConnection, type Reached } from "../../collie-client/src/client-connection.ts";
-import { collieErrorClasses } from "../../collie-client/src/generated/errors.ts";
-import { collieOperationNames } from "../../collie-client/src/generated/operations.ts";
+import type { Reached } from "../../collie-client/src/client-connection.ts";
+import { playedEngine } from "../../collie-client/tests/helpers/played-engine.ts";
 import {
-  playedEngine,
-  type PlayedEngine,
-} from "../../collie-client/tests/helpers/played-engine.ts";
+  expectPostSwitchPermissionDenied,
+  openFoxhoundClient,
+} from "../tests/helpers/fake-engine.ts";
 import { makeExport } from "./export.ts";
 
 let folder: string;
@@ -28,28 +26,6 @@ afterEach(async () => {
   await rm(folder, { recursive: true, force: true });
 });
 
-async function openDaemon(engine: PlayedEngine, reached: Reached): Promise<ClientConnection> {
-  const opening = ClientConnection.open({
-    transport: engine.transport,
-    reached,
-    needs: "foxhound",
-    errorClasses: collieErrorClasses,
-    operationNames: collieOperationNames,
-  });
-  const hello = await engine.next();
-  engine.send({
-    jsonrpc: "2.0",
-    id: hello.id,
-    result: {
-      protocol_version: "0.1",
-      product: "foxhound",
-      product_version: "0.1.0",
-      engine_instance: "0123456789abcdef",
-    },
-  });
-  return opening;
-}
-
 describe("Export.saveAs over a Daemon", () => {
   const localDaemon: Reached = {
     kind: "daemon",
@@ -59,7 +35,7 @@ describe("Export.saveAs over a Daemon", () => {
 
   test("omits path on local Daemon and writes credited chunks whole", async () => {
     const engine = playedEngine();
-    const connection = await openDaemon(engine, localDaemon);
+    const connection = await openFoxhoundClient(engine, localDaemon);
     const exported = makeExport(connection, {
       exportId: "exp-1",
       format: "jsonl",
@@ -108,7 +84,7 @@ describe("Export.saveAs over a Daemon", () => {
 
       try {
         const engine = playedEngine();
-        const connection = await openDaemon(engine, localDaemon);
+        const connection = await openFoxhoundClient(engine, localDaemon);
         const exported = makeExport(connection, {
           exportId: "exp-2",
           format: "jsonl",
@@ -141,28 +117,7 @@ describe("Export.saveAs over a Daemon", () => {
         } catch (error) {
           caught = error;
         }
-        expect(caught).toBeInstanceOf(FileWriteFailedError);
-        expect(caught).not.toBeInstanceOf(PathNotWritableError);
-        expect(caught).toMatchObject({
-          code: "file_write_failed",
-          retryable: false,
-          details: {
-            reason: "permission_denied",
-            os_code: "EACCES",
-            path: target,
-            side: "program",
-            replaced: true,
-            durability: "uncertain",
-          },
-          typedDetails: {
-            reason: "permission_denied",
-            osCode: "EACCES",
-            path: target,
-            side: "program",
-            replaced: true,
-            durability: "uncertain",
-          },
-        });
+        expectPostSwitchPermissionDenied(caught, target);
         expect(await readFile(target, "utf8")).toBe('{"id":2}\n');
         await connection.close();
       } finally {

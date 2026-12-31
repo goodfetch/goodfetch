@@ -90,46 +90,25 @@ class Reads(Protocol[_Item]):
         ...
 
 
-class Reading(Generic[_Item]):
-    """A sequence's call and what it received, which its task and iterator share.
+class BaseReading(Generic[_Item]):
+    """Shared buffer, wake-up, and close mechanics for all `Reads[_Item]` types.
 
-    It never holds the iterator, so releasing the iterator unread lets it go.
+    Never holds the iterator, so releasing the iterator unread lets it go.
     """
 
     regrant = REGRANT
     """How many items the iterator hands out before it grants as many again."""
 
-    def __init__(
-        self,
-        connection: Streams,
-        method: str,
-        params: Mapping[str, object],
-        item_of: Callable[[str, object], _Item | None],
-        order: Order,
-        *,
-        resume: ResumableStream | None = None,
-    ) -> None:
-        """Takes its call, what reads an item from a notification, the Run's order.
-
-        `item_of` raising a `BaseGoodfetchError` ends the read with it.
-        """
-        self._connection = connection
-        self._method = method
-        self._params = params
-        self._item_of = item_of
-        self._order = order
-        self._resume = resume
-        self._previous, self._sent = order.hold()
-        self._closing: tuple[anyio.Event | None, anyio.Event] | None = None
-        self._close_asked = anyio.Event()
-        self._id: int | None = None
+    def __init__(self, *, regrant: int = REGRANT) -> None:
+        """Initializes shared sequence buffer and lifecycle state."""
+        self.regrant = regrant
         self.received: collections.deque[_Item] = collections.deque()
         self.ended = False
-        """Whether its call ended: nothing more is received."""
+        """Whether nothing more is received."""
         self.closed = False
         """Whether the program stopped reading, or read it to its end."""
-        self.failure: BaseGoodfetchError | None = None
-        """What ended its call, unless the program stopped reading first.
+        self.failure: BaseException | None = None
+        """What ended the reading, unless the program stopped reading first.
 
         `attempt_ended`'s class included, which is outside `Exception` and
         reaches the reader as any failure does (ADR 0093).
@@ -137,17 +116,53 @@ class Reading(Generic[_Item]):
         self._changed = anyio.Event()
 
     async def changed(self) -> None:
-        """Waits until an item comes, its call ends or it is closed."""
+        """Waits until an item comes, it ends, or it is closed."""
         await self._changed.wait()
 
     def close(self) -> None:
-        """Stops reading: its call is cancelled after every earlier hold. Idempotent."""
+        """Stops reading; idempotent."""
         if self.closed:
             return
         self.closed = True
         self.received.clear()
-        self._cancel()
+        self._on_close()
         self._wake()
+
+    def _on_close(self) -> None:
+        """Hook for subclasses to cancel in-flight work when closed."""
+
+    def _wake(self) -> None:
+        changed, self._changed = self._changed, anyio.Event()
+        changed.set()
+
+
+class StreamReading(BaseReading[_Item]):
+    """Ordered, cancellable stream-reading lifecycle over `Streams` + `Order`.
+
+    Subclasses implement `_call()` (and optionally override `grant()`,
+    `_on_close()`, or `_grant_first()`).
+    """
+
+    def __init__(
+        self,
+        connection: Streams,
+        label: str,
+        order: Order,
+        *,
+        regrant: int = REGRANT,
+    ) -> None:
+        """Takes its connection, invariant-log label, and the Run's call order."""
+        super().__init__(regrant=regrant)
+        self._connection = connection
+        self._label = label
+        self._order = order
+        self._previous, self._sent = order.hold()
+        self._closing: tuple[anyio.Event | None, anyio.Event] | None = None
+        self._close_asked = anyio.Event()
+        self._id: int | None = None
+
+    def _on_close(self) -> None:
+        self._cancel()
 
     def _cancel(self) -> None:
         """Asks its call to be cancelled after every earlier hold, once."""
@@ -174,13 +189,63 @@ class Reading(Generic[_Item]):
         except Exception:
             # A spawned task has no caller to raise to.
             logging.getLogger(CLIENT_LOGGER).exception(
-                "invariant: %s's sequence failed", self._method
+                "invariant: %s's sequence failed", self._label
             )
         finally:
             self.ended = True
             self._sent.set()
             self._wake()
             await self._release_close()
+
+    async def _call(self) -> None:
+        raise NotImplementedError
+
+    async def _grant_first(
+        self, written: anyio.Event, *, release_order: bool = True
+    ) -> None:
+        await written.wait()
+        await self.grant(CREDITS)
+        if release_order:
+            self._sent.set()
+
+    async def _cancel_when_closed(self, call: anyio.CancelScope) -> None:
+        await self._close_asked.wait()
+        if self._closing is not None:
+            await wait_for(self._closing[0])
+        call.cancel()
+
+    async def _release_close(self) -> None:
+        """Sets the close's hold, after the one before it, with nothing left to send."""
+        if self._closing is None:
+            return
+        previous, closed = self._closing
+        with anyio.CancelScope(shield=True):
+            await wait_for(previous)
+        closed.set()
+
+
+class Reading(StreamReading[_Item]):
+    """A sequence's call and what it received, which its task and iterator share."""
+
+    def __init__(
+        self,
+        connection: Streams,
+        method: str,
+        params: Mapping[str, object],
+        item_of: Callable[[str, object], _Item | None],
+        order: Order,
+        *,
+        resume: ResumableStream | None = None,
+    ) -> None:
+        """Takes its call, what reads an item from a notification, the Run's order.
+
+        `item_of` raising a `BaseGoodfetchError` ends the read with it.
+        """
+        super().__init__(connection, method, order)
+        self._method = method
+        self._params = params
+        self._item_of = item_of
+        self._resume = resume
 
     async def _call(self) -> None:
         written = anyio.Event()
@@ -206,26 +271,6 @@ class Reading(Generic[_Item]):
                         self.failure = error
             group.cancel_scope.cancel()
 
-    async def _grant_first(self, written: anyio.Event) -> None:
-        await written.wait()
-        await self.grant(CREDITS)
-        self._sent.set()
-
-    async def _cancel_when_closed(self, call: anyio.CancelScope) -> None:
-        await self._close_asked.wait()
-        if self._closing is not None:
-            await wait_for(self._closing[0])
-        call.cancel()
-
-    async def _release_close(self) -> None:
-        """Sets the close's hold, after the one before it, with nothing left to send."""
-        if self._closing is None:
-            return
-        previous, closed = self._closing
-        with anyio.CancelScope(shield=True):
-            await wait_for(previous)
-        closed.set()
-
     def _notified(self, method: str, params: object) -> None:
         """Keeps an item the call carried; on the reading task, so it never blocks."""
         if self.closed or self.failure is not None:
@@ -241,10 +286,6 @@ class Reading(Generic[_Item]):
         if item is not None:
             self.received.append(item)
             self._wake()
-
-    def _wake(self) -> None:
-        changed, self._changed = self._changed, anyio.Event()
-        changed.set()
 
 
 class AsyncSequence(Generic[_Item_co]):

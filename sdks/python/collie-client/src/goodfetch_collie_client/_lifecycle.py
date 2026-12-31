@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client.connection import ClientConnection
 
-__all__ = ["Opening", "open_sync"]
+__all__ = ["Connecting", "Opening", "open_sync"]
 
 
 class _Closeable(Protocol):
@@ -43,6 +43,26 @@ class Opening(Generic[_Opened]):
         """Close the value this scope opened."""
         if self._entered is not None:
             await self._entered.close()
+
+
+class Connecting(Generic[_Opened]):
+    """An async Connection being opened: await it, or open it with `async with`."""
+
+    def __init__(self, opening: Callable[[], Awaitable[_Opened]]) -> None:
+        """Takes what opens the Connection, run once it is awaited or entered."""
+        self._opening = Opening(opening)
+
+    def __await__(self) -> Generator[object, None, _Opened]:
+        """Opens the Connection."""
+        return self._opening.__await__()
+
+    async def __aenter__(self) -> _Opened:
+        """Opens the Connection for an `async with` block."""
+        return await self._opening.enter()
+
+    async def __aexit__(self, *_: object) -> None:
+        """Closes the Connection the block opened."""
+        await self._opening.close()
 
 
 def open_sync(

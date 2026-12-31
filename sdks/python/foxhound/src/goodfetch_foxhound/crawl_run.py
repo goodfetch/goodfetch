@@ -16,14 +16,10 @@ TypeScript's `crawl-run.ts` is its twin.
 
 from __future__ import annotations
 
-import collections
 import functools
-import logging
-import os
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     Literal,
     Protocol,
     TypeAlias,
@@ -33,8 +29,6 @@ from typing import (
 )
 
 import anyio
-from goodfetch_collie_client._framing import object_members
-from goodfetch_collie_client._relink import ReadItems, ResumedStream
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import (
     ClosedError,
@@ -49,13 +43,9 @@ from goodfetch_collie_client.generated.models import (
     RunStopParams,
     StartedAs,
 )
-from goodfetch_collie_client.goodfetch_error import (
-    BaseGoodfetchError,
-    mark_local_validation,
-)
+from goodfetch_collie_client.goodfetch_error import mark_local_validation
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
-from goodfetch_collie_client.host_logging import CLIENT_LOGGER
-from goodfetch_collie_client.listeners import CREDITS, REGRANT, spawner, wait_for
+from goodfetch_collie_client.listeners import spawner
 from goodfetch_collie_client.markers import warn_entry, warn_experimental
 from goodfetch_collie_client.portal import call_sync, open_sequence
 from goodfetch_collie_client.run import AsyncRun, Run
@@ -72,6 +62,21 @@ from goodfetch_foxhound._attempt import (
 from goodfetch_foxhound._attempt import (
     handler_failed as handler_failed,
 )
+from goodfetch_foxhound._crawl_core import (
+    dispatch_add_seed_async,
+    dispatch_add_seed_sync,
+)
+from goodfetch_foxhound._crawl_reads import (
+    CommittedRecordsReading,
+    CrawlReadHost,
+    export_crawl_dataset,
+    export_crawl_static,
+    read_crawl_failed_requests,
+    read_crawl_outcomes,
+    read_crawl_records,
+    read_crawl_rejected_records,
+    record_of,
+)
 from goodfetch_foxhound._internal import (
     CrawlRunInternals,
     crawl_run_internals,
@@ -82,7 +87,6 @@ from goodfetch_foxhound.crawl import (
     Crawl,
     DatasetRecord,
     Label,
-    build_seed_for_crawl,
     check_startable,
     crawl_declaration,
     crawl_hooks,
@@ -103,7 +107,6 @@ from goodfetch_foxhound.generated.models import (
     CrawlHookHandleParams,
     CrawlRequestHandleParams,
     CrawlRequestOutcome,
-    CrawlRequestOutcomes,
     CrawlRunHandlerParams,
     CrawlRunHandlerResult,
     CrawlRunHookParams,
@@ -111,35 +114,16 @@ from goodfetch_foxhound.generated.models import (
     CrawlRunProgress,
     CrawlRunReport,
     CrawlStartParams,
-    DatasetList,
-    DatasetListParams,
-    DatasetPage,
     Enqueued,
     ExportCompression,
     ExportFormat,
-    FailedRequests,
-    Now,
-    OutcomesAfter,
-    OutcomesAfter1,
     RejectedRecord,
-    RejectedRecords,
     RetriedFailed,
     RunAddSeedParams,
     RunAddSeedsParams,
-    RunExportParams,
-    RunExportStaticParams,
-    RunFailedRequestsParams,
-    RunOutcomesParams,
-    RunRejectedRecordsParams,
     RunReportSoFar,
     RunRetryFailedParams,
     SeedAttempt,
-)
-from goodfetch_foxhound.generated.models import (
-    Export as WireExport,
-)
-from goodfetch_foxhound.generated.models import (
-    StaticExport as WireStaticExport,
 )
 from goodfetch_foxhound.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -150,6 +134,7 @@ from goodfetch_foxhound.seed_stream import SeedStreamReading
 from goodfetch_foxhound.workers import WorkerPool, prepare_workers, spawn_workers
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping
     from datetime import timedelta
 
@@ -157,7 +142,6 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import Recording, RunId
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_collie_client.limits import Limits
-    from goodfetch_collie_client.listeners import Order, Streams
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 
@@ -189,9 +173,6 @@ A reviewed `CrawlDeclaration`, whose Labels follow links and extract
 Records into its Datasets, or a code-free `CrawlExtraction`, its one-Label
 shorthand (the Label `page` and the Dataset `pages`).
 """
-
-RECORD = "$/record"
-"""The notification each Record `run.records` reads comes in."""
 
 R = TypeVar("R")
 """What a Dataset's Records read as."""
@@ -250,6 +231,13 @@ class AsyncCrawlRun(AsyncRun):
         self._attempts: set[Attempt] = set()
         self._workers: WorkerPool | None = None
         self._stopping = False
+        self._read_host = CrawlReadHost(
+            run_id=self._host.id,
+            connection=connection,
+            call=self._host.call,
+            read=self._read,
+            paged=self._paged,
+        )
         register_crawl_run(
             self,
             CrawlRunInternals(
@@ -358,19 +346,19 @@ class AsyncCrawlRun(AsyncRun):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        candidate = build_seed_for_crawl(
+        return await dispatch_add_seed_async(
             self._crawl,
+            functools.partial(self._add_seed, attempt=None),
             seed_or_url,
             label,
             payload,
-            method,
-            body,
-            headers,
-            priority,
-            forefront,
-            key,
+            method=method,
+            body=body,
+            headers=headers,
+            priority=priority,
+            forefront=forefront,
+            key=key,
         )
-        return await self._add_seed(candidate, attempt=None)
 
     def add_seeds(
         self,
@@ -457,19 +445,7 @@ class AsyncCrawlRun(AsyncRun):
             RuntimeError: No asyncio or Trio loop runs on this thread.
         """
         warn_entry("run.records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        params: dict[str, object] = {"run_id": self.id, "dataset": dataset.name}
-        if after is not None:
-            params["after"] = after
-        if fresh:
-            params["fresh"] = True
-
-        def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
-            record = record_of(method, notified)
-            return None if record is None else read_record(dataset, record)
-
-        return self._read(
-            "run.records", params, item_of, resume=resumed_records(params)
-        )
+        return read_crawl_records(self._read_host, dataset, after=after, fresh=fresh)
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None
@@ -530,24 +506,14 @@ class AsyncCrawlRun(AsyncRun):
             ClosedError: The Run is closed; nothing is sent.
         """
         warn_entry("run.export", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        fields: dict[str, object] = {
-            "run_id": self._host.id,
-            "dataset": dataset.name,
-            "format": ExportFormat(format),
-        }
-        if compression is not None:
-            fields["compression"] = ExportCompression(compression)
-        if wall is not None:
-            fields["wall"] = wall
-        if settings is not None:
-            fields["settings"] = settings_on_wire(settings)
-        project = self._client.project
-        if project is not None:
-            fields["project"] = project
-        params = RunExportParams.model_validate(fields)
-        answer = await self._host.call("run.export", params)
-        descriptor = result_of(WireExport, answer)
-        return AsyncExport(self._client, descriptor, self._read)
+        return await export_crawl_dataset(
+            self._read_host,
+            dataset,
+            format=format,
+            compression=compression,
+            wall=wall,
+            settings=settings,
+        )
 
     async def export_static(
         self,
@@ -565,19 +531,13 @@ class AsyncCrawlRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.export_static", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        fields: dict[str, object] = {"run_id": self._host.id}
-        if path is not None:
-            fields["path"] = os.fspath(path)
-        if include_assets is not None:
-            fields["include_assets"] = include_assets
-        if max_pages is not None:
-            fields["max_pages"] = max_pages
-        if max_bytes is not None:
-            fields["max_bytes"] = max_bytes
-        params = RunExportStaticParams.model_validate(fields)
-        answer = await self._host.call("run.export_static", params)
-        descriptor = result_of(WireStaticExport, answer)
-        return AsyncStaticExport(self._client, descriptor)
+        return await export_crawl_static(
+            self._read_host,
+            path=path,
+            include_assets=include_assets,
+            max_pages=max_pages,
+            max_bytes=max_bytes,
+        )
 
     def outcomes(
         self,
@@ -605,48 +565,8 @@ class AsyncCrawlRun(AsyncRun):
             RuntimeError: No asyncio or Trio loop runs on this thread.
         """
         warn_entry("run.outcomes", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        host = self._host
-        kind_list: list[OutcomeKind] | None = None if kinds is None else list(kinds)
-        label_list = (
-            None
-            if labels is None
-            else [lbl.name if isinstance(lbl, Label) else lbl for lbl in labels]
-        )
-        code_list = None if codes is None else list(codes)
-        initial_after: OutcomesAfter | None = (
-            None
-            if after is None
-            else (
-                OutcomesAfter(Now.now)
-                if after == "now"
-                else OutcomesAfter(OutcomesAfter1(after))
-            )
-        )
-
-        async def read(position: int | None) -> CrawlRequestOutcomes:
-            cursor = (
-                initial_after
-                if position is None
-                else OutcomesAfter(OutcomesAfter1(position))
-            )
-            params = RunOutcomesParams(
-                run_id=host.id,
-                kinds=kind_list,
-                labels=label_list,
-                codes=code_list,
-                after=cursor,
-            )
-            answer = await host.call("run.outcomes", params)
-            return result_of(CrawlRequestOutcomes, answer)
-
-        return self._paged(
-            "run.outcomes",
-            read,
-            items=lambda page: page.outcomes,
-            position=lambda page: page.next,
-            last=lambda page: page.ended,
-            credits=CREDITS,
-            regrant=REGRANT,
+        return read_crawl_outcomes(
+            self._read_host, kinds=kinds, labels=labels, codes=codes, after=after
         )
 
     async def failed_requests(
@@ -667,9 +587,7 @@ class AsyncCrawlRun(AsyncRun):
         warn_entry(
             "run.failed_requests", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
         )
-        params = RunFailedRequestsParams(run_id=self._host.id, blocked=blocked)
-        answer = await self._host.call("run.failed_requests", params)
-        return list(result_of(FailedRequests, answer).requests)
+        return await read_crawl_failed_requests(self._read_host, blocked=blocked)
 
     async def retry_failed(
         self,
@@ -735,7 +653,7 @@ class AsyncCrawlRun(AsyncRun):
 
         return self._open_sequence(
             "run.records",
-            lambda connection, order: _CommittedRecordsReading(
+            lambda connection, order: CommittedRecordsReading(
                 connection, page_params, record_params, item_of, order
             ),
         )
@@ -743,53 +661,12 @@ class AsyncCrawlRun(AsyncRun):
     def _rejected(
         self, dataset: Dataset[Any], after: int | None, *, committed: bool
     ) -> AsyncSequence[RejectedRecord]:
-        """The rejected Records of `dataset`, followed, or `committed` when it is sent.
-
-        A `committed` read, `ctx.run.rejected_records`, reads through the
-        `rejected` count `dataset.list` answers first, the last entry's
-        number since entries have no gaps, so it ends on a live Run (ADR
-        0103).
-        """
+        """The rejected Records of `dataset`, followed, or committed when sent."""
         warn_entry(
             "run.rejected_records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
         )
-        host = self._host
-        bound: int | None = None
-
-        async def through() -> int | None:
-            # Asked once, before the first page: every page reads through it.
-            nonlocal bound
-            if committed and bound is None:
-                answer = await host.call(
-                    "dataset.list", DatasetListParams(run_id=host.id)
-                )
-                summaries = result_of(DatasetList, answer).datasets
-                rejected = (s.rejected for s in summaries if s.name == dataset.name)
-                bound = next(rejected, 0)
-            return bound
-
-        async def read(position: int | None) -> RejectedRecords:
-            # The first page is read past `after`, each next past the last.
-            params = RunRejectedRecordsParams(
-                run_id=host.id,
-                dataset=dataset.name,
-                after=after if position is None else position,
-            )
-            bound = await through()
-            if bound is not None:
-                # Set only when bounded: an unset field stays off the wire.
-                params = params.model_copy(update={"through": bound})
-            answer = await host.call("run.rejected_records", params)
-            return result_of(RejectedRecords, answer)
-
-        return self._paged(
-            "run.rejected_records",
-            read,
-            items=lambda page: page.records,
-            position=lambda page: page.next,
-            last=lambda page: page.ended,
-            credits=CREDITS,
-            regrant=REGRANT,
+        return read_crawl_rejected_records(
+            self._read_host, dataset, after=after, committed=committed
         )
 
     async def finish(
@@ -1100,22 +977,22 @@ class CrawlRun(Run):
         """
         run = self._crawl_run
         internals = crawl_run_internals(run)
-        candidate = build_seed_for_crawl(
+        return dispatch_add_seed_sync(
             internals.crawl,
+            lambda candidate: call_sync(
+                self._loop,
+                "run.add_seed",
+                functools.partial(internals.add_seed, run, candidate, attempt=None),
+            ),
             seed_or_url,
             label,
             payload,
-            method,
-            body,
-            headers,
-            priority,
-            forefront,
-            key,
-        )
-        return call_sync(
-            self._loop,
-            "run.add_seed",
-            functools.partial(internals.add_seed, run, candidate, attempt=None),
+            method=method,
+            body=body,
+            headers=headers,
+            priority=priority,
+            forefront=forefront,
+            key=key,
         )
 
     def add_seeds(
@@ -1487,160 +1364,6 @@ class CrawlRun(Run):
         """
         # Its async twin reads each value as a crawl's progress.
         return cast("Sequence[CrawlRunProgress]", super().progress())
-
-
-class _CommittedRecordsReading(Generic[R]):
-    """Committed-bound `run.records` stream opened through `AsyncRun._open_sequence`.
-
-    Holds the Run's call order until `dataset.page` (empty columns, limit 1)
-    is written, then streams `run.records` bounded to `page.through` under
-    `$/credit` pacing with `resumed_records` reconnect continuation and
-    immediate cancellation on close or release (ADR 0103).
-    """
-
-    regrant = REGRANT
-
-    def __init__(
-        self,
-        connection: Streams,
-        page_params: Mapping[str, object],
-        record_params: Mapping[str, object],
-        item_of: Callable[[str, object], DatasetRecord[R] | None],
-        order: Order,
-    ) -> None:
-        """Takes the connection, snapshot/record params, item parser, and Run order."""
-        self._connection = connection
-        self._page_params = page_params
-        self._record_params = record_params
-        self._item_of = item_of
-        self._order = order
-        self._previous, self._sent = order.hold()
-        self._closing: tuple[anyio.Event | None, anyio.Event] | None = None
-        self._close_asked = anyio.Event()
-        self._id: int | None = None
-        self.received: collections.deque[DatasetRecord[R]] = collections.deque()
-        self.ended = False
-        self.closed = False
-        self.failure: BaseGoodfetchError | None = None
-        self._changed = anyio.Event()
-
-    async def changed(self) -> None:
-        """Waits until a Record arrives, the stream ends, or it is closed."""
-        await self._changed.wait()
-
-    def close(self) -> None:
-        """Stops reading and cancels the active call after earlier holds."""
-        if self.closed:
-            return
-        self.closed = True
-        self.received.clear()
-        self._cancel()
-        self._wake()
-
-    def _cancel(self) -> None:
-        if not self.ended and self._closing is None:
-            self._closing = self._order.hold()
-            self._close_asked.set()
-
-    async def grant(self, credits: int) -> None:
-        """Grants the engine `credits` more Records."""
-        if self._id is None:
-            return
-        with anyio.CancelScope(shield=True):
-            await self._connection.notify(
-                "$/credit", {"id": self._id, "credits": credits}
-            )
-
-    async def run(self) -> None:
-        """Snaps committed `through` via `dataset.page` and streams `run.records`."""
-        try:
-            await wait_for(self._previous)
-            if not self.closed:
-                await self._call()
-        except Exception:
-            logging.getLogger(CLIENT_LOGGER).exception(
-                "invariant: run.records committed sequence failed"
-            )
-        finally:
-            self.ended = True
-            self._sent.set()
-            self._wake()
-            await self._release_close()
-
-    async def _call(self) -> None:
-        written = anyio.Event()
-
-        def page_sent(_call_id: int) -> None:
-            self._sent.set()
-
-        def records_sent(call_id: int) -> None:
-            self._id = call_id
-            written.set()
-
-        async with anyio.create_task_group() as group:
-            group.start_soon(self._grant_first, written)
-            with anyio.CancelScope() as call:
-                group.start_soon(self._cancel_when_closed, call)
-                try:
-                    raw_page = await self._connection.stream(
-                        "dataset.page",
-                        self._page_params,
-                        None,
-                        sent=page_sent,
-                    )
-                    if not self.closed:
-                        page = result_of(DatasetPage, raw_page)
-                        params: dict[str, object] = {
-                            **self._record_params,
-                            "through": page.through,
-                        }
-                        await self._connection.stream(
-                            "run.records",
-                            params,
-                            self._notified,
-                            sent=records_sent,
-                            resume=resumed_records(params),
-                        )
-                except BaseGoodfetchError as error:
-                    if not self.closed and self.failure is None:
-                        self.failure = error
-            group.cancel_scope.cancel()
-
-    async def _grant_first(self, written: anyio.Event) -> None:
-        await written.wait()
-        await self.grant(CREDITS)
-
-    async def _cancel_when_closed(self, call: anyio.CancelScope) -> None:
-        await self._close_asked.wait()
-        if self._closing is not None:
-            await wait_for(self._closing[0])
-        call.cancel()
-
-    async def _release_close(self) -> None:
-        if self._closing is None:
-            return
-        previous, closed = self._closing
-        with anyio.CancelScope(shield=True):
-            await wait_for(previous)
-        closed.set()
-
-    def _notified(self, method: str, params: object) -> None:
-        if self.closed or self.failure is not None:
-            return
-        try:
-            item = self._item_of(method, params)
-        except BaseGoodfetchError as error:
-            self.failure = error
-            self._cancel()
-            self._wake()
-            return
-        if item is not None:
-            self.received.append(item)
-            self._wake()
-
-    def _wake(self) -> None:
-        changed, self._changed = self._changed, anyio.Event()
-        changed.set()
 
 
 class CrawlRuns:
@@ -2152,48 +1875,6 @@ def _stop_params(
 
         params.expected_instance = RunInstance(expected_instance)
     return params
-
-
-def record_of(method: str, params: object) -> DatasetRecord[Any] | None:
-    """The Record a `$/record` notification carries, unparsed; none for another."""
-    if method != RECORD or not isinstance(params, dict):
-        return None
-    record = cast("dict[str, object]", params).get("record")
-    return None if record is None else result_of(DatasetRecord[Any], record)
-
-
-def _record_number_of(params: object) -> int | None:
-    """The Record number a `$/record` notification carries, if present."""
-    members = object_members(params)
-    record = None if members is None else object_members(members.get("record"))
-    number = None if record is None else record.get("number")
-    return number if isinstance(number, int) and not isinstance(number, bool) else None
-
-
-def resumed_records(params: Mapping[str, object]) -> ResumedStream[int]:
-    """Resumes `run.records` after the last received `$/record` number (spec 606).
-
-    Before any Record arrives, resends the original parameters unchanged
-    (preserving `fresh: true` if given). Once at least one Record has arrived,
-    drops `fresh` and sets `after` to the last read Record number while
-    preserving `run_id`, `dataset`, `through`, and `wall`.
-    """
-    initial = dict(params)
-
-    def read(method: str, notification: object) -> ReadItems[int] | None:
-        if method != RECORD:
-            return None
-        number = _record_number_of(notification)
-        return None if number is None else ReadItems(count=1, last=number)
-
-    def resend_params(last: int | None) -> Mapping[str, object]:
-        if last is None:
-            return dict(initial)
-        continuing = {key: value for key, value in initial.items() if key != "fresh"}
-        continuing["after"] = last
-        return continuing
-
-    return ResumedStream(read=read, params=resend_params)
 
 
 def _crawl_shape(

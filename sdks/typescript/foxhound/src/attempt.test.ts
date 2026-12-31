@@ -8,14 +8,16 @@ import {
   ProgramError,
   Run,
 } from "@goodfetch/collie-client";
-import { alsoInNamespace, openOver, type Transport } from "@goodfetch/collie-client/runtime";
+import { alsoInNamespace, openOver } from "@goodfetch/collie-client/runtime";
 import { describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { ClientConnection } from "../../collie-client/src/client-connection.ts";
+import { playedEngine } from "../../collie-client/tests/helpers/played-engine.ts";
 import {
-  playedEngine,
-  type PlayedEngine,
-} from "../../collie-client/tests/helpers/played-engine.ts";
+  answerFoxhoundHello,
+  createFakeFoxhoundEngine,
+  type RecordedCall,
+} from "../tests/helpers/fake-engine.ts";
 import { ActiveAttempts, AttemptRunner } from "./attempt.ts";
 import { Crawl, seed } from "./crawl.ts";
 import { crawlRunHost, type CrawlReadHost } from "./crawl-reads.ts";
@@ -35,19 +37,9 @@ import type {
 import { foxhoundWire } from "./generated/wire.ts";
 import { foxhound } from "./product.ts";
 
-interface WireMessage {
-  readonly method: string;
-  readonly id: unknown;
-  readonly params: unknown;
-}
-
 type RequestAction =
   | { readonly kind: "reply"; readonly result: unknown }
   | { readonly kind: "hold" };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 
 function captureError(fn: () => unknown): unknown {
   try {
@@ -83,102 +75,6 @@ function endedReason(error: unknown): string | undefined {
   return typeof error.details?.reason === "string" ? error.details.reason : undefined;
 }
 
-async function answerFoxhoundHello(engine: PlayedEngine): Promise<void> {
-  const hello = await engine.next();
-  expect(hello["method"]).toBe("hello");
-  engine.send({
-    jsonrpc: "2.0",
-    id: hello["id"],
-    result: {
-      protocol_version: "0.1",
-      product: "foxhound",
-      product_version: "0.0.0",
-      engine_instance: "01J0000000000000000000000",
-    },
-  });
-}
-
-function makeInMemoryTransport(
-  onRequest?: (method: string, params: unknown) => RequestAction | undefined,
-): {
-  readonly transport: Transport;
-  readonly messages: WireMessage[];
-} {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const messages: WireMessage[] = [];
-  let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let closed = false;
-  const send = (payload: Record<string, unknown>): void => {
-    if (closed) return;
-    controller?.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
-  };
-  const closeStream = (): void => {
-    if (closed) return;
-    closed = true;
-    controller?.close();
-  };
-  const readable = new ReadableStream<Uint8Array>({
-    start(ctrl) {
-      controller = ctrl;
-    },
-  });
-  let buffer = "";
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      buffer += decoder.decode(chunk, { stream: true });
-      for (;;) {
-        const newline = buffer.indexOf("\n");
-        if (newline < 0) break;
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        if (line.trim() === "") continue;
-        const parsed: unknown = JSON.parse(line);
-        if (!isRecord(parsed)) continue;
-        const method = parsed["method"];
-        if (typeof method !== "string") continue;
-        const id = parsed["id"];
-        const params = parsed["params"];
-        if (method === "hello") {
-          send({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocol_version: "0.1",
-              product: "foxhound",
-              product_version: "0.0.0",
-              engine_instance: "01J0000000000000000000000",
-              resolved_settings: [],
-            },
-          });
-          continue;
-        }
-        if (method === "bye") {
-          send({ jsonrpc: "2.0", id, result: {} });
-          closeStream();
-          continue;
-        }
-        messages.push({ method, id, params });
-        if (id === undefined) continue;
-        const action = onRequest?.(method, params);
-        if (action?.kind === "hold") continue;
-        send({
-          jsonrpc: "2.0",
-          id,
-          result: action?.kind === "reply" ? action.result : {},
-        });
-      }
-    },
-    close() {
-      closeStream();
-    },
-    abort() {
-      closeStream();
-    },
-  });
-  return { transport: { readable, writable }, messages };
-}
-
 async function openAttemptHarness(
   crawl: Crawl | undefined,
   options: {
@@ -191,12 +87,20 @@ async function openAttemptHarness(
   readonly run: Run;
   readonly connection: ClientConnection;
   readonly attempts: ActiveAttempts;
-  readonly messages: readonly WireMessage[];
+  readonly messages: readonly RecordedCall[];
   readonly close: () => Promise<void>;
 }> {
   const runId = options.runId ?? "run-direct";
-  const { transport, messages } = makeInMemoryTransport(options.onRequest);
-  const connection = await openOver(foxhound, transport, {});
+  const fake = createFakeFoxhoundEngine({
+    recordNotifications: true,
+    onRequest: ({ method, params }) => {
+      const action = options.onRequest?.(method, params);
+      if (action?.kind === "hold") return { hold: true };
+      if (action?.kind === "reply") return { result: action.result };
+      return undefined;
+    },
+  });
+  const connection = await openOver(foxhound, fake.transport, {});
   const calls = connection.caller<FoxhoundOperationTypes>(foxhoundWire);
   const crawlHost: CrawlReadHost = { connection, calls };
   const run = new Run(
@@ -218,11 +122,66 @@ async function openAttemptHarness(
     run,
     connection,
     attempts,
-    messages,
+    messages: fake.calls,
     close: async () => {
       await connection.close();
     },
   };
+}
+
+async function openHeldEnqueueHarness() {
+  const crawl = new Crawl();
+  const page = crawl.label("page");
+  crawl.handle(page, async (ctx) => {
+    await ctx.enqueue("https://shop.test/next", page);
+  });
+  let notifySent: (() => void) | undefined;
+  const sent = new Promise<void>((resolve) => {
+    notifySent = resolve;
+  });
+  const harness = await openAttemptHarness(crawl, {
+    onRequest: (method) => {
+      if (method === "crawl_request.enqueue") {
+        notifySent?.();
+        return { kind: "hold" };
+      }
+      return undefined;
+    },
+  });
+  return { harness, sent };
+}
+
+async function runSingleHandler(
+  crawl: Crawl,
+  overrides: Partial<CrawlRequestHandleParams> = {},
+): Promise<unknown> {
+  const harness = await openAttemptHarness(crawl);
+  try {
+    return await harness.runner.handleRequest(
+      makeHandlerRequest(overrides),
+      new AbortController().signal,
+    );
+  } finally {
+    await harness.close();
+  }
+}
+
+async function runSingleHandlerRejection(
+  crawl: Crawl,
+  overrides: Partial<CrawlRequestHandleParams> = {},
+): Promise<unknown> {
+  return captureRejection(runSingleHandler(crawl, overrides));
+}
+
+async function runSingleHookRejection(crawl: Crawl, stage: string, hook: string): Promise<unknown> {
+  const harness = await openAttemptHarness(crawl);
+  try {
+    return await captureRejection(
+      harness.runner.handleHook(makeHookRequest(stage, hook), new AbortController().signal),
+    );
+  } finally {
+    await harness.close();
+  }
 }
 
 function makeHandlerRequest(
@@ -456,25 +415,27 @@ describe("crawl handler attempts", () => {
     const page = crawl.label("page");
     crawl.handle(page, async () => undefined);
     const items = crawl.dataset("items");
-    const { transport, messages } = makeInMemoryTransport((method) => {
-      if (method === "crawl.start") {
-        return {
-          kind: "reply",
-          result: {
-            run_id: "run-direct",
-            started_as: "new",
-            lifecycle: "running",
-            needs: "foxhound",
-            seeds: [],
-          },
-        };
-      }
-      if (method === "run.records") {
-        return { kind: "reply", result: { count: 0 } };
-      }
-      return undefined;
+    const fake = createFakeFoxhoundEngine({
+      recordNotifications: true,
+      onRequest: ({ method }) => {
+        if (method === "crawl.start") {
+          return {
+            result: {
+              run_id: "run-direct",
+              started_as: "new",
+              lifecycle: "running",
+              needs: "foxhound",
+              seeds: [],
+            },
+          };
+        }
+        if (method === "run.records") {
+          return { result: { count: 0 } };
+        }
+        return undefined;
+      },
     });
-    const client = await connectOver(transport);
+    const client = await connectOver(fake.transport);
     try {
       const run = await client.startCrawl(crawl, {
         seeds: [seed("https://shop.test/start", page)],
@@ -485,7 +446,7 @@ describe("crawl handler attempts", () => {
       }
       expect(collected).toEqual([]);
 
-      const readMessages = messages.filter((message) => message.method !== "crawl.start");
+      const readMessages = fake.calls.filter((message) => message.method !== "crawl.start");
       expect(readMessages.map((message) => message.method)).toEqual(["run.records", "$/credit"]);
       expect(readMessages[0]?.params).toEqual({
         run_id: "run-direct",
@@ -671,17 +632,8 @@ describe("crawl handler attempts", () => {
     crawl.handle(page, async (ctx) => {
       ctx.skip("duplicate item");
     });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const result = await harness.runner.handleRequest(
-        makeHandlerRequest(),
-        new AbortController().signal,
-      );
 
-      expect(result).toEqual({ skipped: { message: "duplicate item" } });
-    } finally {
-      await harness.close();
-    }
+    expect(await runSingleHandler(crawl)).toEqual({ skipped: { message: "duplicate item" } });
   });
 
   test("keeps skipped and rejects a subsequent ctx.enqueue with attempt_ended when ctx.skip is caught", async () => {
@@ -693,19 +645,10 @@ describe("crawl handler attempts", () => {
       unwindError = captureError(() => ctx.skip("duplicate item"));
       postSkipError = await captureRejection(ctx.enqueue("https://shop.test/after", page));
     });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const result = await harness.runner.handleRequest(
-        makeHandlerRequest(),
-        new AbortController().signal,
-      );
 
-      expect(result).toEqual({ skipped: { message: "duplicate item" } });
-      expect(endedReason(unwindError)).toBe("skipped");
-      expect(endedReason(postSkipError)).toBe("skipped");
-    } finally {
-      await harness.close();
-    }
+    expect(await runSingleHandler(crawl)).toEqual({ skipped: { message: "duplicate item" } });
+    expect(endedReason(unwindError)).toBe("skipped");
+    expect(endedReason(postSkipError)).toBe("skipped");
   });
 
   test("throws retry_requested when the handler calls ctx.retry", async () => {
@@ -714,18 +657,10 @@ describe("crawl handler attempts", () => {
     crawl.handle(page, async (ctx) => {
       ctx.retry("rate limited");
     });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const thrown = await captureRejection(
-        harness.runner.handleRequest(makeHandlerRequest(), new AbortController().signal),
-      );
 
-      const error = expectInstance(thrown, RetryRequestedError);
-      expect(error.code).toBe("retry_requested");
-      expect(error.details?.message).toBe("rate limited");
-    } finally {
-      await harness.close();
-    }
+    const error = expectInstance(await runSingleHandlerRejection(crawl), RetryRequestedError);
+    expect(error.code).toBe("retry_requested");
+    expect(error.details?.message).toBe("rate limited");
   });
 
   test("keeps retry_requested and rejects a subsequent ctx.enqueue with attempt_ended when ctx.retry is caught", async () => {
@@ -737,20 +672,12 @@ describe("crawl handler attempts", () => {
       unwindError = captureError(() => ctx.retry("rate limited"));
       postRetryError = await captureRejection(ctx.enqueue("https://shop.test/after", page));
     });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const thrown = await captureRejection(
-        harness.runner.handleRequest(makeHandlerRequest(), new AbortController().signal),
-      );
 
-      const error = expectInstance(thrown, RetryRequestedError);
-      expect(error.code).toBe("retry_requested");
-      expect(error.details?.message).toBe("rate limited");
-      expect(unwindError).toBeInstanceOf(RetryRequestedError);
-      expect(endedReason(postRetryError)).toBe("retry_requested");
-    } finally {
-      await harness.close();
-    }
+    const error = expectInstance(await runSingleHandlerRejection(crawl), RetryRequestedError);
+    expect(error.code).toBe("retry_requested");
+    expect(error.details?.message).toBe("rate limited");
+    expect(unwindError).toBeInstanceOf(RetryRequestedError);
+    expect(endedReason(postRetryError)).toBe("retry_requested");
   });
 
   test("propagates AttemptEndedError thrown by a handler with its reason", async () => {
@@ -761,20 +688,12 @@ describe("crawl handler attempts", () => {
       postReturnEnqueue = () => ctx.enqueue("https://shop.test/after", page);
       throw new AttemptEndedError("lease expired", { details: { reason: "lease_expired" } });
     });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const thrown = await captureRejection(
-        harness.runner.handleRequest(makeHandlerRequest(), new AbortController().signal),
-      );
 
-      const error = expectInstance(thrown, AttemptEndedError);
-      expect(error.code).toBe("attempt_ended");
-      expect(endedReason(error)).toBe("lease_expired");
-      const postError = await captureRejection(postReturnEnqueue?.() ?? Promise.resolve());
-      expect(endedReason(postError)).toBe("lease_expired");
-    } finally {
-      await harness.close();
-    }
+    const error = expectInstance(await runSingleHandlerRejection(crawl), AttemptEndedError);
+    expect(error.code).toBe("attempt_ended");
+    expect(endedReason(error)).toBe("lease_expired");
+    const postError = await captureRejection(postReturnEnqueue?.() ?? Promise.resolve());
+    expect(endedReason(postError)).toBe("lease_expired");
   });
 
   test("propagates a GoodfetchError thrown by a handler unchanged", async () => {
@@ -783,17 +702,9 @@ describe("crawl handler attempts", () => {
     crawl.handle(page, async () => {
       throw new ResponsesNotKeptError("not kept", { details: { label: "page" } });
     });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const thrown = await captureRejection(
-        harness.runner.handleRequest(makeHandlerRequest(), new AbortController().signal),
-      );
 
-      const error = expectInstance(thrown, ResponsesNotKeptError);
-      expect(error.code).toBe("responses_not_kept");
-    } finally {
-      await harness.close();
-    }
+    const error = expectInstance(await runSingleHandlerRejection(crawl), ResponsesNotKeptError);
+    expect(error.code).toBe("responses_not_kept");
   });
 
   test("wraps an unexpected exception thrown by a handler in handler_failed", async () => {
@@ -850,24 +761,7 @@ describe("crawl handler attempts", () => {
   });
 
   test("aborts an in-flight ctx.enqueue when the served signal aborts", async () => {
-    const crawl = new Crawl();
-    const page = crawl.label("page");
-    crawl.handle(page, async (ctx) => {
-      await ctx.enqueue("https://shop.test/next", page);
-    });
-    let notifySent: (() => void) | undefined;
-    const sent = new Promise<void>((resolve) => {
-      notifySent = resolve;
-    });
-    const harness = await openAttemptHarness(crawl, {
-      onRequest: (method) => {
-        if (method === "crawl_request.enqueue") {
-          notifySent?.();
-          return { kind: "hold" };
-        }
-        return undefined;
-      },
-    });
+    const { harness, sent } = await openHeldEnqueueHarness();
     try {
       const served = new AbortController();
       const pending = harness.runner.handleRequest(makeHandlerRequest(), served.signal);
@@ -885,24 +779,7 @@ describe("crawl handler attempts", () => {
   });
 
   test("aborts an in-flight ctx.enqueue when ActiveAttempts.abortAll runs", async () => {
-    const crawl = new Crawl();
-    const page = crawl.label("page");
-    crawl.handle(page, async (ctx) => {
-      await ctx.enqueue("https://shop.test/next", page);
-    });
-    let notifySent: (() => void) | undefined;
-    const sent = new Promise<void>((resolve) => {
-      notifySent = resolve;
-    });
-    const harness = await openAttemptHarness(crawl, {
-      onRequest: (method) => {
-        if (method === "crawl_request.enqueue") {
-          notifySent?.();
-          return { kind: "hold" };
-        }
-        return undefined;
-      },
-    });
+    const { harness, sent } = await openHeldEnqueueHarness();
     try {
       const pending = harness.runner.handleRequest(
         makeHandlerRequest(),
@@ -1300,61 +1177,37 @@ describe("crawl Hook attempts", () => {
     const crawl = new Crawl();
     crawl.label("page");
     crawl.afterResponse(() => undefined, { name: "h-needs-page" });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const thrown = await captureRejection(
-        harness.runner.handleHook(
-          makeHookRequest("after_response", "h-needs-page"),
-          new AbortController().signal,
-        ),
-      );
 
-      const error = expectInstance(thrown, ProgramError);
-      expect(error.code).toBe("hook_failed");
-      expect(error.details?.wrapped_code).toBe("invalid_params");
-    } finally {
-      await harness.close();
-    }
+    const error = expectInstance(
+      await runSingleHookRejection(crawl, "after_response", "h-needs-page"),
+      ProgramError,
+    );
+    expect(error.code).toBe("hook_failed");
+    expect(error.details?.wrapped_code).toBe("invalid_params");
   });
 
   test("wraps an unsupported Hook stage as hook_failed with wrapped_code invalid_params", async () => {
     const crawl = new Crawl();
     crawl.label("page");
     crawl.afterResponse(() => undefined, { name: "h-needs-page" });
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const thrown = await captureRejection(
-        harness.runner.handleHook(
-          makeHookRequest("bogus_stage", "h-needs-page"),
-          new AbortController().signal,
-        ),
-      );
 
-      const error = expectInstance(thrown, ProgramError);
-      expect(error.code).toBe("hook_failed");
-      expect(error.details?.wrapped_code).toBe("invalid_params");
-    } finally {
-      await harness.close();
-    }
+    const error = expectInstance(
+      await runSingleHookRejection(crawl, "bogus_stage", "h-needs-page"),
+      ProgramError,
+    );
+    expect(error.code).toBe("hook_failed");
+    expect(error.details?.wrapped_code).toBe("invalid_params");
   });
 
   test("fails with hook_failed when the Crawl declares no matching Hook", async () => {
     const crawl = new Crawl();
     crawl.label("page");
-    const harness = await openAttemptHarness(crawl);
-    try {
-      const thrown = await captureRejection(
-        harness.runner.handleHook(
-          makeHookRequest("before_request", "no-such-hook"),
-          new AbortController().signal,
-        ),
-      );
 
-      const error = expectInstance(thrown, HookFailedError);
-      expect(error.code).toBe("hook_failed");
-    } finally {
-      await harness.close();
-    }
+    const error = expectInstance(
+      await runSingleHookRejection(crawl, "before_request", "no-such-hook"),
+      HookFailedError,
+    );
+    expect(error.code).toBe("hook_failed");
   });
 
   test.for([

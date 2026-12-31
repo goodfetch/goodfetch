@@ -11,29 +11,21 @@ and sync `StaticExport.save_as` via `PrivateLoop` under both `asyncio` and
 from __future__ import annotations
 
 import base64
-import json
 import os
 import struct
 import sys
 import threading
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client._file_saving import CHUNKS_AHEAD
-from goodfetch_collie_client.connection import (
-    ATTACHED_ELSEWHERE,
-    ClientConnection,
-    Reached,
-)
+from goodfetch_collie_client.connection import ATTACHED_ELSEWHERE, Reached
 from goodfetch_collie_client.generated.errors import (
-    ERROR_CLASSES,
     FileWriteFailedError,
     PathNotWritableError,
 )
 from goodfetch_collie_client.generated.models import (
-    Product,
     WriteDurability,
     WriteSide,
 )
@@ -41,10 +33,13 @@ from goodfetch_collie_client.portal import PrivateLoop
 from goodfetch_foxhound.export import AsyncStaticExport, StaticExport
 from goodfetch_foxhound.generated.models import (
     ExportId,
+    StaticExportSaved,
 )
 from goodfetch_foxhound.generated.models import (
     StaticExport as WireStaticExport,
 )
+
+from ._fake_engine import InteractiveFakeEngine, open_foxhound_connection
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -73,66 +68,6 @@ def _encode_bundle(entries: Sequence[tuple[str, bytes]]) -> bytes:
     return b"".join(parts)
 
 
-class _EngineStub(ByteStream):
-    def __init__(self) -> None:
-        self._in_tx, self._in_rx = anyio.create_memory_object_stream[bytes](1024)
-        self._out_tx, self._out_rx = anyio.create_memory_object_stream[bytes](1024)
-        self._buf = b""
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._in_rx.receive()
-
-    async def send(self, item: bytes) -> None:
-        await self._out_tx.send(item)
-
-    async def send_eof(self) -> None:
-        await self._out_tx.aclose()
-        await self._in_tx.aclose()
-
-    async def aclose(self) -> None:
-        await self.send_eof()
-
-    async def next_msg(self) -> dict[str, object]:
-        while b"\n" not in self._buf:
-            self._buf += await self._out_rx.receive()
-        line, self._buf = self._buf.split(b"\n", 1)
-        return cast("dict[str, object]", json.loads(line))
-
-    async def send_msg(self, body: dict[str, object]) -> None:
-        await self._in_tx.send(json.dumps({"jsonrpc": "2.0", **body}).encode() + b"\n")
-
-
-async def _open_foxhound(stub: _EngineStub, *, reached: Reached) -> ClientConnection:
-    conn: ClientConnection | None = None
-
-    async def do_open() -> None:
-        nonlocal conn
-        conn = await ClientConnection.open(
-            stub,
-            needs=Product.foxhound,
-            error_classes=ERROR_CLASSES,
-            reached=reached,
-        )
-
-    async with anyio.create_task_group() as group:
-        group.start_soon(do_open)
-        hello = await stub.next_msg()
-        await stub.send_msg(
-            {
-                "id": hello["id"],
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "foxhound",
-                    "product_version": "0.1.0",
-                    "engine_instance": "0123456789abcdef",
-                },
-            }
-        )
-    assert conn is not None
-    return conn
-
-
 def _descriptor(export_id: str, digest_char: str) -> WireStaticExport:
     return WireStaticExport(
         export_id=ExportId(export_id),
@@ -153,12 +88,12 @@ async def test_async_static_export_save_as_over_attached_sends_absolute_path(
     tmp_path: Path,
 ) -> None:
     """Attached `AsyncStaticExport.save_as` sends absolute `path` for direct switch."""
-    stub = _EngineStub()
-    conn = await _open_foxhound(stub, reached=ATTACHED_ELSEWHERE)
+    stub = InteractiveFakeEngine()
+    conn = await open_foxhound_connection(stub, reached=ATTACHED_ELSEWHERE)
     export_id = f"run-1:1:{'a' * 64}"
     exported = AsyncStaticExport(conn, _descriptor(export_id, "a"))
     target = tmp_path / "attached-out"
-    saved_result: object = None
+    saved_result: StaticExportSaved | None = None
 
     async def do_save() -> None:
         nonlocal saved_result
@@ -190,9 +125,9 @@ async def test_async_static_export_save_as_over_attached_sends_absolute_path(
         )
 
     assert saved_result is not None
-    assert getattr(saved_result, "written", None) is True
-    assert getattr(saved_result, "files", None) == 2
-    assert getattr(saved_result, "manifest_sha256", None) == "a" * 64
+    assert saved_result.written is True
+    assert saved_result.files == 2
+    assert saved_result.manifest_sha256 == "a" * 64
     await conn.close()
 
 
@@ -201,8 +136,8 @@ async def test_async_static_export_save_as_over_daemon_and_post_switch_eacces(
     tmp_path: Path,
 ) -> None:
     """Daemon `AsyncStaticExport.save_as` unpacks `GFSE` chunks & flags 0o300 EACCES."""
-    stub = _EngineStub()
-    conn = await _open_foxhound(stub, reached=LOCAL_DAEMON)
+    stub = InteractiveFakeEngine()
+    conn = await open_foxhound_connection(stub, reached=LOCAL_DAEMON)
     export_id = f"run-2:1:{'b' * 64}"
     exported = AsyncStaticExport(conn, _descriptor(export_id, "b"))
     target = tmp_path / "nested" / "site"
@@ -335,8 +270,8 @@ def test_sync_static_export_save_as_over_daemon(tmp_path: Path) -> None:
     """Sync `StaticExport.save_as` streams credited `GFSE` chunks via `PrivateLoop`."""
     loop = PrivateLoop()
     try:
-        stub = _EngineStub()
-        conn = loop.call(lambda: _open_foxhound(stub, reached=LOCAL_DAEMON))
+        stub = InteractiveFakeEngine()
+        conn = loop.call(lambda: open_foxhound_connection(stub, reached=LOCAL_DAEMON))
         export_id = f"run-sync:1:{'c' * 64}"
         sync_export = StaticExport(
             loop, AsyncStaticExport(conn, _descriptor(export_id, "c"))

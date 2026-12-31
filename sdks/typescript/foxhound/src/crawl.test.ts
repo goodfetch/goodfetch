@@ -9,6 +9,7 @@ import { goodfetchFailure, playScript, protocolCounts, test } from "@goodfetch/t
 import { describe, expect } from "vitest";
 import { z } from "zod";
 import { crawl, listing, products } from "../tests/programs/two-page-types.ts";
+import { createFakeFoxhoundEngine } from "../tests/helpers/fake-engine.ts";
 import { createSeedScriptedEngine, isObjectRecord } from "../tests/seed-engine.ts";
 import {
   ClosedError,
@@ -29,6 +30,18 @@ import {
 } from "./index.ts";
 import { crawlDeclaration } from "./crawl.ts";
 import { connectOver } from "./testing.ts";
+
+async function startSeededPageCrawl() {
+  const engine = createSeedScriptedEngine(true);
+  const foxhound = await connectOver(engine.transport);
+  const crawlDef = new Crawl();
+  const page = crawlDef.label("page");
+  crawlDef.handle(page, async () => undefined);
+  const run = await foxhound.startCrawl(crawlDef, {
+    seeds: [seed("https://shop.test/0", page)],
+  });
+  return { engine, foxhound, crawl: crawlDef, page, run };
+}
 
 describe("a Crawl", () => {
   test(
@@ -1071,14 +1084,7 @@ describe("a Crawl's wiring mistakes", () => {
     "addSeeds aborts cleanly without sending a partial batch when a sync generator throws mid-batch",
     { tags: ["operation:run.add_seeds"] },
     async () => {
-      const engine = createSeedScriptedEngine(true);
-      const foxhound = await connectOver(engine.transport);
-      const c = new Crawl();
-      const page = c.label("page");
-      c.handle(page, async () => undefined);
-      const run = await foxhound.startCrawl(c, {
-        seeds: [seed("https://shop.test/0", page)],
-      });
+      const { engine, foxhound, page, run } = await startSeededPageCrawl();
       const boom = new Error("sync seed source boom");
       let closed = false;
       function* genThrow() {
@@ -1113,15 +1119,11 @@ describe("a Crawl's wiring mistakes", () => {
     async () => {
       const otherLabel = new Crawl().label("other");
 
-      // 1. Single-element array `[seedWithUnknownLabel]`.
-      const arrayEngine = createSeedScriptedEngine(true);
-      const arrayFoxhound = await connectOver(arrayEngine.transport);
-      const arrayCrawl = new Crawl();
-      const arrayPage = arrayCrawl.label("page");
-      arrayCrawl.handle(arrayPage, async () => undefined);
-      const arrayRun = await arrayFoxhound.startCrawl(arrayCrawl, {
-        seeds: [seed("https://shop.test/0", arrayPage)],
-      });
+      const {
+        engine: arrayEngine,
+        foxhound: arrayFoxhound,
+        run: arrayRun,
+      } = await startSeededPageCrawl();
       const arrayReceived: unknown[] = [];
       const arrayErr = await goodfetchFailure(
         (async () => {
@@ -1139,15 +1141,12 @@ describe("a Crawl's wiring mistakes", () => {
       });
       expect(protocolCounts(arrayEngine.messages).requests).not.toContain("$/seeds");
 
-      // 2. Sync generator with an unknown-label seed closes early and sends nothing.
-      const genEngine = createSeedScriptedEngine(true);
-      const genFoxhound = await connectOver(genEngine.transport);
-      const genCrawl = new Crawl();
-      const genPage = genCrawl.label("page");
-      genCrawl.handle(genPage, async () => undefined);
-      const genRun = await genFoxhound.startCrawl(genCrawl, {
-        seeds: [seed("https://shop.test/0", genPage)],
-      });
+      const {
+        engine: genEngine,
+        foxhound: genFoxhound,
+        page: genPage,
+        run: genRun,
+      } = await startSeededPageCrawl();
       let pulled = 0;
       let closed = false;
       function* genUnknown() {
@@ -1225,14 +1224,7 @@ describe("a Crawl's wiring mistakes", () => {
     "outcomes() open and retryFailed protocol-count snapshots (ADR 0071)",
     { tags: ["operation:run.outcomes", "operation:run.retry_failed"] },
     async () => {
-      const engine = createSeedScriptedEngine(true);
-      const foxhound = await connectOver(engine.transport);
-      const c = new Crawl();
-      const page = c.label("page");
-      c.handle(page, async () => undefined);
-      const run = await foxhound.startCrawl(c, {
-        seeds: [seed("https://shop.test/0", page)],
-      });
+      const { engine, foxhound, run } = await startSeededPageCrawl();
       const seen: string[] = [];
       for await (const outcome of run.outcomes()) {
         seen.push(outcome.kind);
@@ -1427,38 +1419,15 @@ function keptResponseEngine(options: {
   readonly maxCallsInFlight?: number;
   readonly holdFirstKept: boolean;
 }) {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
   const keptCalls: { readonly method: string; readonly params: Record<string, unknown> }[] = [];
   const { promise: firstKeptHeld, resolve: markFirstKeptHeld } = Promise.withResolvers<void>();
   const { promise: handleAnsweredPromise, resolve: markHandleAnswered } =
     Promise.withResolvers<void>();
-  let buffered = "";
-  let engineController: ReadableStreamDefaultController<Uint8Array> | undefined;
   let heldOnce = false;
   let heldId: unknown;
   let pendingFinishId: unknown;
   let handleAnswered = false;
   let handleError: unknown;
-
-  const emit = (message: Record<string, unknown>): void => {
-    try {
-      engineController?.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
-    } catch {
-      // Stream already closed during teardown.
-    }
-  };
-
-  const releaseHeld = (): void => {
-    if (heldId === undefined) return;
-    const pending = heldId;
-    heldId = undefined;
-    emit({
-      jsonrpc: "2.0",
-      id: pending,
-      result: sampleKeptResponse("req-1", "https://shop.test/api/items"),
-    });
-  };
 
   const finishResult = {
     run_id: "kept-run",
@@ -1469,178 +1438,128 @@ function keptResponseEngine(options: {
     completeness: "complete",
   };
 
-  const maybeFinish = (): void => {
+  const maybeFinish = (send: (message: Record<string, unknown>) => void): void => {
     if (handleAnswered && pendingFinishId !== undefined) {
       const id = pendingFinishId;
       pendingFinishId = undefined;
-      emit({ jsonrpc: "2.0", id, result: finishResult });
+      send({ jsonrpc: "2.0", id, result: finishResult });
     }
   };
 
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      engineController = controller;
+  const releaseHeldWith = (send: (message: Record<string, unknown>) => void): void => {
+    if (heldId === undefined) return;
+    const pending = heldId;
+    heldId = undefined;
+    send({
+      jsonrpc: "2.0",
+      id: pending,
+      result: sampleKeptResponse("req-1", "https://shop.test/api/items"),
+    });
+  };
+
+  const fake = createFakeFoxhoundEngine({
+    helloResult: {
+      product_version: "0.1.0",
+      engine_instance: "test-engine",
+      ...(options.maxCallsInFlight === undefined
+        ? {}
+        : { max_calls_in_flight: options.maxCallsInFlight }),
     },
-  });
-
-  const handleLine = (line: string): void => {
-    if (line.trim() === "") return;
-    const parsed: unknown = JSON.parse(line);
-    if (!isObjectRecord(parsed)) return;
-    const method = parsed["method"];
-    const id = parsed["id"];
-    const rawParams = parsed["params"];
-    const params = isObjectRecord(rawParams) ? rawParams : {};
-
-    if (typeof method !== "string" && id === "h-1") {
-      handleError = parsed["error"];
-      handleAnswered = true;
-      markHandleAnswered();
-      maybeFinish();
-      return;
-    }
-    if (method === "hello") {
-      emit({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocol_version: "0.1",
-          product: "foxhound",
-          product_version: "0.1.0",
-          engine_instance: "test-engine",
-          ...(options.maxCallsInFlight === undefined
-            ? {}
-            : { max_calls_in_flight: options.maxCallsInFlight }),
-        },
-      });
-      return;
-    }
-    if (method === "crawl.start") {
-      emit({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          run_id: "kept-run",
-          lifecycle: "running",
-          started_as: "new",
-          needs: "foxhound",
-          seeds: [{ kind: "added", crawl_request_id: "cr-1", url: "https://shop.test/" }],
-        },
-      });
-      emit({
-        jsonrpc: "2.0",
-        id: "h-1",
-        method: "crawl_request.handle",
-        params: {
-          run_id: "kept-run",
-          crawl_request: { id: "cr-1", url: "https://shop.test/", label: "page" },
-          attempt: 1,
-          lease_epoch: 1,
-          page_id: "page-1",
-          session: { id: "session-1" },
-          tier: "discovered_api",
-        },
-      });
-      return;
-    }
-    if (method === "$/cancel") {
-      if (heldId !== undefined) {
-        const pending = heldId;
-        heldId = undefined;
-        emit({
-          jsonrpc: "2.0",
-          id: pending,
-          error: {
-            code: -32000,
-            message: "cancelled",
-            data: { code: "call_cancelled", group: "engine", retryable: false },
+    onRequest: ({ method, id, params: rawParams }, ctx) => {
+      const params = isObjectRecord(rawParams) ? rawParams : {};
+      if (method === "crawl.start") {
+        return {
+          result: {
+            run_id: "kept-run",
+            lifecycle: "running",
+            started_as: "new",
+            needs: "foxhound",
+            seeds: [{ kind: "added", crawl_request_id: "cr-1", url: "https://shop.test/" }],
           },
-        });
+          after: () => {
+            ctx.send({
+              jsonrpc: "2.0",
+              id: "h-1",
+              method: "crawl_request.handle",
+              params: {
+                run_id: "kept-run",
+                crawl_request: { id: "cr-1", url: "https://shop.test/", label: "page" },
+                attempt: 1,
+                lease_epoch: 1,
+                page_id: "page-1",
+                session: { id: "session-1" },
+                tier: "discovered_api",
+              },
+            });
+          },
+        };
       }
-      return;
-    }
-    if (method === "crawl_request.kept_response") {
-      keptCalls.push({ method, params });
-      if (options.holdFirstKept && !heldOnce) {
-        heldOnce = true;
-        heldId = id;
-        markFirstKeptHeld();
-        return;
+      if (method === "$/cancel") {
+        if (heldId !== undefined) {
+          const pending = heldId;
+          heldId = undefined;
+          ctx.send({
+            jsonrpc: "2.0",
+            id: pending,
+            error: {
+              code: -32000,
+              message: "cancelled",
+              data: { code: "call_cancelled", group: "engine", retryable: false },
+            },
+          });
+        }
+        return undefined;
       }
-      emit({
-        jsonrpc: "2.0",
-        id,
-        result: sampleKeptResponse("req-1", "https://shop.test/api/items"),
-      });
-      return;
-    }
-    if (method === "crawl_request.kept_responses") {
-      keptCalls.push({ method, params });
-      emit({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          responses: [
-            sampleKeptResponse("req-1", "https://shop.test/api/a"),
-            sampleKeptResponse("req-2", "https://shop.test/api/b"),
-          ],
-        },
-      });
-      return;
-    }
-    if (method === "run.finish") {
-      pendingFinishId = id;
-      maybeFinish();
-      return;
-    }
-    if (method === "run.abort") {
-      releaseHeld();
-      emit({ jsonrpc: "2.0", id, result: {} });
-      return;
-    }
-    if (method === "shutdown" || method === "close") {
-      emit({ jsonrpc: "2.0", id, result: {} });
-    }
-  };
-
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      buffered += decoder.decode(chunk, { stream: true });
-      let newline = buffered.indexOf("\n");
-      while (newline !== -1) {
-        const line = buffered.slice(0, newline);
-        buffered = buffered.slice(newline + 1);
-        handleLine(line);
-        newline = buffered.indexOf("\n");
+      if (method === "crawl_request.kept_response") {
+        keptCalls.push({ method, params });
+        if (options.holdFirstKept && !heldOnce) {
+          heldOnce = true;
+          heldId = id;
+          markFirstKeptHeld();
+          return { hold: true };
+        }
+        return { result: sampleKeptResponse("req-1", "https://shop.test/api/items") };
       }
+      if (method === "crawl_request.kept_responses") {
+        keptCalls.push({ method, params });
+        return {
+          result: {
+            responses: [
+              sampleKeptResponse("req-1", "https://shop.test/api/a"),
+              sampleKeptResponse("req-2", "https://shop.test/api/b"),
+            ],
+          },
+        };
+      }
+      if (method === "run.finish") {
+        pendingFinishId = id;
+        maybeFinish(ctx.send);
+        return { hold: true };
+      }
+      if (method === "run.abort") {
+        releaseHeldWith(ctx.send);
+        return { result: {} };
+      }
+      return undefined;
     },
-    close() {
-      try {
-        engineController?.close();
-      } catch {
-        // Already closed.
+    onReply: (reply, ctx) => {
+      if (reply["id"] === "h-1") {
+        handleError = reply["error"];
+        handleAnswered = true;
+        markHandleAnswered();
+        maybeFinish(ctx.send);
       }
     },
   });
 
   return {
-    transport: {
-      readable,
-      writable,
-      async close() {
-        try {
-          engineController?.close();
-        } catch {
-          // Already closed.
-        }
-      },
-    },
+    transport: fake.transport,
     keptCalls,
     firstKeptHeld,
     handleAnswered: handleAnsweredPromise,
     get handleError(): unknown {
       return handleError;
     },
-    releaseHeld,
+    releaseHeld: () => releaseHeldWith(fake.send),
   };
 }

@@ -24,11 +24,11 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast
 
 import anyio
 
-from goodfetch_collie_client._file_saving import save_file
 from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._once import Once
 from goodfetch_collie_client._opened import Opened
+from goodfetch_collie_client._run_ops import open_run_progress, save_run_recording
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.effect import (
     Effect,
@@ -920,22 +920,13 @@ class AsyncRun(AsyncRunMembers):
             target = os.fspath(record_path)
 
             async def _save_on_end() -> RecordingSaved:
-                from goodfetch_collie_client.generated.models import RecordingSaved
-
                 try:
-                    raw = await save_file(
-                        conn,
-                        "recording.save_as",
-                        {"run_id": scope.id, "filename": os.path.basename(target)},
-                        target,
-                        call="save_recording",
-                    )
+                    return await save_run_recording(conn, scope.id, target)
                 except Exception as write_error:
                     await _report_recording_write_failure(
                         conn, scope.id, target, write_error
                     )
                     raise
-                return result_of(RecordingSaved, raw)
 
             scope.save_recording_on_end = _save_on_end
 
@@ -965,17 +956,9 @@ class AsyncRun(AsyncRunMembers):
         warn_entry("recording.save_as", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         self._connection.ensure_owner("recording.save_as")
         self._scope.ensure_open("recording.save_as")
-        target = os.fspath(path)
-        raw = await save_file(
-            cast("ClientConnection", self._connection),
-            "recording.save_as",
-            {"run_id": self._scope.id, "filename": os.path.basename(target)},
-            target,
-            call="save_recording",
+        return await save_run_recording(
+            cast("ClientConnection", self._connection), self._scope.id, path
         )
-        from goodfetch_collie_client.generated.models import RecordingSaved
-
-        return result_of(RecordingSaved, raw)
 
     def _attempt_key_value_store(
         self, attempt: KeyValueStoreAttempt
@@ -1114,23 +1097,9 @@ class AsyncRun(AsyncRunMembers):
         as Foxhound's crawl Run (ADR 0120).
         """
         warn_entry("run.progress", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        host = self._host
-
-        async def read(after: int | None) -> _Progress:
-            from goodfetch_collie_client.generated.models import RunProgressParams
-
-            params = RunProgressParams(run_id=host.id)
-            if after is not None:
-                params.after = after
-            return result_of(model, await host.call("run.progress", params))
-
-        return self._paged(
-            "run.progress",
-            read,
-            items=lambda value: (value,),
-            position=lambda value: value.position,
-            last=lambda value: value.last,
-        )
+        self._connection.ensure_owner("run.progress")
+        self._scope.ensure_open("run.progress")
+        return open_run_progress(self._host.call, self._host.id, model)
 
     def _paged(
         self,

@@ -6,6 +6,7 @@ import {
   playedEngine,
   type PlayedEngine,
 } from "../../collie-client/tests/helpers/played-engine.ts";
+import { answerFoxhoundHello } from "../tests/helpers/fake-engine.ts";
 import {
   Crawl,
   checkCrawlStartable,
@@ -33,17 +34,7 @@ async function openFoxhoundPlayed(): Promise<{
 }> {
   const engine = playedEngine();
   const opening = connectOver(engine.transport);
-  const hello = await engine.next();
-  expect(hello["method"]).toBe("hello");
-  engine.send({
-    id: hello["id"],
-    result: {
-      protocol_version: "0.1",
-      product: "foxhound",
-      product_version: "0.0.0",
-      engine_instance: "0123456789abcdef",
-    },
-  });
+  await answerFoxhoundHello(engine);
   const foxhound = await opening;
   onTestFinished(async () => {
     engine.end();

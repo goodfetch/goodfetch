@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from datetime import timedelta
-from typing import TYPE_CHECKING
 
 import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client.generated.errors import ClosedError, SettingInvalidError
 from goodfetch_foxhound import (
     BatchAppended,
@@ -20,81 +17,7 @@ from goodfetch_foxhound import (
 from goodfetch_foxhound.generated.errors import CursorInvalidError
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-
-class _BatchFakeEngine(ByteStream):
-    """In-memory fake engine answering `hello`, `batch.*`, `run.abort`, and `bye`."""
-
-    def __init__(
-        self,
-        handler: Callable[[str, dict[str, object]], dict[str, object]],
-    ) -> None:
-        self._handler = handler
-        self._tx, self._rx = anyio.create_memory_object_stream[bytes](64)
-        self._pending = bytearray()
-        self.calls: list[tuple[str, dict[str, object]]] = []
-
-    async def _reply(self, payload: dict[str, object]) -> None:
-        await self._tx.send((json.dumps(payload) + "\n").encode("utf-8"))
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._rx.receive()
-
-    async def send(self, item: bytes) -> None:
-        self._pending.extend(item)
-        while b"\n" in self._pending:
-            newline = self._pending.index(b"\n")
-            line = bytes(self._pending[:newline])
-            del self._pending[: newline + 1]
-            if not line.strip():
-                continue
-            frame = json.loads(line.decode("utf-8"))
-            method = str(frame.get("method", ""))
-            req_id = frame.get("id")
-            if method == "hello":
-                await self._reply(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "protocol_version": "0.1",
-                            "product": "foxhound",
-                            "product_version": "0.0.0",
-                            "engine_instance": "01J0000000000000000000002",
-                            "resolved_settings": [],
-                        },
-                    }
-                )
-            elif method == "bye":
-                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {}})
-                await self._tx.aclose()
-            elif method == "run.abort":
-                await self._reply(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "run_id": "batch-py-1",
-                            "lifecycle": "stopped",
-                            "verdict": "stopped",
-                        },
-                    }
-                )
-            else:
-                params = frame.get("params", {})
-                self.calls.append((method, params))
-                reply = self._handler(method, params)
-                await self._reply({"jsonrpc": "2.0", "id": req_id, **reply})
-
-    async def send_eof(self) -> None:
-        await self._tx.aclose()
-
-    async def aclose(self) -> None:
-        await self._tx.aclose()
-        await self._rx.aclose()
+from ._fake_engine import ScriptedFoxhoundEngine
 
 
 def _batch_handler(method: str, params: dict[str, object]) -> dict[str, object]:
@@ -230,7 +153,12 @@ def test_async_batch_lifecycle_and_pinned_snapshot() -> None:
     """Frames start_batch, append, deliveries, pinned snapshot, and retry."""
 
     async def run() -> None:
-        engine = _BatchFakeEngine(_batch_handler)
+        engine = ScriptedFoxhoundEngine(
+            _batch_handler,
+            engine_instance="01J0000000000000000000002",
+            auto_abort=True,
+            default_run_id="batch-py-1",
+        )
         async with async_connect_over(engine) as foxhound:
             async with await foxhound.start_batch(
                 [BatchInput(url="https://example.test/a"), "https://example.test/a"],
@@ -326,7 +254,12 @@ def test_sync_batch_view_cursor_invalid_and_zero_timeout() -> None:
             }
         }
 
-    engine = _BatchFakeEngine(handler)
+    engine = ScriptedFoxhoundEngine(
+        handler,
+        engine_instance="01J0000000000000000000002",
+        auto_abort=True,
+        default_run_id="batch-py-1",
+    )
     with connect_over(engine) as foxhound:
         view = foxhound.open_batch("batch-view-py")
         assert len(engine.calls) == 0

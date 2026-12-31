@@ -45,10 +45,7 @@ class _MemoryByteStream(ByteStream):
 
     async def receive(self, max_bytes: int = 65536) -> bytes:
         del max_bytes
-        try:
-            return await self._incoming.receive()
-        except anyio.EndOfStream:
-            raise
+        return await self._incoming.receive()
 
     async def send(self, item: bytes) -> None:
         await self._outgoing.send(item)
@@ -324,7 +321,6 @@ async def test_async_sdk_handler_routes_errors_cancel_and_trace_context() -> Non
         assert cancel_reply["error"]["data"]["code"] == "call_cancelled"
         await cancelled_event.wait()
 
-        # Answer outer config.explain.
         await peer.send_from_engine(
             {"id": req["id"], "result": {"settings": [], "other_product": []}}
         )

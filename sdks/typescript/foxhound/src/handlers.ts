@@ -196,16 +196,25 @@ function serveFetchBackends(backends: Readonly<Record<string, FetchBackendHandle
   };
 }
 
+function requireSinkHandler(
+  sinks: Readonly<Record<string, SinkHandler>>,
+  fields: Record<string, unknown>,
+): { readonly handlerName: string; readonly handler: SinkHandler } {
+  const handlerName = typeof fields["handler"] === "string" ? fields["handler"] : "";
+  const handler = Object.hasOwn(sinks, handlerName) ? sinks[handlerName] : undefined;
+  if (handler === undefined) {
+    throw new SinkUnavailableError(
+      `no Sink SDK handler named \`${handlerName}\` is registered on this Connection`,
+      { details: { sink: handlerName } },
+    );
+  }
+  return { handlerName, handler };
+}
+
 function serveSinkProbe(sinks: Readonly<Record<string, SinkHandler>>): Served {
   return async (rawParams: unknown): Promise<unknown> => {
     const fields = asRecord(rawParams);
-    const handlerName = typeof fields["handler"] === "string" ? fields["handler"] : "";
-    if (!Object.hasOwn(sinks, handlerName)) {
-      throw new SinkUnavailableError(
-        `no Sink SDK handler named \`${handlerName}\` is registered on this Connection`,
-        { details: { sink: handlerName } },
-      );
-    }
+    requireSinkHandler(sinks, fields);
     const writeMode = typeof fields["write_mode"] === "string" ? fields["write_mode"] : "append";
     const guaranteeClass = writeMode === "append" ? "at_least_once" : "keyed";
     return {
@@ -231,7 +240,7 @@ function parseWriteMode(value: unknown): WriteMode {
 function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served {
   return async (rawParams: unknown, signal: AbortSignal): Promise<unknown> => {
     const fields = asRecord(rawParams);
-    const handlerName = typeof fields["handler"] === "string" ? fields["handler"] : "";
+    const { handlerName, handler } = requireSinkHandler(sinks, fields);
     const deliveryId = typeof fields["delivery_id"] === "string" ? fields["delivery_id"] : "";
     const runEpoch = typeof fields["run_epoch"] === "number" ? fields["run_epoch"] : 0;
     const dataset = typeof fields["dataset"] === "string" ? fields["dataset"] : "";
@@ -240,14 +249,6 @@ function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served 
     const key = Array.isArray(rawKey)
       ? rawKey.filter((item): item is string => typeof item === "string")
       : undefined;
-
-    const handler = Object.hasOwn(sinks, handlerName) ? sinks[handlerName] : undefined;
-    if (handler === undefined) {
-      throw new SinkUnavailableError(
-        `no Sink SDK handler named \`${handlerName}\` is registered on this Connection`,
-        { details: { sink: handlerName } },
-      );
-    }
 
     const records: SinkPluginRecord[] = [];
     if (Array.isArray(fields["records"])) {
@@ -309,13 +310,7 @@ function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served 
 function serveSinkFinish(sinks: Readonly<Record<string, SinkHandler>>): Served {
   return async (rawParams: unknown): Promise<unknown> => {
     const fields = asRecord(rawParams);
-    const handlerName = typeof fields["handler"] === "string" ? fields["handler"] : "";
-    if (!Object.hasOwn(sinks, handlerName)) {
-      throw new SinkUnavailableError(
-        `no Sink SDK handler named \`${handlerName}\` is registered on this Connection`,
-        { details: { sink: handlerName } },
-      );
-    }
+    requireSinkHandler(sinks, fields);
     return { delivered: true };
   };
 }

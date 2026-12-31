@@ -94,6 +94,15 @@ class _Engine:
             raise error
         return None
 
+    async def stream_events(
+        self,
+        params: Mapping[str, object],
+        notified: Callable[[str, object], None] | None,
+        *,
+        sent: Callable[[int], None] | None = None,
+    ) -> object:
+        return await self.stream("events.subscribe", params, notified, sent=sent)
+
     async def notify(self, method: str, params: Mapping[str, object]) -> None:
         self.sent.append((method, params.get("credits")))
 

@@ -61,9 +61,7 @@ const REJECTED_REGRANT = 32;
 
 /** Read-only crawl host shared by `CrawlRun`, `CrawlRunView`, `BatchRun`, `BatchView`, and `AttemptRunner`. */
 export interface CrawlReadHost {
-  /** The Connection. */
   readonly connection: ClientConnection;
-  /** Foxhound's calls on it. */
   readonly calls: Caller<FoxhoundOperationTypes>;
 }
 
@@ -290,6 +288,31 @@ export function readCrawlRecords<I extends object, O>(
   });
 }
 
+interface PagedSequenceReads<Page, Item> {
+  readonly read: (after: number | undefined, signal: AbortSignal | undefined) => Promise<Page>;
+  readonly position: (page: Page) => number;
+  readonly last: (page: Page) => boolean;
+  readonly items: (page: Page) => readonly Item[];
+}
+
+function pagedSequence<Page, Item>(
+  reads: PagedSequenceReads<Page, Item>,
+  signal: AbortSignal | undefined,
+): Sequence<Item> {
+  let take: (() => Item | undefined) | undefined;
+  return new Sequence({
+    open: (opened) => {
+      const reading = paged<Page, Item>(reads, opened);
+      take = reading.take;
+      return reading.stream;
+    },
+    itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
+    credits: REJECTED_CREDITS,
+    regrant: REJECTED_REGRANT,
+    signal,
+  });
+}
+
 /** @internal Shared `run.rejected_records` reader for `CrawlRun`, `CrawlRunView`, and `AttemptRun`. */
 export function readCrawlRejectedRecords<I extends object, O>(
   crawlHost: CrawlReadHost,
@@ -302,47 +325,36 @@ export function readCrawlRejectedRecords<I extends object, O>(
   warnEntry(foxhoundOperations, "run.rejected_records");
   ensureOpen("run.rejected_records");
   const calls = crawlHost.calls;
-  let take: (() => RejectedRecord | undefined) | undefined;
-  return new Sequence({
-    open: (opened) => {
-      let bound: Promise<number> | undefined;
-      const through = async (signal: AbortSignal | undefined): Promise<number | undefined> => {
-        if (reach === "follows") return undefined;
-        bound ??= calls
-          .call("dataset.list", { runId }, { signal })
-          .then(
-            (list) => list.datasets.find((summary) => summary.name === dataset.name)?.rejected ?? 0,
-          );
-        return bound;
-      };
-      const reading = paged<RejectedRecords, RejectedRecord>(
-        {
-          read: async (read, signal) => {
-            ensureOpen("run.rejected_records");
-            const after = read ?? options.after;
-            const last = await through(signal);
-            const params = {
-              runId,
-              dataset: dataset.name,
-              ...(after === undefined ? {} : { after }),
-              ...(last === undefined ? {} : { through: last }),
-            };
-            return calls.call("run.rejected_records", params, { signal });
-          },
-          position: (page) => page.next,
-          last: (page) => page.ended,
-          items: (page) => page.records,
-        },
-        opened,
+  let bound: Promise<number> | undefined;
+  const through = async (signal: AbortSignal | undefined): Promise<number | undefined> => {
+    if (reach === "follows") return undefined;
+    bound ??= calls
+      .call("dataset.list", { runId }, { signal })
+      .then(
+        (list) => list.datasets.find((summary) => summary.name === dataset.name)?.rejected ?? 0,
       );
-      take = reading.take;
-      return reading.stream;
+    return bound;
+  };
+  return pagedSequence<RejectedRecords, RejectedRecord>(
+    {
+      read: async (read, signal) => {
+        ensureOpen("run.rejected_records");
+        const after = read ?? options.after;
+        const last = await through(signal);
+        const params = {
+          runId,
+          dataset: dataset.name,
+          ...(after === undefined ? {} : { after }),
+          ...(last === undefined ? {} : { through: last }),
+        };
+        return calls.call("run.rejected_records", params, { signal });
+      },
+      position: (page) => page.next,
+      last: (page) => page.ended,
+      items: (page) => page.records,
     },
-    itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
-    credits: REJECTED_CREDITS,
-    regrant: REJECTED_REGRANT,
-    signal: options.signal,
-  });
+    options.signal,
+  );
 }
 
 /** @internal Shared `run.export` helper for `CrawlRun` and `CrawlRunView`. */
@@ -410,37 +422,26 @@ export function readCrawlOutcomes(
       ? undefined
       : options.labels.map((label) => (typeof label === "string" ? label : label.name));
   const codes = options.codes === undefined ? undefined : [...options.codes];
-  let take: (() => CrawlRequestOutcome | undefined) | undefined;
-  return new Sequence({
-    open: (opened) => {
-      const reading = paged<CrawlRequestOutcomes, CrawlRequestOutcome>(
-        {
-          read: async (read, signal) => {
-            ensureOpen("run.outcomes");
-            const after: OutcomesAfter | undefined = read ?? options.after;
-            const params: RunOutcomesParams = {
-              runId,
-              ...(kinds === undefined ? {} : { kinds }),
-              ...(labels === undefined ? {} : { labels }),
-              ...(codes === undefined ? {} : { codes }),
-              ...(after === undefined ? {} : { after }),
-            };
-            return calls.call("run.outcomes", params, { signal });
-          },
-          position: (page) => page.next,
-          last: (page) => page.ended,
-          items: (page) => page.outcomes,
-        },
-        opened,
-      );
-      take = reading.take;
-      return reading.stream;
+  return pagedSequence<CrawlRequestOutcomes, CrawlRequestOutcome>(
+    {
+      read: async (read, signal) => {
+        ensureOpen("run.outcomes");
+        const after: OutcomesAfter | undefined = read ?? options.after;
+        const params: RunOutcomesParams = {
+          runId,
+          ...(kinds === undefined ? {} : { kinds }),
+          ...(labels === undefined ? {} : { labels }),
+          ...(codes === undefined ? {} : { codes }),
+          ...(after === undefined ? {} : { after }),
+        };
+        return calls.call("run.outcomes", params, { signal });
+      },
+      position: (page) => page.next,
+      last: (page) => page.ended,
+      items: (page) => page.outcomes,
     },
-    itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
-    credits: REJECTED_CREDITS,
-    regrant: REJECTED_REGRANT,
-    signal: options.signal,
-  });
+    options.signal,
+  );
 }
 
 /** @internal Shared `run.failed_requests` reader for `CrawlRun` and `CrawlRunView`. */

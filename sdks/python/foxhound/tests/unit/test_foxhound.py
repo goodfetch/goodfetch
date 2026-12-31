@@ -12,15 +12,12 @@ from __future__ import annotations
 
 import base64
 import inspect
-import json
 import signal
 import sys
-import threading
 from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
-from anyio.abc import ByteStream
 from collie_tracer import start_and_finish
 from connection_library import finish_one_run
 from goodfetch_collie import AsyncCollie, Collie
@@ -80,11 +77,16 @@ from goodfetch_test_support import (
     three_ways,
 )
 
+from ._fake_engine import (
+    InteractiveFakeEngine,
+    JsonRpcFakeEngine,
+    foxhound_hello_result,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from goodfetch_collie_client.secrets import SecretRequest
 
 # The signals a program's own handler may hold, which a Connection leaves be.
@@ -522,67 +524,11 @@ def test_merge_handlers_combines_collie_sdk_handlers_with_foxhound_handlers() ->
     }
 
 
-class _MemoryByteStream(ByteStream):
-    """Bidirectional in-memory byte stream for Foxhound handler runtime tests."""
-
-    def __init__(
-        self,
-        incoming: MemoryObjectReceiveStream[bytes],
-        outgoing: MemoryObjectSendStream[bytes],
-    ) -> None:
-        self._incoming = incoming
-        self._outgoing = outgoing
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._incoming.receive()
-
-    async def send(self, item: bytes) -> None:
-        await self._outgoing.send(item)
-
-    async def send_eof(self) -> None:
-        await self._outgoing.aclose()
-
-    async def aclose(self) -> None:
-        await self._incoming.aclose()
-        await self._outgoing.aclose()
-
-
-class _FoxhoundScriptedPeer:
-    """In-memory Foxhound engine peer reading/writing NDJSON JSON-RPC lines."""
-
-    def __init__(self) -> None:
-        c2e_send, c2e_recv = anyio.create_memory_object_stream[bytes](64)
-        e2c_send, e2c_recv = anyio.create_memory_object_stream[bytes](64)
-        self.client_stream = _MemoryByteStream(e2c_recv, c2e_send)
-        self._from_client = c2e_recv
-        self._to_client = e2c_send
-        self._buf = b""
-
-    async def send_from_engine(self, payload: dict[str, Any]) -> None:
-        line = (json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode()
-        await self._to_client.send(line)
-
-    async def next_from_client(self) -> dict[str, Any]:
-        while b"\n" not in self._buf:
-            chunk = await self._from_client.receive()
-            self._buf += chunk
-        raw, self._buf = self._buf.split(b"\n", 1)
-        result: dict[str, Any] = json.loads(raw.decode())
-        return result
-
-    async def close_engine(self) -> None:
-        await self._to_client.aclose()
-
-
-def _foxhound_hello_result() -> dict[str, Any]:
-    return {
-        "protocol_version": "0.1",
-        "product": "foxhound",
-        "product_version": "0.0.0",
-        "engine_instance": "scripted-foxhound-py-1",
-        "timeouts": [],
-    }
+def _foxhound_hello_result() -> dict[str, object]:
+    return foxhound_hello_result(
+        engine_instance="scripted-foxhound-py-1",
+        extra={"timeouts": []},
+    )
 
 
 @pytest.mark.covers("story:11-1008")
@@ -590,7 +536,7 @@ def _foxhound_hello_result() -> dict[str, Any]:
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
 async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
     """`async_connect_over` declares and dispatches Foxhound and Collie handlers."""
-    peer = _FoxhoundScriptedPeer()
+    peer = InteractiveFakeEngine(buffer_size=64)
 
     async def _async_fetch(req: BackendRequest) -> BackendResponse:
         return BackendResponse(
@@ -614,21 +560,19 @@ async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
         return f"async-secret:{request.name}:{request.run_id}:{request.domain}"
 
     async def engine_driver() -> None:
-        hello = await peer.next_from_client()
+        hello = await peer.next_msg()
         assert hello["method"] == "hello"
         assert hello["params"]["handlers"] == {
             "extract": ["custom-extract"],
             "fetch": ["custom-fetch"],
             "sink": ["custom-sink"],
         }
-        await peer.send_from_engine(
-            {"id": hello["id"], "result": _foxhound_hello_result()}
-        )
+        await peer.send_msg({"id": hello["id"], "result": _foxhound_hello_result()})
 
-        req = await peer.next_from_client()
+        req = await peer.next_msg()
         assert req["method"] == "config.explain"
 
-        await peer.send_from_engine(
+        await peer.send_msg(
             {
                 "id": 501,
                 "method": "extract.content",
@@ -639,7 +583,7 @@ async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
                 },
             }
         )
-        extract_reply = await peer.next_from_client()
+        extract_reply = await peer.next_msg()
         assert extract_reply["id"] == 501
         assert extract_reply["result"] == {
             "title": "Async",
@@ -648,7 +592,7 @@ async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
             "metadata": {"url": "https://example.test/page"},
         }
 
-        await peer.send_from_engine(
+        await peer.send_msg(
             {
                 "id": 502,
                 "method": "fetch.request",
@@ -659,7 +603,7 @@ async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
                 },
             }
         )
-        fetch_reply = await peer.next_from_client()
+        fetch_reply = await peer.next_msg()
         assert fetch_reply["id"] == 502
         assert fetch_reply["result"] == {
             "status": 200,
@@ -669,7 +613,7 @@ async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
             ),
         }
 
-        await peer.send_from_engine(
+        await peer.send_msg(
             {
                 "id": 503,
                 "method": "secrets.resolve",
@@ -680,13 +624,13 @@ async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
                 },
             }
         )
-        secret_reply = await peer.next_from_client()
+        secret_reply = await peer.next_msg()
         assert secret_reply["id"] == 503
         assert secret_reply["result"] == {
             "value": "async-secret:api_key:r_async_1:example.test"
         }
 
-        await peer.send_from_engine(
+        await peer.send_msg(
             {"id": req["id"], "result": {"settings": [], "other_product": []}}
         )
         await peer.close_engine()
@@ -694,7 +638,7 @@ async def test_async_connect_over_declares_and_dispatches_handlers() -> None:
     async with anyio.create_task_group() as tg:
         tg.start_soon(engine_driver)
         async with async_connect_over(
-            peer.client_stream,
+            peer,
             fetch_backends={"custom-fetch": _async_fetch},
             sinks={"custom-sink": _async_sink},
             extractors={"custom-extract": _async_extract},
@@ -709,107 +653,59 @@ def test_sync_connect_over_declares_and_dispatches_handlers() -> None:
     seen_replies: dict[int, dict[str, Any]] = {}
     hello_handlers: dict[str, list[str]] = {}
 
-    class _SyncFoxhoundStream(ByteStream):
-        """Queue-backed stream for driving sync Foxhound from a scripted engine."""
+    class _SyncFoxhoundStream(JsonRpcFakeEngine):
+        """Scripted stream driving sync Foxhound handler callbacks."""
 
         def __init__(self) -> None:
-            self._to_client: list[bytes] = []
-            self._to_client_cond = threading.Condition()
-            self._closed = False
-            self._engine_buf = b""
+            super().__init__(auto_hello=False)
             self._explain_id: object = None
 
-        def _push_engine(self, payload: dict[str, Any]) -> None:
-            raw = (json.dumps({"jsonrpc": "2.0", **payload}) + "\n").encode()
-            with self._to_client_cond:
-                self._to_client.append(raw)
-                self._to_client_cond.notify_all()
-
-        def _close_engine(self) -> None:
-            with self._to_client_cond:
-                self._closed = True
-                self._to_client_cond.notify_all()
-
-        async def receive(self, max_bytes: int = 65536) -> bytes:
-            del max_bytes
-
-            def pop() -> bytes | None:
-                with self._to_client_cond:
-                    while not self._to_client and not self._closed:
-                        self._to_client_cond.wait(timeout=0.05)
-                    if self._to_client:
-                        return self._to_client.pop(0)
-                    return None
-
-            chunk = await anyio.to_thread.run_sync(pop)
-            if chunk is None:
-                raise anyio.EndOfStream
-            return chunk
-
-        async def send(self, item: bytes) -> None:
-            self._engine_buf += item
-            while b"\n" in self._engine_buf:
-                raw, self._engine_buf = self._engine_buf.split(b"\n", 1)
-                msg: dict[str, Any] = json.loads(raw.decode())
-                self._on_client_message(msg)
-
-        def _on_client_message(self, msg: dict[str, Any]) -> None:
-            if msg.get("method") == "hello":
-                hello_handlers.update(msg["params"]["handlers"])
-                self._push_engine({"id": msg["id"], "result": _foxhound_hello_result()})
-            elif msg.get("method") == "config.explain":
-                self._explain_id = msg["id"]
-                self._push_engine(
+        async def handle_request(
+            self, method: str, req_id: object, params: dict[str, Any]
+        ) -> None:
+            if method == "hello":
+                hello_handlers.update(params["handlers"])
+                await self.reply_result(req_id, _foxhound_hello_result())
+            elif method == "config.explain":
+                self._explain_id = req_id
+                await self.send_request(
+                    601,
+                    "extract.content",
                     {
-                        "id": 601,
-                        "method": "extract.content",
-                        "params": {
-                            "url": "https://example.test/sync",
-                            "html": "<p>sync</p>",
-                            "handler": "custom-extract",
-                        },
-                    }
-                )
-            elif msg.get("id") == 601:
-                seen_replies[601] = msg["result"]
-                self._push_engine(
-                    {
-                        "id": 602,
-                        "method": "fetch.request",
-                        "params": {
-                            "url": "https://example.test/sync-data",
-                            "method": "POST",
-                            "handler": "custom-fetch",
-                        },
-                    }
-                )
-            elif msg.get("id") == 602:
-                seen_replies[602] = msg["result"]
-                self._push_engine(
-                    {
-                        "id": 603,
-                        "method": "secrets.resolve",
-                        "params": {
-                            "name": "sync_token",
-                            "run_id": "r_sync_1",
-                            "domain": "example.test",
-                        },
-                    }
-                )
-            elif msg.get("id") == 603:
-                seen_replies[603] = msg["result"]
-                self._push_engine(
-                    {
-                        "id": self._explain_id,
-                        "result": {"settings": [], "other_product": []},
-                    }
+                        "url": "https://example.test/sync",
+                        "html": "<p>sync</p>",
+                        "handler": "custom-extract",
+                    },
                 )
 
-        async def send_eof(self) -> None:
-            self._close_engine()
-
-        async def aclose(self) -> None:
-            self._close_engine()
+        async def handle_reply(self, req_id: object, frame: dict[str, Any]) -> None:
+            if req_id == 601:
+                seen_replies[601] = frame["result"]
+                await self.send_request(
+                    602,
+                    "fetch.request",
+                    {
+                        "url": "https://example.test/sync-data",
+                        "method": "POST",
+                        "handler": "custom-fetch",
+                    },
+                )
+            elif req_id == 602:
+                seen_replies[602] = frame["result"]
+                await self.send_request(
+                    603,
+                    "secrets.resolve",
+                    {
+                        "name": "sync_token",
+                        "run_id": "r_sync_1",
+                        "domain": "example.test",
+                    },
+                )
+            elif req_id == 603:
+                seen_replies[603] = frame["result"]
+                await self.reply_result(
+                    self._explain_id, {"settings": [], "other_product": []}
+                )
 
     def _sync_fetch(req: BackendRequest) -> BackendResponse:
         return BackendResponse(

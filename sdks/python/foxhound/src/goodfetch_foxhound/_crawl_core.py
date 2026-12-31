@@ -33,7 +33,7 @@ from typing import (
     overload,
 )
 
-from goodfetch_collie_client._edit_distance import edit_distance
+from goodfetch_collie_client._runtime import edit_distance
 from goodfetch_collie_client.generated.errors import (
     HookDuplicateError,
     ValueInvalidError,
@@ -98,6 +98,7 @@ from goodfetch_foxhound.generated.models import (
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncIterable,
+        Awaitable,
         Callable,
         Iterable,
         Sequence,
@@ -1684,6 +1685,66 @@ def build_seed_for_crawl(
     if crawl is not None:
         check_startable(crawl, [built])
     return built
+
+
+async def dispatch_add_seed_async(
+    crawl: AsyncCrawl | Crawl | None,
+    send: Callable[[RequestSeed | SitemapSeed | SyndicationSeed], Awaitable[Enqueued]],
+    seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
+    label: Label[Any] | str | None,
+    payload: object,
+    *,
+    method: str | None,
+    body: bytes | None,
+    headers: Mapping[str, str] | None,
+    priority: int | None,
+    forefront: bool | None,
+    key: str | None,
+) -> Enqueued:
+    """Builds and sends one seed asynchronously for CrawlRun/AttemptRun."""
+    candidate = build_seed_for_crawl(
+        crawl,
+        seed_or_url,
+        label,
+        payload,
+        method,
+        body,
+        headers,
+        priority,
+        forefront,
+        key,
+    )
+    return await send(candidate)
+
+
+def dispatch_add_seed_sync(
+    crawl: AsyncCrawl | Crawl | None,
+    send: Callable[[RequestSeed | SitemapSeed | SyndicationSeed], Enqueued],
+    seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
+    label: Label[Any] | str | None,
+    payload: object,
+    *,
+    method: str | None,
+    body: bytes | None,
+    headers: Mapping[str, str] | None,
+    priority: int | None,
+    forefront: bool | None,
+    key: str | None,
+) -> Enqueued:
+    """Builds and sends one seed synchronously for `CrawlRun`/`AttemptRun`."""
+    candidate = build_seed_for_crawl(
+        crawl,
+        seed_or_url,
+        label,
+        payload,
+        method,
+        body,
+        headers,
+        priority,
+        forefront,
+        key,
+    )
+    return send(candidate)
 
 
 def declared_label(crawl: AsyncCrawl | Crawl, label: Label[Any]) -> str:

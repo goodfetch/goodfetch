@@ -865,7 +865,7 @@ describe("ClientConnection run_moved timeout preservation and StreamRedirect ove
 
     // Second consecutive StreamRedirect fails explicit events.subscribe stream with RunMovedError.
     targetMode = "second-redirect";
-    const explicit = connection.stream("events.subscribe", { run_id: "run-sr-1" }, {});
+    const explicit = connection.openEventsStream({ run_id: "run-sr-1" }, {});
     const primarySub2 = await nextMethod(primary, "events.subscribe");
     primary.send({
       id: primarySub2["id"],

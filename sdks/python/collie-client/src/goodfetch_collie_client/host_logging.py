@@ -117,24 +117,36 @@ def log_engine_event(params: object) -> None:
     members = object_members(params)
     if members is None:
         return
-    try:
-        from goodfetch_collie_client.generated.models import LogEvent
+    from goodfetch_collie_client.generated.models import LogEvent
 
-        event = result_of(LogEvent, members)
-        level = _LEVELS.get(event.level)
-        if level is None:
-            # `off`, which no event carries, or a level this SDK does not know.
-            return
-        logging.getLogger(engine_logger_name(event.target)).log(
+    raw_level = members.get("level")
+    raw_target = members.get("target")
+    raw_message = members.get("message")
+    if (
+        not isinstance(raw_level, str)
+        or not isinstance(raw_target, str)
+        or not isinstance(raw_message, str)
+    ):
+        return
+    level = _LEVELS.get(raw_level)
+    if level is None:
+        # `off`, which no event carries, or a level this SDK does not know.
+        return
+    event = result_of(LogEvent, members)
+    logger = logging.getLogger(engine_logger_name(raw_target))
+    try:
+        logger.log(
             level,
             "%s",
-            event.message,
+            raw_message,
             extra={
                 "source": "engine",
-                "target": event.target,
+                "target": raw_target,
                 "fields": event.fields or {},
                 "dropped": event.dropped or 0,
             },
         )
     except Exception:
+        # A host's logging filter or handler may raise any exception; drop only
+        # this log event so the Connection's RPC reading task stays alive.
         return

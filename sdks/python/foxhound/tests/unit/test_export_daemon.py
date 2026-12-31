@@ -3,24 +3,20 @@
 from __future__ import annotations
 
 import base64
-import json
 import os
 import sys
 import threading
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
-from anyio.abc import ByteStream
 from goodfetch_collie_client._file_saving import CHUNKS_AHEAD
-from goodfetch_collie_client.connection import ClientConnection, Reached
+from goodfetch_collie_client.connection import Reached
 from goodfetch_collie_client.generated.errors import (
-    ERROR_CLASSES,
     FileWriteFailedError,
     PathNotWritableError,
 )
 from goodfetch_collie_client.generated.models import (
-    Product,
     WriteDurability,
     WriteSide,
 )
@@ -34,6 +30,8 @@ from goodfetch_foxhound.generated.models import (
     ExportFormat,
     ExportId,
 )
+
+from ._fake_engine import InteractiveFakeEngine, open_foxhound_connection
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -51,72 +49,12 @@ def anyio_backend(request: pytest.FixtureRequest) -> str:
     return str(request.param)
 
 
-class _DaemonStub(ByteStream):
-    def __init__(self) -> None:
-        self._in_tx, self._in_rx = anyio.create_memory_object_stream[bytes](1024)
-        self._out_tx, self._out_rx = anyio.create_memory_object_stream[bytes](1024)
-        self._buf = b""
-
-    async def receive(self, max_bytes: int = 65536) -> bytes:
-        del max_bytes
-        return await self._in_rx.receive()
-
-    async def send(self, item: bytes) -> None:
-        await self._out_tx.send(item)
-
-    async def send_eof(self) -> None:
-        await self._out_tx.aclose()
-        await self._in_tx.aclose()
-
-    async def aclose(self) -> None:
-        await self.send_eof()
-
-    async def next_msg(self) -> dict[str, object]:
-        while b"\n" not in self._buf:
-            self._buf += await self._out_rx.receive()
-        line, self._buf = self._buf.split(b"\n", 1)
-        return cast("dict[str, object]", json.loads(line))
-
-    async def send_msg(self, body: dict[str, object]) -> None:
-        await self._in_tx.send(json.dumps({"jsonrpc": "2.0", **body}).encode() + b"\n")
-
-
 def _unused_stream(
     _op: str,
     _params: Mapping[str, object],
     _item_of: Callable[[str, object], bytes | None],
 ) -> AsyncSequence[bytes]:
     raise AssertionError("stream() not expected in save_as test")
-
-
-async def _open_foxhound_daemon(stub: _DaemonStub) -> ClientConnection:
-    conn: ClientConnection | None = None
-
-    async def do_open() -> None:
-        nonlocal conn
-        conn = await ClientConnection.open(
-            stub,
-            needs=Product.foxhound,
-            error_classes=ERROR_CLASSES,
-            reached=LOCAL_DAEMON,
-        )
-
-    async with anyio.create_task_group() as group:
-        group.start_soon(do_open)
-        hello = await stub.next_msg()
-        await stub.send_msg(
-            {
-                "id": hello["id"],
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "foxhound",
-                    "product_version": "0.1.0",
-                    "engine_instance": "0123456789abcdef",
-                },
-            }
-        )
-    assert conn is not None
-    return conn
 
 
 def _descriptor(export_id: str) -> WireExport:
@@ -137,8 +75,8 @@ async def test_async_export_save_as_over_daemon_and_post_install_eacces(
     tmp_path: Path,
 ) -> None:
     """AsyncExport.save_as omits path over Daemon and reports post-install EACCES."""
-    stub = _DaemonStub()
-    conn = await _open_foxhound_daemon(stub)
+    stub = InteractiveFakeEngine()
+    conn = await open_foxhound_connection(stub, reached=LOCAL_DAEMON)
     exported = AsyncExport(conn, _descriptor("exp-1"), _unused_stream)
     target = tmp_path / "nested" / "items.jsonl"
 
@@ -241,8 +179,8 @@ def test_sync_export_save_as_over_daemon(tmp_path: Path) -> None:
     """Sync Export.save_as streams credited chunks without path over Daemon."""
     loop = PrivateLoop()
     try:
-        stub = _DaemonStub()
-        conn = loop.call(lambda: _open_foxhound_daemon(stub))
+        stub = InteractiveFakeEngine()
+        conn = loop.call(lambda: open_foxhound_connection(stub, reached=LOCAL_DAEMON))
         sync_export = Export(
             loop, AsyncExport(conn, _descriptor("exp-sync"), _unused_stream)
         )

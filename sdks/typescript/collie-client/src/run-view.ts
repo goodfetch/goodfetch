@@ -5,7 +5,6 @@
 // view: the Run goes on.
 import { basename } from "node:path";
 import { saveFile } from "./file-saving.ts";
-import { FOLLOWED_VALUE, followed } from "./followed.ts";
 import {
   ClosedError,
   collieOperations,
@@ -20,8 +19,8 @@ import { KeyValueStore, KeyValueStoreView, keyValueStoreHost } from "./key-value
 import { warnEntry } from "./markers.ts";
 import { holdInRealm } from "./realm.ts";
 import { RunTrace } from "./run-copies.ts";
-import type { RunHost } from "./run.ts";
-import { Sequence } from "./sequence.ts";
+import { followRunProgress, type RunHost } from "./run.ts";
+import type { Sequence } from "./sequence.ts";
 
 let ensureOpen: (view: RunView, operation: string) => void;
 
@@ -120,31 +119,10 @@ export class RunView implements AsyncDisposable {
    * @experimental
    */
   progress(options: { readonly signal?: AbortSignal | undefined } = {}): Sequence<RunProgress> {
-    warnEntry(collieOperations, "run.progress");
-    this.#ensureOpen("run.progress");
-    const calls = this.#host.calls;
-    const id = this.#id;
-    let take: (() => RunProgress | undefined) | undefined;
-    return new Sequence({
-      open: (opened) => {
-        const reading = followed<RunProgress>(
-          {
-            read: async (after, signal) => {
-              this.#ensureOpen("run.progress");
-              const params = { runId: id, ...(after === undefined ? {} : { after }) };
-              return calls.call("run.progress", params, { signal });
-            },
-            position: (value) => value.position,
-            last: (value) => value.last,
-          },
-          opened,
-        );
-        take = reading.take;
-        return reading.stream;
-      },
-      itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
-      credits: 1,
-      regrant: 1,
+    return followRunProgress({
+      calls: this.#host.calls,
+      runId: this.#id,
+      ensureOpen: (operation) => this.#ensureOpen(operation),
       signal: options.signal,
     });
   }

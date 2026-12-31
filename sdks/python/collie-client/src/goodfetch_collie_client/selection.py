@@ -114,7 +114,7 @@ _TItem = TypeVar("_TItem", bound="NeedsYouItem")
 def _current_native_token() -> object | None:
     try:
         return anyio.lowlevel.current_token().native_token
-    except Exception:
+    except RuntimeError:
         return None
 
 

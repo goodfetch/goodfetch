@@ -7,12 +7,10 @@ import traceback
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import anyio.to_thread
-from goodfetch_collie_client._trace_context import (
+from goodfetch_collie_client._runtime import (
     TraceContext,
+    extract_trace_context,
     with_trace_context,
-)
-from goodfetch_collie_client._trace_context import (
-    extract as extract_trace_context,
 )
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
@@ -44,7 +42,7 @@ from goodfetch_foxhound.handlers import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
-    from goodfetch_collie_client._rpc import ServedRequest
+    from goodfetch_collie_client._runtime import ServedRequest
 
 _TFetch = TypeVar("_TFetch")
 _TSink = TypeVar("_TSink")

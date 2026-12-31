@@ -4,86 +4,22 @@
 // pinning, `BatchView` read-only access, client-side validation, and
 // `CursorInvalidError` mapping.
 import { ClosedError, SettingInvalidError } from "@goodfetch/collie-client";
-import type { Transport } from "@goodfetch/collie-client/runtime";
 import { describe, expect, test } from "vitest";
+import { createFakeFoxhoundEngine, type FakeReply } from "../tests/helpers/fake-engine.ts";
 import { CursorInvalidError } from "./generated/errors.ts";
 import { connectOver } from "./testing.ts";
 
-interface BatchCall {
-  readonly method: string;
-  readonly params: unknown;
-}
-
-type Reply = { readonly result: unknown } | { readonly error: unknown };
-
-function createBatchTransport(handler: (method: string, params: unknown) => Reply): {
-  readonly transport: Transport;
-  readonly calls: BatchCall[];
-} {
-  const enc = new TextEncoder();
-  const dec = new TextDecoder();
-  const calls: BatchCall[] = [];
-  let streamCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let pending = "";
-
-  const pushFrame = (frame: unknown): void => {
-    streamCtrl?.enqueue(enc.encode(`${JSON.stringify(frame)}\n`));
-  };
-
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      streamCtrl = controller;
-    },
-  });
-
-  const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      pending += dec.decode(chunk, { stream: true });
-      const lines = pending.split("\n");
-      pending = lines.pop() ?? "";
-      for (const raw of lines) {
-        if (raw.trim().length === 0) continue;
-        const msg: unknown = JSON.parse(raw);
-        if (typeof msg !== "object" || msg === null) continue;
-        const id = "id" in msg ? msg.id : undefined;
-        const method = "method" in msg && typeof msg.method === "string" ? msg.method : "";
-        const params = "params" in msg ? msg.params : undefined;
-        if (method === "hello") {
-          pushFrame({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocol_version: "0.1",
-              product: "foxhound",
-              product_version: "0.0.0",
-              engine_instance: "01J0000000000000000000001",
-              resolved_settings: [],
-            },
-          });
-        } else if (method === "bye") {
-          pushFrame({ jsonrpc: "2.0", id, result: {} });
-          streamCtrl?.close();
-        } else if (method === "run.abort") {
-          pushFrame({
-            jsonrpc: "2.0",
-            id,
-            result: { run_id: "batch-1", lifecycle: "stopped", verdict: "stopped" },
-          });
-        } else {
-          calls.push({ method, params });
-          pushFrame({ jsonrpc: "2.0", id, ...handler(method, params) });
-        }
+function createBatchTransport(handler: (method: string, params: unknown) => FakeReply) {
+  return createFakeFoxhoundEngine({
+    helloResult: { engine_instance: "01J0000000000000000000001" },
+    filterRecorded: (method) => method !== "run.abort",
+    onRequest: ({ method, params }) => {
+      if (method === "run.abort") {
+        return { result: { run_id: "batch-1", lifecycle: "stopped", verdict: "stopped" } };
       }
-    },
-    close() {
-      streamCtrl?.close();
-    },
-    abort() {
-      streamCtrl?.close();
+      return handler(method, params);
     },
   });
-
-  return { transport: { readable, writable }, calls };
 }
 
 describe("Foxhound batch SDK (batch.*)", () => {

@@ -918,37 +918,17 @@ export class Run extends RunMembers implements AsyncDisposable {
    * @experimental
    */
   progress(options: { readonly signal?: AbortSignal | undefined } = {}): Sequence<RunProgress> {
-    warnEntry(collieOperations, "run.progress");
-    ensureOpen(this.#scope, "run.progress");
     const scope = this.#scope;
-    const calls = this.#host.calls;
-    let take: (() => RunProgress | undefined) | undefined;
-    return new Sequence({
-      open: (opened) => {
-        const reading = followed<RunProgress>(
-          {
-            read: async (after, signal) => {
-              ensureOpen(scope, "run.progress");
-              const params = { runId: scope.id, ...(after === undefined ? {} : { after }) };
-              const value = await calls.call("run.progress", params, { signal });
-              if (scope.state === "running" && saysEnded(value)) {
-                scope.state = "ended";
-              }
-              return value;
-            },
-            position: (value) => value.position,
-            last: (value) => value.last,
-          },
-          opened,
-        );
-        take = reading.take;
-        return reading.stream;
-      },
-      itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
-      // One read at a time, the next sent once the program read the last.
-      credits: 1,
-      regrant: 1,
+    return followRunProgress({
+      calls: this.#host.calls,
+      runId: scope.id,
+      ensureOpen: (operation) => ensureOpen(scope, operation),
       signal: options.signal,
+      onProgress: (value) => {
+        if (scope.state === "running" && saysEnded(value)) {
+          scope.state = "ended";
+        }
+      },
     });
   }
 
@@ -1094,4 +1074,43 @@ async function reportRecordingWriteFailure(
   } catch {
     // Best-effort warning persistence; never mask the write error or Run error.
   }
+}
+
+/** @internal Shared `run.progress` followed-read sequence for `Run` and `RunView`. */
+export function followRunProgress(options: {
+  readonly calls: Caller<CollieOperationTypes>;
+  readonly runId: string;
+  readonly ensureOpen: (operation: string) => void;
+  readonly signal?: AbortSignal | undefined;
+  readonly onProgress?: ((value: RunProgress) => void) | undefined;
+}): Sequence<RunProgress> {
+  warnEntry(collieOperations, "run.progress");
+  options.ensureOpen("run.progress");
+  const { calls, runId, ensureOpen: checkOpen, onProgress } = options;
+  let take: (() => RunProgress | undefined) | undefined;
+  return new Sequence({
+    open: (opened) => {
+      const reading = followed<RunProgress>(
+        {
+          read: async (after, signal) => {
+            checkOpen("run.progress");
+            const params = { runId, ...(after === undefined ? {} : { after }) };
+            const value = await calls.call("run.progress", params, { signal });
+            onProgress?.(value);
+            return value;
+          },
+          position: (value) => value.position,
+          last: (value) => value.last,
+        },
+        opened,
+      );
+      take = reading.take;
+      return reading.stream;
+    },
+    itemOf: (method) => (method === FOLLOWED_VALUE ? take?.() : undefined),
+    // One read at a time, the next sent once the program read the last.
+    credits: 1,
+    regrant: 1,
+    signal: options.signal,
+  });
 }

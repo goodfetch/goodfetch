@@ -1731,6 +1731,7 @@ mod foxhound_output {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                teardown_error: None,
                 container_pod: None,
                 http_client: None,
             },
@@ -1765,6 +1766,7 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            teardown_error: None,
             container_pod: None,
             http_client: None,
         };
@@ -1795,6 +1797,7 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            teardown_error: None,
             container_pod: None,
             http_client: None,
         };
@@ -1820,6 +1823,7 @@ fn build_foxhound_trial_output(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        teardown_error: None,
         container_pod: None,
         http_client: None,
     }
@@ -2828,6 +2832,7 @@ fn execute_collie_trial(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            teardown_error: None,
             container_pod: None,
             http_client: None,
         },
@@ -2999,6 +3004,7 @@ fn collie_browser_output(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: Some(lifetime),
+        teardown_error: None,
         container_pod: None,
         http_client: None,
     }
@@ -3113,6 +3119,7 @@ fn execute_collie_extraction(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        teardown_error: None,
         container_pod: None,
         http_client: None,
     })

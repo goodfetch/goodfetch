@@ -140,6 +140,10 @@ pub struct AdapterTrialOutput {
     /// Error summary when `ok == false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Explicit shutdown failure after a dispatched job. Keep its reply
+    /// and resource use but never schedule further work on this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardown_error: Option<String>,
     /// Number of pages fetched by the adapter.
     #[serde(default)]
     pub pages_fetched: u64,
@@ -280,10 +284,10 @@ pub enum AdapterError {
     /// Warm NDJSON protocol handshake or framing violation.
     #[error("warm protocol error for `{competitor}`: {detail}")]
     Protocol { competitor: String, detail: String },
-    /// A driver error was compounded by failed cleanup.
+    /// A driver reported failed cleanup or another failure during shutdown.
     #[error("{detail}")]
     Shutdown {
-        /// Observed survivors at warm quit or after failed startup cleanup.
+        /// Observed survivors. An exit error alone implies no survivor count.
         surviving_children: u32,
         /// All observed failures from this shutdown.
         detail: String,
@@ -293,7 +297,7 @@ pub enum AdapterError {
     Teardown {
         /// Measured usage, termination and any reply from the dispatched job.
         execution: Box<AdapterTrialExecution>,
-        /// Failure while joining workers or disposing of the profile.
+        /// Failure during driver shutdown, host cleanup or both.
         #[source]
         source: Box<AdapterError>,
     },
@@ -325,8 +329,16 @@ impl AdapterTrialExecution {
             None if container => mark_unobserved_pod_usage(self.usage),
             None => self.usage,
         };
-        match cleanup {
-            Ok(()) => Ok((self, pod)),
+        let reported = self
+            .output
+            .as_ref()
+            .and_then(|output| output.teardown_error.as_ref())
+            .map(|detail| AdapterError::Shutdown {
+                surviving_children: 0,
+                detail: format!("driver reported a teardown failure: {detail}"),
+            });
+        match shutdown_result(0, reported, cleanup) {
+            Ok(_) => Ok((self, pod)),
             Err(source) => Err(AdapterError::Teardown {
                 execution: Box::new(self),
                 source: Box::new(source),
@@ -505,7 +517,7 @@ fn diagnostic_tail(mut pipe: impl std::io::Read) -> std::io::Result<String> {
 ///
 /// Returns [`AdapterError`] if staging files, resolving the executable, or invoking
 /// `HostBackend::run_workload` fails. [`AdapterError::Teardown`] retains a measured
-/// job when its scratch directory could not be removed.
+/// job when the driver reports a cleanup failure or scratch removal fails.
 pub fn run_cold_trial(
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
@@ -535,7 +547,7 @@ pub fn run_cold_trial(
 ///
 /// Returns [`AdapterError`] if staging files, resolving the executable, or invoking
 /// `HostBackend::run_workload` fails. [`AdapterError::Teardown`] retains a measured
-/// job when its scratch directory could not be removed.
+/// job when the driver reports a cleanup failure or scratch removal fails.
 pub fn run_cold_trial_with_pod_evidence(
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
@@ -761,7 +773,7 @@ impl WarmAdapterSession {
     ///
     /// Returns [`AdapterError`] for a closed session, an invalid request or
     /// a failed pipe worker. [`AdapterError::Teardown`] retains a measured job
-    /// if cleanup after an interrupted command failed.
+    /// if the driver or host reports a cleanup failure.
     pub fn run_trial(
         &mut self,
         backend: &dyn HostBackend,
@@ -780,7 +792,7 @@ impl WarmAdapterSession {
     ///
     /// Returns [`AdapterError`] for a closed session, an invalid request or
     /// a failed pipe worker. [`AdapterError::Teardown`] retains a measured job
-    /// if cleanup after an interrupted command failed.
+    /// if the driver or host reports a cleanup failure.
     pub fn run_trial_with_pod_evidence(
         &mut self,
         backend: &dyn HostBackend,
@@ -2128,6 +2140,42 @@ mod tests {
         let parsed = serde_json::from_value::<AdapterTrialOutput>(output).unwrap();
         assert!(parsed.ok);
         assert!(!parsed.browser_launched);
+    }
+
+    #[test]
+    fn a_completed_reply_preserves_both_engine_and_profile_cleanup_failures() {
+        let payload = serde_json::json!({
+            "ok": false,
+            "browser_launched": true,
+            "pages_fetched": 2,
+            "error": "job failed",
+            "teardown_error": "child exited with 17"
+        });
+        let result = warm_delivery(
+            serde_json::from_value(payload).unwrap(),
+            ProcessTreeUsage {
+                wall_seconds: 0.125,
+                ..ProcessTreeUsage::default()
+            },
+        )
+        .finish(
+            false,
+            Err(AdapterError::Shutdown {
+                surviving_children: 0,
+                detail: "profile removal failed".to_owned(),
+            }),
+        )
+        .map(|(execution, _)| execution);
+        assert!(matches!(result, Err(AdapterError::Teardown { .. })));
+        let retained = MeasuredTrial::retain(result).unwrap();
+        let failures = retained.teardown_error.unwrap();
+        assert!(failures.contains("child exited with 17"), "{failures}");
+        assert!(failures.contains("profile removal failed"), "{failures}");
+        assert_eq!(retained.execution.usage.wall_seconds, 0.125);
+        let output = retained.execution.output.unwrap();
+        assert!(output.browser_launched && !output.ok);
+        assert_eq!(output.pages_fetched, 2);
+        assert_eq!(output.error.as_deref(), Some("job failed"));
     }
 
     #[test]

@@ -2720,6 +2720,7 @@ mod baseline_0_split_shipped_binaries {
                 handled_mode: None,
                 delivery_timing: None,
                 rendered_lifetime: browser_launched.then(|| self.cold_browser()),
+                teardown_error: None,
                 container_pod: None,
                 http_client: crate::common::fixture_client(
                     &spec.scenario,

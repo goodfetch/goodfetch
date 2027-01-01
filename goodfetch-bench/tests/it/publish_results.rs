@@ -6530,6 +6530,7 @@ usd_per_ram_gb_second = 0.00005
                     handler_calls: None,
                     handled_mode: None,
                     rendered_lifetime: None,
+                    teardown_error: None,
                     container_pod: None,
                     http_client: None,
                 };

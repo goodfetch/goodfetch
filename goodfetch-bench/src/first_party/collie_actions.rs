@@ -291,6 +291,7 @@ pub(super) fn execute_collie_actions_trial(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        teardown_error: None,
         container_pod: None,
         http_client: None,
     })

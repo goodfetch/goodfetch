@@ -56,16 +56,20 @@ impl ReplyWindow {
         now.saturating_duration_since(self.started)
     }
 
-    pub(super) fn completed_at(self, finished: Instant) -> Result<Duration, Failure> {
-        let elapsed = finished
-            .checked_duration_since(self.started)
-            .ok_or_else(|| {
-                Failure::Pipe("warm adapter replied before the command was sent".to_owned())
-            })?;
+    fn complete(self, Reply { finished, line }: Reply) -> Result<(Duration, String), Failure> {
+        let elapsed = self.elapsed_at(finished);
         if elapsed > self.timeout {
             return Err(Failure::Timeout);
         }
-        Ok(elapsed)
+        // A pipe can close between jobs. Only a received frame can be an
+        // unsolicited reply, even when both were observed before dispatch.
+        let line = line.map_err(Failure::Pipe)?;
+        if finished < self.started {
+            return Err(Failure::Pipe(
+                "warm adapter replied before the command was sent".to_owned(),
+            ));
+        }
+        Ok((elapsed, line))
     }
 }
 
@@ -228,10 +232,7 @@ impl WarmChannel {
                 return Err(Failure::Pipe("warm pipe worker panicked".into()));
             }
             match reply {
-                Ok(Reply { finished, line }) => {
-                    let elapsed = window.completed_at(finished)?;
-                    return line.map(|line| (elapsed, line)).map_err(Failure::Pipe);
-                }
+                Ok(reply) => return window.complete(reply),
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(Failure::Pipe("warm adapter output closed".to_owned()));
                 }
@@ -296,6 +297,13 @@ mod tests {
 
     use super::{AdapterError, Command, Failure, PipeWorkers, ReplyWindow, WarmMessageIn, encode};
 
+    fn frame(finished: Instant) -> super::Reply {
+        super::Reply {
+            finished,
+            line: Ok("done".to_owned()),
+        }
+    }
+
     #[test]
     fn warm_wall_time_includes_the_blocked_command_write() {
         let dispatch = Instant::now();
@@ -304,7 +312,7 @@ mod tests {
         let reply = write_completed + Duration::from_millis(12);
 
         assert_eq!(
-            window.completed_at(reply).unwrap(),
+            window.complete(frame(reply)).unwrap().0,
             Duration::from_millis(212)
         );
     }
@@ -320,7 +328,7 @@ mod tests {
             Duration::from_millis(55)
         );
         assert!(matches!(
-            window.completed_at(write_completed),
+            window.complete(frame(write_completed)),
             Err(Failure::Timeout)
         ));
     }
@@ -331,7 +339,7 @@ mod tests {
         let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
         let reply = dispatch + Duration::from_millis(50);
         assert_eq!(
-            window.completed_at(reply).unwrap(),
+            window.complete(frame(reply)).unwrap().0,
             Duration::from_millis(50)
         );
     }
@@ -341,7 +349,45 @@ mod tests {
         let reply = Instant::now();
         let dispatch = reply + Duration::from_millis(1);
         let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
-        assert!(matches!(window.completed_at(reply), Err(Failure::Pipe(_))));
+        assert!(matches!(
+            window.complete(frame(reply)),
+            Err(Failure::Pipe(_))
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::before_dispatch(0, false)]
+    #[case::at_the_deadline(51, false)]
+    #[case::late(52, true)]
+    fn a_pipe_failure_cannot_be_mistaken_for_a_reply(
+        #[case] finished_ms: u64,
+        #[case] timed_out: bool,
+    ) {
+        let start = Instant::now();
+        let dispatch = start + Duration::from_millis(1);
+        let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
+        let (commands, _) = mpsc::sync_channel(1);
+        let (events, replies) = mpsc::sync_channel(1);
+        let pipe = super::WarmChannel { commands, replies };
+        events
+            .send(super::Reply {
+                finished: start + Duration::from_millis(finished_ms),
+                line: Err("warm stdout read error: EOF".into()),
+            })
+            .unwrap();
+
+        let error = pipe
+            .receive(&PipeWorkers::default(), window, |_| {})
+            .unwrap_err();
+
+        if timed_out {
+            assert!(matches!(error, Failure::Timeout));
+        } else {
+            let Failure::Pipe(detail) = error else {
+                panic!("expected the original pipe failure");
+            };
+            assert_eq!(detail, "warm stdout read error: EOF");
+        }
     }
 
     struct CrashingPipe;

@@ -26,7 +26,7 @@ use serde_json::json;
 
 use self::listed::Collection;
 use crate::generator;
-use crate::task::{Entry, Expected, Kind, Record, Task, origin, task_host};
+use crate::task::{Expected, Kind, Record, Task};
 
 /// The host name the family is served on.
 pub(crate) const HOST: &str = "extraction.test";
@@ -650,9 +650,15 @@ fn regional_records(seed: u64) -> Vec<Record> {
 /// Ordinals are append-only (ADR 0063).
 pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
     let task = |ordinal, kind, path: &str, description, records| {
-        extraction_task(ordinal, kind, path, description, port, |_| {
-            Expected::records(records)
-        })
+        Task::at_path(
+            (HOST, FAMILY),
+            ordinal,
+            port,
+            kind,
+            path,
+            description,
+            |_| Expected::records(records),
+        )
     };
     let listing =
         |range: std::ops::RangeInclusive<u64>| range.map(|number| listed(seed, number)).collect();
@@ -714,39 +720,15 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
         ),
     ];
     tasks.extend(COLLECTIONS.map(|pages| {
-        extraction_task(
+        Task::at_path(
+            (HOST, FAMILY),
             pages.ordinal,
+            port,
             Kind::Crawl,
             pages.index,
             pages.description,
-            port,
             |origin| pages.expected(origin),
         )
     }));
     tasks
-}
-
-fn extraction_task(
-    ordinal: u32,
-    kind: Kind,
-    path: &str,
-    description: &'static str,
-    port: Option<u16>,
-    expected: impl FnOnce(&str) -> Expected,
-) -> Task {
-    let host = task_host(ordinal, HOST);
-    let origin = origin(&host, port);
-    Task {
-        host,
-        entry: Entry {
-            id: format!("{FAMILY}/{ordinal}"),
-            family: FAMILY,
-            kind,
-            start_url: format!("{origin}{path}"),
-            description,
-            account: None,
-            time_steps: None,
-        },
-        expected: expected(&origin),
-    }
 }

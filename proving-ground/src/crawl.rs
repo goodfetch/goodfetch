@@ -71,7 +71,7 @@ use crate::exchange::Reply;
 use crate::generator;
 use crate::observation::Observations;
 use crate::sync::Mutex;
-use crate::task::{self, Entry, Expected, Finding, Kind, Record, Task};
+use crate::task::{Expected, Finding, Kind, Record, Task};
 
 pub(crate) use limits::Held;
 
@@ -414,20 +414,15 @@ fn crawl_task(
     description: &'static str,
     records: Vec<Record>,
 ) -> Task {
-    let task_host = format!("{ordinal}.{host}");
-    Task {
-        entry: Entry {
-            id: format!("{family}/{ordinal}"),
-            family,
-            kind: Kind::Crawl,
-            start_url: format!("{}{start}", task::origin(&task_host, port)),
-            description,
-            account: None,
-            time_steps: None,
-        },
-        host: task_host,
-        expected: Expected::records(records),
-    }
+    Task::at_path(
+        (host, family),
+        ordinal,
+        port,
+        Kind::Crawl,
+        start,
+        description,
+        |_| Expected::records(records),
+    )
 }
 
 /// An HTML document with `title` and `body`.

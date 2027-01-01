@@ -35,6 +35,36 @@ pub(crate) struct Task {
     pub(crate) expected: Expected,
 }
 
+impl Task {
+    /// An HTTP task on its own host. Build expectations from the same
+    /// origin the client sees, including the port selected by `serve`.
+    pub(crate) fn at_path(
+        (host, family): (&str, &'static str),
+        ordinal: u32,
+        port: Option<u16>,
+        kind: Kind,
+        path: &str,
+        description: &'static str,
+        expected: impl FnOnce(&str) -> Expected,
+    ) -> Self {
+        let host = task_host(ordinal, host);
+        let origin = origin(&host, port);
+        Self {
+            host,
+            entry: Entry {
+                id: format!("{family}/{ordinal}"),
+                family,
+                kind,
+                start_url: format!("{origin}{path}"),
+                description,
+                account: None,
+                time_steps: None,
+            },
+            expected: expected(&origin),
+        }
+    }
+}
+
 /// A task's entry in the task list, without its digest.
 #[derive(Serialize)]
 pub(crate) struct Entry {

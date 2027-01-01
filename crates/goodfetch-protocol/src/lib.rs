@@ -85,6 +85,7 @@ pub mod site_preferences;
 pub mod skills;
 pub mod starters;
 pub mod storage;
+pub mod suggestion;
 pub mod tls;
 pub mod usage;
 pub mod versions;

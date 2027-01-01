@@ -1999,6 +1999,24 @@ fn an_unknown_key_names_the_closest_known_one() {
     );
 }
 
+#[test]
+fn an_unknown_key_far_from_every_setting_gets_no_suggestion() {
+    let read = Values::read(
+        SettingsLayer::Run,
+        &nested(json!({ "zzzzzzzzzz": 1 })),
+        Product::Collie,
+    );
+
+    assert_eq!(
+        read,
+        Err(SettingsError::Unknown {
+            key: "zzzzzzzzzz".to_owned(),
+            layer: Some(SettingsLayer::Run),
+            closest: None,
+        })
+    );
+}
+
 #[rstest]
 #[case::text_for_a_duration(json!({ "timeout": { "navigation": "60s" } }))]
 #[case::null_for_a_key_that_cannot_be_cleared(json!({ "timeout": { "navigation": null } }))]

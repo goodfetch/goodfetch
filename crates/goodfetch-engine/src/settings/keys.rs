@@ -7,6 +7,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::entries::MODULES;
+use goodfetch_protocol::suggestion;
 use serde_json::Value;
 
 /// A key of the schema and the smallest Product that honours it.
@@ -175,27 +176,7 @@ pub(crate) fn nearest(
     candidates: impl IntoIterator<Item = &'static str>,
 ) -> Option<&'static str> {
     let allowed = (name.chars().count() / 3).max(2);
-    candidates
-        .into_iter()
-        .map(|candidate| (distance(name, candidate), candidate))
+    suggestion::nearest(name, candidates)
         .filter(|(edits, _)| *edits <= allowed)
-        .min()
         .map(|(_, candidate)| candidate)
-}
-
-/// Levenshtein's distance between `left` and `right`, by characters.
-fn distance(left: &str, right: &str) -> usize {
-    let right: Vec<char> = right.chars().collect();
-    let mut previous: Vec<usize> = (0..=right.len()).collect();
-    for (row, left) in left.chars().enumerate() {
-        let mut current = vec![row + 1];
-        for (column, right) in right.iter().enumerate() {
-            let substitution = previous[column] + usize::from(left != *right);
-            let insertion = current[column] + 1;
-            let deletion = previous[column + 1] + 1;
-            current.push(substitution.min(insertion).min(deletion));
-        }
-        previous = current;
-    }
-    previous[right.len()]
 }

@@ -4,6 +4,7 @@ use serde_json::json;
 use super::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandleParams, CrawlHookStage,
     HookDuplicateDetails, HookIneffectiveDetails, HookPageRef, HookUnknownDetails,
+    closest_hook_name,
 };
 use crate::catalog::Product;
 use crate::entries::MODULES;
@@ -67,15 +68,19 @@ fn hook_ineffective_names_the_hook_and_its_stage() {
 }
 
 #[rstest]
-#[case::closest(Some("addToken"), json!({ "hook": "addTokn", "closest": "addToken" }))]
-#[case::none_held(None, json!({ "hook": "addTokn", "closest": null }))]
+#[case::closest("addTokn", &["other", "addToken"], json!({ "hook": "addTokn", "closest": "addToken" }))]
+#[case::none_held("addTokn", &[], json!({ "hook": "addTokn", "closest": null }))]
+#[case::lexical_tie("cot", &["cut", "cat"], json!({ "hook": "cot", "closest": "cat" }))]
+#[case::characters("a", &["zz", "星"], json!({ "hook": "a", "closest": "星" }))]
+#[case::distant("unrelated", &["x"], json!({ "hook": "unrelated", "closest": "x" }))]
 fn hook_unknown_names_the_hook_asked_for_and_the_closest(
-    #[case] closest: Option<&str>,
+    #[case] asked: &str,
+    #[case] candidates: &[&str],
     #[case] expected: serde_json::Value,
 ) {
     let details = HookUnknownDetails {
-        hook: "addTokn".to_owned(),
-        closest: closest.map(str::to_owned),
+        hook: asked.to_owned(),
+        closest: closest_hook_name(asked, candidates.iter().copied()).map(str::to_owned),
     };
 
     assert_eq!(serde_json::to_value(&details).unwrap(), expected);

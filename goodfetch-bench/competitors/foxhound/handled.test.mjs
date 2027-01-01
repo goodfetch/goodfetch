@@ -168,12 +168,11 @@ void test("a cold handled trial keeps its confirmed start when finish and close 
     replies.map((error) => error.data.code),
     ["deadline_exceeded", "run_in_use"],
   );
-  // Keep both failures in the summary, but only the close failure stops dispatch.
-  assert.ok(trial.error.includes(replies[0].message));
-  assert.ok(trial.error.includes(replies[1].message));
-  assert.equal(typeof trial.teardown_error, "string");
-  assert.ok(trial.teardown_error.includes(replies[1].message));
+  // The ledger removes the exact close suffix before labeling teardown separately.
+  const close = `Foxhound close failed (${replies[1].message})`;
+  assert.equal(trial.teardown_error, close);
   assert.ok(!trial.teardown_error.includes(replies[0].message));
+  assert.equal(trial.error, `${replies[0].message}; ${close}`);
   assertEmptyFailure(trial, true);
   assert.equal(trial.elapsed_ms, trial.delivery_timing.close_completed_ms);
 });

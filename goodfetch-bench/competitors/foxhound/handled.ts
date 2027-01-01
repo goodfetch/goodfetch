@@ -614,7 +614,7 @@ async function runHandledCrawl(
     output = {
       ...output,
       ok: false,
-      error: output.error === null ? detail : `${output.error}. ${detail}`,
+      error: output.error === null ? detail : `${output.error}; ${detail}`,
       teardown_error: detail,
     };
   }

@@ -11,6 +11,7 @@
 //! folder via `keep_export`, and either switches `path` atomically on an
 //! Attached engine or streams the bundle via `static_export.save_as`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read as _};
@@ -386,6 +387,7 @@ fn load_snapshot(
     }
     let mut builder = SnapshotAccumulator::default();
     let (snapshot_sequence, captured_files) = if !plan.warc_files.is_empty() {
+        let mut index = WarcIndex::default();
         let mut max_seq = 0_u64;
         let mut count = 0_u64;
         for committed in &plan.warc_files {
@@ -419,7 +421,7 @@ fn load_snapshot(
                     ))
                 },
             )?;
-            builder.ingest_warc_records(&records);
+            index.ingest(&mut builder, &records);
             max_seq = max_seq.max(committed.sequence);
             count += 1;
         }
@@ -434,8 +436,8 @@ fn load_snapshot(
                 &row.method,
                 &row.url,
                 row.status,
-                row.headers,
-                row.body,
+                &row.headers,
+                Cow::Owned(row.body),
                 row.truncated,
             );
         }
@@ -447,7 +449,6 @@ fn load_snapshot(
     Ok(builder.finish(plan.run_epoch, snapshot_sequence, captured_files))
 }
 
-#[derive(Clone)]
 struct StoredResponse {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -460,14 +461,17 @@ struct SnapshotAccumulator {
     captures: BTreeMap<String, CapturedItem>,
     redirects: BTreeMap<String, String>,
     excluded: BTreeSet<String>,
-    /// `WARC-Record-ID` -> request method for concurrent request/response pairs.
+}
+
+/// Record references can span the Run's WARC files.
+#[derive(Default)]
+struct WarcIndex {
     request_methods: BTreeMap<String, String>,
-    /// `WARC-Record-ID` -> parsed HTTP response for resolving `revisit` records.
     by_record_id: BTreeMap<String, StoredResponse>,
 }
 
-impl SnapshotAccumulator {
-    fn ingest_warc_records(&mut self, records: &[Record]) {
+impl WarcIndex {
+    fn ingest(&mut self, snapshot: &mut SnapshotAccumulator, records: &[Record]) {
         for record in records {
             if !record.holds_http() {
                 continue;
@@ -481,76 +485,81 @@ impl SnapshotAccumulator {
                     }
                 }
                 RecordType::Response => {
-                    self.ingest_warc_response(record);
+                    self.response(snapshot, record);
                 }
                 RecordType::Revisit => {
-                    self.ingest_warc_revisit(record);
+                    self.revisit(snapshot, record);
                 }
                 RecordType::Warcinfo | RecordType::Other(_) => {}
             }
         }
     }
 
-    fn ingest_warc_response(&mut self, record: &Record) {
+    fn method(&self, record: &Record) -> &str {
+        record
+            .header("WARC-Concurrent-To")
+            .and_then(|id| self.request_methods.get(id))
+            .map_or("GET", String::as_str)
+    }
+
+    fn response(&mut self, snapshot: &mut SnapshotAccumulator, record: &Record) {
         let Some(target_uri) = record.target_uri() else {
             return;
         };
         let Ok(resp) = HttpResponse::parse(record.block()) else {
             return;
         };
-        let method = record
-            .header("WARC-Concurrent-To")
-            .and_then(|id| self.request_methods.get(id))
-            .cloned()
-            .unwrap_or_else(|| "GET".to_owned());
         let truncated = resp.cut || record.header("WARC-Truncated").is_some();
-        let body = resp.body.to_vec();
+        snapshot.ingest_exchange(
+            self.method(record),
+            target_uri,
+            resp.status,
+            &resp.headers,
+            Cow::Borrowed(&resp.body),
+            truncated,
+        );
         if let Some(id) = record.record_id() {
             self.by_record_id.insert(
                 id.to_owned(),
                 StoredResponse {
-                    headers: resp.headers.clone(),
-                    body: body.clone(),
+                    headers: resp.headers,
+                    body: resp.body.to_vec(),
                     truncated,
                 },
             );
         }
-        self.ingest_exchange(
-            &method,
-            target_uri,
-            resp.status,
-            resp.headers,
-            body,
-            truncated,
-        );
     }
 
-    fn ingest_warc_revisit(&mut self, record: &Record) {
+    fn revisit(&self, snapshot: &mut SnapshotAccumulator, record: &Record) {
         let Some(target_uri) = record.target_uri() else {
             return;
         };
         let Some(refers_to) = record.header("WARC-Refers-To") else {
             return;
         };
-        let Some(orig) = self.by_record_id.get(refers_to).cloned() else {
+        let Some(orig) = self.by_record_id.get(refers_to) else {
             return;
         };
-        let method = record
-            .header("WARC-Concurrent-To")
-            .and_then(|id| self.request_methods.get(id))
-            .cloned()
-            .unwrap_or_else(|| "GET".to_owned());
         let truncated = orig.truncated || record.header("WARC-Truncated").is_some();
-        self.ingest_exchange(&method, target_uri, 200, orig.headers, orig.body, truncated);
+        snapshot.ingest_exchange(
+            self.method(record),
+            target_uri,
+            200,
+            &orig.headers,
+            Cow::Borrowed(&orig.body),
+            truncated,
+        );
     }
+}
 
+impl SnapshotAccumulator {
     fn ingest_exchange(
         &mut self,
         method: &str,
         raw_url: &str,
         status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
+        headers: &[(String, String)],
+        body: Cow<'_, [u8]>,
         truncated: bool,
     ) {
         if !method.eq_ignore_ascii_case("GET") {
@@ -583,8 +592,9 @@ impl SnapshotAccumulator {
             return;
         }
 
-        let decoded_body = Decoding::decode_body_from_headers(&headers, &body).unwrap_or(body);
-        let content_type = detect_content_type(&headers, &decoded_body);
+        let decoded_body =
+            Decoding::decode_body_from_headers(headers, &body).unwrap_or_else(|| body.into_owned());
+        let content_type = detect_content_type(headers, &decoded_body);
         let kind = CaptureKind::from_content_type(&content_type);
 
         if !self.captures.contains_key(&canon) {
@@ -862,24 +872,24 @@ mod tests {
             "GET",
             "https://example.test/",
             200,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            html.to_vec(),
+            &[("content-type".to_owned(), "text/html".to_owned())],
+            Cow::Borrowed(html),
             false,
         );
         acc.ingest_exchange(
             "GET",
             "https://example.test/logo.png",
             200,
-            vec![("content-type".to_owned(), "image/png".to_owned())],
-            png.to_vec(),
+            &[("content-type".to_owned(), "image/png".to_owned())],
+            Cow::Borrowed(png),
             false,
         );
         acc.ingest_exchange(
             "GET",
             "https://example.test/secret",
             403,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            b"forbidden".to_vec(),
+            &[("content-type".to_owned(), "text/html".to_owned())],
+            Cow::Borrowed(b"forbidden"),
             false,
         );
 
@@ -945,8 +955,8 @@ mod tests {
                 "GET",
                 &format!("https://example.test/{path}"),
                 200,
-                vec![("content-type".to_owned(), mime.to_owned())],
-                body.as_bytes().to_vec(),
+                &[("content-type".to_owned(), mime.to_owned())],
+                Cow::Borrowed(body.as_bytes()),
                 false,
             );
         }

@@ -3769,20 +3769,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pairing_uses_the_effective_action_workload() {
+    #[rstest::rstest]
+    #[case::task(|s: &mut AdapterTrialSpec, _: &mut CompareRequest| {
+        *s = test_collie_guard_off_spec(&["one", "three"]);
+    }, false)]
+    #[case::force(|s: &mut AdapterTrialSpec, _: &mut CompareRequest| {
+        s.extra.insert("force".into(), serde_json::json!(false));
+    }, false)]
+    #[case::timeout(|s: &mut AdapterTrialSpec, _: &mut CompareRequest| s.timeout_ms += 1, false)]
+    #[case::action_deadline(|s: &mut AdapterTrialSpec, _: &mut CompareRequest| {
+        s.extra.insert("action_timeout_ms".into(), serde_json::json!(10));
+    }, false)]
+    #[case::deployment(|s: &mut AdapterTrialSpec, _: &mut CompareRequest| {
+        s.seed_url = s.seed_url.replace(":8080", ":9000");
+        s.proving_ground_addr = "127.0.0.1:9000".into();
+        s.extra.insert("shipped_bin".into(), serde_json::json!("/unrelated/path"));
+    }, true)]
+    #[case::seed(|_: &mut AdapterTrialSpec, r: &mut CompareRequest| r.seed += 1, false)]
+    fn pairing_uses_the_effective_action_workload(
+        #[case] change: fn(&mut AdapterTrialSpec, &mut CompareRequest),
+        #[case] unchanged: bool,
+    ) {
         let ws = default_workspace_root();
         let comp =
             load_competitor_dir(&default_registry_dir(&ws).join("collie"), &ws).expect("collie");
-        let req = test_compare_request(ws, "collie", "collie", 1000, 123);
-        let spec = test_collie_guard_off_spec(&["one", "two"]);
+        let mut req = test_compare_request(ws, "collie", "collie", 1000, 123);
+        let mut spec = test_collie_guard_off_spec(&["one", "two"]);
+        let host = crate::identity::tests::sample_identity();
         let key = |spec: &AdapterTrialSpec, req: &CompareRequest| {
             let (_, mut exec) = test_minimal_ok_spec_and_exec();
             exec.lifecycle = req.lifecycle;
             build_trial_record(
                 req,
                 "commit",
-                &test_host_identity(),
+                &host,
                 &comp,
                 collie::COLLIE_GUARD_OFF_ARM,
                 "collie",
@@ -3800,48 +3820,12 @@ mod tests {
         };
         let original = key(&spec, &req);
         assert_eq!(original.workload_size, Some(2));
-        let other_tasks = test_collie_guard_off_spec(&["one", "three"]);
-        assert_ne!(
-            original.workload_digest,
-            key(&other_tasks, &req).workload_digest
-        );
-        let mut changed = spec.clone();
-        changed
-            .extra
-            .insert("force".into(), serde_json::json!(false));
-        assert_ne!(
-            original.workload_digest,
-            key(&changed, &req).workload_digest
-        );
-        let mut changed = spec.clone();
-        changed.timeout_ms += 1;
-        assert_ne!(
-            original.workload_digest,
-            key(&changed, &req).workload_digest
-        );
-        let mut changed = spec.clone();
-        changed
-            .extra
-            .insert("action_timeout_ms".into(), serde_json::json!(10));
-        assert_ne!(
-            original.workload_digest,
-            key(&changed, &req).workload_digest
-        );
-        let mut rebound = spec.clone();
-        rebound.seed_url = spec.seed_url.replace(":8080", ":9000");
-        rebound.proving_ground_addr = "127.0.0.1:9000".into();
-        rebound
-            .extra
-            .insert("shipped_bin".into(), serde_json::json!("/unrelated/path"));
+        change(&mut spec, &mut req);
+        let changed = key(&spec, &req);
+        assert_eq!(changed.workload_size, Some(2));
         assert_eq!(
-            original.workload_digest,
-            key(&rebound, &req).workload_digest
-        );
-        let mut changed_req = req;
-        changed_req.seed += 1;
-        assert_ne!(
-            original.workload_digest,
-            key(&spec, &changed_req).workload_digest
+            original.workload_digest == changed.workload_digest,
+            unchanged
         );
     }
 
@@ -9430,7 +9414,8 @@ done\n",
                 tree_dirty: false,
             },
         };
-        let mut host = test_identity_for(ExecutionClass::StrictExclusive);
+        let mut host = crate::identity::tests::sample_identity();
+        host.page_cache_mode = PageCacheMode::Unchanged;
         ShippedBinariesMetadata {
             base: Some(make(CompileAxis::Base, base_sha)),
             peak: Some(make(CompileAxis::Peak, peak_sha)),
@@ -9584,113 +9569,142 @@ done\n",
         assert!(!row.is_verified_delivery());
     }
 
-    #[test]
-    fn r1_first_party_arms_sharing_shipped_axis_binary_pass_provenance_and_cross_axis_fails() {
+    fn shipped_row(
+        product: Product,
+        arm: &str,
+        scenario: &str,
+        axis: CompileAxis,
+        digests: (u8, u8),
+    ) -> Layer3TrialRecord {
         let ws = default_workspace_root();
-        let reg = default_registry_dir(&ws);
-        let fox_comp = load_competitor_dir(&reg.join("foxhound"), &ws).expect("load foxhound");
-        let collie_comp = load_competitor_dir(&reg.join("collie"), &ws).expect("load collie");
-        let req = test_compare_request(ws, "foxhound", "raw", 1, 4749);
-        let fox_host = test_host_with_shipped_binaries(Product::Foxhound, 1, 2);
-        let collie_host = test_host_with_shipped_binaries(Product::Collie, 3, 4);
-        let (spec, exec) = test_minimal_ok_spec_and_exec();
+        let name = match product {
+            Product::Foxhound => "foxhound",
+            Product::Collie => "collie",
+        };
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join(name), &ws).unwrap();
+        let req = test_compare_request(ws, name, scenario, 1, 4749);
+        let host = test_host_with_shipped_binaries(product, digests.0, digests.1);
+        let (mut spec, mut exec) = test_minimal_ok_spec_and_exec();
+        spec.scenario = scenario.into();
+        spec.compile_axis = axis;
+        exec.lifecycle = LifecycleKind::Cold;
+        build_trial_record(
+            &req,
+            "707f6eabbf",
+            &host,
+            &comp,
+            arm,
+            scenario,
+            axis,
+            GuaranteeAxis::Matched,
+            0,
+            &format!("{arm}-{}-b0", axis.label()),
+            &spec,
+            &exec,
+            None,
+            None,
+            &InvalidationState::Valid,
+        )
+    }
 
-        let mut records = Vec::new();
-        for axis in [CompileAxis::Base, CompileAxis::Peak] {
-            for (host, comp, arm, scenario) in [
-                (&fox_host, &fox_comp, "foxhound", "raw"),
-                (&collie_host, &collie_comp, "collie", "browser"),
-                (&collie_host, &collie_comp, "collie-guard-off", "collie"),
-            ] {
-                let mut spec = spec.clone();
-                spec.scenario = scenario.to_owned();
-                spec.compile_axis = axis;
-                let mut rec = build_trial_record(
-                    &req,
-                    "707f6eabbf",
-                    host,
-                    comp,
-                    arm,
-                    scenario,
-                    axis,
-                    GuaranteeAxis::Matched,
-                    0,
-                    &format!("{arm}-{}-b0", axis.label()),
-                    &spec,
-                    &exec,
-                    None,
-                    None,
-                    &InvalidationState::Valid,
-                );
-                assert!(
-                    rec.provenance
-                        .as_ref()
-                        .expect("prov")
-                        .declared_shared_binary,
-                    "first-party shipped binary on `{arm}:{}` must declare shared binary usage",
-                    axis.label()
-                );
-                let provenance = rec.provenance.as_mut().expect("prov");
-                assert_eq!(
-                    provenance.required_guarantees,
-                    provenance.declared_guarantees
-                );
-                if scenario == "browser" {
-                    assert_eq!(
-                        provenance.expected_browser_sandbox,
-                        Some(crate::types::SandboxCondition::Full)
-                    );
-                    provenance.observed_browser_sandbox =
-                        Some(crate::types::SandboxCondition::Full);
-                }
-                records.push(rec);
-            }
-        }
-        let audit = crate::views::audit_trials_provenance(
-            &records,
-            crate::types::ExecutionClass::StrictExclusive,
-        );
-        assert!(
-            audit.claim_eligible && audit.violations.is_empty(),
-            "first-party arms sharing the shipped binary on the same compile axis must pass provenance audit: {:?}",
-            audit.violations
-        );
+    #[rstest::rstest]
+    #[case::raw_base(
+        Product::Foxhound,
+        "foxhound",
+        "raw",
+        CompileAxis::Base,
+        "no-browser-on-http",
+        None
+    )]
+    #[case::raw_peak(
+        Product::Foxhound,
+        "foxhound",
+        "raw",
+        CompileAxis::Peak,
+        "no-browser-on-http",
+        None
+    )]
+    #[case::browser_base(
+        Product::Collie,
+        "collie",
+        "browser",
+        CompileAxis::Base,
+        "executes-java-script",
+        Some(crate::types::SandboxCondition::Full)
+    )]
+    #[case::browser_peak(
+        Product::Collie,
+        "collie",
+        "browser",
+        CompileAxis::Peak,
+        "executes-java-script",
+        Some(crate::types::SandboxCondition::Full)
+    )]
+    #[case::actions_base(
+        Product::Collie,
+        "collie-guard-off",
+        "collie",
+        CompileAxis::Base,
+        "executes-java-script",
+        None
+    )]
+    #[case::actions_peak(
+        Product::Collie,
+        "collie-guard-off",
+        "collie",
+        CompileAxis::Peak,
+        "executes-java-script",
+        None
+    )]
+    fn shipped_arms_declare_the_build_guarantee_and_sandbox(
+        #[case] product: Product,
+        #[case] arm: &str,
+        #[case] scenario: &str,
+        #[case] axis: CompileAxis,
+        #[case] expected: &str,
+        #[case] sandbox: Option<crate::types::SandboxCondition>,
+    ) {
+        let row = shipped_row(product, arm, scenario, axis, (1, 2));
+        let provenance = row.provenance.unwrap();
+        assert!(provenance.declared_shared_binary);
+        assert_eq!(provenance.required_guarantees, [expected]);
+        assert_eq!(provenance.declared_guarantees, [expected]);
+        assert_eq!(provenance.expected_browser_sandbox, sandbox);
+    }
 
-        // Reusing the SAME shipped binary digest across Base and Peak must still fail closed.
-        let bad_host = test_host_with_shipped_binaries(Product::Foxhound, 5, 5);
-        let cross_records: Vec<_> = [CompileAxis::Base, CompileAxis::Peak]
+    #[test]
+    fn one_shipped_binary_can_serve_both_collie_arms_on_the_same_axis() {
+        let rows = [CompileAxis::Base, CompileAxis::Peak]
             .into_iter()
-            .map(|axis| {
-                build_trial_record(
-                    &req,
-                    "707f6eabbf",
-                    &bad_host,
-                    &fox_comp,
-                    "foxhound",
-                    "raw",
-                    axis,
-                    GuaranteeAxis::Matched,
-                    0,
-                    &format!("fox-{}-b0", axis.label()),
-                    &spec,
-                    &exec,
-                    None,
-                    None,
-                    &InvalidationState::Valid,
-                )
+            .flat_map(|axis| {
+                let mut browser = shipped_row(Product::Collie, "collie", "browser", axis, (3, 4));
+                browser
+                    .provenance
+                    .as_mut()
+                    .unwrap()
+                    .observed_browser_sandbox = Some(crate::types::SandboxCondition::Full);
+                [
+                    browser,
+                    shipped_row(Product::Collie, "collie-guard-off", "collie", axis, (3, 4)),
+                    shipped_row(Product::Foxhound, "foxhound", "raw", axis, (1, 2)),
+                ]
             })
-            .collect();
-        let cross_axis_audit = crate::views::audit_trials_provenance(
-            &cross_records,
-            crate::types::ExecutionClass::StrictExclusive,
-        );
+            .collect::<Vec<_>>();
+        let audit = crate::views::audit_trials_provenance(&rows, ExecutionClass::StrictExclusive);
+        assert!(audit.claim_eligible, "{:?}", audit.violations);
+        assert!(audit.violations.is_empty());
+    }
+
+    #[test]
+    fn sharing_a_shipped_binary_across_build_axes_blocks_a_claim() {
+        let rows = [CompileAxis::Base, CompileAxis::Peak]
+            .map(|axis| shipped_row(Product::Foxhound, "foxhound", "raw", axis, (5, 5)));
+        let audit = crate::views::audit_trials_provenance(&rows, ExecutionClass::StrictExclusive);
+        assert!(!audit.claim_eligible);
         assert!(
-            !cross_axis_audit.claim_eligible
-                && cross_axis_audit.violations.iter().any(|v| {
-                    v.kind == crate::types::ProvenanceViolationKind::UndeclaredBinaryReuse
-                }),
-            "reusing identical shipped binary across Base and Peak must fail closed even with declared_shared_binary: {:?}",
-            cross_axis_audit.violations
+            audit.violations.iter().any(|v| {
+                v.kind == crate::types::ProvenanceViolationKind::UndeclaredBinaryReuse
+            })
         );
     }
 

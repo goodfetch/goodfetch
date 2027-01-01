@@ -1381,10 +1381,14 @@ async fn a_warmed_caches_store_and_hit_flush_start_no_task() {
     .await;
 
     assert_eq!(spawns.read(Row::InterceptedSpawns), 0);
-    // A round-trip write that does not call `CacheFile::flush` orders after
-    // the queued use flush on the writer actor.
+    assert_eq!(flushed_use(&cache, &env, &request).await, at(20));
+}
+
+async fn flushed_use(cache: &ResponseCache, env: &TestEnv, request: &CacheRequest) -> SystemTime {
+    // A no-op write waits for all queued flushes. A store would itself
+    // flush pending uses and hide a missed flush.
     cache.store.write(Some(()), |_, _| Ok(())).await.unwrap();
-    let connection = Connection::open(folder(&env).join("index.sqlite")).unwrap();
+    let connection = Connection::open(folder(env).join("index.sqlite")).unwrap();
     let used_at: String = connection
         .query_row(
             "SELECT used_at FROM entries WHERE url = ?1",
@@ -1392,18 +1396,24 @@ async fn a_warmed_caches_store_and_hit_flush_start_no_task() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(
-        goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap(),
-        at(20)
-    );
+    goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap()
 }
 
-/// `uses.flushing` returns to `false` whenever `flush_uses` does not reach
-/// `CacheFile::flush` — missing index skip, `open` failure, or stopped
-/// writer — so later hits still flush `used_at`.
+async fn assert_flush_recovers(original: &ResponseCache, env: &TestEnv) {
+    // A separate writer restores the index without touching the original's pending uses.
+    let request = get("/after-failure", &[]);
+    stored(&cache(env), &request).await;
+    assert!(matches!(
+        original.lookup(&ada(), &request, at(15)).await,
+        Lookup::Fresh(_)
+    ));
+    assert_eq!(flushed_use(original, env, &request).await, at(15));
+}
+
 #[tokio::test]
 async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
-    // 1. Missing index (`kept.is_none() && !file.exists()`): skipped without creating the file.
+    // Start at the handoff from a hit to the writer, avoiding a race
+    // between reading an entry and removing its index.
     let missing_env = TestEnv::new();
     let missing_cache = cache(&missing_env);
     missing_cache.uses.lock().flushing = true;
@@ -1413,44 +1423,23 @@ async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
         .write(Some(()), |_, _| Ok(()))
         .await
         .unwrap();
-    assert!(!missing_cache.uses.lock().flushing);
     assert!(!folder(&missing_env).join("index.sqlite").exists());
+    assert_flush_recovers(&missing_cache, &missing_env).await;
 
-    // After recovery, a stored entry's hit still schedules and flushes `used_at`.
-    let request = get("/after-skip", &[]);
-    stored(&missing_cache, &request).await;
-    assert!(matches!(
-        missing_cache.lookup(&ada(), &request, at(15)).await,
-        Lookup::Fresh(_)
-    ));
-    missing_cache
-        .store
-        .write(Some(()), |_, _| Ok(()))
-        .await
-        .unwrap();
-    let connection = Connection::open(folder(&missing_env).join("index.sqlite")).unwrap();
-    let used_at: String = connection
-        .query_row(
-            "SELECT used_at FROM entries WHERE url = ?1",
-            [request.url.as_str()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap(),
-        at(15)
-    );
-
-    // 2. `open` failure (`index.sqlite` exists as a directory, so `open` fails before `flush`).
     let open_err_env = TestEnv::new();
-    std::fs::create_dir_all(folder(&open_err_env).join("index.sqlite")).unwrap();
+    let index = folder(&open_err_env).join("index.sqlite");
+    std::fs::create_dir_all(&index).unwrap();
     let open_err_cache = cache(&open_err_env);
     open_err_cache.uses.lock().flushing = true;
     open_err_cache.flush_uses();
-    let _ = open_err_cache.store.write(None, |_, _| Ok(())).await;
-    assert!(!open_err_cache.uses.lock().flushing);
+    assert!(matches!(
+        open_err_cache.store.write(None, |_, _| Ok(())).await,
+        Err(super::ResponseCacheError::Sqlite { path, .. }) if path == index
+    ));
+    std::fs::remove_dir(&index).unwrap();
+    assert_flush_recovers(&open_err_cache, &open_err_env).await;
 
-    // 3. Closed/stopped writer (`try_write` returns `false`).
+    // A stopped writer cannot persist another hit to demonstrate recovery.
     let stopped_env = TestEnv::new();
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
     let stopped_cache = ResponseCache::of(

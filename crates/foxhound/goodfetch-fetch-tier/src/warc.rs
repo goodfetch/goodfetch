@@ -717,7 +717,7 @@ mod tests {
             drop(sent);
             let recorded = only_exchange(&capture);
             assert!(recorded.truncated);
-            assert!(recorded.response_body.is_empty());
+            assert_eq!(recorded.response_body.as_slice(), b"");
             assert_wire_headers(&recorded);
         });
     }

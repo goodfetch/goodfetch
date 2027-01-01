@@ -23,7 +23,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt as _, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -44,14 +44,13 @@ use crate::profiles::{
     CONTINUATION_CANCEL_TOOL_NAME, CONTINUATION_READ_TOOL_NAME, ProfileName, ResolvedProfile,
 };
 use crate::projection::{tools_list_wire_bytes, verify_zero_inline_base64_in_json};
-use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
 use crate::test_harness::{
-    InMemoryServer, expect_tool_cancel, hello_ok_value, link_config,
-    multi_thread_runtime as test_runtime, read_tool_request_from_lines, server_options,
-    try_read_json_message as read_message,
-    try_read_tool_request_from_lines as read_next_tool_request, write_json_line as write_line,
+    DUPLEX_BUF_BYTES, InMemoryServer, expect_tool_cancel, hello_ok_value, link_config,
+    multi_thread_runtime as test_runtime, read_json_message, read_tool_request_from_lines,
+    server_options, try_read_tool_request_from_lines as read_next_tool_request,
+    write_json_line as write_line,
 };
 use crate::tests::{BROWSER_CAP, CRAWL_CAP, FULL_CAP, ToolsListCap};
 use crate::transports;
@@ -66,8 +65,14 @@ fn default_limits() -> ContinuationLimits {
     }
 }
 
-fn step_clock(initial_ms: u64) -> (Arc<Mutex<u64>>, ContinuationClock) {
-    let now = Arc::new(Mutex::new(initial_ms));
+const START_MS: u64 = 1_700_000_000_000;
+
+fn fixed_clock() -> ContinuationClock {
+    ContinuationClock::new(|| START_MS)
+}
+
+fn step_clock() -> (Arc<Mutex<u64>>, ContinuationClock) {
+    let now = Arc::new(Mutex::new(START_MS));
     let reader = Arc::clone(&now);
     let clock = ContinuationClock::new(move || *reader.lock());
     (now, clock)
@@ -87,30 +92,39 @@ fn structured(result: &CallToolResult) -> &Value {
         .expect("structuredContent present")
 }
 
-fn hello_ok(id: &RequestId, timeouts: &Value) -> Value {
-    let entries = timeouts.as_array().map_or(&[][..], Vec::as_slice);
-    hello_ok_value(
-        id,
+async fn accept_hello(
+    stream: DuplexStream,
+    timeouts: &[Value],
+) -> (
+    Lines<BufReader<ReadHalf<DuplexStream>>>,
+    WriteHalf<DuplexStream>,
+) {
+    let (read, mut write) = tokio::io::split(stream);
+    let mut lines = BufReader::new(read).lines();
+    let Message::Request(hello) = read_json_message(&mut lines).await else {
+        panic!("expected hello request");
+    };
+    assert_eq!(hello.method, "hello");
+    let reply = hello_ok_value(
+        &hello.id,
         Product::Collie,
         "01continuationtestengine00",
         Some(16),
-        entries,
-    )
+        timeouts,
+    );
+    write_line(&mut write, &reply).await;
+    (lines, write)
 }
 
-async fn start_in_memory_continuation<Fut>(
-    profile: ResolvedProfile,
-    continuation: Option<ContinuationConfig>,
-    engine_fn: impl FnOnce(DuplexStream) -> Fut,
-) -> InMemoryServer<()>
-where
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    let options = ServerOptions {
-        continuation,
+fn continuation_options(profile: ProfileName, clock: ContinuationClock) -> ServerOptions {
+    let profile = ResolvedProfile::for_product(Product::Collie, profile).with_continuation();
+    ServerOptions {
+        continuation: Some(ContinuationConfig {
+            limits: default_limits(),
+            clock,
+        }),
         ..server_options(Product::Collie, profile)
-    };
-    InMemoryServer::start((), options, None, engine_fn).await
+    }
 }
 
 #[test]
@@ -150,25 +164,26 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
         let engine_calls_bg = Arc::clone(&engine_calls);
 
         let profile = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
-        let session = start_in_memory_continuation(profile, None, move |engine_io| async move {
-            let (r, mut w) = tokio::io::split(engine_io);
-            let mut lines = BufReader::new(r).lines();
-            if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
-            }
-            while let Some(req) = read_next_tool_request(&mut lines).await {
-                engine_calls_bg.fetch_add(1, Ordering::SeqCst);
-                write_line(
-                    &mut w,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req.id,
-                        "result": { "url": "https://ordinary.test", "status": 200 }
-                    }),
-                )
-                .await;
-            }
-        })
+        let session = InMemoryServer::start(
+            (),
+            server_options(Product::Collie, profile),
+            None,
+            move |engine_io| async move {
+                let (mut lines, mut w) = accept_hello(engine_io, &[]).await;
+                while let Some(req) = read_next_tool_request(&mut lines).await {
+                    engine_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    write_line(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "result": { "url": "https://ordinary.test", "status": 200 }
+                        }),
+                    )
+                    .await;
+                }
+            },
+        )
         .await;
         let client = &session.client;
 
@@ -297,32 +312,15 @@ fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
     rt.block_on(async {
         let seen_params = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen_bg = Arc::clone(&seen_params);
-        let (_, clock) = step_clock(1_700_000_000_000);
-        let config = ContinuationConfig {
-            limits: default_limits(),
-            clock,
-        };
-        let profile =
-            ResolvedProfile::for_product(Product::Collie, ProfileName::Browser).with_continuation();
-
-        let session =
-            start_in_memory_continuation(profile, Some(config), move |engine_io| async move {
-                let (r, mut w) = tokio::io::split(engine_io);
-                let mut lines = BufReader::new(r).lines();
-                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                    write_line(
-                        &mut w,
-                        &hello_ok(
-                            &hello.id,
-                            &json!([{
-                                "key": "timeout.navigation",
-                                "value": 15000,
-                                "layer": "default"
-                            }]),
-                        ),
-                    )
-                    .await;
-                }
+        let session = InMemoryServer::start(
+            (),
+            continuation_options(ProfileName::Browser, fixed_clock()),
+            None,
+            move |engine_io| async move {
+                let navigation = json!({
+                         "key": "timeout.navigation", "value": 15000, "layer": "default"
+                });
+                let (mut lines, mut w) = accept_hello(engine_io, &[navigation]).await;
                 while let Some(req) = read_next_tool_request(&mut lines).await {
                     seen_bg
                         .lock()
@@ -337,8 +335,9 @@ fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
                     )
                     .await;
                 }
-            })
-            .await;
+            },
+        )
+        .await;
         let client = &session.client;
 
         let info = client.peer_info().expect("server info");
@@ -405,7 +404,7 @@ fn assert_admit_reason(
 /// Covers: `error:continuation_unsupported`, `setting:mcp.continuation.retention_ms`, `setting:mcp.continuation.max_concurrent_calls`, `setting:mcp.continuation.max_retained_bytes`, `setting:mcp.continuation.max_read_bytes`, `setting:mcp.continuation.max_wait_ms`
 #[test]
 fn admission_refuses_unconfigured_limits_run_ids_ineligible_and_unbounded_before_engine() {
-    let (_, clock) = step_clock(1_700_000_000_000);
+    let clock = fixed_clock();
 
     // 1. Every unset limit fails closed with `unconfigured_limits` (D1: zero invented numeric defaults).
     let missing_configs = [
@@ -696,14 +695,6 @@ fn admission_refuses_unconfigured_limits_run_ids_ineligible_and_unbounded_before
 fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inline_base64() {
     let rt = test_runtime();
     rt.block_on(async {
-        let (_, clock) = step_clock(1_700_000_000_000);
-        let config = ContinuationConfig {
-            limits: default_limits(),
-            clock,
-        };
-        let profile =
-            ResolvedProfile::for_product(Product::Collie, ProfileName::Full).with_continuation();
-
         let goto_invocations = Arc::new(AtomicUsize::new(0));
         let goto_invocations_bg = Arc::clone(&goto_invocations);
         let release_goto = CancellationToken::new();
@@ -711,13 +702,12 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
         let release_shot = CancellationToken::new();
         let release_shot_bg = release_shot.clone();
 
-        let session =
-            start_in_memory_continuation(profile, Some(config), move |engine_io| async move {
-                let (r, mut w) = tokio::io::split(engine_io);
-                let mut lines = BufReader::new(r).lines();
-                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                    write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
-                }
+        let session = InMemoryServer::start(
+            (),
+            continuation_options(ProfileName::Full, fixed_clock()),
+            None,
+            move |engine_io| async move {
+                let (mut lines, mut w) = accept_hello(engine_io, &[]).await;
                 while let Some(req) = read_next_tool_request(&mut lines).await {
                     let req_num = match &req.id {
                         RequestId::Number(n) => *n,
@@ -781,8 +771,9 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
                         .await;
                     }
                 }
-            })
-            .await;
+            },
+        )
+        .await;
         let client = &session.client;
 
         // 1. Delayed page_goto returns bounded partial progress-only page when wait_ms elapses.
@@ -959,7 +950,7 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
 fn capacity_caps_refuse_and_truncation_preserves_late_failure_and_panic() {
     let rt = test_runtime();
     rt.block_on(async {
-        let (_, clock) = step_clock(1_700_000_000_000);
+        let clock = fixed_clock();
         let tiny_limits = ContinuationLimits {
             retention_ms: Some(60_000),
             max_concurrent_calls: Some(1),
@@ -1123,7 +1114,7 @@ fn admit_stdio_page_goto(store: &ContinuationStore) -> crate::continuation::Admi
 fn expiry_evicts_without_extension_and_read_cancel_preserves_running_call() {
     let rt = test_runtime();
     rt.block_on(async {
-        let (now_ms, clock) = step_clock(1_700_000_000_000);
+        let (now_ms, clock) = step_clock();
         let store = Arc::new(ContinuationStore::new(ContinuationConfig {
             limits: ContinuationLimits {
                 retention_ms: Some(10_000),
@@ -1198,7 +1189,7 @@ fn expiry_evicts_without_extension_and_read_cancel_preserves_running_call() {
 
         // 2. Crossing fixed `expires_at` evicts entry: owner gets `continuation_expired`,
         // while a different caller still gets `continuation_not_found`.
-        *now_ms.lock() = 1_700_000_010_000;
+        *now_ms.lock() = START_MS + 10_000;
         let expired_err = store
             .read(
                 &CallerIdentity::Stdio,
@@ -1245,21 +1236,12 @@ fn expiry_evicts_without_extension_and_read_cancel_preserves_running_call() {
 fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lost() {
     let rt = test_runtime();
     rt.block_on(async {
-        let (_, clock) = step_clock(1_700_000_000_000);
-        let config = ContinuationConfig {
-            limits: default_limits(),
-            clock,
-        };
-        let profile =
-            ResolvedProfile::for_product(Product::Collie, ProfileName::Browser).with_continuation();
-
-        let session =
-            start_in_memory_continuation(profile, Some(config), move |engine_io| async move {
-                let (r, mut w) = tokio::io::split(engine_io);
-                let mut lines = BufReader::new(r).lines();
-                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                    write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
-                }
+        let session = InMemoryServer::start(
+            (),
+            continuation_options(ProfileName::Browser, fixed_clock()),
+            None,
+            move |engine_io| async move {
+                let (mut lines, mut w) = accept_hello(engine_io, &[]).await;
 
                 let first = read_tool_request_from_lines(&mut lines).await;
                 expect_tool_cancel(&mut lines, &first.id).await;
@@ -1290,8 +1272,9 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
                 assert_eq!(third.method, "page.goto");
                 drop(w);
                 drop(lines);
-            })
-            .await;
+            },
+        )
+        .await;
         let client = &session.client;
 
         let init1 = client
@@ -1391,10 +1374,9 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
         assert_eq!(page3["cancellation"]["uncertain_effect"], true);
 
         // An unconfirmed cancellation leaves the Effect outcome uncertain.
-        let (_, clock2) = step_clock(1_700_000_000_000);
         let store = ContinuationStore::new(ContinuationConfig {
             limits: default_limits(),
-            clock: clock2,
+            clock: fixed_clock(),
         });
         let admitted = admit_stdio_page_goto(&store);
         let unconfirmed = store
@@ -1531,13 +1513,9 @@ impl EngineConnector for DelayedHttpConnector {
         let release = self.release.clone();
         let engine_calls = Arc::clone(&self.engine_calls);
         Box::pin(async move {
-            let (mcp_side, engine_side) = tokio::io::duplex(64 * 1024);
+            let (mcp_side, engine_side) = tokio::io::duplex(DUPLEX_BUF_BYTES);
             tasks.spawn(async move {
-                let (r, mut w) = tokio::io::split(engine_side);
-                let mut lines = BufReader::new(r).lines();
-                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                    write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
-                }
+                let (mut lines, mut w) = accept_hello(engine_side, &[]).await;
                 let mut pending_replies = Vec::<(RequestId, Value)>::new();
                 while let Some(req) = read_next_tool_request(&mut lines).await {
                     engine_calls.fetch_add(1, Ordering::SeqCst);
@@ -1662,13 +1640,6 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
     rt.block_on(async {
         let tasks = TaskTracker::new();
         let cancellation = CancellationToken::new();
-        let (_, clock) = step_clock(1_700_000_000_000);
-        let cont_cfg = ContinuationConfig {
-            limits: default_limits(),
-            clock,
-        };
-        let profile =
-            ResolvedProfile::for_product(Product::Collie, ProfileName::Browser).with_continuation();
 
         // --- Part 1: Loopback LaunchToken HTTP (2 stateful sessions + stateless refusal) ---
         let launch_token = "loopback-continuation-test-token".to_owned();
@@ -1687,13 +1658,7 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
                 refusals: None,
                 cancellation: cancellation.clone(),
             },
-            ServerOptions {
-                product: Product::Collie,
-                version: "0.1.0".to_owned(),
-                profile: profile.clone(),
-                resources: ResourceStore::default(),
-                continuation: Some(cont_cfg.clone()),
-            },
+            continuation_options(ProfileName::Browser, fixed_clock()),
             launch_connector,
         )
         .await
@@ -1841,13 +1806,7 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
                 refusals: None,
                 cancellation: cancellation.clone(),
             },
-            ServerOptions {
-                product: Product::Collie,
-                version: "0.1.0".to_owned(),
-                profile,
-                resources: ResourceStore::default(),
-                continuation: Some(cont_cfg),
-            },
+            continuation_options(ProfileName::Browser, fixed_clock()),
             oauth_connector,
         )
         .await
@@ -2048,7 +2007,7 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
 fn screenshot_retention_bound_and_read_byte_caps_enforced_with_explicit_truncation() {
     let rt = test_runtime();
     rt.block_on(async {
-        let (_, clock) = step_clock(1_700_000_000_000);
+        let clock = fixed_clock();
 
         // 1. Oversized screenshot (> max_retained_bytes) drops extracted_screenshot,
         // sets truncated=true, and keeps total_retained_bytes <= max_retained_bytes (B1).
@@ -2409,15 +2368,15 @@ fn screenshot_retention_bound_and_read_byte_caps_enforced_with_explicit_truncati
             clock,
         };
         let profile = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
-        let session = start_in_memory_continuation(
-            profile,
-            Some(unconfigured),
+        let session = InMemoryServer::start(
+            (),
+            ServerOptions {
+                continuation: Some(unconfigured),
+                ..server_options(Product::Collie, profile)
+            },
+            None,
             move |engine_io| async move {
-                let (r, mut w) = tokio::io::split(engine_io);
-                let mut lines = BufReader::new(r).lines();
-                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                    write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
-                }
+                let (mut lines, _writer) = accept_hello(engine_io, &[]).await;
                 while read_next_tool_request(&mut lines).await.is_some() {}
             },
         )
@@ -2461,7 +2420,7 @@ impl EngineConnector for ReconnectContinuationConnector {
         let connects = Arc::clone(&self.connects);
         let calls_per_connect = Arc::clone(&self.calls_per_connect);
         Box::pin(async move {
-            let conn_idx = connects.fetch_add(1, Ordering::SeqCst);
+            connects.fetch_add(1, Ordering::SeqCst);
             if let ReconnectStep::Fail(err) = step {
                 return Err(err);
             }
@@ -2471,14 +2430,9 @@ impl EngineConnector for ReconnectContinuationConnector {
                 calls.push(Vec::new());
                 slot
             };
-            let _ = conn_idx;
-            let (mcp_side, engine_side) = tokio::io::duplex(64 * 1024);
+            let (mcp_side, engine_side) = tokio::io::duplex(DUPLEX_BUF_BYTES);
             tasks.spawn(async move {
-                let (r, mut w) = tokio::io::split(engine_side);
-                let mut lines = BufReader::new(r).lines();
-                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                    write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
-                }
+                let (mut lines, mut w) = accept_hello(engine_side, &[]).await;
                 match step {
                     ReconnectStep::DropOnFirstCall { drop_gate } => {
                         if let Some(req) = read_next_tool_request(&mut lines).await {
@@ -2557,11 +2511,9 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
     let rt = test_runtime();
     rt.block_on(async {
         let tasks = TaskTracker::new();
-        let profile =
-            ResolvedProfile::for_product(Product::Collie, ProfileName::Browser).with_continuation();
 
         // --- 1. Stdio (McpServer::with_connector) ---
-        let (stdio_now, stdio_clock) = step_clock(1_700_000_000_000);
+        let (stdio_now, stdio_clock) = step_clock();
         let stdio_drop = CancellationToken::new();
         let stdio_connects = Arc::new(AtomicUsize::new(0));
         let stdio_calls = Arc::new(Mutex::new(Vec::new()));
@@ -2577,19 +2529,10 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
             calls_per_connect: Arc::clone(&stdio_calls),
         });
         let stdio_server = McpServer::with_connector(
-            ServerOptions {
-                product: Product::Collie,
-                version: "0.1.0".to_owned(),
-                profile: profile.clone(),
-                resources: ResourceStore::default(),
-                continuation: Some(ContinuationConfig {
-                    limits: default_limits(),
-                    clock: stdio_clock,
-                }),
-            },
+            continuation_options(ProfileName::Browser, stdio_clock),
             stdio_connector,
         );
-        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let (c_io, s_io) = tokio::io::duplex(DUPLEX_BUF_BYTES);
         let (sr, sw) = tokio::io::split(s_io);
         tasks.spawn(async move {
             let _ = transports::serve_io(stdio_server, sr, sw).await;
@@ -2669,7 +2612,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
         );
 
         // Advancing step clock past original 60_000 ms retention expires the lost entry (no extension).
-        *stdio_now.lock() = 1_700_000_060_001;
+        *stdio_now.lock() = START_MS + 60_001;
         let expired = stdio_client
             .call_tool(
                 CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME)
@@ -2683,7 +2626,6 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
 
         // --- 2. Stateful Streamable HTTP ---
         let cancellation = CancellationToken::new();
-        let (_, http_clock) = step_clock(1_700_000_000_000);
         let http_drop = CancellationToken::new();
         let http_connects = Arc::new(AtomicUsize::new(0));
         let http_calls = Arc::new(Mutex::new(Vec::new()));
@@ -2696,16 +2638,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
                 refusals: None,
                 cancellation: cancellation.clone(),
             },
-            ServerOptions {
-                product: Product::Collie,
-                version: "0.1.0".to_owned(),
-                profile: profile.clone(),
-                resources: ResourceStore::default(),
-                continuation: Some(ContinuationConfig {
-                    limits: default_limits(),
-                    clock: http_clock.clone(),
-                }),
-            },
+            continuation_options(ProfileName::Browser, fixed_clock()),
             SharedEngineConnector::new(ReconnectContinuationConnector {
                 tasks: tasks.clone(),
                 steps: Mutex::new(std::collections::VecDeque::from([
@@ -2826,16 +2759,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
                 refusals: None,
                 cancellation: cancellation.clone(),
             },
-            ServerOptions {
-                product: Product::Collie,
-                version: "0.1.0".to_owned(),
-                profile,
-                resources: ResourceStore::default(),
-                continuation: Some(ContinuationConfig {
-                    limits: default_limits(),
-                    clock: http_clock,
-                }),
-            },
+            continuation_options(ProfileName::Browser, fixed_clock()),
             SharedEngineConnector::new(ReconnectContinuationConnector {
                 tasks: tasks.clone(),
                 steps: Mutex::new(std::collections::VecDeque::from([

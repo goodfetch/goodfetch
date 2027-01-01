@@ -179,7 +179,10 @@ fn check_digit(digits: &str) -> u32 {
 /// The page at `path`, as its `Content-Type` and body; `None` when the
 /// family has no such page.
 pub(crate) fn page(seed: u64, path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let html = |page: String| ("text/html; charset=utf-8", page.into_bytes());
+    if let Some(written) = path.strip_prefix("/api/products/") {
+        let page = canonical_number(written)?;
+        return api_page(seed, page).map(|body| ("application/json", body.into_bytes()));
+    }
     let page = match path {
         "/products" => index("Products", "/products", METADATA),
         "/shop" => shop(),
@@ -187,52 +190,42 @@ pub(crate) fn page(seed: u64, path: &str) -> Option<(&'static str, Vec<u8>)> {
         "/variants" => index("Variants", "/variants", VARIANTS),
         "/huge" => huge(seed),
         reference_pages::CHANGING => reference_pages::CHANGING_PAGE.to_owned(),
-        value_pages::PATH => value_pages::page(path)?,
-        _ => match collection(path) {
-            Some(pages) => pages.page(path)?,
-            None => return routed(seed, path),
-        },
+        value_pages::PATH => value_pages::PAGE.to_owned(),
+        _ => COLLECTIONS
+            .into_iter()
+            .find_map(|pages| pages.page(path))
+            .or_else(|| product_page(seed, path))?,
     };
-    Some(html(page))
+    Some(("text/html; charset=utf-8", page.into_bytes()))
 }
 
 /// Where the page at `path` moves, a path on the same host the family
 /// answers `302 Found` with; `None` for a page that does not move.
 pub(crate) fn moved(path: &str) -> Option<String> {
-    collection(path)?.moved(path)
+    COLLECTIONS.into_iter().find_map(|pages| pages.moved(path))
 }
 
-fn collection(path: &str) -> Option<&'static Collection> {
-    COLLECTIONS
-        .into_iter()
-        .find(|pages| path.starts_with(pages.index))
-}
-
-fn routed(seed: u64, path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let html = |page: String| ("text/html; charset=utf-8", page.into_bytes());
+fn product_page(seed: u64, path: &str) -> Option<String> {
     if let Some(id) = path.strip_prefix("/products/") {
         return PRODUCT_ID
             .parse(id, METADATA)
-            .map(|number| html(metadata_page(seed, number)));
-    }
-    if let Some(written) = path.strip_prefix("/api/products/") {
-        let page = canonical_number(written)?;
-        return api_page(seed, page).map(|body| ("application/json", body.into_bytes()));
+            .map(|number| metadata_page(seed, number));
     }
     if let Some(id) = path.strip_prefix("/churn/") {
         return PRODUCT_ID
             .parse(id, CHURN)
-            .map(|number| html(churn_page(seed, number)));
+            .map(|number| churn_page(seed, number));
     }
     if let Some(id) = path.strip_prefix("/variants/") {
         return PRODUCT_ID
             .parse(id, VARIANTS)
-            .map(|number| html(variant_page(seed, number)));
+            .map(|number| variant_page(seed, number));
     }
     let (region, rest) = path.strip_prefix('/')?.split_once('/')?;
     let region = REGIONS.iter().find(|candidate| candidate.id == region)?;
     let id = rest.strip_prefix("products/")?;
-    (PRODUCT_ID.parse(id, REGIONAL..=REGIONAL).is_some()).then(|| html(regional_page(seed, region)))
+    PRODUCT_ID.parse(id, REGIONAL..=REGIONAL)?;
+    Some(regional_page(seed, region))
 }
 
 fn head(lang: &str, title: &str, extra: &str) -> String {

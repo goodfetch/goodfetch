@@ -17,6 +17,8 @@
 //!    `polite`, zero browser launches on HTTP-only scenarios, extraction accuracy),
 //! 4. Zero surviving child processes (`surviving_children == 0`) on exit.
 
+mod warm;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -751,7 +753,7 @@ impl ValidationSite<'_> {
             .tracks_policy_origins(lifecycle)
             .then(PoliteSession::default);
         let clock = goodfetch_engine::clock::Clock::system();
-        let result = check_warm_jobs(arm.name, scenario, |attempt| {
+        let result = warm::check_jobs(arm.name, scenario, |attempt| {
             self.pg.reset_observations()?;
             let began = clock.now().into_std();
             let (exec, pod) =
@@ -783,66 +785,6 @@ impl ValidationSite<'_> {
         }
         result
     }
-}
-
-fn check_warm_jobs(
-    arm: &str,
-    scenario: &str,
-    mut run: impl FnMut(&str) -> Result<ValidateScenarioReport, MicroError>,
-) -> Result<ValidateScenarioReport, MicroError> {
-    let mut report = run(&format!("validate-{scenario}-warm-1"))?;
-    // Access checks have their own task budget. Workload validation must
-    // also verify the next job in the same process, after a site reset.
-    if scenario == "w8-antibot" || report.jobs_checked == 0 {
-        return Ok(report);
-    }
-    let next = run(&format!("validate-{scenario}-warm-2"))?;
-    report.jobs_checked += next.jobs_checked;
-    report.jobs.extend(next.jobs);
-    report.adapter_pages = report.adapter_pages.min(next.adapter_pages);
-    report.observed_pages = report.observed_pages.min(next.observed_pages);
-    report.surviving_children = report
-        .surviving_children
-        .saturating_add(next.surviving_children);
-    report.oracle_ok &= next.oracle_ok;
-    report.guarantees_ok &= next.guarantees_ok;
-    report.functional_smoke_ok &= next.functional_smoke_ok;
-    for reason in next.comparison_ineligible {
-        if !report.comparison_ineligible.contains(&reason) {
-            report.comparison_ineligible.push(reason);
-        }
-    }
-    report.same_work_ok &= next.same_work_ok;
-    report.passed &= next.passed;
-    report.violations.extend(
-        next.violations
-            .into_iter()
-            .map(|message| format!("job 2: {message}")),
-    );
-    if !matches!(scenario, "browser" | "rendered") {
-        return Ok(report);
-    }
-    let violations = if let [first, second] = report.jobs.as_slice()
-        && let (Some(a), Some(b)) = (&first.rendered_lifetime, &second.rendered_lifetime)
-    {
-        use crate::witness::rendered::{expected_lifetime_condition, verify_lifecycle_sequence};
-        verify_lifecycle_sequence(
-            LifecycleKind::Warm,
-            &[a, b],
-            expected_lifetime_condition(arm, LifecycleKind::Warm),
-        )
-        .violations
-    } else {
-        vec!["could not verify both warm browser jobs".to_owned()]
-    };
-    if !violations.is_empty() {
-        report.guarantees_ok = false;
-        report.same_work_ok = false;
-        report.functional_smoke_ok = false;
-        report.passed = false;
-        report.violations.extend(violations);
-    }
-    Ok(report)
 }
 
 pub(crate) fn uses_chrome(
@@ -2801,13 +2743,8 @@ mod tests {
         );
         let mut exec = dummy_http_exec(1, realistic_items(1));
         exec.lifecycle = LifecycleKind::Warm;
-        let result = check_warm_jobs("scrapy", "raw", |attempt| {
-            let observations = if attempt.ends_with("-1") {
-                serde_json::json!({"requests": [obs_req("realistic.localhost", "/sites/1/1", 200)]})
-            } else {
-                serde_json::json!({"requests": []})
-            };
-            Ok(evaluate_smoke_trial_with_answers(
+        let evaluate = |observations: Value| {
+            evaluate_smoke_trial_with_answers(
                 "scrapy",
                 "raw",
                 &cap_with(vec![]),
@@ -2815,13 +2752,35 @@ mod tests {
                 &exec,
                 &observations,
                 None,
-            ))
+            )
+        };
+        let first = evaluate(serde_json::json!({
+            "requests": [obs_req("realistic.localhost", "/sites/1/1", 200)]
+        }));
+        let second = evaluate(serde_json::json!({"requests": []}));
+        assert!(first.passed && first.oracle_ok, "{first:#?}");
+        assert!(!second.passed && !second.oracle_ok);
+        let mut reports = [first, second].into_iter();
+        let mut dispatched = Vec::new();
+
+        let result = warm::check_jobs("scrapy", "raw", |attempt| {
+            dispatched.push(attempt.to_owned());
+            Ok(reports.next().expect("two dispatches"))
         })
         .unwrap();
+
+        assert_eq!(dispatched, ["validate-raw-warm-1", "validate-raw-warm-2"]);
         assert_eq!(result.jobs_checked, 2);
-        assert!(!result.passed && !result.oracle_ok);
-        assert_ne!(result.violations, Vec::<String>::new());
-        assert!(result.violations.iter().all(|v| v.starts_with("job 2: ")));
+        let [first, second] = result.jobs.as_slice() else {
+            panic!("expected both warm jobs in order");
+        };
+        assert_eq!(first.adapter_reported_pages, Some(1));
+        assert_eq!(second.adapter_reported_pages, Some(1));
+        assert_eq!((first.observed_pages, second.observed_pages), (1, 0));
+        assert_eq!((result.adapter_pages, result.observed_pages), (1, 0));
+        assert!(!result.passed && !result.oracle_ok && !result.same_work_ok);
+        assert!(!result.functional_smoke_ok && !result.guarantees_ok);
+        assert!(!result.violations.is_empty());
     }
 
     fn raw_observations_with_robots(extra: &[Value]) -> Value {

@@ -620,6 +620,7 @@ mod tests {
 
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
+    use goodfetch_protocol::engine::EngineInfo;
     use goodfetch_protocol::jsonrpc::TraceContext;
     use goodfetch_rpc_client::deadline::{self, Deadline};
     use serde_json::{Map, json};
@@ -627,7 +628,7 @@ mod tests {
     use super::*;
     use crate::engine::admission::{CallMeta, EngineLinkBounds, validate_bounds};
     use crate::engine::sequence::SequenceSpec;
-    use crate::test_harness::{FakeEngine, link_config, paused_runtime};
+    use crate::test_harness::{FakeEngine, PRODUCT_VERSION, link_config, paused_runtime};
 
     async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, FakeEngine) {
         start_actor_with_cap(tasks, 4, Vec::new()).await
@@ -889,14 +890,24 @@ mod tests {
         };
         assert_eq!(request.id, RequestId::Number(id));
         assert_eq!(request.method, "engine.info");
+        assert_eq!(request.params, Some(json!({})));
     }
 
     async fn complete_info(engine: &mut FakeEngine, (id, reply): PendingInfo) {
-        let result = json!({"instance": format!("engine-{id}")});
         engine
-            .reply_ok(&RequestId::Number(id), result.clone())
+            .reply_ok(
+                &RequestId::Number(id),
+                json!({
+                    "product": "foxhound",
+                    "product_version": PRODUCT_VERSION,
+                    "protocol_version": "0.1",
+                    "product_major": 0,
+                }),
+            )
             .await;
-        assert_eq!(reply.await.unwrap().unwrap().into_value().unwrap(), result);
+        let result = reply.await.unwrap().unwrap().into_value().unwrap();
+        let info: EngineInfo = serde_json::from_value(result).unwrap();
+        assert_eq!(info.product, Product::Foxhound);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::transports;
 
-const PRODUCT_VERSION: &str = "0.1.0";
+pub(crate) const PRODUCT_VERSION: &str = "0.1.0";
 
 pub(crate) fn server_options(product: Product, profile: ResolvedProfile) -> ServerOptions {
     ServerOptions {

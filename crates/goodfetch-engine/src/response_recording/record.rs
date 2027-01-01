@@ -81,8 +81,9 @@ impl SanitizedExchange {
         let (method, url, request_headers, request_body) =
             request.into_sanitized(masks, is_credential_header);
 
-        let (raw_headers, raw_body) = maybe_decode(head.headers, body, truncated);
-        let response_headers = raw_headers
+        let (head, raw_body) = maybe_decode(head, body, truncated);
+        let response_headers = head
+            .headers
             .into_iter()
             .filter(|(name, _)| !is_credential_header(name))
             .map(|(name, value)| {
@@ -136,25 +137,11 @@ pub(crate) fn mask_set_cookie(value: &str, masks: &Masks) -> String {
 
 /// Decodes a whole content-encoded response body before masking so Secret
 /// canaries inside gzip/deflate/brotli payloads are masked too.
-fn maybe_decode(
-    headers: Vec<(String, String)>,
-    body: Bytes,
-    truncated: bool,
-) -> (Vec<(String, String)>, Bytes) {
-    if truncated {
-        return (headers, body);
+fn maybe_decode(head: ResponseHead, body: Bytes, truncated: bool) -> (ResponseHead, Bytes) {
+    if !truncated && let Some(decoded) = Decoding::decode_body_from_headers(&head.headers, &body) {
+        return (head.for_decoded_body(), Bytes::from(decoded));
     }
-    let Some(decoded) = Decoding::decode_body_from_headers(&headers, &body) else {
-        return (headers, body);
-    };
-    let stripped = headers
-        .into_iter()
-        .filter(|(name, _)| {
-            !name.eq_ignore_ascii_case("content-encoding")
-                && !name.eq_ignore_ascii_case("content-length")
-        })
-        .collect();
-    (stripped, Bytes::from(decoded))
+    (head, body)
 }
 
 #[derive(Debug, Default)]

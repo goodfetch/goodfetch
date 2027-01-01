@@ -2472,7 +2472,7 @@ fn descriptive_cells_stay_visible_without_changing_claims_or_coverage() {
     let root = tmp.path().join("repo");
     let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
     write_announced_spider_and_crawlee(&root);
-    let (report, mut trials) = build_synthetic_run(
+    let (mut report, mut trials) = build_synthetic_run(
         &run,
         VERSION_COMMIT,
         12,
@@ -2493,6 +2493,7 @@ fn descriptive_cells_stay_visible_without_changing_claims_or_coverage() {
     extra.action_witness =
         Some(goodfetch_bench::witness::action::evaluate_action_witness_file(&fixture).unwrap());
     trials.push(extra);
+    report.total_trial_records = trials.len();
     write_campaign(&run, &report, &trials);
     let mut req = PublishRequest::new(run, root);
     req.version = Some("0.2.0".to_owned());
@@ -3580,7 +3581,7 @@ fn publishes_redo_counts_and_typed_invalidation_reasons() {
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
     let git = setup_repo_competitors(&repo_root, FakeGitInspector::standard(), VERSION_COMMIT);
-    let (_, mut merged) = build_synthetic_run(
+    let (mut report, mut merged) = build_synthetic_run(
         &run_dir,
         VERSION_COMMIT,
         5,
@@ -3664,11 +3665,8 @@ fn publishes_redo_counts_and_typed_invalidation_reasons() {
             .expect("apply interleaved redo");
     }
 
-    std::fs::write(
-        run_dir.join("trials.ndjson"),
-        serialize_ndjson(&merged).expect("serialize merged trials"),
-    )
-    .expect("write merged trials.ndjson");
+    report.total_trial_records = merged.len();
+    write_campaign(&run_dir, &report, &merged);
 
     let mut req = PublishRequest::new(run_dir, repo_root);
     req.version = Some("0.2.0".to_owned());

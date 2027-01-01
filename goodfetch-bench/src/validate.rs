@@ -745,7 +745,8 @@ impl ValidationSite<'_> {
             Ok(session) => session,
             Err(err) => return Ok(arm.failure(scenario, lifecycle, err.to_string())),
         };
-        let mut cache = (scenario == "polite" && self.req.guarantee_axis == GuaranteeAxis::Default)
+        let mut cache = spec
+            .tracks_policy_origins(lifecycle)
             .then(PoliteSession::default);
         let clock = goodfetch_engine::clock::Clock::system();
         let result = check_warm_jobs(arm.name, scenario, |attempt| {
@@ -2754,6 +2755,11 @@ mod tests {
         assert_eq!(report.passed, authorized, "{report:#?}");
         let traffic = report.jobs[0].traffic.as_ref().unwrap();
         assert_eq!(traffic.prior_policy_origins.len(), usize::from(authorized));
+        let json = serde_json::to_value(traffic).unwrap();
+        assert_eq!(
+            json.get("prior_robots_lookups"),
+            json.get("prior_policy_origins")
+        );
         assert_eq!(
             traffic.prior_policy_origins.contains("polite-1.localhost"),
             authorized

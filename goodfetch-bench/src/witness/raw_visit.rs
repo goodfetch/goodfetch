@@ -1191,40 +1191,51 @@ pub fn evaluate_raw_visit_trial(input: &RawVisitTrialInput<'_>) -> RawVisitTrial
 /// Expiry starts at the beginning of the attempt which fetched the policy.
 #[derive(Default)]
 pub(crate) struct PoliteSession {
-    observed: BTreeMap<String, Instant>,
+    observed: BTreeMap<String, PolicyLookup>,
+}
+
+struct PolicyLookup {
+    began: Instant,
+    received: bool,
 }
 
 impl PoliteSession {
     pub(crate) fn learn(&mut self, observations: &Value, began: Instant) {
         if let Ok(received) = ReceivedRequests::read(observations) {
-            for req in received.every() {
-                if req.target == "/robots.txt"
-                    && req.method == "GET"
+            for req in received.every().filter(|req| req.target == "/robots.txt") {
+                let received = req.method == "GET"
                     && req.status == Some(200)
-                    && req.timing.answered_microseconds.is_some()
-                {
-                    self.observed.insert(normalize_host(&req.host), began);
-                }
+                    && req.timing.answered_microseconds.is_some();
+                self.observed
+                    .insert(normalize_host(&req.host), PolicyLookup { began, received });
             }
         } else if observations["mode"] == OBSERVATIONS_MODE_BENCHMARK_COUNTERS
             && let Some(hosts) = observations["hosts"].as_object()
         {
             for (host, snap) in hosts {
-                if snap["robots_200_gets"] == 1 && snap["robots_requests"] == 1 {
-                    self.observed.insert(host.clone(), began);
+                if snap["robots_requests"].as_u64().is_some_and(|n| n > 0) {
+                    let received = snap["robots_200_gets"] == 1 && snap["robots_requests"] == 1;
+                    self.observed
+                        .insert(host.clone(), PolicyLookup { began, received });
                 }
             }
         }
     }
 
-    pub(crate) fn fresh_origins(&self, began: Instant) -> BTreeSet<String> {
+    pub(crate) fn fresh_lookups(&self, began: Instant) -> impl Iterator<Item = (&String, bool)> {
         self.observed
             .iter()
-            .filter(|(_, observed)| {
+            .filter(move |(_, lookup)| {
                 began
-                    .checked_duration_since(**observed)
+                    .checked_duration_since(lookup.began)
                     .is_some_and(|age| age < Duration::from_hours(24))
             })
+            .map(|(host, lookup)| (host, lookup.received))
+    }
+
+    pub(crate) fn fresh_origins(&self, began: Instant) -> BTreeSet<String> {
+        self.fresh_lookups(began)
+            .filter(|(_, received)| *received)
             .map(|(host, _)| host.clone())
             .collect()
     }

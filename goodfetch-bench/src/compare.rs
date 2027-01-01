@@ -1511,9 +1511,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         let cell_records_start = new_records.len();
         // Policy history never crosses a Proving ground, workload, build,
         // allocator, or process. Matched trials start with empty caches.
-        let allow_policy_reuse = scenario == "polite"
-            && guarantee == GuaranteeAxis::Default
-            && req.lifecycle == LifecycleKind::Warm;
         let mut policies = BTreeMap::<String, crate::witness::raw_visit::PoliteSession>::new();
         let mut verified_warmups = BTreeMap::<String, u32>::new();
         if req.lifecycle == LifecycleKind::Warm && req.warmup_iterations > 0 {
@@ -1567,7 +1564,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         && discarded.output.as_ref().is_some_and(|o| o.ok)
                     {
                         *verified_warmups.entry(key.clone()).or_default() += 1;
-                        if allow_policy_reuse {
+                        if row.spec.tracks_policy_origins(req.lifecycle) {
                             policies.entry(key).or_default().learn(&observations, began);
                         }
                     }
@@ -1703,7 +1700,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         provenance.descriptive_reason = Some(reason.clone());
                     }
                 }
-                if allow_policy_reuse
+                if spec.tracks_policy_origins(req.lifecycle)
                     && record.same_work_ok
                     && record.oracle_ok
                     && let Some(obs) = &obs

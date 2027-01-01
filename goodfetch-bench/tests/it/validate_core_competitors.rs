@@ -981,6 +981,40 @@ fn validate_extraction_rejects_title_only_and_accepts_full_proving_ground_body()
     );
 }
 
+/// Covers: story:2-20
+#[test]
+fn warm_default_raw_reports_the_policy_seen_before_the_second_job() {
+    use goodfetch_bench::competitor::{GuaranteeAxis, LifecycleKind};
+
+    let mut req = ValidateRequest::for_target("foxhound");
+    req.workspace_root = Some(workspace_root());
+    req.guarantee_axis = GuaranteeAxis::Default;
+    req.scenario_filter = Some("raw".to_owned());
+    let report = validate_competitor(&req).expect("Foxhound validation");
+    assert!(report.passed, "{report:#?}");
+    let warm = report
+        .scenarios
+        .iter()
+        .find(|trial| trial.lifecycle == LifecycleKind::Warm)
+        .unwrap();
+    let [first, second] = warm.jobs.as_slice() else {
+        panic!("expected two dispatches in one process");
+    };
+    let origin = "realistic.localhost";
+    let initial = first.traffic.as_ref().unwrap();
+    let repeated = second.traffic.as_ref().unwrap();
+    assert_eq!(initial.robots_by_host.get(origin), Some(&1));
+    assert!(initial.prior_policy_origins.is_empty());
+    assert!(repeated.robots_by_host.is_empty());
+    // This site returns 404 for robots.txt. A lookup is not a successful policy read.
+    assert!(repeated.prior_policy_origins.is_empty());
+    assert_eq!(
+        serde_json::to_value(repeated).unwrap()["prior_robots_lookups"],
+        serde_json::json!([origin])
+    );
+    assert_eq!(repeated.case_requests, 5);
+}
+
 #[test]
 fn validate_thousand_page_raw_crawl_preserves_server_milestones_and_redirects() {
     let Some(report) = run_synthetic_validate("raw", &["no-browser-on-http"], "raw-clean", 1_000)

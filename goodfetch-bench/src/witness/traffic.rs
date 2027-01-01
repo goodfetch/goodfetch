@@ -15,11 +15,16 @@ pub(crate) fn site_traffic(
 ) -> Option<SiteTraffic> {
     let mut traffic = read_traffic(observations)?;
     if let Some((policies, began)) = prior {
-        traffic.prior_policy_origins = policies.fresh_origins(began);
-        traffic.prior_policy_origins.retain(|host| {
-            traffic.requests_by_host.contains_key(host)
+        for (host, received) in policies.fresh_lookups(began) {
+            if traffic.requests_by_host.contains_key(host)
                 && !traffic.robots_by_host.contains_key(host)
-        });
+            {
+                traffic.prior_robots_lookups.insert(host.clone());
+                if received {
+                    traffic.prior_policy_origins.insert(host.clone());
+                }
+            }
+        }
     }
     Some(traffic)
 }
@@ -80,6 +85,7 @@ fn consistent_traffic(traffic: &SiteTraffic) -> bool {
     let valid_peak = |peak: u64| peak > 0 && peak <= traffic.total_requests;
     total == Some(traffic.total_requests)
         && traffic.case_requests <= traffic.total_requests
+        && traffic.prior_robots_lookups.is_empty()
         && traffic.prior_policy_origins.is_empty()
         && traffic.peak_inflight.is_none_or(valid_peak)
         && traffic.peak_inflight_by_host.iter().all(|(host, peak)| {

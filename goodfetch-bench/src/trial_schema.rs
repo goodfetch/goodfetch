@@ -429,6 +429,7 @@ impl Layer3TrialRecord {
                     && t.total_requests == 0
                     && t.requests_by_host.is_empty()
                     && t.robots_by_host.is_empty()
+                    && t.prior_robots_lookups.is_empty()
                     && t.prior_policy_origins.is_empty()
                     && t.peak_inflight.is_none_or(|peak| peak == 0)
                     && t.peak_inflight_by_host.is_empty()

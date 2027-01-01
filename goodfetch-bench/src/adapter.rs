@@ -83,6 +83,16 @@ pub struct AdapterTrialSpec {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl AdapterTrialSpec {
+    /// Record earlier policy requests independently of whether a
+    /// scenario permits a cached policy to satisfy its own witness.
+    pub(crate) fn tracks_policy_origins(&self, lifecycle: LifecycleKind) -> bool {
+        lifecycle == LifecycleKind::Warm
+            && self.guarantee_axis == GuaranteeAxis::Default
+            && self.respect_robots
+    }
+}
+
 pub use crate::types::DeliveryTiming;
 
 /// One fetched or extracted page reported by an adapter.

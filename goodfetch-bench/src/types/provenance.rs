@@ -267,8 +267,13 @@ pub struct SiteTraffic {
     pub total_requests: u64,
     /// Requests for the case itself. Excludes automatic icons and robots.txt.
     pub case_requests: u64,
-    /// Origins allowed to use an earlier policy in this warm Default
-    /// session and visited without another robots.txt request this time.
+    /// Origins visited without a fresh robots.txt request after any lookup in
+    /// this warm Default session, even when the policy returned HTTP 404.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub prior_robots_lookups: BTreeSet<String>,
+    /// Origins visited without another policy request after an earlier
+    /// successful read in this warm Default session. This records the
+    /// observation without asserting that a client used a cached response.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub prior_policy_origins: BTreeSet<String>,
     /// Maximum simultaneous in-flight requests when observable.

@@ -472,6 +472,10 @@ function readChromeVersion(executablePath) {
   };
 }
 
+function chromeError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
 export function assertChromeVersionMatches(actualInfo, expectedRaw) {
   const expected = typeof expectedRaw === "string" ? expectedRaw.trim() : "";
   if (!expected) {
@@ -485,7 +489,8 @@ export function assertChromeVersionMatches(actualInfo, expectedRaw) {
     (expected === expectedNumeric || actualInfo.versionString === actualInfo.numericVersion) &&
     actualInfo.numericVersion === expectedNumeric;
   if (!matchesFull && !matchesNumeric) {
-    throw new Error(
+    throw chromeError(
+      "ERR_CHROME_VERSION_MISMATCH",
       `CHROME_BIN version mismatch for \`${actualInfo.executablePath}\`: expected \`${expected}\`, got \`${actualInfo.versionString}\``,
     );
   }
@@ -497,20 +502,22 @@ export function resolveCanonicalChrome(spec, options = {}) {
   let executablePath;
   if (envBin) {
     if (!fs.existsSync(envBin)) {
-      throw new Error(`injected CHROME_BIN does not exist: ${envBin}`);
+      throw chromeError("ERR_CHROME_BIN_MISSING", `injected CHROME_BIN does not exist: ${envBin}`);
     }
     executablePath = envBin;
   } else if (typeof options.fallbackExecutable === "function") {
     const fallback = options.fallbackExecutable();
     if (!fallback || !fs.existsSync(fallback)) {
-      throw new Error(
+      throw chromeError(
+        "ERR_CHROME_FALLBACK_MISSING",
         options.missingMessage ||
           `no canonical Chromium binary available (expected ${fallback || "<unset>"})`,
       );
     }
     executablePath = fallback;
   } else {
-    throw new Error(
+    throw chromeError(
+      "ERR_CHROME_BIN_UNSET",
       options.missingMessage || "CHROME_BIN must be set for canonical Chromium parity",
     );
   }
@@ -532,7 +539,8 @@ export function assertLaunchedBrowserParity(launchedVersionRaw, chromeInfo, armL
     launchedNumeric &&
     launchedNumeric !== chromeInfo.numericVersion
   ) {
-    throw new Error(
+    throw chromeError(
+      "ERR_CHROME_LAUNCH_MISMATCH",
       `launched ${armLabel} browser version \`${launchedVersion}\` does not match CHROME_BIN \`${chromeInfo.versionString}\``,
     );
   }
@@ -932,7 +940,11 @@ export class StdioMcpClient {
               clearTimeout(timer);
               this.pending.delete(msg.id);
               if (msg.error) {
-                reject(new Error(`MCP error ${msg.error.code}: ${msg.error.message}`));
+                reject(
+                  new Error(`MCP error ${msg.error.code}: ${msg.error.message}`, {
+                    cause: msg.error,
+                  }),
+                );
               } else {
                 resolve(msg.result);
               }

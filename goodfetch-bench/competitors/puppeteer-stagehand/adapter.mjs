@@ -290,6 +290,14 @@ async function launchStagehandBrowser(localBrowser, options, cleanup) {
   return browser;
 }
 
+class StagehandDeadlineError extends Error {
+  constructor(phase) {
+    super("Stagehand job deadline expired");
+    this.code = "ERR_STAGEHAND_DEADLINE";
+    this.phase = phase;
+  }
+}
+
 async function runStagehandTrial(spec, started) {
   const { Stagehand, localBrowser } = await import("@browserbasehq/stagehand");
   const chromeInfo = resolvePuppeteerChrome(spec);
@@ -301,9 +309,9 @@ async function runStagehandTrial(spec, started) {
   const launchArgs = resolverArgsForSpec(spec);
   const viewport = requestedViewportForSpec(spec);
 
-  function elapsedWithinDeadline() {
+  function elapsedWithinDeadline(phase) {
     const elapsedMs = performance.now() - started;
-    if (elapsedMs >= timeout) throw new Error("Stagehand job deadline expired");
+    if (elapsedMs >= timeout) throw new StagehandDeadlineError(phase);
     return elapsedMs;
   }
 
@@ -335,7 +343,7 @@ async function runStagehandTrial(spec, started) {
     const initialPages = await ctx.pages();
     const firstPage = initialPages[0] ?? (await ctx.newPage());
 
-    openElapsedMs = elapsedWithinDeadline();
+    openElapsedMs = elapsedWithinDeadline("open");
     crawlResult = await runBoundedCrawl({
       seedUrl,
       seedOrigin,
@@ -358,7 +366,7 @@ async function runStagehandTrial(spec, started) {
     launched: true,
     firstResultMs: crawlResult.firstResultMs,
     lastConsumedMs: crawlResult.lastConsumedMs,
-    closeCompletedMs: elapsedWithinDeadline(),
+    closeCompletedMs: elapsedWithinDeadline("close"),
     openElapsedMs,
     engineInstanceId,
     spec,
@@ -560,6 +568,11 @@ runAdapterCli({
     "usage: adapter.mjs [--arm puppeteer|stagehand] --spec <in.json> --out <out.json> | --warm\n",
   ignoreInvalidWarmJson: true,
 }).catch((err) => {
-  process.stderr.write(`${err instanceof Error ? err.stack || err.message : String(err)}\n`);
+  const detail = err instanceof Error ? err.stack || err.message : String(err);
+  const diagnostic =
+    err instanceof StagehandDeadlineError
+      ? JSON.stringify({ code: err.code, phase: err.phase, detail })
+      : detail;
+  process.stderr.write(`${diagnostic}\n`);
   process.exit(1);
 });

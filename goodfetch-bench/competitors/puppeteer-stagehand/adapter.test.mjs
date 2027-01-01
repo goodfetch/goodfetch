@@ -303,7 +303,17 @@ void test("a sandboxed Stagehand job releases its Chrome process and profile bef
 
 void test("an expired Stagehand job still shuts Chrome down cleanly", async (t) => {
   const trial = await startSandboxedStagehand(t, 1);
-  await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+  await assert.rejects(trial.run, ({ code, killed, signal, stdout, stderr }) => {
+    assert.deepEqual(
+      { code, killed, signal, stdout },
+      { code: 1, killed: false, signal: null, stdout: "" },
+    );
+    assert.partialDeepStrictEqual(JSON.parse(stderr.trimEnd().split("\n").at(-1)), {
+      code: "ERR_STAGEHAND_DEADLINE",
+      phase: "open",
+    });
+    return true;
+  });
   assertStagehandClosed(trial);
   assert.equal(trial.server.getLoadChecks(), 0);
   assert.equal(fs.existsSync(trial.out), false);

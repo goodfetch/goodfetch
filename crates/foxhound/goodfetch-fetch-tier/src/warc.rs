@@ -355,6 +355,18 @@ mod tests {
     use goodfetch_protocol::foxhound::warc::WarcContent;
 
     use super::*;
+    use crate::driver::TransportFailure;
+    use goodfetch_test_support::runtime;
+    use http::Method;
+
+    fn capture_with(content: WarcContent, clock: Clock) -> WarcCapture {
+        WarcCapture::new(
+            content,
+            Masks::new().for_run(Redaction::On),
+            clock,
+            TaskOwner::root(BlockingPolicy::Threads).state_owner(),
+        )
+    }
 
     struct EmptyBody;
 
@@ -393,14 +405,7 @@ mod tests {
 
     #[test]
     fn dropped_body_marks_aborted_responses_truncated_and_bodyless_complete() {
-        let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let masks = Masks::new();
-        let capture = WarcCapture::new(
-            WarcContent::All,
-            masks.for_run(Redaction::On),
-            Clock::system(),
-            owner.state_owner(),
-        );
+        let capture = capture_with(WarcContent::All, Clock::system());
 
         drop(make_tapped(&capture, "GET", 200, b"partial"));
         drop(make_tapped(&capture, "GET", 200, b""));
@@ -428,14 +433,7 @@ mod tests {
 
     #[test]
     fn drop_while_unwinding_skips_recording_without_double_panic() {
-        let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let masks = Masks::new();
-        let capture = WarcCapture::new(
-            WarcContent::All,
-            masks.for_run(Redaction::On),
-            Clock::system(),
-            owner.state_owner(),
-        );
+        let capture = capture_with(WarcContent::All, Clock::system());
 
         let cap_clone = capture.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -554,15 +552,7 @@ mod tests {
 
     #[test]
     fn browser_observer_records_subresources_strips_decoded_codings_and_filters_documents() {
-        let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let masks = Masks::new();
-
-        let all = WarcCapture::new(
-            WarcContent::All,
-            masks.for_run(Redaction::On),
-            Clock::system(),
-            owner.state_owner(),
-        );
+        let all = capture_with(WarcContent::All, Clock::system());
         assert_eq!(all.kept().urls.len(), 1);
         assert!(all.kept_documents().is_empty());
         feed_sample_observations(&all);
@@ -582,12 +572,7 @@ mod tests {
             k.eq_ignore_ascii_case("content-encoding") || k.eq_ignore_ascii_case("content-length")
         }));
 
-        let docs_only = WarcCapture::new(
-            WarcContent::Documents,
-            masks.for_run(Redaction::On),
-            Clock::system(),
-            owner.state_owner(),
-        );
+        let docs_only = capture_with(WarcContent::Documents, Clock::system());
         assert!(docs_only.kept().urls.is_empty());
         assert_eq!(docs_only.kept_documents().len(), 1);
         feed_sample_observations(&docs_only);
@@ -599,15 +584,16 @@ mod tests {
         );
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "tokio::test drives a single in-memory Transport poll on the test runtime"
-    )]
-    #[tokio::test]
-    async fn warc_tap_strips_content_encoding_and_length_when_sent_is_decoded() {
+    const CHUNK: &[u8] = b"<html>decoded</html>";
+
+    async fn one_chunk(
+        method: Method,
+        decoded: bool,
+        failure: Option<TransportFailure>,
+    ) -> (WarcCapture, Sent) {
         struct OneChunkBody {
             chunk: Option<Bytes>,
-            failure: Option<crate::driver::TransportFailure>,
+            failure: Option<TransportFailure>,
         }
 
         impl Body for OneChunkBody {
@@ -623,7 +609,7 @@ mod tests {
 
         struct FakeTransport {
             decoded: bool,
-            failure: Option<crate::driver::TransportFailure>,
+            failure: Option<TransportFailure>,
         }
 
         impl Transport for FakeTransport {
@@ -631,19 +617,11 @@ mod tests {
                 goodfetch_protocol::foxhound::fetch::FetchTier::BrowserFetch
             }
 
-            fn proxy(&self) -> Option<Url> {
-                None
-            }
-
-            fn presents(&self, _url: &Url) -> crate::headers::Headers {
-                crate::headers::Headers::new()
-            }
-
             fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
                 let decoded = self.decoded;
                 let failure = self.failure.clone();
                 Box::pin(async move {
-                    let headers: crate::headers::Headers = vec![
+                    let headers: crate::headers::Headers = [
                         ("content-type".to_owned(), "text/html".to_owned()),
                         ("content-encoding".to_owned(), "gzip".to_owned()),
                         ("content-length".to_owned(), "99".to_owned()),
@@ -654,7 +632,7 @@ mod tests {
                         status: 200,
                         headers,
                         body: Box::new(OneChunkBody {
-                            chunk: Some(Bytes::from_static(b"<html>decoded</html>")),
+                            chunk: Some(Bytes::from_static(CHUNK)),
                             failure,
                         }),
                         reused: false,
@@ -668,100 +646,103 @@ mod tests {
             }
         }
 
-        let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let masks = Masks::new();
-        let capture = WarcCapture::new(
-            WarcContent::All,
-            masks.for_run(Redaction::On),
-            Clock::system(),
-            owner.state_owner(),
-        );
+        let capture = capture_with(WarcContent::All, Clock::system());
         let tapped = wrap(
             capture.clone(),
-            Arc::new(FakeTransport {
-                decoded: true,
-                failure: None,
-            }),
+            Arc::new(FakeTransport { decoded, failure }),
         );
-        let hop = Hop::get(Url::parse("https://example.test/decoded").unwrap());
-        let mut sent = tapped.send(&hop, Reuse::Allowed).await.unwrap();
-        while sent.body.chunk().await.unwrap().is_some() {}
-        sent.body.finish().await;
+        let mut hop = Hop::get(Url::parse("https://example.test/decoded").unwrap());
+        hop.method = method;
+        let sent = tapped.send(&hop, Reuse::Allowed).await.unwrap();
+        (capture, sent)
+    }
 
-        let recorded = capture.take();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(
-            recorded[0].response_body.as_slice(),
-            b"<html>decoded</html>"
-        );
+    fn only_exchange(capture: &WarcCapture) -> SanitizedExchange {
+        let [exchange]: [SanitizedExchange; 1] = capture.take().try_into().unwrap();
+        exchange
+    }
+
+    fn completed_get(decoded: bool) -> SanitizedExchange {
+        runtime().block_on(async {
+            let (capture, mut sent) = one_chunk(Method::GET, decoded, None).await;
+            while sent.body.chunk().await.unwrap().is_some() {}
+            sent.body.finish().await;
+            drop(sent);
+            only_exchange(&capture)
+        })
+    }
+
+    fn assert_wire_headers(exchange: &SanitizedExchange) {
+        for (key, value) in [("content-encoding", "gzip"), ("content-length", "99")] {
+            assert!(
+                exchange
+                    .response_headers
+                    .iter()
+                    .any(|(name, v)| { name.eq_ignore_ascii_case(key) && v == value }),
+                "missing {key} {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn warc_tap_strips_content_encoding_and_length_when_sent_is_decoded() {
+        let recorded = completed_get(true);
+        assert!(!recorded.truncated);
+        assert_eq!(recorded.response_body, CHUNK);
         assert!(
-            recorded[0]
+            recorded
                 .response_headers
                 .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/html")
         );
-        assert!(!recorded[0].response_headers.iter().any(|(k, _)| {
+        assert!(!recorded.response_headers.iter().any(|(k, _)| {
             k.eq_ignore_ascii_case("content-encoding") || k.eq_ignore_ascii_case("content-length")
         }));
+    }
 
-        let raw = wrap(
-            capture.clone(),
-            Arc::new(FakeTransport {
-                decoded: false,
-                failure: None,
-            }),
-        );
-        let mut wire = raw.send(&hop, Reuse::Allowed).await.unwrap();
-        while wire.body.chunk().await.unwrap().is_some() {}
-        wire.body.finish().await;
-        drop(wire);
+    #[test]
+    fn warc_tap_preserves_undecodable_wire_bytes_and_headers() {
+        // The recorder also tries to decode raw bodies. This chunk is deliberately not gzip.
+        let recorded = completed_get(false);
+        assert!(!recorded.truncated);
+        assert_eq!(recorded.response_body, CHUNK);
+        assert_wire_headers(&recorded);
+    }
 
-        let mut head = hop.clone();
-        head.method = http::Method::HEAD;
-        let mut cut = tapped.send(&head, Reuse::Allowed).await.unwrap();
-        cut.body.truncated().await;
-        drop(cut);
+    #[test]
+    fn warc_tap_records_explicit_truncation_even_for_head() {
+        runtime().block_on(async {
+            let (capture, mut sent) = one_chunk(Method::HEAD, true, None).await;
+            sent.body.truncated().await;
+            drop(sent);
+            let recorded = only_exchange(&capture);
+            assert!(recorded.truncated);
+            assert!(recorded.response_body.is_empty());
+            assert_wire_headers(&recorded);
+        });
+    }
 
-        let failing = wrap(
-            capture.clone(),
-            Arc::new(FakeTransport {
-                decoded: true,
-                failure: Some(crate::driver::TransportFailure::Other),
-            }),
-        );
-        let mut failed = failing.send(&hop, Reuse::Allowed).await.unwrap();
-        let partial = failed.body.chunk().await.unwrap().unwrap();
-        assert_eq!(
-            failed.body.chunk().await,
-            Err(crate::driver::TransportFailure::Other)
-        );
-        drop(failed);
-
-        let recorded = capture.take();
-        assert_eq!(recorded.len(), 3);
-        assert!(!recorded[0].truncated);
-        assert!(recorded[1].truncated);
-        assert!(recorded[2].truncated);
-        assert_eq!(recorded[2].response_body.as_slice(), partial.as_ref());
-        for exchange in recorded {
-            assert!(exchange.response_headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case("content-encoding") && value == "gzip"
-            }));
-        }
+    #[test]
+    fn warc_tap_propagates_read_failure_and_records_the_partial_body() {
+        runtime().block_on(async {
+            let (capture, mut sent) =
+                one_chunk(Method::GET, true, Some(TransportFailure::Other)).await;
+            let partial = sent.body.chunk().await.unwrap().unwrap();
+            assert_eq!(partial.as_ref(), CHUNK);
+            assert_eq!(sent.body.chunk().await, Err(TransportFailure::Other));
+            drop(sent);
+            let recorded = only_exchange(&capture);
+            assert!(recorded.truncated);
+            assert_eq!(recorded.response_body, partial.as_ref());
+            assert_wire_headers(&recorded);
+        });
     }
 
     #[test]
     fn browser_observer_strips_content_encoding_on_302_redirect_but_keeps_on_head_204_304() {
         use goodfetch_protocol::page::PageId;
 
-        let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let masks = Masks::new();
-        let capture = WarcCapture::new(
-            WarcContent::All,
-            masks.for_run(Redaction::On),
-            Clock::system(),
-            owner.state_owner(),
-        );
+        let capture = capture_with(WarcContent::All, Clock::system());
         let page_id = PageId("page-1".to_owned());
         let encoded_headers = [
             (
@@ -920,15 +901,8 @@ mod tests {
             }
         }
 
-        let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let masks = Masks::new();
         let clock = Clock::system();
-        let capture = WarcCapture::new(
-            WarcContent::All,
-            masks.for_run(Redaction::On),
-            clock,
-            owner.state_owner(),
-        );
+        let capture = capture_with(WarcContent::All, clock);
         let finished = Arc::new(AtomicBool::new(false));
         let truncated = Arc::new(AtomicBool::new(false));
         let aborted = Arc::new(AtomicBool::new(false));
@@ -1031,8 +1005,6 @@ mod tests {
             }
         }
 
-        let owner = TaskOwner::root(BlockingPolicy::Threads);
-        let masks = Masks::new();
         let live_now = UNIX_EPOCH + Duration::from_hours(500_000);
         let recorded_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let clock = Clock::paused(live_now);
@@ -1044,12 +1016,7 @@ mod tests {
         let hop = Hop::get(Url::parse("https://example.test/observed").unwrap());
 
         let check = async |observation: ObservationTime| {
-            let capture = WarcCapture::new(
-                WarcContent::All,
-                masks.for_run(Redaction::On),
-                clock,
-                owner.state_owner(),
-            );
+            let capture = capture_with(WarcContent::All, clock);
             let tapped = wrap(capture, Arc::new(ObservedTransport(observation)));
             fetch(tapped.as_ref(), &hop, &bounds, &clock)
                 .await

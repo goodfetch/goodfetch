@@ -221,20 +221,31 @@ pairs prevent confirmation.
   controller stops even if the reply claims success. A failure at final
   warm shutdown applies to all measured jobs from that session. It does
   not change a different allocator's results. Validation reports the
-  combined cleanup diagnostics in `teardown_error`.
+  combined cleanup diagnostics in `teardown_error`. The partial ledger
+  retains a driver refusal, any mismatch observed by the site and any
+  shutdown failure, even when all three occur on one job.
 - First-party workers that close after each job get up to two seconds
   to exit after the final RPC or a complete handled reply. A matching
   rejection and a later exit failure are separate evidence. Each shutdown
   step gets at most half the remaining job timeout to leave time to reap
   the worker and return its evidence. Active work before delivery still
   has the original job timeout. A persistent warm engine closes when its
-  session ends.
-- The private TypeScript handler sends a bounded, newline-terminated JSON
-  reply. The cold Foxhound driver verifies the delivery and publishes it
-  atomically in `--out` before waiting for Node to exit. If exit fails,
-  the driver updates the reply atomically with the shutdown error. A
-  controller timeout after the first write preserves the evidence and
-  disqualifies the job. A partial reply cannot establish delivery.
+  session ends. The driver and its controller each allow up to two
+  seconds from quit for native shutdown. Pipe reads run alongside the
+  worker. After exit, each pending pipe read may use the smaller of
+  80 ms and half the remaining budget to collect bytes already in flight.
+  The Attached driver can report the exit status and the last 4 KiB of
+  diagnostic output even when a duplicate writer remains open.
+- The private TypeScript handler sends one JSON reply per job, up to
+  64 MiB including the terminating newline. The cold Foxhound driver
+  verifies the delivery and publishes it atomically in `--out` before
+  waiting for Node to exit. It retains any bytes read ahead and checks
+  the rest of stdout during shutdown. Additional non-whitespace bytes
+  invalidate the job. The driver updates the reply atomically with
+  any framing and exit errors, retaining the first delivery. A controller
+  timeout or failed driver exit after the first write preserves the
+  evidence and disqualifies the job. A partial reply cannot establish
+  delivery.
 - Cold drivers report survivors after process cleanup. At warm quit the
   controller also counts a driver that needs a forced stop and descendants
   still present after the grace period. A later successful cleanup does
@@ -246,7 +257,9 @@ pairs prevent confirmation.
   Complete IDs from interrupted lists need independent confirmation
   of the object type, full ID and run label or membership in a known pod.
   Short and full IDs for the same object count once. A conflicting run
-  label protects both the member and its pod from forced removal. Other
+  label protects the member and every pod tied to it by a complete
+  listing record or by inspection. A missing or contradictory parent
+  in an inspection cannot erase earlier evidence of membership. Other
   confirmed resources remain eligible for cleanup. An unavailable runtime
   or a failed inspection stops dispatch and preserves the known survivors
   and independent cleanup errors without adding an unobserved survivor.

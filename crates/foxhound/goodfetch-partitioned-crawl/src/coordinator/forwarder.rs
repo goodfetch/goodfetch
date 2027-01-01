@@ -384,11 +384,6 @@ impl ForwarderHandle {
         self.stop_tx.is_closed() || *self.exit_tx.borrow()
     }
 
-    #[cfg(test)]
-    pub(super) async fn wait_for_exit(&self) {
-        wait_for_previous_exit(Some(self.exit_tx.subscribe())).await;
-    }
-
     pub(super) fn cancel(&self) {
         let waiter = self.start_waiter.lock().clone();
         if let Some(waiter) = waiter {
@@ -2184,6 +2179,10 @@ mod tests {
     impl ForwarderHandle {
         pub(crate) fn start_waiter(&self) -> Option<StartWaiter> {
             self.start_waiter.lock().clone()
+        }
+
+        pub(in crate::coordinator) async fn wait_for_exit(&self) {
+            wait_for_previous_exit(Some(self.exit_tx.subscribe())).await;
         }
     }
 

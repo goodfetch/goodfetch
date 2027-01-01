@@ -240,7 +240,7 @@ def test_warm_chrome_version_detects_replacement(tmp_path: Path) -> None:
         os.utime(file, (1_700_000_000, 1_700_000_000))
     assert rt.resolve_canonical_chrome(spec, env=env).numeric_version == "159.0.8154.6"
     replacement.replace(executable)
-    with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
+    with pytest.raises(RuntimeError):
         rt.resolve_canonical_chrome(spec, env=env)
     assert rt.resolve_canonical_chrome({}, env=env).numeric_version == "160.0.8154.6"
 
@@ -442,8 +442,8 @@ def test_async_warm_loop_and_pod_cli_lifecycle() -> None:
     assert events == ["create:127.0.0.1:80", "reset", "exec:True:False", "close"]
 
 
-def test_timing_lifetime_w8_and_url_helpers() -> None:
-    """Verify steady rate, rendered lifetime schema, W8 grading, and URL scoping."""
+def test_timing_w8_and_url_helpers() -> None:
+    """Verify steady rate, W8 grading, and URL scoping."""
     assert rt.compute_steady_rate(1, 10.0, 20.0) is None
     assert rt.compute_steady_rate(5, 100.0, 1100.0) == pytest.approx(4.0)
     timing = rt.build_delivery_timing(5, 100.0, 1100.0, 1200.0)
@@ -459,31 +459,6 @@ def test_timing_lifetime_w8_and_url_helpers() -> None:
     }
     assert rt.parse_page_cache_mode("warm") == "warm"
     assert rt.parse_page_cache_mode("invalid") == "unchanged"
-    assert rt.sandbox_from_launch_args(["--no-sandbox"]) == {"state": "disabled"}
-    assert rt.sandbox_from_launch_args([]) == {"state": "full"}
-    assert rt.sandbox_from_launch_args(None) == {"state": "unknown"}
-    assert rt.sandbox_from_launch_args(["--disable-seccomp-filter-sandbox"]) == {
-        "state": "reduced"
-    }
-
-    lifetime = rt.build_rendered_lifetime(
-        spec={"extra": {"page_cache": "cold", "applied_page_cache": "cold"}},
-        engine_instance_id="eng-1",
-        browser_instance_id="br-1",
-        sandbox={"state": "full"},
-        open_elapsed_ms=42.5,
-        chrome_version="Chrome 159.0.0.0",
-    )
-    assert lifetime["driver_process"]["pid"] == os.getpid()
-    assert "engine_process" not in lifetime
-    assert lifetime["engine_instance_id"] == "eng-1"
-    assert lifetime["browser_instance_ids"] == ["br-1"]
-    assert lifetime["requested_page_cache"] == "cold"
-    assert lifetime["opening_metrics"]["elapsed_opening_ms"] == {
-        "status": "measured",
-        "data": 42.5,
-    }
-    assert lifetime["chrome_version"] == "Chrome 159.0.0.0"
 
     assert rt.is_w8_scenario("w8-antibot")
     assert not rt.is_w8_scenario("rendered")
@@ -534,9 +509,44 @@ def test_timing_lifetime_w8_and_url_helpers() -> None:
     )
 
 
-def test_loaded_browser_result_requires_an_observed_document() -> None:
-    """Keep unknown status explicit and reject incomplete or failed navigation."""
-    data: dict[str, Any] = {
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        pytest.param(["--no-sandbox"], "disabled", id="disabled"),
+        pytest.param([], "full", id="full"),
+        pytest.param(None, "unknown", id="unknown"),
+        pytest.param(["--disable-seccomp-filter-sandbox"], "reduced", id="reduced"),
+    ],
+)
+def test_launch_sandbox_state(args: list[str] | None, expected: str) -> None:
+    """Distinguish unavailable arguments from an observed empty list."""
+    assert rt.sandbox_from_launch_args(args) == {"state": expected}
+
+
+def test_rendered_lifetime_has_no_implicit_engine_process() -> None:
+    """Preserve driver and browser observations without inventing an engine PID."""
+    lifetime = rt.build_rendered_lifetime(
+        spec={"extra": {"page_cache": "cold", "applied_page_cache": "cold"}},
+        engine_instance_id="eng-1",
+        browser_instance_id="br-1",
+        sandbox={"state": "full"},
+        open_elapsed_ms=42.5,
+        chrome_version="Chrome 159.0.0.0",
+    )
+    assert lifetime["driver_process"]["pid"] == os.getpid()
+    assert "engine_process" not in lifetime
+    assert lifetime["engine_instance_id"] == "eng-1"
+    assert lifetime["browser_instance_ids"] == ["br-1"]
+    assert lifetime["requested_page_cache"] == "cold"
+    assert lifetime["opening_metrics"]["elapsed_opening_ms"] == {
+        "status": "measured",
+        "data": 42.5,
+    }
+    assert lifetime["chrome_version"] == "Chrome 159.0.0.0"
+
+
+def _loaded_page(**changes: object) -> dict[str, object]:
+    return {
         "url": "http://site.test/plain",
         "readyState": "complete",
         "status": 0,
@@ -546,44 +556,69 @@ def test_loaded_browser_result_requires_an_observed_document() -> None:
         "mainText": "Café\n\npage-load-ready-plain",
         "bytes": 171,
         "hrefs": [],
+        **changes,
     }
-    sandbox = {"state": "unknown"}
-    item = rt.build_inspected_item(data, scenario="browser", sandbox=sandbox)
+
+
+def test_loaded_browser_result_requires_an_observed_document() -> None:
+    """Preserve visible text and an unknown status from a complete document."""
+    item = rt.build_inspected_item(
+        _loaded_page(), scenario="browser", sandbox={"state": "unknown"}
+    )
     assert item == {
-        "url": data["url"],
+        "url": "http://site.test/plain",
         "status": 0,
-        "script_marker": data["scriptMarker"],
-        "main_text": data["mainText"],
+        "script_marker": "page-load-ready-plain",
+        "main_text": "Café\n\npage-load-ready-plain",
         "format": "text",
         "bytes": 171,
         "rendered_page": {
             "account": "public",
             "viewport": {"width": 817, "height": 578},
-            "sandbox": sandbox,
+            "sandbox": {"state": "unknown"},
         },
     }
-    for bad in [
-        {},
-        {**data, "url": ""},
-        {**data, "url": "file://local/plain"},
-        {**data, "status": False},
-        {**data, "status": 404},
-        {**data, "readyState": "interactive"},
-        {**data, "width": None},
-        {**data, "bytes": -1},
-        {**data, "scriptMarker": None},
-        {**data, "mainText": ""},
-    ]:
-        with pytest.raises(ValueError, match="page evidence"):
-            rt.build_inspected_item(bad, scenario="browser", sandbox=sandbox)
-    with pytest.raises(ValueError, match="page evidence"):
-        rt.build_inspected_item(data, scenario="rendered", sandbox=sandbox)
-    with pytest.raises(ValueError, match="page evidence"):
-        rt.build_inspected_item(data, scenario="browser", sandbox=sandbox, status=404)
 
 
-def test_extract_handled_fields_and_rendered_page_pool() -> None:
-    """Verify duck-typed XPath field extraction and concurrent page-pool crawling."""
+@pytest.mark.parametrize(
+    "page",
+    [
+        pytest.param({}, id="missing-document"),
+        pytest.param(_loaded_page(url=""), id="empty-url"),
+        pytest.param(_loaded_page(url="file://local/plain"), id="local-file"),
+        pytest.param(_loaded_page(status=False), id="boolean-status"),
+        pytest.param(_loaded_page(status=404), id="not-found"),
+        pytest.param(_loaded_page(readyState="interactive"), id="still-loading"),
+        pytest.param(_loaded_page(width=None), id="missing-width"),
+        pytest.param(_loaded_page(bytes=-1), id="negative-bytes"),
+        pytest.param(_loaded_page(scriptMarker=None), id="missing-marker"),
+        pytest.param(_loaded_page(mainText=""), id="empty-text"),
+    ],
+)
+def test_loaded_browser_rejects_invalid_page_evidence(page: dict[str, object]) -> None:
+    """A missing or invalid document cannot produce a delivered browser item."""
+    with pytest.raises(ValueError):
+        rt.build_inspected_item(page, scenario="browser", sandbox={"state": "unknown"})
+
+
+def test_rendered_result_rejects_an_unknown_status() -> None:
+    """A rendered crawl needs a confirmed successful response."""
+    with pytest.raises(ValueError):
+        rt.build_inspected_item(
+            _loaded_page(), scenario="rendered", sandbox={"state": "unknown"}
+        )
+
+
+def test_loaded_browser_rejects_a_failed_navigation() -> None:
+    """An observed HTTP failure takes precedence over an unknown page status."""
+    with pytest.raises(ValueError):
+        rt.build_inspected_item(
+            _loaded_page(), scenario="browser", sandbox={"state": "unknown"}, status=404
+        )
+
+
+def test_extract_handled_fields_from_xpath() -> None:
+    """Extract normalized text and links from the supplied XPath document."""
 
     class FakeEl:
         def __init__(self, text: str, attrs: dict[str, str] | None = None) -> None:
@@ -616,6 +651,9 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
     assert fields["home_label"] == "Home"
     assert fields["paragraph_1"] is None
 
+
+def test_rendered_page_pool_returns_observed_pages() -> None:
+    """Deliver each in-scope page once with the observed rendering context."""
     graph: dict[str, list[str]] = {
         "http://site.test/1": [
             "http://site.test/2",

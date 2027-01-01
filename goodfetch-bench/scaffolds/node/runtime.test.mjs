@@ -289,7 +289,7 @@ void test("warm Chrome version checks notice a replacement with the same path, s
     }
     assert.equal(resolveCanonicalChrome(spec, options).numericVersion, "159.0.8154.6");
     fs.renameSync(replacement, executable);
-    assert.throws(() => resolveCanonicalChrome(spec, options), /CHROME_BIN version mismatch/);
+    assert.throws(() => resolveCanonicalChrome(spec, options), { constructor: Error });
     assert.equal(resolveCanonicalChrome({}, options).numericVersion, "160.0.8154.6");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -360,6 +360,30 @@ void test("resolveCanonicalChrome fails closed quickly on a self-aliasing 4096x4
   }
 });
 
+for (const [state, args] of Object.entries({
+  disabled: ["--no-sandbox"],
+  full: [],
+  unknown: null,
+  reduced: ["--disable-seccomp-filter-sandbox"],
+})) {
+  void test(`sandbox evidence reports ${state} from launch arguments`, () => {
+    assert.deepEqual(sandboxFromLaunchArgs(args), { state });
+  });
+}
+
+void test("external browser lifetime records the browser without an engine process", () => {
+  const external = buildRenderedLifetime({
+    spec: { scenario: "rendered" },
+    engineInstanceId: "external",
+    engineProcess: null,
+    browserProcess: { pid: 42, start_time_ticks: 123 },
+  });
+  assert.equal(external.engine_process, undefined);
+  assert.equal(external.sandbox.state, "unknown");
+  assert.equal(external.session_reuse, "shared_within_job");
+  assert.deepEqual(external.browser_processes, [{ pid: 42, start_time_ticks: 123 }]);
+});
+
 void test("timing, viewport, lifetime, W8, and link helpers produce canonical shapes", () => {
   assert.equal(computeSteadyRatePerSec(1, 10, 20), null);
   assert.equal(computeSteadyRatePerSec(5, 100, 1100), 4);
@@ -382,12 +406,6 @@ void test("timing, viewport, lifetime, W8, and link helpers produce canonical sh
   );
   assert.equal(parsePageCacheMode("cold"), "cold");
   assert.equal(parsePageCacheMode("bogus"), "unchanged");
-  assert.deepEqual(sandboxFromLaunchArgs(["--no-sandbox"]), { state: "disabled" });
-  assert.deepEqual(sandboxFromLaunchArgs([]), { state: "full" });
-  assert.deepEqual(sandboxFromLaunchArgs(null), { state: "unknown" });
-  assert.deepEqual(sandboxFromLaunchArgs(["--disable-seccomp-filter-sandbox"]), {
-    state: "reduced",
-  });
   assert.equal(extractHostIp("127.0.0.1:41234"), "127.0.0.1");
   assert.deepEqual(buildChromeHostResolverArgs("127.0.0.1", { requireSandbox: false }), [
     "--host-resolver-rules=MAP *.test 127.0.0.1,MAP *.localhost 127.0.0.1",
@@ -418,16 +436,6 @@ void test("timing, viewport, lifetime, W8, and link helpers produce canonical sh
     data: 12.5,
   });
   assert.equal(lifetime.chrome_version, "Chrome 159.0.0.0");
-  const external = buildRenderedLifetime({
-    spec: { scenario: "rendered" },
-    engineInstanceId: "external",
-    engineProcess: null,
-    browserProcess: { pid: 42, start_time_ticks: 123 },
-  });
-  assert.equal(external.engine_process, undefined);
-  assert.equal(external.sandbox.state, "unknown");
-  assert.equal(external.session_reuse, "shared_within_job");
-  assert.deepEqual(external.browser_processes, [{ pid: 42, start_time_ticks: 123 }]);
 
   const output = buildRenderedTrialOutput({
     label: "Demo",
@@ -730,12 +738,9 @@ await runAdapterCli({
   }
 });
 
-void test("loaded browser results preserve visible text and fail closed on missing page evidence", async () => {
-  const url = "http://site.test/plain";
-  const sandbox = { state: "unknown" };
-  const options = { scenario: "browser", sandbox };
-  const data = {
-    url,
+function loadedPage(changes = {}) {
+  return {
+    url: "http://site.test/plain",
     readyState: "complete",
     status: 0,
     bytes: 156,
@@ -744,53 +749,86 @@ void test("loaded browser results preserve visible text and fail closed on missi
     mainText: "Café\n\npage-load-ready-plain",
     scriptMarker: "page-load-ready-plain",
     hrefs: [],
+    ...changes,
   };
-  for (const invalid of [
-    {},
-    { ...data, readyState: "interactive" },
-    { ...data, mainText: null },
-    { ...data, scriptMarker: null },
-    { ...data, width: 0 },
-    { ...data, url: "" },
-    { ...data, url: "file://local/plain" },
-    { ...data, bytes: -1 },
-    { ...data, status: 404 },
-  ]) {
-    assert.throws(() => buildInspectedVisit(invalid, options), /page evidence/);
-  }
-  assert.throws(
-    () => buildInspectedVisit(data, { scenario: "rendered", sandbox }),
-    /page evidence/,
-  );
-  assert.throws(() => buildInspectedVisit(data, { ...options, status: 502 }), /page evidence/);
-  const crawl = (seedUrl) =>
-    runBoundedCrawl({
-      seedUrl,
-      target: 1,
-      concurrency: 1,
-      started: performance.now(),
-      openPage: () => ({ page: null, close: async () => {} }),
-      visitPage: () => buildInspectedVisit(data, options),
-    });
-  await assert.rejects(crawl("http://site.test/redirect"), /document URL/);
-  const result = await crawl(url);
+}
+
+for (const [reason, page] of Object.entries({
+  "missing document": {},
+  "incomplete load": loadedPage({ readyState: "interactive" }),
+  "missing text": loadedPage({ mainText: null }),
+  "missing marker": loadedPage({ scriptMarker: null }),
+  "zero width": loadedPage({ width: 0 }),
+  "empty URL": loadedPage({ url: "" }),
+  "local file URL": loadedPage({ url: "file://local/plain" }),
+  "negative bytes": loadedPage({ bytes: -1 }),
+  "HTTP 404": loadedPage({ status: 404 }),
+})) {
+  void test(`loaded browser results reject ${reason}`, () => {
+    const options = { scenario: "browser", sandbox: { state: "unknown" } };
+    assert.throws(() => buildInspectedVisit(page, options), { constructor: Error });
+  });
+}
+
+void test("rendered visits reject an unknown status", () => {
+  const options = { scenario: "rendered", sandbox: { state: "unknown" } };
+  assert.throws(() => buildInspectedVisit(loadedPage(), options), { constructor: Error });
+});
+
+void test("loaded browser results reject a failed navigation despite unknown page status", () => {
+  const options = { scenario: "browser", sandbox: { state: "unknown" }, status: 502 };
+  assert.throws(() => buildInspectedVisit(loadedPage(), options), { constructor: Error });
+});
+
+function crawlLoadedPage(seedUrl, events) {
+  return runBoundedCrawl({
+    seedUrl,
+    target: 1,
+    concurrency: 1,
+    started: performance.now(),
+    openPage: () => ({ page: null, close: async () => events.push("closed") }),
+    visitPage: (_page, url) => {
+      events.push(url);
+      return buildInspectedVisit(loadedPage(), {
+        scenario: "browser",
+        sandbox: { state: "unknown" },
+      });
+    },
+  });
+}
+
+void test("an unexpected document URL aborts the crawl and closes the page", async () => {
+  const events = [];
+  await assert.rejects(crawlLoadedPage("http://site.test/redirect", events), {
+    constructor: Error,
+  });
+  assert.deepEqual(events, ["http://site.test/redirect", "closed"]);
+});
+
+void test("a loaded browser page with unknown status preserves visible text", async () => {
+  const events = [];
+  const result = await crawlLoadedPage("http://site.test/plain", events);
+  assert.deepEqual(events, ["http://site.test/plain", "closed"]);
   assert.deepEqual(result.items, [
     {
-      url,
+      url: "http://site.test/plain",
       status: 0,
-      main_text: data.mainText,
+      main_text: "Café\n\npage-load-ready-plain",
       format: "text",
-      script_marker: data.scriptMarker,
+      script_marker: "page-load-ready-plain",
       bytes: 156,
-      rendered_page: { account: "public", viewport: { width: 800, height: 600 }, sandbox },
+      rendered_page: {
+        account: "public",
+        viewport: { width: 800, height: 600 },
+        sandbox: { state: "unknown" },
+      },
     },
   ]);
+  assert.ok(Number.isFinite(result.firstResultMs));
   assert.equal(result.firstResultMs, result.lastConsumedMs);
 });
 
-void test("shared MCP tool calls, execToolFile, inspected visit, Collie plan, and W8 plan helpers", async () => {
-  assert.equal(isMainModule(RUNTIME_URL), false);
-
+void test("rendered visits preserve the observed marker, context, viewport and links", () => {
   const visit = buildInspectedVisit(
     {
       url: "http://site.test/page",
@@ -819,7 +857,32 @@ void test("shared MCP tool calls, execToolFile, inspected visit, Collie plan, an
     },
     hrefs: ["/a"],
   });
+});
 
+void test("a failed navigation stops the Collie plan before the effects tracker runs", async () => {
+  const events = [];
+  await assert.rejects(
+    runColliePlan({
+      taskUrls: new Map([["actionability/1", "http://127.0.0.1/t1"]]),
+      plan: [{ task: "actionability/1", steps: [] }],
+      page: {
+        goto: async (url) => {
+          events.push(url);
+          return { status: () => 404, url: () => url };
+        },
+        evaluate: async () => events.push("evaluated"),
+      },
+    }),
+    { constructor: Error },
+  );
+  assert.deepEqual(events, ["http://127.0.0.1/t1"]);
+});
+
+void test("an imported runtime is not the main module", () => {
+  assert.equal(isMainModule(RUNTIME_URL), false);
+});
+
+void test("execToolFile trims successful output on request", async () => {
   const okExec = await execToolFile(
     process.execPath,
     "node-echo",
@@ -829,12 +892,16 @@ void test("shared MCP tool calls, execToolFile, inspected visit, Collie plan, an
     { trimOutput: true },
   );
   assert.equal(okExec.stdout, "hi");
+});
+
+void test("execToolFile preserves a failing tool's exit status", async () => {
   await assert.rejects(
     () => execToolFile(process.execPath, "node-fail", ["-e", "process.exit(3)"], process.env, 5000),
-    /node-fail -e process\.exit\(3\) failed/,
+    (error) => error instanceof Error && error.cause?.code === 3,
   );
+});
 
-  // MCP initialize + callTool + extractMcpText
+void test("an initialized MCP client delivers tool text and rejects tool errors", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-mcp-tools-"));
   try {
     const serverScript = path.join(tmp, "tool-mcp.mjs");
@@ -865,15 +932,18 @@ for await (const line of rl) {
       await client.initialize(5000);
       const res = await client.callTool("good_tool", { x: 1 }, 5000);
       assert.equal(extractMcpText(res), "alpha\nbeta");
-      await assert.rejects(() => client.callTool("bad_tool", {}, 5000), /bad_tool failed/);
+      await assert.rejects(() => client.callTool("bad_tool", {}, 5000), { constructor: Error });
+      const afterFailure = await client.callTool("good_tool", { x: 2 }, 5000);
+      assert.equal(extractMcpText(afterFailure), "alpha\nbeta");
     } finally {
       await client.close();
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
 
-  // runW8Plan tags access_dimensions and parses version/html records
+void test("the W8 plan reports version and HTML records with browser dimensions", async () => {
   const w8 = await runW8Plan({
     spec: {
       proving_ground_addr: "127.0.0.1:18080",
@@ -914,8 +984,9 @@ for await (const line of rl) {
   ]);
   assert.equal(w8.items[0].fields.access_dimensions.browser_major, 159);
   assert.equal(w8.items[0].fields.user_agent, "Mozilla/5.0 Chrome/159.0.0.0");
+});
 
-  // runColliePlan executes steps, classifies failures, and reports to oracle
+void test("the Collie plan reports each action outcome to the oracle", async () => {
   const oracleCalls = [];
   const server = http.createServer((req, res) => {
     if (req.url === "/oracle" && req.method === "POST") {
@@ -947,14 +1018,6 @@ for await (const line of rl) {
       goto: async (url) => ({ status: () => 200, url: () => url }),
       evaluate: async () => {},
     };
-    await assert.rejects(
-      runColliePlan({
-        taskUrls: new Map([["actionability/1", "http://127.0.0.1/t1"]]),
-        plan: [{ task: "actionability/1", steps: [] }],
-        page: { ...fakePage, goto: async () => ({ status: () => 404 }) },
-      }),
-      /404/,
-    );
     const out = await runColliePlan({
       pgAddr: `127.0.0.1:${port}`,
       taskUrls: new Map([

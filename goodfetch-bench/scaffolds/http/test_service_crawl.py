@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
@@ -101,7 +101,7 @@ def test_polite_crawl_uses_the_matching_origin_rules(
 
 
 @contextmanager
-def _service(handler: type[BaseHTTPRequestHandler]) -> Iterator[int]:
+def _service(handler: type[BaseHTTPRequestHandler]) -> Generator[int]:
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()

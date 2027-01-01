@@ -3,7 +3,8 @@
 //! (spec #4144, ticket #4172).
 
 use goodfetch_bench::competitor::{
-    default_scaffolds_dir, default_workspace_root, load_competitor_dir, resolve_executable_on_path,
+    LifecycleKind, default_scaffolds_dir, default_workspace_root, load_competitor_dir,
+    resolve_executable_on_path,
 };
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use rstest::rstest;
@@ -27,14 +28,14 @@ fn ecosystem_scaffold_passes_manifest_validation(#[case] ecosystem: &str) {
             .manifest
             .scenarios
             .get("raw")
-            .is_some_and(|c| c.supported)
+            .is_some_and(|c| c.supported && c.max_concurrency == Some(1))
     );
     assert!(
         loaded
             .manifest
             .scenarios
             .get("polite")
-            .is_some_and(|c| c.supported)
+            .is_some_and(|c| c.supported && c.max_concurrency == Some(1))
     );
 }
 
@@ -59,7 +60,10 @@ fn installed_ecosystem_scaffold_passes_validate_against_proving_ground(
     let mut req = ValidateRequest::for_target(ecosystem);
     req.explicit_dir = Some(default_scaffolds_dir(&ws).join(ecosystem));
     req.workspace_root = Some(ws);
-    req.smoke_pages = 5;
+    // Page seven in the raw graph requires a redirect within one dispatch.
+    req.smoke_pages = 7;
+    req.concurrency = 4;
+    req.trial_timeout = std::time::Duration::from_millis(12_345);
 
     let report = validate_competitor(&req)
         .unwrap_or_else(|err| panic!("validate infrastructure error for `{ecosystem}`: {err}"));
@@ -75,6 +79,28 @@ fn installed_ecosystem_scaffold_passes_validate_against_proving_ground(
         "expected cold+warm x raw+polite for `{ecosystem}`"
     );
     for sc in &report.scenarios {
+        let expected = if sc.lifecycle == LifecycleKind::Warm {
+            2
+        } else {
+            1
+        };
+        assert_eq!(sc.jobs.len(), expected, "{sc:#?}");
+        for job in &sc.jobs {
+            let client = job.http_client.as_ref().expect("native HTTP controls");
+            let traffic = job.traffic.as_ref().expect("site receipts");
+            assert_eq!(job.concurrency, 1);
+            assert_eq!(client.settings.worker_limit, Some(1));
+            assert_eq!(client.settings.request_timeout_ms, Some(12_345));
+            assert_eq!(client.settings.retry_limit, Some(0));
+            assert_eq!(client.settings.page_budget, None);
+            assert_eq!(client.budget_rejections, None);
+            assert_eq!(client.page_attempts, Some(7));
+            assert_eq!(
+                traffic.case_requests,
+                if sc.scenario == "raw" { 8 } else { 7 }
+            );
+            assert_eq!(job.observed_pages, 7);
+        }
         assert!(
             sc.same_work_ok,
             "{ecosystem}/{} same_work failed",

@@ -250,6 +250,13 @@ separate services have different evidence.
   not result in a delivered page. Handler calls and client deliveries are
   separate observations. None can recover the dispatches lost before arrival.
 
+The five examples in `goodfetch-bench/scaffolds/` are serial. They declare
+`max_concurrency = 1` for `raw` and `polite` and limit deliveries, leaving
+the attempt budget unset. With seven raw pages the site sees eight requests
+for seven dispatches because the seventh page moves once. A failed transfer,
+HTTP 429 or a server error ends the job with its partial dispatch count.
+The next link in the queue cannot replace that failure.
+
 The cell summary reports each counter's total and number of contributing
 jobs, and the set of observed settings. A partial sum covers only those
 jobs. A client disclosure is not an independent site witness. A successful

@@ -499,14 +499,15 @@ pub fn run_cold_trial_with_pod_evidence(
     page_cache: PageCacheMode,
     pinned_cores: &[u32],
 ) -> Result<(AdapterTrialExecution, Option<ContainerPodEvidence>), AdapterError> {
-    let (os, program, mut cli_flags) = resolve_competitor_run_command(competitor, profile)?;
-
-    let temp_dir = TempDir::new().map_err(|source| AdapterError::Io {
-        context: "creating temporary cold trial directory".to_owned(),
-        source,
-    })?;
-    let spec_path = temp_dir.path().join("spec.json");
-    let out_path = temp_dir.path().join("out.json");
+    let ResolvedTrialCommand {
+        program,
+        mut cli_flags,
+        cwd,
+        env,
+        scratch,
+    } = prepare_trial_command(competitor, profile)?;
+    let spec_path = scratch.path().join("spec.json");
+    let out_path = scratch.path().join("out.json");
     let spec_bytes = serde_json::to_vec_pretty(spec).map_err(|source| AdapterError::Json {
         context: "serializing AdapterTrialSpec".to_owned(),
         source,
@@ -515,23 +516,10 @@ pub fn run_cold_trial_with_pod_evidence(
         context: format!("writing `{}`", spec_path.display()),
         source,
     })?;
-    cli_flags.extend(profile.run_args.iter().cloned());
     cli_flags.push("--spec".to_owned());
     cli_flags.push(spec_path.to_string_lossy().into_owned());
     cli_flags.push("--out".to_owned());
     cli_flags.push(out_path.to_string_lossy().into_owned());
-
-    let cwd =
-        competitor
-            .manifest
-            .run_cmd
-            .resolve_cwd(os, &competitor.dir, &competitor.workspace_root);
-    let mut env =
-        competitor
-            .manifest
-            .run_cmd
-            .resolve_env(os, &competitor.dir, &competitor.workspace_root);
-    env.extend(profile.env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
     let cmd_spec = CommandSpec {
         program,
@@ -576,6 +564,7 @@ pub fn run_cold_trial_with_pod_evidence(
         )
     };
 
+    remove_trial_directory(scratch)?;
     let usage = match &pod_evidence {
         Some(pod_ev) => merge_pod_evidence_into_usage(run.usage, pod_ev),
         None if competitor.manifest.container.is_some() => mark_unobserved_pod_usage(run.usage),
@@ -605,6 +594,7 @@ pub struct WarmAdapterSession {
     child: Child,
     channel: Option<WarmChannel>,
     pipes: PipeWorkers,
+    scratch: Option<TempDir>,
     stderr_tail: String,
     root_pid: u32,
     pinned_cores: Vec<u32>,
@@ -672,14 +662,11 @@ impl WarmAdapterSession {
         execution_class: ExecutionClass,
     ) -> Result<Self, AdapterError> {
         let window = ReplyWindow::new(Instant::now(), startup_timeout);
-        let (child, containment) = spawn_warm_contained(
-            backend,
-            competitor,
-            profile,
-            pinned_cores,
-            page_cache,
-            execution_class,
-        )?;
+        let mut command = prepare_trial_command(competitor, profile)?;
+        backend.prepare_page_cache(&command.program, page_cache)?;
+        command.cli_flags.push("--warm".to_owned());
+        let (child, containment) =
+            spawn_warm_contained(backend, competitor, &command, pinned_cores, execution_class)?;
         let root_pid = child.id();
 
         let mut session = Self {
@@ -687,6 +674,7 @@ impl WarmAdapterSession {
             child,
             channel: None,
             pipes: PipeWorkers::default(),
+            scratch: Some(command.scratch),
             stderr_tail: String::new(),
             root_pid,
             pinned_cores: pinned_cores.to_vec(),
@@ -927,12 +915,20 @@ impl WarmAdapterSession {
             leaked = leaked.max(self.containment.terminate_residuals(self.root_pid));
         }
         // Descendants may inherit the pipes, so reap them before joining.
-        self.closed = true;
-        self.stderr_tail = self.pipes.join()?;
+        self.finish_driver()?;
         if !status.success() {
             return Err(self.protocol_error(format!("warm adapter quit failed: {status}")));
         }
         Ok(leaked)
+    }
+
+    fn finish_driver(&mut self) -> Result<(), AdapterError> {
+        self.closed = true;
+        self.stderr_tail = self.pipes.join()?;
+        if let Some(scratch) = self.scratch.take() {
+            remove_trial_directory(scratch)?;
+        }
+        Ok(())
     }
 
     fn protocol_error(&self, detail: String) -> AdapterError {
@@ -973,8 +969,7 @@ impl WarmAdapterSession {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = backend;
-        self.closed = true;
-        self.stderr_tail = self.pipes.join()?;
+        self.finish_driver()?;
         Ok(survivors)
     }
 }
@@ -1016,24 +1011,22 @@ pub(crate) fn resolve_competitor_run_command(
     Ok((os, program, cli_flags))
 }
 
-struct ResolvedWarmCommand {
+struct ResolvedTrialCommand {
     program: PathBuf,
     cli_flags: Vec<String>,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
+    scratch: TempDir,
 }
 
-fn prepare_warm_command(
-    backend: &dyn HostBackend,
+/// Own the adapter's default temporary storage for its process lifetime.
+/// Forced termination bypasses driver cleanup, including browser profiles.
+fn prepare_trial_command(
     competitor: &LoadedCompetitor,
     profile: &ProfileMapping,
-    page_cache: PageCacheMode,
-) -> Result<ResolvedWarmCommand, AdapterError> {
+) -> Result<ResolvedTrialCommand, AdapterError> {
     let (os, program, mut cli_flags) = resolve_competitor_run_command(competitor, profile)?;
-    backend.prepare_page_cache(&program, page_cache)?;
     cli_flags.extend(profile.run_args.iter().cloned());
-    cli_flags.push("--warm".to_owned());
-
     let cwd =
         competitor
             .manifest
@@ -1046,11 +1039,31 @@ fn prepare_warm_command(
             .resolve_env(os, &competitor.dir, &competitor.workspace_root);
     env.extend(profile.env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    Ok(ResolvedWarmCommand {
+    let scratch = TempDir::new().map_err(|source| AdapterError::Io {
+        context: "creating adapter temporary directory".to_owned(),
+        source,
+    })?;
+    let root = scratch.path().to_str().ok_or_else(|| AdapterError::Io {
+        context: "setting adapter temporary directory".to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 adapter path"),
+    })?;
+    for variable in ["TMPDIR", "TMP", "TEMP"] {
+        env.entry(variable.to_owned())
+            .or_insert_with(|| root.to_owned());
+    }
+    Ok(ResolvedTrialCommand {
         program,
         cli_flags,
         cwd,
         env,
+        scratch,
+    })
+}
+
+fn remove_trial_directory(scratch: TempDir) -> Result<(), AdapterError> {
+    scratch.close().map_err(|source| AdapterError::Io {
+        context: "removing adapter temporary directory".to_owned(),
+        source,
     })
 }
 
@@ -1145,9 +1158,9 @@ mod os_warm {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use super::{AdapterError, ResolvedWarmCommand, prepare_warm_command};
+    use super::{AdapterError, ResolvedTrialCommand};
     use crate::backend::HostBackend;
-    use crate::competitor::{LifecycleKind, LoadedCompetitor, ProfileMapping};
+    use crate::competitor::{LifecycleKind, LoadedCompetitor};
     use crate::platform::linux::{
         CgroupCpuStat, ConmonContainerTracker, LinuxTrialMemory, ProcPidCpuTicks,
         apply_warm_child_affinity, collect_proc_descendants, discover_scope_cgroup,
@@ -1158,7 +1171,7 @@ mod os_warm {
     use crate::platform::unix::{isolate_process_group, send_sigkill, send_sigkill_pgroup};
     use crate::types::{
         CpuUsage, ExecutionClass, HostError, Metric, MissingReason, OptionalCapabilityState,
-        PageCacheMode, ProcessTreeUsage,
+        ProcessTreeUsage,
     };
 
     thread_local! {
@@ -1214,12 +1227,10 @@ mod os_warm {
     pub(super) fn spawn_warm_contained(
         backend: &dyn HostBackend,
         competitor: &LoadedCompetitor,
-        profile: &ProfileMapping,
+        resolved: &ResolvedTrialCommand,
         pinned_cores: &[u32],
-        page_cache: PageCacheMode,
         execution_class: ExecutionClass,
     ) -> Result<(Child, WarmContainment), AdapterError> {
-        let resolved = prepare_warm_command(backend, competitor, profile, page_cache)?;
         let caps = backend.capabilities();
         match caps.optional.cgroup_v2 {
             OptionalCapabilityState::Available { .. } => {
@@ -1229,7 +1240,7 @@ mod os_warm {
                 let seq = next_warm_unit_seq();
                 let unit_name =
                     format!("goodfetch-warm-{}-{seq}-{stamp}.scope", std::process::id());
-                match spawn_in_systemd_user_scope(&resolved, pinned_cores, &unit_name) {
+                match spawn_in_systemd_user_scope(resolved, pinned_cores, &unit_name) {
                     Ok(child) => {
                         let root_pid = child.id();
                         Ok((
@@ -1261,7 +1272,7 @@ mod os_warm {
                             "systemd-run --user --scope unavailable ({spawn_err}); dev-isolated recursive /proc children traversal"
                         );
                         spawn_dev_proc_fallback(
-                            &resolved,
+                            resolved,
                             &competitor.manifest.name,
                             pinned_cores,
                             reason,
@@ -1285,7 +1296,7 @@ mod os_warm {
                     "cgroup v2 unavailable ({reason}); dev-isolated recursive /proc children traversal"
                 );
                 spawn_dev_proc_fallback(
-                    &resolved,
+                    resolved,
                     &competitor.manifest.name,
                     pinned_cores,
                     partial_reason,
@@ -1295,7 +1306,7 @@ mod os_warm {
     }
 
     fn spawn_in_systemd_user_scope(
-        resolved: &ResolvedWarmCommand,
+        resolved: &ResolvedTrialCommand,
         pinned_cores: &[u32],
         unit_name: &str,
     ) -> Result<Child, std::io::Error> {
@@ -1326,7 +1337,7 @@ mod os_warm {
     }
 
     fn spawn_dev_proc_fallback(
-        resolved: &ResolvedWarmCommand,
+        resolved: &ResolvedTrialCommand,
         competitor_name: &str,
         pinned_cores: &[u32],
         partial_reason: String,
@@ -1680,16 +1691,16 @@ mod os_warm {
     use std::collections::BTreeSet;
     use std::process::{Child, Command, Stdio};
 
-    use super::{AdapterError, prepare_warm_command};
+    use super::{AdapterError, ResolvedTrialCommand};
     use crate::backend::HostBackend;
-    use crate::competitor::{LoadedCompetitor, ProfileMapping};
+    use crate::competitor::LoadedCompetitor;
     use crate::platform::macos::{
         MacOsWarmTrialTracker, collect_descendants, read_pid_rusage, read_timebase,
     };
     use crate::platform::unix::{
         is_pid_alive, isolate_process_group, send_sigkill, send_sigkill_pgroup,
     };
-    use crate::types::{ExecutionClass, PageCacheMode, ProcessTreeUsage};
+    use crate::types::{ExecutionClass, ProcessTreeUsage};
 
     pub(super) struct WarmContainment {
         timebase: (u32, u32),
@@ -1707,14 +1718,12 @@ mod os_warm {
     }
 
     pub(super) fn spawn_warm_contained(
-        backend: &dyn HostBackend,
+        _backend: &dyn HostBackend,
         competitor: &LoadedCompetitor,
-        profile: &ProfileMapping,
+        resolved: &ResolvedTrialCommand,
         _pinned_cores: &[u32],
-        page_cache: PageCacheMode,
         _execution_class: ExecutionClass,
     ) -> Result<(Child, WarmContainment), AdapterError> {
-        let resolved = prepare_warm_command(backend, competitor, profile, page_cache)?;
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.cli_flags)
             .current_dir(&resolved.cwd)
@@ -1839,14 +1848,14 @@ mod os_warm {
     use std::os::windows::io::AsRawHandle as _;
     use std::process::{Child, Command, Stdio};
 
-    use super::{AdapterError, prepare_warm_command};
+    use super::{AdapterError, ResolvedTrialCommand};
     use crate::backend::HostBackend;
-    use crate::competitor::{LoadedCompetitor, ProfileMapping};
+    use crate::competitor::LoadedCompetitor;
     use crate::platform::windows::{
         WindowsWarmTrialTracker, assign_process_to_job, close_job_handle, create_warm_job,
         sample_job_snapshot, terminate_and_drain_job,
     };
-    use crate::types::{ExecutionClass, PageCacheMode, ProcessTreeUsage};
+    use crate::types::{ExecutionClass, ProcessTreeUsage};
 
     pub(super) struct WarmContainment {
         job_handle: isize,
@@ -1863,14 +1872,12 @@ mod os_warm {
     }
 
     pub(super) fn spawn_warm_contained(
-        backend: &dyn HostBackend,
+        _backend: &dyn HostBackend,
         competitor: &LoadedCompetitor,
-        profile: &ProfileMapping,
+        resolved: &ResolvedTrialCommand,
         pinned_cores: &[u32],
-        page_cache: PageCacheMode,
         _execution_class: ExecutionClass,
     ) -> Result<(Child, WarmContainment), AdapterError> {
-        let resolved = prepare_warm_command(backend, competitor, profile, page_cache)?;
         let job_handle = create_warm_job(pinned_cores)?;
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.cli_flags)

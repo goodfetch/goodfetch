@@ -9,7 +9,8 @@ use goodfetch_bench::adapter::{
     run_cold_trial,
 };
 use goodfetch_bench::competitor::{
-    CompileAxis, GuaranteeAxis, LoadedCompetitor, ProfileMapping, load_competitor_dir,
+    CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ProfileMapping,
+    load_competitor_dir,
 };
 use goodfetch_bench::container_pod::ContainerPodEvidence;
 use goodfetch_bench::session::native_backend;
@@ -241,6 +242,65 @@ fn warm_rejects_malformed_ready_and_keeps_stderr() {
         panic!("expected a handshake protocol error");
     };
     assert!(detail.contains("bad-handshake"), "{detail}");
+}
+
+#[rstest::rstest]
+#[case::cold(LifecycleKind::Cold)]
+#[case::warm(LifecycleKind::Warm)]
+fn an_interrupted_driver_leaves_no_temporary_profile(#[case] lifecycle: LifecycleKind) {
+    let tmp = TempDir::new().unwrap();
+    let backend = native_backend();
+    let script = r"import json
+import sys
+import tempfile
+from pathlib import Path
+
+if '--warm' in sys.argv:
+    print(json.dumps({'type': 'ready', 'protocol': 1}), flush=True)
+    request = json.loads(sys.stdin.readline())
+    assert request['type'] == 'run' and request['id'] == 'interrupted'
+else:
+    assert '--spec' in sys.argv and '--out' in sys.argv
+profile = Path(tempfile.mkdtemp(prefix='browser-profile-'))
+(profile / 'Preferences').write_bytes(b'{}')
+root = profile.parent
+Path(__file__).with_suffix('.root').write_text(str(root), encoding='utf-8')
+sys.exit(1)
+";
+    let spec = trial_spec(10_000);
+
+    let execution = match lifecycle {
+        LifecycleKind::Cold => {
+            let (comp, profile) = scripted_competitor(tmp.path(), script);
+            run_cold_trial(
+                backend.as_ref(),
+                &comp,
+                &profile,
+                &spec,
+                PageCacheMode::Unchanged,
+                &[],
+            )
+            .expect("cold trial")
+        }
+        LifecycleKind::Warm => {
+            let mut session = start_warm(backend.as_ref(), tmp.path(), script).expect("ready");
+            let result = session
+                .run_trial(backend.as_ref(), "interrupted", &spec)
+                .unwrap();
+            assert_eq!(session.close().unwrap(), 0);
+            result
+        }
+    };
+
+    assert!(execution.output.is_none());
+    assert_eq!(execution.surviving_children, 0);
+    let receipt = std::fs::read_to_string(tmp.path().join("adapter-fixture/adapter.root")).unwrap();
+    let root = Path::new(&receipt);
+    assert!(root.is_absolute());
+    assert!(
+        !root.try_exists().unwrap(),
+        "driver scratch directory survived teardown"
+    );
 }
 
 #[test]

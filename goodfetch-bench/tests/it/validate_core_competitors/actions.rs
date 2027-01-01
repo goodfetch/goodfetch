@@ -1,10 +1,13 @@
 //! Validate the action controls delivered to a driver against independent replies.
 
+use std::path::PathBuf;
+
 use goodfetch_bench::competitor::resolve_executable_on_path;
-use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
-use goodfetch_test_support::{TestEnv, browser_cache};
+use goodfetch_test_support::{TestEnv, browser_cache_in_home};
 use rstest::rstest;
 use serde_json::{Value, json};
+
+use crate::common::driver;
 
 // Keep the assigned plan observable even when the adapter reports other settings.
 const ADAPTER: &str = r"
@@ -13,8 +16,13 @@ import { get } from 'node:http';
 import { createInterface } from 'node:readline';
 const { replies, quit } = JSON.parse(readFileSync(new URL('replies.json', import.meta.url)));
 const log = new URL('dispatch.jsonl', import.meta.url);
+const { GOODFETCH_HOME, TMPDIR, TMP, TEMP } = process.env;
+const inherited = ['NODE_OPTIONS', 'PYTHONHOME', 'GOODFETCH_BENCH_PARENT_MARKER']
+    .filter(name => name in process.env);
 async function run(spec, reply) {
-    appendFileSync(log, JSON.stringify(spec.extra) + '\n');
+    appendFileSync(log, JSON.stringify({
+        extra: spec.extra, home: GOODFETCH_HOME, scratch: [TMPDIR, TMP, TEMP], inherited
+    }) + '\n');
     for (const id of [1, 2, 8, 9, 20]) {
         await new Promise((resolve, reject) => {
             get('http://' + spec.proving_ground_addr, {
@@ -43,6 +51,14 @@ if (process.argv.includes('--warm')) {
 }
 ";
 
+#[derive(serde::Deserialize)]
+struct Dispatch {
+    extra: Value,
+    home: PathBuf,
+    scratch: [PathBuf; 3],
+    inherited: Vec<String>,
+}
+
 fn validate(arm: &str, replies: [&Value; 3]) -> (Value, Vec<Value>) {
     validate_with_quit(arm, replies, 0)
 }
@@ -50,19 +66,9 @@ fn validate(arm: &str, replies: [&Value; 3]) -> (Value, Vec<Value>) {
 fn validate_with_quit(arm: &str, replies: [&Value; 3], quit: u8) -> (Value, Vec<Value>) {
     let env = TestEnv::new();
     let dir = env.folder();
-    // Let systemd-run reach the user's bus, then start Node in the test home.
-    let mut command = Vec::new();
-    if cfg!(unix) {
-        command.extend(["env".to_owned(), "-i".to_owned()]);
-        command.extend(
-            env.env()
-                .iter()
-                .map(|(key, value)| format!("{key}={value}")),
-        );
-    }
+    browser_cache_in_home(&env).unwrap();
     let node = resolve_executable_on_path("node").expect("Node for the action adapter");
-    command.push(node.to_string_lossy().into_owned());
-    command.push("{dir}/adapter.mjs".into());
+    let node = std::path::absolute(node).unwrap();
     let manifest = format!(
         r#"name = "{arm}"
 display_name = "Action controls"
@@ -75,14 +81,12 @@ lifecycles = ["cold", "warm"]
 [build_cmd]
 default = []
 [run_cmd]
-default = {run}
+default = [{node}, "{{dir}}/adapter.mjs"]
 [profiles.base_matched]
 allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-[profiles.base_matched.env]
-{environment}
 [profiles.peak_matched]
 allocator = "v8"
 row_class = "main"
@@ -92,12 +96,7 @@ symbol_ordering = false
 supported = true
 guarantees = ["executes-java-script"]
 "#,
-        run = serde_json::to_string(&command).unwrap(),
-        environment = if cfg!(windows) {
-            toml::to_string(env.env()).unwrap()
-        } else {
-            String::new()
-        },
+        node = serde_json::to_string(&node).unwrap(),
     );
     std::fs::write(dir.join("competitor.toml"), manifest).unwrap();
     std::fs::write(dir.join("adapter.mjs"), ADAPTER).unwrap();
@@ -106,16 +105,23 @@ guarantees = ["executes-java-script"]
         serde_json::to_vec(&json!({ "replies": replies, "quit": quit })).unwrap(),
     )
     .unwrap();
-    let mut request = ValidateRequest::for_target(arm);
-    request.explicit_dir = Some(dir.to_path_buf());
-    request.browsers_path = Some(browser_cache(&env).unwrap());
 
-    let report = validate_competitor(&request).unwrap();
+    let report = driver::validate(&env, arm, dir, &[]);
 
     let dispatch = std::fs::read_to_string(dir.join("dispatch.jsonl"))
         .unwrap_or_else(|error| panic!("{error}: {report:#?}"))
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| {
+            let dispatch: Dispatch = serde_json::from_str(line).unwrap();
+            assert!(dispatch.inherited.is_empty(), "{:?}", dispatch.inherited);
+            assert_eq!(dispatch.home, env.home());
+            let [root, tmp, temp] = dispatch.scratch;
+            assert_eq!(root, tmp);
+            assert_eq!(root, temp);
+            assert_eq!(root.parent().unwrap(), dir.join("tmp"));
+            assert!(!root.try_exists().unwrap());
+            dispatch.extra
+        })
         .collect();
     (serde_json::to_value(report).unwrap(), dispatch)
 }

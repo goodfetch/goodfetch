@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 root = Path(__file__).parent
-script = json.loads((root / "session.json").read_text(encoding="utf-8"))
+script, quit_code = json.loads((root / "session.json").read_text(encoding="utf-8"))
 # Opening once prevents a replacement child from replaying the warmup.
 with (root / "requests.ndjson").open("x", encoding="utf-8") as trace:
     for method, response in script:
@@ -25,3 +25,12 @@ with (root / "requests.ndjson").open("x", encoding="utf-8") as trace:
             response.update(jsonrpc="2.0", id=request["id"])
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()
+
+    ending = sys.stdin.readline()
+    if script[-1][0] == "read":
+        if json.loads(ending) != {"type": "quit"}:
+            raise RuntimeError("expected quit")
+    elif ending:
+        raise RuntimeError("expected EOF")
+    (root / "closed").write_text(str(quit_code), encoding="utf-8")
+    sys.exit(quit_code)

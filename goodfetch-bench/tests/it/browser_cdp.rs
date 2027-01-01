@@ -27,13 +27,12 @@ use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 #[cfg(target_os = "linux")]
 use goodfetch_bench::witness::rendered::BrowserLifetimeCondition;
 use goodfetch_engine::browser_cache::{BuildPlatform, Platform};
-use goodfetch_test_support::{
-    BrowserCacheError, OracleSubmission, ROUTES, TestEnv, ToolStatus, browser_cache,
-};
+use goodfetch_test_support::{BrowserCacheError, OracleSubmission, ROUTES, TestEnv, ToolStatus};
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::common::private_chrome_cache;
 use crate::{bench_bin, run_and_parse, run_wall_and_parse};
 
 #[rstest]
@@ -139,7 +138,7 @@ fn foxhound_rendered_scenario_passes_live_validate_against_proving_ground(
     }
 
     let env = TestEnv::new();
-    let isolated_browsers_path = match browser_cache(&env) {
+    let isolated_browsers_path = match private_chrome_cache(&env) {
         Ok(root) => root,
         Err(BrowserCacheError::NoBuild) => return,
         Err(BrowserCacheError::NotInstalled(path)) => {
@@ -388,7 +387,7 @@ fn stage_isolated_chrome_cache(env: &TestEnv) -> Option<PathBuf> {
     Platform::current()
         .build_platform()
         .and_then(BuildPlatform::chrome_for_testing_executable)?;
-    match browser_cache(env) {
+    match private_chrome_cache(env) {
         Ok(root) => Some(root),
         Err(BrowserCacheError::NoBuild) => None,
         Err(BrowserCacheError::NotInstalled(path)) => {

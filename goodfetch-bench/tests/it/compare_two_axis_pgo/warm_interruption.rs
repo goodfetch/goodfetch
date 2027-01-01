@@ -153,6 +153,15 @@ fn assert_requests(script: &[Exchange], transcript: &str) {
 }
 
 fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMessageOut> {
+    session(scenario, seed, script, 0).0
+}
+
+fn session(
+    scenario: &str,
+    seed: &str,
+    script: &[Exchange],
+    quit_code: u8,
+) -> (Vec<WarmMessageOut>, std::process::ExitStatus) {
     let env = TestEnv::new();
     let dir = env.folder();
     let engine = dir.join("engine");
@@ -162,7 +171,7 @@ fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMess
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         dir.join("session.json"),
-        serde_json::to_vec(script).unwrap(),
+        serde_json::to_vec(&(script, quit_code)).unwrap(),
     )
     .unwrap();
     let spec = AdapterTrialSpec {
@@ -203,6 +212,8 @@ fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMess
         serde_json::to_writer(&mut input, &run).expect("encode run");
         input.push(b'\n');
     }
+    serde_json::to_writer(&mut input, &WarmMessageIn::Quit).unwrap();
+    input.push(b'\n');
     driver
         .stdin
         .take()
@@ -227,7 +238,43 @@ fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMess
     let transcript = std::fs::read_to_string(dir.join("requests.ndjson"))
         .expect("scripted process must attest the requests before injecting a fault");
     assert_requests(script, &transcript);
-    replies
+    if replies.len() == 4 {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("closed")).expect("engine must observe shutdown"),
+            quit_code.to_string()
+        );
+    }
+    (replies, output.status)
+}
+
+fn complete_crawls() -> Vec<Exchange> {
+    let mut script = vec![hello()];
+    for run in 1..=3 {
+        script.extend(crawl(run));
+    }
+    script
+}
+
+#[rstest::rstest]
+#[case::attached("raw", RAW, complete_crawls(), 0)]
+#[case::attached_error("raw", RAW, complete_crawls(), 23)]
+#[case::handled("handled", ARTICLE, vec![handled(); 3], 0)]
+#[case::handled_error("handled", ARTICLE, vec![handled(); 3], 23)]
+fn the_warm_driver_reports_its_engine_exit_after_successful_jobs(
+    #[case] scenario: &str,
+    #[case] seed: &str,
+    #[case] script: Vec<Exchange>,
+    #[case] quit_code: u8,
+) {
+    let (replies, status) = session(scenario, seed, &script, quit_code);
+    assert_eq!(replies.len(), 4);
+    assert!(matches!(replies[0], WarmMessageOut::Ready { .. }));
+    assert!(
+        replies[1..]
+            .iter()
+            .all(|reply| matches!(reply, WarmMessageOut::Done { result, .. } if result.ok))
+    );
+    assert_eq!(status.success(), quit_code == 0, "{status}");
 }
 
 #[rstest::rstest]

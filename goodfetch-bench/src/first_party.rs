@@ -15,6 +15,7 @@
 
 mod browser_process;
 mod collie_actions;
+mod shutdown;
 mod trial_settings;
 mod w8_antibot;
 
@@ -43,9 +44,7 @@ use goodfetch_test_support::CountingVfs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
-};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, BufReader};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -119,8 +118,8 @@ where
         let (reader, writer) = conn.split();
         let outcome = drive(reader, writer).await;
         drop(dialer);
-        let _ = server.join_next().await;
-        outcome
+        let ended = shutdown::join(&mut server, label).await;
+        outcome.and_then(|value| ended.map(|()| value))
     })
 }
 
@@ -545,7 +544,7 @@ pub fn collie_settings_for_axis(guarantee_axis: GuaranteeAxis) -> CollieScenario
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] on I/O or JSON framing failure.
+/// Returns [`MicroError`] on I/O, JSON framing or engine shutdown failure.
 pub fn run_foxhound_competitor_cli(
     spec_path: Option<&Path>,
     out_path: Option<&Path>,
@@ -553,7 +552,8 @@ pub fn run_foxhound_competitor_cli(
 ) -> Result<(), MicroError> {
     if warm {
         let mut runner = FoxhoundWarmRunner::new();
-        return run_competitor_loop(spec_path, out_path, true, |spec| runner.run_trial(spec));
+        let jobs = run_competitor_loop(spec_path, out_path, true, |spec| runner.run_trial(spec));
+        return jobs.and(runner.close());
     }
     run_competitor_loop(spec_path, out_path, false, |spec| {
         Ok(execute_foxhound_trial(spec))
@@ -759,7 +759,7 @@ struct PersistentLinkedFoxhound {
     lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
     writer: transport::ConnectionWriter,
     next_rpc_id: u64,
-    server: JoinSet<()>,
+    server: shutdown::LinkedServer,
 }
 
 impl PersistentLinkedFoxhound {
@@ -802,9 +802,8 @@ impl PersistentLinkedFoxhound {
         let (lines, writer, next_rpc_id, server) = runtime.block_on(async move {
             let (network, dialer) = transport::in_memory();
             let mut server = JoinSet::new();
-            server.spawn(async move {
-                let _ = engine.run_attached(Network::InMemory(network), deps).await;
-            });
+            server
+                .spawn(async move { engine.run_attached(Network::InMemory(network), deps).await });
             let conn = dialer
                 .connect()
                 .await
@@ -832,18 +831,6 @@ impl PersistentLinkedFoxhound {
             next_rpc_id,
             server,
         })
-    }
-}
-
-impl Drop for PersistentLinkedFoxhound {
-    fn drop(&mut self) {
-        let writer = &mut self.writer;
-        let server = &mut self.server;
-        self.runtime.block_on(async {
-            let _ = writer.shutdown().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), server.join_next()).await;
-            server.shutdown().await;
-        });
     }
 }
 
@@ -923,25 +910,6 @@ impl PersistentAttachedFoxhound {
     }
 }
 
-impl Drop for PersistentAttachedFoxhound {
-    fn drop(&mut self) {
-        let writer = &mut self.writer;
-        let child = &mut self.child;
-        let stderr_tasks = &mut self.stderr_tasks;
-        self.runtime.block_on(async {
-            let _ = writer.shutdown().await;
-            if tokio::time::timeout(Duration::from_secs(2), child.wait())
-                .await
-                .is_err()
-            {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-            stderr_tasks.shutdown().await;
-        });
-    }
-}
-
 // Node can reject a job before the SDK submits crawl.start. Keep that
 // distinction private to the exchange with the handled client.
 #[derive(Deserialize)]
@@ -956,7 +924,7 @@ struct PersistentWarmHandledNode {
     browsers_path: Option<PathBuf>,
     _home: TempDir,
     child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
+    stdin: std::process::ChildStdin,
     stdout: std::io::BufReader<std::process::ChildStdout>,
 }
 
@@ -1015,7 +983,7 @@ impl PersistentWarmHandledNode {
             browsers_path: browsers_path.map(Path::to_path_buf),
             _home: home,
             child,
-            stdin: Some(stdin),
+            stdin,
             stdout: std::io::BufReader::new(stdout),
         })
     }
@@ -1030,12 +998,7 @@ impl PersistentWarmHandledNode {
     ) -> Result<HandledTrialOutput, MicroError> {
         use std::io::Write as _;
 
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: "warm handled Node stdin already closed".to_owned(),
-            });
-        };
+        let stdin = &mut self.stdin;
         let job_line = serde_json::to_string(&json!({
             "url": url,
             "settings": settings,
@@ -1064,28 +1027,6 @@ impl PersistentWarmHandledNode {
             context: "decoding warm handled JSON reply".to_owned(),
             source,
         })
-    }
-}
-
-impl Drop for PersistentWarmHandledNode {
-    fn drop(&mut self) {
-        use std::io::Write as _;
-
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = writeln!(stdin, r#"{{"type":"quit"}}"#);
-            let _ = stdin.flush();
-            drop(stdin);
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -1240,7 +1181,7 @@ impl FoxhoundWarmRunner {
                 || a.browser_settings != browser_settings
         });
         if needs_reopen {
-            self.attached = None;
+            shutdown::retire(&mut self.attached).map_err(WarmTrialError::Interrupted)?;
             let opened = PersistentAttachedFoxhound::open(
                 bin,
                 prep.browsers_path.as_deref(),
@@ -1288,7 +1229,7 @@ impl FoxhoundWarmRunner {
                 || l.browser_settings != browser_settings
         });
         if needs_reopen {
-            self.linked = None;
+            shutdown::retire(&mut self.linked).map_err(WarmTrialError::Interrupted)?;
             let opened = PersistentLinkedFoxhound::open(
                 prep.browsers_path.as_deref(),
                 browser_settings,
@@ -1339,7 +1280,7 @@ impl FoxhoundWarmRunner {
                 || h.browsers_path.as_deref() != prep.browsers_path.as_deref()
         });
         if needs_reopen {
-            self.handled = None;
+            shutdown::retire(&mut self.handled).map_err(WarmTrialError::Interrupted)?;
             self.handled = Some(
                 PersistentWarmHandledNode::open(
                     &foxhound_bin,
@@ -1442,7 +1383,7 @@ impl FoxhoundWarmRunner {
                     || a.browser_settings.is_some()
             });
             if needs_reopen {
-                self.attached = None;
+                shutdown::retire(&mut self.attached).map_err(WarmTrialError::Interrupted)?;
                 let opened =
                     PersistentAttachedFoxhound::open(&bin, browsers_path.as_deref(), None, label)
                         .map_err(WarmTrialError::Interrupted)?;
@@ -1467,7 +1408,7 @@ impl FoxhoundWarmRunner {
                     || l.browser_settings.is_some()
             });
             if needs_reopen {
-                self.linked = None;
+                shutdown::retire(&mut self.linked).map_err(WarmTrialError::Interrupted)?;
                 let opened = PersistentLinkedFoxhound::open(browsers_path.as_deref(), None, label)
                     .map_err(WarmTrialError::Interrupted)?;
                 self.linked = Some(opened);
@@ -2304,7 +2245,8 @@ where
         if outcome.is_err() {
             let _ = spawned.child.kill().await;
         }
-        let _ = spawned.child.wait().await;
+        let status = spawned.child.wait().await;
+        let outcome = outcome.and_then(|value| shutdown::check_exit(status, label).map(|()| value));
         match outcome {
             Ok(value) => {
                 spawned.stderr_tasks.shutdown().await;
@@ -3364,6 +3306,8 @@ pub const fn collie_ad_hosts() -> &'static [&'static str; 6] {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
     use crate::types::{Metric, ViewportSize};
 
@@ -4132,6 +4076,34 @@ mod tests {
             without_browsers,
             vec![format!("GOODFETCH_HOME={}", home_dir.display())],
             "child must receive ONLY GOODFETCH_HOME when browsers_path is None"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_attached_exit_error_overrides_a_complete_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = write_executable_script(
+            dir.path(),
+            "exit-late.sh",
+            "#!/bin/sh\necho done\necho late-failure >&2\nexit 23\n",
+        );
+        let error = run_attached_engine(
+            &engine,
+            dir.path(),
+            None,
+            "late exit",
+            |stdout, _stdin| async move {
+                let mut lines = BufReader::new(stdout).lines();
+                assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("done"));
+                Ok(1)
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("23") && error.contains("late-failure"),
+            "{error}"
         );
     }
 

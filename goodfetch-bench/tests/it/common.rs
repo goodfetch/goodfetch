@@ -41,6 +41,31 @@ pub(crate) const HARNESS_FIX_COMMIT: &str = "22222222222222222222222222222222222
 pub(crate) const PRODUCT_CHANGE_COMMIT: &str = "3333333333333333333333333333333333333333";
 pub(crate) const INTER_VERSION_COMMIT: &str = "4444444444444444444444444444444444444444";
 
+/// Other tests can link and unlink the same executable during the version
+/// probe. Keep the executable's Unix identity local while sharing its assets.
+pub(crate) fn private_chrome_cache(
+    env: &goodfetch_test_support::TestEnv,
+) -> Result<std::path::PathBuf, goodfetch_test_support::BrowserCacheError> {
+    let root = goodfetch_test_support::browser_cache(env)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let exe = goodfetch_test_support::chrome_for_testing(&root);
+        if exe.starts_with(goodfetch_test_support::chrome_for_testing_files(&root))
+            && exe.symlink_metadata()?.is_file()
+            && exe.metadata()?.nlink() > 1
+        {
+            // Replace the test-local link only. Copying onto it would overwrite
+            // the installation, including the executable in other test homes.
+            let copy = tempfile::NamedTempFile::new_in(&root)?.into_temp_path();
+            std::fs::copy(&exe, &copy)?;
+            copy.persist(&exe).map_err(|error| error.error)?;
+        }
+    }
+    Ok(root)
+}
+
 /// Strict campaigns must read the local registry at its recorded commit.
 #[cfg(unix)]
 pub(crate) fn pin_fixture_registry(root: &Path) {

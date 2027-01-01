@@ -371,7 +371,21 @@ fn first_party_foxhound_and_collie_adapters_pass_validate_against_proving_ground
     );
 
     let test_env = goodfetch_test_support::TestEnv::new();
-    let isolated_browsers_path = goodfetch_test_support::browser_cache(&test_env).ok();
+    let cache = crate::common::private_chrome_cache(&test_env).expect("stage real browser");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let exe = goodfetch_test_support::chrome_for_testing(&cache);
+        if exe.starts_with(goodfetch_test_support::chrome_for_testing_files(&cache)) {
+            assert_eq!(
+                exe.metadata().unwrap().nlink(),
+                1,
+                "private Chrome executable"
+            );
+        }
+    }
+    let isolated_browsers_path = Some(cache);
 
     // Keep this hermetic test strictly on Foxhound's static HTTP scenarios;
     // live Chromium `rendered` validation runs in `browser_cdp.rs` (`[profile.browser]`).
@@ -2675,6 +2689,7 @@ if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
         else:
             result = {{}}
         print(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": result}}), flush=True)
+    with open(LOG_PATH, "a", encoding="utf-8") as fh: fh.write("saw-eof\n")
     sys.exit(0)
 sys.exit(2)
 "#,
@@ -2739,23 +2754,18 @@ fn compare_base_bin_and_peak_bin_execute_verified_shipped_binaries_over_attached
         ])
         .output()
         .expect("run goodfetch-bench compare");
+    let session = "attached-engine\nsaw-eof\n";
+    assert_eq!(std::fs::read_to_string(&base_log).unwrap(), session);
+    assert_eq!(
+        std::fs::read_to_string(&peak_log).unwrap(),
+        session.repeat(2)
+    );
     assert!(
         out.status.success(),
         "goodfetch-bench compare failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-
-    let base_lines = std::fs::read_to_string(&base_log)
-        .expect("base_bin must be invoked")
-        .lines()
-        .count();
-    let peak_lines = std::fs::read_to_string(&peak_log)
-        .expect("peak_bin must be invoked")
-        .lines()
-        .count();
-    assert_eq!(base_lines, 1, "expected 1 Base x Matched invocation");
-    assert_eq!(peak_lines, 2, "expected 2 Peak invocations");
 
     let records = parse_ndjson(&std::fs::read_to_string(&ndjson_path).expect("read trials.ndjson"))
         .expect("parse trials.ndjson");

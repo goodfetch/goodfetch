@@ -87,7 +87,7 @@ use render::{
     format_completion_with_ci, format_feasibility_label, format_memory_metric_mib,
     format_size_label, render_compare_report_markdown,
 };
-pub(crate) use validation::validate_confirmatory_plan;
+pub(crate) use validation::validate_release_plan;
 use validation::{
     load_run_artifacts, require_publish_calibration, resolve_claims_manifest,
     resolve_publish_price_table, summarize_redo_disclosure, validate_report_and_trials,
@@ -179,7 +179,7 @@ pub fn publish_run_with_git(
     //    directly from raw trials.ndjson (ignoring pre-baked report.views/report.standings),
     //    and validate publishability + block floor.
     let calibration = require_publish_calibration(req)?;
-    let claims_manifest = &resolve_claims_manifest(req, &report, &trials)?;
+    let (ref claims_manifest, sources) = resolve_claims_manifest(req, &report, &trials, git)?;
     let shipped = builds::verified_disclosures(&report, &trials)?;
     let paired = builds::pairing_trials(&report, &trials)?;
     let holm_family_size = claims_manifest.claims.len();
@@ -202,8 +202,7 @@ pub fn publish_run_with_git(
     let proving_ground_seed =
         validation::verified_site_seed(req.proving_ground_seed, &report, &paired)?;
 
-    // 4. Validate commit, active trial commit consistency, and harness-only diff rule.
-    let sources = builds::RunSources::verify(&report.commit, &trials, claims_manifest)?;
+    // 4. Check the measured sources against the requested release and harness-only diff rule.
     let (version_str, folder_name, release_tag, harness_correction) = match &target {
         PublishTarget::Version(version) => {
             let version_commit = git.version_commit(&req.repo_root, version)?;

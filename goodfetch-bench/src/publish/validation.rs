@@ -5,17 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use super::GitInspector;
+use super::builds::RunSources;
 use super::price_table::{
     ComputePriceTable, DEFAULT_PRICE_TABLE_REL_PATH, load_builtin_price_table,
     load_price_table_from_path,
 };
 use super::schema::{PublishRequest, RedoDisclosure};
+use super::selection::pinned_capabilities;
 use super::types::{PublishError, is_first_party_arm};
 use crate::calibration::{CalibrationConfig, load_builtin_calibrated, load_calibrated_from_path};
 use crate::compare::CompetitiveReport;
 use crate::competitor::{
     CompetitorManifest, CompileAxis, DeclaredGuarantee, GuaranteeAxis, LifecycleKind,
-    default_registry_dir, default_scaffolds_dir, default_workspace_root, resolve_competitor,
 };
 use crate::identity::HostIdentity;
 use crate::stats::ClaimsManifest;
@@ -208,15 +210,36 @@ fn validate_claim_scopes(plan: &ClaimsManifest) -> Result<BTreeSet<(&str, &str)>
     Ok(internal)
 }
 
-/// Confirmatory plans must cover comparable measurements. The same guard
-/// protects publication and release decisions if a descriptive label is lost.
-pub(crate) fn validate_confirmatory_plan(
+/// Release inputs have no report header. The measured candidate supplies
+/// the harness commit, which every current arm must share.
+pub(crate) fn validate_release_plan(
     plan: &ClaimsManifest,
     trials: &[Layer3TrialRecord],
-) -> Result<(), String> {
-    let internal = validate_claim_scopes(plan)?;
+    repo_root: &Path,
+    git: &dyn GitInspector,
+) -> Result<(), PublishError> {
+    let candidate = trials
+        .iter()
+        .find(|row| row.is_active() && !row.is_descriptive() && is_first_party_arm(&row.key.arm))
+        .ok_or_else(|| PublishError::InvalidClaimsEvidence {
+            reason: "missing measured candidate".to_owned(),
+        })?;
+    let sources = RunSources::verify(&candidate.key.commit, trials, plan)?;
+    validate_confirmatory_plan(plan, trials, &sources, repo_root, git)
+}
+
+/// Confirmatory plans must cover comparable measurements. The same guard
+/// protects publication and release decisions if a descriptive label is lost.
+fn validate_confirmatory_plan(
+    plan: &ClaimsManifest,
+    trials: &[Layer3TrialRecord],
+    sources: &RunSources<'_>,
+    repo_root: &Path,
+    git: &dyn GitInspector,
+) -> Result<(), PublishError> {
+    let invalid = |reason| PublishError::InvalidClaimsEvidence { reason };
+    let internal = validate_claim_scopes(plan).map_err(invalid)?;
     let mut builds = ProductBuildAudit::default();
-    let workspace = default_workspace_root();
     let mut manifests = BTreeMap::new();
     let mut limits = BTreeMap::new();
     for row in trials
@@ -225,10 +248,10 @@ pub(crate) fn validate_confirmatory_plan(
     {
         let family = row.family.as_str();
         if crate::antibot_w8::is_w8_scenario(family) || row.antibot_w8.is_some() {
-            return Err(format!(
+            return Err(invalid(format!(
                 "{} on {family} requires a descriptive observation",
                 row.key.arm
-            ));
+            )));
         }
         if !crate::validate::is_known_scenario(family) {
             if !internal.contains(&(family, row.key.arm.as_str()))
@@ -237,37 +260,31 @@ pub(crate) fn validate_confirmatory_plan(
                     .as_ref()
                     .is_some_and(|p| p.workload.is_some())
             {
-                return Err(format!("unregistered adapter scenario {family}"));
+                return Err(invalid(format!("unregistered adapter scenario {family}")));
             }
             continue;
         }
-        let arm = row
-            .key
-            .arm
-            .strip_suffix("@previous")
-            .unwrap_or(&row.key.arm);
-        let manifest = match manifests.entry(arm) {
+        let (arm, commit) = if let Some(base) = row.key.arm.strip_suffix("@previous") {
+            let prior = sources
+                .previous
+                .as_ref()
+                .ok_or_else(|| invalid("missing previous build".to_owned()))?;
+            (base, prior.commit.as_str())
+        } else {
+            (row.key.arm.as_str(), sources.current.as_str())
+        };
+        let manifest = match manifests.entry((commit, arm)) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                if arm.is_empty() || !arm.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-                    return Err(format!("invalid comparison arm {arm}"));
+                if crate::compare::canonical_competitor_name(arm) != arm {
+                    return Err(invalid(format!(
+                        "noncanonical comparison arm {arm} on {family}"
+                    )));
                 }
-                let comp = resolve_competitor(
-                    arm,
-                    &default_registry_dir(&workspace),
-                    &default_scaffolds_dir(&workspace),
-                    &workspace,
-                )
-                .map_err(|err| err.to_string())?;
-                if arm != comp.manifest.name
-                    || crate::compare::canonical_competitor_name(arm) != arm
-                {
-                    return Err(format!("noncanonical comparison arm {arm} on {family}"));
-                }
-                entry.insert(comp.manifest)
+                entry.insert(pinned_capabilities(repo_root, commit, arm, git)?)
             }
         };
-        let limit = validate_recorded_profile(row, manifest, &mut builds)?;
+        let limit = validate_recorded_profile(row, manifest, &mut builds).map_err(invalid)?;
         limits.insert(
             (row.key.arm.as_str(), row.key.workload_digest.as_str()),
             limit,
@@ -282,19 +299,19 @@ pub(crate) fn validate_confirmatory_plan(
         let digest = claim
             .workload_digest
             .as_deref()
-            .ok_or_else(|| format!("missing workload digest for {}", claim.family))?;
+            .ok_or_else(|| invalid(format!("missing workload digest for {}", claim.family)))?;
         let candidate = limits.get(&(claim.candidate_arm.as_str(), digest));
         let rival = limits.get(&(claim.rival_arm.as_str(), digest));
         if let (Some(&candidate), Some(&rival)) = (candidate, rival)
             && claim.concurrency != candidate.min(rival)
         {
-            return Err(format!(
+            return Err(invalid(format!(
                 "wrong common worker limit for {} on {}",
                 claim.rival_arm, claim.family
-            ));
+            )));
         }
     }
-    super::evidence::validate_browser_sequences(trials)
+    super::evidence::validate_browser_sequences(trials).map_err(invalid)
 }
 
 /// Distinguish the candidate and the previous release, but keep the same
@@ -436,11 +453,12 @@ fn validate_recorded_profile<'a>(
     Ok(limit)
 }
 
-pub(super) fn resolve_claims_manifest(
+pub(super) fn resolve_claims_manifest<'a>(
     req: &PublishRequest,
     report: &CompetitiveReport,
-    trials: &[Layer3TrialRecord],
-) -> Result<ClaimsManifest, PublishError> {
+    trials: &'a [Layer3TrialRecord],
+    git: &dyn GitInspector,
+) -> Result<(ClaimsManifest, RunSources<'a>), PublishError> {
     // The runner writes this file before warm-up. Never infer the plan from
     // observed trials. Detecting replacement of every local copy requires an
     // independently preserved pre-run manifest or digest.
@@ -473,15 +491,15 @@ pub(super) fn resolve_claims_manifest(
             ),
         });
     }
+    let sources = RunSources::verify(&report.commit, trials, &plan)?;
     if comparative {
-        validate_confirmatory_plan(&plan, trials)
-            .map_err(|reason| PublishError::InvalidClaimsEvidence { reason })?;
+        validate_confirmatory_plan(&plan, trials, &sources, &req.repo_root, git)?;
     } else if !plan.claims.is_empty() || !plan.planned_blocks.is_empty() {
         return Err(PublishError::InvalidClaimsEvidence {
             reason: "descriptive-only runs require an empty plan".to_owned(),
         });
     }
-    Ok(plan)
+    Ok((plan, sources))
 }
 
 type RedoBlockScope<'a> = (

@@ -19,7 +19,7 @@ const PRIOR_ARM: &str = "foxhound@previous";
 const PRIOR_VERSION: &str = "0.1.0";
 const MANIFEST: &str = "goodfetch-bench/competitors/foxhound/competitor.toml";
 
-fn previous_release(
+pub(super) fn previous_release(
     dir: &Path,
 ) -> (
     PublishRequest,

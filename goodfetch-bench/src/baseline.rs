@@ -46,7 +46,7 @@ use crate::open_loop::{
 };
 use crate::release_gate::{
     ReleaseGateDecision, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
-    evaluate_release_gate_input,
+    evaluate_release_gate_in_workspace,
 };
 use crate::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro_with_backend_locked};
 use crate::schema::{MeasurementMode, MicroError, TrialArtifact};
@@ -739,7 +739,8 @@ pub fn run_baseline_0_with_backend(
         rate_card,
         gate_calibration,
     );
-    let release_gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
+    let release_gate =
+        evaluate_release_gate_in_workspace(&gate_input, ReleaseGateMode::Release, &workspace_root);
     let self_check =
         run_baseline_0_self_checks(&outputs.layer3_trials, &release_gate, execution_class);
     let innovation_brief = render_innovation_brief(&views);

@@ -40,6 +40,7 @@ use crate::common::{
     manifest_from_fixture_standings, playwright_manifest, sample_host, spider_manifest,
 };
 
+mod capabilities;
 mod coverage;
 mod diagnostics;
 mod history;

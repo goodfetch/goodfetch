@@ -71,8 +71,8 @@ fn read_profile_selection(
     Ok(selected)
 }
 
-fn pinned_capabilities(
-    req: &PublishRequest,
+pub(super) fn pinned_capabilities(
+    repo_root: &Path,
     commit: &str,
     name: &str,
     git: &dyn super::GitInspector,
@@ -86,12 +86,12 @@ fn pinned_capabilities(
         || crate::compare::canonical_competitor_name(name) != name
     {
         return Err(PublishError::InvalidRunData {
-            reason: format!("non-canonical tool `{name}` in trials.profiles.json"),
+            reason: format!("non-canonical tool `{name}` at `{commit}`"),
         });
     }
     let path = format!("goodfetch-bench/competitors/{name}/{COMPETITOR_MANIFEST_FILE}");
     let text = git
-        .file_at_commit(&req.repo_root, commit, &path)?
+        .file_at_commit(repo_root, commit, &path)?
         .ok_or_else(|| PublishError::InvalidRunData {
             reason: format!("missing capabilities at `{commit}:{path}`"),
         })?;
@@ -169,7 +169,7 @@ pub(super) fn verified_unsupported_profiles(
             match manifests.entry(&profile.rival) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                    pinned_capabilities(req, &report.commit, &profile.rival, git)?,
+                    pinned_capabilities(&req.repo_root, &report.commit, &profile.rival, git)?,
                 ),
             };
         let expected = profile

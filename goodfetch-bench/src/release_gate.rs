@@ -27,8 +27,10 @@ use crate::calibration::{
     load_matching_calibration,
 };
 use crate::collie_actions::{ActionTaskOutcomeKind, ActionTrialVerdict};
+use crate::competitor::default_workspace_root;
 use crate::publish::{
-    CellEligibilityKey, rival_cell_comparable, rival_correctness_failed, validate_previous_builds,
+    CellEligibilityKey, GitInspector, SystemGitInspector, rival_cell_comparable,
+    rival_correctness_failed, validate_previous_builds, validate_release_plan,
 };
 use crate::stats::{
     ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PairingError, PrimaryMetric,
@@ -362,11 +364,23 @@ pub struct ReleaseGateDecision {
 /// Evaluates `release-gate` from a file or directory path, failing closed on any
 /// missing file, empty directory, parse error, missing product/family, or invalidation.
 #[must_use]
+pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> ReleaseGateDecision {
+    evaluate_release_gate_path_with_git(path, mode, &default_workspace_root(), &SystemGitInspector)
+}
+
+/// Resolves campaign files relative to the input and measured adapter
+/// capabilities from the supplied source repository, even for an archived run.
+#[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "path-based release-gate loader validates file existence, summary/trial formats, and calibration fail-closed"
 )]
-pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> ReleaseGateDecision {
+pub fn evaluate_release_gate_path_with_git(
+    path: &Path,
+    mode: ReleaseGateMode,
+    repo_root: &Path,
+    git: &dyn GitInspector,
+) -> ReleaseGateDecision {
     if !path.exists() {
         return fail_closed_insufficient(
             mode,
@@ -514,7 +528,7 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
         }
     }
 
-    evaluate_release_gate_input(&input, mode)
+    evaluate_release_gate_input_with_git(&input, mode, repo_root, git)
 }
 
 fn has_previous_evidence(rows: &[Layer3TrialRecord]) -> bool {
@@ -524,13 +538,33 @@ fn has_previous_evidence(rows: &[Layer3TrialRecord]) -> bool {
 
 /// Evaluates `release-gate` over an in-memory [`ReleaseGateInput`].
 #[must_use]
+pub fn evaluate_release_gate_input(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+) -> ReleaseGateDecision {
+    evaluate_release_gate_in_workspace(input, mode, &default_workspace_root())
+}
+
+pub(crate) fn evaluate_release_gate_in_workspace(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+    repo_root: &Path,
+) -> ReleaseGateDecision {
+    evaluate_release_gate_input_with_git(input, mode, repo_root, &SystemGitInspector)
+}
+
+/// Evaluates in-memory trials using the measured commits in the supplied
+/// repository. An unavailable adapter cannot establish a Standing.
+#[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "release-gate input evaluator keeps required-product/claim/trial guards, view aggregation, invalidation, standings, and baseline_established summary cohesive"
 )]
-pub fn evaluate_release_gate_input(
+pub fn evaluate_release_gate_input_with_git(
     input: &ReleaseGateInput,
     mode: ReleaseGateMode,
+    repo_root: &Path,
+    git: &dyn GitInspector,
 ) -> ReleaseGateDecision {
     if mode == ReleaseGateMode::Release
         && (input.calibration_path.is_some()
@@ -794,6 +828,8 @@ pub fn evaluate_release_gate_input(
         &mut rival_failures,
     );
     let mut regression_sink = RegressionEvalSink {
+        repo_root,
+        git,
         comparable_rivals: &comparable_rivals,
         blocking: &mut blocking,
         behind_competitors: &mut behind_competitors,
@@ -1799,6 +1835,8 @@ fn prepare_previous_trials(
 }
 
 struct RegressionEvalSink<'a> {
+    repo_root: &'a Path,
+    git: &'a dyn GitInspector,
     comparable_rivals: &'a BTreeMap<CellEligibilityKey, FeasibilityStatus>,
     blocking: &'a mut Vec<BlockingReason>,
     behind_competitors: &'a mut Vec<BehindCompetitorRow>,
@@ -1830,15 +1868,15 @@ fn compute_manifest_standings(
 
     if let Some(manifest) = &input.claims_manifest {
         if mode == ReleaseGateMode::Release
-            && let Err(message) =
-                crate::publish::validate_confirmatory_plan(manifest, &prepared.combined)
+            && let Err(error) =
+                validate_release_plan(manifest, &prepared.combined, sink.repo_root, sink.git)
         {
             *sink.saw_hard_failure = true;
             sink.blocking.push(BlockingReason {
                 product: "all".to_owned(),
                 family_or_capability: "claims_manifest".to_owned(),
                 kind: "invalid_claims_manifest".to_owned(),
-                message,
+                message: error.to_string(),
             });
             return Vec::new();
         }
